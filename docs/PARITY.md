@@ -459,7 +459,10 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
    an AGENTS.md replacement/removal notice and an `<environment_context>`
    world-state diff that renders changed cwd/shell (when the environment
    changed) together with the current `current_date`/`timezone`/`filesystem`,
-   matching upstream inline environment rendering. The preset
+   matching upstream inline environment rendering. A resumed process
+   reconstructs the effective AGENTS/environment snapshot from the durable
+   codex-context messages in the session transcript, so cross-process world-state
+   changes still emit the diff instead of silently resetting the baseline. The preset
    now mounts DSH's `compaction-basic` + `command-compact` so long sessions
    compact and `/compact` works. The Responses transport rewrites DSH's
    compaction instruction to Codex's pinned `compact/prompt.md` on

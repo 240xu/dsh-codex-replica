@@ -219,6 +219,83 @@ function contextSnapshot(cwd, policy) {
   }
 }
 
+function xmlUnescape(value) {
+  return String(value)
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&amp;', '&')
+}
+
+/**
+ * Reconstruct the last effective world-state snapshot from durable
+ * codex-context messages so a resumed process can still emit Codex's
+ * world-state diff when AGENTS.md or the environment changes.
+ */
+export function snapshotFromSessionEvents(events) {
+  const environment = {}
+  let agents
+  let sawSnapshot = false
+  for (const event of events ?? []) {
+    if (event?.type !== 'user/message') continue
+    if (event.data?.source?.kind !== 'codex-context') continue
+    const content = event.data?.content ?? event.data?.message?.content ?? []
+    for (const block of content) {
+      if (block?.type !== 'text' || typeof block.text !== 'string') continue
+      const text = block.text
+      if (text.includes('<environment_context>')) {
+        const cwdMatch = /<cwd>([\s\S]*?)<\/cwd>/.exec(text)
+        const shellMatch = /<shell>([\s\S]*?)<\/shell>/.exec(text)
+        const dateMatch = /<current_date>([\s\S]*?)<\/current_date>/.exec(text)
+        const timezoneMatch = /<timezone>([\s\S]*?)<\/timezone>/.exec(text)
+        const filesystemMatch = /<filesystem>[\s\S]*?<\/filesystem>/.exec(text)
+        if (cwdMatch !== null) environment.cwd = cwdMatch[1]
+        if (shellMatch !== null) environment.shell = shellMatch[1]
+        if (dateMatch !== null) environment.current_date = dateMatch[1]
+        if (timezoneMatch !== null) environment.timezone = timezoneMatch[1]
+        if (filesystemMatch !== null) environment.filesystem = filesystemMatch[0]
+        if (cwdMatch !== null || shellMatch !== null || dateMatch !== null || filesystemMatch !== null) sawSnapshot = true
+        continue
+      }
+      if (text.startsWith('# AGENTS.md instructions')) {
+        if (text.includes(AGENTS_REMOVAL_NOTICE)) {
+          agents = undefined
+        } else if (text.includes(AGENTS_REPLACEMENT_NOTICE)) {
+          const noticeIndex = text.indexOf(AGENTS_REPLACEMENT_NOTICE)
+          const afterNotice = text.slice(noticeIndex + AGENTS_REPLACEMENT_NOTICE.length)
+          const innerStart = afterNotice.indexOf('\n\n')
+          const innerEnd = afterNotice.lastIndexOf('\n</INSTRUCTIONS>')
+          if (innerStart !== -1 && innerEnd !== -1 && innerEnd > innerStart) {
+            const inner = afterNotice.slice(innerStart + 2, innerEnd)
+            const headerEnd = text.indexOf('\n\n')
+            const header = headerEnd === -1 ? '# AGENTS.md instructions' : text.slice(0, headerEnd)
+            agents = `${header}\n\n<INSTRUCTIONS>\n${inner}\n</INSTRUCTIONS>`
+          }
+        } else {
+          agents = text
+        }
+        sawSnapshot = true
+      } else if (text.includes('<INSTRUCTIONS>')) {
+        agents = text
+        sawSnapshot = true
+      }
+    }
+  }
+  if (!sawSnapshot) return undefined
+  const hasEnvironment = typeof environment.cwd === 'string'
+    && typeof environment.shell === 'string'
+    && typeof environment.current_date === 'string'
+    && typeof environment.timezone === 'string'
+    && typeof environment.filesystem === 'string'
+  if (!hasEnvironment) return undefined
+  return {
+    cwd: xmlUnescape(environment.cwd),
+    agents,
+    environment,
+  }
+}
+
 function contextFingerprint(cwd, policy) {
   return JSON.stringify(contextSnapshot(cwd, policy))
 }
@@ -503,10 +580,22 @@ export function registerContext(ctx, state = {
       const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
       const fingerprint = contextFingerprint(cwd, policy)
       if (sessionHasCodexContext(payload.agent)) {
-        // Resumed session already carries Codex context; remember its current
-        // fingerprint without duplicating the initial message.
-        state.fingerprints?.set(agentKey, fingerprint)
-        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
+        // Resumed session already carries Codex context; restore the effective
+        // snapshot from the durable transcript instead of forgetting it, so
+        // subsequent world-state changes still produce a Codex diff.
+        let previous
+        try {
+          previous = snapshotFromSessionEvents(payload.agent?.session?.snapshotEvents?.() ?? [])
+        } catch {
+          previous = undefined
+        }
+        if (previous !== undefined) {
+          state.fingerprints?.set(agentKey, JSON.stringify(previous))
+          state.snapshots?.set(agentKey, previous)
+        } else {
+          state.fingerprints?.set(agentKey, fingerprint)
+          state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
+        }
       } else {
         messages = [makeCodexContextMessage(cwd, policy), ...messages]
         state.fingerprints?.set(agentKey, fingerprint)

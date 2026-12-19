@@ -430,3 +430,46 @@ test('goal round prompts reframe as Codex continuation and budget_limit steering
   assert.match(steered[0].content[0].text, /^<codex_internal_context source="goal">/)
   clearGoalTokenBudget('goal-ctx-1')
 })
+
+test('a resumed process reconstructs the world-state snapshot from durable context messages', async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { registerContext, buildAgentsInstructions, buildEnvironmentContext, environmentContextParts } = await import('../src/context.js')
+  const { resolvePolicy } = await import('../src/policy.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-resume-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    await writeFile(join(dir, 'AGENTS.md'), 'OLD-AGENTS', 'utf8')
+    const policy = resolvePolicy({}, undefined, dir)
+    const initial = [
+      { type: 'text', text: buildAgentsInstructions(dir) },
+      { type: 'text', text: buildEnvironmentContext(dir, environmentContextParts(dir, policy)) },
+    ]
+    const events = [
+      { type: 'user/message', data: { source: { kind: 'codex-context' }, role: 'user', content: initial } },
+      { type: 'user/message', data: { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'earlier' }] } },
+    ]
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    registerContext(ctx, state)
+    const agent = { id: 'a1', session: { snapshotEvents: () => events } }
+    const userMessage = (text) => ({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+    const first = await listeners[0]({ agent, messages: [], signal: undefined }, async () => ({ kind: 'enter', messages: [userMessage('resume turn')] }))
+    assert.equal(first.messages.length, 1)
+    assert.equal(state.snapshots.get('a1').agents.includes('OLD-AGENTS'), true)
+    await writeFile(join(dir, 'AGENTS.md'), 'NEW-AGENTS', 'utf8')
+    const second = await listeners[0]({ agent, messages: [], signal: undefined }, async () => ({ kind: 'enter', messages: [userMessage('next turn')] }))
+    const update = second.messages.find((message) => message?.source?.kind === 'codex-context')
+    assert.ok(update)
+    assert.match(update.content[0].text, /replace all previously provided AGENTS\.md instructions/)
+    assert.match(update.content[0].text, /NEW-AGENTS/)
+    assert.equal(state.snapshots.get('a1').agents.includes('NEW-AGENTS'), true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
