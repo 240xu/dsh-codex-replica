@@ -111,8 +111,9 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      app-server grant protocol), so emitting them by default would break
      default gpt-5.5 parity; documented as upstream-gated / host-protocol work
      rather than default-on bundle behavior.
-8. [ ] **Final verification and documentation** — full tests, strict diff/parity,
-   provenance, docs truth pass.
+8. [x] **Final verification and documentation** — full tests (186/186), strict
+   diff/parity (exit 0), provenance (20/20), and docs truth pass completed;
+   pushed to `main`.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
