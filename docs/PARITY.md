@@ -630,7 +630,7 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
    namespaces, leaving only model/provider name and environment-dependent
    skills roots as expected differences.
 8. **Web profile state**: the bundle is installed and both
-   `include:preset-codex` and `include:codex-replica-provider` are active
+   `include:preset-codex` and `include:codex-replica-bridge` are active
    (`plugin_manager` confirms both active). The Web UI preset picker was
    clicked in an authenticated browser: **Codex Replica** appears in the
    preset menu and the model picker's **Codex Replica (WorkBuddy)** group lists
@@ -683,4 +683,4 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
 - `scripts/sdk-drive.js` — dependency-free SDK JSON-RPC client (default provider
   `codex-replica`, cwd from `CODEX_SDK_CWD` or process cwd)
 - `scripts/parity-check.py` — session request parity summary (`--strict`)
-- `tests/*.test.js` — unit tests (`npm test`, 198 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 207 passing)

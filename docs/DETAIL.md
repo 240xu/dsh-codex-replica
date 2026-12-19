@@ -20,6 +20,10 @@ current parity status and transport projections.
   deferred-tool activation), while `src/provider.js` is the legacy
   Chat Completions forwarding adapter.
 - `src/hooks.js` bridges `hooks.json` command hooks onto DSH interception seams.
+- `src/subscription-auth.js` resolves the shared WSL043 subscription account
+  vault and proxy; `src/provider-entry.js` + `src/bridge-config.js` +
+  `src/bridge-settings.js` implement the provider binding table and its
+  settings API; `client.js` renders the **Codex Replica** settings section.
 - Evidence captures and provenance live in `docs/evidence/` and
   `assets/gpt-5.5/provenance.json`; `scripts/` holds sync, recorder, diff and
   parity-check utilities.

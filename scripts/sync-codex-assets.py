@@ -245,44 +245,47 @@ def main() -> int:
                 name: '@local/dsh-codex-replica/compaction'
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
-    - id: codex-replica-provider
+    - id: codex-replica-bridge
       name: '@local/dsh-codex-replica/provider'
       config:
-        provider: codex-replica
-        upstreamProvider: wbcn
-        displayName: Codex Replica
-        transport: responses
-        baseURL: https://workbuddy.sepic.space/v1
-        apiKeyEnv: WBCN_API_KEY
-        freeformApplyPatch: true
-        namespaces: true
-        toolSearch: true
-        toolSearchCall: true
-        toolSearchOutput: true
-        goalObjectiveContext: true
-        hostedWebSearch: true
-        toolsContext: true
-        skillsInstructions: true
-        deferTools: true
-    - id: codex-replica-subscription-provider
-      name: '@local/dsh-codex-replica/provider'
+        bindings:
+          - provider: codex-replica
+            upstreamProvider: wbcn
+            displayName: Codex Replica
+            transport: responses
+            auth: api-key
+            baseURL: https://workbuddy.sepic.space/v1
+            apiKeyEnv: WBCN_API_KEY
+            freeformApplyPatch: true
+            namespaces: true
+            toolSearch: true
+            toolSearchCall: true
+            toolSearchOutput: true
+            goalObjectiveContext: true
+            hostedWebSearch: true
+            toolsContext: true
+            skillsInstructions: true
+            deferTools: true
+          - provider: codex-replica-subscription
+            upstreamProvider: openai-codex
+            displayName: Codex Replica (ChatGPT Subscription)
+            transport: responses
+            auth: subscription
+            baseURL: https://chatgpt.com/backend-api
+            freeformApplyPatch: true
+            namespaces: true
+            toolSearch: true
+            toolSearchCall: true
+            toolSearchOutput: true
+            goalObjectiveContext: true
+            hostedWebSearch: true
+            toolsContext: true
+            skillsInstructions: true
+            deferTools: true
+    - id: codex-replica-ui
+      name: '@local/dsh-codex-replica'
       config:
-        provider: codex-replica-subscription
-        upstreamProvider: openai-codex
-        displayName: Codex Replica (ChatGPT Subscription)
-        transport: responses
-        auth: subscription
-        baseURL: https://chatgpt.com/backend-api
-        freeformApplyPatch: true
-        namespaces: true
-        toolSearch: true
-        toolSearchCall: true
-        toolSearchOutput: true
-        goalObjectiveContext: true
-        hostedWebSearch: true
-        toolsContext: true
-        skillsInstructions: true
-        deferTools: true
+        uiOnly: true
 """
     (ROOT / "cordis.patch.yml").write_text(patch, encoding="utf-8")
     print(f"wrote {assets / 'instructions.md'} ({len(prompt)} chars)")

@@ -44,15 +44,34 @@ zstd/gzip/br/deflate decoding, so no external proxy-agent dependency is required
 
 1. Keep `dsh-codex-subscription` installed and signed in via **Settings → Codex
    subscription** (the same login UI used by the WSL043 plugin).
-2. In a `codex` preset session, switch the model selector from **ChatGPT
+2. Open **Settings → Codex Replica** to manage the provider binding table:
+   source provider (for example `openai-codex` or `wbcn`), bridge route id,
+   display name, auth mode (`subscription` or `api-key`), base URL / API-key
+   credential reference, and Codex shaping toggles. Saving writes the bridge
+   row's config through DSH's `configEditor` and reloads the bridge plugin.
+3. In a `codex` preset session, switch the model selector from **ChatGPT
    subscription / `openai-codex`** to **Codex Replica (ChatGPT Subscription)**
    (`codex-replica-subscription`). The model list is mirrored from the
    subscription model catalog (for example `gpt-6.3-astra`).
-3. The Codex tool set continues to come from the preset; requests now pass
+4. The Codex tool set continues to come from the preset; requests now pass
    through our transport and headers.
 
 Changing the provider is enough — the session keeps using the same `codex`
-agent preset.
+agent preset. The settings API is `GET/POST /api/codex-replica/bridge`; it
+rejects provider id `openai-codex` as a bridge target (that id belongs to the
+installed WSL043 adapter), and the UI reports read-only profiles without a
+writable config editor.
+
+## Binding table
+
+The bundle patch now mounts one `codex-replica-bridge` host row with a
+`bindings` array. Each enabled binding registers one DSH LLM adapter with its
+own provider id; disabled bindings stay in config without registering an
+adapter. A legacy single-provider config (`provider`/`upstreamProvider`) still
+normalizes to a one-binding table. The settings section is served by the
+host-level `codex-replica-ui` carrier row (same package manifest, `uiOnly`),
+which exposes the package's `./client` bundle to DSH's client module graph
+without registering preset tools at host scope.
 
 ## Verification
 

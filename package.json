@@ -12,7 +12,8 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./package.json": "./package.json",
-    "./compaction": "./src/compaction-entry.js"
+    "./compaction": "./src/compaction-entry.js",
+    "./client": "./client.js"
   },
   "files": [
     "index.js",
@@ -25,7 +26,8 @@
     "README.md",
     "icon.svg",
     "scripts",
-    "captures"
+    "captures",
+    "client.js"
   ],
   "scripts": {
     "test": "node --test tests/*.test.js",
@@ -38,6 +40,14 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   },
   "icon": "./icon.svg"

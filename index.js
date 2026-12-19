@@ -24,6 +24,9 @@ export function resetAgentState(state, agentId) {
 }
 
 export function apply(ctx, config = {}) {
+  // Host-level carrier row for the bundle's client settings page; it shares
+  // the package manifest (and therefore dsh.client) without registering tools.
+  if (config?.uiOnly === true) return
   const state = {
     startInjected: new Set(),
     modes: new Map(),
