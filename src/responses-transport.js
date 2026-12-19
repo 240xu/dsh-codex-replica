@@ -440,7 +440,7 @@ function decodeAudioSentinel(text) {
   return undefined
 }
 
-function convertUserContent(content, resolveImage) {
+function convertUserContent(content, resolveImage, resolveImagePath = undefined) {
   if (typeof content === 'string') {
     return [{ type: 'input_text', text: content }]
   }
@@ -460,9 +460,10 @@ function convertUserContent(content, resolveImage) {
       if (resolved !== undefined) {
         imageNumber += 1
         // Codex wraps user-supplied local images in a labelled open/close
-        // tag pair; the stored attachment only retains the display name, so
-        // the path attribute uses that name.
-        const label = block.attachment?.name || `image-${imageNumber}`
+        // tag pair. DSH does not retain the original client path; prefer the
+        // resolvable host attachment path over the display name so the model
+        // does not receive a nonexistent path.
+        const label = resolveImagePath?.(block.attachment) || block.attachment?.name || `image-${imageNumber}`
         out.push({ type: 'input_text', text: `<image name=[Image #${imageNumber}] path="${label}">` })
         out.push({ type: 'input_image', image_url: resolved, detail: 'original' })
         out.push({ type: 'input_text', text: '</image>' })
@@ -549,7 +550,7 @@ function convertToolSchema(tool, config) {
  * Build a Codex-shaped Responses request body from DSH GenerateOptions.
  * Exported for unit tests.
  */
-export function buildResponsesRequest(options, config = {}, resolveImage = undefined) {
+export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined) {
   const input = []
   const leadingSystem = []
   let sawRealUserItem = false
@@ -745,7 +746,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
       const rewritten = codexCompactionText(message, options.purpose)
       const content = rewritten === textOfContent(message.content)
-        ? convertUserContent(message.content, resolveImage)
+        ? convertUserContent(message.content, resolveImage, resolveImagePath)
         : [{ type: 'input_text', text: rewritten }]
       if (content.length > 0) {
         const item = {
@@ -1455,6 +1456,14 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (attachments === undefined || attachment?.attachmentId === undefined) return undefined
     return imageCache.get(attachment.attachmentId)
   }
+  const resolveImagePath = (attachment) => {
+    if (attachments === undefined || attachment?.attachmentId === undefined) return undefined
+    try {
+      return typeof attachments.imageHostPath === 'function' ? attachments.imageHostPath(attachment) : undefined
+    } catch {
+      return undefined
+    }
+  }
   if (attachments !== undefined) {
     const refs = []
     for (const message of filteredOptions.messages ?? []) {
@@ -1497,6 +1506,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       __policy: policy,
     },
     resolveImage,
+    resolveImagePath,
   )
   recordBody(config.captureFile, body, 'responses', options.purpose)
   if (options.signal?.aborted) {

@@ -5,6 +5,7 @@ import {
   getGoalTokenBudget,
   goalTimeUsedSeconds,
   goalTokensUsed,
+  goalTokensUsedCached,
   goalTokensUsedIncludingPersisted,
   isGoalBudgetLimited,
   markGoalBudgetLimited,
@@ -145,5 +146,6 @@ test('goalTokensUsedIncludingPersisted reads non-live descendants from sessionQu
     },
   }
   assert.equal(await goalTokensUsedIncludingPersisted(agent, ctx), 10)
+  assert.equal(goalTokensUsedCached(agent, ctx, 'g-persist'), 10)
   assert.equal(await goalTokensUsedIncludingPersisted(agent, { get() { return undefined } }), 0)
 })

@@ -1525,3 +1525,18 @@ test('response.completed output provides reasoning replayState when no output_it
     else process.env.WBCN_API_KEY = previousKey
   }
 })
+
+
+test('user image tag prefers the resolvable attachment host path over the display name', () => {
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', name: 'pic.png' } }],
+    }],
+  }, {}, (attachment) => `data:${attachment.mediaType};base64,AA==`, (attachment) => `/host/attachments/${attachment.attachmentId}`)
+  const content = body.input[0].content
+  assert.equal(content[0].text, '<image name=[Image #1] path="/host/attachments/att-1">')
+  assert.equal(content[1].image_url, 'data:image/png;base64,AA==')
+})

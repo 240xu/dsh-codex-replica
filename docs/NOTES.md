@@ -17,7 +17,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 183 tests passing at the time of this note.
+- `npm test` — 184 tests passing at the time of this note.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -78,11 +78,16 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 4. [x] **Collab audio** — `audio`/`local_audio` accepted; local files are read
    with Codex's format/size rules and tags; a private text sentinel is mapped by
    the Responses transport to `{type:"input_audio", audio_url}`.
-5. [ ] **Goal/context persistence caches** — incremental descendant token cache
-   for synchronous `goal/changed`, sidecar world-state snapshots for resumed
-   processes.
-6. [ ] **Image path tag** — use a resolvable normalized host path when the
-   original path is unavailable (exact original path remains host-limited).
+5. [ ] **Goal/context persistence caches**:
+   - [x] synchronous `goal/changed` uses `goalTokensUsedCached`, a per-goal cache
+     of the last persisted descendant token contribution computed by async
+     `goalTokensUsedIncludingPersisted` reads;
+   - [ ] sidecar world-state snapshots for resumed processes (in-memory
+     snapshots still reset on a new process).
+6. [x] **Image path tag** — `buildResponsesRequest` accepts a host-path resolver
+   and the Responses adapter passes `attachments.imageHostPath(ref)`; the tag
+   prefers the resolvable read-only path, falling back to the display name. The
+   original client absolute path remains a host-only difference.
 7. [ ] **Remaining Codex loop features** — token-budget reminders, tool-output
    pruning, skills/apps/plugins world-state instructions, request_permissions.
 8. [ ] **Final verification and documentation** — full tests, strict diff/parity,

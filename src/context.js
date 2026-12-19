@@ -11,7 +11,7 @@ import { basename, dirname, join, relative } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { collaborationModeMessage, resolveMode, reviewRequestMessage } from './modes.js'
-import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
+import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
 
@@ -661,7 +661,7 @@ export function registerContext(ctx, state = {
     state.goalObjectives.set(key, goal.objective)
     if (goal.phase !== undefined && goal.phase !== 'active') return
     if (previousObjective === goal.objective) return
-    const tokensUsed = goalTokensUsed(agent, ctx)
+    const tokensUsed = goalTokensUsedCached(agent, ctx, goal.id)
     const tokenBudget = getGoalTokenBudget(agent, goal.id)
     const text = goalObjectiveUpdatedText(goal.objective, tokensUsed, tokenBudget)
     try {

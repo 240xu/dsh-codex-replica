@@ -224,6 +224,48 @@ function goalActiveTimeIntervals(events) {
   return intervals
 }
 
+const persistedGoalTokenCache = new Map()
+
+function goalCacheKey(agent, goalId) {
+  const rootId = String(agent?.session?.id ?? agent?.id ?? '')
+  if (rootId.length === 0) return undefined
+  return `${rootId}:${goalId === undefined ? '' : String(goalId)}`
+}
+
+function currentGoalIdForCache(agent, ctx) {
+  try {
+    const id = ctx?.get?.('goals')?.get?.(agent)?.id
+    if (id !== undefined) return id
+  } catch {
+    // Fall back to the durable goal/change events.
+  }
+  let id
+  for (const event of sessionEvents(agent)) {
+    if (event?.type !== 'goal/change') continue
+    const operation = event.data?.operation
+    const candidate = event.data?.goal?.id ?? event.data?.ref?.id ?? event.data?.id
+    if (operation === 'clear') {
+      id = undefined
+      continue
+    }
+    if (candidate !== undefined) id = candidate
+  }
+  return id
+}
+
+/**
+ * Synchronous goal token count that includes the last computed persisted
+ * descendant contribution for the current goal. Used by the synchronous
+ * goal/changed steering path, which cannot await sessionQuery.
+ */
+export function goalTokensUsedCached(agent, ctx, goalId = undefined) {
+  const live = goalTokensUsed(agent, ctx)
+  const id = goalId ?? currentGoalIdForCache(agent, ctx)
+  const key = goalCacheKey(agent, id)
+  const extra = key === undefined ? 0 : (persistedGoalTokenCache.get(key) ?? 0)
+  return live + extra
+}
+
 export function goalTokensUsed(agent, ctxOrOptions) {
   const events = sessionEvents(agent)
   let createIndex = -1
@@ -320,13 +362,18 @@ export async function goalTokensUsedIncludingPersisted(agent, ctx, signal) {
   if (query === undefined || typeof query.listSessions !== 'function' || typeof query.readSession !== 'function') {
     return liveTokens
   }
+  const cacheGoalId = currentGoalIdForCache(agent, ctx)
   let records
   try {
     records = await query.listSessions(signal)
   } catch {
     return liveTokens
   }
-  if (!Array.isArray(records) || records.length === 0) return liveTokens
+  if (!Array.isArray(records) || records.length === 0) {
+    const noDescendantKey = goalCacheKey(agent, cacheGoalId)
+    if (noDescendantKey !== undefined) persistedGoalTokenCache.set(noDescendantKey, 0)
+    return liveTokens
+  }
   const byId = new Map()
   for (const record of records) {
     const id = record?.header?.id
@@ -349,7 +396,11 @@ export async function goalTokensUsedIncludingPersisted(agent, ctx, signal) {
       depth += 1
     }
   }
-  if (descendantIds.length === 0) return liveTokens
+  if (descendantIds.length === 0) {
+    const noDescendantKey = goalCacheKey(agent, cacheGoalId)
+    if (noDescendantKey !== undefined) persistedGoalTokenCache.set(noDescendantKey, 0)
+    return liveTokens
+  }
   const persistedEvents = []
   for (const id of descendantIds) {
     try {
@@ -359,7 +410,10 @@ export async function goalTokensUsedIncludingPersisted(agent, ctx, signal) {
       // Best-effort: unreadable cold sessions do not block goal accounting.
     }
   }
-  return liveTokens + goalTokensUsed(agent, { descendants: persistedEvents })
+  const total = liveTokens + goalTokensUsed(agent, { descendants: persistedEvents })
+  const cacheKey = goalCacheKey(agent, cacheGoalId)
+  if (cacheKey !== undefined) persistedGoalTokenCache.set(cacheKey, Math.max(0, total - liveTokens))
+  return total
 }
 
 function activeDurationMs(events, view) {

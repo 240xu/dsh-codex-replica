@@ -239,6 +239,10 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
      vs `unicode_words` edge behavior on exotic Unicode punctuation is not
      exhaustively cross-verified. `tool_search_output` history expansion still
      uses the full tool table.
+   - User image tag paths now prefer DSH's resolvable `attachments.imageHostPath(ref)`
+     over the display name, so the prompt no longer points at a nonexistent
+     filename; the original client absolute path is still not retained by DSH's
+     attachment reference and remains a host-level difference.
    - `request_user_input` passes `wait: { callId }` so DSH can mark continued
      questions; it rejects non-root/delegated callers and maps cancellation to
      Codex's message, but DSH's UI question projection is the source of truth.
