@@ -860,3 +860,105 @@ test('async hook concurrency cap is per session rather than plugin-global', asyn
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('SubagentStart runs before spawn activation and injects context into the child pre-step', async () => {
+  const { registerTools } = await import('../src/tools.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-substart-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: { SubagentStart: [{ hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"child context"}}'` }] }] },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const tools = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+      tools: {
+        register(def) { tools.set(def.name, def); return () => {} },
+        getAll() { return [...tools.values()] },
+      },
+      get(name) {
+        if (name === 'subagents') {
+          return {
+            async startActivation(spec) {
+              return { childId: spec.childId, name: 'agent-1', result: new Promise(() => {}), async dispose() {} }
+            },
+          }
+        }
+        if (name === 'agents') return { get() {} }
+        return undefined
+      },
+      effect() {},
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerTools(ctx, {})
+    const parent = { id: 'parent', session: { id: 'root-session', header: { id: 'root-session' } } }
+    const result = JSON.parse(await tools.get('spawn_agent').execute({ message: 'work' }, { agent: parent, signal: undefined }))
+    const spawnedId = result.agent_id
+    assert.match(spawnedId, /^[0-9a-f-]{36}$/)
+    const child = { id: spawnedId, session: { id: spawnedId, header: { origin: 'subagent', parentSession: 'root-session' } }, inject() {}, steer() {} }
+    const payload = { agent: child, messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] }], signal: undefined }
+    const decision = await listeners.get('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: payload.messages }))
+    assert.equal(decision.kind, 'enter')
+    const context = decision.messages.find((message) => message.source?.kind === 'codex-hook')
+    assert.ok(context)
+    assert.match(context.content[0].text, /child context/)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('SubagentStop runs on serial turn-stopping and blocks child stop with a continuation prompt', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-substop-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: { SubagentStop: [{ hooks: [{ type: 'command', command: `printf '{"decision":"block","reason":"keep going"}'` }] }] },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const events = []
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+      get(name) {
+        if (name === 'sessions') return { get: (id) => (id === 'child-session' ? { header: { id: 'child-session', parentSession: 'root-session', origin: 'subagent' } } : undefined) }
+        return undefined
+      },
+      effect() {},
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const steered = []
+    const child = {
+      id: 'child-session',
+      session: {
+        id: 'child-session',
+        header: { origin: 'subagent', parentSession: 'root-session' },
+        append(type, data) { events.push({ type, data }) },
+        snapshotEvents: () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'partial' }] } } }],
+      },
+      inject() {},
+      steer(message) { steered.push(message) },
+    }
+    await listeners.get('agent/turn-stopping')({ agent: child, turn: 1, signal: undefined })
+    assert.equal(steered.length, 1)
+    assert.equal(steered[0].source.kind, 'codex-hook-prompt')
+    assert.equal(steered[0].content[0].text, 'keep going')
+    assert.equal(events.some((event) => event.type === 'hook/invoked' && event.data?.point === 'SubagentStop'), true)
+    // Local subagents are handled at turn-stopping; subagent/end must not re-run the hook.
+    await listeners.get('subagent/end')({ id: 'child-session', local: true, parentSessionId: 'root-session', stopReason: 'completed' })
+    assert.equal(steered.length, 1)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})

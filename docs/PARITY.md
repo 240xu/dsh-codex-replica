@@ -243,9 +243,14 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
      questions; it rejects non-root/delegated callers and maps cancellation to
      Codex's message, but DSH's UI question projection is the source of truth.
    - Hook limitations: DSH's `subagent/start`/`subagent/end` and compaction
-     `session/event` dispatches are observe-only, so SubagentStop/PreCompact/
-     PostCompact cannot block continuation; SessionStart `continue:false` or
-     `onFailure:block` now throws from the `agent/created` listener, rejecting
+     `session/event` dispatches are observe-only; PreCompact/PostCompact cannot
+     block continuation from those events. SubagentStart is now run before
+     `spawn_agent` activation (reserved childId, context/block consumed by the
+     child's first pre-step); SubagentStop runs on DSH's serial
+     `agent/turn-stopping` seam for local subagents and steers a continuation
+     when blocked (external/local=false subagents still fall back to
+     observe-only `subagent/end`). SessionStart `continue:false` or
+     `onFailure:block` throws from the `agent/created` listener, rejecting
      `AgentRegistry.register` and preventing agent creation (DSH serial
      creation dispatch, dsh-agent/lib/index.js:758); the pre-step start guard
      remains as a fallback if creation dispatch is bypassed. `write_stdin` completion
@@ -624,4 +629,4 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
 - `scripts/sdk-drive.js` — dependency-free SDK JSON-RPC client (default provider
   `codex-replica`, cwd from `CODEX_SDK_CWD` or process cwd)
 - `scripts/parity-check.py` — session request parity summary (`--strict`)
-- `tests/*.test.js` — unit tests (`npm test`, 172 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 174 passing)

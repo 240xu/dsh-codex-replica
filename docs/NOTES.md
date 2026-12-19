@@ -17,7 +17,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 172 tests passing at the time of this note.
+- `npm test` — 174 tests passing at the time of this note.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -48,12 +48,13 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Ordered implementation plan (bundle-only)
 
-1. [ ] **SubagentStart/SubagentStop hooks** — implement real blocking/injection:
-   - run `SubagentStart` in `spawn_agent` before activation starts (reserve
-     `childId`, run hook, block or inject context);
-   - run `SubagentStop` from serial `agent/turn-stopping` for subagent sessions
-     instead of observe-only `subagent/end`, steering a continuation on block;
-   - add regression tests.
+1. [x] **SubagentStart/SubagentStop hooks** — implemented bundle-only:
+   - `spawn_agent` reserves a `childId`, runs `SubagentStart` before activation,
+     and queues hook context / stop decision for the child's first pre-step;
+   - local `SubagentStop` runs on serial `agent/turn-stopping` and steers a
+     `<hook_prompt>` continuation when blocked (external subagents still use
+     observe-only `subagent/end`);
+   - regression tests added for both paths; hooks suite 25/25 passing.
 2. [ ] **PreCompact/PostCompact + compaction selection/carryover** — wrap the
    live compaction service via `ctx.inject(['compaction'])` (no DSH edits) to
    run hooks before/after and provide Codex-compatible selection/carryover.

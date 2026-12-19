@@ -42,6 +42,8 @@ const asyncHookRunningByKey = new Map()
 const asyncHookQueue = []
 let hookRuntimeDisposed = false
 const pendingAsyncHookResults = new Map()
+const subagentStartContexts = new Map()
+const subagentStartBlocked = new Map()
 
 function queueAsyncHookResult(threadId, parsed) {
   if (threadId === undefined || threadId === null) return
@@ -998,6 +1000,56 @@ function resultText(result) {
 }
 
 /**
+ * Run Codex's SubagentStart hook before a child activation starts. The child's
+ * pre-step consumes the queued context or stop decision without a synthetic
+ * wake message.
+ */
+export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signal, options = {}) {
+  const model = options.model ?? 'gpt-5.5'
+  const config = loadHooksConfig(cwd, { trustProject: options.trustProject === true })
+  let rootId = String(parentAgent?.session?.id ?? parentAgent?.id ?? '')
+  const seen = new Set()
+  while (rootId.length > 0 && !seen.has(rootId)) {
+    seen.add(rootId)
+    let session
+    try {
+      session = ctx?.get?.('sessions')?.get?.(rootId)
+    } catch {
+      session = undefined
+    }
+    const parent = session?.header?.parentSession ?? session?.parentSession
+    if (parent === undefined || parent === null || String(parent).length === 0) break
+    rootId = String(parent)
+  }
+  const payload = {
+    ...hookBase(parentAgent, 'SubagentStart', model, cwd, currentTurnNumber(parentAgent)),
+    session_id: rootId,
+    agent_id: String(childId),
+    agent_type: 'default',
+    transcript_path: null,
+  }
+  const outcome = await runHookEvent(config, 'SubagentStart', payload, {
+    cwd,
+    signal,
+    matcherInput: 'default',
+    hookOutputDir: options.hookOutputDir,
+    session: parentAgent?.session,
+  })
+  const key = String(childId)
+  if (outcome.stop || outcome.decision === 'deny') {
+    subagentStartBlocked.set(key, outcome.reason ?? 'Subagent start stopped by hook')
+    return { outcome, context: undefined }
+  }
+  const context = hookContextMessage(outcome.additionalContexts)
+  if (context !== undefined) {
+    const existing = subagentStartContexts.get(key) ?? []
+    existing.push(context)
+    subagentStartContexts.set(key, existing)
+  }
+  return { outcome, context }
+}
+
+/**
  * Register Codex hook handlers on DSH's interception seams.
  * @param {any} ctx plugin context
  * @param {{model?: string}} options
@@ -1159,6 +1211,8 @@ export function registerHooks(ctx, options = {}) {
     stopContinuations.delete(stateKey)
     startBlocked.delete(stateKey)
     pendingAsyncHookResults.delete(stateKey)
+    subagentStartContexts.delete(stateKey)
+    subagentStartBlocked.delete(stateKey)
     const cleanupSpill = () => {
       try {
         rmSync(join(hookOutputRoot(options), safeThreadComponent(sessionId)), { recursive: true, force: true })
@@ -1191,32 +1245,12 @@ export function registerHooks(ctx, options = {}) {
     }
   })
 
-  // SubagentStart/SubagentStop mirror Codex's ThreadSpawn lifecycle events.
-  ctx.on('subagent/start', async (info) => {
-    const agents = ctx.get?.('agents')
-    const agent = agents?.get?.(info.id)
-    const parentAgent = agents?.get?.(info.parentSessionId)
-    const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
-    const config = configFor(cwd)
-    const payload = {
-      ...hookBase(agent, 'SubagentStart', model, cwd, currentTurnNumber(parentAgent) ?? currentTurnNumber(agent)),
-      session_id: rootSessionId(info.parentSessionId),
-      agent_id: String(info.id),
-      agent_type: 'default',
-      transcript_path: null,
-    }
-    const outcome = await runHookEvent(config, 'SubagentStart', payload, {
-      cwd,
-      matcherInput: 'default',
-      hookOutputDir: options.hookOutputDir,
-      session: agent?.session,
-    })
-    if (outcome.stop || outcome.decision === 'deny') return
-    const context = hookContextMessage(outcome.additionalContexts)
-    if (context !== undefined) agent?.inject?.(context)
-  })
-
+  // SubagentStart runs before spawn_agent activation via runSubagentStartHook;
+  // SubagentStop runs on the serial agent/turn-stopping seam below. The DSH
+  // lifecycle events are fire-and-forget, so external subagents fall back to
+  // the old subagent/end handler only.
   ctx.on('subagent/end', async (info) => {
+    if (info?.local !== false) return
     const agents = ctx.get?.('agents')
     const agent = agents?.get?.(info.id)
     const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
@@ -1242,14 +1276,25 @@ export function registerHooks(ctx, options = {}) {
 
   const withPendingAsyncHooks = (payload, decision) => {
     if (decision.kind !== 'enter') return decision
-    const pending = drainAsyncHookResults(agentStateKey(payload.agent))
+    const stateKey = agentStateKey(payload.agent)
+    const startContexts = subagentStartContexts.get(stateKey)
+    if (startContexts !== undefined) subagentStartContexts.delete(stateKey)
+    const pending = [...(startContexts ?? []).map((message) => contentText(message.content)), ...drainAsyncHookResults(stateKey)]
+      .filter((text) => typeof text === 'string' && text.length > 0)
     if (pending.length === 0) return decision
     const context = hookContextMessage(pending)
     return context === undefined ? decision : { ...decision, messages: [...decision.messages, context] }
   }
 
   ctx.on('agent/pre-step', async (payload, next) => {
-    const blockedKey = agentStateKey(payload.agent)
+    const stateKeyForStart = agentStateKey(payload.agent)
+    const subagentStartReason = subagentStartBlocked.get(stateKeyForStart)
+    if (subagentStartReason !== undefined) {
+      subagentStartBlocked.delete(stateKeyForStart)
+      subagentStartContexts.delete(stateKeyForStart)
+      return { kind: 'reject', reason: subagentStartReason }
+    }
+    const blockedKey = stateKeyForStart
     if (startBlocked.has(blockedKey)) {
       const reason = startBlocked.get(blockedKey)
       startBlocked.delete(blockedKey)
@@ -1394,16 +1439,31 @@ export function registerHooks(ctx, options = {}) {
     const cwd = await ensureCwd(agent, signal)
     const config = configFor(cwd)
     const stateKey = agentStateKey(agent)
-    const hookPayload = {
-      ...hookBase(agent, 'Stop', model, cwd, turn),
-      stop_hook_active: stopHookActive.get(stateKey) === true,
-      last_assistant_message: lastAssistantText(agent),
-      ...(hooksOptedIntoWorkspaceRoots(config, 'Stop') ? { workspace_roots: [cwd] } : {}),
-    }
-    const outcome = await runHookEvent(config, 'Stop', hookPayload, {
+    const isSubagent = isSubagentSessionHeader(agent?.session?.header)
+    const event = isSubagent ? 'SubagentStop' : 'Stop'
+    const hookPayload = isSubagent
+      ? {
+          ...hookBase(agent, 'SubagentStop', model, cwd, turn),
+          session_id: rootSessionId(agent?.session?.id),
+          agent_id: String(agent?.session?.id ?? agent?.id ?? ''),
+          agent_type: 'default',
+          agent_transcript_path: null,
+          stop_hook_active: stopHookActive.get(stateKey) === true,
+          last_assistant_message: lastAssistantText(agent),
+          transcript_path: null,
+          ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', 'default') ? { workspace_roots: [cwd] } : {}),
+        }
+      : {
+          ...hookBase(agent, 'Stop', model, cwd, turn),
+          stop_hook_active: stopHookActive.get(stateKey) === true,
+          last_assistant_message: lastAssistantText(agent),
+          ...(hooksOptedIntoWorkspaceRoots(config, 'Stop') ? { workspace_roots: [cwd] } : {}),
+        }
+    const outcome = await runHookEvent(config, event, hookPayload, {
       cwd,
       signal,
       hookOutputDir: options.hookOutputDir,
+      matcherInput: isSubagent ? 'default' : undefined,
       session: agent?.session,
     })
     if (outcome.stop) {

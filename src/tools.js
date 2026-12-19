@@ -8,7 +8,7 @@
 import { readFile, stat } from 'node:fs/promises'
 import { basename, extname, resolve } from 'node:path'
 import { ExecSessionManager } from './exec-sessions.js'
-import { consumeHookInputRewrite } from './hooks.js'
+import { consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
 import { searchDeferredTools } from './tool-search.js'
 import { applyCodexPatch } from './apply-patch.js'
 import { readFileSync } from 'node:fs'
@@ -620,10 +620,17 @@ export function registerTools(ctx, config = {}) {
         const manager = subagents()
         if (manager === undefined) throw new Error('spawn_agent requires the subagents service')
         if (exec.agent === undefined) throw new Error('spawn_agent requires a calling agent')
+        const spawnCwd = await resolveCwd(ctx, exec)
         const content = await collabInputContent(ctx, args, 'spawn_agent', {
-          cwd: await resolveCwd(ctx, exec),
+          cwd: spawnCwd,
         })
         if (content.length === 0) throw new Error('spawn_agent requires a non-empty message')
+        const reservedChildId = randomUUID()
+        await runSubagentStartHook(ctx, exec.agent, reservedChildId, spawnCwd, exec.signal, {
+          model: config.hookModel ?? 'gpt-5.5',
+          trustProject: config.hooksTrustProject === true,
+          hookOutputDir: config.hookOutputDir,
+        })
         const text = content
           .filter((part) => part.type === 'text')
           .map((part) => part.text)
@@ -637,6 +644,7 @@ export function registerTools(ctx, config = {}) {
         }
         const activation = await manager.startActivation({
           provider,
+          childId: reservedChildId,
           label: labelText.slice(0, 80),
           prompt: content,
           parent: exec.agent,
