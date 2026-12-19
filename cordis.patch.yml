@@ -207,3 +207,22 @@
         toolsContext: true
         skillsInstructions: true
         deferTools: true
+    - id: codex-replica-subscription-provider
+      name: '@local/dsh-codex-replica/provider'
+      config:
+        provider: codex-replica-subscription
+        upstreamProvider: openai-codex
+        displayName: Codex Replica (ChatGPT Subscription)
+        transport: responses
+        auth: subscription
+        baseURL: https://chatgpt.com/backend-api
+        freeformApplyPatch: true
+        namespaces: true
+        toolSearch: true
+        toolSearchCall: true
+        toolSearchOutput: true
+        goalObjectiveContext: true
+        hostedWebSearch: true
+        toolsContext: true
+        skillsInstructions: true
+        deferTools: true

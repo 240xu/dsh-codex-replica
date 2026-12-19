@@ -131,3 +131,27 @@ test('codex-monitor treats codex-replica canonical sessions as awaiting transpor
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('codex-monitor accepts the codex-replica-subscription transport route as custom', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-monitor-'))
+  try {
+    const instructions = await readFile(join(root, 'assets/gpt-5.5/instructions.md'), 'utf8')
+    const sessionPath = join(dir, 'session.jsonl')
+    const events = [
+      { type: 'session', id: 'session-monitor-subscription', agentPreset: 'codex', cwd: '/tmp/work' },
+      { type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: instructions }] } } },
+      { type: 'user/message', data: { source: { kind: 'codex-context' }, role: 'user', content: [{ type: 'text', text: '<environment_context><cwd>/tmp/work</cwd></environment_context>' }] } },
+      { type: 'user/message', data: { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'go' }] } },
+      { type: 'request/header', data: { header: { config: { provider: 'codex-replica-subscription', model: 'gpt-6.3-astra' }, tools: ['apply_patch', 'close_agent', 'create_goal', 'exec_command', 'get_goal', 'list_agent_models', 'request_user_input', 'resume_agent', 'send_input', 'spawn_agent', 'tool_search', 'update_goal', 'view_image', 'wait_agent', 'web_search', 'write_stdin'].map((name) => ({ name })) } } },
+    ]
+    await writeFile(sessionPath, `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8')
+    const result = runPython('codex-monitor.py', ['--session', sessionPath, '--json', '--strict'])
+    assert.equal(result.status, 0)
+    const report = JSON.parse(result.output)
+    assert.equal(report.sessions[0].status, 'degraded')
+    assert.ok(report.summary.warningCodes.includes('transport-capture'))
+    assert.ok(!report.summary.failingCodes.includes('provider-route'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

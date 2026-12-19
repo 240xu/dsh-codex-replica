@@ -22,7 +22,9 @@ log-scan selection.
   present.
 - **Message sources**: rejects DSH host injections (`runtime-context`,
   repeat-tool reminders, timeline/subagent-identity context) leaking into user
-  messages.
+  messages. When the selected provider is a `codex-replica` transport route,
+  session-log host sources are a warn because `filterCodexMessages` removes
+  them before dispatch; exact confirmation still needs a transport capture.
 - **Codex tool catalog/layout**: checks the 16-tool catalog names and, when the
   provider is not `codex-replica`, checks the top-level golden 7-tool layout in
   order, deferred namespace tools not exposed upfront, `apply_patch` custom

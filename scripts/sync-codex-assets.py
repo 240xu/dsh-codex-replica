@@ -241,6 +241,8 @@ def main() -> int:
             config:
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
+              - id: codex-compaction
+                name: '@local/dsh-codex-replica/compaction'
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
     - id: codex-replica-provider
@@ -248,11 +250,35 @@ def main() -> int:
       config:
         provider: codex-replica
         upstreamProvider: wbcn
-        displayName: Codex Replica (WorkBuddy)
+        displayName: Codex Replica
         transport: responses
         baseURL: https://workbuddy.sepic.space/v1
         apiKeyEnv: WBCN_API_KEY
-        freeformApplyPatch: false
+        freeformApplyPatch: true
+        namespaces: true
+        toolSearch: true
+        toolSearchCall: true
+        toolSearchOutput: true
+        goalObjectiveContext: true
+        hostedWebSearch: true
+        toolsContext: true
+        skillsInstructions: true
+        deferTools: true
+    - id: codex-replica-subscription-provider
+      name: '@local/dsh-codex-replica/provider'
+      config:
+        provider: codex-replica-subscription
+        upstreamProvider: openai-codex
+        displayName: Codex Replica (ChatGPT Subscription)
+        transport: responses
+        auth: subscription
+        baseURL: https://chatgpt.com/backend-api
+        freeformApplyPatch: true
+        namespaces: true
+        toolSearch: true
+        toolSearchCall: true
+        toolSearchOutput: true
+        goalObjectiveContext: true
         hostedWebSearch: true
         toolsContext: true
         skillsInstructions: true

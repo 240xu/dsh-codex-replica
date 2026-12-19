@@ -19,6 +19,7 @@ import { permissionTextFor, resolvePolicy } from './policy.js'
 import { reviewRubricText } from './modes.js'
 import { getCompactionCarryover } from './compaction-state.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
+import { proxyFetch, resolveSubscriptionAuth, resolveSubscriptionProxy, subscriptionEndpoint, subscriptionHeaders } from './subscription-auth.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
 // loadable (HMR can re-import this file before exec-sessions is evicted).
@@ -1438,14 +1439,25 @@ function webSearchText(item) {
  * StreamChunks.
  */
 export async function* streamResponses(ctx, options, config = {}) {
-  const baseURL = String(config.baseURL || 'https://workbuddy.sepic.space/v1').replace(/\/+$/, '')
+  const subscription = config.auth === 'subscription'
+  const baseURL = String(config.baseURL || (subscription ? 'https://chatgpt.com/backend-api' : 'https://workbuddy.sepic.space/v1')).replace(/\/+$/, '')
   const apiKeyEnv = config.apiKeyEnv || 'WBCN_API_KEY'
   let apiKey
-  try {
-    apiKey = await resolveApiKey(ctx, apiKeyEnv)
-  } catch (error) {
-    yield failureChunk(error?.message ?? String(error), options.signal)
-    return
+  let subscriptionAuth
+  if (subscription) {
+    try {
+      subscriptionAuth = config.__subscriptionAuth ?? await resolveSubscriptionAuth(ctx, { ...config, __signal: options.signal })
+    } catch (error) {
+      yield failureChunk(error?.message ?? String(error), options.signal)
+      return
+    }
+  } else {
+    try {
+      apiKey = await resolveApiKey(ctx, apiKeyEnv)
+    } catch (error) {
+      yield failureChunk(error?.message ?? String(error), options.signal)
+      return
+    }
   }
   const filteredOptions = options.messages === undefined
     ? options
@@ -1541,16 +1553,35 @@ export async function* streamResponses(ctx, options, config = {}) {
     combinedSignal = idleController.signal
   }
   resetIdle()
+  let requestUrl
+  let requestHeaders
+  let fetchImpl = fetch
+  if (subscription) {
+    let proxy
+    try {
+      proxy = config.__proxy ?? resolveSubscriptionProxy(config.env ?? process.env)
+    } catch (error) {
+      clearIdle()
+      yield failureChunk(error?.message ?? String(error), options.signal)
+      return
+    }
+    requestUrl = subscriptionEndpoint(config)
+    requestHeaders = subscriptionHeaders(subscriptionAuth, options, config)
+    fetchImpl = config.__fetch ?? ((url, init) => proxyFetch(url, init, proxy))
+  } else {
+    requestUrl = `${baseURL}/responses`
+    requestHeaders = {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      'User-Agent': 'deepseek-harness-codex-replica',
+    }
+  }
   let response
   try {
-    response = await fetch(`${baseURL}/responses`, {
+    response = await fetchImpl(requestUrl, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-        'User-Agent': 'deepseek-harness-codex-replica',
-      },
+      headers: requestHeaders,
       body: JSON.stringify(body),
       signal: combinedSignal,
     })
@@ -1781,7 +1812,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           })
         }
       }
-    } else if (type === 'response.completed' || type === 'response.incomplete') {
+    } else if (type === 'response.completed' || type === 'response.done' || type === 'response.incomplete') {
       const responseInfo = event.response ?? {}
       if (Array.isArray(responseInfo.output)) {
         responseInfo.output.forEach((item, index) => {
@@ -1795,7 +1826,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         finished = true
         return
       }
-      if (type === 'response.completed' && options.purpose === 'compaction') {
+      if ((type === 'response.completed' || type === 'response.done') && options.purpose === 'compaction') {
         advanceCompactionWindow()
       }
       let reason
@@ -1945,7 +1976,7 @@ export function applyCodexTransportDefaults(config = {}) {
 
 export function createCodexResponsesAdapter(ctx, config = {}) {
   const provider = config.provider || 'codex-replica'
-  const upstream = config.upstreamProvider || 'wbcn'
+  const upstream = config.upstreamProvider || (config.auth === 'subscription' ? 'openai-codex' : 'wbcn')
   if (upstream === provider) throw new Error('codex-replica: upstreamProvider must differ from provider')
 
   const state = { sessions: new Map() }

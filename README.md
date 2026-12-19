@@ -23,5 +23,9 @@ It supplies:
   DSH-only transcript context. Capture and golden-diff scripts live in
   `scripts/` (`sync-codex-assets.py`, `sdk-drive.js`, `codex-recorder.js`,
   `diff-requests.py`, `parity-check.py`).
+- a second `codex-replica-subscription` provider route ("Codex Replica (ChatGPT
+  Subscription)") that reuses the installed WSL043 subscription account vault,
+  login/settings UI, and model catalog, while sending the same Codex-shaped
+  Responses body through our transport. See `docs/SUBSCRIPTION.md`.
 
 See `docs/PARITY.md` for what is exact and what is protocol-mapped.

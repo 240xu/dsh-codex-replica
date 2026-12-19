@@ -1,0 +1,109 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { streamResponses } from '../src/responses-transport.js'
+
+function sseResponse(events) {
+  const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+const baseOptions = {
+  model: 'gpt-6.3-astra',
+  system: 'BASE PROMPT',
+  messages: [
+    { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: '<environment_context>ctx</environment_context>' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'do it' }] },
+  ],
+  tools: [
+    { name: 'write_stdin', description: 'write', parameters: { type: 'object', properties: {} } },
+    { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+    { name: 'apply_patch', description: 'patch', parameters: { type: 'object', properties: { input: { type: 'string' } } } },
+  ],
+  sessionId: 'session-sub-test',
+}
+
+test('streamResponses subscription mode posts the Codex-shaped body to ChatGPT with subscription headers', async () => {
+  const calls = []
+  const config = {
+    auth: 'subscription',
+    provider: 'codex-replica-subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+    freeformApplyPatch: true,
+    namespaces: true,
+    toolSearch: true,
+    hostedWebSearch: true,
+    toolsContext: true,
+    skillsInstructions: true,
+    deferTools: true,
+    __subscriptionAuth: { access: 'sub-token', accountId: 'acct-sub', fedramp: false },
+    __proxy: new URL('http://127.0.0.1:27891'),
+    __fetch: async (url, init) => {
+      calls.push({ url, init })
+      return sseResponse([
+        { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+        { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+        { type: 'response.output_item.done', output_index: 0, item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }], status: 'completed' } },
+        { type: 'response.done', response: { status: 'completed', output: [] } },
+      ])
+    },
+  }
+  const chunks = []
+  for await (const chunk of streamResponses({ get() { return undefined } }, baseOptions, config)) chunks.push(chunk)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'https://chatgpt.com/backend-api/codex/responses')
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer sub-token')
+  assert.equal(calls[0].init.headers['chatgpt-account-id'], 'acct-sub')
+  assert.equal(calls[0].init.headers['OpenAI-Beta'], 'responses=experimental')
+  assert.equal(calls[0].init.headers['session-id'], 'session-sub-test')
+  const body = JSON.parse(calls[0].init.body)
+  assert.equal(body.model, 'gpt-6.3-astra')
+  assert.equal(body.input[0].role, 'developer')
+  assert.equal(body.input[1].role, 'developer')
+  assert.equal(body.input[0].content[0].text, 'BASE PROMPT')
+  assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'))
+})
+
+test('streamResponses subscription mode reports proxy failure before dispatch', async () => {
+  const chunks = []
+  for await (const chunk of streamResponses({ get() { return undefined } }, baseOptions, {
+    auth: 'subscription',
+    provider: 'codex-replica-subscription',
+    __subscriptionAuth: { access: 'sub-token', accountId: 'acct-sub' },
+    env: { DSH_CODEX_SUBSCRIPTION_PROXY: '' },
+  })) chunks.push(chunk)
+  assert.match(chunks.at(-1).reason.failure.message, /No proxy available/)
+  assert.equal(chunks.at(-1).reason.kind, 'error')
+})
+
+test('createCodexResponsesAdapter subscription route mirrors subscription models under its own provider id', async () => {
+  const { createCodexResponsesAdapter } = await import('../src/responses-transport.js')
+  const calls = []
+  const ctx = {
+    get() { return undefined },
+    llm: {
+      async listModels(route) {
+        calls.push(['listModels', route])
+        return [{ id: 'gpt-6.3-astra', provider: 'openai-codex', name: 'GPT-6.3 Astra', reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }] } }]
+      },
+      async resolveModelInfo(route, model) {
+        calls.push(['resolveModelInfo', route, model])
+        return { id: model, provider: 'openai-codex', name: 'GPT-6.3 Astra', reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }], defaultEffort: 'low' } }
+      },
+    },
+  }
+  const adapter = createCodexResponsesAdapter(ctx, {
+    provider: 'codex-replica-subscription',
+    upstreamProvider: 'openai-codex',
+    displayName: 'Codex Replica (ChatGPT Subscription)',
+    auth: 'subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+  })
+  assert.equal(adapter.providerInfo('codex-replica-subscription').name, 'Codex Replica (ChatGPT Subscription)')
+  const models = await adapter.listModels('codex-replica-subscription')
+  assert.deepEqual(models.map((model) => [model.provider, model.id]), [['codex-replica-subscription', 'gpt-6.3-astra']])
+  assert.deepEqual(calls[0], ['listModels', 'openai-codex'])
+  const info = await adapter.resolveModel('codex-replica-subscription', 'gpt-6.3-astra')
+  assert.equal(info.provider, 'codex-replica-subscription')
+  assert.equal(info.reasoning.defaultEffort, 'medium')
+  assert.deepEqual(calls[1], ['resolveModelInfo', 'openai-codex', 'gpt-6.3-astra'])
+})

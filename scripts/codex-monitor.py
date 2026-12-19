@@ -55,6 +55,7 @@ CODEX_DEFERRED_NAMES = [
     "close_agent", "create_goal", "get_goal", "request_user_input",
     "resume_agent", "send_input", "spawn_agent", "update_goal", "wait_agent",
 ]
+CUSTOM_TRANSPORT_PROVIDERS = {"codex-replica", "codex-replica-subscription"}
 ALLOWED_USER_SOURCES = {
     None, "user", "codex-context", "codex-mode", "codex-review", "codex-hook",
     "codex-goal-budget", "codex-goal-objective", "codex-hook-prompt", "goal",
@@ -300,6 +301,7 @@ def analyze_session(path: pathlib.Path) -> dict:
     web_search_tool = next((tool for tool in latest_tools if tool.get("name") == "web_search"), None)
 
     findings: list[dict] = []
+    is_custom_transport = provider in CUSTOM_TRANSPORT_PROVIDERS
 
     def add(code: str, severity: str, message: str, evidence: dict | None = None):
         item = {"code": code, "severity": severity, "message": message}
@@ -311,9 +313,9 @@ def analyze_session(path: pathlib.Path) -> dict:
         add("preset", "fail", f"effective agent preset is {preset!r}, not 'codex'")
     if provider is None:
         add("provider", "fail", "no model provider recorded in session")
-    elif provider != "codex-replica":
+    elif provider not in CUSTOM_TRANSPORT_PROVIDERS:
         add("provider-route", "fail",
-            f"provider is {provider!r}, not codex-replica; the custom Codex Responses transport is bypassed")
+            f"provider is {provider!r}, not a codex-replica transport route; the custom Codex Responses transport is bypassed")
     if model is None:
         add("model", "warn", "no model recorded in session")
     elif model != PINNED_MODEL:
@@ -331,17 +333,21 @@ def analyze_session(path: pathlib.Path) -> dict:
     disallowed = sorted({str(source) for source in user_sources if source not in ALLOWED_USER_SOURCES})
     forbidden = [source for source in user_sources if source is not None and any(hint in str(source) for hint in FORBIDDEN_SOURCE_HINTS)]
     if disallowed or forbidden:
-        add("host-injection", "fail", "disallowed DSH host user-message source(s) present",
-            {"sources": disallowed or forbidden})
+        if is_custom_transport:
+            add("host-injection", "warn",
+                "DSH host source(s) present in session log; codex-replica transport filters them before dispatch",
+                {"sources": disallowed or forbidden})
+        else:
+            add("host-injection", "fail", "disallowed DSH host user-message source(s) present",
+                {"sources": disallowed or forbidden})
     if missing_catalog:
         add("tools-catalog", "fail", "Codex tool catalog entries missing", {"missing": missing_catalog})
     if extra_catalog:
         add("tools-catalog", "fail", "unexpected tools outside the Codex catalog", {"extra": extra_catalog})
 
-    is_custom_transport = provider == "codex-replica"
     if is_custom_transport:
         add("transport-capture", "warn",
-            "provider is codex-replica: exact outgoing request layout requires a transport capture audit",
+            f"provider is {provider}: exact outgoing request layout requires a transport capture audit",
             {"canonicalToolCount": len(latest_tools), "canonicalToolOrder": actual_names})
     else:
         if not canonical_order_matches:

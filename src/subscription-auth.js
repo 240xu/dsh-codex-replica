@@ -1,0 +1,589 @@
+// ChatGPT subscription account bridge for the Codex Replica transport.
+//
+// Account vault layout, OAuth refresh conventions, and the dedicated proxy
+// file contract are adapted from WSL043/dsh-codex-subscription (MIT, v3.5.0).
+// This module intentionally does NOT implement the model request/response
+// protocol: callers supply the Codex Replica Responses transport body and SSE
+// parser. It only resolves a valid subscription token and performs an HTTPS
+// request through the same dedicated proxy.
+
+import { readFileSync } from 'node:fs'
+import http from 'node:http'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib'
+import tls from 'node:tls'
+
+export const SUBSCRIPTION_PROVIDER = 'openai-codex'
+export const SUBSCRIPTION_VAULT_KEY = 'codex-subscription/accounts'
+export const SUBSCRIPTION_LEGACY_REFS = ['OPENAI_CODEX_SUBSCRIPTION_OAUTH', 'WSL043_OPENAI_CODEX_OAUTH']
+export const SUBSCRIPTION_TOKEN_URL = 'https://auth.openai.com/oauth/token'
+export const SUBSCRIPTION_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
+export const SUBSCRIPTION_DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api'
+export const SUBSCRIPTION_EXPIRY_SKEW_MS = 5 * 60 * 1000
+export const SUBSCRIPTION_PROXY_FILE = 'codex-subscription.proxy'
+
+const VAULT_VERSION = 1
+const tails = new WeakMap()
+
+const clone = (value) => value === undefined ? undefined : structuredClone(value)
+
+function decodeJwtPayload(access) {
+  if (typeof access !== 'string') return undefined
+  const encoded = access.split('.')[1]
+  if (typeof encoded !== 'string' || encoded.length === 0) return undefined
+  try {
+    return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+export function accountIdFromAccessToken(access) {
+  const payload = decodeJwtPayload(access)
+  const id = payload?.['https://api.openai.com/auth']?.chatgpt_account_id
+  return typeof id === 'string' && id.length > 0 ? id : undefined
+}
+
+export function isFedrampAccessToken(access) {
+  return decodeJwtPayload(access)?.['https://api.openai.com/auth']?.chatgpt_account_is_fedramp === true
+}
+
+function emailFromAccessToken(access) {
+  const payload = decodeJwtPayload(access)
+  const email = payload?.['https://api.openai.com/profile']?.email ?? payload?.email
+  return typeof email === 'string' && email.length > 0 ? email : undefined
+}
+
+export function assertOAuthCredential(value) {
+  if (value === null || typeof value !== 'object' || value.type !== 'oauth'
+    || typeof value.access !== 'string' || value.access.length === 0
+    || typeof value.refresh !== 'string' || value.refresh.length === 0
+    || typeof value.expires !== 'number' || !Number.isFinite(value.expires)) {
+    throw new Error('ChatGPT subscription credential is malformed')
+  }
+  return clone(value)
+}
+
+function assertVaultPayload(record) {
+  const payload = record?.payload
+  if (record?.kind !== 'grant' || payload?.version !== VAULT_VERSION
+    || typeof payload.activeId !== 'string' || !Array.isArray(payload.accounts) || payload.accounts.length === 0) {
+    throw new Error('ChatGPT subscription account vault is malformed')
+  }
+  for (const account of payload.accounts) {
+    if (account === null || typeof account !== 'object' || typeof account.id !== 'string' || account.id.length === 0) {
+      throw new Error('ChatGPT subscription account vault contains a malformed account')
+    }
+    assertOAuthCredential(account.credential)
+  }
+  if (!payload.accounts.some((account) => account.id === payload.activeId)) {
+    throw new Error('ChatGPT subscription account vault active account is missing')
+  }
+  return payload
+}
+
+async function readActiveFromVault(credentials) {
+  const record = await credentials.readRecord(SUBSCRIPTION_VAULT_KEY)
+  if (record === undefined) return undefined
+  const payload = assertVaultPayload(record)
+  const account = payload.accounts.find((candidate) => candidate.id === payload.activeId)
+  return {
+    accountId: account.id,
+    label: account.label,
+    credential: clone(account.credential),
+    source: 'vault',
+    legacyAccount: payload.legacyAccountId === account.id,
+  }
+}
+
+async function readLegacyCredential(credentials) {
+  for (const ref of SUBSCRIPTION_LEGACY_REFS) {
+    let hit
+    try {
+      hit = await credentials.resolve(ref)
+    } catch {
+      continue
+    }
+    if (hit?.value === undefined || hit.value === '') continue
+    let parsed
+    try {
+      parsed = JSON.parse(hit.value)
+    } catch (error) {
+      throw new Error(`ChatGPT subscription legacy credential ${ref} is malformed: ${error.message}`)
+    }
+    return {
+      accountId: undefined,
+      label: undefined,
+      credential: assertOAuthCredential(parsed),
+      source: 'legacy',
+      legacyRef: ref,
+    }
+  }
+  return undefined
+}
+
+async function readActiveCredential(credentials) {
+  const vault = await readActiveFromVault(credentials)
+  if (vault !== undefined) return vault
+  const legacy = await readLegacyCredential(credentials)
+  if (legacy !== undefined) return legacy
+  throw new Error('ChatGPT subscription is not signed in')
+}
+
+async function persistRefreshedCredential(credentials, current, refreshed) {
+  if (current.source === 'vault') {
+    await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, (record) => {
+      const payload = assertVaultPayload(record)
+      const accounts = payload.accounts.map((account) => {
+        if (account.id !== current.accountId) return account
+        const previous = account.credential
+        const next = { ...refreshed }
+        const email = emailFromAccessToken(next.access) ?? previous.email ?? current.credential.email
+        if (email !== undefined) next.email = email
+        const accountId = current.credential.accountId ?? accountIdFromAccessToken(next.access) ?? previous.accountId
+        if (accountId !== undefined) next.accountId = accountId
+        return { ...account, credential: next }
+      })
+      return { kind: 'grant', payload: { ...payload, accounts } }
+    })
+    return
+  }
+  await credentials.set(current.legacyRef, JSON.stringify(refreshed))
+}
+
+export function resolveSubscriptionProxy(env = process.env) {
+  let value
+  if (Object.hasOwn(env, 'DSH_CODEX_SUBSCRIPTION_PROXY')) {
+    value = typeof env.DSH_CODEX_SUBSCRIPTION_PROXY === 'string' ? env.DSH_CODEX_SUBSCRIPTION_PROXY.trim() : ''
+    if (value.length === 0) throw new Error('No proxy available: DSH_CODEX_SUBSCRIPTION_PROXY is invalid')
+  } else {
+    const configured = typeof env.DSH_CODEX_SUBSCRIPTION_PROXY_FILE === 'string' && env.DSH_CODEX_SUBSCRIPTION_PROXY_FILE.trim().length > 0
+      ? env.DSH_CODEX_SUBSCRIPTION_PROXY_FILE.trim()
+      : join(env.DSH_HOME?.trim() || join(homedir(), '.dsh'), SUBSCRIPTION_PROXY_FILE)
+    try {
+      value = readFileSync(configured, 'utf8').trim()
+    } catch (error) {
+      throw new Error(`No proxy available: cannot read ${configured} (${error.code ?? error.message})`)
+    }
+    if (value.length === 0) throw new Error(`No proxy available: ${configured} is empty`)
+  }
+  let parsed
+  try {
+    parsed = new URL(value)
+  } catch {
+    throw new Error('No proxy available: invalid proxy URL')
+  }
+  if (parsed.protocol !== 'http:') throw new Error('No proxy available: only http proxies are supported')
+  return parsed
+}
+
+function openTunnel(proxy, target, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      return
+    }
+    const targetPort = target.port || (target.protocol === 'https:' ? 443 : 80)
+    const headers = { Host: `${target.hostname}:${targetPort}` }
+    if (proxy.username || proxy.password) {
+      const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`
+      headers['Proxy-Authorization'] = `Basic ${Buffer.from(credentials).toString('base64')}`
+    }
+    const request = http.request({
+      hostname: proxy.hostname,
+      port: Number(proxy.port || 80),
+      method: 'CONNECT',
+      path: `${target.hostname}:${targetPort}`,
+      headers,
+    })
+    const onAbort = () => request.destroy(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const finish = (error, socket) => {
+      signal?.removeEventListener('abort', onAbort)
+      if (error) reject(error)
+      else resolve(socket)
+    }
+    request.once('connect', (response, socket) => {
+      if (response.statusCode !== 200) {
+        socket.destroy()
+        finish(new Error(`proxy CONNECT failed with status ${response.statusCode}`))
+        return
+      }
+      finish(undefined, socket)
+    })
+    request.once('error', (error) => finish(error))
+    request.end()
+  })
+}
+
+function createSocketReader(socket) {
+  const queue = []
+  let ended = false
+  let failure
+  let wake
+  const notify = () => {
+    const current = wake
+    wake = undefined
+    if (current !== undefined) current()
+  }
+  socket.on('data', (chunk) => {
+    queue.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    notify()
+  })
+  socket.on('end', () => {
+    ended = true
+    notify()
+  })
+  socket.on('close', () => {
+    ended = true
+    notify()
+  })
+  socket.on('error', (error) => {
+    failure = error
+    ended = true
+    notify()
+  })
+  return {
+    async read() {
+      while (queue.length === 0) {
+        if (failure !== undefined) throw failure
+        if (ended) return undefined
+        await new Promise((resolve) => { wake = resolve })
+      }
+      return queue.shift()
+    },
+  }
+}
+
+async function readResponseHeaders(reader, signal) {
+  let buffer = Buffer.alloc(0)
+  while (true) {
+    if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+    const marker = buffer.indexOf('\r\n\r\n')
+    if (marker >= 0) {
+      const head = buffer.subarray(0, marker).toString('latin1')
+      const rest = buffer.subarray(marker + 4)
+      const lines = head.split('\r\n')
+      const statusLine = lines.shift() ?? ''
+      const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine)
+      if (match === null) throw new Error(`invalid HTTP response status line: ${statusLine.slice(0, 80)}`)
+      const headers = {}
+      for (const line of lines) {
+        const colon = line.indexOf(':')
+        if (colon <= 0) continue
+        const name = line.slice(0, colon).trim().toLowerCase()
+        const value = line.slice(colon + 1).trim()
+        headers[name] = headers[name] === undefined ? value : `${headers[name]}, ${value}`
+      }
+      return { status: Number(match[1]), statusText: match[2] ?? '', headers, rest }
+    }
+    if (buffer.length > 128 * 1024) throw new Error('HTTP response headers exceed 128 KiB')
+    const chunk = await reader.read()
+    if (chunk === undefined) throw new Error('connection closed before HTTP response headers')
+    buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk])
+  }
+}
+
+async function* rawBodyGenerator(headers, initial, reader) {
+  let pending = initial
+  if (/chunked/i.test(headers['transfer-encoding'] ?? '')) {
+    let remaining = pending
+    while (true) {
+      while (true) {
+        const lineEnd = remaining.indexOf('\r\n')
+        if (lineEnd < 0) break
+        const sizeText = remaining.subarray(0, lineEnd).toString('latin1').split(';')[0].trim()
+        const size = Number.parseInt(sizeText, 16)
+        if (!Number.isFinite(size)) throw new Error('invalid HTTP chunk size')
+        if (size === 0) return
+        if (remaining.length < lineEnd + 2 + size + 2) break
+        yield remaining.subarray(lineEnd + 2, lineEnd + 2 + size)
+        remaining = remaining.subarray(lineEnd + 2 + size + 2)
+      }
+      const chunk = await reader.read()
+      if (chunk === undefined) return
+      remaining = remaining.length === 0 ? chunk : Buffer.concat([remaining, chunk])
+    }
+  }
+  const declaredLength = headers['content-length'] !== undefined ? Number(headers['content-length']) : undefined
+  let yielded = 0
+  let current = pending
+  while (true) {
+    if (current !== undefined && current.length > 0) {
+      if (declaredLength !== undefined && Number.isFinite(declaredLength)) {
+        const remaining = declaredLength - yielded
+        if (remaining <= 0) return
+        const take = Math.min(current.length, remaining)
+        yield current.subarray(0, take)
+        yielded += take
+        if (yielded >= declaredLength) return
+      } else {
+        yield current
+      }
+    }
+    current = await reader.read()
+    if (current === undefined) return
+  }
+}
+
+function decodedBodyStream(headers, initial, reader) {
+  const encoding = String(headers['content-encoding'] ?? '').trim().toLowerCase()
+  const raw = Readable.from(rawBodyGenerator(headers, initial, reader))
+  if (encoding === 'zstd') return raw.pipe(createZstdDecompress())
+  if (encoding === 'gzip' || encoding === 'x-gzip') return raw.pipe(createGunzip())
+  if (encoding === 'deflate') return raw.pipe(createInflate())
+  if (encoding === 'br') return raw.pipe(createBrotliDecompress())
+  return raw
+}
+
+function wrapResponse(status, statusText, headers, bodyStream, cleanup) {
+  const headerMap = new Map(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), String(value ?? '')]))
+  let cleaned = false
+  const done = () => {
+    if (cleaned) return
+    cleaned = true
+    cleanup()
+  }
+  bodyStream.once('end', done)
+  bodyStream.once('close', done)
+  bodyStream.once('error', done)
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText,
+    headers: {
+      get: (name) => headerMap.get(String(name).toLowerCase()) ?? null,
+      has: (name) => headerMap.has(String(name).toLowerCase()),
+      entries: () => headerMap.entries(),
+    },
+    body: Readable.toWeb(bodyStream),
+    async text() {
+      const reader = this.body.getReader()
+      const chunks = []
+      let total = 0
+      try {
+        while (true) {
+          const { done: end, value } = await reader.read()
+          if (end) break
+          const chunk = typeof value === 'string' ? Buffer.from(value) : Buffer.from(value)
+          chunks.push(chunk)
+          total += chunk.length
+          if (total > 4 * 1024 * 1024) break
+        }
+      } finally {
+        try { reader.releaseLock() } catch { /* ignore */ }
+      }
+      return Buffer.concat(chunks).toString('utf8')
+    },
+    async json() {
+      return JSON.parse(await this.text())
+    },
+  }
+}
+
+/**
+ * Minimal fetch-compatible HTTPS request through an HTTP CONNECT proxy.
+ * Returns a Response-like object whose body is a Web ReadableStream.
+ * The client speaks HTTP/1.1 directly over the TLS tunnel so no external
+ * proxy-agent dependency or global dispatcher is needed.
+ */
+export async function proxyFetch(url, init = {}, proxy = undefined) {
+  const target = new URL(String(url))
+  if (target.protocol !== 'https:') throw new Error('subscription proxyFetch requires an https target URL')
+  const proxyUrl = proxy instanceof URL ? proxy : new URL(String(proxy))
+  if (proxyUrl.protocol !== 'http:') throw new Error('No proxy available: only http proxies are supported')
+  const signal = init.signal
+  if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+  const rawSocket = await openTunnel(proxyUrl, target, signal)
+  const tlsSocket = tls.connect({ socket: rawSocket, servername: target.hostname })
+  try {
+    await new Promise((resolve, reject) => {
+      const onError = (error) => reject(error)
+      const onAbort = () => {
+        const error = Object.assign(new Error('aborted'), { name: 'AbortError' })
+        tlsSocket.destroy(error)
+        reject(error)
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      tlsSocket.once('secureConnect', () => {
+        signal?.removeEventListener('abort', onAbort)
+        tlsSocket.removeListener('error', onError)
+        resolve()
+      })
+      tlsSocket.once('error', onError)
+    })
+  } catch (error) {
+    rawSocket.destroy()
+    throw error
+  }
+  const cleanup = () => {
+    try { tlsSocket.destroy() } catch { /* ignore */ }
+    try { rawSocket.destroy() } catch { /* ignore */ }
+  }
+  const headers = { ...(init.headers ?? {}) }
+  const lowerNames = new Set(Object.keys(headers).map((name) => name.toLowerCase()))
+  if (!lowerNames.has('host')) headers.Host = target.host
+  if (!lowerNames.has('connection')) headers.Connection = 'close'
+  if (!lowerNames.has('accept-encoding')) headers['Accept-Encoding'] = 'identity'
+  let body = init.body
+  if (body !== undefined && body !== null) {
+    if (typeof body === 'string') body = Buffer.from(body)
+    else if (body instanceof Uint8Array) body = Buffer.from(body)
+    if (!lowerNames.has('content-length')) headers['Content-Length'] = String(body.length)
+  }
+  const method = init.method ?? (body === undefined ? 'GET' : 'POST')
+  const requestText = `${method} ${target.pathname}${target.search} HTTP/1.1\r\n`
+    + Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\r\n')
+    + '\r\n\r\n'
+  const reader = createSocketReader(tlsSocket)
+  const onAbort = () => tlsSocket.destroy(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+  signal?.addEventListener('abort', onAbort, { once: true })
+  try {
+    tlsSocket.write(requestText)
+    if (body !== undefined && body !== null) tlsSocket.write(body)
+    const response = await readResponseHeaders(reader, signal)
+    const stream = decodedBodyStream(response.headers, response.rest, reader)
+    const wrapped = wrapResponse(response.status, response.statusText, response.headers, stream, () => {
+      signal?.removeEventListener('abort', onAbort)
+      cleanup()
+    })
+    return wrapped
+  } catch (error) {
+    signal?.removeEventListener('abort', onAbort)
+    cleanup()
+    throw error
+  }
+}
+
+export function subscriptionEndpoint(config = {}) {
+  if (typeof config.endpoint === 'string' && config.endpoint.length > 0) return config.endpoint
+  const raw = String(config.baseURL || SUBSCRIPTION_DEFAULT_BASE_URL).replace(/\/+$/, '')
+  if (raw.endsWith('/codex/responses')) return raw
+  if (raw.endsWith('/codex')) return `${raw}/responses`
+  return `${raw}/codex/responses`
+}
+
+export function subscriptionHeaders(auth, options = {}, config = {}) {
+  const headers = {
+    Authorization: `Bearer ${auth.access}`,
+    'chatgpt-account-id': auth.accountId,
+    'OpenAI-Beta': 'responses=experimental',
+    accept: 'text/event-stream',
+    'content-type': 'application/json',
+    originator: config.originator || 'codex_cli_rs',
+    'User-Agent': config.userAgent || 'codex_cli_rs/0.179.0 (deepseek-harness-codex-replica)',
+  }
+  if (options.sessionId !== undefined) {
+    headers['session-id'] = String(options.sessionId)
+    headers['x-client-request-id'] = String(options.sessionId)
+  }
+  if (auth.fedramp === true) headers['x-openai-fedramp'] = 'true'
+  return headers
+}
+
+async function refreshAccessToken(current, options) {
+  const { fetchImpl, signal, now, proxy } = options
+  const form = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: current.refresh,
+    client_id: SUBSCRIPTION_CLIENT_ID,
+  }).toString()
+  const request = fetchImpl ?? ((url, init) => proxyFetch(url, init, proxy))
+  const response = await request(SUBSCRIPTION_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form,
+    signal,
+  })
+  if (!response.ok) {
+    let text = ''
+    try { text = await response.text() } catch { /* ignore */ }
+    throw new Error(`OpenAI Codex token refresh failed (${response.status}): ${text.slice(0, 300)}`)
+  }
+  let json
+  try {
+    json = await response.json()
+  } catch (error) {
+    throw new Error(`OpenAI Codex token refresh returned invalid JSON: ${error.message}`)
+  }
+  if (typeof json?.access_token !== 'string' || json.access_token.length === 0
+    || typeof json?.refresh_token !== 'string' || json.refresh_token.length === 0
+    || typeof json?.expires_in !== 'number' || !Number.isFinite(json.expires_in)) {
+    throw new Error('OpenAI Codex token refresh response is missing required fields')
+  }
+  const refreshed = {
+    type: 'oauth',
+    access: json.access_token,
+    refresh: json.refresh_token,
+    expires: now + json.expires_in * 1000,
+  }
+  const email = emailFromAccessToken(refreshed.access) ?? current.email
+  if (email !== undefined) refreshed.email = email
+  const accountId = accountIdFromAccessToken(refreshed.access) ?? current.accountId
+  if (accountId !== undefined) refreshed.accountId = accountId
+  return refreshed
+}
+
+function withCredentialLock(credentials, operation) {
+  const previous = tails.get(credentials) ?? Promise.resolve()
+  const current = previous.catch(() => undefined).then(operation)
+  const tail = current.catch(() => undefined)
+  tails.set(credentials, tail)
+  tail.finally(() => {
+    if (tails.get(credentials) === tail) tails.delete(credentials)
+  })
+  return current
+}
+
+/**
+ * Resolve a non-expired subscription credential, refreshing and persisting it
+ * when it is within the expiry skew. `options` supports dependency injection
+ * for tests: env, now, fetchImpl, proxy, signal.
+ */
+export async function resolveSubscriptionAuthWithCredentials(credentials, options = {}) {
+  if (credentials === undefined || credentials === null) throw new Error('ChatGPT subscription requires the DSH credentials service')
+  const env = options.env ?? process.env
+  const now = typeof options.now === 'function' ? options.now() : (typeof options.now === 'number' ? options.now : Date.now())
+  const signal = options.signal
+  const proxy = options.proxy ?? resolveSubscriptionProxy(env)
+  const fetchImpl = options.fetchImpl ?? ((url, init) => proxyFetch(url, init, proxy))
+  return withCredentialLock(credentials, async () => {
+    const current = await readActiveCredential(credentials)
+    let credential = current.credential
+    if (!(credential.expires > now + SUBSCRIPTION_EXPIRY_SKEW_MS)) {
+      const refreshed = await refreshAccessToken(credential, { fetchImpl, signal, now, proxy })
+      await persistRefreshedCredential(credentials, current, refreshed)
+      credential = { ...refreshed, email: refreshed.email ?? current.credential.email, accountId: refreshed.accountId ?? current.credential.accountId }
+    }
+    const accountId = current.credential.accountId ?? credential.accountId ?? accountIdFromAccessToken(credential.access)
+    if (typeof accountId !== 'string' || accountId.length === 0) {
+      throw new Error('ChatGPT subscription token does not contain an account id')
+    }
+    return {
+      access: credential.access,
+      accountId,
+      email: credential.email ?? emailFromAccessToken(credential.access),
+      expires: credential.expires,
+      fedramp: isFedrampAccessToken(credential.access),
+      source: current.source,
+    }
+  })
+}
+
+export async function resolveSubscriptionAuth(ctx, config = {}) {
+  if (typeof ctx?.get !== 'function') throw new Error('ChatGPT subscription requires a DSH plugin context')
+  const credentials = ctx.get('credentials')
+  if (credentials === undefined || credentials === null) throw new Error('ChatGPT subscription requires the DSH credentials service')
+  const env = config.env ?? process.env
+  const proxy = config.__proxy ?? resolveSubscriptionProxy(env)
+  const fetchImpl = config.__fetch ?? ((url, init) => proxyFetch(url, init, proxy))
+  return resolveSubscriptionAuthWithCredentials(credentials, {
+    env,
+    now: config.__now,
+    fetchImpl,
+    proxy,
+    signal: config.__signal,
+  })
+}
