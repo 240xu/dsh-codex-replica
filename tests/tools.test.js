@@ -278,7 +278,9 @@ test('spawn_agent passes Codex multi-agent options and supports image items', as
     { type: 'text', text: 'look' },
     { type: 'image', attachment: { attachmentId: 'sha256:img', mediaType: 'image/png', bytes: 3, name: 'image-1' } },
   ])
-  await assert.rejects(() => spawn.execute({ items: [{ type: 'audio', audio_url: 'data:audio/wav;base64,AA' }] }, { agent, signal: undefined }), /does not support input item type: audio/)
+  await spawn.execute({ items: [{ type: 'audio', audio_url: 'data:audio/wav;base64,AA' }] }, { agent, signal: undefined })
+  assert.equal(specs[3].prompt.length, 1)
+  assert.match(specs[3].prompt[0].text, /^\[\[codex-input-audio:/)
 })
 
 test('spawn_agent supports local_image items by reading a validated image file', async () => {
@@ -1027,4 +1029,59 @@ test('resume_agent plan A restores through public agents.resume without syntheti
   const closed = JSON.parse(await tools.get('close_agent').execute({ target: 'cold-child' }, { agent: parent, signal: undefined }))
   assert.deepEqual(closed, { previous_status: { completed: 'RESTORED' } })
   assert.equal(disposed, 1)
+})
+
+test('local_audio reads a data URL and transport converts audio sentinels to input_audio', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { buildResponsesRequest } = await import('../src/responses-transport.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-local-audio-'))
+  try {
+    await writeFile(join(dir, 'clip.wav'), Buffer.from('RIFFdata'))
+    const tools = new Map()
+    const prompts = []
+    const ctx = {
+      tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+      get(name) {
+        if (name === 'subagents') {
+          return {
+            async startActivation(spec) {
+              prompts.push(spec.prompt)
+              return { childId: spec.childId, name: 'agent-1', result: new Promise(() => {}), async dispose() {} }
+            },
+          }
+        }
+        if (name === 'agents') return { get() {} }
+        return undefined
+      },
+      effect() {},
+    }
+    registerTools(ctx, {})
+    const parent = { id: 'parent', session: { id: 'ps' } }
+    await tools.get('spawn_agent').execute({
+      items: [
+        { type: 'local_audio', path: join(dir, 'clip.wav') },
+        { type: 'audio', audio_url: 'data:audio/ogg;base64,AA==' },
+      ],
+    }, { agent: parent, signal: undefined, cwd: dir })
+    const blocks = prompts[0]
+    assert.equal(blocks[0].text, `<audio name=[Audio #1] path="${join(dir, 'clip.wav')}">`)
+    assert.equal(blocks[2].text, '</audio>')
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: blocks }],
+    }, {})
+    const content = body.input[0].content
+    assert.equal(content[0].type, 'input_text')
+    assert.match(content[0].text, /^<audio name=\[Audio #1\] path=/)
+    assert.equal(content[1].type, 'input_audio')
+    assert.equal(content[1].audio_url, 'data:audio/wav;base64,UklGRmRhdGE=')
+    assert.equal(content[2].type, 'input_text')
+    assert.equal(content[2].text, '</audio>')
+    assert.equal(content[3].type, 'input_audio')
+    assert.equal(content[3].audio_url, 'data:audio/ogg;base64,AA==')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

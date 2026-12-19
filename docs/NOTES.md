@@ -17,7 +17,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 180 tests passing at the time of this note.
+- `npm test` — 184 tests passing at the time of this note.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -71,10 +71,13 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
    - [ ] Manual `/compact` still uses DSH's own range selection (the private
      transaction does not accept an injected range); media-only carryover is
      reduced to the text fallback rather than preserving media.
-3. [ ] **Reasoning replay** — capture SSE reasoning items with
-   `encrypted_content` into a plugin sidecar and replay them in history.
-4. [ ] **Collab audio** — accept `audio`/`local_audio` via a bundle-internal
-   sentinel block that the Responses transport maps to `input_audio`.
+3. [x] **Reasoning replay** — capture reasoning output items (id, summary,
+   content, encrypted_content) from the SSE stream into DSH's first-class
+   assistant `source.replayState` finish envelope; DSH persists them durably, and
+   `buildResponsesRequest` replays them before the matching assistant message.
+4. [x] **Collab audio** — `audio`/`local_audio` accepted; local files are read
+   with Codex's format/size rules and tags; a private text sentinel is mapped by
+   the Responses transport to `{type:"input_audio", audio_url}`.
 5. [ ] **Goal/context persistence caches** — incremental descendant token cache
    for synchronous `goal/changed`, sidecar world-state snapshots for resumed
    processes.

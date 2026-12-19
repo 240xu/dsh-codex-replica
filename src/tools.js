@@ -18,6 +18,21 @@ import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalToke
 import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
 
 const MAX_IMAGE_BYTES = 79 * 1024 * 1024
+const MAX_AUDIO_BYTES = 50 * 1024 * 1024
+
+function audioMimeForPath(path) {
+  const extension = extname(path).toLowerCase()
+  if (extension === '.wav') return 'audio/wav'
+  if (extension === '.mp3') return 'audio/mpeg'
+  if (extension === '.m4a') return 'audio/mp4'
+  if (extension === '.webm') return 'audio/webm'
+  if (extension === '.ogg') return 'audio/ogg'
+  return undefined
+}
+
+function audioSentinelText(audioUrl) {
+  return `[[codex-input-audio:${Buffer.from(JSON.stringify({ audio_url: audioUrl })).toString('base64')}]]`
+}
 
 function detectImageMediaType(data) {
   if (data.length >= 8
@@ -238,6 +253,7 @@ async function collabInputContent(ctx, args, toolName, options = {}) {
   if (!Array.isArray(args.items)) return []
   const content = []
   let imageCount = 0
+  let audioCount = 0
   for (const item of args.items) {
     const type = item?.type
     if (type === 'text') {
@@ -267,6 +283,40 @@ async function collabInputContent(ctx, args, toolName, options = {}) {
     if (type === 'skill' || type === 'mention') {
       // Codex resolves skill/mention metadata for UI/telemetry but
       // ResolvedUserInput::into_message skips them from model content.
+      continue
+    }
+    if (type === 'audio') {
+      if (typeof item.audio_url !== 'string' || item.audio_url.length === 0) {
+        throw new Error(`${toolName} audio items require an audio_url`)
+      }
+      audioCount += 1
+      content.push({ type: 'text', text: audioSentinelText(item.audio_url) })
+      continue
+    }
+    if (type === 'local_audio') {
+      if (typeof item.path !== 'string' || item.path.length === 0) {
+        throw new Error(`${toolName} local_audio items require a path`)
+      }
+      const target = resolve(String(options.cwd ?? process.cwd()), item.path)
+      const mediaType = audioMimeForPath(target)
+      if (mediaType === undefined) {
+        content.push({ type: 'text', text: 'unsupported audio format' })
+        continue
+      }
+      try {
+        const info = await stat(target)
+        if (!info.isFile()) throw new Error('path is not a file')
+        if (info.size > MAX_AUDIO_BYTES) throw new Error(`audio input exceeds ${MAX_AUDIO_BYTES} bytes`)
+        const data = await readFile(target)
+        if (data.length > MAX_AUDIO_BYTES) throw new Error(`audio input exceeds ${MAX_AUDIO_BYTES} bytes`)
+        audioCount += 1
+        const audioUrl = `data:${mediaType};base64,${data.toString('base64')}`
+        content.push({ type: 'text', text: `<audio name=[Audio #${audioCount}] path="${target}">` })
+        content.push({ type: 'text', text: audioSentinelText(audioUrl) })
+        content.push({ type: 'text', text: '</audio>' })
+      } catch (error) {
+        content.push({ type: 'text', text: String(error?.message ?? error) })
+      }
       continue
     }
     if (type === 'local_image') {

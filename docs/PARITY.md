@@ -288,11 +288,20 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
      :2636). An unregistered live child can only be interrupted via
      `interruptByUser`/`interrupt` (no public close-by-id seam); only
      activations/handles owned by this plugin can be fully disposed.
-     `spawn_agent`/`send_input` support `text`, `image` (base64 data URL)
-     and `local_image`; `skill`/`mention` are accepted and skipped from model
-     content like `ResolvedUserInput::into_message`; `audio` and `local_audio`
-     return an explicit unsupported-item error because DSH LLM content types
-     have no audio block (no `audio` member in dsh-llm/lib/types). Goal token
+     `spawn_agent`/`send_input` support `text`, `image` (base64 data URL),
+     `local_image`, `audio`, and `local_audio`; `skill`/`mention` are accepted
+     and skipped from model content like `ResolvedUserInput::into_message`.
+     Because DSH LLM content has no audio block, audio travels through a
+     private `[[codex-input-audio:<base64-json>]]` text sentinel that the
+     Responses transport converts back to Codex's `{type:"input_audio",
+     audio_url}` item (local_audio also emits Codex's `<audio name=[Audio #N]
+     path="...">` / `</audio>` tags and reads wav/mp3/m4a/webm/ogg up to 50 MiB;
+     unsupported formats/read errors become text like the upstream resolver).
+     Reasoning replay uses DSH's first-class assistant `source.replayState`
+     envelope: the Responses stream captures reasoning output items (id,
+     summary, content, encrypted_content) in the terminal finish chunk, DSH
+     persists them on the assistant message, and buildResponsesRequest replays
+     them before that assistant's text/tool-call items. Goal token
      accounting aggregates live descendant usage inside active goal intervals
      and reads persisted non-live descendants through `ctx.sessionQuery`
      (`listSessions`/`readSession`, parentSession chain) in pre-step,

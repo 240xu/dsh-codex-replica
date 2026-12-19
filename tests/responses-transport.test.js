@@ -1447,3 +1447,81 @@ test('resolveWorkspaceCwd prefers committed workingDirectory host/get over heade
   assert.equal(resolveWorkspaceCwd({ get() { return undefined } }, session, undefined), '/header')
   assert.equal(resolveWorkspaceCwd(hostCtx, session, '/config-cwd'), '/config-cwd')
 })
+
+test('reasoning output is carried in replayState and replayed before its assistant history', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const reasoningItem = {
+    id: 'rs_1',
+    type: 'reasoning',
+    summary: [{ type: 'summary_text', text: 'thinking' }],
+    encrypted_content: 'ENCRYPTED-REASONING',
+  }
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'rs_1', type: 'reasoning', summary: [] } },
+    { type: 'response.reasoning_summary_text.delta', output_index: 0, delta: 'thinking' },
+    { type: 'response.output_item.done', output_index: 0, item: reasoningItem },
+    { type: 'response.output_item.added', output_index: 1, item: { id: 'msg_1', type: 'message', role: 'assistant', content: [] } },
+    { type: 'response.output_text.delta', output_index: 1, delta: 'answer' },
+    { type: 'response.output_item.done', output_index: 1, item: { id: 'msg_1', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'answer', annotations: [] }] } },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-reasoning',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] }],
+    }, {})) chunks.push(chunk)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.ok(finish)
+    assert.deepEqual(finish.replayState, { response: { reasoningItems: [reasoningItem] } })
+    const body = buildResponsesRequest({
+      model: 'm',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model', provider: 'codex-replica', model: 'm', replayState: finish.replayState },
+          content: [{ type: 'text', text: 'answer' }],
+        },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'second' }] },
+      ],
+    }, {})
+    assert.deepEqual(body.input.map((item) => item.type), ['message', 'reasoning', 'message', 'message'])
+    assert.deepEqual(body.input[1], reasoningItem)
+    assert.equal(body.input[2].role, 'assistant')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('response.completed output provides reasoning replayState when no output_item.done was sent', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const reasoningItem = { id: 'rs_2', type: 'reasoning', summary: [], encrypted_content: 'ENC-2' }
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'msg_2', type: 'message', role: 'assistant', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+    { type: 'response.output_item.done', output_index: 0, item: { id: 'msg_2', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok', annotations: [] }] } },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output: [reasoningItem, { id: 'msg_2', type: 'message', role: 'assistant', content: [] }] } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-reasoning-2',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.deepEqual(finish.replayState, { response: { reasoningItems: [reasoningItem] } })
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})

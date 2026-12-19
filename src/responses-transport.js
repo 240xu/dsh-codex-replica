@@ -428,6 +428,18 @@ function imageDataUrl(mediaType, data) {
   return `data:${mediaType || 'image/png'};base64,${base64}`
 }
 
+function decodeAudioSentinel(text) {
+  if (typeof text !== 'string' || !text.startsWith('[[codex-input-audio:') || !text.endsWith(']]')) return undefined
+  try {
+    const encoded = text.slice('[[codex-input-audio:'.length, -2)
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'))
+    if (typeof parsed?.audio_url === 'string' && parsed.audio_url.length > 0) return { audio_url: parsed.audio_url }
+  } catch {
+    // Not a valid sentinel; keep it as ordinary text.
+  }
+  return undefined
+}
+
 function convertUserContent(content, resolveImage) {
   if (typeof content === 'string') {
     return [{ type: 'input_text', text: content }]
@@ -436,7 +448,9 @@ function convertUserContent(content, resolveImage) {
   let imageNumber = 0
   for (const block of content ?? []) {
     if (block.type === 'text' && typeof block.text === 'string') {
-      out.push({ type: 'input_text', text: block.text })
+      const audio = decodeAudioSentinel(block.text)
+      if (audio !== undefined) out.push({ type: 'input_audio', audio_url: audio.audio_url })
+      else out.push({ type: 'input_text', text: block.text })
     } else if (block.type === 'image') {
       if (block.offloaded === true) {
         out.push({ type: 'input_text', text: offloadedImagePlaceholder(block.attachment) })
@@ -763,6 +777,20 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       continue
     }
     if (message.role === 'assistant') {
+      const replayReasoning = message.source?.replayState?.response?.reasoningItems
+      if (Array.isArray(replayReasoning)) {
+        for (const item of replayReasoning) {
+          if (item?.type !== 'reasoning') continue
+          const replayItem = { type: 'reasoning' }
+          if (item.id !== undefined) replayItem.id = item.id
+          replayItem.summary = Array.isArray(item.summary) ? item.summary : []
+          if (Array.isArray(item.content) && item.content.length > 0) replayItem.content = item.content
+          if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) {
+            replayItem.encrypted_content = item.encrypted_content
+          }
+          input.push(replayItem)
+        }
+      }
       for (const block of message.content ?? []) {
         if (block.type === 'text' && typeof block.text === 'string') {
           input.push({
@@ -1559,6 +1587,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   resetIdle()
 
   const blocks = new Map()
+  const reasoningByIndex = new Map()
   let nextIndex = 0
   let finished = false
   let sawToolCall = false
@@ -1603,6 +1632,25 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const chunks = []
   const push = (chunk) => chunks.push(chunk)
+  const rememberReasoning = (index, item) => {
+    if (item?.type !== 'reasoning') return
+    const numeric = Number.isInteger(index) ? index : reasoningByIndex.size
+    reasoningByIndex.set(numeric, item)
+  }
+  const reasoningReplayState = () => {
+    const items = []
+    for (const [index, item] of [...reasoningByIndex.entries()].sort((left, right) => left[0] - right[0])) {
+      const replay = { type: 'reasoning' }
+      if (item.id !== undefined) replay.id = item.id
+      replay.summary = Array.isArray(item.summary) ? item.summary : []
+      if (Array.isArray(item.content) && item.content.length > 0) replay.content = item.content
+      if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) {
+        replay.encrypted_content = item.encrypted_content
+      }
+      items.push(replay)
+    }
+    return items.length > 0 ? { response: { reasoningItems: items } } : undefined
+  }
   let stop = false
   const handleEvent = (event) => {
     const type = event?.type
@@ -1665,6 +1713,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       }
       if (block === undefined) return
       if (block.kind === 'reasoning') {
+        rememberReasoning(event.output_index, item)
         const full = (item?.summary ?? []).map((part) => part.text ?? '').join('') || block.text
         block.text = full
         push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: full } })
@@ -1724,6 +1773,11 @@ export async function* streamResponses(ctx, options, config = {}) {
       }
     } else if (type === 'response.completed' || type === 'response.incomplete') {
       const responseInfo = event.response ?? {}
+      if (Array.isArray(responseInfo.output)) {
+        responseInfo.output.forEach((item, index) => {
+          if (item?.type === 'reasoning') rememberReasoning(Number.isInteger(item.output_index) ? item.output_index : index, item)
+        })
+      }
       const usage = mapUsage(responseInfo.usage)
       if (usage !== undefined) push({ type: 'usage', usage })
       if (blocks.size === 0 && !sawToolCall) {
@@ -1742,7 +1796,8 @@ export async function* streamResponses(ctx, options, config = {}) {
       } else {
         reason = { kind: 'stop' }
       }
-      push({ type: 'finish', reason })
+      const replayState = reasoningReplayState()
+      push({ type: 'finish', reason, ...(replayState === undefined ? {} : { replayState }) })
       finished = true
     } else if (type === 'response.failed' || type === 'error') {
       const message = event.response?.error?.message
