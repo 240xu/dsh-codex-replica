@@ -1,0 +1,37 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import vm from 'node:vm'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('..', import.meta.url))
+
+test('client bundle registers its module and exposes apply/inject without top-level errors', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  let registration
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(value) { registration = value },
+      },
+    },
+    Symbol,
+    Object,
+  }
+  vm.runInNewContext(source, sandbox, { filename: 'client.js' })
+  assert.ok(registration, 'module registration captured')
+  assert.equal(registration.id, '@local/dsh-codex-replica')
+  const react = {
+    createElement(...args) { return { type: 'element', args } },
+    Fragment: 'Fragment',
+    useState(initial) { return [initial, () => {}] },
+    useEffect() {},
+    useCallback(fn) { return fn },
+  }
+  const exports = registration.factory((name) => {
+    assert.equal(name, 'react')
+    return react
+  })
+  assert.equal(typeof exports.apply, 'function')
+  assert.deepEqual(Array.from(exports.inject), ['slots', 'locale'])
+})

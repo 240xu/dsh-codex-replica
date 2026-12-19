@@ -1,6 +1,9 @@
 window.__ModuleLoader__.load({
   id: '@local/dsh-codex-replica',
   factory(require) {
+    var module = { exports: {} }
+    var exports = module.exports
+    Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
     const React = require('react')
     const h = React.createElement
     const NS = 'codex-replica.settings'
