@@ -5,6 +5,13 @@ Codex environment. It is read-only for DSH and never stores user or model
 prompt text: reports contain hashes, lengths, tool names, counts, and
 findings only.
 
+By default it logs into the local DSH web gateway with the current local token
+(discovered from the local `dsh-web` log/url or `DSH_WEB_TOKEN`), reads
+`session/list` to select only current `codex`-preset sessions, and streams each
+session log in one pass. A per-session mtime/size/analyzer-version cache avoids
+re-reading unchanged sessions every cycle; pass `--no-api` to fall back to
+log-scan selection.
+
 ## What it checks
 
 - **Preset health**: optionally queries local DSH `agentPresets/list` and
@@ -41,6 +48,9 @@ Audit recent Codex sessions and preset health once:
 ```bash
 python3 scripts/codex-monitor.py --since-minutes 180 --check-presets
 ```
+
+Useful flags: `--no-api` (log-scan fallback), `--limit N`, `--all`,
+`--cache PATH`, `--api-url URL`, `--token TOKEN`.
 
 Run a watcher and keep an atomic latest report plus JSONL history:
 
