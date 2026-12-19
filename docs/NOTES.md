@@ -17,7 +17,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 185 tests passing at the time of this note.
+- `npm test` — 186 tests passing at the time of this note.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -68,9 +68,12 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      newest real user messages under Codex's 20k-token budget (ceil UTF-8
      bytes/4, text parts only, head/tail truncation notice) and the transport
      replays them after post-compaction context and before the summary.
-   - [ ] Manual `/compact` still uses DSH's own range selection (the private
-     transaction does not accept an injected range); media-only carryover is
-     reduced to the text fallback rather than preserving media.
+   - [x] Manual `/compact` runs a bundle-side full-prefix transaction via
+     public session APIs (`compaction/start`/`summary`/`end` + `user/message`
+     surface replace) with carryover capture. Residual: manual errors are
+     generic `Error` with a `code` field (cannot construct DSH's
+     `ManualCompactionError` without importing `@deepseek-ai/*`), and
+     media-only carryover is reduced to the text fallback.
 3. [x] **Reasoning replay** — capture reasoning output items (id, summary,
    content, encrypted_content) from the SSE stream into DSH's first-class
    assistant `source.replayState` finish envelope; DSH persists them durably, and
@@ -89,8 +92,25 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
    and the Responses adapter passes `attachments.imageHostPath(ref)`; the tag
    prefers the resolvable read-only path, falling back to the display name. The
    original client absolute path remains a host-only difference.
-7. [ ] **Remaining Codex loop features** — token-budget reminders, tool-output
-   pruning, skills/apps/plugins world-state instructions, request_permissions.
+7. [x] **Remaining Codex loop features** — verified against upstream defaults:
+   - [x] tool-output pruning: gpt-5.5 `truncation_policy` = 10,000 tokens;
+     live history applies the 1.2 serialization allowance = 12,000 tokens
+     (48,000 bytes). The transport already truncates function/custom tool
+     outputs at 12,000 tokens with Codex's head/tail marker; the test asserts
+     the 48 KB bound.
+   - [x] skills/apps/plugins world-state: skills instructions are implemented;
+     Codex apps/plugins sections are conditional on Codex apps/plugins config
+     and absent from all default golden requests (0 occurrences in
+     `docs/evidence/*.jsonl`); DSH exposes no Codex apps/plugins data.
+   - [x] token-budget reminders / request_permissions: upstream experimental
+     features are default-disabled (`codex-rs/features/src/lib.rs:2576-2581`,
+     `1740-1745`; token budget additionally requires an eligible ChatGPT plan +
+     Codex backend routes in `session/token_budget.rs:15-42`;
+     request_permissions is only registered under its feature in
+     `codex-rs/core/src/tools/spec_plan.rs:1704-1710` and depends on the Codex
+     app-server grant protocol), so emitting them by default would break
+     default gpt-5.5 parity; documented as upstream-gated / host-protocol work
+     rather than default-on bundle behavior.
 8. [ ] **Final verification and documentation** — full tests, strict diff/parity,
    provenance, docs truth pass.
 

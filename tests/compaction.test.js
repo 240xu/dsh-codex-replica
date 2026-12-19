@@ -232,3 +232,91 @@ test('compaction wrapper expands auto selection to the full prefix and records c
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('manual compactNow uses the Codex full prefix and replaces the whole non-system surface', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-compact-manual-full-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({ hooks: {} }), 'utf8')
+    process.env.CODEX_HOME = home
+    let nextSeq = 0
+    const events = []
+    const eventBySeq = new Map()
+    const append = (type, data, options = {}) => {
+      const event = { seq: nextSeq++, type, data, ...(options.surfaceOp === undefined ? {} : { surfaceOp: options.surfaceOp }), ...(options.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: options.sourceEventSeqs }) }
+      events.push(event)
+      eventBySeq.set(event.seq, event)
+      return event
+    }
+    append('system/message', { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } })
+    append('user/message', { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'old' }] })
+    append('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'reply' }] } })
+    const session = {
+      id: 'sess-manual',
+      surface: { nodes: [0, 1, 2] },
+      eventAt: (seq) => eventBySeq.get(seq),
+      snapshotEvents: () => events,
+      requestHeader: () => ({ config: { provider: 'codex-replica', model: 'm' }, tools: [{ name: 't' }] }),
+      deriveEventMessage: (event) => ({ role: event.type === 'system/message' ? 'system' : event.type === 'assistant/message' ? 'assistant' : 'user', content: event.data?.message?.content ?? event.data?.content ?? [] }),
+      append,
+    }
+    const captured = []
+    const meter = {
+      measure: () => ({ nodes: [{ seq: 0, tokens: 1, heuristicTokens: 1 }, { seq: 1, tokens: 5, heuristicTokens: 5 }, { seq: 2, tokens: 5, heuristicTokens: 5 }] }),
+      estimateMessage: () => 1,
+    }
+    let originalCalled = 0
+    const engine = {
+      ctx: { tokenMeter: meter, sessions: { async flush() {} } },
+      async compactIfNeeded() { return null },
+      async compactRegion() { throw new Error('not used') },
+      async compactNow() { originalCalled += 1; return null },
+      async summarize(input) {
+        captured.push(input)
+        return { summary: [{ type: 'text', text: 'SUM' }], rawOutput: 'raw', llmStreamCall: true, provider: 'codex-replica', model: 'm', maxTokens: 100 }
+      },
+    }
+    const agent = {
+      id: 'sess-manual',
+      options: { model: 'm' },
+      session: {
+        ...session,
+        header: { id: 'sess-manual', cwd: dir },
+        snapshotEvents: () => events,
+      },
+      async runMaintenance(task) { return task(new AbortController().signal) },
+    }
+    const { apply } = await import('../src/compaction-entry.js')
+    const listeners = new Map()
+    apply({
+      compaction: engine,
+      on(event, handler) { listeners.set(event, handler) },
+      effect() {},
+      get(name) { return name === 'compaction' ? engine : undefined },
+    }, {})
+    const result = await engine.compactNow(agent, new AbortController().signal, 'cmd-9')
+    assert.equal(originalCalled, 0)
+    assert.equal(captured.length, 1)
+    assert.equal(captured[0].messages.length, 3)
+    assert.equal(captured[0].messages[0].role, 'system')
+    assert.equal(captured[0].messages[2].role, 'assistant')
+    assert.deepEqual(result.shadowedSeqs, [1, 2])
+    assert.equal(result.shadowedTokenCount, 10)
+    assert.deepEqual(events.slice(-4).map((event) => event.type), ['compaction/start', 'compaction/summary', 'user/message', 'compaction/end'])
+    const start = events.at(-4)
+    assert.equal(start.data.sourceCommandId, 'cmd-9')
+    assert.equal(start.data.turn, null)
+    const checkpoint = events.at(-2)
+    assert.equal(checkpoint.data.source.kind, 'compact-checkpoint')
+    assert.deepEqual(checkpoint.surfaceOp, { op: 'replace', startSeq: 1, endSeq: 2 })
+    const { getCompactionCarryover, clearCompactionCarryover } = await import('../src/compaction-state.js')
+    assert.deepEqual(getCompactionCarryover('sess-manual'), [{ text: 'old' }])
+    clearCompactionCarryover('sess-manual')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})

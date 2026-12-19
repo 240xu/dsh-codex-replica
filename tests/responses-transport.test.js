@@ -596,6 +596,10 @@ test('history tool outputs are truncated with Codex token marker when over budge
   const output = body.input[2].output
   assert.match(output, /…\d+ tokens truncated…/)
   assert.ok(output.length < big.length)
+  // gpt-5.5 truncation_policy is 10,000 tokens; Codex applies the 1.2
+  // serialization allowance (12,000 tokens = 48,000 bytes) to live history.
+  assert.ok(Buffer.byteLength(output, 'utf8') <= 48_100)
+  assert.ok(Buffer.byteLength(output, 'utf8') > 47_900)
 })
 
 

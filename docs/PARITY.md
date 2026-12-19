@@ -497,12 +497,16 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
    parts), and the Responses transport replays them after post-compaction
    context re-injection and before the summary item, matching the golden order
    `context -> carryover user -> summary -> new user`. Carryover state is
-   rebuilt from durable session events on resume. Residual differences:
-   manual `/compact` still uses DSH `compactNow`'s own range selection (the
-   private transaction cannot accept an injected range) though it records the
-   carryover before/after the summary; carryover truncation uses a bundle
-   head/tail marker approximation, and media-only carryover is reduced to the
-   text fallback rather than preserving timestamped media.
+   rebuilt from durable session events on resume. Manual `/compact` now runs a
+   bundle-side transaction through public session APIs (`session.append`,
+   `compaction/start`/`summary`/`end`, `user/message` surface replace) using the
+   same full-prefix selection and carryover capture; because the bundle cannot
+   import DSH's `ManualCompactionError` class without violating the
+   no-`@deepseek-ai/*`-import constraint, manual failures carry the same `code`
+   field but are generic `Error` instances. Residual differences: carryover
+   truncation uses a bundle head/tail marker approximation, and media-only
+   carryover is reduced to the text fallback rather than preserving timestamped
+   media.
    The replica's own hook bridge implements the
    Codex `hooks.json` command-hook subset across `PreToolUse`, `PostToolUse`,
    `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `SubagentStart`,
@@ -548,19 +552,41 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
    to `<tmp>/hook_outputs/<thread_id>/<uuid>.txt` and replaced with
    `formatted_truncate_text`'s head/tail preview (`Warning: truncated output
    (original token count: N)` + `Total output lines: N` + `…N tokens
-   truncated…`) and a `Full hook output saved to: <path>` footer. `SubagentStart` /
-   `SubagentStop` map DSH `subagent/start` / `subagent/end`; `SessionEnd` runs
-   only for root sessions; `PreCompact` / `PostCompact` follow DSH's
-   `compaction/start` / `compaction/end` markers with `manual` vs `auto`
-   trigger. Verified with WorkBuddy: a `PreToolUse` hook blocked `exec_command`
-   with the Codex message and a `UserPromptSubmit` hook's additional context
-   appeared in the next request as a developer item. Token-budget reminders,
-   tool-output pruning policy, skills/apps/plugins world-state instructions,
-   and Codex's `request_permissions` feature are not implemented; hook
-   `updatedMCPToolOutput` (Codex itself rejects it as unsupported),
-   `permissionDecision: "ask"`, prompt/agent/MCP hook handlers, and
-   `updatedInput` for tools other than `exec_command`/`apply_patch` are also
-   not implemented.
+   truncated…`) and a `Full hook output saved to: <path>` footer. `SubagentStart`
+   runs before `spawn_agent` activation and `SubagentStop` runs on the serial
+   `agent/turn-stopping` seam for local subagents; `SessionEnd` runs only for
+   root sessions; `PreCompact`/`PostCompact` are driven by the bundle's
+   `codex-compaction` wrapper around the compaction service (manual vs auto
+   trigger). Hook `updatedMCPToolOutput` (Codex itself rejects it as
+   unsupported), `permissionDecision: "ask"`, prompt/agent/MCP hook handlers,
+   and `updatedInput` for tools other than `exec_command`/`apply_patch` remain
+   unimplemented.
+   History tool-output pruning is aligned with Codex's live-history policy:
+   gpt-5.5's `truncation_policy` is 10,000 tokens
+   (models-manager/models.json), Codex multiplies it by the 1.2 serialization
+   allowance (utils/output-truncation/src/lib.rs:50-52,
+   context_manager/history.rs:911-920), and the transport truncates
+   function/custom outputs at 12,000 tokens with the same `…N tokens truncated…`
+   head/tail marker. The remaining Codex loop features are upstream
+   default-disabled experimental features, so their absence is the default
+   gpt-5.5 shape: `Feature::TokenBudget` and `Feature::ContextManagement` are
+   `UnderDevelopment` with `default_enabled: false`
+   (codex-rs/features/src/lib.rs:2576-2581), and token-budget activation
+   additionally requires an eligible ChatGPT plan and Codex backend routes
+   (codex-rs/core/src/session/token_budget.rs:15-42);
+   `Feature::RequestPermissionsTool` is likewise `UnderDevelopment` /
+   `default_enabled: false` (codex-rs/features/src/lib.rs:1740-1745) and its
+   tool is only registered when enabled (codex-rs/core/src/tools/spec_plan.rs:1704-1710),
+   with grants flowing through the Codex app-server `request_permissions`
+   protocol. Skills instructions are implemented (`skillsInstructions`);
+   Codex apps/plugins world-state sections are only emitted when Codex
+   apps/plugins are configured and are absent from the default golden requests
+   (`apps_instructions`/`plugins_instructions` occur 0 times in
+   `docs/evidence/*.jsonl`), and DSH has no Codex apps/plugins source to
+   mirror. If those experimental Codex features are later enabled upstream,
+   token-budget reminders, apps/plugins sections, and `request_permissions`
+   need corresponding Codex auth/model-config and client grant protocols rather
+   than a default-on bundle change.
    Compaction requests now match Codex's local compaction shape: `tools: []`,
    `parallel_tool_calls: false`, `request_kind: "compaction"` with
    `compaction: {trigger:"manual", reason:"user_requested",
