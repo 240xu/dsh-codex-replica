@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Codex Replica",
+    "description": "Adds a Codex (openai/codex v0.179.0, gpt-5.5 profile) agent preset with Codex instructions, world-state context, and core tools.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,149 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  clearGoalTokenBudget,
+  getGoalTokenBudget,
+  goalTimeUsedSeconds,
+  goalTokensUsed,
+  goalTokensUsedIncludingPersisted,
+  isGoalBudgetLimited,
+  markGoalBudgetLimited,
+  setGoalTokenBudget,
+} from '../src/goal-state.js'
+
+function makeAgent(events) {
+  return {
+    id: 'goal-agent',
+    session: {
+      id: 'goal-session',
+      snapshotEvents: () => events,
+      append(type, data) {
+        events.push({ seq: events.length + 1, type, data: JSON.parse(JSON.stringify(data)) })
+      },
+    },
+  }
+}
+
+test('goal token budget is reconstructed from real session events without plugin records', () => {
+  const events = [
+    {
+      seq: 1,
+      type: 'tool/call',
+      data: { name: 'create_goal', arguments: JSON.stringify({ objective: 'ship it', token_budget: 300 }) },
+    },
+    {
+      seq: 2,
+      type: 'goal/change',
+      data: { kind: 'goal/change', version: 1, operation: 'create', goal: { id: 'goal-persist', objective: 'ship it' } },
+    },
+  ]
+  const first = makeAgent(events)
+  setGoalTokenBudget(first, 'goal-persist', 300)
+  assert.equal(getGoalTokenBudget(first, 'goal-persist'), 300)
+  assert.equal(events.some((event) => String(event.type).startsWith('plugin:')), false)
+  const second = makeAgent(events)
+  assert.equal(getGoalTokenBudget(second, 'goal-persist'), 300)
+  markGoalBudgetLimited(second, 'goal-persist')
+  assert.equal(isGoalBudgetLimited(second, 'goal-persist'), true)
+  clearGoalTokenBudget(second, 'goal-persist')
+  assert.equal(getGoalTokenBudget(second, 'goal-persist'), undefined)
+  assert.equal(isGoalBudgetLimited(second, 'goal-persist'), false)
+
+  // A new agent after a clear change no longer resurrects the old goal budget.
+  events.push({ seq: 3, type: 'goal/change', data: { kind: 'goal/change', version: 1, operation: 'clear', cleared: { id: 'goal-persist' } } })
+  assert.equal(getGoalTokenBudget(makeAgent(events), 'goal-persist'), undefined)
+})
+
+test('goalTokensUsed skips assistant usage recorded while Plan mode is active', () => {
+  const events = [
+    { seq: 1, type: 'goal/change', data: { operation: 'create' } },
+    { seq: 2, type: 'plan/mode', data: { active: true } },
+    { seq: 3, type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 50 } } },
+    { seq: 4, type: 'plan/mode', data: { active: false } },
+    { seq: 5, type: 'assistant/message', data: { usage: { inputTokens: 10, outputTokens: 5 } } },
+  ]
+  assert.equal(goalTokensUsed(makeAgent(events)), 15)
+})
+
+test('goalTimeUsedSeconds uses active intervals and falls back to view timestamps', () => {
+  const events = [
+    { seq: 1, time: 1000, type: 'goal/change', data: { operation: 'create', goal: { id: 'g-t' } } },
+    { seq: 2, time: 5000, type: 'goal/change', data: { operation: 'complete', goal: { id: 'g-t', phase: 'complete' } } },
+  ]
+  assert.equal(goalTimeUsedSeconds(makeAgent(events), { id: 'g-t', phase: 'complete', createdAt: 1000, updatedAt: 5000 }), 4)
+  assert.equal(goalTimeUsedSeconds({ createdAt: 1000, updatedAt: 12_000 }), 11)
+})
+
+test('goalTokensUsed only bills active intervals and honors Codex Plan mode messages', () => {
+  const events = [
+    { seq: 1, type: 'goal/change', data: { operation: 'create', goal: { id: 'g-active' } } },
+    { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 20 } } },
+    { seq: 3, type: 'goal/change', data: { operation: 'pause', goal: { id: 'g-active', phase: 'paused' } } },
+    { seq: 4, type: 'assistant/message', data: { usage: { inputTokens: 50, outputTokens: 50 } } },
+    { seq: 5, type: 'goal/change', data: { operation: 'resume', goal: { id: 'g-active', phase: 'active' } } },
+    { seq: 6, type: 'assistant/message', data: { usage: { inputTokens: 10, outputTokens: 5 } } },
+    { seq: 7, type: 'user/message', data: { source: { kind: 'codex-mode' }, content: [{ type: 'text', text: '<collaboration_mode># Plan Mode (Conversational)</collaboration_mode>' }] } },
+    { seq: 8, type: 'assistant/message', data: { usage: { inputTokens: 20, outputTokens: 20 } } },
+    { seq: 9, type: 'user/message', data: { source: { kind: 'codex-mode' }, content: [{ type: 'text', text: '<collaboration_mode># Default</collaboration_mode>' }] } },
+    { seq: 10, type: 'assistant/message', data: { usage: { inputTokens: 4, outputTokens: 1 } } },
+    { seq: 11, type: 'goal/change', data: { operation: 'complete', goal: { id: 'g-active', phase: 'complete' } } },
+    { seq: 12, type: 'assistant/message', data: { usage: { inputTokens: 99, outputTokens: 99 } } },
+  ]
+  assert.equal(goalTokensUsed(makeAgent(events)), 140)
+})
+
+test('goalTimeUsedSeconds accumulates active wall-clock intervals instead of turn deltas', () => {
+  const events = [
+    { seq: 1, time: 1000, type: 'goal/change', data: { operation: 'create', goal: { id: 'g-time' } } },
+    { seq: 2, time: 5000, type: 'goal/change', data: { operation: 'pause', goal: { id: 'g-time', phase: 'paused' } } },
+    { seq: 3, time: 10000, type: 'goal/change', data: { operation: 'resume', goal: { id: 'g-time', phase: 'active' } } },
+    { seq: 4, time: 14000, type: 'goal/change', data: { operation: 'complete', goal: { id: 'g-time', phase: 'complete' } } },
+  ]
+  const view = { id: 'g-time', phase: 'complete', createdAt: 1000, updatedAt: 14000 }
+  assert.equal(goalTimeUsedSeconds(makeAgent(events), view), 8)
+})
+
+test('goalTokensUsed aggregates active-window descendant assistant usage', () => {
+  const events = [
+    { seq: 1, time: 1000, type: 'goal/change', data: { operation: 'create', goal: { id: 'g-desc' } } },
+    { seq: 2, time: 3000, type: 'goal/change', data: { operation: 'pause', goal: { id: 'g-desc', phase: 'paused' } } },
+    { seq: 3, time: 5000, type: 'goal/change', data: { operation: 'resume', goal: { id: 'g-desc', phase: 'active' } } },
+  ]
+  const child = {
+    id: 'child-session',
+    snapshotEvents: () => [
+      { time: 2000, type: 'assistant/message', data: { usage: { inputTokens: 10, outputTokens: 5 } } },
+      { time: 4000, type: 'assistant/message', data: { usage: { inputTokens: 99, outputTokens: 99 } } },
+      { time: 6000, type: 'assistant/message', data: { usage: { inputTokens: 4, outputTokens: 1 } } },
+    ],
+  }
+  assert.equal(goalTokensUsed(makeAgent(events), { descendants: [child] }), 20)
+})
+
+test('goalTokensUsedIncludingPersisted reads non-live descendants from sessionQuery', async () => {
+  const events = [
+    { seq: 1, time: 1000, type: 'goal/change', data: { operation: 'create', goal: { id: 'g-persist' } } },
+  ]
+  const agent = makeAgent(events)
+  const ctx = {
+    get(name) {
+      if (name !== 'sessionQuery') return undefined
+      return {
+        async listSessions() {
+          return [
+            { header: { id: 'goal-session' }, live: true },
+            { header: { id: 'cold-child', parentSession: 'goal-session' }, live: false },
+          ]
+        },
+        async readSession(id) {
+          assert.equal(id, 'cold-child')
+          return {
+            events: [{ time: 2000, type: 'assistant/message', data: { usage: { inputTokens: 7, outputTokens: 3 } } }],
+          }
+        },
+      }
+    },
+  }
+  assert.equal(await goalTokensUsedIncludingPersisted(agent, ctx), 10)
+  assert.equal(await goalTokensUsedIncludingPersisted(agent, { get() { return undefined } }), 0)
+})

@@ -1,0 +1,1435 @@
+// Codex hooks.json support (command hooks on the Codex interception points).
+//
+// Codex loads hooks from `$CODEX_HOME/hooks.json` and the project's
+// `.codex/hooks.json`, matches PreToolUse/PostToolUse by regex on the tool
+// name, and feeds command hooks snake_case JSON on stdin (no trailing newline).
+// Hook additionalContext is a developer-role fragment in the model request.
+// This module implements the subset of Codex's hook protocol that maps onto
+// DSH's interception seams: SessionStart, UserPromptSubmit, PreToolUse,
+// PostToolUse, and Stop.
+
+import { spawn } from 'node:child_process'
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
+import { scrubbedChildEnv } from './env.js'
+import { takeCompletedExecOrigin } from './exec-sessions.js'
+
+const DEFAULT_TIMEOUT_MS = 600_000
+const MAX_CAPTURE_BYTES = 1_000_000
+
+const CODEX_TO_HOOK_TOOL = new Map([
+  ['exec_command', 'Bash'],
+  ['write_stdin', 'Bash'],
+  ['apply_patch', 'apply_patch'],
+  ['spawn_agent', 'spawn_agent'],
+])
+
+const HOOK_TOOL_ALIASES = new Map([
+  ['apply_patch', ['Write', 'Edit']],
+  ['spawn_agent', ['Agent']],
+])
+
+const BLOCKING_EXIT2_EVENTS = new Set([
+  'PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SubagentStop',
+])
+
+const activeHookProcesses = new Set()
+const asyncHookRunningByKey = new Map()
+const asyncHookQueue = []
+let hookRuntimeDisposed = false
+const pendingAsyncHookResults = new Map()
+
+function queueAsyncHookResult(threadId, parsed) {
+  if (threadId === undefined || threadId === null) return
+  const key = String(threadId)
+  if (key.length === 0) return
+  const texts = []
+  if (typeof parsed.systemMessage === 'string' && parsed.systemMessage.length > 0) texts.push(parsed.systemMessage)
+  if (typeof parsed.additionalContext === 'string' && parsed.additionalContext.length > 0) texts.push(parsed.additionalContext)
+  if (texts.length === 0) return
+  let entry = pendingAsyncHookResults.get(key)
+  if (entry === undefined) {
+    entry = []
+    pendingAsyncHookResults.set(key, entry)
+  }
+  entry.push(...texts)
+}
+
+export function drainAsyncHookResults(threadId) {
+  const key = String(threadId ?? '')
+  const entry = pendingAsyncHookResults.get(key)
+  if (entry === undefined) return []
+  pendingAsyncHookResults.delete(key)
+  return entry
+}
+
+export function hookToolName(name) {
+  return CODEX_TO_HOOK_TOOL.get(name) ?? name
+}
+
+export function hookMatcherMatches(pattern, input) {
+  if (pattern === undefined || pattern === '' || pattern === '*') return true
+  if (input === undefined || input === null) return false
+  if (/^[A-Za-z0-9_|]+$/.test(pattern)) {
+    return pattern.split('|').some((candidate) => candidate === input)
+  }
+  try {
+    return new RegExp(pattern).test(input)
+  } catch {
+    return false
+  }
+}
+
+export function hookInputForTool(name, args) {
+  if (name === 'exec_command') {
+    return { command: typeof args?.cmd === 'string' ? args.cmd : '' }
+  }
+  if (name === 'apply_patch') {
+    const patch = typeof args?.input === 'string' ? args.input : ''
+    return { command: patch }
+  }
+  return args ?? {}
+}
+
+export function codexPermissionMode() {
+  // The replica runs with approval_policy=never, which Codex maps to
+  // bypassPermissions in hook payloads.
+  return 'bypassPermissions'
+}
+
+function findProjectRoot(cwd) {
+  let current = cwd
+  while (true) {
+    if (existsSync(join(current, '.git'))) return current
+    const parent = dirname(current)
+    if (parent === current) return cwd
+    current = parent
+  }
+}
+
+export function discoverHookFiles(cwd, options = {}) {
+  const home = process.env.CODEX_HOME || join(homedir(), '.codex')
+  const files = []
+  const userFile = join(home, 'hooks.json')
+  if (existsSync(userFile)) files.push(userFile)
+  const trustProject = options.trustProject === true
+    || process.env.CODEX_REPLICA_TRUST_PROJECT_HOOKS === '1'
+  if (trustProject) {
+    const projectFile = join(findProjectRoot(cwd), '.codex', 'hooks.json')
+    if (existsSync(projectFile) && projectFile !== userFile) files.push(projectFile)
+  }
+  return files
+}
+
+const SUPPORTED_EVENTS = [
+  'PreToolUse',
+  'PostToolUse',
+  'SessionStart',
+  'UserPromptSubmit',
+  'Stop',
+  'SessionEnd',
+  'SubagentStart',
+  'SubagentStop',
+  'PreCompact',
+  'PostCompact',
+]
+
+export function parseHooksConfig(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const rootKeys = Object.keys(raw)
+  if (rootKeys.length !== 1 || rootKeys[0] !== 'hooks') return {}
+  const events = raw.hooks
+  if (events === null || typeof events !== 'object' || Array.isArray(events)) return {}
+  for (const event of Object.keys(events)) {
+    if (!SUPPORTED_EVENTS.includes(event)) return {}
+  }
+  const config = {}
+  for (const event of SUPPORTED_EVENTS) {
+    const groups = events?.[event]
+    if (groups === undefined) continue
+    if (!Array.isArray(groups)) return {}
+    const parsed = []
+    for (const group of groups) {
+      if (group === null || typeof group !== 'object' || Array.isArray(group)) return {}
+      if (Object.keys(group).some((key) => key !== 'matcher' && key !== 'hooks')) return {}
+      if (!Array.isArray(group.hooks)) return {}
+      if (group.matcher !== undefined && typeof group.matcher !== 'string') return {}
+      const hooks = []
+      for (const hook of group.hooks) {
+        if (hook === null || typeof hook !== 'object' || Array.isArray(hook)) return {}
+        const allowed = new Set([
+          'type', 'command', 'commandWindows', 'timeout', 'timeoutSec', 'async', 'onFailure',
+          'includeWorkspaceRoots', 'additionalContextLimit', 'statusMessage',
+        ])
+        if (Object.keys(hook).some((key) => !allowed.has(key))) return {}
+        if (hook.type === 'prompt' || hook.type === 'agent' || hook.type === 'mcp_tool') continue
+        if (hook.type !== 'command' || typeof hook.command !== 'string' || hook.command.length === 0) return {}
+        if (hook.timeout !== undefined && (typeof hook.timeout !== 'number' || !Number.isFinite(hook.timeout) || hook.timeout < 0)) return {}
+        if (hook.timeoutSec !== undefined && (typeof hook.timeoutSec !== 'number' || !Number.isFinite(hook.timeoutSec) || hook.timeoutSec < 0)) return {}
+        if (hook.async !== undefined && typeof hook.async !== 'boolean') return {}
+        if (hook.onFailure !== undefined && hook.onFailure !== 'continue' && hook.onFailure !== 'block') return {}
+        if (hook.includeWorkspaceRoots !== undefined && typeof hook.includeWorkspaceRoots !== 'boolean') return {}
+        if (hook.additionalContextLimit !== undefined && (typeof hook.additionalContextLimit !== 'number' || !Number.isFinite(hook.additionalContextLimit) || hook.additionalContextLimit < 0)) return {}
+        if (hook.statusMessage !== undefined && typeof hook.statusMessage !== 'string') return {}
+        const timeout = typeof hook.timeout === 'number'
+          ? hook.timeout
+          : typeof hook.timeoutSec === 'number' ? hook.timeoutSec : undefined
+        hooks.push({
+          command: hook.command,
+          timeoutSec: timeout,
+          async: hook.async === true,
+          onFailure: hook.onFailure === 'block' ? 'block' : 'continue',
+          includeWorkspaceRoots: hook.includeWorkspaceRoots === true,
+          additionalContextLimit: typeof hook.additionalContextLimit === 'number'
+            ? hook.additionalContextLimit
+            : undefined,
+          statusMessage: hook.statusMessage,
+        })
+      }
+      if (hooks.length === 0) continue
+      const matcher = event === 'UserPromptSubmit' || event === 'Stop'
+        ? undefined
+        : group.matcher
+      parsed.push({ matcher, hooks })
+    }
+    if (parsed.length > 0) config[event] = parsed
+  }
+  return config
+}
+
+export function loadHooksConfig(cwd, options = {}) {
+  const merged = {}
+  for (const file of discoverHookFiles(cwd, options)) {
+    try {
+      const parsed = parseHooksConfig(JSON.parse(readFileSync(file, 'utf8')))
+      for (const [event, groups] of Object.entries(parsed)) {
+        merged[event] = [...(merged[event] ?? []), ...groups]
+      }
+    } catch {
+      // Codex records a warning and continues when a hooks file is invalid.
+    }
+  }
+  return merged
+}
+
+export function matchingHookGroups(config, event, matcherInput) {
+  const groups = config?.[event] ?? []
+  const matched = []
+  for (const group of groups) {
+    if (group.matcher !== undefined) {
+      const inputs = Array.isArray(matcherInput) ? matcherInput : [matcherInput]
+      if (!inputs.some((input) => hookMatcherMatches(group.matcher, input))) continue
+    }
+    for (const hook of group.hooks) matched.push(hook)
+  }
+  return matched
+}
+
+function trimmedReason(text) {
+  if (typeof text !== 'string') return undefined
+  const trimmed = text.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+// Validate a PreToolUse hook's structured output like Codex's output_parser:
+// unsupported fields are a hook failure, not a block.
+function validatePreToolUse(specific, wire) {
+  if (wire?.continue === false) return 'PreToolUse hook returned unsupported continue:false'
+  if (wire?.stopReason !== undefined) return 'PreToolUse hook returned unsupported stopReason'
+  if (wire?.suppressOutput === true) return 'PreToolUse hook returned unsupported suppressOutput'
+  const decision = specific.permissionDecision
+  if (specific.updatedInput !== undefined && decision !== 'allow') {
+    return 'PreToolUse hook returned updatedInput without permissionDecision:allow'
+  }
+  if (decision === 'allow') {
+    if (specific.updatedInput === undefined) {
+      return 'PreToolUse hook returned unsupported permissionDecision:allow'
+    }
+    return undefined
+  }
+  if (decision === 'ask') {
+    return 'PreToolUse hook returned unsupported permissionDecision:ask'
+  }
+  if (decision === 'deny') {
+    if (trimmedReason(specific.permissionDecisionReason) === undefined) {
+      return 'PreToolUse hook returned permissionDecision:deny without a non-empty permissionDecisionReason'
+    }
+    return undefined
+  }
+  if (specific.permissionDecisionReason !== undefined) {
+    return 'PreToolUse hook returned permissionDecisionReason without permissionDecision'
+  }
+  // Legacy universal decision/reason fields.
+  if (wire?.decision === 'approve') {
+    return 'PreToolUse hook returned unsupported decision:approve'
+  }
+  if (wire?.decision === 'block') {
+    if (trimmedReason(wire.reason) === undefined) {
+      return 'PreToolUse hook returned decision:block without a non-empty reason'
+    }
+    return undefined
+  }
+  if (wire?.reason !== undefined) {
+    return 'PreToolUse hook returned reason without decision'
+  }
+  return undefined
+}
+
+function validatePostToolUse(specific, wire) {
+  if (wire?.suppressOutput === true) return 'PostToolUse hook returned unsupported suppressOutput'
+  if (specific.updatedMCPToolOutput !== undefined) {
+    return 'PostToolUse hook returned unsupported updatedMCPToolOutput'
+  }
+  if (wire?.continue === false) return undefined
+  if (wire?.decision === 'block' && trimmedReason(wire.reason) === undefined) {
+    return 'PostToolUse hook returned decision:block without a non-empty reason'
+  }
+  if (wire?.decision !== 'block' && wire?.reason !== undefined) {
+    return 'PostToolUse hook returned reason without decision'
+  }
+  return undefined
+}
+
+function hooksOptedIntoWorkspaceRoots(config, event, matcherInput) {
+  const hooks = matchingHookGroups(config, event, matcherInput)
+  return hooks.some((hook) => hook.includeWorkspaceRoots === true)
+}
+
+const HOOK_COMMON_FIELDS = ['continue', 'stopReason', 'suppressOutput', 'systemMessage']
+const HOOK_EVENT_FIELDS = {
+  PreToolUse: new Set([...HOOK_COMMON_FIELDS, 'decision', 'reason', 'hookSpecificOutput']),
+  PostToolUse: new Set([...HOOK_COMMON_FIELDS, 'decision', 'reason', 'hookSpecificOutput']),
+  UserPromptSubmit: new Set([...HOOK_COMMON_FIELDS, 'decision', 'reason', 'hookSpecificOutput']),
+  Stop: new Set([...HOOK_COMMON_FIELDS, 'decision', 'reason']),
+  SubagentStop: new Set([...HOOK_COMMON_FIELDS, 'decision', 'reason']),
+  SessionStart: new Set([...HOOK_COMMON_FIELDS, 'hookSpecificOutput']),
+  SubagentStart: new Set([...HOOK_COMMON_FIELDS, 'hookSpecificOutput']),
+  PreCompact: new Set(HOOK_COMMON_FIELDS),
+  PostCompact: new Set(HOOK_COMMON_FIELDS),
+  SessionEnd: new Set(HOOK_COMMON_FIELDS),
+}
+const HOOK_SPECIFIC_EVENTS = new Set(['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'SessionStart', 'SubagentStart'])
+
+function validateHookWire(wire, event) {
+  const fields = HOOK_EVENT_FIELDS[event] ?? new Set(HOOK_COMMON_FIELDS)
+  for (const key of Object.keys(wire)) {
+    if (!fields.has(key)) return `hook returned unsupported field: ${key}`
+  }
+  if (wire.continue !== undefined && typeof wire.continue !== 'boolean') return 'hook returned non-boolean continue'
+  if (wire.suppressOutput !== undefined && typeof wire.suppressOutput !== 'boolean') return 'hook returned non-boolean suppressOutput'
+  if (wire.stopReason !== undefined && typeof wire.stopReason !== 'string') return 'hook returned non-string stopReason'
+  if (wire.systemMessage !== undefined && typeof wire.systemMessage !== 'string') return 'hook returned non-string systemMessage'
+  if (wire.reason !== undefined && typeof wire.reason !== 'string') return 'hook returned non-string reason'
+  if (wire.decision !== undefined && wire.decision !== 'block' && wire.decision !== 'approve') {
+    return `${event} hook returned unsupported decision: ${String(wire.decision)}`
+  }
+  if (wire.decision === 'approve' && event !== 'PreToolUse') {
+    return `${event} hook returned unsupported decision:approve`
+  }
+  if (wire.decision === 'block' && !['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SubagentStop'].includes(event)) {
+    return `${event} hook returned unsupported decision:block`
+  }
+  if (wire.hookSpecificOutput !== undefined) {
+    if (!HOOK_SPECIFIC_EVENTS.has(event)) return `${event} hook returned unsupported hookSpecificOutput`
+    const specific = wire.hookSpecificOutput
+    if (specific === null || typeof specific !== 'object' || Array.isArray(specific)) {
+      return `${event} hook returned non-object hookSpecificOutput`
+    }
+    const allowed = event === 'PreToolUse'
+      ? new Set(['hookEventName', 'permissionDecision', 'permissionDecisionReason', 'updatedInput', 'additionalContext'])
+      : event === 'PostToolUse'
+        ? new Set(['hookEventName', 'additionalContext', 'updatedMCPToolOutput'])
+        : new Set(['hookEventName', 'additionalContext'])
+    for (const key of Object.keys(specific)) {
+      if (!allowed.has(key)) return `${event} hook returned unsupported hookSpecificOutput field: ${key}`
+    }
+    if (typeof specific.hookEventName !== 'string' || specific.hookEventName.length === 0) {
+      return `${event} hook returned hookSpecificOutput without hookEventName`
+    }
+    if (specific.hookEventName !== event) {
+      return `${event} hook returned mismatched hookEventName: ${String(specific.hookEventName)}`
+    }
+    if (specific.additionalContext !== undefined && typeof specific.additionalContext !== 'string') {
+      return `${event} hook returned non-string additionalContext`
+    }
+    if (specific.permissionDecisionReason !== undefined && typeof specific.permissionDecisionReason !== 'string') {
+      return `${event} hook returned non-string permissionDecisionReason`
+    }
+    if (event === 'PreToolUse' && specific.permissionDecision !== undefined
+      && !['allow', 'ask', 'deny'].includes(specific.permissionDecision)) {
+      return `PreToolUse hook returned unsupported permissionDecision: ${String(specific.permissionDecision)}`
+    }
+  }
+  return undefined
+}
+
+async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, options = {}) {
+  const trimmed = stdout.trim()
+  let wire
+  let invalidReason
+  if (exitCode === 0 && trimmed.length > 0) {
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      let parsed
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch {
+        invalidReason = 'hook returned invalid JSON output'
+      }
+      if (invalidReason === undefined) {
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          invalidReason = 'hook returned a non-object JSON value'
+        } else {
+          wire = parsed
+        }
+      }
+    } else {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) wire = parsed
+      } catch {
+        // Plain stdout is handled per event below.
+      }
+    }
+  }
+  if (exitCode !== 0 && exitCode !== 2) {
+    invalidReason = options.timedOut === true
+      ? 'hook timed out'
+      : options.aborted === true
+        ? 'hook aborted'
+        : exitCode === undefined
+          ? 'hook exited without a status'
+          : `hook exited with code ${exitCode}`
+  }
+  if (wire !== undefined && invalidReason === undefined) {
+    invalidReason = validateHookWire(wire, event)
+  }
+  const specific = wire?.hookSpecificOutput ?? {}
+  const additionalContext = typeof specific.additionalContext === 'string'
+    ? specific.additionalContext
+    : undefined
+  let decision = undefined
+  let reason = typeof wire?.reason === 'string' ? wire.reason : undefined
+  let stop = false
+  let context = exitCode === 0 && invalidReason === undefined ? additionalContext : undefined
+  if (exitCode === 0 && wire !== undefined && invalidReason === undefined) {
+    if (event === 'PreToolUse') {
+      invalidReason = validatePreToolUse(specific, wire)
+      if (invalidReason === undefined) {
+        if (specific.permissionDecision === 'deny') {
+          decision = 'deny'
+          reason = trimmedReason(specific.permissionDecisionReason) ?? reason
+        } else if (wire.decision === 'block') {
+          decision = 'deny'
+          reason = trimmedReason(wire.reason) ?? reason
+        }
+      }
+    } else if (event === 'PostToolUse') {
+      invalidReason = validatePostToolUse(specific, wire)
+      if (invalidReason === undefined) {
+        if (wire.continue === false) {
+          stop = true
+          reason = wire.stopReason ?? reason
+        } else if (wire.decision === 'block') {
+          decision = 'deny'
+          reason = trimmedReason(wire.reason) ?? reason
+        }
+      }
+    } else if (event === 'UserPromptSubmit' || event === 'Stop' || event === 'SubagentStop') {
+      if (wire.continue === false) {
+        stop = true
+        reason = wire.stopReason ?? reason
+      } else if (wire.decision === 'block') {
+        if (trimmedReason(wire.reason) === undefined) {
+          invalidReason = `${event} hook returned decision:block without a non-empty reason`
+        } else {
+          decision = 'deny'
+          reason = trimmedReason(wire.reason)
+        }
+      }
+    } else if (wire.continue === false) {
+      // SessionStart/SubagentStart/PreCompact/PostCompact/SessionEnd: the
+      // universal `continue` flag stops the run in Codex rather than blocking.
+      stop = true
+      reason = wire.stopReason ?? reason
+    }
+  }
+  if (exitCode === 2) {
+    const blockText = stderr.trim()
+    if (BLOCKING_EXIT2_EVENTS.has(event)) {
+      if (blockText.length > 0) {
+        decision = 'deny'
+        reason = blockText
+        invalidReason = undefined
+        stop = false
+      } else {
+        // Codex treats exit 2 without the required stderr text as a failed hook,
+        // not a block, with an event-specific diagnostic.
+        const messages = {
+          PreToolUse: 'PreToolUse hook exited with code 2 but did not write a blocking reason to stderr',
+          UserPromptSubmit: 'UserPromptSubmit hook exited with code 2 but did not write a blocking reason to stderr',
+          PostToolUse: 'PostToolUse hook exited with code 2 but did not write feedback to stderr',
+          Stop: 'Stop hook exited with code 2 but did not write a continuation prompt to stderr',
+          SubagentStop: 'SubagentStop hook exited with code 2 but did not write a continuation prompt to stderr',
+        }
+        invalidReason = messages[event] ?? `hook exited with code ${exitCode}`
+      }
+    } else {
+      invalidReason = `${event} hook failed with exit code 2${blockText.length > 0 ? `: ${blockText}` : ''}`
+    }
+  }
+  if (invalidReason !== undefined) {
+    decision = undefined
+    reason = undefined
+    stop = false
+    context = undefined
+  }
+  if (context === undefined && invalidReason === undefined && exitCode === 0 && wire === undefined
+    && (event === 'SessionStart' || event === 'UserPromptSubmit'
+      || event === 'SubagentStart') && trimmed.length > 0) {
+    context = trimmed
+  }
+  // Codex's default additional-context token limit is 2,500; the hook's
+  // additionalContextLimit overrides it. Plain stdout contexts are subject to
+  // the same limit.
+  if (context !== undefined) {
+    context = await spillHookText(context, hookLimit, { threadId: options?.threadId, hookOutputDir: options?.hookOutputDir })
+  }
+  // PreToolUse updatedInput is honored only with permissionDecision:allow;
+  // the last hook's rewrite wins in Codex.
+  const updatedInput = invalidReason === undefined && event === 'PreToolUse'
+    && specific.permissionDecision === 'allow'
+    && specific.updatedInput !== undefined
+    ? specific.updatedInput
+    : undefined
+  return {
+    decision,
+    reason,
+    additionalContext: context,
+    updatedInput,
+    stop,
+    invalidReason,
+    systemMessage: typeof wire?.systemMessage === 'string' ? wire.systemMessage : undefined,
+  }
+}
+
+function effectiveHookTimeoutMs(hook, event) {
+  const configured = hook?.timeoutSec
+  const hasConfigured = configured !== undefined && Number.isFinite(Number(configured))
+  let ms = hasConfigured ? Number(configured) * 1000 : (event === 'SessionEnd' ? 1000 : DEFAULT_TIMEOUT_MS)
+  ms = Math.max(1000, Math.trunc(ms))
+  if (event === 'SessionEnd') ms = Math.min(3000, ms)
+  return ms
+}
+
+function runHookProcess(hook, payload, cwd, signal, event) {
+  return new Promise((resolve) => {
+    const timeoutMs = effectiveHookTimeoutMs(hook, event)
+    const stdoutDecoder = new StringDecoder('utf8')
+    const stderrDecoder = new StringDecoder('utf8')
+    let stdout = ''
+    let stderr = ''
+    let stdoutBytes = 0
+    let stderrBytes = 0
+    let settled = false
+    let terminating = false
+    let timedOut = false
+    let aborted = false
+    let killTimer
+    let hardTimer
+    let child
+    try {
+      child = spawn(hook.command, {
+        shell: true,
+        cwd,
+        env: scrubbedChildEnv(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: true,
+        windowsHide: true,
+      })
+    } catch (error) {
+      resolve({ exitCode: undefined, stdout: '', stderr: String(error?.message ?? error) })
+      return
+    }
+    activeHookProcesses.add(child)
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearTimeout(killTimer)
+      clearTimeout(hardTimer)
+      signal?.removeEventListener('abort', onAbort)
+      activeHookProcesses.delete(child)
+      resolve(result)
+    }
+    const sendSignal = (name) => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, name)
+        else child.kill(name)
+      } catch {
+        try {
+          child.kill(name)
+        } catch {
+          // process already gone
+        }
+      }
+    }
+    const terminate = (reason) => {
+      if (terminating || settled) return
+      terminating = true
+      if (reason === 'timeout') timedOut = true
+      if (reason === 'abort') aborted = true
+      sendSignal('SIGTERM')
+      killTimer = setTimeout(() => sendSignal('SIGKILL'), 500)
+      hardTimer = setTimeout(() => {
+        finish({ exitCode: undefined, stdout, stderr, timedOut, aborted })
+      }, 2500)
+    }
+    const onAbort = () => terminate('abort')
+    const timer = setTimeout(() => terminate('timeout'), timeoutMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) terminate('abort')
+    child.stdout?.on('data', (chunk) => {
+      const remaining = MAX_CAPTURE_BYTES - stdoutBytes
+      if (remaining <= 0) return
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk
+      stdout += stdoutDecoder.write(slice)
+      stdoutBytes += slice.length
+    })
+    child.stderr?.on('data', (chunk) => {
+      const remaining = MAX_CAPTURE_BYTES - stderrBytes
+      if (remaining <= 0) return
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk
+      stderr += stderrDecoder.write(slice)
+      stderrBytes += slice.length
+    })
+    child.on('error', (error) => {
+      finish({ exitCode: undefined, stdout, stderr: stderr || String(error?.message ?? error) })
+    })
+    child.on('close', (code) => {
+      stdout += stdoutDecoder.end()
+      stderr += stderrDecoder.end()
+      finish({ exitCode: code ?? undefined, stdout, stderr, timedOut, aborted })
+    })
+    child.stdin?.on('error', () => {})
+    child.stdin?.end(JSON.stringify(payload))
+  })
+}
+
+function drainAsyncHookQueue() {
+  if (hookRuntimeDisposed) {
+    asyncHookQueue.length = 0
+    asyncHookRunningByKey.clear()
+    return
+  }
+  for (let index = 0; index < asyncHookQueue.length; index += 1) {
+    const entry = asyncHookQueue[index]
+    const running = asyncHookRunningByKey.get(entry.key) ?? 0
+    if (running >= 8) continue
+    asyncHookQueue.splice(index, 1)
+    asyncHookRunningByKey.set(entry.key, running + 1)
+    Promise.resolve().then(entry.task).catch(() => {}).finally(() => {
+      const next = (asyncHookRunningByKey.get(entry.key) ?? 1) - 1
+      if (next <= 0) asyncHookRunningByKey.delete(entry.key)
+      else asyncHookRunningByKey.set(entry.key, next)
+      drainAsyncHookQueue()
+    })
+    return
+  }
+}
+
+function scheduleAsyncHook(task, key = 'global') {
+  if (hookRuntimeDisposed) return
+  asyncHookQueue.push({ key: String(key ?? 'global'), task })
+  drainAsyncHookQueue()
+}
+
+function recordHookSessionEvent(options, type, data) {
+  try {
+    if (typeof options?.session?.append === 'function') options.session.append(type, data)
+  } catch {
+    // Hook audit records are diagnostic only.
+  }
+}
+
+export async function runHookEvent(config, event, payload, options) {
+  const groups = matchingHookGroups(config, event, options?.matcherInput)
+  let decision
+  let reason
+  let stop = false
+  let updatedInput
+  let systemMessage
+  let statusMessage
+  const contexts = []
+  const results = []
+  const hookTurn = typeof options?.turn === 'number' && Number.isSafeInteger(options.turn) && options.turn >= 0
+    ? options.turn
+    : 0
+  const recordInvoked = (hook) => recordHookSessionEvent(options, 'hook/invoked', {
+    turn: hookTurn,
+    point: event,
+    dialect: 'codex',
+    handlerId: hook.command,
+  })
+  const recordResult = (hook, parsed, result, durationMs) => {
+    const data = {
+      turn: hookTurn,
+      point: event,
+      handlerId: hook.command,
+      decision: parsed.decision
+        ?? (parsed.stop ? 'stop' : parsed.invalidReason !== undefined ? 'failed' : 'continue'),
+      durationMs: Math.max(0, Math.round(durationMs)),
+    }
+    if (typeof result.exitCode === 'number') data.exitCode = result.exitCode
+    const stderr = String(result.stderr ?? '').trim()
+    if (stderr.length > 0) data.stderrSummary = stderr.slice(0, 500)
+    recordHookSessionEvent(options, 'hook/result', data)
+  }
+  for (const hook of groups) {
+    const payloadForHook = payload
+    recordInvoked(hook)
+    if (hook.async === true) {
+      // Codex starts async hooks without waiting for their result; they do not
+      // affect the current operation.
+      const asyncKey = String(options?.threadId ?? payload?.session_id ?? options?.session?.id ?? 'global')
+      scheduleAsyncHook(async () => {
+        const startedAt = Date.now()
+        const result = await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event)
+        const parsed = await parseHookOutput(
+          result.exitCode,
+          result.stdout,
+          result.stderr,
+          event,
+          hook.additionalContextLimit,
+          {
+            threadId: options?.threadId ?? payload?.session_id,
+            hookOutputDir: options?.hookOutputDir,
+            timedOut: result.timedOut === true,
+            aborted: result.aborted === true,
+          },
+        )
+        recordResult(hook, parsed, result, Date.now() - startedAt)
+        if (parsed.invalidReason === undefined && parsed.decision !== 'deny' && !parsed.stop) {
+          queueAsyncHookResult(options?.threadId ?? payload?.session_id ?? options?.session?.id, parsed)
+        }
+      }, asyncKey)
+      continue
+    }
+    const startedAt = Date.now()
+    const result = await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event)
+    const parsed = await parseHookOutput(
+      result.exitCode,
+      result.stdout,
+      result.stderr,
+      event,
+      hook.additionalContextLimit,
+      {
+        threadId: options?.threadId ?? payload?.session_id,
+        hookOutputDir: options?.hookOutputDir,
+        timedOut: result.timedOut === true,
+        aborted: result.aborted === true,
+      },
+    )
+    recordResult(hook, parsed, result, Date.now() - startedAt)
+    results.push({ hook, parsed, result })
+    if (parsed.stop) {
+      stop = true
+      if (reason === undefined && parsed.reason !== undefined) reason = parsed.reason
+    }
+    if (parsed.systemMessage !== undefined) systemMessage = parsed.systemMessage
+    if (parsed.statusMessage !== undefined) statusMessage = parsed.statusMessage
+    if (parsed.invalidReason === undefined && parsed.decision === 'deny' && decision === undefined) {
+      decision = 'deny'
+      reason = parsed.reason
+    }
+    if (parsed.additionalContext !== undefined) contexts.push(parsed.additionalContext)
+    if (parsed.updatedInput !== undefined) updatedInput = parsed.updatedInput
+    // Codex marks a hook Failed on non-zero exit, timeout, spawn error, or
+    // invalid JSON output. `onFailure: "block"` turns that failure into a
+    // block with Codex's exact wording; SessionEnd never blocks.
+    const failed = parsed.invalidReason !== undefined
+      || result.exitCode === undefined
+      || (result.exitCode !== 0 && result.exitCode !== 2)
+    if (failed && hook.onFailure === 'block' && event !== 'SessionEnd') {
+      decision = 'deny'
+      reason = `${event} hook failed. This hook is configured to block continuation on failure.`
+    }
+  }
+  return {
+    decision,
+    reason,
+    additionalContexts: contexts,
+    updatedInput,
+    stop,
+    results,
+    ...(systemMessage !== undefined ? { systemMessage } : {}),
+    ...(statusMessage !== undefined ? { statusMessage } : {}),
+  }
+}
+
+// Codex PreToolUse `updatedInput` rewrites a tool's arguments for this call.
+// DSH freezes the parsed ToolExecution arguments before policy, so the hook
+// bridge records the rewrite keyed by callId and the tool body consumes it.
+const hookInputRewrites = new Map()
+const HOOK_REWRITE_TTL_MS = 5 * 60 * 1000
+const MAX_HOOK_REWRITES = 1000
+
+function pruneHookInputRewrites() {
+  const now = Date.now()
+  for (const [key, entry] of hookInputRewrites) {
+    if (entry.expiresAt <= now) hookInputRewrites.delete(key)
+  }
+  while (hookInputRewrites.size >= MAX_HOOK_REWRITES) {
+    const oldest = hookInputRewrites.keys().next().value
+    if (oldest === undefined) break
+    hookInputRewrites.delete(oldest)
+  }
+}
+
+export function recordHookInputRewrite(callId, rewrite, sessionId) {
+  pruneHookInputRewrites()
+  const key = `${sessionId ?? ''}:${String(callId)}`
+  hookInputRewrites.set(key, { rewrite, expiresAt: Date.now() + HOOK_REWRITE_TTL_MS })
+}
+
+export function consumeHookInputRewrite(callId, sessionId) {
+  pruneHookInputRewrites()
+  if (sessionId !== undefined) {
+    const key = `${sessionId}:${String(callId)}`
+    const entry = hookInputRewrites.get(key)
+    hookInputRewrites.delete(key)
+    return entry?.rewrite
+  }
+  const exact = hookInputRewrites.get(`:${String(callId)}`)
+  if (exact !== undefined) {
+    hookInputRewrites.delete(`:${String(callId)}`)
+    return exact.rewrite
+  }
+  const suffix = `:${String(callId)}`
+  for (const [key, entry] of hookInputRewrites) {
+    if (!key.endsWith(suffix)) continue
+    hookInputRewrites.delete(key)
+    return entry.rewrite
+  }
+  return undefined
+}
+
+export function hookInputRewriteFor(toolName, updatedInput) {
+  if (updatedInput === null || typeof updatedInput !== 'object' || Array.isArray(updatedInput)) {
+    throw new Error('hook returned updatedInput that is not an object')
+  }
+  if (toolName === 'exec_command') {
+    if (typeof updatedInput.command !== 'string') {
+      throw new Error('hook returned updatedInput without string field `command`')
+    }
+    return { cmd: updatedInput.command }
+  }
+  if (toolName === 'apply_patch') {
+    if (typeof updatedInput.command !== 'string') {
+      throw new Error('hook returned updatedInput without string field `command`')
+    }
+    return { input: updatedInput.command }
+  }
+  throw new Error(`hook returned updatedInput for unsupported tool ${toolName}; only exec_command and apply_patch support updatedInput`)
+}
+
+// Codex keeps hook additional context within a 2,500-token model-visible
+// budget (DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT, overridable per hook with
+// additionalContextLimit). Oversized text is written in full to
+// `<temp_dir>/hook_outputs/<thread_id>/<uuid>.txt` and replaced with
+// formatted_truncate_text's head/tail preview plus a recovery-path footer.
+const DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT = 2500
+const APPROX_BYTES_PER_TOKEN = 4
+
+function approxTokenCount(text) {
+  const bytes = Buffer.byteLength(text, 'utf8')
+  return Math.ceil(bytes / APPROX_BYTES_PER_TOKEN)
+}
+
+function floorUtf8Boundary(buffer, index) {
+  let cursor = Math.min(index, buffer.length)
+  while (cursor > 0 && cursor < buffer.length && (buffer[cursor] & 0xc0) === 0x80) cursor -= 1
+  return cursor
+}
+
+function ceilUtf8Boundary(buffer, index) {
+  let cursor = Math.min(index, buffer.length)
+  while (cursor < buffer.length && (buffer[cursor] & 0xc0) === 0x80) cursor += 1
+  return cursor
+}
+
+function formattedTruncateText(text, tokenLimit) {
+  const maxBytes = tokenLimit * APPROX_BYTES_PER_TOKEN
+  const buffer = Buffer.from(text, 'utf8')
+  if (buffer.length <= maxBytes) return text
+  const leftBudget = Math.floor(maxBytes / 2)
+  const rightBudget = maxBytes - leftBudget
+  const leftEnd = floorUtf8Boundary(buffer, leftBudget)
+  const rightStart = ceilUtf8Boundary(buffer, buffer.length - rightBudget)
+  const removedTokens = Math.ceil((buffer.length - maxBytes) / APPROX_BYTES_PER_TOKEN)
+  const marker = `…${removedTokens} tokens truncated…`
+  const originalTokens = approxTokenCount(text)
+  // Rust's str::lines(): split on \n, strip a trailing \r, and a trailing
+  // newline does not start a new line.
+  const lines = text.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+  const totalLines = text.length === 0 ? 0 : (text.endsWith('\n') ? lines.length - 1 : lines.length)
+  const header = `Warning: truncated output (original token count: ${originalTokens})\nTotal output lines: ${totalLines}\n\n`
+  return `${header}${buffer.subarray(0, leftEnd).toString('utf8')}${marker}${buffer.subarray(Math.max(leftEnd, rightStart)).toString('utf8')}`
+}
+
+const DEFAULT_HOOK_OUTPUT_DIR = join(tmpdir(), 'hook_outputs')
+
+function safeThreadComponent(threadId) {
+  let cleaned = String(threadId ?? 'hook')
+    .replace(/[^A-Za-z0-9._-]/g, '_')
+    .slice(0, 80)
+  if (cleaned.length === 0) cleaned = 'hook'
+  if (cleaned.startsWith('.')) cleaned = `_${cleaned}`
+  return cleaned
+}
+
+function hookOutputRoot(options = {}) {
+  return typeof options.hookOutputDir === 'string' && options.hookOutputDir.length > 0
+    ? options.hookOutputDir
+    : DEFAULT_HOOK_OUTPUT_DIR
+}
+
+async function spillHookText(text, tokenLimit, options = {}) {
+  const limit = Number.isFinite(tokenLimit) && tokenLimit >= 0
+    ? Math.floor(tokenLimit)
+    : DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT
+  if (limit === 0 || approxTokenCount(text) <= limit) return text
+  let footer = ''
+  let previewLimit = limit
+  try {
+    const dir = join(hookOutputRoot(options), safeThreadComponent(options.threadId))
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    const path = join(dir, `${randomUUID()}.txt`)
+    await writeFile(path, text, { encoding: 'utf8', mode: 0o600 })
+    footer = `\n\nFull hook output saved to: ${path}`
+    previewLimit = Math.max(0, limit - approxTokenCount(footer))
+  } catch {
+    footer = ''
+  }
+  return `${formattedTruncateText(text, previewLimit)}${footer}`
+}
+
+export function hookContextMessage(texts) {
+  if (texts.length === 0) return undefined
+  return {
+    role: 'user',
+    source: { kind: 'codex-hook', form: 'instructions' },
+    content: texts.map((text) => ({ type: 'text', text })),
+    id: randomUUID(),
+  }
+}
+
+function lastAssistantText(agent) {
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index]
+      if (event?.type !== 'assistant/message') continue
+      const text = (event.data?.message?.content ?? [])
+        .filter((part) => part?.type === 'text')
+        .map((part) => part.text)
+        .join('')
+      if (text.length > 0) return text
+    }
+  } catch {
+    // best effort
+  }
+  return null
+}
+
+function currentTurnNumber(agent) {
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index]
+      if (event?.type === 'turn/start') return event.data?.turn
+    }
+  } catch {
+    // best effort
+  }
+  return undefined
+}
+
+function isSubagentSessionHeader(header) {
+  return header?.origin === 'subagent'
+    || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+}
+
+function contentText(blocks) {
+  if (typeof blocks === 'string') return blocks
+  if (!Array.isArray(blocks)) return ''
+  return blocks
+    .filter((part) => part?.type === 'text')
+    .map((part) => part.text)
+    .join('')
+}
+
+function hookBase(agent, event, model, cwd, turnId) {
+  const header = agent?.session?.header
+  return {
+    session_id: String(agent?.session?.id ?? agent?.id ?? ''),
+    ...(turnId !== undefined ? { turn_id: String(turnId) } : {}),
+    transcript_path: null,
+    cwd,
+    hook_event_name: event,
+    model: model ?? '',
+    permission_mode: codexPermissionMode(),
+    ...(isSubagentSessionHeader(header)
+      ? { agent_id: String(agent?.session?.id ?? agent?.id ?? ''), agent_type: 'default' }
+      : {}),
+  }
+}
+
+function resultText(result) {
+  const content = result?.content ?? []
+  if (typeof content === 'string') return content
+  return content
+    .filter((part) => part?.type === 'text')
+    .map((part) => part.text)
+    .join('')
+}
+
+/**
+ * Register Codex hook handlers on DSH's interception seams.
+ * @param {any} ctx plugin context
+ * @param {{model?: string}} options
+ */
+export function registerHooks(ctx, options = {}) {
+  const model = options.model ?? 'gpt-5.5'
+  let cachedConfig
+  let cachedCwd
+  const stopHookActive = new Map()
+  const stopContinuations = new Map()
+  const startBlocked = new Map()
+  const agentStateKey = (agent) => String(agent?.session?.id ?? agent?.id ?? '')
+  const sessionStore = () => ctx.get?.('sessions')
+  const rootSessionId = (sessionId) => {
+    let id = sessionId === undefined || sessionId === null ? '' : String(sessionId)
+    const seen = new Set()
+    while (id.length > 0 && !seen.has(id)) {
+      seen.add(id)
+      let session
+      try {
+        session = sessionStore()?.get?.(id)
+      } catch {
+        session = undefined
+      }
+      const parent = session?.header?.parentSession ?? session?.parentSession
+      if (parent === undefined || parent === null || String(parent).length === 0) break
+      id = String(parent)
+    }
+    return id
+  }
+  hookRuntimeDisposed = false
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      hookRuntimeDisposed = true
+      asyncHookQueue.length = 0
+      for (const child of activeHookProcesses) {
+        try {
+          if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL')
+          else child.kill('SIGKILL')
+        } catch {
+          try { child.kill('SIGKILL') } catch { /* already gone */ }
+        }
+      }
+      activeHookProcesses.clear()
+    }, 'codex-replica hook processes')
+  }
+  let cachedSignature
+  const configSignature = (cwd) => {
+    try {
+      const files = discoverHookFiles(cwd, { trustProject: options.trustProject === true })
+      return files.map((file) => {
+        try {
+          const stats = statSync(file)
+          return `${file}:${stats.mtimeMs}:${stats.size}`
+        } catch {
+          return `${file}:missing`
+        }
+      }).join('|')
+    } catch {
+      return 'error'
+    }
+  }
+  const configFor = (cwd) => {
+    const signature = configSignature(cwd)
+    if (cachedConfig === undefined || cachedCwd !== cwd || cachedSignature !== signature) {
+      cachedConfig = loadHooksConfig(cwd, { trustProject: options.trustProject === true })
+      cachedCwd = cwd
+      cachedSignature = signature
+    }
+    return cachedConfig
+  }
+  const ensureCwd = async (agent, signal) => {
+    try {
+      if (ctx.workingDirectory !== undefined && agent !== undefined) {
+        return await ctx.workingDirectory.ensure(agent, signal)
+      }
+    } catch {
+      // fall through
+    }
+    return process.cwd()
+  }
+
+  ctx.on('agent/created', async ({ agent, source, signal }) => {
+    // Spawned subagents dispatch SubagentStart (from subagent/start), not
+    // SessionStart; Codex skips SessionStart for subagent sessions.
+    if (isSubagentSessionHeader(agent?.session?.header)) return
+    const cwd = await ensureCwd(agent, signal)
+    const config = configFor(cwd)
+    const payload = {
+      ...hookBase(agent, 'SessionStart', model, cwd, undefined),
+      source: source === 'resume' ? 'resume' : source === 'compact' ? 'compact' : 'startup',
+    }
+    const outcome = await runHookEvent(config, 'SessionStart', payload, {
+      cwd,
+      signal,
+      matcherInput: payload.source,
+      hookOutputDir: options.hookOutputDir,
+      session: agent?.session,
+    })
+    if (outcome.stop || outcome.decision === 'deny') {
+      const reason = outcome.reason ?? 'Session start stopped by hook'
+      startBlocked.set(agentStateKey(agent), reason)
+      // DSH's agent/created dispatch is serial and its listener failure rejects
+      // AgentRegistry.register (dsh-agent/lib/index.js:640-673,746-763), so
+      // throwing prevents the agent from being created/announced like Codex's
+      // SessionStart stop/continue:false decision.
+      const error = new Error(reason)
+      error.code = 'HOOK_SESSION_START_BLOCKED'
+      throw error
+    }
+    const context = hookContextMessage(outcome.additionalContexts)
+    if (context !== undefined) agent.inject?.(context)
+  })
+
+  // PreCompact / PostCompact follow DSH's durable compaction markers. The
+  // trigger label matches Codex: a manual command carries sourceCommandId.
+  ctx.on('session/event', async (session, event) => {
+    const type = event?.type
+    if (type === 'turn/start') {
+      const sessionId = String(session?.id ?? '')
+      stopHookActive.delete(sessionId)
+      stopContinuations.delete(sessionId)
+      return
+    }
+    if (type !== 'compaction/start' && type !== 'compaction/end') return
+    if (type === 'compaction/end' && event?.data?.error !== undefined) return
+    const agents = ctx.get?.('agents')
+    const agent = agents?.list?.().find((candidate) => candidate?.session?.id === session?.id)
+    const preset = session?.header?.agentPreset ?? agent?.session?.header?.agentPreset
+    if (preset !== undefined && preset !== 'codex') return
+    const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
+    const config = configFor(cwd)
+    const trigger = event?.data?.sourceCommandId !== undefined ? 'manual' : 'auto'
+    const eventName = type === 'compaction/start' ? 'PreCompact' : 'PostCompact'
+    const payload = {
+      ...hookBase(agent, eventName, model, cwd, undefined),
+      session_id: String(session?.id ?? ''),
+      transcript_path: null,
+      trigger,
+      turn_id: event?.data?.turn === null || event?.data?.turn === undefined
+        ? String(session?.id ?? '')
+        : `turn-${event.data.turn}`,
+    }
+    await runHookEvent(config, eventName, payload, {
+      cwd,
+      matcherInput: trigger,
+      hookOutputDir: options.hookOutputDir,
+      session,
+    })
+  }, { global: true })
+
+  // Codex SessionEnd runs once for the root session on teardown; the replica
+  // maps it to agent/disposed and skips subagent sessions.
+  ctx.on('agent/disposed', async ({ agent }) => {
+    const session = agent?.session
+    const sessionId = String(session?.id ?? agent?.id ?? '')
+    const stateKey = agentStateKey(agent)
+    stopHookActive.delete(stateKey)
+    stopContinuations.delete(stateKey)
+    startBlocked.delete(stateKey)
+    pendingAsyncHookResults.delete(stateKey)
+    const cleanupSpill = () => {
+      try {
+        rmSync(join(hookOutputRoot(options), safeThreadComponent(sessionId)), { recursive: true, force: true })
+      } catch {
+        // Best effort cleanup of this session's spill directory.
+      }
+    }
+    if (isSubagentSessionHeader(session?.header)) {
+      cleanupSpill()
+      return
+    }
+    const cwd = await ensureCwd(agent, undefined)
+    const config = configFor(cwd)
+    const payload = {
+      session_id: sessionId,
+      transcript_path: null,
+      cwd,
+      hook_event_name: 'SessionEnd',
+      reason: 'other',
+    }
+    try {
+      await runHookEvent(config, 'SessionEnd', payload, {
+        cwd,
+        matcherInput: 'other',
+        hookOutputDir: options.hookOutputDir,
+        session,
+      })
+    } finally {
+      cleanupSpill()
+    }
+  })
+
+  // SubagentStart/SubagentStop mirror Codex's ThreadSpawn lifecycle events.
+  ctx.on('subagent/start', async (info) => {
+    const agents = ctx.get?.('agents')
+    const agent = agents?.get?.(info.id)
+    const parentAgent = agents?.get?.(info.parentSessionId)
+    const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
+    const config = configFor(cwd)
+    const payload = {
+      ...hookBase(agent, 'SubagentStart', model, cwd, currentTurnNumber(parentAgent) ?? currentTurnNumber(agent)),
+      session_id: rootSessionId(info.parentSessionId),
+      agent_id: String(info.id),
+      agent_type: 'default',
+      transcript_path: null,
+    }
+    const outcome = await runHookEvent(config, 'SubagentStart', payload, {
+      cwd,
+      matcherInput: 'default',
+      hookOutputDir: options.hookOutputDir,
+      session: agent?.session,
+    })
+    if (outcome.stop || outcome.decision === 'deny') return
+    const context = hookContextMessage(outcome.additionalContexts)
+    if (context !== undefined) agent?.inject?.(context)
+  })
+
+  ctx.on('subagent/end', async (info) => {
+    const agents = ctx.get?.('agents')
+    const agent = agents?.get?.(info.id)
+    const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
+    const config = configFor(cwd)
+    const payload = {
+      ...hookBase(agent, 'SubagentStop', model, cwd, currentTurnNumber(agent)),
+      session_id: rootSessionId(info.parentSessionId),
+      agent_id: String(info.id),
+      agent_type: 'default',
+      agent_transcript_path: null,
+      stop_hook_active: false,
+      last_assistant_message: contentText(info.lastAssistantMessage) || lastAssistantText(agent),
+      transcript_path: null,
+      ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', 'default') ? { workspace_roots: [cwd] } : {}),
+    }
+    await runHookEvent(config, 'SubagentStop', payload, {
+      cwd,
+      matcherInput: 'default',
+      hookOutputDir: options.hookOutputDir,
+      session: agent?.session,
+    })
+  })
+
+  const withPendingAsyncHooks = (payload, decision) => {
+    if (decision.kind !== 'enter') return decision
+    const pending = drainAsyncHookResults(agentStateKey(payload.agent))
+    if (pending.length === 0) return decision
+    const context = hookContextMessage(pending)
+    return context === undefined ? decision : { ...decision, messages: [...decision.messages, context] }
+  }
+
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const blockedKey = agentStateKey(payload.agent)
+    if (startBlocked.has(blockedKey)) {
+      const reason = startBlocked.get(blockedKey)
+      startBlocked.delete(blockedKey)
+      return { kind: 'reject', ...(reason !== undefined ? { reason } : {}) }
+    }
+    const cwd = await ensureCwd(payload.agent, payload.signal)
+    const config = configFor(cwd)
+    const realUserMessages = (payload.messages ?? []).filter((message) =>
+      message?.role === 'user'
+      && (message?.source?.kind === undefined || message?.source?.kind === 'user'))
+    const promptText = realUserMessages
+      .flatMap((message) => message.content ?? [])
+      .filter((part) => part?.type === 'text')
+      .map((part) => part.text)
+      .join('\n')
+    if (promptText.trim().length > 0) {
+      const hookPayload = {
+        ...hookBase(payload.agent, 'UserPromptSubmit', model, cwd, payload.turn),
+        prompt: promptText,
+      }
+      const outcome = await runHookEvent(config, 'UserPromptSubmit', hookPayload, {
+        cwd,
+        signal: payload.signal,
+        hookOutputDir: options.hookOutputDir,
+        session: payload.agent?.session,
+      })
+      // Codex's UserPromptSubmit decision:block or continue:false stops the
+      // submitted prompt before the turn proceeds.
+      if (outcome.decision === 'deny' || outcome.stop) {
+        return { kind: 'reject', ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
+      }
+      const decision = await next()
+      if (decision.kind !== 'enter') return decision
+      const context = hookContextMessage(outcome.additionalContexts)
+      const withContext = context === undefined
+        ? decision
+        : { ...decision, messages: [...decision.messages, context] }
+      return withPendingAsyncHooks(payload, withContext)
+    }
+    return withPendingAsyncHooks(payload, await next())
+  })
+
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (exec.name === 'write_stdin') return next()
+    const cwd = await ensureCwd(exec.agent, exec.signal)
+    const config = configFor(cwd)
+    const toolName = hookToolName(exec.name)
+    const matcherInputs = [toolName, ...(HOOK_TOOL_ALIASES.get(exec.name) ?? [])]
+    const sessionId = agentStateKey(exec.agent)
+    const hookPayload = {
+      ...hookBase(exec.agent, 'PreToolUse', model, cwd, currentTurnNumber(exec.agent)),
+      tool_name: toolName,
+      tool_input: hookInputForTool(exec.name, exec.arguments),
+      tool_use_id: String(exec.callId),
+      ...(hooksOptedIntoWorkspaceRoots(config, 'PreToolUse', matcherInputs) ? { workspace_roots: [cwd] } : {}),
+    }
+    const outcome = await runHookEvent(config, 'PreToolUse', hookPayload, {
+      cwd,
+      signal: exec.signal,
+      matcherInput: matcherInputs,
+      hookOutputDir: options.hookOutputDir,
+      session: exec.agent?.session,
+    })
+    if (outcome.decision === 'deny') {
+      consumeHookInputRewrite(exec.callId, sessionId)
+      const reason = String(outcome.reason ?? 'blocked by PreToolUse hook').replace(/\.+$/, '')
+      const message = toolName === 'Bash' || toolName === 'apply_patch'
+        ? `Command blocked by PreToolUse hook: ${reason}`
+        : `Tool call blocked by PreToolUse hook: ${reason}. Tool: ${toolName}`
+      return { kind: 'deny', reason: message, info: { name: 'HookError', code: 'HOOK_DENIED' } }
+    }
+    if (outcome.updatedInput !== undefined) {
+      try {
+        const rewrite = hookInputRewriteFor(exec.name, outcome.updatedInput)
+        recordHookInputRewrite(exec.callId, rewrite, sessionId)
+      } catch (error) {
+        return {
+          kind: 'deny',
+          reason: error?.message ?? String(error),
+          info: { name: 'HookError', code: 'HOOK_INVALID_UPDATED_INPUT' },
+        }
+      }
+    }
+    const context = hookContextMessage(outcome.additionalContexts)
+    if (context !== undefined) exec.agent?.inject?.(context)
+    return next()
+  })
+
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    let effective = exec
+    if (exec.name === 'write_stdin') {
+      if (result?.isError === true) return next()
+      const origin = takeCompletedExecOrigin(exec.arguments?.session_id, agentStateKey(exec.agent))
+      if (origin === undefined) return next()
+      effective = {
+        ...exec,
+        name: origin.toolName ?? 'exec_command',
+        arguments: origin.arguments ?? {},
+        callId: origin.callId ?? exec.callId,
+      }
+    } else {
+      consumeHookInputRewrite(exec.callId, agentStateKey(exec.agent))
+      if (result?.isError === true) return next()
+    }
+    const cwd = await ensureCwd(exec.agent, exec.signal)
+    const config = configFor(cwd)
+    const toolName = hookToolName(effective.name)
+    const matcherInputs = [toolName, ...(HOOK_TOOL_ALIASES.get(effective.name) ?? [])]
+    const hookPayload = {
+      ...hookBase(exec.agent, 'PostToolUse', model, cwd, currentTurnNumber(exec.agent)),
+      tool_name: toolName,
+      tool_input: hookInputForTool(effective.name, effective.arguments),
+      tool_response: resultText(result),
+      tool_use_id: String(effective.callId),
+      ...(hooksOptedIntoWorkspaceRoots(config, 'PostToolUse', matcherInputs) ? { workspace_roots: [cwd] } : {}),
+    }
+    const outcome = await runHookEvent(config, 'PostToolUse', hookPayload, {
+      cwd,
+      signal: exec.signal,
+      matcherInput: matcherInputs,
+      hookOutputDir: options.hookOutputDir,
+      session: exec.agent?.session,
+    })
+    const context = hookContextMessage(outcome.additionalContexts)
+    if (outcome.decision === 'deny' || outcome.stop) {
+      return {
+        kind: 'block',
+        feedback: [{ type: 'text', text: outcome.reason ?? 'blocked by PostToolUse hook' }],
+        info: { name: 'HookError', code: 'HOOK_BLOCKED' },
+        ...(context !== undefined ? { additionalContexts: [context] } : {}),
+      }
+    }
+    const downstream = await next()
+    if (context === undefined) return downstream
+    if (downstream.kind === 'block') {
+      return { ...downstream, additionalContexts: [context, ...(downstream.additionalContexts ?? [])] }
+    }
+    return { ...downstream, additionalContexts: [context, ...(downstream.additionalContexts ?? [])] }
+  })
+
+  ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
+    const cwd = await ensureCwd(agent, signal)
+    const config = configFor(cwd)
+    const stateKey = agentStateKey(agent)
+    const hookPayload = {
+      ...hookBase(agent, 'Stop', model, cwd, turn),
+      stop_hook_active: stopHookActive.get(stateKey) === true,
+      last_assistant_message: lastAssistantText(agent),
+      ...(hooksOptedIntoWorkspaceRoots(config, 'Stop') ? { workspace_roots: [cwd] } : {}),
+    }
+    const outcome = await runHookEvent(config, 'Stop', hookPayload, {
+      cwd,
+      signal,
+      hookOutputDir: options.hookOutputDir,
+      session: agent?.session,
+    })
+    if (outcome.stop) {
+      stopHookActive.set(stateKey, false)
+      stopContinuations.delete(stateKey)
+      return
+    }
+    if (outcome.decision === 'deny') {
+      const count = (stopContinuations.get(stateKey) ?? 0) + 1
+      if (count > 8) {
+        stopHookActive.set(stateKey, false)
+        stopContinuations.delete(stateKey)
+        return
+      }
+      stopContinuations.set(stateKey, count)
+      stopHookActive.set(stateKey, true)
+      const prompt = outcome.reason ?? 'continue: blocked by Stop hook'
+      agent.steer?.({
+        role: 'user',
+        source: { kind: 'codex-hook-prompt', form: 'instructions', prompt, hookRunId: randomUUID() },
+        content: [{ type: 'text', text: prompt }],
+        id: randomUUID(),
+      })
+    } else {
+      stopHookActive.set(stateKey, false)
+      stopContinuations.delete(stateKey)
+    }
+  })
+}

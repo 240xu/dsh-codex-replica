@@ -1,0 +1,1449 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { applyCodexTransportDefaults, buildResponsesRequest, createCodexResponsesAdapter, streamResponses } from '../src/responses-transport.js'
+
+function sseResponse(events, status = 200) {
+  const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
+  return new Response(body, { status, headers: { 'content-type': 'text/event-stream' } })
+}
+
+test('Responses request mirrors Codex developer/context/tool shapes', () => {
+  const options = {
+    model: 'deepseek-v4.1-flash',
+    system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
+    messages: [
+      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: '<environment_context>ctx</environment_context>' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'do it' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_1', name: 'exec_command', arguments: '{"cmd":"printf hi"}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_1' },
+        toolCallId: 'call_1',
+        content: [{ type: 'text', text: 'Chunk ID: x\nOutput:\nhi' }],
+      },
+    ],
+    tools: [
+      { name: 'write_stdin', description: 'write', parameters: { type: 'object', properties: {} } },
+      { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+      { name: 'apply_patch', description: 'patch', parameters: { type: 'object', properties: { input: { type: 'string' } } } },
+    ],
+    reasoningEffort: 'max',
+    maxTokens: 1234,
+    sessionId: 'sess-1',
+  }
+  const body = buildResponsesRequest(options, { freeformApplyPatch: false, sendMaxOutputTokens: true })
+  assert.equal(body.model, 'deepseek-v4.1-flash')
+  assert.equal(body.stream, true)
+  assert.equal(body.store, false)
+  assert.equal(body.tool_choice, 'auto')
+  assert.equal(body.parallel_tool_calls, true)
+  assert.deepEqual(body.include, ['reasoning.encrypted_content'])
+  assert.deepEqual(body.reasoning, { effort: 'max' })
+  assert.deepEqual(body.text, { verbosity: 'low' })
+  assert.equal(body.prompt_cache_key, 'sess-1')
+  assert.equal(body.max_output_tokens, 1234)
+  assert.deepEqual(body.input.map((item) => item.role ?? item.type), [
+    'developer',
+    'developer',
+    'user',
+    'user',
+    'function_call',
+    'function_call_output',
+  ])
+  assert.equal(body.input[0].role, 'developer')
+  assert.equal(body.input[0].content[0].text, 'BASE PROMPT')
+  assert.equal(body.input[1].role, 'developer')
+  assert.match(body.input[1].content[0].text, /^<permissions instructions>\nFilesystem sandboxing/)
+  assert.equal(body.input[2].role, 'user')
+  assert.equal(body.input[2].content[0].text, '<environment_context>ctx</environment_context>')
+  assert.equal(body.input[4].type, 'function_call')
+  assert.equal(body.input[4].call_id, 'call_1')
+  assert.equal(body.input[5].type, 'function_call_output')
+  assert.deepEqual(body.tools.map((tool) => tool.name), ['exec_command', 'write_stdin', 'apply_patch'])
+  assert.equal(body.tools[0].type, 'function')
+})
+
+test('permissions instructions are appended as the second developer message from dynamic policy text', () => {
+  const body = buildResponsesRequest({
+    model: 'deepseek-v4.1-flash',
+    system: 'BASE PROMPT',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+  }, {
+    skillsInstructions: '<skills_instructions>\nskills\n</skills_instructions>',
+    __permissionText: 'Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
+    toolsContext: true,
+  })
+  assert.equal(body.input[0].role, 'developer')
+  assert.equal(body.input[0].content[0].text, 'BASE PROMPT')
+  assert.equal(body.input[1].role, 'developer')
+  assert.equal(body.input[1].content[0].text, '<skills_instructions>\nskills\n</skills_instructions>')
+  assert.equal(
+    body.input[1].content[1].text,
+    '<permissions instructions>\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.\n</permissions instructions>',
+  )
+  assert.equal(body.input[1].content[2].text.includes('Deferred tool namespaces'), true)
+})
+
+test('collaboration mode merges into the permissions developer message before the first real user item', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
+    messages: [
+      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: '<environment_context />' }] },
+      { role: 'user', source: { kind: 'codex-mode' }, content: [{ type: 'text', text: '<collaboration_mode># Plan Mode (Conversational)</collaboration_mode>' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'plan it' }] },
+    ],
+  }, { skillsInstructions: '<skills_instructions>\nskills\n</skills_instructions>' })
+  assert.equal(body.input[0].role, 'developer')
+  assert.equal(body.input[0].content[0].text, 'BASE PROMPT')
+  assert.equal(body.input[1].role, 'developer')
+  assert.equal(body.input[1].content.at(-1).text, '<collaboration_mode># Plan Mode (Conversational)</collaboration_mode>')
+  assert.deepEqual(body.input.slice(2).map((item) => item.role), ['user', 'user'])
+  assert.equal(body.input.filter((item) => item.role === 'developer').length, 2)
+})
+
+test('initial collaboration mode precedes the tools context block in the developer message', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
+    messages: [
+      { role: 'user', source: { kind: 'codex-mode' }, content: [{ type: 'text', text: '<collaboration_mode># Plan Mode (Conversational)</collaboration_mode>' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'plan it' }] },
+    ],
+  }, { skillsInstructions: '<skills_instructions>\nskills\n</skills_instructions>', toolsContext: true })
+  const texts = body.input[1].content.map((part) => part.text)
+  const modeIndex = texts.findIndex((text) => text.startsWith('<collaboration_mode>'))
+  const toolsIndex = texts.findIndex((text) => text.startsWith('<tools>'))
+  assert.ok(modeIndex >= 0 && toolsIndex >= 0)
+  assert.ok(modeIndex < toolsIndex)
+})
+
+test('codex-hook-prompt renders as an escaped user hook_prompt fragment', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [{
+      role: 'user',
+      source: { kind: 'codex-hook-prompt', prompt: 'keep <going> & more', hookRunId: 'run-1' },
+      content: [{ type: 'text', text: 'keep <going> & more' }],
+    }],
+  }, {})
+  assert.equal(body.input.at(-1).role, 'user')
+  assert.equal(
+    body.input.at(-1).content[0].text,
+    '<hook_prompt hook_run_id="run-1">keep &lt;going&gt; &amp; more</hook_prompt>',
+  )
+})
+
+test('deferred tool activation uses the same tool_search result set and limit', () => {
+  const tools = [
+    { name: 'spawn_agent', description: 'Spawn a sub-agent.', parameters: { type: 'object', properties: {} } },
+    { name: 'send_input', description: 'Send a message to an agent.', parameters: { type: 'object', properties: {} } },
+    { name: 'wait_agent', description: 'Wait for an agent.', parameters: { type: 'object', properties: {} } },
+    { name: 'close_agent', description: 'Close an agent.', parameters: { type: 'object', properties: {} } },
+    { name: 'resume_agent', description: 'Resume an agent.', parameters: { type: 'object', properties: {} } },
+    { name: 'get_goal', description: 'Get the current goal.', parameters: { type: 'object', properties: {} } },
+    { name: 'create_goal', description: 'Create a goal.', parameters: { type: 'object', properties: {} } },
+    { name: 'update_goal', description: 'Update the existing goal for this agent.', parameters: { type: 'object', properties: {} } },
+    { name: 'request_user_input', description: 'Request user input for questions.', parameters: { type: 'object', properties: {} } },
+    { name: 'view_image', description: 'View an image.', parameters: { type: 'object', properties: {} } },
+  ]
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'find agent' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'tool_search', arguments: JSON.stringify({ query: 'agent', limit: 1 }) }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'Available deferred tools: spawn_agent' }] },
+    ],
+    tools,
+  }, { deferTools: true })
+  const names = body.tools.map((tool) => tool.name)
+  assert.equal(names.includes('spawn_agent'), true)
+  assert.equal(names.includes('wait_agent'), false)
+  assert.equal(names.includes('send_input'), false)
+  assert.equal(names.includes('update_goal'), false)
+})
+
+test('goal budget steering renders as user codex_internal_context without resetting goal state', () => {
+  const body = buildResponsesRequest({
+    model: 'deepseek-v4.1-flash',
+    messages: [{
+      id: 'steer-1',
+      role: 'user',
+      source: { kind: 'codex-goal-budget', form: 'notice' },
+      content: [{ type: 'text', text: '<codex_internal_context source="goal">\nbudget\n</codex_internal_context>' }],
+    }],
+    sessionId: 'sess-goal-budget',
+  })
+  assert.equal(body.input[0].role, 'user')
+  assert.match(body.input[0].content[0].text, /^<codex_internal_context source="goal">/)
+})
+
+test('Codex-native transport defaults use custom apply_patch, native tool_search, namespaces and hosted web_search', () => {
+  const config = applyCodexTransportDefaults({})
+  assert.equal(config.freeformApplyPatch, true)
+  assert.equal(config.namespaces, true)
+  assert.equal(config.toolSearch, true)
+  assert.equal(config.toolSearchCall, true)
+  assert.equal(config.toolSearchOutput, true)
+  assert.equal(config.goalObjectiveContext, true)
+  assert.equal(config.hostedWebSearch, true)
+  assert.equal(config.toolsContext, true)
+  assert.equal(config.skillsInstructions, true)
+  assert.equal(config.deferTools, true)
+  const tools = [
+    { name: 'write_stdin', description: 'write', parameters: { type: 'object', properties: {} } },
+    { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+    { name: 'apply_patch', description: 'patch', parameters: { type: 'object', properties: { input: { type: 'string' } } } },
+    { name: 'view_image', description: 'view', parameters: { type: 'object', properties: {} } },
+    { name: 'list_agent_models', description: 'models', parameters: { type: 'object', properties: {} } },
+    { name: 'tool_search', description: 'search', parameters: { type: 'object', properties: { query: { type: 'string' } } } },
+    { name: 'web_search', description: 'web', parameters: { type: 'object', properties: {} } },
+    { name: 'request_user_input', description: 'ask', parameters: { type: 'object', properties: {} } },
+    { name: 'spawn_agent', description: 'spawn', parameters: { type: 'object', properties: {} } },
+  ]
+  const body = buildResponsesRequest({
+    model: 'm',
+    system: 'BASE PROMPT',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'do it' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', id: 'ts1', name: 'tool_search', arguments: '{"query":"spawn_agent"}' }] },
+      { role: 'tool', source: { kind: 'tool', callId: 'ts1' }, toolCallId: 'ts1', content: [{ type: 'text', text: 'Available deferred tools: spawn_agent' }] },
+    ],
+    tools,
+  }, { ...config, toolsContext: false, skillsInstructions: false })
+  assert.deepEqual(body.tools.map((tool) => tool.type), [
+    'function', 'function', 'custom', 'function', 'function', 'tool_search', 'web_search',
+  ])
+  assert.equal(body.tools[2].format.syntax, 'lark')
+  assert.equal(body.tools[5].execution, 'client')
+  assert.equal(body.tools[6].external_web_access, true)
+  assert.equal(body.tools.some((tool) => tool.name === 'spawn_agent'), false)
+  const call = body.input.find((item) => item.type === 'tool_search_call')
+  assert.ok(call)
+  const output = body.input.find((item) => item.type === 'tool_search_output')
+  assert.ok(output)
+  assert.equal(output.tools[0].name, 'multi_agent_v1')
+  assert.equal(output.tools[0].tools[0].name, 'spawn_agent')
+})
+
+test('freeform apply_patch becomes Codex custom grammar tool and round-trips history', () => {
+  const options = {
+    model: 'deepseek-v4.1-flash',
+    messages: [
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_p', name: 'apply_patch', arguments: '{"input":"*** Begin Patch\\n*** Add File: a\\n+x\\n*** End Patch"}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_p' },
+        toolCallId: 'call_p',
+        content: [{ type: 'text', text: 'Success. Updated the following files:\nA a' }],
+      },
+    ],
+    tools: [
+      { name: 'apply_patch', description: 'compat', parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'] } },
+    ],
+  }
+  const body = buildResponsesRequest(options, { freeformApplyPatch: true })
+  assert.equal(body.tools[0].type, 'custom')
+  assert.equal(body.tools[0].name, 'apply_patch')
+  assert.equal(body.tools[0].format.syntax, 'lark')
+  assert.match(body.tools[0].format.definition, /Begin Patch/)
+  assert.equal(body.input[0].type, 'custom_tool_call')
+  assert.match(body.input[0].input, /^\*\*\* Begin Patch/)
+  assert.equal(body.input[1].type, 'custom_tool_call_output')
+})
+
+test('namespaces can group message_user and multi_agent_v1 tools like Codex', () => {
+  const tools = [
+    { name: 'request_user_input', description: 'ask', parameters: { type: 'object', properties: {} } },
+    { name: 'spawn_agent', description: 'spawn', parameters: { type: 'object', properties: {} } },
+    { name: 'send_input', description: 'send', parameters: { type: 'object', properties: {} } },
+    { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+  ]
+  const body = buildResponsesRequest({ model: 'm', messages: [], tools }, { namespaces: true })
+  assert.equal(body.tools[0].type, 'function')
+  assert.equal(body.tools[0].name, 'exec_command')
+  const messageUser = body.tools.find((tool) => tool.name === 'message_user')
+  assert.equal(messageUser.type, 'namespace')
+  assert.deepEqual(messageUser.tools.map((tool) => tool.name), ['request_user_input'])
+  const multi = body.tools.find((tool) => tool.name === 'multi_agent_v1')
+  assert.equal(multi.type, 'namespace')
+  assert.deepEqual(multi.tools.map((tool) => tool.name), ['spawn_agent', 'send_input'])
+})
+
+test('deferred tools context and optional skills instructions share the permissions developer message', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    tools: [{ name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } }],
+  }, { toolsContext: true, skillsInstructions: '<skills_instructions>skills</skills_instructions>' })
+  assert.equal(body.input[1].role, 'developer')
+  assert.equal(body.input[1].content.length, 3)
+  assert.equal(body.input[1].content[0].text, '<skills_instructions>skills</skills_instructions>')
+  assert.match(body.input[1].content[1].text, /^<permissions instructions>/)
+  assert.match(body.input[1].content[2].text, /^<tools>\nDeferred tool namespaces:/)
+})
+
+test('Codex compaction prompt replaces DSH instruction and summary prefix frames checkpoints', () => {
+  const prompt = 'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:'
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: prompt }] },
+      { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'prefix\n\n<compacted-summary>the summary</compacted-summary>' }] },
+    ],
+    tools: [],
+  }, {})
+  // The DSH instruction is only rewritten when the request purpose is compaction.
+  const compactBody = buildResponsesRequest({
+    model: 'm',
+    purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+  }, {})
+  assert.match(compactBody.input[0].content[0].text, /^You are performing a CONTEXT CHECKPOINT COMPACTION\./)
+  assert.match(compactBody.input[0].content[0].text, /Be concise, structured/)
+  assert.match(body.input[1].content[0].text, /^Another language model started to solve this problem/)
+  assert.match(body.input[1].content[0].text, /the summary/)
+  assert.doesNotMatch(body.input[1].content[0].text, /<compacted-summary>/)
+})
+
+test('codex-mode context is lifted to a developer item', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'codex-mode' }, content: [{ type: 'text', text: '<collaboration_mode>PLAN</collaboration_mode>' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'do it' }] },
+    ],
+    tools: [],
+  }, {})
+  assert.equal(body.input[0].role, 'developer')
+  assert.equal(body.input[0].content[0].text, '<collaboration_mode>PLAN</collaboration_mode>')
+  assert.equal(body.input[1].role, 'user')
+})
+
+test('DSH subagent-settled completion notice is reframed as Codex FINAL_ANSWER', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      {
+        role: 'user',
+        source: { kind: 'subagent-settled', senderSessionId: 'child-1' },
+        content: [
+          { type: 'text', text: 'Background subagent agent-1 finished and will do no further work unless you send it more.' },
+          { type: 'text', text: 'Its closing message:' },
+          { type: 'text', text: 'CHILD-OK' },
+        ],
+      },
+    ],
+    tools: [],
+  }, {})
+  assert.equal(body.input[0].role, 'user')
+  assert.equal(body.input[0].content[0].text, '<subagent_notification>\n{"agent_path":"child-1","status":{"completed":"CHILD-OK"}}\n</subagent_notification>')
+})
+
+test('DSH agent-message relay is reframed as Codex MESSAGE', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'do task' }] },
+      {
+        role: 'user',
+        source: { kind: 'agent-message', senderSessionId: 'child-1' },
+        content: [
+          { type: 'text', text: 'Agent agent-1 sent a message: ' },
+          { type: 'text', text: 'hello parent' },
+        ],
+      },
+    ],
+    tools: [],
+  }, {})
+  assert.equal(body.input[1].role, 'assistant')
+  assert.match(body.input[1].content[0].text, /^Message Type: MESSAGE\nTask name: child-1\nSender: child-1\nPayload:\nhello parent$/)
+})
+
+test('child initial agent-message is unwrapped to a raw user task and guidance removed', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: '<environment_context></environment_context>' }] },
+      {
+        role: 'user',
+        source: { kind: 'agent-message', senderSessionId: 'parent-1' },
+        content: [
+          { type: 'text', text: 'Agent parent-1 sent a message: ' },
+          { type: 'text', text: 'Reply with CHILD-OK' },
+          { type: 'text', text: 'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.' },
+        ],
+      },
+    ],
+    tools: [],
+  }, {})
+  assert.equal(body.input[1].role, 'user')
+  assert.equal(body.input[1].content[0].text, 'Reply with CHILD-OK')
+})
+
+test('request carries Codex client_metadata when a session id is available', () => {
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    sessionId: 'session-123',
+    reasoningEffort: 'medium',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    tools: [],
+  }, {})
+  assert.equal(body.prompt_cache_key, 'session-123')
+  const metadata = body.client_metadata
+  assert.equal(metadata.originator, 'codex_exec')
+  assert.equal(metadata.session_id, 'session-123')
+  assert.equal(metadata.thread_id, 'session-123')
+  assert.equal(metadata['x-codex-window-id'], 'session-123:0')
+  const payload = JSON.parse(metadata['x-codex-turn-metadata'])
+  assert.equal(payload.session_id, 'session-123')
+  assert.equal(payload.sandbox_mode, 'danger-full-access')
+  assert.equal(payload.model, 'gpt-5.5')
+  assert.equal(payload.reasoning_effort, 'medium')
+  assert.equal(body.client_metadata.turn_id, payload.turn_id)
+})
+
+test('review mode uses Codex review rubric and filters review-restricted tools', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
+    messages: [
+      { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.' }] },
+    ],
+    tools: [
+      { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+      { name: 'web_search', description: 'web', parameters: { type: 'object', properties: {} } },
+      { name: 'view_image', description: 'view', parameters: { type: 'object', properties: {} } },
+      { name: 'apply_patch', description: 'patch', parameters: { type: 'object', properties: {} } },
+    ],
+  }, { deferTools: true, toolsContext: true })
+  assert.match(body.input[0].content[0].text, /^# Review guidelines:/)
+  // Official Codex review request: exec_command, write_stdin, apply_patch,
+  // view_image, tool_search; web_search and multi-agent tools are disabled.
+  assert.deepEqual(body.tools.map((tool) => tool.name), ['exec_command', 'apply_patch', 'view_image'])
+  assert.equal(body.input.at(-1).content[0].text, 'Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.')
+})
+
+test('review requests record the spawning turn as parent and root without turn_trigger', () => {
+  const state = { sessions: new Map() }
+  const config = { __state: state }
+  const first = buildResponsesRequest({
+    model: 'm', sessionId: 'sess-review',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'change code' }] }],
+  }, config)
+  const parentTurn = JSON.parse(first.client_metadata['x-codex-turn-metadata']).turn_id
+  const review = buildResponsesRequest({
+    model: 'm', sessionId: 'sess-review',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'change code' }] },
+      { role: 'user', source: { kind: 'codex-review' }, id: 'r1', content: [{ type: 'text', text: 'Review the current code changes' }] },
+    ],
+  }, config)
+  const meta = JSON.parse(review.client_metadata['x-codex-turn-metadata'])
+  assert.equal(meta.subagent_kind, 'review')
+  assert.equal(meta.thread_source, 'subagent')
+  assert.equal(meta.parent_turn_id, parentTurn)
+  assert.equal(meta.root_turn_id, parentTurn)
+  assert.notEqual(meta.turn_id, parentTurn)
+  assert.equal(meta.turn_trigger, undefined)
+  assert.equal(review.client_metadata['x-openai-subagent'], 'review')
+  assert.equal(review.client_metadata['x-codex-parent-thread-id'], 'sess-review')
+})
+
+test('review mode blocks request_user_input and keeps only message_user in tools context', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
+    messages: [{ role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'Review the current code changes' }] }],
+    tools: [
+      { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+      { name: 'request_user_input', description: 'ask', parameters: { type: 'object', properties: {} } },
+      { name: 'spawn_agent', description: 'spawn', parameters: { type: 'object', properties: {} } },
+    ],
+  }, { deferTools: true, toolsContext: true })
+  assert.deepEqual(body.tools.map((tool) => tool.name), ['exec_command'])
+  const developer = body.input.find((item) => item.role === 'developer' && item.content.some((part) => part.text?.startsWith('<tools>')))
+  assert.match(developer.content.at(-1).text, /Deferred tool namespaces:\n- message_user: Ask the user questions\.\n<\/tools>/)
+  assert.doesNotMatch(developer.content.at(-1).text, /multi_agent_v1|goals/)
+})
+
+test('hosted web_search uses the Codex hosted tool shape and opts out to a function tool', () => {
+  const options = {
+    model: 'm',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'search' }] }],
+    tools: [{ name: 'web_search', description: 'web', parameters: { type: 'object', properties: { query: { type: 'string' } } } }],
+  }
+  const hosted = buildResponsesRequest(options, { hostedWebSearch: true })
+  assert.deepEqual(hosted.tools, [{ type: 'web_search', external_web_access: true, search_content_types: ['text', 'image'] }])
+  const local = buildResponsesRequest(options, { hostedWebSearch: false })
+  assert.equal(local.tools[0].type, 'function')
+  assert.equal(local.tools[0].name, 'web_search')
+})
+
+test('inbound web_search_call SSE events become a text block and are recorded to capture', async () => {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-capture-'))
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'ws_1', type: 'web_search_call', status: 'in_progress' } },
+    { type: 'response.web_search_call.searching', output_index: 0, item_id: 'ws_1' },
+    { type: 'response.output_item.done', output_index: 0, item: { id: 'ws_1', type: 'web_search_call', status: 'completed', action: { type: 'search', query: 'codex web search' } } },
+    { type: 'response.output_item.added', output_index: 1, item: { id: 'msg_1', type: 'message', role: 'assistant', content: [] } },
+    { type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: 'done' },
+    { type: 'response.output_item.done', output_index: 1, item: { id: 'msg_1', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'done', annotations: [] }] } },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm', sessionId: 'sess-web', messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'search' }] }],
+    }, { captureFile: join(dir, 'capture.jsonl') })) chunks.push(chunk)
+    const textBlocks = chunks.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+    assert.equal(textBlocks.some((chunk) => chunk.block.text.includes('codex web search')), true)
+    assert.equal(textBlocks.some((chunk) => chunk.block.text === 'done'), true)
+    assert.equal(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'), true)
+    const capture = await readFile(join(dir, 'capture.jsonl'), 'utf8')
+    assert.match(capture, /web_search_call/)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('subagent completion notifications map completed, aborted and error statuses', () => {
+  for (const [stopReason, expected] of [['completed', '"completed"'], ['aborted', '"interrupted"'], ['error', '"errored"']]) {
+    const body = buildResponsesRequest({
+      model: 'm',
+      messages: [{
+        role: 'user',
+        source: { kind: 'subagent-settled', senderSessionId: 'child-1', stopReason },
+        content: [{ type: 'text', text: 'Its closing message:' }, { type: 'text', text: 'RESULT' }],
+      }],
+    }, {})
+    const text = body.input.at(-1).content[0].text
+    assert.match(text, /^<subagent_notification>\n/)
+    assert.match(text, new RegExp(expected))
+  }
+})
+
+test('skills instructions hide skills with allow_implicit_invocation false', async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const root = await mkdtemp(join(tmpdir(), 'codex-skills-'))
+  try {
+    await mkdir(join(root, 'skills', '.system', 'visible'), { recursive: true })
+    await writeFile(join(root, 'skills', '.system', 'visible', 'SKILL.md'), '---\nname: visible\ndescription: x\n---\n', 'utf8')
+    await mkdir(join(root, 'skills', '.system', 'hidden', 'agents'), { recursive: true })
+    await writeFile(join(root, 'skills', '.system', 'hidden', 'SKILL.md'), '---\nname: hidden\ndescription: y\n---\n', 'utf8')
+    await writeFile(join(root, 'skills', '.system', 'hidden', 'agents', 'openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n', 'utf8')
+    const body = buildResponsesRequest({
+      model: 'm',
+      system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      tools: [],
+    }, { skillsInstructions: true, codexHome: root })
+    const skills = body.input[1].content[0].text
+    assert.match(skills, /- visible: \(file: r0\/visible\/SKILL\.md\)/)
+    assert.doesNotMatch(skills, /- hidden:/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('tool call history items carry ids on calls and outputs like Codex', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'run' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'exec_command', arguments: '{"cmd":"ls"}' }] },
+      { role: 'tool', toolCallId: 'call_1', name: 'exec_command', content: [{ type: 'text', text: 'ok' }] },
+    ],
+    tools: [],
+  }, {})
+  assert.equal(body.input[1].type, 'function_call')
+  assert.ok(body.input[1].id)
+  assert.equal(body.input[2].type, 'function_call_output')
+  assert.ok(body.input[2].id)
+})
+
+test('history tool outputs are truncated with Codex token marker when over budget', () => {
+  const big = 'x'.repeat(60_000)
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'run' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'exec_command', arguments: '{"cmd":"x"}' }] },
+      { role: 'tool', toolCallId: 'call_1', name: 'exec_command', content: [{ type: 'text', text: big }] },
+    ],
+    tools: [],
+  }, {})
+  const output = body.input[2].output
+  assert.match(output, /…\d+ tokens truncated…/)
+  assert.ok(output.length < big.length)
+})
+
+
+test('compaction request has Codex auto compaction metadata, no tools, and window advances only after completion', () => {
+  const state = { sessions: new Map() }
+  const base = {
+    model: 'm',
+    sessionId: 'sess-1',
+    reasoningEffort: 'medium',
+    tools: [{ name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } }],
+  }
+  const turn = buildResponsesRequest({
+    ...base,
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hello' }] }],
+  }, { __state: state })
+  assert.equal(turn.parallel_tool_calls, true)
+  assert.equal(turn.tools.length, 1)
+  const turnMeta = JSON.parse(turn.client_metadata['x-codex-turn-metadata'])
+  assert.equal(turnMeta.request_kind, 'turn')
+  assert.equal(turnMeta.window_number, 0)
+  assert.equal(turnMeta.model, 'm')
+  const compaction = buildResponsesRequest({
+    ...base,
+    purpose: 'compaction',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hello' }] },
+      { role: 'user', source: { kind: 'user' }, id: 'u2', content: [{ type: 'text', text: 'You are performing a CONTEXT CHECKPOINT COMPACTION.' }] },
+    ],
+  }, { __state: state })
+  assert.deepEqual(compaction.tools, [])
+  assert.equal(compaction.parallel_tool_calls, false)
+  const compMeta = JSON.parse(compaction.client_metadata['x-codex-turn-metadata'])
+  assert.equal(compMeta.request_kind, 'compaction')
+  assert.deepEqual(compMeta.compaction, {
+    trigger: 'auto',
+    reason: 'context_limit',
+    implementation: 'responses',
+    phase: 'pre_turn',
+    strategy: 'memento',
+  })
+  assert.equal(compMeta.window_number, 0)
+  assert.equal(compMeta.turn_id, turnMeta.turn_id)
+  assert.equal(compMeta.root_turn_id, turnMeta.root_turn_id)
+  assert.equal('model' in compMeta, false)
+  assert.equal('reasoning_effort' in compMeta, false)
+  const next = buildResponsesRequest({
+    ...base,
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u3', content: [{ type: 'text', text: 'next' }] }],
+  }, { __state: state })
+  const nextMeta = JSON.parse(next.client_metadata['x-codex-turn-metadata'])
+  assert.equal(nextMeta.window_number, 0)
+  assert.equal(next.client_metadata['x-codex-window-id'], 'sess-1:0')
+  assert.equal(nextMeta.context_window_id, turnMeta.context_window_id)
+})
+
+test('turn metadata sandbox fields follow the live policy mode', () => {
+  const danger = buildResponsesRequest({ model: 'm', sessionId: 's-meta-d', messages: [] }, {})
+  assert.equal(JSON.parse(danger.client_metadata['x-codex-turn-metadata']).sandbox, 'none')
+  assert.equal(JSON.parse(danger.client_metadata['x-codex-turn-metadata']).sandbox_mode, 'danger-full-access')
+  const workspace = buildResponsesRequest({ model: 'm', sessionId: 's-meta-w', messages: [] }, {
+    __policy: { mode: 'workspace-write', approval: 'ask' },
+  })
+  assert.equal(JSON.parse(workspace.client_metadata['x-codex-turn-metadata']).sandbox, 'seccomp')
+  assert.equal(JSON.parse(workspace.client_metadata['x-codex-turn-metadata']).sandbox_mode, 'workspace-write')
+  const readOnly = buildResponsesRequest({ model: 'm', sessionId: 's-meta-r', messages: [] }, {
+    __policy: { mode: 'read-only', approval: 'never' },
+  })
+  assert.equal(JSON.parse(readOnly.client_metadata['x-codex-turn-metadata']).sandbox_mode, 'read-only')
+})
+
+test('manual compaction metadata comes from the durable compaction/start marker', () => {
+  const state = { sessions: new Map() }
+  state.sessions.set('sess-manual', {
+    windowNumber: 0,
+    turnId: 'turn-1',
+    rootTurnId: 'turn-1',
+    contextWindowId: 'ctx-0',
+    lastUserKey: 'u1:hello',
+    compactionMetadata: {
+      trigger: 'manual',
+      reason: 'user_requested',
+      implementation: 'responses',
+      phase: 'standalone_turn',
+      strategy: 'memento',
+    },
+  })
+  const compaction = buildResponsesRequest({
+    model: 'm',
+    sessionId: 'sess-manual',
+    purpose: 'compaction',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hello' }] }],
+  }, { __state: state })
+  assert.deepEqual(JSON.parse(compaction.client_metadata['x-codex-turn-metadata']).compaction, {
+    trigger: 'manual',
+    reason: 'user_requested',
+    implementation: 'responses',
+    phase: 'standalone_turn',
+    strategy: 'memento',
+  })
+})
+
+test('turn id is stable across tool follow-ups and changes on the next user turn', () => {
+  const state = { sessions: new Map() }
+  const config = { __state: state }
+  const first = buildResponsesRequest({
+    model: 'm', sessionId: 's2',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'run' }] }],
+  }, config)
+  const followUp = buildResponsesRequest({
+    model: 'm', sessionId: 's2',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'run' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name: 'exec_command', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'call_1', name: 'exec_command', content: [{ type: 'text', text: 'ok' }] },
+    ],
+  }, config)
+  const secondTurn = buildResponsesRequest({
+    model: 'm', sessionId: 's2',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u2', content: [{ type: 'text', text: 'again' }] }],
+  }, config)
+  const t1 = JSON.parse(first.client_metadata['x-codex-turn-metadata'])
+  const t2 = JSON.parse(followUp.client_metadata['x-codex-turn-metadata'])
+  const t3 = JSON.parse(secondTurn.client_metadata['x-codex-turn-metadata'])
+  assert.equal(t1.turn_id, t2.turn_id)
+  assert.equal(t1.root_turn_id, t2.root_turn_id)
+  assert.notEqual(t3.turn_id, t1.turn_id)
+  assert.equal(t3.root_turn_id, t3.turn_id)
+})
+
+test('goal turns preserve the root turn and record turn_trigger goal with parent_turn_id', () => {
+  const state = { sessions: new Map() }
+  const config = { __state: state }
+  const first = buildResponsesRequest({
+    model: 'm', sessionId: 'sess-goal-turn',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'start goal' }] }],
+  }, config)
+  const firstMeta = JSON.parse(first.client_metadata['x-codex-turn-metadata'])
+  const goal = buildResponsesRequest({
+    model: 'm', sessionId: 'sess-goal-turn',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'start goal' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'working' }] },
+      { role: 'user', source: { kind: 'goal', goalId: 'g1', revision: 1, round: 1 }, id: 'goal-1', content: [{ type: 'text', text: '<goal_round>continue</goal_round>' }] },
+    ],
+  }, config)
+  const goalMeta = JSON.parse(goal.client_metadata['x-codex-turn-metadata'])
+  assert.notEqual(goalMeta.turn_id, firstMeta.turn_id)
+  assert.equal(goalMeta.root_turn_id, firstMeta.turn_id)
+  assert.equal(goalMeta.parent_turn_id, firstMeta.turn_id)
+  assert.equal(goalMeta.turn_trigger, 'goal')
+  assert.equal(goal.client_metadata.parent_turn_id, firstMeta.turn_id)
+  const budget = buildResponsesRequest({
+    model: 'm', sessionId: 'sess-goal-turn',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'start goal' }] },
+      { role: 'user', source: { kind: 'goal', goalId: 'g1', revision: 1, round: 1 }, id: 'goal-1', content: [{ type: 'text', text: '<goal_round>continue</goal_round>' }] },
+      { role: 'user', source: { kind: 'codex-goal-budget' }, id: 'budget-1', content: [{ type: 'text', text: '<codex_internal_context source="goal">budget</codex_internal_context>' }] },
+    ],
+  }, config)
+  assert.equal(JSON.parse(budget.client_metadata['x-codex-turn-metadata']).turn_id, goalMeta.turn_id)
+  const agentMessage = buildResponsesRequest({
+    model: 'm', sessionId: 'sess-goal-turn',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'start goal' }] },
+      { role: 'user', source: { kind: 'goal', goalId: 'g1', revision: 1, round: 1 }, id: 'goal-1', content: [{ type: 'text', text: '<goal_round>continue</goal_round>' }] },
+      { role: 'user', source: { kind: 'agent-message' }, id: 'agent-1', content: [{ type: 'text', text: 'child says hi' }] },
+    ],
+  }, config)
+  assert.equal(JSON.parse(agentMessage.client_metadata['x-codex-turn-metadata']).turn_id, goalMeta.turn_id)
+})
+
+test('history_initialization follows the agent/created source and compaction metadata follows session events', async () => {
+  const listeners = new Map()
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'test-key'
+  const previousFetch = globalThis.fetch
+  const captured = []
+  globalThis.fetch = async (_url, init) => {
+    captured.push(JSON.parse(init.body))
+    return sseResponse([
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ])
+  }
+  try {
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      get() { return undefined },
+      llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
+    }
+    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+    const agent = { id: 'a1', session: { id: 'sess-meta' } }
+    await listeners.get('agent/created')({ agent, source: 'resume' })
+    for await (const _ of adapter.stream({
+      model: 'm', sessionId: 'sess-meta',
+      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+    })) { /* drain */ }
+    let meta = JSON.parse(captured.at(-1).client_metadata['x-codex-turn-metadata'])
+    assert.equal(meta.history_initialization, 'cold_resume')
+    await listeners.get('session/event')({ id: 'sess-meta' }, { type: 'compaction/start', data: { sourceCommandId: 'cmd-1' } })
+    for await (const _ of adapter.stream({
+      model: 'm', sessionId: 'sess-meta', purpose: 'compaction',
+      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+    })) { /* drain */ }
+    meta = JSON.parse(captured.at(-1).client_metadata['x-codex-turn-metadata'])
+    assert.equal(meta.compaction.trigger, 'manual')
+    assert.equal(meta.compaction.reason, 'user_requested')
+    assert.equal(meta.compaction.phase, 'standalone_turn')
+    await listeners.get('session/event')({ id: 'sess-meta' }, { type: 'compaction/end', data: {} })
+    for await (const _ of adapter.stream({
+      model: 'm', sessionId: 'sess-meta', purpose: 'compaction',
+      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+    })) { /* drain */ }
+    meta = JSON.parse(captured.at(-1).client_metadata['x-codex-turn-metadata'])
+    assert.equal(meta.compaction.trigger, 'auto')
+    assert.equal(meta.compaction.reason, 'context_limit')
+    assert.equal(meta.compaction.phase, 'pre_turn')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('compaction window advances only after a completed stream response', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'test-key'
+  const previousFetch = globalThis.fetch
+  const state = { sessions: new Map() }
+  const options = {
+    model: 'm', sessionId: 'sess-win', purpose: 'compaction',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+  }
+  const ctx = { get() { return undefined } }
+  try {
+    globalThis.fetch = async () => sseResponse([
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'summary' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'summary' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ])
+    for await (const _ of streamResponses(ctx, options, { __state: state })) { /* drain */ }
+    let next = buildResponsesRequest({ model: 'm', sessionId: 'sess-win', messages: options.messages }, { __state: state })
+    let meta = JSON.parse(next.client_metadata['x-codex-turn-metadata'])
+    assert.equal(meta.window_number, 1)
+    assert.equal(next.client_metadata['x-codex-window-id'], 'sess-win:1')
+    // An empty compaction completion is an error and must not advance the window.
+    globalThis.fetch = async () => sseResponse([
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ])
+    for await (const _ of streamResponses(ctx, options, { __state: state })) { /* drain */ }
+    next = buildResponsesRequest({ model: 'm', sessionId: 'sess-win', messages: options.messages }, { __state: state })
+    meta = JSON.parse(next.client_metadata['x-codex-turn-metadata'])
+    assert.equal(meta.window_number, 1)
+    globalThis.fetch = async () => new Response('boom', { status: 500 })
+    for await (const _ of streamResponses(ctx, options, { __state: state })) { /* drain */ }
+    next = buildResponsesRequest({ model: 'm', sessionId: 'sess-win', messages: options.messages }, { __state: state })
+    meta = JSON.parse(next.client_metadata['x-codex-turn-metadata'])
+    assert.equal(meta.window_number, 1)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('side and rewind session headers are not treated as collab_spawn subagents', () => {
+  const tools = [
+    { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+    { name: 'spawn_agent', description: 'spawn', parameters: { type: 'object', properties: {} } },
+  ]
+  for (const origin of ['side', 'rewind']) {
+    const body = buildResponsesRequest({
+      model: 'm', sessionId: 'side-1', tools,
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    }, { __sessionHeader: { id: 'side-1', parentSession: 'parent-1', origin } })
+    const meta = JSON.parse(body.client_metadata['x-codex-turn-metadata'])
+    assert.equal(meta.thread_source, 'user')
+    assert.equal(body.client_metadata['x-openai-subagent'], undefined)
+    assert.equal(body.tools.some((tool) => tool.name === 'spawn_agent'), true)
+  }
+})
+
+test('turn_started_at_unix_ms is stable within a turn and turn id is unchanged by follow-ups', () => {
+  const state = { sessions: new Map() }
+  const config = { __state: state }
+  const first = buildResponsesRequest({
+    model: 'm', sessionId: 'sess-time',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+  }, config)
+  const followUp = buildResponsesRequest({
+    model: 'm', sessionId: 'sess-time',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'exec_command', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'ok' }] },
+    ],
+  }, config)
+  const a = JSON.parse(first.client_metadata['x-codex-turn-metadata'])
+  const b = JSON.parse(followUp.client_metadata['x-codex-turn-metadata'])
+  assert.equal(a.turn_started_at_unix_ms, b.turn_started_at_unix_ms)
+  assert.equal(a.turn_id, b.turn_id)
+})
+
+test('HTTP failures map to Codex-compatible error codes with status and redaction', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const ctx = { get() { return undefined } }
+  const options = { model: 'm', sessionId: 'sess-http', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+  const run = async (status, body, headers = {}) => {
+    globalThis.fetch = async () => new Response(body, { status, headers })
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, options, {})) chunks.push(chunk)
+    return chunks.find((chunk) => chunk.type === 'finish')
+  }
+  try {
+    const rate = await run(429, 'too many requests', { 'retry-after-ms': '1500' })
+    assert.equal(rate.reason.kind, 'error')
+    assert.equal(rate.reason.failure.code, 'RATE_LIMIT')
+    assert.equal(rate.reason.failure.status, 429)
+    assert.equal(rate.reason.failure.providerRetryAfterMs, 1500)
+    assert.match(rate.reason.failure.message, /429/)
+
+    const server = await run(500, 'upstream exploded')
+    assert.equal(server.reason.failure.code, 'SERVER')
+    assert.equal(server.reason.failure.status, 500)
+
+    const auth = await run(401, 'invalid Authorization: Bearer super-secret-token')
+    assert.equal(auth.reason.failure.code, 'AUTH')
+    assert.equal(auth.reason.failure.status, 401)
+    assert.doesNotMatch(auth.reason.failure.message, /super-secret-token/)
+    assert.match(auth.reason.failure.message, /REDACTED/)
+
+    const overflow = await run(400, '{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}')
+    assert.equal(overflow.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+    const overflow2 = await run(400, '{"error":{"code":"context_window_exceeded","message":"too big"}}')
+    assert.equal(overflow2.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('aborted, idle-timeout, early-close and [DONE] streams produce the right terminal chunks', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const ctx = { get() { return undefined } }
+  const options = { model: 'm', sessionId: 'sess-stream', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+  const collect = async (config = {}) => {
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, options, config)) chunks.push(chunk)
+    return chunks
+  }
+  try {
+    // pre-aborted signal
+    const aborted = []
+    for await (const chunk of streamResponses(ctx, { ...options, signal: AbortSignal.abort() }, {})) aborted.push(chunk)
+    assert.equal(aborted.at(-1).reason.failure.code, 'ABORTED')
+
+    // idle timeout on an open stream with one delta
+    let idleCancelled = false
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}\n\n'))
+        controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","output_index":0,"delta":"hi"}\n\n'))
+      },
+      cancel() { idleCancelled = true },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    const timedOut = await collect({ streamIdleTimeoutMs: 40 })
+    const timeoutFinish = timedOut.find((chunk) => chunk.type === 'finish')
+    assert.equal(timeoutFinish.reason.kind, 'error')
+    assert.equal(timeoutFinish.reason.failure.code, 'TIMEOUT')
+    assert.equal(idleCancelled, true)
+
+    // SSE close without a terminal event
+    let earlyCancelled = false
+    globalThis.fetch = async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}\n\n'))
+        controller.close()
+      },
+      cancel() { earlyCancelled = true },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    const early = await collect()
+    assert.equal(early.at(-1).reason.failure.code, 'STREAM_CLOSED')
+
+    // [DONE] after output is a normal stop; multi-line data frames work
+    globalThis.fetch = async () => new Response(
+      'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}\n\n'
+      + 'data: {"type":"response.output_text.delta",\ndata: "output_index":0,"delta":"ok"}\n\n'
+      + 'data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}\n\n'
+      + 'data: [DONE]\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    )
+    const done = await collect()
+    assert.equal(done.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'), true)
+    assert.equal(done.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'error'), false)
+    assert.equal(done.some((chunk) => chunk.type === 'block-end' && chunk.block?.text === 'ok'), true)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('streamResponses parses function_call, custom_tool_call and tool_search_call events', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'exec_command', arguments: '', status: 'in_progress' } },
+    { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"cmd":"ls"}' },
+    { type: 'response.output_item.done', output_index: 0, item: { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'exec_command', arguments: '{"cmd":"ls"}', status: 'completed' } },
+    { type: 'response.output_item.added', output_index: 1, item: { id: 'ctc_1', type: 'custom_tool_call', call_id: 'call_2', name: 'apply_patch', input: '' } },
+    { type: 'response.custom_tool_call_input.delta', output_index: 1, delta: '*** Begin Patch\n*** End Patch' },
+    { type: 'response.output_item.done', output_index: 1, item: { id: 'ctc_1', type: 'custom_tool_call', call_id: 'call_2', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch', status: 'completed' } },
+    { type: 'response.output_item.done', output_index: 2, item: { id: 'tsc_1', type: 'tool_search_call', call_id: 'call_3', name: 'tool_search', arguments: { query: 'goal' }, status: 'completed' } },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm', sessionId: 'sess-tools', messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    const ends = chunks.filter((chunk) => chunk.type === 'block-end').map((chunk) => chunk.block)
+    assert.equal(ends.length, 3)
+    assert.equal(ends[0].name, 'exec_command')
+    assert.deepEqual(JSON.parse(ends[0].arguments), { cmd: 'ls' })
+    assert.equal(ends[1].name, 'apply_patch')
+    assert.deepEqual(JSON.parse(ends[1].arguments), { input: '*** Begin Patch\n*** End Patch' })
+    assert.equal(ends[2].name, 'tool_search')
+    assert.deepEqual(JSON.parse(ends[2].arguments), { query: 'goal' })
+    assert.equal(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'tool-calls'), true)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('response.failed maps upstream error codes to failure categories', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  try {
+    globalThis.fetch = async () => sseResponse([
+      { type: 'response.failed', response: { error: { code: 'rate_limit_exceeded', message: 'slow down' } } },
+    ])
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm', sessionId: 'sess-fail', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }, {})) chunks.push(chunk)
+    assert.equal(chunks.at(-1).reason.failure.code, 'RATE_LIMIT')
+    assert.match(chunks.at(-1).reason.failure.message, /slow down/)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('capture files use private permissions and rotate past the size limit', async () => {
+  const { mkdtemp, stat, open, rm, readdir } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-cap-'))
+  const captureFile = join(dir, 'nested', 'capture.jsonl')
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+    { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ])
+  try {
+    const { mkdir, chmod } = await import('node:fs/promises')
+    for await (const _ of streamResponses({ get() { return undefined } }, {
+      model: 'm', sessionId: 'sess-cap', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }, { captureFile })) { /* drain */ }
+    assert.equal((await stat(join(dir, 'nested'))).mode & 0o777, 0o700)
+    assert.equal((await stat(captureFile)).mode & 0o777, 0o600)
+    const seed = await open(captureFile, 'w')
+    await seed.truncate(64 * 1024 * 1024)
+    await seed.close()
+    await chmod(join(dir, 'nested'), 0o755)
+    for await (const _ of streamResponses({ get() { return undefined } }, {
+      model: 'm', sessionId: 'sess-cap', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }, { captureFile })) { /* drain */ }
+    assert.equal((await stat(join(dir, 'nested'))).mode & 0o777, 0o755)
+    assert.equal((await stat(captureFile)).mode & 0o777, 0o600)
+    assert.equal((await stat(`${captureFile}.1`)).size, 64 * 1024 * 1024)
+    const entries = await readdir(join(dir, 'nested'))
+    assert.deepEqual(entries.sort(), ['capture.jsonl', 'capture.jsonl.1'])
+    assert.ok((await stat(captureFile)).size > 0)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('session state map is bounded and evicts the oldest entry', () => {
+  const state = { sessions: new Map() }
+  for (let index = 0; index < 500; index++) {
+    state.sessions.set(`sess-${index}`, {
+      windowNumber: 0, turnId: `t-${index}`, rootTurnId: `t-${index}`, contextWindowId: `c-${index}`, lastUserKey: undefined,
+    })
+  }
+  const body = buildResponsesRequest({
+    model: 'm', sessionId: 'sess-new',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  }, { __state: state })
+  assert.equal(state.sessions.size, 500)
+  assert.equal(state.sessions.has('sess-0'), false)
+  assert.equal(state.sessions.has('sess-new'), true)
+  assert.ok(body.client_metadata['x-codex-turn-metadata'])
+})
+
+test('agent/disposed removes the session state so a new turn id is allocated', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const listeners = new Map()
+  const captured = []
+  globalThis.fetch = async (_url, init) => {
+    captured.push(JSON.parse(init.body))
+    return sseResponse([
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ])
+  }
+  try {
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      get() { return undefined },
+      llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
+    }
+    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+    const agent = { id: 'a1', session: { id: 'sess-dispose' } }
+    await listeners.get('agent/created')({ agent, source: 'startup' })
+    const options = {
+      model: 'm', sessionId: 'sess-dispose',
+      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+    }
+    for await (const _ of adapter.stream(options)) { /* drain */ }
+    const before = JSON.parse(captured.at(-1).client_metadata['x-codex-turn-metadata'])
+    await listeners.get('agent/disposed')({ agent })
+    for await (const _ of adapter.stream(options)) { /* drain */ }
+    const after = JSON.parse(captured.at(-1).client_metadata['x-codex-turn-metadata'])
+    assert.notEqual(after.turn_id, before.turn_id)
+    assert.equal(after.history_initialization, 'new')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('view_image results and user images serialize as Codex input_image items', () => {
+  const ref = { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 3, width: 1, height: 1, name: 'a.png' }
+  const resolveImage = (attachment) => attachment?.attachmentId === ref.attachmentId
+    ? 'data:image/png;base64,AQID'
+    : undefined
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'see' }, { type: 'image', attachment: ref }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_v', name: 'view_image', arguments: '{"path":"a.png"}' }] },
+      { role: 'tool', toolCallId: 'call_v', name: 'view_image', content: [{ type: 'image', attachment: ref }] },
+    ],
+    tools: [],
+  }, {}, resolveImage)
+  const user = body.input[0]
+  assert.deepEqual(user.content, [
+    { type: 'input_text', text: 'see' },
+    { type: 'input_text', text: '<image name=[Image #1] path="a.png">' },
+    { type: 'input_image', image_url: 'data:image/png;base64,AQID', detail: 'original' },
+    { type: 'input_text', text: '</image>' },
+  ])
+  const output = body.input[2].output
+  assert.deepEqual(output, [
+    { type: 'input_image', image_url: 'data:image/png;base64,AQID', detail: 'original' },
+  ])
+})
+
+test('adapter resolveModel pins the route reasoning default to medium for compaction', async () => {
+  const ctx = {
+    llm: {
+      async listModels() { return [] },
+      async resolveModelInfo() {
+        return {
+          provider: 'wbcn',
+          id: 'm',
+          name: 'M',
+          reasoning: {
+            efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'max', name: 'Max' }],
+            defaultEffort: 'max',
+          },
+        }
+      },
+    },
+  }
+  const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+  const info = await adapter.resolveModel('codex-replica', 'm')
+  assert.equal(info.provider, 'codex-replica')
+  assert.equal(info.reasoning.defaultEffort, 'medium')
+})
+
+test('command_sessions world-state fragment follows Codex running/none transitions', async () => {
+  const { ExecSessionManager } = await import('../src/exec-sessions.js')
+  const manager = new ExecSessionManager()
+  try {
+  manager.sessions.set(4242, { id: 4242, sessionId: 'sess-cmd', exited: false, inUse: false })
+  const state = { sessions: new Map() }
+  const base = {
+    model: 'm', sessionId: 'sess-cmd',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+    tools: [],
+  }
+  const first = buildResponsesRequest(base, { __state: state })
+  assert.equal(first.input.at(-1).role, 'developer')
+  assert.equal(first.input.at(-1).content[0].text, '<command_sessions>running 4242</command_sessions>')
+  const unchanged = buildResponsesRequest(base, { __state: state })
+  const unchangedFragments = unchanged.input.filter((item) => item.content?.[0]?.text?.startsWith('<command_sessions>'))
+  assert.deepEqual(unchangedFragments.map((item) => item.content[0].text), ['<command_sessions>running 4242</command_sessions>'])
+  manager.sessions.get(4242).exited = true
+  const exited = buildResponsesRequest(base, { __state: state })
+  const exitedFragments = exited.input.filter((item) => item.content?.[0]?.text?.startsWith('<command_sessions>'))
+  assert.deepEqual(exitedFragments.map((item) => item.content[0].text), [
+    '<command_sessions>running 4242</command_sessions>',
+    '<command_sessions>exited; poll to collect 4242</command_sessions>',
+  ])
+  manager.sessions.delete(4242)
+  const none = buildResponsesRequest(base, { __state: state })
+  const noneFragments = none.input.filter((item) => item.content?.[0]?.text?.startsWith('<command_sessions>'))
+  assert.equal(noneFragments.at(-1).content[0].text, '<command_sessions>none</command_sessions>')
+  assert.equal(noneFragments.length, 3)
+  } finally {
+    manager.sessions.clear()
+    manager.dispose()
+  }
+})
+
+test('command_sessions world-state renders the omitted session count', async () => {
+  const { ExecSessionManager } = await import('../src/exec-sessions.js')
+  const manager = new ExecSessionManager()
+  manager.sessions.set(9000, { id: 9000, sessionId: 'sess-omit', exited: false, inUse: false })
+  const state = { sessions: new Map() }
+  try {
+    for (let index = 1; index <= 19; index++) {
+      manager.sessions.set(9000 + index, { id: 9000 + index, sessionId: 'sess-omit', exited: false, inUse: false })
+    }
+    const body = buildResponsesRequest({
+      model: 'm', sessionId: 'sess-omit',
+      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+      tools: [],
+    }, { __state: state })
+    assert.match(body.input.at(-1).content[0].text, /\| 4 omitted<\/command_sessions>/)
+  } finally {
+    manager.sessions.clear()
+    manager.dispose()
+  }
+})
+
+test('goal tools carry the goals namespace and goal continuation reframes as codex_internal_context', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_g', name: 'create_goal', arguments: '{"objective":"Goal X"}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_g' },
+        toolCallId: 'call_g',
+        content: [{ type: 'text', text: '{"goal":{"objective":"Goal X"}}' }],
+      },
+    ],
+    tools: [{ name: 'create_goal', description: 'd', parameters: { type: 'object', properties: {} } }],
+  }, {})
+  const call = body.input.find((item) => item.type === 'function_call')
+  assert.equal(call.namespace, 'goals')
+  const optIn = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', id: 'call_g', name: 'create_goal', arguments: '{"objective":"Goal X"}' }] },
+      { role: 'tool', source: { kind: 'tool', callId: 'call_g' }, toolCallId: 'call_g', content: [{ type: 'text', text: '{"goal":{"objective":"Goal X"}}' }] },
+    ],
+    tools: [],
+  }, { goalObjectiveContext: true })
+  const objective = optIn.input.find((item) => item.type === 'function_call_output' && item.name === 'goal_objective')
+  assert.equal(objective.namespace, 'agent')
+  assert.equal(objective.output, 'Goal X')
+})
+
+test('tool_search history maps to tool_search_call/tool_search_output with namespaced tools', () => {
+  const toolSearch = {
+    name: 'tool_search',
+    description: 'search',
+    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+  }
+  const createGoal = {
+    name: 'create_goal',
+    description: 'create',
+    parameters: { type: 'object', properties: { objective: { type: 'string' } }, required: ['objective'] },
+  }
+  const spawn = {
+    name: 'spawn_agent',
+    description: 'spawn',
+    parameters: { type: 'object', properties: { message: { type: 'string' } } },
+  }
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'find goals' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', id: 'call_ts', name: 'tool_search', arguments: '{"query":"goal"}' }] },
+      { role: 'tool', source: { kind: 'tool', callId: 'call_ts' }, toolCallId: 'call_ts', content: [{ type: 'text', text: 'Available deferred tools: create_goal, spawn_agent' }] },
+    ],
+    tools: [toolSearch, createGoal, spawn],
+  }, { toolSearchOutput: true, deferTools: true })
+  // WorkBuddy rejects tool_search_call history items but accepts a
+  // function_call paired with tool_search_output.
+  const call = body.input.find((item) => item.type === 'function_call' && item.name === 'tool_search')
+  assert.equal(call.call_id, 'call_ts')
+  assert.deepEqual(JSON.parse(call.arguments), { query: 'goal' })
+  const output = body.input.find((item) => item.type === 'tool_search_output')
+  assert.equal(output.call_id, 'call_ts')
+  assert.equal(output.execution, 'client')
+  assert.equal(output.tools.length, 2)
+  const goals = output.tools.find((entry) => entry.name === 'goals')
+  assert.equal(goals.tools[0].name, 'create_goal')
+  assert.equal(goals.tools[0].defer_loading, true)
+  const multi = output.tools.find((entry) => entry.name === 'multi_agent_v1')
+  assert.equal(multi.tools[0].name, 'spawn_agent')
+})
+
+test('subagent sessions carry Codex collab_spawn metadata, child tool set and V1 notification', () => {
+  const parentId = 'parent-1'
+  const state = {
+    sessions: new Map([[parentId, {
+      windowNumber: 0,
+      turnId: 'parent-turn',
+      rootTurnId: 'parent-turn',
+      contextWindowId: 'ctx-0',
+      lastUserKey: 'u1:hello',
+    }]]),
+  }
+  const body = buildResponsesRequest({
+    model: 'm',
+    sessionId: 'child-1',
+    system: 'base\n\npermissions',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Reply CHILD-OK' }] },
+    ],
+    tools: [
+      { name: 'exec_command', description: 'd', parameters: { type: 'object', properties: {} } },
+      { name: 'list_agent_models', description: 'd', parameters: { type: 'object', properties: {} } },
+      { name: 'spawn_agent', description: 'd', parameters: { type: 'object', properties: {} } },
+      { name: 'wait_agent', description: 'd', parameters: { type: 'object', properties: {} } },
+    ],
+  }, {
+    toolsContext: true,
+    __state: state,
+    __sessionHeader: { id: 'child-1', parentSession: parentId, origin: 'subagent', delegationDepth: 1 },
+  })
+  assert.equal(body.prompt_cache_key, parentId)
+  assert.deepEqual(body.tools.map((tool) => tool.name), ['exec_command'])
+  const developer = body.input.find((item) => item.role === 'developer' && item.content.some((part) => part.text.startsWith('<tools>')))
+  assert.equal(developer.content.find((part) => part.text.startsWith('<tools>')).text, '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>')
+  const metadata = JSON.parse(body.client_metadata['x-codex-turn-metadata'])
+  assert.equal(metadata.thread_source, 'subagent')
+  assert.equal(metadata.subagent_kind, 'thread_spawn')
+  assert.equal(metadata.parent_thread_id, parentId)
+  assert.equal(metadata.parent_turn_id, 'parent-turn')
+  assert.equal(metadata.root_turn_id, 'parent-turn')
+  assert.equal(metadata.session_id, parentId)
+  assert.equal(metadata.thread_id, 'child-1')
+  assert.equal(body.client_metadata['x-codex-parent-thread-id'], parentId)
+  assert.equal(body.client_metadata['x-openai-subagent'], 'collab_spawn')
+  assert.equal(body.client_metadata.parent_turn_id, 'parent-turn')
+})
+
+test('offloaded image blocks become the DSH omitted-image placeholder instead of image bytes', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'see this' },
+        { type: 'image', offloaded: true, attachment: { attachmentId: 'sha256:abcdef0123456789', name: 'pic.png', mediaType: 'image/png' } },
+      ],
+    }],
+  }, {})
+  const texts = body.input.at(-1).content.map((part) => part.text)
+  assert.ok(texts.some((text) => text.includes('image omitted to fit request image limits')))
+  assert.ok(texts.some((text) => text.includes('"pic.png" (sha256:abcdef0123456789)')))
+  assert.equal(body.input.at(-1).content.some((part) => part.type === 'input_image'), false)
+})
+
+test('command_sessions fragments replay after the tool output that triggered each transition', async () => {
+  const { ExecSessionManager } = await import('../src/exec-sessions.js')
+  const manager = new ExecSessionManager()
+  try {
+    const state = { sessions: new Map() }
+    const user = { role: 'user', source: { kind: 'user' }, id: 'u-cs', content: [{ type: 'text', text: 'run' }] }
+    const tool = (callId, text) => ({ role: 'tool', toolCallId: callId, content: [{ type: 'text', text }] })
+    const base = { model: 'm', sessionId: 'sess-cs-order', messages: [user], tools: [] }
+    buildResponsesRequest(base, { __state: state })
+    manager.sessions.set(4242, { id: 4242, sessionId: 'sess-cs-order', exited: false, inUse: false })
+    const running = buildResponsesRequest({ ...base, messages: [user, tool('call-exec-1', 'started')] }, { __state: state })
+    assert.equal(running.input.at(-1).content[0].text, '<command_sessions>running 4242</command_sessions>')
+    assert.equal(running.input.at(-2).call_id, 'call-exec-1')
+    manager.sessions.get(4242).exited = true
+    const exited = buildResponsesRequest({ ...base, messages: [user, tool('call-exec-1', 'started'), tool('call-write-1', 'exited')] }, { __state: state })
+    const texts = exited.input.map((item) => item.type === 'function_call_output'
+      ? `output:${item.call_id}`
+      : (item.content?.[0]?.text?.startsWith('<command_sessions>') ? item.content[0].text : item.role))
+    assert.deepEqual(texts, [
+      'user',
+      'output:call-exec-1',
+      '<command_sessions>running 4242</command_sessions>',
+      'output:call-write-1',
+      '<command_sessions>exited; poll to collect 4242</command_sessions>',
+    ])
+  } finally {
+    manager.sessions.clear()
+    manager.dispose()
+  }
+})
+
+test('resolveWorkspaceCwd prefers committed workingDirectory host/get over header cwd', async () => {
+  const { resolveWorkspaceCwd } = await import('../src/responses-transport.js')
+  const session = { header: { cwd: '/header' } }
+  const hostCtx = { get(name) { return name === 'workingDirectory' ? { host: () => ({ cwd: '/host-moved' }), get: () => '/session-moved' } : undefined } }
+  assert.equal(resolveWorkspaceCwd(hostCtx, session, undefined), '/host-moved')
+  const getCtx = { get(name) { return name === 'workingDirectory' ? { host: () => undefined, get: () => '/session-moved' } : undefined } }
+  assert.equal(resolveWorkspaceCwd(getCtx, session, undefined), '/session-moved')
+  assert.equal(resolveWorkspaceCwd({ get() { return undefined } }, session, undefined), '/header')
+  assert.equal(resolveWorkspaceCwd(hostCtx, session, '/config-cwd'), '/config-cwd')
+})

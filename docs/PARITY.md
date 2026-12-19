@@ -1,0 +1,627 @@
+# Codex Replica — Parity Report
+
+## Baseline
+
+- Upstream: `openai/codex` tag **`rust-v0.179.0`**, commit
+  `def35dcf1e9d26e96d542cbe87d9db15d088cb6b`
+- **Official Codex CLI 0.179.0 golden captures**: downloaded the
+  `@openai/codex@0.179.0-linux-x64` binary and ran `codex exec` against
+  `scripts/codex-recorder.js` (a local Responses recorder). The captures are
+  archived under `docs/evidence/`; `docs/evidence/README.md` classifies each
+  file as **official-cli** or **scripted-fixture** and records request counts
+  and sha256 digests. The baseline request is
+  `docs/evidence/codex-golden-requests.jsonl`. It revealed:
+  - the actual `gpt-5.5` prompt is 21,299 chars (the catalog template with
+    Codex's `without_update_plan_instructions` transformation applied); our
+    asset is now byte-identical to this capture;
+  - Codex sends **two developer messages**: base instructions, then a second
+    developer message containing `<skills_instructions>`, `<permissions
+    instructions>` and `<tools>Deferred tool namespaces...</tools>`;
+  - the golden tool order is `exec_command`, `write_stdin`, custom
+    `apply_patch`, `view_image`, `list_agent_models`, `tool_search`,
+    `web_search`; `reasoning` is `{"effort":"medium"}` (no summary) and
+    `text` is `{"verbosity":"low"}`; the official tool set also includes
+    `tool_search` (client-executed) and a hosted `web_search` tool
+    (`{"type":"web_search","external_web_access":true,"search_content_types":
+    ["text","image"]}`);
+  - a multi-agent capture (`docs/evidence/codex-golden-multiagent-requests.jsonl`)
+    recorded the V1 `tool_search` → `spawn_agent` → `wait_agent` flow: the
+    child thread carries `thread_source: "subagent"`, `subagent_kind:
+    "thread_spawn"`, the parent `thread_id`/`turn_id` as
+    `parent_thread_id`/`parent_turn_id`, `root_turn_id`, a fresh child
+    `thread_id`/`window_id`, the parent `session_id` and `prompt_cache_key`,
+    `x-codex-parent-thread-id`, `x-openai-subagent: "collab_spawn"` and
+    `parent_turn_id`; the child tool list drops `list_agent_models` and the
+    multi-agent tools (`agent_max_depth` default 1) and its deferred-tools
+    context omits `multi_agent_v1`; the parent receives a user-role
+    `<subagent_notification>` fragment with `{agent_path, status}` (e.g.
+    `{"completed":"CHILD-OK"}`) rather than a FINAL_ANSWER assistant message;
+  - the second developer message has **three** content blocks:
+    `<skills_instructions>` (3,115 chars in the clean CODEX_HOME),
+    `<permissions instructions>`, and `<tools>` with deferred namespaces
+    (`goals`, `message_user`, `multi_agent_v1`);
+  - `max_output_tokens` is absent by default; `client_metadata` is present
+    only for the official client identity;
+  - a tool-call replay capture (`docs/evidence/codex-golden-toolcall-requests.jsonl`,
+    scripted-fixture class) recorded a `function_call` → `function_call_output`
+    round trip: both items
+    carry an `id`, the `function_call` has `status: "completed"`, and the
+    output is plain text with the Codex `Chunk ID / Wall time / Process exited
+    with code / Original token count / Output:` header (the DSH capture now
+    also emits `id` on both items).
+  Our Responses transport now mirrors the prompt text exactly (21,299 chars),
+  the two developer messages with `<permissions instructions>` wrapper, user
+  context, tool order, reasoning shape (without summary), `text.verbosity`,
+  and omits `max_output_tokens` by default. `skillsInstructions: true` and
+  `toolsContext: true` and `deferTools: true` are enabled in the bundle default,
+  so the initial tool list matches the official golden's seven top-level
+  entries (the DSH registry still holds all 16 tools for session headers). `hostedWebSearch: true` encodes
+  Codex's hosted `web_search` tool (verified: WorkBuddy executes the search
+  and returns the answer); `tool_search` is registered as a function for
+  Chat Completions compat (WorkBuddy does not accept the native
+  `type:"tool_search"` schema). `toolsContext: true` now appends Codex's
+  `<tools>Deferred tool namespaces...</tools>` block to the permissions
+  developer message; `skillsInstructions: true` generates the pinned
+  `<skills_instructions>` block from `$CODEX_HOME/skills/.system` (root path
+  and available skills are deployment-dependent). Skills whose
+  `agents/openai.yaml` sets `policy.allow_implicit_invocation: false` are
+  hidden from the prompt, matching Codex's `hidden_from_prompt` rule. When
+  the official CLI and the replica share the same `CODEX_HOME`
+  (`/home/dsh/.codex`), the generated block is byte-identical to Codex's
+  (3,109 chars; `docs/evidence/codex-golden-samehome-requests.jsonl`). A structured diff script
+  (`scripts/diff-requests.py`) compares a Codex CLI golden capture with a
+  DSH capture using repo-relative defaults, `(type, name||type)` tool alignment,
+  block-prefix matching, and `--json` / `--strict` modes. `client_metadata` is now emitted with the same keys as Codex
+  (`originator: codex_exec`, installation/session/thread/turn/window ids and
+  `x-codex-turn-metadata`); the installation id can be pinned with
+  `installationId` or `CODEX_INSTALLATION_ID`. Default requests use Codex's
+  native tool shapes: custom Lark `apply_patch`, namespace-grouped deferred
+  tools, native `tool_search` with `tool_search_call`/`tool_search_output`
+  history, hosted `web_search`, and `goal_objective` agent output. With
+  `deferTools: true`, the initial tool list matches Codex's seven golden
+  entries; activated deferred tools are exposed through `tool_search_output`
+  history (not added back to the request-level tools list).
+- Checkout: `/home/dsh/codex` (sparse partial clone with the model, prompt,
+  core tool and context sources checked out)
+- Target profile: **`gpt-5.5`** catalog entry from
+  `codex-rs/models-manager/models.json`
+- Test provider: **WorkBuddy `wbcn` / `deepseek-v4.1-flash`**, reached through
+  the `codex-replica` route. The current route uses the **Codex-shaped
+  Responses transport** (`src/responses-transport.js`) against WorkBuddy's
+  `/v1/responses` endpoint; the older Chat Completions forwarding transport
+  remains available only as an explicit `transport: chat-completions` (or
+  `forward`); omitting `transport` defaults to Responses, and unknown values
+  are rejected.
+- Test harness: `scripts/sdk-drive.js` on the `codesdk` SDK preset profile
+  (`/home/dsh/.dsh/profiles/codesdk`). This profile runs the same DSH
+  `agent-preset-registry` + `preset-codex` composition as the Web profile,
+  without needing a browser login.
+
+## Verified end-to-end (WorkBuddy wbcn / deepseek-v4.1-flash)
+
+> These rows are historical WorkBuddy probe observations preserved from earlier captures; they were not all re-run in the latest offline audit. The repeatable checks in this workspace are `npm test`, `python3 scripts/diff-requests.py --strict`, and `python3 scripts/parity-check.py <session> --strict`; unverified rows remain historical evidence rather than fresh claims.
+
+| Case | Result |
+| --- | --- |
+| Session creation under preset `codex` | `header.agentPreset = "codex"` |
+| System prompt | Byte-identical to official Codex CLI golden base prompt (21,299 chars); permissions are rendered separately by the Responses transport from the live policy templates; `parity-check.py --strict` reports prompt exact = true |
+| Codex context injection | First user message has `source.kind = "codex-context"`, contains `<environment_context>`; real user message follows |
+| AGENTS.md | Tested in `/home/dsh/codex-agents-test`: model answered `CODEX-AGENTS` from injected `AGENTS.md`; override precedence is unit-tested |
+| `exec_command` | Model called it; returned `Chunk ID / Wall time / Process exited with code 0 / Output: preset-exec-ok`, matching the Codex response-header shape |
+| `write_stdin` | Unit-tested with a running `read` session; subsequent input returns `Process exited with code 0` and captured output |
+| `apply_patch` | Model called it through the compat function schema; created `codex-preset-test.txt`; returned `Success. Updated the following files:\nA codex-preset-test.txt` |
+| `request_user_input` | Model called it; SDK client answered the question through `user-question/ask`; answer returned as JSON |
+| `view_image` | Model called it on a PNG; image reached the model and it described the image |
+| Tools exposed | 16 DSH-registered (`apply_patch`, `close_agent`, `create_goal`, `exec_command`, `get_goal`, `list_agent_models`, `request_user_input`, `resume_agent`, `send_input`, `spawn_agent`, `tool_search`, `update_goal`, `view_image`, `wait_agent`, `web_search`, `write_stdin`); with default `deferTools` the Responses request exposes 7 top-level tools and activates deferred ones on `tool_search` |
+| Responses transport | Verified against WorkBuddy `/v1/responses`: request has two `developer` items (base prompt; skills/permissions/deferred-tools context), `user` context, the seven top-level tools in Codex order (16 DSH-registered tools; deferred tools activate after `tool_search`), `tool_choice: auto`, `parallel_tool_calls: true`, `store: false`, `include: [reasoning.encrypted_content]`, `text.verbosity: low`, no `max_output_tokens`; `exec_command`, `apply_patch`, `tool_search`, goals and hosted `web_search` tested |
+| Multi-agent (WorkBuddy) | `spawn_agent` → child reply `CHILD-OK`; `wait_agent` returns `{completed:"CHILD-OK"}`; follow-up `send_input` produces `SECOND-OK`; `close_agent` completes |
+| Deferred tools (WorkBuddy, historical) | Historical probe (compat mode): initial request exposes 7 top-level tools; `tool_search` query activated `spawn_agent`/`wait_agent` in the next request; current Codex-native default exposes activated tools through `tool_search_output` history |
+| DSH prompt/tool leaks (SDK profile) | None in the inspected requests: system prompt is the Codex prompt; tool whitelist hides DSH Host tools |
+
+Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
+`python3 scripts/parity-check.py <session-id>` to reproduce the summary.
+
+## Exact matches
+
+- Base instructions text and SHA-256 now byte-identical to the official
+  Codex CLI 0.179.0 golden capture (21,299 chars; `without_update_plan_instructions`
+  removes the checklist-tool line because Codex 0.179 defaults
+  `update_plan` off). Provenance is in `assets/gpt-5.5/provenance.json`.
+- Permissions wording for the active DSH policy (`danger-full-access` +
+  approval `never` by default), rendered by `src/policy.js` from Codex's
+  `permissions/sandbox_mode/*` and `permissions/approval_policy/*` templates
+  so non-default DSH sandbox/approval policies render their own Codex text.
+- `environment_context` shape: `<cwd>`, `<shell>`, `<current_date>`,
+  `<timezone>`, disabled/unrestricted filesystem block, and full-access
+  permission profile.
+- AGENTS.md discovery order (project root → cwd, `AGENTS.override.md` preferred
+  over `AGENTS.md`, 32 KiB budget, `--- project-doc ---` separator).
+- Tool names, descriptions and parameter schemas for the implemented tools are
+  transcribed from Codex v0.179.0 sources (`shell_spec.rs`, `plan_spec.rs`,
+  `view_image_spec.rs`, `request_user_input_spec.rs`, `apply_patch_spec.rs`).
+- `exec_command`/`write_stdin` result header formatting (including
+  `Original token count`) and Codex's truncation behavior: a 10,000-token
+  model cap, `Warning: truncated output (original token count: N)` +
+  `Total output lines: N` header, UTF-8-safe head/tail with an
+  `…N tokens truncated…` marker outside the retained budget (verified with
+  `seq 1 100000` against WorkBuddy), and `apply_patch` success text.
+- `codex-replica` route with `transport: responses` emits Codex-shaped
+  Responses requests: two leading developer items (base prompt; skills,
+  permissions and deferred-tools context), user context, function tools in
+  Codex order, `tool_choice: "auto"`,
+  `parallel_tool_calls: true`, `store: false`, `include:
+  ["reasoning.encrypted_content"]`, reasoning, and `prompt_cache_key`.
+  Captures are written to `captures/codesdk-requests.jsonl`.
+  The Responses transport defaults to Codex's native shapes: custom Lark
+  grammar `apply_patch` (`freeformApplyPatch: true`), Codex namespace grouping
+  for `message_user`/`multi_agent_v1`/`goals` (`namespaces: true`), native
+  client-executed `tool_search` (`toolSearch: true`), native
+  `tool_search_call`/`tool_search_output` history (`toolSearchCall: true`,
+  `toolSearchOutput: true`), Codex's orphan `goal_objective` agent output
+  (`goalObjectiveContext: true`), hosted `web_search` (`hostedWebSearch: true`),
+  deferred tools (`deferTools: true`), and skills/permissions/deferred-tools
+  developer context (`skillsInstructions`, `toolsContext: true`). Each has a
+  `false` opt-out for non-Codex-compatible backends; the Codex-native shape is
+  the default.
+
+## Known differences and unimplemented items
+
+1. **Transport is now Codex-shaped Responses, but not byte-identical.**
+   `codex-replica` with `transport: responses` sends WorkBuddy `/v1/responses`
+   a request whose visible shape matches Codex: developer base prompt,
+   developer skills/permissions/deferred-tools context, user environment
+   context, tools in Codex order, `tool_choice: "auto"`,
+   `parallel_tool_calls: true`, `store: false`,
+   `include: ["reasoning.encrypted_content"]`, reasoning effort/summary,
+   `text.verbosity: "low"`, `prompt_cache_key`, and `client_metadata`.
+   Remaining differences (compatibility opt-outs exist for non-Codex backends;
+   defaults now use Codex-native shapes):
+   - reasoning replay items are not round-tripped; Codex's encrypted
+     reasoning content from earlier turns is not preserved by DSH history;
+   - `view_image` tool results and user image blocks are sent as Codex's
+     `input_image` content items with the stored attachment bytes as a
+     `data:image/...;base64,...` URL and `detail: "original"` (verified with
+     WorkBuddy end-to-end and against the official view_image capture in
+     `docs/evidence/codex-golden-viewimage-requests.jsonl`). Codex wraps
+     user-supplied local images in `<image name=[Image #N] path="...">` /
+     `</image>` text tags in user messages (captured in
+     `docs/evidence/codex-golden-userimage-requests.jsonl`); the replica now
+     emits the same tag pair around a user `input_image` item, using the
+     attachment's display name for `path` because DSH's stored attachment ref
+     drops the original absolute path; `view_image` tool results stay a bare
+     `input_image` item, matching the official view_image capture;
+   - Codex's review sub-agent spawns a separate review thread with its own
+     thread id, while the replica keeps the same DSH session id and derives a
+     review thread id for metadata; each new non-review user turn clears the
+     cached review parent_turn_id so a later review derives a fresh parent id;
+   - workspace metadata (git root/remotes/HEAD/has_changes) resolves cwd via
+     `ctx.workingDirectory.host(session).cwd` / `get(session)` (committed
+     workspace-root/change state), falling back to the session header cwd, and
+     caches the git queries per resolved cwd for 1 s; a workspace move changes
+     the cache key immediately, while `has_changes` may lag up to 1 s if git
+     state changes under the same cwd;
+   - omitting `transport` now defaults to the Responses route and unknown
+     transport values are rejected; the explicit legacy Chat Completions
+     forwarding adapter (`src/provider.js`, only `transport: chat-completions`/
+     `forward` or direct `createCodexForwardingAdapter`) best-effort prepends a
+     developer context message with optional skills, live permissions
+     instructions and (when `toolsContext: true`) deferred namespace context
+     when a sessionId/session is available, but it is still a Chat Completions
+     compatibility path, not byte-identical to the Responses developer item layout;
+   The older Chat Completions forwarding transport remains available only when
+   `transport` is explicitly set to `chat-completions` or `forward`. Additional known
+   differences after the agent-alignment pass:
+   - `send_input` with `interrupt: false` delivers through the public DSH Agent
+     queue (`agent.followup` / next-turn inbox) for live targets, and
+     `interrupt: true` calls the manager interrupt seam then `agent.steer`; a
+     cold target still falls back to DSH `sendMessage` because no public
+     restore-only send API exists.
+   - `tool_search` now ranks deferred tools with a JS BM25 implementation
+     modeled on the Rust `bm25` crate 2.3.2 used by upstream
+     `tool_search.rs:17-20,178-204`: `EmbedderBuilder::with_fit_to_corpus`
+     (k1=1.2, b=0.75, avgdl fitted to corpus tokens), idf
+     `ln(1 + (N - df + 0.5)/(df + 0.5))`, term-frequency saturation per corpus
+     token, and query-token sum. `search_text` follows upstream
+     `default_tool_search_text` for goal/user tools and uses upstream custom
+     multi-agent `search_info` strings for spawn/close/resume/send/wait agents.
+     The four official golden queries reproduce the golden tool order
+     (`spawn_agent`; `goal budget token`; `user question ask`; `agent`).
+     The tokenizer uses `Intl.Segmenter` word segmentation (UAX #29
+     `isWordLike`, matching Rust `unicode_segmentation::unicode_words` for the
+     current ASCII corpus), a vendored JS port of `deunicode` 1.6.2
+     (`vendor/deunicode-mapping.txt` + `vendor/deunicode-pointers.bin`, matching
+     `deunicode_with_tofu_cow`), the exact stop-words 0.9.0 NLTK English list,
+     and a vendored Snowball English stemmer (`vendor/snowball-stemmers.cjs`,
+     validated against NLTK Snowball outputs). Residual differences:
+     equal-score ordering is stable registry order instead of the crate's
+     HashMap iteration order (upstream tie ordering is nondeterministic; the
+     four golden queries do not depend on a mismatched tie), and `Intl.Segmenter`
+     vs `unicode_words` edge behavior on exotic Unicode punctuation is not
+     exhaustively cross-verified. `tool_search_output` history expansion still
+     uses the full tool table.
+   - `request_user_input` passes `wait: { callId }` so DSH can mark continued
+     questions; it rejects non-root/delegated callers and maps cancellation to
+     Codex's message, but DSH's UI question projection is the source of truth.
+   - Hook limitations: DSH's `subagent/start`/`subagent/end` and compaction
+     `session/event` dispatches are observe-only, so SubagentStop/PreCompact/
+     PostCompact cannot block continuation; SessionStart `continue:false` or
+     `onFailure:block` now throws from the `agent/created` listener, rejecting
+     `AgentRegistry.register` and preventing agent creation (DSH serial
+     creation dispatch, dsh-agent/lib/index.js:758); the pre-step start guard
+     remains as a fallback if creation dispatch is bypassed. `write_stdin` completion
+     attributes PostToolUse to the original `exec_command` call id; running
+     `write_stdin` polls skip PostToolUse. Async hook
+     additionalContext/systemMessage are delivered on the next pre-step; the
+     async concurrency cap of 8 is per-session. DSH compaction emits
+     `compaction/start`/`compaction/end` only by synchronous `session.append`
+     (dsh-compaction-basic/lib/index.js:474,489) and subagents emit
+     `subagent/start`/`subagent/end` through `emitLifecycle`
+     (dsh-subagent/lib/index.js:2305,2462); neither exposes a public
+     awaitable/blocking hook seam.
+   - Multi-agent tool edges: `resume_agent` uses the bundle Plan A restoration
+     through public `ctx.agents.resume({resumeSessionId, setup})` plus
+     `ctx.sessionQuery.readSession` to validate the continuable descriptor and
+     restore the `agentPresets.mount` composition and subagent delegation
+     context, without injecting a synthetic `sendMessage([])` wake message.
+     The returned `AgentHandle` is tracked in the plugin map: `wait_agent` and
+     `send_input` use the live Agent, and `close_agent` recursively disposes
+     tracked handles/descendants. Caveats: these handles are not in DSH
+     SubagentRuntime's resident/capacity/catalog bookkeeping and the plugin does
+     not synthesize parent `subagent-settled` notices for resumed-handle turns;
+     when `sessionQuery`/`agents.resume` are absent the old `sendMessage([])`
+     fallback is used. The public SubagentRuntime surface is listed in
+     dsh-subagent/lib/types/index.d.ts:106-324 and contains no restore-only or
+     dispose-by-id method (private `restoreTarget` at
+     dsh-subagent/lib/index.js:2558; `sendMessage` via `submitAdmitted` at
+     :2636). An unregistered live child can only be interrupted via
+     `interruptByUser`/`interrupt` (no public close-by-id seam); only
+     activations/handles owned by this plugin can be fully disposed.
+     `spawn_agent`/`send_input` support `text`, `image` (base64 data URL)
+     and `local_image`; `skill`/`mention` are accepted and skipped from model
+     content like `ResolvedUserInput::into_message`; `audio` and `local_audio`
+     return an explicit unsupported-item error because DSH LLM content types
+     have no audio block (no `audio` member in dsh-llm/lib/types). Goal token
+     accounting aggregates live descendant usage inside active goal intervals
+     and reads persisted non-live descendants through `ctx.sessionQuery`
+     (`listSessions`/`readSession`, parentSession chain) in pre-step,
+     turn-stopping, goal prompt, get_goal and update_goal; the synchronous
+     goal/changed steering check uses the live count.
+2. **Multi-agent namespace**: Codex exposes the five V1 tools under the
+   `multi_agent_v1` namespace. The Responses transport groups them under that
+   namespace by default (`namespaces: true`); set `namespaces: false` only for
+   backends that do not route nested namespace calls. `spawn_agent`/`send_input`/`wait_agent`/`close_agent` are
+   implemented on DSH subagents; a spawned child runs the same `codex` preset
+   and the WorkBuddy test verified child reply delivery through `wait_agent`
+   and follow-up `send_input`. Multi-agent tool results now use Codex's
+   `AgentStatus` JSON shapes: `wait_agent` returns
+   `{"status": {<id>: {"completed": "<final text>"}}, "timed_out": false}`
+   (or `not_found`/`timed_out: true`), `close_agent` returns
+   `{"previous_status": {"completed": "..."}}`, and `resume_agent` returns
+   `{"status": {"completed": "..."}}` for a restored finished child.
+   `resume_agent` cold-resumes a closed child through the bundle Plan A
+   `ctx.agents.resume`/`sessionQuery` path (see item 1), and
+   `list_agent_models` returns the Codex no-overrides message. The Responses
+   transport reframes DSH's `subagent-settled` notice as Codex's V1
+   completion-watcher fragment: a user-role `<subagent_notification>` with
+   `{"agent_path": <sender>, "status": {"completed": "<payload>"}}` (matching
+   the official multi-agent golden), and DSH's `agent-message` relay as
+   Codex's `Message Type: MESSAGE` assistant item. A child's initial
+   `agent-message` envelope is unwrapped to the raw task as a `user` item and
+   DSH's appended result-delivery guidance is removed (verified in the child
+   capture: `<environment_context>` then the raw task `Reply with exactly
+   CHILD-OK. Do not call any tools.`). DSH child sessions are now detected
+   from the session header `parentSession` and emit Codex's `collab_spawn`
+   subagent request shape: `thread_source: "subagent"`, `subagent_kind:
+   "thread_spawn"`, parent thread/turn ids, shared parent `session_id` and
+   `prompt_cache_key`, `x-codex-parent-thread-id` / `x-openai-subagent:
+   "collab_spawn"` / `parent_turn_id` headers, a child tool list without
+   `list_agent_models` or the multi-agent tools, and a deferred-tools context
+   without `multi_agent_v1` (verified against
+   `docs/evidence/codex-golden-multiagent-requests.jsonl` and with WorkBuddy:
+   the parent turn id stays stable across the child notification). `spawn_agent`'s
+   description is loaded from a generated asset that matches Codex's
+   `spawn_agent_tool_description` output exactly (4,056 chars, verified
+   byte-identical against the official `tool_search_output` golden in
+   `docs/evidence/codex-golden-toolsearch-requests.jsonl`; the earlier 4,120-char
+   version had an extra model-override line that Codex's
+   `hide_model_catalog_in_context` default removes); `send_input`, `wait_agent`,
+   `close_agent`, `resume_agent`, and `request_user_input` descriptions and
+   parameter schemas are also byte-identical to the official tool_search golden
+   captures. `spawn_agent`/`send_input` now use Codex's full
+   `create_collab_input_items_schema` item schema and omit `agent_type` when
+   no agent roles are configured, and `request_user_input` uses Codex's
+   `This tool is only available in Plan mode.` wording (the default
+   `default_mode_request_user_input` feature is off) and rejects calls outside
+   Plan mode with Codex's `request_user_input is unavailable in Default mode`
+   message (verified with WorkBuddy: Default mode returns the error, Plan mode
+   returns `{"answers":{"confirm":{"answers":["Yes (Recommended)"]}}}`).
+   The `tool_search` DSH tool returns a text summary of matched names, while
+   the Responses transport by default uses Codex's native `tool_search` tool
+   shape and replays history as `tool_search_call` + `tool_search_output`
+   with `tools` payload expanded into namespaced definitions
+   (`message_user`/`multi_agent_v1`/`goals`, each with `defer_loading: true`).
+   Non-Codex backends can opt out with `toolSearch: false`,
+   `toolSearchCall: false`, or `toolSearchOutput: false`; when
+   `toolSearchOutput` is disabled, deferred tools may be activated in the
+   request-level `tools` list instead (compat mode).
+   The `goals` deferred namespace is now implemented over DSH's `goals`
+   service when mounted: `get_goal`, `create_goal`, and `update_goal` use the
+   official Codex descriptions/schemas (`assets/gpt-5.5/goals_tools.json`) and
+   return Codex's camelCase `GoalToolResponse` (`{goal, remainingTokens,
+   completionBudgetReport}`) with `threadId`, `status`, `tokensUsed`,
+   `timeUsedSeconds`, `createdAt`, `updatedAt`; `create_goal` validates the
+   4,000-char objective limit and positive budget and keeps the optional
+   `token_budget` in process-local state and reconstructs it on resume from the
+   ordinary `create_goal` `tool/call` + `goal/change` session events (no
+   non-ignorable plugin records are appended) (`src/goal-state.js`), so
+   `get_goal`/`update_goal` report `tokenBudget`/`remainingTokens` and the
+   continuation context renders `token_budget`/`remaining_tokens` like Codex.
+   Token usage follows Codex's `goal_token_delta_for_usage`
+   (`input - cached_input + output`) summed over DSH `assistant/message` usages
+   while the goal is active (paused/blocked/complete intervals are frozen and
+   `codex-mode` Plan turns are excluded; live descendant subagent usage is
+   aggregated from `ctx.agents`, and persisted non-live descendants are read
+   through `ctx.sessionQuery` parentSession chains), and
+   `timeUsedSeconds` accumulates active goal wall-clock intervals from
+   `goal/change` events (falling back to created/updated timestamps);
+   `update_goal` accepts `complete|blocked|paused`, maps DSH's
+   `GOAL_ALREADY_EXISTS` to Codex's `cannot create a new goal because this
+   thread has an unfinished goal; complete the existing goal first`, and
+   returns the completion budget report only when the goal is complete and
+   has a budget or elapsed time. When token usage reaches `tokenBudget`, the
+   replica mirrors Codex's budget-limited behavior without a DSH phase of its
+   own: the goal is marked budget-limited (tool responses report
+   `status: "budgetLimited"`), Codex's pinned `goals/budget_limit.md`
+   `<codex_internal_context source="goal">` steering fragment is steered into
+   the active turn (and replaces any later continuation round), and the goal
+   is paused at turn stop to disarm `goal-round-driver`; completing the goal
+   clears the marker. Verified with WorkBuddy: `create_goal` with
+   `token_budget: 100` emits the 751-char budget_limit fragment in the same
+   turn after the budget is crossed, then pauses the goal and ends the turn
+   without a goal-round continuation. Tool calls carry `namespace: "goals"` in the
+   Responses request (verified with WorkBuddy: `tool_search` activates the
+   three tools, `create_goal` with `token_budget: 1000` creates the goal,
+   DSH's goal-round-driver queues the next round with `tokensUsed`/budget
+   rendered, and `update_goal complete` ends it and reports
+   `remainingTokens` and `completionBudgetReport`). DSH's `<goal_round>`
+   prompt is reframed as Codex's user-role
+   `<codex_internal_context source="goal">` continuation fragment using the
+   pinned `goals/continuation.md` template with `without_update_plan_instructions`
+   applied and DSH's per-goal token usage substituted for `tokens_used` (6,119
+   chars in the official capture; the replica matches apart from the dynamic
+   token count). Codex's untrusted `goal_objective` agent output is enabled by
+   default (`goalObjectiveContext: true`); non-Codex backends that reject
+   orphan `function_call_output` items without a matching call id can set it
+   to false.
+3. **`web_search`**: the Responses transport encodes it as Codex's hosted
+   `{"type":"web_search","external_web_access":true,"search_content_types":
+   ["text","image"]}` by default (`hostedWebSearch: true`; set false for
+   compatibility). The Chat Completions transport and DSH tool registry still
+   carry a local `web_search` compat function backed by DSH's `web` seam
+   (`query: string`), registered when the `web` service is mounted.
+4. **Modes and loop features**: Codex collaboration-mode assets
+   (`collaboration/default.md`, `collaboration/plan.md`) are bundled and a
+   `codex-mode` context message is lifted to a developer item by the Responses
+   transport. When `update_plan` is disabled (the gpt-5.5 profile default),
+   the bundled Plan/Default instructions are passed through a port of Codex's
+   `without_update_plan_instructions`, which removes the
+   `## Plan Mode vs update_plan tool` section (the asset matches the pinned
+   `collaboration-mode-templates/templates/plan.md` byte-for-byte; the
+   stripped output is 8,757 chars vs 9,156 with update_plan enabled). `/codex-plan` and `/codex-default` commands switch the per-agent
+   mode for the next step when DSH's `commands` service is composed; DSH's own
+   plan mode is intentionally not mounted. A built-in-identity `/plan`
+   (`/plan off`) command is also registered so DSH adapters that only dispatch
+   first-party command identities (the SDK JSON-RPC server) route it natively;
+   `/codex-plan`, `/codex-default` and `/codex-review` also have a pre-step
+   fallback for adapters that pass custom lines through as prompts.
+   `/codex-review [instructions]`
+   injects Codex's review request (default: uncommitted-changes prompt) and
+   makes that turn a one-shot review turn: the base developer instruction is
+   replaced by Codex's pinned review rubric (byte-identical to the official
+   review capture) and the tool set matches the official review request
+   (`exec_command`, `write_stdin`, `apply_patch`, `view_image`, `tool_search`;
+   `web_search`, `list_agent_models`, `request_user_input` and multi-agent
+   tools are omitted, and the deferred-tools block lists only `message_user`).
+   Review metadata also matches the official review sub-agent shape:
+   `thread_source: "subagent"`, `subagent_kind: "review"`, distinct
+   `thread_id`/`window_id`, `parent_thread_id`/`parent_turn_id`/`root_turn_id`
+   and the `x-codex-parent-thread-id` / `x-openai-subagent: review` /
+   `parent_turn_id` client_metadata headers; the following turn returns to the
+   normal Codex instructions and tools. Verified with WorkBuddy. The
+   interactive plan-review flow is not implemented. The
+   context plugin fingerprints AGENTS.md + environment context and emits
+   Codex's world-state diff updates on the next user turn after a change:
+   an AGENTS.md replacement/removal notice and an `<environment_context>`
+   world-state diff that renders changed cwd/shell (when the environment
+   changed) together with the current `current_date`/`timezone`/`filesystem`,
+   matching upstream inline environment rendering. The preset
+   now mounts DSH's `compaction-basic` + `command-compact` so long sessions
+   compact and `/compact` works. The Responses transport rewrites DSH's
+   compaction instruction to Codex's pinned `compact/prompt.md` on
+   `purpose: "compaction"` calls and reframes a persisted
+   `compact-checkpoint` message as Codex's
+   `summary_prefix.md + summary`; DSH's compaction selection/trigger policy
+   still differs from Codex's. The compaction request now shares the route's
+   selected reasoning effort (Codex's `RequestEffortUsage::Compaction` uses
+   the same pinned effort as sampling; the replica pins the route default to
+   `medium` so DSH's materialized default no longer becomes `max`). After a
+   compaction checkpoint the Codex context plugin re-injects the canonical
+   initial context before the next model call after the checkpoint (no new user
+   message is required), matching Codex's
+   `insert_initial_context_before_last_real_user_or_summary` behavior.
+   The replica also emits Codex's `<command_sessions>` developer world-state
+   fragment for retained unified exec sessions: it appears only when the
+   snapshot changes (`running <ids>`, `exited; poll to collect <ids>`,
+   `none`, with `(in use)` markers), matching the golden tty fragment shape.
+   The replica retains each emitted fragment with the `call_id` of the tool
+   output that triggered the transition and replays fragments immediately after
+   that output, matching the interleaving position in
+   `codex-golden-tty-requests.jsonl` (fragments with no tool-output anchor
+   replay at the end of input).
+   Two compaction-shape differences remain because of DSH's compaction
+   selection policy: DSH's `selectCompactableRange` (dsh-compaction-basic/lib/
+   index.js:415-446) always retains the most recent surface tail node(s), and
+   `buildSummarizationInput` (:701-705) replays only the shadowed region
+   (environment context and earlier user messages) without the last assistant
+   reply, while Codex's compaction input includes the complete conversation
+   prefix up to the compaction instruction; DSH's public config exposes only
+   threshold/retention token budgets and model policies (types.d.ts:41-80),
+   not the selection algorithm, so this cannot be changed through bundle
+   configuration or public compaction commands; and after compaction DSH keeps the trailing
+   assistant message plus the checkpoint, while Codex retains real user
+   messages up to its 20,000-token carryover budget and appends the summary.
+   The replica's own hook bridge implements the
+   Codex `hooks.json` command-hook subset across `PreToolUse`, `PostToolUse`,
+   `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `SubagentStart`,
+   `SubagentStop`, `PreCompact`, `PostCompact`, and `Stop`: discovery from
+   `$CODEX_HOME/hooks.json` and (only after explicit trust via
+   `config.hooksTrustProject: true` or `CODEX_REPLICA_TRUST_PROJECT_HOOKS=1`)
+   the project `.codex/hooks.json`,
+   regex/`Bash|apply_patch` matchers plus Codex tool aliases (`Write`/`Edit`
+   for `apply_patch`, `Agent` for `spawn_agent`), snake_case stdin without
+   trailing newline, `bypassPermissions` permission mode, `Bash` naming for
+   `exec_command`/`write_stdin`, Codex's
+   `Command blocked by PreToolUse hook: ...` / `Tool call blocked by ...`
+   messages, developer-role hook additional context, `async` hooks that run
+   without blocking (concurrency cap 8 per session), `onFailure: "block"` failure
+   policy with Codex's failure wording, fail-closed JSON output validation
+   (per-event fields, required `hookEventName`, unknown fields/enums and
+   non-object `hookSpecificOutput` are rejected; failed/non-zero/timeout hooks
+   drop stdout context and `updatedInput`; `systemMessage` parsed), event-aware exit-code 2 handling
+   (blocking only for PreToolUse/PostToolUse/UserPromptSubmit/Stop/SubagentStop),
+   `includeWorkspaceRoots` workspace roots, and `PreToolUse` `updatedInput`
+   argument rewrites validated like Codex's output parser (only with
+   `permissionDecision: "allow"`; `exec_command` `command` and `apply_patch`
+   `command` are rewritable; missing string `command` denies with an explicit
+   message; rewrites are session-keyed `${sessionId}:${callId}`, TTL 5 min,
+   capped at 1000, and cleared on deny/post/plumbing paths). `write_stdin`
+   skips PreToolUse hooks; completing the original session triggers PostToolUse
+   attributed to the original `exec_command` call, while running polls skip
+   PostToolUse; failed tools skip PostToolUse.
+   UserPromptSubmit runs only for real user messages (no hook/context/source
+   messages) and blocks with `{kind:'reject', reason}` in DSH. Stop hooks
+   track per-agent `stop_hook_active`, honor `continue:false` (stop), reset
+   normally, cap continuations at 8, and steer a user-role
+   `<hook_prompt hook_run_id="...">` fragment via source kind
+   `codex-hook-prompt` (XML-escaped; rendered as a user item by the transport).
+   Hook commands run in their own process group with SIGTERM then SIGKILL
+   after a 500 ms grace, capture stdout/stderr with `StringDecoder` up to
+   1 MiB, write spill files asynchronously with private permissions, clamp
+   timeouts to at least 1 s (SessionEnd defaults to 1 s and caps at 3 s), and
+   are killed when the plugin disposes. `hook/invoked` and `hook/result` events
+   are appended with DSH's published payload shape when available. Hook additional
+   context is capped at Codex's 2,500-token `DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT`
+   (per-hook `additionalContextLimit` overrides it): oversized text is written
+   to `<tmp>/hook_outputs/<thread_id>/<uuid>.txt` and replaced with
+   `formatted_truncate_text`'s head/tail preview (`Warning: truncated output
+   (original token count: N)` + `Total output lines: N` + `…N tokens
+   truncated…`) and a `Full hook output saved to: <path>` footer. `SubagentStart` /
+   `SubagentStop` map DSH `subagent/start` / `subagent/end`; `SessionEnd` runs
+   only for root sessions; `PreCompact` / `PostCompact` follow DSH's
+   `compaction/start` / `compaction/end` markers with `manual` vs `auto`
+   trigger. Verified with WorkBuddy: a `PreToolUse` hook blocked `exec_command`
+   with the Codex message and a `UserPromptSubmit` hook's additional context
+   appeared in the next request as a developer item. Token-budget reminders,
+   tool-output pruning policy, skills/apps/plugins world-state instructions,
+   and Codex's `request_permissions` feature are not implemented; hook
+   `updatedMCPToolOutput` (Codex itself rejects it as unsupported),
+   `permissionDecision: "ask"`, prompt/agent/MCP hook handlers, and
+   `updatedInput` for tools other than `exec_command`/`apply_patch` are also
+   not implemented.
+   Compaction requests now match Codex's local compaction shape: `tools: []`,
+   `parallel_tool_calls: false`, `request_kind: "compaction"` with
+   `compaction: {trigger:"manual", reason:"user_requested",
+   implementation:"responses", phase:"standalone_turn",
+   strategy:"memento"}`, and the context window advances
+   (`window_id` `:0` → `:1`, fresh `context_window_id`) for the next turn.
+   `client_metadata` now also carries the git `workspaces` snapshot
+   (root, sanitized fetch remotes, HEAD commit, `has_changes` on turns),
+   keeps `turn_id` stable across tool-call follow-ups, and starts a fresh
+   `turn_id`/`root_turn_id` per user turn. The `update_plan` tool
+   exists but is off by default to match Codex's `gpt-5.5` profile; enable it
+   with `enableUpdatePlan: true` in the preset plugin config.
+5. **`request_user_input` response shape** now follows Codex's
+   `RequestUserInputResponse`: `{ answers: { <question_id>: { answers:
+   ["<selected label>", "user_note: <custom>"] } } }` (verified end-to-end
+   with WorkBuddy).
+6. **`exec_command` execution semantics**: `tty: true` allocates a real PTY
+   through util-linux `script` (interactive `write_stdin` input, echo/CRLF
+   output, Ctrl+C exits with code 1 like Codex); `tty: false` uses pipes with
+   stdin closed, so `write_stdin` returns Codex's `stdin is closed for this
+   session; rerun exec_command with tty=true to keep stdin open`. Unknown
+   session ids return `write_stdin failed: Unknown process id N`; session ids
+   are checked strictly against the caller's session. Exec sessions are capped
+   at 64 active sessions, snapshots include at most 16 ids plus `... and N
+   omitted`, pending output is capped at 1 MiB, and chunk ids use 6 hex chars.
+   `src/policy.js` resolves the DSH sandbox/approval policy and enforces path
+   permissions on `apply_patch`/`view_image`; `exec_command` confines through
+   `ctx.sandbox.confine` when mounted and fails closed with
+   `SANDBOX_UNAVAILABLE` when it is not, rather than running unconfined. The
+   `sandbox_permissions` argument can request an escalation through DSH's
+   approval seam.
+7. **Golden reference**: the captures live in `docs/evidence/`
+   (`docs/evidence/README.md` records source class, request counts and sha256
+   for all 15 files). `scripts/diff-requests.py` defaults to the repo-local
+   baseline and DSH capture, aligns tools by `(type, name||type)`, recognizes
+   developer blocks by prefix, and supports `--json`/`--strict`. The stored
+   repo-local capture predates the Codex-native defaults, so its strict diff
+   still reports the historical function-vs-native `tool_search` and
+   JSON-vs-custom `apply_patch` differences plus flattened namespaces; fresh
+   Codex-native requests use custom `apply_patch`, native `tool_search`, and
+   namespaces, leaving only model/provider name and environment-dependent
+   skills roots as expected differences.
+8. **Web profile state**: the bundle is installed and both
+   `include:preset-codex` and `include:codex-replica-provider` are active
+   (`plugin_manager` confirms both active). The Web UI preset picker was
+   clicked in an authenticated browser: **Codex Replica** appears in the
+   preset menu and the model picker's **Codex Replica (WorkBuddy)** group lists
+   `deepseek-v4.1-flash`, `glm-5.3-flash`, and `hy4flash-free` after the
+   `listModels` provider re-branding fix (the live `/api/models/catalog`
+   response includes the `codex-replica` group with no failures). The preset
+   is also exercised end-to-end through the `codesdk` SDK preset profile with
+   the same declaration. HMR reloads bundle modules on change; after a failed
+   import caused by a newly added cross-module named export, the provider row
+   was re-enabled and is `active` again. After the latest tool-schema edits the
+   provider was reloaded (toggled off/on through `plugin_manager`) and the
+   catalog still lists the `codex-replica` group with all three models.
+9. **Context updates** use Codex's replacement/removal notice and environment
+   diff format, driven by a per-session snapshot of AGENTS.md + environment
+   context, and occur before the next user turn after a change. The refresh
+   relies on in-process state, so a resumed session in a new process does not
+   emit a diff notice until the next change.
+10. **The `codex-replica` route is the only path with DSH-runtime-context
+    filtering and Codex tool ordering.** A session using the stock provider
+    route still gets the Codex prompt/context/tools, but DSH Host-injected
+    runtime context (for example the Web profile's timeline contexts) can
+    remain in the transcript.
+
+## How to use in the Web profile
+
+1. Restart DSH Web once so the profile reloads
+   `@local/dsh-codex-replica` (its patch now declares the Codex route and the
+   `update_plan`-off preset).
+2. Create a new session and select the **Codex Replica** preset.
+3. Select provider **Codex Replica (WorkBuddy)** with model
+   `deepseek-v4.1-flash` (the route forwards to `wbcn`), or use the stock
+   WorkBuddy provider directly.
+4. WorkBuddy routes require `WBCN_API_KEY`; the normal Web profile reads it
+   from the credentials service. The `codesdk` test profile passes
+   `WBCN_API_KEY` in the environment.
+
+## Files
+
+- `index.js` — host plugin: context + tools registration
+- `src/context.js` — Codex prompt/context injection
+- `src/modes.js` — Codex collaboration modes and `/codex-*` commands
+- `src/hooks.js` — Codex `hooks.json` command-hook bridge
+- `src/tools.js` — Codex tool definitions
+- `src/exec-sessions.js` — exec_command / write_stdin session manager
+- `src/apply-patch.js` — Codex-style patch application
+- `src/provider.js`, `src/provider-entry.js` — `codex-replica` route
+- `scripts/sync-codex-assets.py` — pinned asset extraction + patch generation
+- `src/policy.js` — DSH sandbox/approval policy resolution and path enforcement
+- `src/env.js` — scrubbed child-process environment
+- `scripts/sdk-drive.js` — dependency-free SDK JSON-RPC client (default provider
+  `codex-replica`, cwd from `CODEX_SDK_CWD` or process cwd)
+- `scripts/parity-check.py` — session request parity summary (`--strict`)
+- `tests/*.test.js` — unit tests (`npm test`, 172 passing)

@@ -1,0 +1,84 @@
+# Implementation notes and roadmap
+
+This file records the current parity status, design decisions, and the ordered
+plan for the remaining bundle-only work. It is updated as implementation lands.
+
+## Scope and invariants
+
+- Goal: make the codex preset's agent-loop environment match `openai/codex`
+  `rust-v0.179.0` (`gpt-5.5` profile) except HTTP headers/auth/OAuth/subscription
+  integration, which are intentionally untouched.
+- The default model route is the Codex-shaped Responses transport. Legacy Chat
+  Completions forwarding remains only as an explicit opt-in.
+- Do not modify `/opt/dsh-0300rc` or the user profile. Remaining host-only
+  limitations are documented in `docs/PARITY.md`.
+- No runtime `@deepseek-ai/*` imports in this bundle; vendored JS/tables live in
+  `vendor/`.
+
+## Current verification
+
+- `npm test` — 172 tests passing at the time of this note.
+- `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
+  capture and documented differences only).
+- `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
+- `assets/gpt-5.5/provenance.json` — 20/20 sha256 entries verified.
+
+## Settled design decisions
+
+1. **Codex-native defaults** (`src/responses-transport.js`,
+   `CODEX_TRANSPORT_DEFAULTS`): custom Lark `apply_patch`, namespaces, native
+   `tool_search` plus `tool_search_call`/`tool_search_output`, hosted
+   `web_search`, `goal_objective` agent output, deferred tools, skills/tools
+   context. `false` flags are compatibility opt-outs only.
+2. **Deferred tools**: in native tool_search mode, activated deferred tools are
+   exposed only through `tool_search_output` history, never added back to the
+   request-level tool list.
+3. **tool_search**: JS BM25 modeled on Rust `bm25` 2.3.2, upstream
+   `default_tool_search_text` plus custom multi-agent `search_info` strings,
+   exact `stop-words` 0.9.0 NLTK list, vendored Snowball stemmer, and an exact
+   JS port of `deunicode` 1.6.2 tables. All four official golden queries match.
+4. **Subagents**: `resume_agent` uses Plan A through public
+   `ctx.agents.resume` + `ctx.sessionQuery.readSession`, restoring the preset
+   and delegation context without injecting a synthetic wake message; handles
+   are tracked by the plugin for wait/send/close. `send_input` uses the public
+   Agent queue/steer APIs for live targets and falls back to DSH `sendMessage`
+   only for cold targets when restore-only services are absent.
+5. **No host changes**: host-only residuals are documented in
+   `docs/PARITY.md`; model-visible gaps are implemented in the bundle.
+
+## Ordered implementation plan (bundle-only)
+
+1. [ ] **SubagentStart/SubagentStop hooks** — implement real blocking/injection:
+   - run `SubagentStart` in `spawn_agent` before activation starts (reserve
+     `childId`, run hook, block or inject context);
+   - run `SubagentStop` from serial `agent/turn-stopping` for subagent sessions
+     instead of observe-only `subagent/end`, steering a continuation on block;
+   - add regression tests.
+2. [ ] **PreCompact/PostCompact + compaction selection/carryover** — wrap the
+   live compaction service via `ctx.inject(['compaction'])` (no DSH edits) to
+   run hooks before/after and provide Codex-compatible selection/carryover.
+3. [ ] **Reasoning replay** — capture SSE reasoning items with
+   `encrypted_content` into a plugin sidecar and replay them in history.
+4. [ ] **Collab audio** — accept `audio`/`local_audio` via a bundle-internal
+   sentinel block that the Responses transport maps to `input_audio`.
+5. [ ] **Goal/context persistence caches** — incremental descendant token cache
+   for synchronous `goal/changed`, sidecar world-state snapshots for resumed
+   processes.
+6. [ ] **Image path tag** — use a resolvable normalized host path when the
+   original path is unavailable (exact original path remains host-limited).
+7. [ ] **Remaining Codex loop features** — token-budget reminders, tool-output
+   pruning, skills/apps/plugins world-state instructions, request_permissions.
+8. [ ] **Final verification and documentation** — full tests, strict diff/parity,
+   provenance, docs truth pass.
+
+## Host-change-only residuals (not required for model-perceived correctness)
+
+- Goal durable `budget_limited` phase/UI enum (model-facing responses are
+  simulated in bundle).
+- Original absolute path in user image `<image path="...">` (DSH attachment ref
+  stores only display metadata; bundle can use normalized path).
+- `close_agent` dispose-by-id after plugin reload / for unregistered live
+  children (plugin-tracked handles are disposed recursively).
+- DSH `request_user_input` UI projection (protocol/response shape aligned).
+- Filtering DSH runtime context when using a stock provider route instead of
+  `codex-replica`.

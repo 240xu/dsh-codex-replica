@@ -1,0 +1,245 @@
+// Forwarding OpenAI-compatible provider route for the Codex replica.
+//
+// DSH's stock pi-ai adapter already speaks the selected upstream provider
+// (WorkBuddy Chat Completions in tests). This route delegates every call to
+// that upstream route after applying Codex's model-facing tool ordering and,
+// when configured, recording the exact request options for parity checks.
+
+import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { permissionTextFor, resolvePolicy } from './policy.js'
+import { buildSkillsInstructions, resolveWorkspaceCwd } from './responses-transport.js'
+
+export const CODEX_TOOL_ORDER = Object.freeze([
+  'exec_command',
+  'write_stdin',
+  'apply_patch',
+  'view_image',
+  'list_agent_models',
+  'tool_search',
+  'web_search',
+  'request_user_input',
+  'spawn_agent',
+  'send_input',
+  'wait_agent',
+  'close_agent',
+  'resume_agent',
+  'update_plan',
+])
+
+// Sources whose messages are part of the Codex-visible transcript. DSH host
+// injections (runtime-context from timeline/subagent identity, repeat-tool
+// reminders, ...) are not part of the Codex environment and are dropped by the
+// forwarding route as a second line of defence.
+const CODEX_VISIBLE_SOURCE_KINDS = new Set([
+  undefined,
+  'system-prompt',
+  'user',
+  'codex-context',
+  'model',
+  'tool',
+  // DSH subagent relay and completion messages are the transport for Codex
+  // multi_agent_v1 input/result traffic; keep them in the child/parent
+  // transcript while still dropping unrelated DSH host context.
+  'agent-message',
+  'subagent-settled',
+  'compact-checkpoint',
+  'codex-mode',
+  'codex-review',
+  'codex-hook',
+  'codex-goal-budget',
+  'codex-goal-objective',
+  'codex-hook-prompt',
+  'goal',
+  'tool-goal',
+])
+
+export function filterCodexMessages(messages) {
+  if (!Array.isArray(messages)) return messages
+  return messages.filter((message) => {
+    const kind = message?.source?.kind
+    return CODEX_VISIBLE_SOURCE_KINDS.has(kind)
+  })
+}
+
+export function reorderTools(tools, order = CODEX_TOOL_ORDER) {
+  if (!Array.isArray(tools) || tools.length === 0) return tools
+  const rank = new Map(order.map((name, index) => [name, index]))
+  return tools
+    .map((tool, index) => ({ tool, index }))
+    .sort((left, right) => {
+      const leftRank = rank.get(left.tool.name)
+      const rightRank = rank.get(right.tool.name)
+      if (leftRank === undefined && rightRank === undefined) return left.index - right.index
+      if (leftRank === undefined) return 1
+      if (rightRank === undefined) return -1
+      return leftRank - rightRank || left.index - right.index
+    })
+    .map((entry) => entry.tool)
+}
+
+function recordCapture(captureFile, options, upstream) {
+  if (!captureFile) return
+  try {
+    const directory = dirname(captureFile)
+    const existed = existsSync(directory)
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    if (!existed) {
+      try { chmodSync(directory, 0o700) } catch { /* best effort */ }
+    }
+    try {
+      if (statSync(captureFile).size >= 64 * 1024 * 1024) renameSync(captureFile, `${captureFile}.1`)
+    } catch {
+      // First write: no existing capture to rotate.
+    }
+    const record = {
+      capturedAt: new Date().toISOString(),
+      transport: 'chat-completions-forwarded',
+      upstream,
+      provider: options.provider,
+      model: options.model,
+      reasoningEffort: options.reasoningEffort,
+      maxTokens: options.maxTokens,
+      toolNames: (options.tools ?? []).map((tool) => tool.name),
+      tools: options.tools,
+      system: options.system,
+      messages: options.messages,
+    }
+    appendFileSync(captureFile, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 })
+  } catch (error) {
+    // Capture is diagnostic only; never fail a model call because of it.
+    process.stderr.write(`codex-replica capture failed: ${error?.message ?? error}\n`)
+  }
+}
+
+/**
+ * Create the forwarding adapter object accepted by ctx.llm.registerAdapter.
+ * @param {any} ctx plugin context with the llm service
+ * @param {{provider?: string, upstreamProvider?: string, displayName?: string, captureFile?: string}} [config]
+ */
+export function createCodexForwardingAdapter(ctx, config = {}) {
+  const provider = config.provider || 'codex-replica'
+  const upstream = config.upstreamProvider || 'wbcn'
+  if (upstream === provider) throw new Error('codex-replica: upstreamProvider must differ from provider')
+
+  const adapter = {
+    providerInfo(route) {
+      return {
+        id: route,
+        name: config.displayName || 'Codex Replica',
+      }
+    },
+
+    providerRetryPolicy() {
+      return undefined
+    },
+
+    imageRequestPricing() {
+      return undefined
+    },
+
+    imageRequestTarget(_route, _model, image) {
+      return {
+        width: image.width,
+        height: image.height,
+        maxImageBytes: image.bytes,
+        imageTargetBytes: image.bytes,
+      }
+    },
+
+    async listModels(route) {
+      // DSH validates that every catalog entry belongs to the queried route,
+      // so re-brand upstream entries with this route's provider id.
+      const models = await ctx.llm.listModels(upstream)
+      const seen = new Set()
+      const out = []
+      for (const model of models ?? []) {
+        const id = model?.id
+        if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
+        seen.add(id)
+        out.push({
+          ...model,
+          provider: route,
+          id,
+          name: model.name || id,
+        })
+      }
+      return out
+    },
+
+    async resolveModel(route, model, signal) {
+      const info = await ctx.llm.resolveModelInfo(upstream, model, signal)
+      const desiredEffort = config.reasoningEffort || 'medium'
+      const supportsEffort = info?.reasoning?.efforts?.some((effort) => effort.id === desiredEffort) === true
+      const reasoning = info?.reasoning === undefined
+        ? info?.reasoning
+        : supportsEffort
+          ? { ...info.reasoning, defaultEffort: desiredEffort }
+          : info.reasoning
+      return {
+        ...info,
+        ...(reasoning === undefined ? {} : { reasoning }),
+        provider: route,
+        id: model,
+        name: info?.name ?? model,
+      }
+    },
+
+    async prepareCall(route, model, signal) {
+      const info = await this.resolveModel(route, model, signal)
+      return {
+        model: info,
+        stream: (options) => this.stream(options),
+      }
+    },
+
+    async *stream(options) {
+      const upstreamOptions = {
+        ...options,
+        provider: upstream,
+      }
+      if (options.messages !== undefined) {
+        let messages = filterCodexMessages(options.messages)
+        if (options.sessionId !== undefined && Array.isArray(messages)) {
+          try {
+            const session = ctx.get?.('sessions')?.get?.(options.sessionId)
+            const cwd = resolveWorkspaceCwd(ctx, session, undefined)
+            const policy = resolvePolicy(ctx, session, cwd)
+            const blocks = []
+            const skills = typeof config.skillsInstructions === 'string'
+              ? config.skillsInstructions
+              : config.skillsInstructions === true
+                ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'))
+                : ''
+            if (skills.trim().length > 0) blocks.push(skills)
+            blocks.push(`<permissions instructions>\n${permissionTextFor(policy)}\n</permissions instructions>`)
+            if (config.toolsContext === true) {
+              blocks.push('<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>')
+            }
+            messages = [{
+              role: 'developer',
+              source: { kind: 'codex-context' },
+              content: [{ type: 'text', text: blocks.join('\n\n') }],
+            }, ...messages]
+          } catch {
+            // Legacy forwarding is best-effort; keep messages unchanged on failure.
+          }
+        }
+        upstreamOptions.messages = messages
+      }
+      if (options.tools !== undefined) {
+        upstreamOptions.tools = reorderTools(options.tools)
+      }
+      recordCapture(config.captureFile, upstreamOptions, upstream)
+      yield* ctx.llm.stream(upstreamOptions)
+    },
+  }
+  return adapter
+}
+
+export function registerCodexProvider(ctx, config = {}) {
+  const provider = config.provider || 'codex-replica'
+  const adapter = createCodexForwardingAdapter(ctx, { ...config, provider })
+  return ctx.llm.registerAdapter([provider], adapter)
+}

@@ -1,0 +1,536 @@
+// Codex-style unified exec session manager for exec_command / write_stdin.
+//
+// This mirrors the model-visible behavior of Codex's unified_exec tool:
+// a command may finish within its yield window (returning an exit code) or
+// keep running under a numeric session id that later write_stdin calls use.
+// The implementation is deliberately self-contained (Node builtins only).
+// `tty: true` allocates a real PTY through util-linux `script`; `tty: false`
+// uses pipes with stdin closed, matching Codex's `stdin_open: tty ||
+// pipe_stdin` (pipe_stdin is false for unified exec).
+
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
+import { scrubbedChildEnv } from './env.js'
+
+const DEFAULT_EXEC_YIELD_MS = 10_000
+const MIN_EXEC_YIELD_MS = 250
+const MAX_EXEC_YIELD_MS = 30_000
+const DEFAULT_WRITE_YIELD_MS = 250
+const DEFAULT_EMPTY_POLL_YIELD_MS = 5_000
+const MAX_WRITE_YIELD_MS = 300_000
+const DEFAULT_MAX_OUTPUT_TOKENS = 10_000
+// Codex's gpt-5.5 catalog truncation_policy is tokens:10000; a larger
+// max_output_tokens request is capped by that model policy.
+const MODEL_TRUNCATION_TOKENS = 10_000
+const INTERRUPT = '\u0003'
+const MAX_OUTPUT_BYTES = 1024 * 1024
+const MAX_SESSIONS = 64
+const MAX_SNAPSHOT_SESSIONS = 16
+const EXEC_FAILURE_MAX_BYTES = 900
+
+const SIGNAL_NUMBERS = Object.freeze({
+  SIGHUP: 1,
+  SIGINT: 2,
+  SIGQUIT: 3,
+  SIGKILL: 9,
+  SIGTERM: 15,
+})
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`
+}
+
+function signalExitCode(signal, tty) {
+  if (signal === null || signal === undefined) return undefined
+  if (tty) return 1
+  const number = SIGNAL_NUMBERS[signal]
+  return number === undefined ? 1 : 128 + number
+}
+
+function clampNumber(value, fallback, min, max) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(number)))
+}
+
+function approxTokensFromBytes(bytes) {
+  return Math.ceil(bytes / 4)
+}
+
+function floorCharBoundary(buffer, index) {
+  let cursor = Math.min(index, buffer.length)
+  while (cursor > 0 && cursor < buffer.length && (buffer[cursor] & 0xc0) === 0x80) cursor -= 1
+  return cursor
+}
+
+function ceilCharBoundary(buffer, index) {
+  let cursor = Math.min(index, buffer.length)
+  while (cursor < buffer.length && (buffer[cursor] & 0xc0) === 0x80) cursor += 1
+  return cursor
+}
+
+function countLines(text) {
+  if (text.length === 0) return 0
+  const lines = text.split(/\r?\n/)
+  if (lines[lines.length - 1] === '') lines.pop()
+  return lines.length
+}
+
+/**
+ * Codex's formatted_truncate_text for a token budget:
+ * a warning header, total line count, then the retained head/tail with a
+ * token-count marker outside the retained budget.
+ */
+function truncateWithTokenBudget(text, maxTokens) {
+  const bytes = Buffer.from(text, 'utf8')
+  const originalTokenCount = approxTokensFromBytes(bytes.length)
+  const maxBytes = maxTokens * 4
+  if (bytes.length <= maxBytes) return { text, originalTokenCount }
+  const leftBudget = Math.floor(maxBytes / 2)
+  const rightBudget = maxBytes - leftBudget
+  const prefixEnd = floorCharBoundary(bytes, leftBudget)
+  const suffixStart = ceilCharBoundary(bytes, Math.max(0, bytes.length - rightBudget))
+  const prefix = bytes.subarray(0, prefixEnd).toString('utf8')
+  const suffix = bytes.subarray(suffixStart).toString('utf8')
+  const removedTokens = approxTokensFromBytes(bytes.length - maxBytes)
+  const marker = `…${removedTokens} tokens truncated…`
+  const warning = `Warning: truncated output (original token count: ${originalTokenCount})\n`
+    + `Total output lines: ${countLines(text)}\n\n`
+  return {
+    text: `${warning}${prefix}${marker}${suffix}`,
+    originalTokenCount,
+  }
+}
+
+function chunkId() {
+  return randomBytes(3).toString('hex')
+}
+
+function truncateMiddleUtf8(text, maxBytes) {
+  const buffer = Buffer.from(text, 'utf8')
+  if (buffer.length <= maxBytes) return text
+  const marker = '…'
+  const budget = maxBytes - Buffer.byteLength(marker, 'utf8')
+  const left = Math.floor(budget / 2)
+  const right = budget - left
+  const prefix = buffer.subarray(0, floorCharBoundary(buffer, left)).toString('utf8')
+  const suffix = buffer.subarray(ceilCharBoundary(buffer, buffer.length - right)).toString('utf8')
+  return `${prefix}${marker}${suffix}`
+}
+
+function spawnFailureText(message) {
+  return truncateMiddleUtf8(`exec_command failed: ${message}`, EXEC_FAILURE_MAX_BYTES)
+}
+
+function formatExecOutput({
+  chunk,
+  wallTimeSeconds,
+  exitCode,
+  sessionId,
+  originalTokenCount,
+  output,
+}) {
+  const sections = []
+  if (chunk !== undefined) sections.push(`Chunk ID: ${chunk}`)
+  sections.push(`Wall time: ${wallTimeSeconds.toFixed(4)} seconds`)
+  if (exitCode !== undefined) sections.push(`Process exited with code ${exitCode}`)
+  if (sessionId !== undefined) sections.push(`Process running with session ID ${sessionId}`)
+  if (originalTokenCount !== undefined) sections.push(`Original token count: ${originalTokenCount}`)
+  sections.push('Output:')
+  return `${sections.join('\n')}\n${output}`
+}
+
+function wait(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const timer = setTimeout(done, ms)
+    function done() {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    signal?.addEventListener('abort', done, { once: true })
+  })
+}
+
+const execSessionManagers = new Set()
+
+// Codex exposes a `<command_sessions>` world-state fragment listing retained
+// unified exec sessions (running or exited-but-uncollected). The responses
+// transport reads this snapshot for the current session id.
+export function takeCompletedExecOrigin(sessionIdValue, agentSessionId) {
+  const id = Number(sessionIdValue)
+  if (!Number.isFinite(id)) return undefined
+  for (const manager of execSessionManagers) {
+    const entry = manager.completedOrigins?.get(id)
+    if (entry === undefined) continue
+    if (agentSessionId !== undefined && entry.sessionId !== agentSessionId) continue
+    manager.completedOrigins.delete(id)
+    return entry.origin
+  }
+  return undefined
+}
+
+export function commandSessionsSnapshot(sessionId) {
+  const out = []
+  for (const manager of execSessionManagers) {
+    for (const session of manager.sessions.values()) {
+      if (sessionId !== undefined && session.sessionId !== sessionId) continue
+      out.push({
+        sessionId: session.id,
+        status: session.exited ? 'exited' : 'running',
+        inUse: session.inUse === true,
+      })
+    }
+  }
+  out.sort((left, right) => left.sessionId - right.sessionId)
+  if (out.length > MAX_SNAPSHOT_SESSIONS) {
+    const omitted = out.length - MAX_SNAPSHOT_SESSIONS
+    const bounded = out.slice(0, MAX_SNAPSHOT_SESSIONS)
+    bounded.omitted = omitted
+    return bounded
+  }
+  return out
+}
+
+export class ExecSessionManager {
+  constructor() {
+    /** @type {Map<number, any>} */
+    this.sessions = new Map()
+    this.locks = new Map()
+    this.live = new Set()
+    this.completedOrigins = new Map()
+    this.nextId = 1000
+    execSessionManagers.add(this)
+  }
+
+  async _spawn(command, options, cwd, signal, tty, sessionId, policy) {
+    const shell = options.shell || process.env.SHELL || '/bin/bash'
+    const login = options.login !== false
+    const shellArg = login ? '-lc' : '-c'
+    const env = scrubbedChildEnv(options.env ?? {})
+    let argv = [shell, shellArg, command]
+    if (policy !== undefined && policy.mode !== 'danger-full-access') {
+      const sandbox = options.sandbox
+      if (sandbox === undefined || typeof sandbox.confine !== 'function') {
+        const error = new Error(`SANDBOX_UNAVAILABLE: sandbox mode "${policy.mode}" is requested but no sandbox service is composed`)
+        error.code = 'SANDBOX_UNAVAILABLE'
+        throw error
+      }
+      const prepared = await sandbox.confine(argv, {
+        mode: policy.mode,
+        workspaceRoot: policy.workspaceRoot ?? cwd,
+        ...(Array.isArray(policy.additionalWritableRoots)
+          ? { additionalWritableRoots: policy.additionalWritableRoots }
+          : {}),
+        ...(typeof policy.sessionId === 'string' ? { sessionId: policy.sessionId } : {}),
+      }, signal)
+      argv = prepared?.argv
+      if (!Array.isArray(argv) || argv.length === 0 || argv.some((part) => typeof part !== 'string')) {
+        const error = new Error(`SANDBOX_UNAVAILABLE: sandbox mode "${policy.mode}" returned no confined argv`)
+        error.code = 'SANDBOX_UNAVAILABLE'
+        throw error
+      }
+    }
+    let child
+    if (tty) {
+      // `script -qefc <command> /dev/null` runs <command> attached to a fresh
+      // PTY and propagates its exit code. The inner shell invocation is
+      // quoted for script's /bin/sh wrapper.
+      const inner = argv.map((part) => shellQuote(part)).join(' ')
+      if (env.TERM === undefined) env.TERM = 'xterm-256color'
+      child = spawn('script', ['-qefc', inner, '/dev/null'], {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: true,
+        windowsHide: true,
+      })
+    } else {
+      child = spawn(argv[0], argv.slice(1), {
+        cwd,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+        windowsHide: true,
+      })
+    }
+    const session = {
+      id: undefined,
+      sessionId,
+      child,
+      tty,
+      interrupted: false,
+      chunks: [],
+      totalLength: 0,
+      exited: false,
+      exitCode: undefined,
+      exitSignal: undefined,
+      startedAt: Date.now(),
+      waiters: new Set(),
+      inUse: false,
+      spawnError: undefined,
+    }
+    this.live.add(child)
+    const notify = () => {
+      for (const waiter of session.waiters) waiter()
+      session.waiters.clear()
+    }
+    const appendText = (text) => {
+      if (!text) return
+      session.chunks.push(text)
+      session.totalLength += Buffer.byteLength(text, 'utf8')
+      while (session.totalLength > MAX_OUTPUT_BYTES) {
+        const first = session.chunks[0]
+        const firstBytes = Buffer.byteLength(first, 'utf8')
+        const excess = session.totalLength - MAX_OUTPUT_BYTES
+        if (firstBytes <= excess) {
+          session.chunks.shift()
+          session.totalLength -= firstBytes
+        } else {
+          const buffer = Buffer.from(first, 'utf8')
+          let start = excess
+          while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start += 1
+          const trimmed = buffer.subarray(start).toString('utf8')
+          session.chunks[0] = trimmed
+          session.totalLength = Buffer.byteLength(trimmed, 'utf8') + session.chunks.slice(1)
+            .reduce((sum, chunk) => sum + Buffer.byteLength(chunk, 'utf8'), 0)
+        }
+      }
+    }
+    const stdoutDecoder = new StringDecoder('utf8')
+    const stderrDecoder = new StringDecoder('utf8')
+    child.stdout?.on('data', (data) => appendText(stdoutDecoder.write(data)))
+    child.stderr?.on('data', (data) => appendText(stderrDecoder.write(data)))
+    child.on('error', (error) => {
+      this.live.delete(child)
+      session.spawnError = error?.message ?? String(error)
+      session.exited = true
+      session.exitCode = null
+      notify()
+    })
+    child.on('close', (code, termSignal) => {
+      this.live.delete(child)
+      appendText(stdoutDecoder.end())
+      appendText(stderrDecoder.end())
+      session.exited = true
+      session.exitCode = code ?? signalExitCode(termSignal, tty) ?? 1
+      if (tty && session.interrupted && session.exitCode > 128) session.exitCode = 1
+      session.exitSignal = termSignal
+      notify()
+    })
+    if (signal) {
+      const onAbort = () => {
+        killProcessGroup(child, 'SIGKILL')
+      }
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
+    return session
+  }
+
+  _interrupt(session) {
+    session.interrupted = true
+    if (session.tty && session.child.stdin !== null && !session.child.stdin.destroyed) {
+      session.child.stdin.write(INTERRUPT)
+    } else {
+      killProcessGroup(session.child, 'SIGINT')
+    }
+  }
+
+  _readNewOutput(session, maxOutputTokens) {
+    const fresh = session.chunks.join('')
+    session.chunks = []
+    session.totalLength = 0
+    const requested = clampNumber(
+      maxOutputTokens,
+      DEFAULT_MAX_OUTPUT_TOKENS,
+      1,
+      MODEL_TRUNCATION_TOKENS,
+    )
+    const tokenLimit = Math.min(requested, MODEL_TRUNCATION_TOKENS)
+    const { text, originalTokenCount } = truncateWithTokenBudget(fresh, tokenLimit)
+    return { text, originalTokenCount }
+  }
+
+  async _awaitExitOrTimeout(session, ms, signal) {
+    if (session.exited) return
+    await new Promise((resolve) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        session.waiters.delete(done)
+        signal?.removeEventListener('abort', done)
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      session.waiters.add(done)
+      signal?.addEventListener('abort', done, { once: true })
+      if (session.exited || signal?.aborted) done()
+    })
+  }
+
+  async execCommand(args, cwd, signal, sessionId, options = {}) {
+    const started = Date.now()
+    if (this.sessions.size >= MAX_SESSIONS) {
+      let evicted = false
+      for (const [id, existing] of this.sessions) {
+        if (existing.exited && existing.inUse !== true) {
+          this.sessions.delete(id)
+          evicted = true
+          break
+        }
+      }
+      if (!evicted) return spawnFailureText(`too many active sessions (${MAX_SESSIONS})`)
+    }
+    const yieldMs = clampNumber(
+      args.yield_time_ms,
+      DEFAULT_EXEC_YIELD_MS,
+      MIN_EXEC_YIELD_MS,
+      MAX_EXEC_YIELD_MS,
+    )
+    const tty = args.tty === true
+    let session
+    try {
+      session = await this._spawn(String(args.cmd ?? ''), {
+        shell: args.shell,
+        login: args.login,
+        sandbox: options.sandbox,
+      }, cwd, signal, tty, sessionId, options.policy)
+    } catch (error) {
+      if (error?.code === 'SANDBOX_UNAVAILABLE') throw error
+      return spawnFailureText(error?.message ?? String(error))
+    }
+    session.origin = options.origin
+    await this._awaitExitOrTimeout(session, yieldMs, signal)
+    const wall = (Date.now() - started) / 1000
+    if (signal?.aborted) {
+      killProcessGroup(session.child, 'SIGKILL')
+      return `Wall time: ${wall.toFixed(1)} seconds\naborted by user`
+    }
+    if (session.spawnError !== undefined) return spawnFailureText(session.spawnError)
+    const { text, originalTokenCount } = this._readNewOutput(session, args.max_output_tokens)
+    if (session.exited) {
+      return formatExecOutput({
+        chunk: chunkId(),
+        wallTimeSeconds: wall,
+        exitCode: session.exitCode ?? 1,
+        originalTokenCount,
+        output: text,
+      })
+    }
+    const id = this.nextId++
+    session.id = id
+    this.sessions.set(id, session)
+    return formatExecOutput({
+      chunk: chunkId(),
+      wallTimeSeconds: wall,
+      sessionId: id,
+      originalTokenCount,
+      output: text,
+    })
+  }
+
+  async writeStdin(args, signal, sessionId) {
+    const id = Number(args.session_id)
+    const previous = this.locks.get(id) ?? Promise.resolve()
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    const queued = previous.then(() => gate)
+    this.locks.set(id, queued)
+    await previous
+    try {
+      return await this._writeStdinLocked(args, signal, sessionId, id)
+    } finally {
+      release()
+      if (this.locks.get(id) === queued) this.locks.delete(id)
+    }
+  }
+
+  async _writeStdinLocked(args, signal, sessionId, id) {
+    const session = this.sessions.get(id)
+    if (session === undefined || session.sessionId !== sessionId) {
+      return `write_stdin failed: Unknown process id ${args.session_id}`
+    }
+    if (session.spawnError !== undefined) return spawnFailureText(session.spawnError)
+    const started = Date.now()
+    const chars = typeof args.chars === 'string' ? args.chars : ''
+    const defaultValue = chars.length > 0 ? DEFAULT_WRITE_YIELD_MS : DEFAULT_EMPTY_POLL_YIELD_MS
+    const minValue = chars.length > 0 ? DEFAULT_WRITE_YIELD_MS : DEFAULT_EMPTY_POLL_YIELD_MS
+    const maxValue = chars.length > 0 ? MAX_EXEC_YIELD_MS : MAX_WRITE_YIELD_MS
+    const yieldMs = clampNumber(args.yield_time_ms, defaultValue, minValue, maxValue)
+    if (chars.length > 0) {
+      if (session.tty) {
+        if (chars === INTERRUPT) session.interrupted = true
+        if (session.child.stdin !== null && !session.child.stdin.destroyed) {
+          session.child.stdin.write(chars)
+        }
+      } else if (chars === INTERRUPT) {
+        this._interrupt(session)
+      } else {
+        return 'write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open'
+      }
+    }
+    session.inUse = true
+    try {
+      await this._awaitExitOrTimeout(session, yieldMs, signal)
+      const wall = (Date.now() - started) / 1000
+      if (signal?.aborted) {
+        return `aborted by user after ${wall.toFixed(1)}s`
+      }
+      const { text, originalTokenCount } = this._readNewOutput(session, args.max_output_tokens)
+      if (session.exited) {
+        if (session.origin !== undefined) {
+          this.completedOrigins.set(id, { sessionId: session.sessionId, origin: session.origin })
+        }
+        this.sessions.delete(id)
+        return formatExecOutput({
+          chunk: chunkId(),
+          wallTimeSeconds: wall,
+          exitCode: session.exitCode ?? 1,
+          originalTokenCount,
+          output: text,
+        })
+      }
+      return formatExecOutput({
+        chunk: chunkId(),
+        wallTimeSeconds: wall,
+        sessionId: id,
+        originalTokenCount,
+        output: text,
+      })
+    } finally {
+      session.inUse = false
+    }
+  }
+
+  dispose() {
+    for (const child of this.live) {
+      killProcessGroup(child, 'SIGKILL')
+    }
+    this.live.clear()
+    this.sessions.clear()
+    this.locks.clear()
+    this.completedOrigins.clear()
+    execSessionManagers.delete(this)
+  }
+}
+
+function killProcessGroup(child, signal) {
+  try {
+    if (child.pid !== undefined) process.kill(-child.pid, signal)
+    else child.kill(signal)
+  } catch {
+    try {
+      child.kill(signal)
+    } catch {
+      // ignore
+    }
+  }
+}

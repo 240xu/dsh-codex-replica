@@ -1,0 +1,445 @@
+// Codex `create_goal` accepts an optional positive `token_budget`, while DSH's
+// `goals` service only tracks objective and round cap. Keep the requested
+// budget and budget-limited marker in process-local state; on resume/restart,
+// reconstruct the budget from the ordinary `create_goal` tool/call and
+// `goal/change` session events instead of appending unknown non-ignorable
+// plugin events (DSH refuses to load logs with unknown required event types).
+//
+// Codex accounts goal token usage as `input_tokens - cached_input_tokens +
+// output_tokens` summed over the model calls after the goal was created
+// (goal/accounting.rs). DSH records per-step `usage` on `assistant/message`
+// events with `inputTokens` already excluding cache reads.
+
+const budgets = new Map()
+const budgetLimited = new Set()
+const budgetsCleared = new Set()
+
+function keyOf(goalId) {
+  return goalId === undefined || goalId === null ? undefined : String(goalId)
+}
+
+function isAgentLike(value) {
+  return value !== null && typeof value === 'object'
+}
+
+function splitAgentArgs(agentOrGoalId, goalIdOrValue, maybeValue) {
+  if (isAgentLike(agentOrGoalId)) {
+    return { agent: agentOrGoalId, goalId: goalIdOrValue, value: maybeValue }
+  }
+  return { agent: undefined, goalId: agentOrGoalId, value: goalIdOrValue }
+}
+
+function sessionEvents(agent) {
+  try {
+    return agent?.session?.snapshotEvents?.() ?? []
+  } catch {
+    return []
+  }
+}
+
+function goalIdOfEvent(event) {
+  const data = event?.data
+  if (data?.operation === 'clear') {
+    return keyOf(data?.cleared?.id ?? data?.ref?.id ?? data?.goalId)
+  }
+  return keyOf(data?.goal?.id ?? data?.ref?.id ?? data?.goalId)
+}
+
+function budgetFromSession(agent, goalId) {
+  const key = keyOf(goalId)
+  if (agent === undefined || key === undefined) return undefined
+  const events = sessionEvents(agent)
+  let createIndex = -1
+  let cleared = false
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index]
+    if (event?.type !== 'goal/change') continue
+    if (goalIdOfEvent(event) !== key) continue
+    if (event.data?.operation === 'clear') {
+      cleared = true
+      createIndex = -1
+    } else if (event.data?.operation === 'create') {
+      cleared = false
+      createIndex = index
+    }
+  }
+  if (createIndex === -1 || cleared) return undefined
+  for (let index = createIndex - 1; index >= 0; index--) {
+    const event = events[index]
+    if (event?.type !== 'tool/call' || event?.data?.name !== 'create_goal') continue
+    let args = event.data?.arguments
+    if (typeof args === 'string') {
+      try {
+        args = JSON.parse(args)
+      } catch {
+        continue
+      }
+    }
+    const budget = Number(args?.token_budget)
+    if (Number.isFinite(budget) && budget > 0) return budget
+    return undefined
+  }
+  return undefined
+}
+
+export function setGoalTokenBudget(agentOrGoalId, goalIdOrBudget, maybeBudget) {
+  const { agent, goalId, value: budget } = splitAgentArgs(agentOrGoalId, goalIdOrBudget, maybeBudget)
+  const key = keyOf(goalId)
+  if (key === undefined) return
+  if (budget === undefined || budget === null) {
+    budgets.delete(key)
+    budgetsCleared.add(key)
+    return
+  }
+  budgetsCleared.delete(key)
+  budgets.set(key, budget)
+}
+
+export function getGoalTokenBudget(agentOrGoalId, maybeGoalId) {
+  const { agent, goalId } = splitAgentArgs(agentOrGoalId, maybeGoalId, undefined)
+  const key = keyOf(goalId)
+  if (key === undefined) return undefined
+  if (budgetsCleared.has(key)) return undefined
+  if (budgets.has(key)) return budgets.get(key)
+  return budgetFromSession(agent, key)
+}
+
+export function clearGoalTokenBudget(agentOrGoalId, maybeGoalId) {
+  const { agent, goalId } = splitAgentArgs(agentOrGoalId, maybeGoalId, undefined)
+  const key = keyOf(goalId)
+  if (key === undefined) return
+  budgets.delete(key)
+  budgetsCleared.add(key)
+  budgetLimited.delete(key)
+}
+
+/** Codex marks a goal budget_limited once tokens_used reaches token_budget. */
+export function markGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
+  const { agent, goalId } = splitAgentArgs(agentOrGoalId, maybeGoalId, undefined)
+  const key = keyOf(goalId)
+  if (key === undefined) return
+  budgetLimited.add(key)
+}
+
+export function isGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
+  const { agent, goalId } = splitAgentArgs(agentOrGoalId, maybeGoalId, undefined)
+  const key = keyOf(goalId)
+  if (key === undefined) return false
+  return budgetLimited.has(key)
+}
+
+export function clearGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
+  const { agent, goalId } = splitAgentArgs(agentOrGoalId, maybeGoalId, undefined)
+  const key = keyOf(goalId)
+  if (key === undefined) return
+  budgetLimited.delete(key)
+}
+
+/** Sequence of the most recent goal create operation, or -1. */
+function goalCreateSeq(events) {
+  let createSeq = -1
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index]
+    if (event?.type === 'goal/change' && event.data?.operation === 'create') {
+      createSeq = event.seq ?? index
+    }
+  }
+  return createSeq
+}
+
+/** Codex's `goal_token_delta_for_usage` over DSH usage records. */
+function usageTokens(usage) {
+  if (usage === undefined || usage === null) return 0
+  const input = Math.max(0, Number(usage.inputTokens ?? 0))
+  const output = Math.max(0, Number(usage.outputTokens ?? 0))
+  return input + output
+}
+
+/**
+ * Tokens consumed while the current goal is active (paused/blocked/complete
+ * intervals are frozen), excluding turns spent in Codex Plan mode.
+ */
+function descendantEvents(ctx, agent) {
+  if (ctx === null || typeof ctx !== 'object' || typeof ctx.get !== 'function' || agent === undefined) return []
+  const rootId = String(agent?.session?.id ?? agent?.id ?? '')
+  if (rootId.length === 0) return []
+  let agents = []
+  try {
+    agents = ctx.get('agents')?.list?.() ?? []
+  } catch {
+    return []
+  }
+  const sessions = ctx.get('sessions')
+  const out = []
+  for (const candidate of agents) {
+    if (candidate === agent) continue
+    const session = candidate?.session
+    if (session === undefined) continue
+    let parent = session.header?.parentSession
+    let depth = 0
+    while (parent !== undefined && depth < 64) {
+      if (String(parent) === rootId) {
+        out.push(session)
+        break
+      }
+      let parentSession
+      try {
+        parentSession = sessions?.get?.(parent)
+      } catch {
+        parentSession = undefined
+      }
+      parent = parentSession?.header?.parentSession
+      depth += 1
+    }
+  }
+  return out
+}
+
+function goalActiveTimeIntervals(events) {
+  const intervals = []
+  let start
+  let currentId
+  for (const event of events) {
+    if (event?.type !== 'goal/change') continue
+    const operation = event.data?.operation
+    const id = goalIdOfEvent(event)
+    const time = typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : 0
+    if (operation === 'create') {
+      start = time
+      currentId = id
+      continue
+    }
+    if (id !== undefined && currentId !== undefined && id !== currentId) continue
+    if (operation === 'resume') {
+      if (start === undefined) start = time
+    } else if (operation === 'pause' || operation === 'block' || operation === 'complete' || operation === 'clear') {
+      if (start !== undefined) {
+        intervals.push([start, time])
+        start = undefined
+      }
+      if (operation === 'clear') currentId = undefined
+    }
+  }
+  if (start !== undefined) intervals.push([start, Infinity])
+  return intervals
+}
+
+export function goalTokensUsed(agent, ctxOrOptions) {
+  const events = sessionEvents(agent)
+  let createIndex = -1
+  let currentId
+  let active = false
+  let planActive = false
+  let tokens = 0
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index]
+    if (event?.type === 'goal/change') {
+      const operation = event.data?.operation
+      const id = goalIdOfEvent(event)
+      if (operation === 'create') {
+        createIndex = index
+        currentId = id
+        active = true
+        tokens = 0
+        continue
+      }
+      if (createIndex === -1) continue
+      if (id !== undefined && currentId !== undefined && id !== currentId) continue
+      if (operation === 'clear') {
+        createIndex = -1
+        currentId = undefined
+        active = false
+        continue
+      }
+      if (operation === 'pause' || operation === 'block' || operation === 'complete') {
+        active = false
+      } else if (operation === 'resume') {
+        active = true
+      } else if (operation === 'edit' && typeof event.data?.goal?.phase === 'string') {
+        active = event.data.goal.phase === 'active'
+      }
+      continue
+    }
+    if (event?.type === 'plan/mode') {
+      planActive = event.data?.active === true
+      continue
+    }
+    if (event?.type === 'user/message' && event.data?.source?.kind === 'codex-mode') {
+      const text = (event.data?.content ?? [])
+        .filter((part) => part?.type === 'text')
+        .map((part) => part.text)
+        .join('')
+      if (text.includes('# Plan Mode (Conversational)')) planActive = true
+      else if (text.includes('<collaboration_mode>')) planActive = false
+      continue
+    }
+    if (createIndex === -1 || !active || planActive) continue
+    if (event?.type !== 'assistant/message') continue
+    tokens += usageTokens(event.data?.usage)
+  }
+  // Aggregate descendant subagent usage while the root goal is active.
+  let descendants = []
+  if (Array.isArray(ctxOrOptions)) {
+    descendants = ctxOrOptions
+  } else if (ctxOrOptions !== null && typeof ctxOrOptions === 'object') {
+    if (Array.isArray(ctxOrOptions.descendants)) descendants = ctxOrOptions.descendants
+    else descendants = descendantEvents(ctxOrOptions, agent)
+  }
+  if (descendants.length > 0) {
+    const intervals = goalActiveTimeIntervals(events)
+    if (intervals.length > 0) {
+      const rootId = String(agent?.session?.id ?? agent?.id ?? '')
+      for (const descendant of descendants) {
+        if (descendant?.id !== undefined && String(descendant.id) === rootId) continue
+        const childEvents = Array.isArray(descendant)
+          ? descendant
+          : (descendant?.snapshotEvents?.() ?? [])
+        for (const childEvent of childEvents) {
+          if (childEvent?.type !== 'assistant/message') continue
+          const time = typeof childEvent.time === 'number' ? childEvent.time : 0
+          if (!intervals.some(([start, end]) => time >= start && time <= end)) continue
+          tokens += usageTokens(childEvent.data?.usage)
+        }
+      }
+    }
+  }
+  return tokens
+}
+
+export async function goalTokensUsedIncludingPersisted(agent, ctx, signal) {
+  const liveTokens = goalTokensUsed(agent, ctx)
+  if (ctx === null || typeof ctx !== 'object' || typeof ctx.get !== 'function') return liveTokens
+  const rootId = String(agent?.session?.id ?? agent?.id ?? '')
+  if (rootId.length === 0) return liveTokens
+  let query
+  try {
+    query = ctx.get('sessionQuery')
+  } catch {
+    query = undefined
+  }
+  if (query === undefined || typeof query.listSessions !== 'function' || typeof query.readSession !== 'function') {
+    return liveTokens
+  }
+  let records
+  try {
+    records = await query.listSessions(signal)
+  } catch {
+    return liveTokens
+  }
+  if (!Array.isArray(records) || records.length === 0) return liveTokens
+  const byId = new Map()
+  for (const record of records) {
+    const id = record?.header?.id
+    if (id !== undefined) byId.set(String(id), record)
+  }
+  const descendantIds = []
+  for (const record of records) {
+    const header = record?.header
+    if (header === undefined || header.id === undefined) continue
+    const id = String(header.id)
+    if (id === rootId || record.live === true) continue
+    let parent = header.parentSession
+    let depth = 0
+    while (parent !== undefined && depth < 64) {
+      if (String(parent) === rootId) {
+        descendantIds.push(id)
+        break
+      }
+      parent = byId.get(String(parent))?.header?.parentSession
+      depth += 1
+    }
+  }
+  if (descendantIds.length === 0) return liveTokens
+  const persistedEvents = []
+  for (const id of descendantIds) {
+    try {
+      const snapshot = await query.readSession(id)
+      if (Array.isArray(snapshot?.events)) persistedEvents.push(snapshot.events)
+    } catch {
+      // Best-effort: unreadable cold sessions do not block goal accounting.
+    }
+  }
+  return liveTokens + goalTokensUsed(agent, { descendants: persistedEvents })
+}
+
+function activeDurationMs(events, view) {
+  const wantedId = keyOf(view?.id)
+  let currentId
+  let sawGoalChange = false
+  let active = false
+  let start
+  let totalMs = 0
+  const closeAt = (time) => {
+    if (active && start !== undefined && typeof time === 'number' && Number.isFinite(time)) {
+      totalMs += Math.max(0, time - start)
+    }
+    active = false
+    start = undefined
+  }
+  for (const event of events) {
+    if (event?.type !== 'goal/change') continue
+    const operation = event.data?.operation
+    const id = goalIdOfEvent(event)
+    if (operation === 'create') {
+      if (wantedId !== undefined && id !== undefined && id !== wantedId) {
+        closeAt(event.time)
+        currentId = id
+        continue
+      }
+      sawGoalChange = true
+      closeAt(event.time)
+      currentId = id ?? wantedId
+      active = true
+      start = typeof event.time === 'number' ? event.time : Number(view?.createdAt ?? 0) || undefined
+      continue
+    }
+    if (!sawGoalChange) continue
+    if (id !== undefined && currentId !== undefined && id !== currentId) continue
+    if (wantedId !== undefined && currentId !== undefined && currentId !== wantedId) continue
+    if (operation === 'resume') {
+      if (!active) {
+        active = true
+        start = typeof event.time === 'number' ? event.time : start
+      }
+    } else if (operation === 'clear' || operation === 'pause' || operation === 'block' || operation === 'complete') {
+      closeAt(event.time)
+      if (operation === 'clear') currentId = undefined
+    } else if (operation === 'edit' && typeof event.data?.goal?.phase === 'string') {
+      if (event.data.goal.phase === 'active' && !active) {
+        active = true
+        start = typeof event.time === 'number' ? event.time : start
+      } else if (event.data.goal.phase !== 'active') {
+        closeAt(event.time)
+      }
+    }
+  }
+  if (active && start !== undefined) {
+    const updatedAt = Number(view?.updatedAt ?? 0)
+    const end = view?.phase === 'active' && updatedAt <= start
+      ? Math.max(Date.now(), start)
+      : (updatedAt >= start ? updatedAt : start)
+    totalMs += Math.max(0, end - start)
+  }
+  return { totalMs, sawGoalChange }
+}
+
+/** Elapsed wall-clock seconds since the current goal was created. */
+export function goalTimeUsedSeconds(agentOrView, maybeView) {
+  let agent
+  let view
+  if (isAgentLike(agentOrView) && (agentOrView.session !== undefined || maybeView !== undefined)) {
+    agent = agentOrView
+    view = maybeView
+  } else {
+    view = agentOrView
+  }
+  if (agent !== undefined) {
+    const events = sessionEvents(agent)
+    const { totalMs, sawGoalChange } = activeDurationMs(events, view)
+    if (sawGoalChange) return Math.floor(totalMs / 1000)
+  }
+  const createdAt = Number(view?.createdAt ?? 0)
+  const updatedAt = Number(view?.updatedAt ?? 0)
+  if (createdAt <= 0 || updatedAt <= createdAt) return 0
+  return Math.floor((updatedAt - createdAt) / 1000)
+}

@@ -1,0 +1,113 @@
+{
+  "upstream": "openai/codex",
+  "tag": "rust-v0.179.0",
+  "commit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+  "profile": "gpt-5.5",
+  "prompt_sha256": "804aa6a08813023776647c3247bdee485fb8c95e834443252dfbd9943dd4b1b7",
+  "prompt_source": "codex-rs/models-manager/models.json#gpt-5.5.model_messages.instructions_template",
+  "files": {
+    "apply_patch.lark": {
+      "source": "codex-rs/core/assets/tools/apply_patch.lark",
+      "sha256": "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb",
+      "kind": "upstream-template"
+    },
+    "collaboration/default.md": {
+      "source": "codex-rs/collaboration-mode-templates/templates/default.md",
+      "sha256": "1042cc643eb0147ca1039b19287c7462ceb297502f7f310d9664ac323a12feca",
+      "kind": "upstream-template"
+    },
+    "collaboration/plan.md": {
+      "source": "codex-rs/collaboration-mode-templates/templates/plan.md",
+      "sha256": "d6d46c2d460a9d91ada2167605a8dfc56efde6b2ab61e101444c736c6fd6960a",
+      "kind": "upstream-template"
+    },
+    "compact/prompt.md": {
+      "source": "codex-rs/prompts/templates/compact/prompt.md",
+      "sha256": "ab0c334d4faca17e3afbb9b16967c1b2fdcc7242a9a0880af57949fa236d6d07",
+      "kind": "upstream-template"
+    },
+    "compact/summary_prefix.md": {
+      "source": "codex-rs/prompts/templates/compact/summary_prefix.md",
+      "sha256": "e9b088e794a6bb9082ac053fcc760bd818d7e720ee4bcdc72c6e480de7b7cb0e",
+      "kind": "upstream-template"
+    },
+    "goals/budget_limit.md": {
+      "source": "codex-rs/ext/goal/templates/goals/budget_limit.md",
+      "sha256": "ebac90ff1fc825baf3003875ea8a1e3de495f4a93bbf8fdd066b594595d358aa",
+      "kind": "upstream-template"
+    },
+    "goals/continuation.md": {
+      "source": "codex-rs/ext/goal/templates/goals/continuation.md",
+      "sha256": "b7bffaa7c13d8b6a8cfdb8a0fb5a3ca1ed8e2bec23d1d35da44a9ae921b2f68d",
+      "kind": "upstream-template"
+    },
+    "goals/objective_updated.md": {
+      "source": "codex-rs/ext/goal/templates/goals/objective_updated.md",
+      "sha256": "a9752da8f38e7a8f11f3cda0d8751894bd0c837cca61d697cdf46b55333b77d6",
+      "kind": "upstream-template"
+    },
+    "goals_tools.json": {
+      "source": "docs/evidence/codex-golden-toolsearch-goals-requests.jsonl (tool_search_output goals namespace definitions)",
+      "sha256": "26cf01f3a0f14247a86e42e14c463d58a528cee37b31e156ab5b45a1aa8de6b7",
+      "kind": "derived-golden"
+    },
+    "instructions.md": {
+      "source": "codex-rs/models-manager/models.json#gpt-5.5.model_messages.instructions_template",
+      "sha256": "804aa6a08813023776647c3247bdee485fb8c95e834443252dfbd9943dd4b1b7",
+      "raw_sha256": "2351631dfc5644dc5a45eaaca4139475bd02810ee6cb792d058b551559b3242e",
+      "transform": "without_update_plan_instructions (update_plan disabled)",
+      "raw_chars": 21459,
+      "kind": "upstream-prompt"
+    },
+    "multi_agent/spawn_agent_description.txt": {
+      "source": "docs/evidence/codex-golden-toolsearch-requests.jsonl (tool_search_output spawn_agent description)",
+      "sha256": "7344cea8a0aa1e102e5a7e6261e8de9753a5e83784218dd682b6869f711220fb",
+      "kind": "derived-golden"
+    },
+    "permissions/approval_policy/never.md": {
+      "source": "codex-rs/prompts/templates/permissions/approval_policy/never.md",
+      "sha256": "41c7931bac2391a24046362bd07615d5a3e73dca4672b911516fac99646be8c4",
+      "kind": "upstream-template"
+    },
+    "permissions/approval_policy/never_full_access.md": {
+      "source": "codex-rs/prompts/templates/permissions/approval_policy/never_full_access.md",
+      "sha256": "b2bb5a539bfd10d2c299a3b947184f85d0cfc7098475d7da5c8979f1fa4a19d0",
+      "kind": "upstream-template"
+    },
+    "permissions/approval_policy/on_request.md": {
+      "source": "codex-rs/prompts/templates/permissions/approval_policy/on_request.md",
+      "sha256": "85541a9738741407642b3c39bbe3781fbf8bb42f628d50e562c87738ab192b3a",
+      "kind": "upstream-template"
+    },
+    "permissions/sandbox_mode/danger_full_access.md": {
+      "source": "codex-rs/prompts/templates/permissions/sandbox_mode/danger_full_access.md",
+      "sha256": "0d887cb1eaba21a6cade67ab958a6ffee00f671c46f8cf29c83706e397942dbf",
+      "kind": "upstream-template"
+    },
+    "permissions/sandbox_mode/read_only.md": {
+      "source": "codex-rs/prompts/templates/permissions/sandbox_mode/read_only.md",
+      "sha256": "509b39f88e6a4f5cb36485ea8b340680c03f27175ba20200b823ec07bc79668d",
+      "kind": "upstream-template"
+    },
+    "permissions/sandbox_mode/workspace_write.md": {
+      "source": "codex-rs/prompts/templates/permissions/sandbox_mode/workspace_write.md",
+      "sha256": "763661195d613a48173638af6227d480d70ab0a6898d3a81ff075155e82f7555",
+      "kind": "upstream-template"
+    },
+    "review/exit_interrupted.xml": {
+      "source": "codex-rs/prompts/templates/review/exit_interrupted.xml",
+      "sha256": "034191c75f15338861ce0be2fcf28855833fc5f601b387cbc3c764032507dc86",
+      "kind": "upstream-template"
+    },
+    "review/exit_success.xml": {
+      "source": "codex-rs/prompts/templates/review/exit_success.xml",
+      "sha256": "87ce1bcbc0f1aee3fcba4fedd35775eccf4a640352b071ead206d0b4ff286559",
+      "kind": "upstream-template"
+    },
+    "review/rubric.md": {
+      "source": "codex-rs/prompts/templates/review/rubric.md",
+      "sha256": "ec60e7f36a1d1c2679ce095c0205ecc56f7dd8fb57707a13ef362072390f219f",
+      "kind": "upstream-template"
+    }
+  }
+}

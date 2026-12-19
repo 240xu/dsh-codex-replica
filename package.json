@@ -1,0 +1,43 @@
+{
+  "name": "@local/dsh-codex-replica",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Codex (v0.179.0 gpt-5.5) model-visible replica for DeepSeek Harness: preset codex, Codex prompt/world-state context and core tools.",
+  "type": "module",
+  "license": "MIT",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./provider": "./src/provider-entry.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "src",
+    "assets",
+    "vendor",
+    "locale",
+    "docs",
+    "README.md",
+    "icon.svg",
+    "scripts",
+    "captures"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "sync": "python3 scripts/sync-codex-assets.py"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.3.0-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "icon": "./icon.svg"
+}

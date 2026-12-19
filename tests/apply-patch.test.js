@@ -1,0 +1,190 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, writeFile, mkdir, symlink, access } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { applyCodexPatch } from '../src/apply-patch.js'
+
+test('apply_patch adds, updates and deletes files with Codex result text', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-'))
+  try {
+    let result = await applyCodexPatch(
+      '*** Begin Patch\n*** Add File: hello.txt\n+hello\n*** End Patch\n',
+      dir,
+    )
+    assert.equal(result, 'Success. Updated the following files:\nA hello.txt')
+    assert.equal(await readFile(join(dir, 'hello.txt'), 'utf8'), 'hello\n')
+
+    result = await applyCodexPatch(
+      '*** Begin Patch\n*** Update File: hello.txt\n@@\n-hello\n+hello world\n*** End Patch\n',
+      dir,
+    )
+    assert.equal(result, 'Success. Updated the following files:\nM hello.txt')
+    assert.equal(await readFile(join(dir, 'hello.txt'), 'utf8'), 'hello world\n')
+
+    result = await applyCodexPatch(
+      '*** Begin Patch\n*** Delete File: hello.txt\n*** End Patch\n',
+      dir,
+    )
+    assert.equal(result, 'Success. Updated the following files:\nD hello.txt')
+    await assert.rejects(() => readFile(join(dir, 'hello.txt'), 'utf8'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch rejects a mismatched hunk before changing the file', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-'))
+  try {
+    await writeFile(join(dir, 'a.txt'), 'alpha\n', 'utf8')
+    await assert.rejects(
+      () => applyCodexPatch(
+        '*** Begin Patch\n*** Update File: a.txt\n@@\n-beta\n+gamma\n*** End Patch\n',
+        dir,
+      ),
+      /Failed to find expected lines/,
+    )
+    assert.equal(await readFile(join(dir, 'a.txt'), 'utf8'), 'alpha\n')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch enforces the resolved sandbox policy on all touched paths', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-'))
+  const outside = '/etc'
+  try {
+    await writeFile(join(dir, 'a.txt'), 'alpha\n', 'utf8')
+    const readOnly = { mode: 'read-only', workspaceRoot: dir, approval: 'never' }
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: a.txt\n@@\n-alpha\n+beta\n*** End Patch\n', dir, { policy: readOnly }),
+      /apply_patch verification failed: .*sandbox: file access denied under read-only mode/,
+    )
+    assert.equal(await readFile(join(dir, 'a.txt'), 'utf8'), 'alpha\n')
+    const workspace = { mode: 'workspace-write', workspaceRoot: dir, approval: 'never' }
+    await assert.rejects(
+      () => applyCodexPatch(`*** Begin Patch\n*** Add File: ${join(outside, 'evil.txt')}\n+x\n*** End Patch\n`, dir, { policy: workspace }),
+      /apply_patch verification failed: .*sandbox: file access denied under workspace-write mode/,
+    )
+    await applyCodexPatch('*** Begin Patch\n*** Update File: a.txt\n@@\n-alpha\n+beta\n*** End Patch\n', dir, { policy: workspace })
+    assert.equal(await readFile(join(dir, 'a.txt'), 'utf8'), 'beta\n')
+    await assert.rejects(
+      () => applyCodexPatch(`*** Begin Patch\n*** Update File: a.txt\n*** Move to: ${join(outside, 'moved.txt')}\n@@\n-beta\n+gamma\n*** End Patch\n`, dir, { policy: workspace }),
+      /apply_patch verification failed: .*sandbox: file access denied under workspace-write mode/,
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch reports Codex errors for empty patches, missing files and duplicate targets', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-'))
+  try {
+    await writeFile(join(dir, 'a.txt'), 'alpha\n', 'utf8')
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** End Patch\n', dir),
+      /apply_patch verification failed: No files were modified\./,
+    )
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: missing.txt\n@@\n-a\n+b\n*** End Patch\n', dir),
+      /apply_patch verification failed: Failed to read file to update missing\.txt/,
+    )
+    const multi = await applyCodexPatch('*** Begin Patch\n*** Update File: a.txt\n@@\n-alpha\n+beta\n*** Update File: a.txt\n@@\n-beta\n+gamma\n*** End Patch\n', dir)
+    assert.equal(multi, 'Success. Updated the following files:\nM a.txt\nM a.txt')
+    assert.equal(await readFile(join(dir, 'a.txt'), 'utf8'), 'gamma\n')
+    await writeFile(join(dir, 'a.txt'), 'alpha\n', 'utf8')
+    await mkdir(join(dir, 'folder'))
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Delete File: folder\n*** End Patch\n', dir),
+      /apply_patch verification failed: Failed to delete file folder: path is a directory/,
+    )
+    await applyCodexPatch('*** Begin Patch\n*** Update File: a.txt\n@@\n-alpha\n+alpha2\n*** End Patch\n', dir)
+    assert.match(await readFile(join(dir, 'a.txt'), 'utf8'), /alpha2/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch overwrites Add File targets and accepts Environment ID headers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-'))
+  try {
+    await writeFile(join(dir, 'hello.txt'), 'old\n', 'utf8')
+    const result = await applyCodexPatch(
+      '*** Begin Patch\n*** Environment ID: env-1\n*** Add File: hello.txt\n+new\n*** End Patch\n',
+      dir,
+    )
+    assert.equal(result, 'Success. Updated the following files:\nA hello.txt')
+    assert.equal(await readFile(join(dir, 'hello.txt'), 'utf8'), 'new\n')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch preserves mixed line endings and reports unmatched lines with context', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-'))
+  try {
+    await writeFile(join(dir, 'mixed.txt'), 'a\r\nb\nc\rd\r\n', 'utf8')
+    await applyCodexPatch(
+      '*** Begin Patch\n*** Update File: mixed.txt\n@@\n-b\n+B\n*** End Patch\n',
+      dir,
+    )
+    assert.equal(await readFile(join(dir, 'mixed.txt'), 'utf8'), 'a\r\nB\nc\rd\r\n')
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: mixed.txt\n@@\n-nope\n+x\n*** End Patch\n', dir),
+      /apply_patch verification failed: Failed to find expected lines in mixed\.txt:\nnope/,
+    )
+    assert.equal(await readFile(join(dir, 'mixed.txt'), 'utf8'), 'a\r\nB\nc\rd\r\n')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch supports move operations', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-'))
+  try {
+    await mkdir(join(dir, 'nested'), { recursive: true })
+    await writeFile(join(dir, 'a.txt'), 'one\n', 'utf8')
+    const result = await applyCodexPatch(
+      '*** Begin Patch\n*** Update File: a.txt\n*** Move to: nested/b.txt\n@@\n-one\n+two\n*** End Patch\n',
+      dir,
+    )
+    assert.equal(result, 'Success. Updated the following files:\nM nested/b.txt')
+    assert.equal(await readFile(join(dir, 'nested', 'b.txt'), 'utf8'), 'two\n')
+    await assert.rejects(() => readFile(join(dir, 'a.txt'), 'utf8'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch rejects workspace-write through a dangling symlink to outside', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-link-'))
+  try {
+    const policy = { mode: 'workspace-write', workspaceRoot: dir, approval: 'never' }
+    const target = '/etc/codex-patch-pwned'
+    await symlink(target, join(dir, 'link.txt'))
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Add File: link.txt\n+owned\n*** End Patch\n', dir, { policy }),
+      /sandbox: file access denied under workspace-write mode/,
+    )
+    let exists = true
+    try { await access(target) } catch { exists = false }
+    assert.equal(exists, false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch rejects updating non-UTF-8 source files without corrupting bytes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-bin-'))
+  try {
+    const original = Buffer.from([0x61, 0x0a, 0xff, 0xfe, 0x0a, 0x62, 0x0a])
+    await writeFile(join(dir, 'bin.dat'), original)
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: bin.dat\n@@\n-b\n+B\n*** End Patch\n', dir),
+      /Failed to read file to update bin\.dat/,
+    )
+    assert.deepEqual(await readFile(join(dir, 'bin.dat')), original)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

@@ -1,0 +1,1144 @@
+// Codex model-facing tools registered into the DSH tool registry.
+//
+// Names, descriptions, parameter schemas and result text follow Codex
+// v0.179.0's `gpt-5.5` profile. Execution uses Node built-ins for the
+// self-contained transport and DSH services where mounted (attachments and
+// user questions).
+
+import { readFile, stat } from 'node:fs/promises'
+import { basename, extname, resolve } from 'node:path'
+import { ExecSessionManager } from './exec-sessions.js'
+import { consumeHookInputRewrite } from './hooks.js'
+import { searchDeferredTools } from './tool-search.js'
+import { applyCodexPatch } from './apply-patch.js'
+import { readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, setGoalTokenBudget } from './goal-state.js'
+import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
+
+const MAX_IMAGE_BYTES = 79 * 1024 * 1024
+
+function detectImageMediaType(data) {
+  if (data.length >= 8
+    && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47
+    && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a) return 'image/png'
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  if (data.length >= 6) {
+    const header = data.subarray(0, 6).toString('ascii')
+    if (header === 'GIF87a' || header === 'GIF89a') return 'image/gif'
+  }
+  if (data.length >= 12
+    && data.subarray(0, 4).toString('ascii') === 'RIFF'
+    && data.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
+  return undefined
+}
+
+const SPAWN_AGENT_DESCRIPTION = readFileSync(
+  fileURLToPath(new URL('../assets/gpt-5.5/multi_agent/spawn_agent_description.txt', import.meta.url)),
+  'utf8',
+)
+
+const EXEC_YIELD_DESCRIPTION =
+  'Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms.'
+const MAX_OUTPUT_TOKENS_DESCRIPTION =
+  'Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.'
+
+function objectSchema(properties, required) {
+  const schema = {
+    type: 'object',
+    properties,
+    additionalProperties: false,
+  }
+  if (required !== undefined) schema.required = required
+  return schema
+}
+
+// Codex `create_collab_input_items_schema`: shared by spawn_agent/send_input.
+function collabInputItemsSchema() {
+  return {
+    type: 'array',
+    description: 'Structured input items. Use this to pass explicit mentions (for example app:// connector paths).',
+    items: objectSchema({
+      type: stringDescription('Input item type: text, image, local_image, audio, local_audio, skill, or mention.'),
+      text: stringDescription('Text content when type is text.'),
+      image_url: stringDescription('Image URL when type is image.'),
+      audio_url: stringDescription('Audio data URL when type is audio.'),
+      path: stringDescription('Path when type is local_image/local_audio/skill, or structured mention target such as app://<connector-id> or plugin://<plugin-name>@<marketplace-name> when type is mention.'),
+      name: stringDescription('Display name when type is skill or mention.'),
+    }),
+  }
+}
+
+function stringDescription(description) {
+  return { type: 'string', description }
+}
+
+function textOutput() {
+  return {
+    schema: { type: 'string' },
+    render: (_args, value) => [{
+      type: 'text',
+      text: typeof value === 'string' ? value : JSON.stringify(value ?? null),
+    }],
+  }
+}
+
+async function resolveCwd(ctx, exec) {
+  try {
+    if (ctx.get('workingDirectory') !== undefined && exec?.agent !== undefined) {
+      return await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+    }
+  } catch {
+    // fall back to process cwd
+  }
+  return process.cwd()
+}
+
+function imageMediaType(path) {
+  switch (extname(path).toLowerCase()) {
+    case '.png': return 'image/png'
+    case '.jpg':
+    case '.jpeg': return 'image/jpeg'
+    case '.webp': return 'image/webp'
+    case '.gif': return 'image/gif'
+    default: return undefined
+  }
+}
+
+function mapAskAnswers(result) {
+  // Codex serializes RequestUserInputResponse as
+  // `{ answers: { <question_id>: { answers: [label, "user_note: ..."] } } }`.
+  const answers = {}
+  for (const answer of result?.answers ?? []) {
+    const list = [...(answer.selected ?? [])]
+    if (typeof answer.custom === 'string' && answer.custom.length > 0) {
+      list.push(`user_note: ${answer.custom}`)
+    }
+    answers[answer.id] = { answers: list }
+  }
+  return { answers }
+}
+
+const SUBAGENT_DELEGATION_CONTEXT = 'You are a delegated subagent: your permission scope was fixed when you were started and cannot be widened from inside this session — operations that require approval are rejected automatically. When the task needs access beyond that scope, do not retry the denied operation; state the limitation in your reply so the delegating agent can handle it. Messages from other agents begin with "Agent <name> sent a message:". Other user messages come from the human user, who reads this conversation directly. You can still message other agents to coordinate, but answer the human user in your reply.'
+
+function senderAgentName(agent) {
+  const header = agent?.session?.header
+  return header?.parentSession === undefined ? 'lead' : String(agent?.session?.id ?? agent?.id ?? '')
+}
+
+function createSubagentInputMessage(sender, content) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: String(sender?.session?.id ?? sender?.id ?? '') },
+    content: [
+      { type: 'text', text: `Agent ${senderAgentName(sender)} sent a message: ` },
+      ...(Array.isArray(content) ? content : []),
+    ],
+  }
+}
+
+function foldContinuableDescriptor(events) {
+  const event = (events ?? []).find((candidate) => candidate?.type === 'subagent/descriptor')
+  if (event === undefined) return undefined
+  const data = event.data
+  if (data?.version !== 3) return undefined
+  if (data.mode !== 'continuable') return undefined
+  return data
+}
+
+function presetFromSnapshot(snapshot) {
+  let preset = snapshot?.session?.header?.agentPreset
+  for (const event of snapshot?.events ?? []) {
+    if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') {
+      preset = event.data.agentPreset
+    }
+  }
+  return preset
+}
+
+async function readSessionHeader(ctx, id) {
+  try {
+    const live = ctx.get?.('sessions')?.get?.(id)
+    if (live?.header !== undefined) return live.header
+  } catch {
+    // Fall back to sessionQuery below.
+  }
+  try {
+    const snapshot = await ctx.get?.('sessionQuery')?.readSession?.(id)
+    return snapshot?.session?.header
+  } catch {
+    return undefined
+  }
+}
+
+async function isInCallerTree(ctx, caller, childHeader) {
+  const callerId = String(caller?.session?.id ?? caller?.id ?? '')
+  if (callerId.length === 0) return false
+  let cursor = childHeader?.parentSession
+  let depth = 0
+  while (cursor !== undefined && depth < 64) {
+    if (String(cursor) === callerId) return true
+    const header = await readSessionHeader(ctx, cursor)
+    cursor = header?.parentSession
+    depth += 1
+  }
+  return false
+}
+
+function activationResult(entry) {
+  // DSH activations settle asynchronously; the spawn handler records the
+  // settled output on the map entry so wait/close can read it without
+  // re-awaiting the promise.
+  return entry?.settled
+}
+
+function activationText(value) {
+  const output = value?.output
+  if (typeof output === 'string') return output
+  if (!Array.isArray(output)) return ''
+  return output
+    .filter((part) => part?.type === 'text')
+    .map((part) => part.text)
+    .join('')
+}
+
+function agentStatusForResult(value) {
+  const text = activationText(value)
+  const stopReason = value?.stopReason ?? 'completed'
+  if (stopReason === 'completed') {
+    return text.length > 0 ? { completed: text } : { completed: null }
+  }
+  if (stopReason === 'aborted') return 'interrupted'
+  return { errored: text || value?.diagnostic || String(stopReason) }
+}
+
+function validateCollabInputArgs(args) {
+  const hasMessage = args.message !== undefined
+  const hasItems = args.items !== undefined
+  if (hasMessage && hasItems) throw new Error('Provide either message or items, but not both')
+  if (!hasMessage && !hasItems) throw new Error('Provide one of: message or items')
+  if (hasMessage) {
+    if (typeof args.message !== 'string' || args.message.trim().length === 0) {
+      throw new Error("Empty message can't be sent to an agent")
+    }
+    return
+  }
+  if (!Array.isArray(args.items) || args.items.length === 0) {
+    throw new Error("Items can't be empty")
+  }
+}
+
+async function collabInputContent(ctx, args, toolName, options = {}) {
+  validateCollabInputArgs(args)
+  if (typeof args.message === 'string') {
+    return [{ type: 'text', text: args.message }]
+  }
+  if (!Array.isArray(args.items)) return []
+  const content = []
+  let imageCount = 0
+  for (const item of args.items) {
+    const type = item?.type
+    if (type === 'text') {
+      if (typeof item.text === 'string' && item.text.length > 0) content.push({ type: 'text', text: item.text })
+      continue
+    }
+    if (type === 'image') {
+      const url = item.image_url
+      const match = typeof url === 'string' ? /^data:([^;,]+);base64,(.*)$/s.exec(url) : null
+      if (match === null) {
+        throw new Error(`${toolName} image items require a base64 data URL`)
+      }
+      const attachments = ctx.get('attachments')
+      if (attachments === undefined) {
+        throw new Error(`${toolName} image items require the attachments service in this composition`)
+      }
+      const data = Buffer.from(match[2], 'base64')
+      imageCount += 1
+      const ref = await attachments.saveImage({
+        data,
+        mediaType: match[1],
+        name: `image-${imageCount}`,
+      })
+      content.push({ type: 'image', attachment: ref })
+      continue
+    }
+    if (type === 'skill' || type === 'mention') {
+      // Codex resolves skill/mention metadata for UI/telemetry but
+      // ResolvedUserInput::into_message skips them from model content.
+      continue
+    }
+    if (type === 'local_image') {
+      if (typeof item.path !== 'string' || item.path.length === 0) {
+        throw new Error(`${toolName} local_image items require a path`)
+      }
+      const attachments = ctx.get('attachments')
+      if (attachments === undefined) {
+        throw new Error(`${toolName} image items require the attachments service in this composition`)
+      }
+      const target = resolve(String(options.cwd ?? process.cwd()), item.path)
+      let data
+      try {
+        const info = await stat(target)
+        if (!info.isFile()) throw new Error('path is not a file')
+        if (info.size > MAX_IMAGE_BYTES) throw new Error('image is too large')
+        data = await readFile(target)
+      } catch (error) {
+        throw new Error(`${toolName} unable to read local_image at \`${item.path}\`: ${error?.message ?? error}`)
+      }
+      const mediaType = detectImageMediaType(data)
+      if (mediaType === undefined) {
+        throw new Error(`${toolName} local_image at \`${item.path}\` is not a valid supported image`)
+      }
+      imageCount += 1
+      const ref = await attachments.saveImage({ data, mediaType, name: basename(target) })
+      content.push({ type: 'image', attachment: ref })
+      continue
+    }
+    throw new Error(`${toolName} does not support input item type: ${String(type ?? '(missing)')}`)
+  }
+  return content
+}
+
+function finalAssistantText(agent) {
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index]
+      if (event?.type !== 'assistant/message') continue
+      const content = event.data?.message?.content ?? []
+      const text = content
+        .filter((part) => part?.type === 'text')
+        .map((part) => part.text)
+        .join('')
+      if (text.length > 0) return text
+    }
+  } catch {
+    // Session history is best-effort; the agent status still answers the wait.
+  }
+  return ''
+}
+
+async function waitForLiveAgent(ctx, id, timeoutMs) {
+  const agents = ctx.get('agents')
+  if (agents === undefined) return undefined
+  const deadline = Date.now() + timeoutMs
+  let agent = agents.get?.(id)
+  while (agent === undefined && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    agent = agents.get?.(id)
+  }
+  if (agent === undefined) return undefined
+  await Promise.race([
+    agent.whenIdle?.(),
+    new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now()))),
+  ])
+  if (agent.status === 'running') return 'running'
+  return { completed: finalAssistantText(agent) }
+}
+
+/**
+ * Register Codex tools. Returns a disposer that kills any live exec sessions.
+ * @param {any} ctx plugin context
+ * @param {{enableUpdatePlan?: boolean}} [config]
+ */
+export function registerTools(ctx, config = {}) {
+  const execSessions = new ExecSessionManager()
+  // Codex 0.179's gpt-5.5 default has update_plan disabled
+  // (`tools.update_plan.enabled` defaults to false); keep it opt-in.
+  const enableUpdatePlan = config.enableUpdatePlan === true
+  /** @type {Map<string, { activation: any, name: string }>} */
+  const multiAgents = new Map()
+  const subagents = () => ctx.get('subagents')
+
+  ctx.tools.register({
+    name: 'exec_command',
+    description: 'Runs a command in a PTY, returning output or a session ID for ongoing interaction.',
+    parameters: objectSchema({
+      cmd: stringDescription('Shell command to execute.'),
+      workdir: stringDescription('Working directory for the command. Defaults to the turn cwd.'),
+      tty: {
+        type: 'boolean',
+        description: 'True allocates a PTY for the command; false or omitted uses plain pipes.',
+      },
+      yield_time_ms: { type: 'number', description: EXEC_YIELD_DESCRIPTION },
+      max_output_tokens: { type: 'number', description: MAX_OUTPUT_TOKENS_DESCRIPTION },
+      shell: stringDescription("Shell binary to launch. Defaults to the user's default shell."),
+      login: {
+        type: 'boolean',
+        description: 'Request login-shell startup. Omit to inherit.',
+      },
+      sandbox_permissions: {
+        type: 'string',
+        enum: ['use_default', 'require_escalated'],
+        description: 'Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.',
+      },
+      justification: stringDescription(
+        'User-facing approval question for `require_escalated`; omit otherwise.',
+      ),
+      prefix_rule: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Reusable approval prefix for `cmd`, only with `sandbox_permissions: "require_escalated"`; for example ["git", "pull"].',
+      },
+    }, ['cmd']),
+    isConcurrencySafe: () => true,
+    output: textOutput(),
+    async execute(args, exec) {
+      const rewrite = consumeHookInputRewrite(exec?.callId, exec?.agent?.session?.id ?? exec?.agent?.id)
+      const effective = rewrite !== undefined ? { ...args, ...rewrite } : args
+      const cwd = await resolveCwd(ctx, exec)
+      const workdir = effective.workdir ? resolve(cwd, effective.workdir) : cwd
+      try {
+        const info = await stat(workdir)
+        if (!info.isDirectory()) {
+          throw new Error(`exec_command failed: working directory is not a directory: ${workdir}`)
+        }
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          throw new Error(`exec_command failed: working directory does not exist: ${workdir}`)
+        }
+        throw error
+      }
+      let policy = resolveToolPolicy(ctx, exec, cwd)
+      if (effective.sandbox_permissions === 'require_escalated') {
+        policy = await requestToolEscalation(ctx, exec, policy, {
+          requestedMode: 'danger-full-access',
+          justification: effective.justification,
+          toolName: 'exec_command',
+        })
+      }
+      const sessionKey = exec?.agent?.session?.id ?? exec?.agent?.id
+      return execSessions.execCommand(effective, workdir, exec.signal, sessionKey, {
+        policy,
+        sandbox: ctx.get('sandbox'),
+        origin: {
+          callId: exec?.callId,
+          toolName: 'exec_command',
+          arguments: effective,
+        },
+      })
+    },
+  })
+
+  ctx.tools.register({
+    name: 'write_stdin',
+    description: 'Writes characters to an existing unified exec session and returns recent output.',
+    parameters: objectSchema({
+      session_id: {
+        type: 'number',
+        description: 'Identifier of the running unified exec session.',
+      },
+      chars: stringDescription('Bytes to write to stdin. Defaults to empty, which polls without writing.'),
+      yield_time_ms: {
+        type: 'number',
+        description: 'Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default.',
+      },
+      max_output_tokens: { type: 'number', description: MAX_OUTPUT_TOKENS_DESCRIPTION },
+    }, ['session_id']),
+    isConcurrencySafe: () => true,
+    output: textOutput(),
+    async execute(args, exec) {
+      const sessionKey = exec?.agent?.session?.id ?? exec?.agent?.id
+      return execSessions.writeStdin(args, exec.signal, sessionKey)
+    },
+  })
+
+  ctx.tools.register({
+    name: 'apply_patch',
+    // Codex's native tool is FREEFORM+custom grammar. DSH's tool contract is
+    // JSON-function based, so this registration exposes the same patch grammar
+    // through an `input` string parameter; the Responses transport maps it to
+    // Codex's custom grammar tool by default (freeformApplyPatch:false opts
+    // out for non-Codex-compatible backends).
+    description: 'The `apply_patch` tool can be used to edit files. Pass the complete patch text '
+      + '(starting with `*** Begin Patch` and ending with `*** End Patch`) as the `input` string. '
+      + 'Do not wrap the patch in JSON inside the string.',
+    parameters: objectSchema({
+      input: stringDescription('Patch text using *** Begin Patch / *** End Patch, Add/Update/Delete File headers, and context/added/removed hunk lines. Paths are relative to the session working directory.'),
+    }, ['input']),
+    output: textOutput(),
+    async execute(args, exec) {
+      const rewrite = consumeHookInputRewrite(exec?.callId, exec?.agent?.session?.id ?? exec?.agent?.id)
+      const effective = rewrite !== undefined ? { ...args, ...rewrite } : args
+      const cwd = await resolveCwd(ctx, exec)
+      const policy = resolveToolPolicy(ctx, exec, cwd)
+      return applyCodexPatch(String(effective.input ?? ''), cwd, { policy })
+    },
+  })
+
+  if (enableUpdatePlan) {
+    const planStatus = { type: 'string', enum: ['pending', 'in_progress', 'completed'] }
+    ctx.tools.register({
+      name: 'update_plan',
+      description: 'Updates the task plan.\nProvide an optional explanation and a list of plan items, each with a step and status.\nAt most one step can be in_progress at a time.\n',
+      parameters: objectSchema({
+        explanation: stringDescription('Optional explanation for this plan update.'),
+        plan: {
+          type: 'array',
+          description: 'The list of steps',
+          items: objectSchema({
+            step: stringDescription('Task step text.'),
+            status: { ...planStatus, description: 'Step status.' },
+          }, ['step', 'status']),
+        },
+      }, ['plan']),
+      output: textOutput(),
+      async execute() {
+        return 'Plan updated'
+      },
+    })
+  }
+
+  ctx.tools.register({
+    name: 'view_image',
+    description: 'View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.',
+    parameters: objectSchema({
+      path: stringDescription('Local filesystem path to an image file.'),
+    }, ['path']),
+    isConcurrencySafe: () => true,
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'image', attachment: value }],
+    },
+    async execute(args, exec) {
+      const cwd = await resolveCwd(ctx, exec)
+      const requestedPath = String(args.path ?? '')
+      let target
+      try {
+        target = resolve(cwd, requestedPath)
+      } catch (error) {
+        throw new Error(`unable to resolve image path \`${requestedPath}\` against environment cwd \`${cwd}\`: ${error?.message ?? error}`)
+      }
+      const policy = resolveToolPolicy(ctx, exec, cwd)
+      await assertPathAllowed(policy, target, { write: false })
+      let info
+      try {
+        info = await stat(target)
+      } catch (error) {
+        throw new Error(`unable to locate image at \`${requestedPath}\`: ${error?.message ?? error}`)
+      }
+      if (!info.isFile()) throw new Error(`image path \`${requestedPath}\` is not a file`)
+      if (info.size > MAX_IMAGE_BYTES) {
+        throw new Error('unable to process image: invalid or unsupported image data')
+      }
+      const attachments = ctx.get('attachments')
+      if (attachments === undefined) {
+        throw new Error('view_image requires an attachment store in this composition')
+      }
+      let data
+      try {
+        data = await readFile(target)
+      } catch (error) {
+        throw new Error(`unable to read image at \`${requestedPath}\`: ${error?.message ?? error}`)
+      }
+      const mediaType = detectImageMediaType(data)
+      if (mediaType === undefined) {
+        throw new Error('unable to process image: invalid or unsupported image data')
+      }
+      const ref = await attachments.saveImage({
+        data,
+        mediaType,
+        name: basename(target),
+      })
+      return ref
+    },
+  })
+
+  ctx.tools.register({
+    name: 'list_agent_models',
+    description: 'List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, and any selectable service tiers. No arguments.',
+    parameters: objectSchema({}, []),
+    isConcurrencySafe: () => true,
+    output: textOutput(),
+    async execute() {
+      // Match Codex when no picker-visible multi-agent model overrides are
+      // configured for this thread/profile.
+      return 'No picker-visible model overrides are currently loaded.'
+    },
+  })
+
+  // Codex's gpt-5.5 CLI exposes a client-executed tool_search tool for
+  // deferred namespaces (message_user, multi_agent_v1, ...). With deferTools
+  // enabled the transport hides deferred tools until tool_search exposes them;
+  // this tool returns the deterministic matched deferred tool names.
+  ctx.tools.register({
+    name: 'tool_search',
+    description: '# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search` instead of `list_mcp_resources` or `list_mcp_resource_templates`.',
+    parameters: objectSchema({
+      limit: {
+        type: 'number',
+        description: 'Maximum number of tools to return. Defaults to 8.',
+      },
+      query: stringDescription('Search query for deferred tools.'),
+    }, ['query']),
+    isConcurrencySafe: () => true,
+    output: textOutput(),
+    async execute(args, exec) {
+      const query = String(args.query ?? '').trim()
+      if (query.length === 0) throw new Error('tool_search requires a non-empty query')
+      if (args.limit !== undefined) {
+        const requested = Number(args.limit)
+        if (!Number.isInteger(requested) || requested <= 0) {
+          throw new Error('limit must be greater than zero')
+        }
+      }
+      const limit = args.limit === undefined ? 8 : Number(args.limit)
+      // Agent-scoped registrations are only visible when querying the calling
+      // agent's scope; an unscoped getAll() omits the preset's tools.
+      const visibleTools = exec?.agent !== undefined ? ctx.tools.getAll(exec.agent) : ctx.tools.getAll()
+      const matched = searchDeferredTools(visibleTools, query, limit)
+      if (matched.length === 0) return 'No deferred tools matched.'
+      return `Available deferred tools: ${matched.join(', ')}`
+    },
+  })
+
+  // Codex multi_agent_v1 namespace. DSH's tool contract has no namespaces and
+  // its Chat Completions transport flattens function names, so the compat
+  // surface exposes the V1 names directly and maps them to DSH subagents.
+  // Only register when the composition actually provides subagents; otherwise
+  // leave the tools absent (rather than advertising unusable tools).
+  const multiAgentAvailable = () => subagents() !== undefined
+  if (multiAgentAvailable()) {
+    ctx.tools.register({
+      name: 'spawn_agent',
+      description: SPAWN_AGENT_DESCRIPTION,
+      parameters: objectSchema({
+        message: stringDescription('Initial plain-text task for the new agent. Use either message or items.'),
+        items: collabInputItemsSchema(),
+        fork_context: {
+          type: 'boolean',
+          description: 'True forks the current thread history into the new agent; false or omitted starts with only the initial prompt.',
+        },
+        model: stringDescription('Model override for the new agent. Omit unless an explicit override is needed.'),
+        reasoning_effort: stringDescription('Reasoning effort override for the new agent. Omit to inherit the parent effort.'),
+      }),
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(args, exec) {
+        const manager = subagents()
+        if (manager === undefined) throw new Error('spawn_agent requires the subagents service')
+        if (exec.agent === undefined) throw new Error('spawn_agent requires a calling agent')
+        const content = await collabInputContent(ctx, args, 'spawn_agent', {
+          cwd: await resolveCwd(ctx, exec),
+        })
+        if (content.length === 0) throw new Error('spawn_agent requires a non-empty message')
+        const text = content
+          .filter((part) => part.type === 'text')
+          .map((part) => part.text)
+          .join('\n')
+        const labelText = text.trim().length > 0 ? text : 'image task'
+        const provider = args.fork_context === true ? 'fork' : 'spawn'
+        const agentOptions = {}
+        if (typeof args.model === 'string' && args.model.length > 0) agentOptions.model = args.model
+        if (typeof args.reasoning_effort === 'string' && args.reasoning_effort.length > 0) {
+          agentOptions.reasoningEffort = args.reasoning_effort
+        }
+        const activation = await manager.startActivation({
+          provider,
+          label: labelText.slice(0, 80),
+          prompt: content,
+          parent: exec.agent,
+          ...(provider === 'spawn' ? { agentPreset: 'codex' } : {}),
+          signal: exec.signal,
+          delivery: 'parent',
+          maxDepth: 1,
+          ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
+        })
+        const entry = { activation, name: activation.name, parentId: String(exec.agent.session?.id ?? exec.agent.id ?? '') }
+        multiAgents.set(String(activation.childId), entry)
+        activation.result.then(
+          (value) => { entry.settled = agentStatusForResult(value) },
+          (error) => { entry.settled = { errored: String(error?.message ?? error) } },
+        )
+        return JSON.stringify({ agent_id: String(activation.childId), nickname: activation.name ?? null })
+      },
+    })
+
+    ctx.tools.register({
+      name: 'send_input',
+      description: 'Send a message to an existing agent. Use interrupt=true to redirect work immediately. You should reuse the agent by send_input if you believe your assigned task is highly dependent on the context of a previous task.',
+      parameters: objectSchema({
+        target: stringDescription('Agent id to message (from spawn_agent).'),
+        message: stringDescription('Legacy plain-text message to send to the agent. Use either message or items.'),
+        items: collabInputItemsSchema(),
+        interrupt: {
+          type: 'boolean',
+          description: 'True interrupts the current task and handles this message immediately; false or omitted queues it.',
+        },
+      }, ['target']),
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(args, exec) {
+        const manager = subagents()
+        if (manager === undefined) throw new Error('send_input requires the subagents service')
+        if (exec.agent === undefined) throw new Error('send_input requires a calling agent')
+        const content = await collabInputContent(ctx, args, 'send_input', {
+          cwd: await resolveCwd(ctx, exec),
+        })
+        if (content.length === 0) throw new Error('send_input requires a non-empty message')
+        const targetId = await manager.resolveName(exec.agent, String(args.target), exec.signal)
+        const ownedEntry = multiAgents.get(String(targetId))
+        const liveTarget = ownedEntry?.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
+        if (liveTarget !== undefined && typeof liveTarget.followup === 'function' && typeof liveTarget.steer === 'function') {
+          const message = createSubagentInputMessage(exec.agent, content)
+          if (args.interrupt === true) {
+            if (typeof manager.interrupt === 'function') {
+              try { manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent }) } catch { /* best effort */ }
+            }
+            liveTarget.steer(message)
+          } else {
+            liveTarget.followup(message)
+          }
+          return JSON.stringify({ submission_id: String(message.id) })
+        }
+        if (args.interrupt === true) manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent })
+        const messageId = await manager.sendMessage(exec.agent, targetId, content, { signal: exec.signal })
+        return JSON.stringify({ submission_id: String(messageId) })
+      },
+    })
+
+    ctx.tools.register({
+      name: 'wait_agent',
+      description: "Wait for agents to reach a final status. Completed statuses may include the agent's final message. Returns empty status when timed out. Once the agent reaches a final status, a notification message will be received containing the same completed status.",
+      parameters: objectSchema({
+        targets: {
+          type: 'array',
+          description: 'Agent ids to wait on. Pass multiple ids to wait for whichever finishes first.',
+          items: { type: 'string' },
+        },
+        timeout_ms: {
+          type: 'number',
+          description: 'Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000. Prefer longer waits (minutes) to avoid busy polling.',
+        },
+      }, ['targets']),
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(args, exec) {
+        const manager = subagents()
+        if (manager === undefined) throw new Error('wait_agent requires the subagents service')
+        if (exec.agent === undefined) throw new Error('wait_agent requires a calling agent')
+        const ids = Array.isArray(args.targets) ? args.targets.map(String) : []
+        if (ids.length === 0) throw new Error('wait_agent requires at least one target')
+        if (args.timeout_ms !== undefined) {
+          const requested = Number(args.timeout_ms)
+          if (!Number.isFinite(requested) || requested <= 0) {
+            throw new Error('timeout_ms must be greater than zero')
+          }
+        }
+        const timeoutMs = Math.min(3_600_000, Math.max(10_000, args.timeout_ms === undefined ? 30_000 : Number(args.timeout_ms)))
+        const statusOf = (id) => {
+          const entry = multiAgents.get(id)
+          if (entry !== undefined) {
+            const settled = activationResult(entry)
+            if (settled !== undefined) return settled
+            if (entry.handle !== undefined) {
+              const child = entry.handle.agent ?? ctx.get('agents')?.get?.(entry.handle.agent?.id)
+              if (child?.status === 'running') return 'running'
+              return { completed: finalAssistantText(child) }
+            }
+            const child = ctx.get('agents')?.get?.(entry.activation.childId)
+            return child?.status === 'running' ? 'running' : 'pending_init'
+          }
+          const agent = ctx.get('agents')?.get?.(id)
+          if (agent === undefined) return 'not_found'
+          if (agent.status === 'running') return 'running'
+          return { completed: finalAssistantText(agent) }
+        }
+        // Codex treats Completed/Errored/Shutdown/NotFound as final statuses;
+        // a wait returns as soon as any target is final (or immediately when
+        // one already is) and collects every target that is final then.
+        const isFinal = (status) => status === 'not_found'
+          || (typeof status === 'object' && status !== null)
+          || status === 'shutdown'
+        const initial = ids.map((id) => ({ id, status: statusOf(id) }))
+        let finalStatuses = initial.filter((entry) => isFinal(entry.status))
+        if (finalStatuses.length === 0) {
+          const deadline = Date.now() + timeoutMs
+          while (Date.now() < deadline && finalStatuses.length === 0 && !exec.signal?.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 25))
+            finalStatuses = ids
+              .map((id) => ({ id, status: statusOf(id) }))
+              .filter((entry) => isFinal(entry.status))
+          }
+        }
+        const statuses = {}
+        for (const entry of finalStatuses) statuses[entry.id] = entry.status
+        return JSON.stringify({ status: statuses, timed_out: finalStatuses.length === 0 })
+      },
+    })
+
+    ctx.tools.register({
+      name: 'close_agent',
+      description: "Close an agent and any open descendants when they are no longer needed, and return the target agent's previous status before shutdown was requested. Completed agents remain open and count toward the concurrency limit until closed. Don't keep agents open for too long if they are not needed anymore.",
+      parameters: objectSchema({
+        target: stringDescription('Agent id to close (from spawn_agent).'),
+      }, ['target']),
+      output: textOutput(),
+      async execute(args, exec) {
+        const manager = subagents()
+        if (manager === undefined) throw new Error('close_agent requires the subagents service')
+        if (exec.agent === undefined) throw new Error('close_agent requires a calling agent')
+        const requested = String(args.target)
+        let targetId
+        if (multiAgents.has(requested) || ctx.get('agents')?.get?.(requested) !== undefined) targetId = requested
+        else targetId = await manager.resolveName(exec.agent, requested, exec.signal)
+        const entry = multiAgents.get(String(targetId))
+        const child = entry?.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
+        let previous
+        if (entry !== undefined) {
+          const settled = activationResult(entry)
+          previous = settled ?? (child?.status === 'running' ? 'running' : { completed: finalAssistantText(child) })
+        } else if (child !== undefined) {
+          previous = child.status === 'running' ? 'running' : { completed: finalAssistantText(child) }
+        } else {
+          previous = 'not_found'
+        }
+        const targets = []
+        const visit = (id) => {
+          if (targets.includes(id)) return
+          targets.push(id)
+          for (const [candidateId, candidate] of multiAgents) {
+            if (candidate.parentId === id) visit(candidateId)
+          }
+        }
+        visit(String(targetId))
+        for (const id of targets.reverse()) {
+          const owned = multiAgents.get(id)
+          if (owned === undefined) continue
+          if (owned.handle !== undefined) await owned.handle.dispose()
+          else await owned.activation.dispose()
+          multiAgents.delete(id)
+        }
+        if (entry === undefined && child !== undefined) {
+          manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent })
+        }
+        return JSON.stringify({ previous_status: previous })
+      },
+    })
+
+    ctx.tools.register({
+      name: 'resume_agent',
+      description: 'Resume a previously closed agent by id so it can receive send_input and wait_agent calls.',
+      parameters: objectSchema({
+        id: stringDescription('Agent id to resume.'),
+      }, ['id']),
+      output: textOutput(),
+      async execute(args, exec) {
+        const manager = subagents()
+        if (manager === undefined) throw new Error('resume_agent requires the subagents service')
+        if (exec.agent === undefined) throw new Error('resume_agent requires a calling agent')
+        const id = String(args.id ?? '')
+        if (id.length === 0) throw new Error('resume_agent requires an id')
+        const live = ctx.get('agents')?.get?.(id)
+        if (live !== undefined) {
+          return JSON.stringify({
+            status: live.status === 'running' ? 'running' : { completed: finalAssistantText(live) },
+          })
+        }
+        const agents = ctx.get('agents')
+        const query = ctx.get('sessionQuery')
+        if (agents?.resume !== undefined && query?.readSession !== undefined) {
+          const snapshot = await query.readSession(id)
+          const descriptor = foldContinuableDescriptor(snapshot?.events)
+          if (descriptor === undefined) {
+            throw new Error(`subagent "${id}" has no supported continuation state and cannot be resumed; choose a different target`)
+          }
+          const header = snapshot?.session?.header ?? {}
+          if (!(await isInCallerTree(ctx, exec.agent, header))) {
+            throw new Error(`agent "${id}" is not a member of this subagent tree`)
+          }
+          const agentPreset = presetFromSnapshot(snapshot)
+          const handle = await agents.resume({
+            resumeSessionId: id,
+            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+            setup: async (childCtx) => {
+              const presets = childCtx?.get?.('agentPresets')
+              if (agentPreset !== undefined) {
+                if (presets?.mount === undefined) throw new Error('resuming a preset child requires the agent-presets service')
+                await presets.mount(childCtx, agentPreset)
+              } else if (presets?.composeFrom !== undefined && exec.agent?.ctx !== undefined) {
+                presets.composeFrom(childCtx, exec.agent.ctx)
+              }
+              childCtx?.systemPrompt?.context?.({
+                name: 'subagent:delegation',
+                order: childCtx.systemPrompt.getContextOrder?.('SUBAGENT_DELEGATION'),
+                text: SUBAGENT_DELEGATION_CONTEXT,
+              })
+              if (descriptor.toolFilter !== undefined && childCtx?.tools?.restrict !== undefined) {
+                childCtx.tools.restrict(descriptor.toolFilter)
+              }
+            },
+          })
+          multiAgents.set(id, {
+            handle,
+            name: String(header.parentSession ?? id),
+            parentId: header.parentSession === undefined ? undefined : String(header.parentSession),
+            settled: undefined,
+          })
+          const restored = handle.agent
+          return JSON.stringify({
+            status: restored?.status === 'running' ? 'running' : { completed: finalAssistantText(restored) },
+          })
+        }
+        // Fallback for compositions without public agents.resume/sessionQuery.
+        await manager.sendMessage(exec.agent, id, [], { signal: exec.signal })
+        const restored = await waitForLiveAgent(ctx, id, 5000)
+        return JSON.stringify({ status: restored ?? 'pending_init' })
+      },
+    })
+  }
+
+  const modeOf = (agent) => {
+    try {
+      return typeof config.modeOf === 'function' ? config.modeOf(agent) : 'default'
+    } catch {
+      return 'default'
+    }
+  }
+
+  ctx.tools.register({
+    name: 'request_user_input',
+    description: 'Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode.',
+    parameters: objectSchema({
+      questions: {
+        type: 'array',
+        description: 'Questions to show the user. Prefer 1 and do not exceed 3',
+        items: objectSchema({
+          id: stringDescription('Stable identifier for mapping answers (snake_case).'),
+          header: stringDescription('Short header label shown in the UI (12 or fewer chars).'),
+          question: stringDescription('Single-sentence prompt shown to the user.'),
+          options: {
+            type: 'array',
+            description: 'Provide 2-3 mutually exclusive choices. Put the recommended option first and suffix its label with "(Recommended)". Do not include an "Other" option in this list; the client will add a free-form "Other" option automatically.',
+            items: objectSchema({
+              label: stringDescription('User-facing label (1-5 words).'),
+              description: stringDescription('One short sentence explaining impact/tradeoff if selected.'),
+            }, ['label', 'description']),
+          },
+        }, ['id', 'header', 'question', 'options']),
+      },
+    }, ['questions']),
+    output: textOutput(),
+    async execute(args, exec) {
+      // Codex's `request_user_input_available_modes` is [Plan] by default
+      // (`default_mode_request_user_input` is off), and the handler rejects
+      // calls outside the available modes with this message.
+      if (modeOf(exec?.agent) !== 'plan') {
+        throw new Error('request_user_input is unavailable in Default mode')
+      }
+      const header = exec?.agent?.session?.header
+      if (header?.origin === 'subagent'
+        || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)) {
+        throw new Error('request_user_input can only be used by the root thread')
+      }
+      const userQuestions = ctx.get('userQuestions')
+      if (userQuestions === undefined) {
+        throw new Error('request_user_input requires the userQuestions service in this composition')
+      }
+      const rawQuestions = Array.isArray(args.questions) ? args.questions : []
+      for (const question of rawQuestions) {
+        if (!Array.isArray(question?.options) || question.options.length === 0) {
+          throw new Error('request_user_input requires non-empty options for every question')
+        }
+      }
+      const questions = rawQuestions.map((question) => ({
+        id: question.id,
+        question: question.question,
+        header: question.header,
+        options: question.options,
+      }))
+      let result
+      try {
+        result = await userQuestions.ask({
+          questions,
+          ...(exec.agent !== undefined ? { agent: exec.agent } : {}),
+          ...(exec.callId !== undefined ? { wait: { callId: exec.callId } } : {}),
+          signal: exec.signal,
+        })
+      } catch (error) {
+        if (error?.code === 'ASK_ABORTED' || error?.name === 'AbortError' || exec.signal?.aborted) {
+          throw new Error('request_user_input was cancelled before receiving a response')
+        }
+        if (error?.code === 'DELEGATED_CALLER' || error?.code === 'CALLER_NOT_LIVE') {
+          throw new Error('request_user_input can only be used by the root thread')
+        }
+        throw error
+      }
+      return JSON.stringify(mapAskAnswers(result))
+    },
+  })
+
+  // Codex's `goals` deferred namespace (get_goal/create_goal/update_goal).
+  // The tools are registered only when DSH's goal service is mounted. Their
+  // descriptions and parameter schemas come from the official Codex CLI
+  // tool_search golden (`assets/gpt-5.5/goals_tools.json`), and results use
+  // Codex's camelCase GoalToolResponse shape.
+  const goalsService = () => ctx.get('goals')
+  if (goalsService() !== undefined) {
+    const goalsAssets = JSON.parse(readFileSync(
+      fileURLToPath(new URL('../assets/gpt-5.5/goals_tools.json', import.meta.url)),
+      'utf8',
+    ))
+    const toCodexStatus = (phase) => phase
+    const codexGoal = (view, threadId, tokensUsed = 0, agent = undefined) => {
+      if (view === undefined) return null
+      const tokenBudget = getGoalTokenBudget(agent, view.id)
+      const createdAt = Math.floor((view.createdAt ?? Date.now()) / 1000)
+      const updatedAt = Math.floor((view.updatedAt ?? Date.now()) / 1000)
+      const status = isGoalBudgetLimited(agent, view.id) && view.phase !== 'complete'
+        ? 'budgetLimited'
+        : toCodexStatus(view.phase)
+      const goal = {
+        threadId,
+        objective: view.objective,
+        status,
+        ...(tokenBudget !== undefined ? { tokenBudget } : {}),
+        tokensUsed,
+        timeUsedSeconds: goalTimeUsedSeconds(agent, view),
+        createdAt,
+        updatedAt,
+      }
+      return goal
+    }
+    const goalResponse = (view, threadId, reportMode = 'omit', tokensUsed = 0, agent = undefined) => {
+      const goal = codexGoal(view, threadId, tokensUsed, agent)
+      const remainingTokens = goal !== null && goal.tokenBudget !== undefined
+        ? Math.max(0, goal.tokenBudget - goal.tokensUsed)
+        : null
+      let completionBudgetReport = null
+      if (reportMode === 'include' && goal !== null && goal.status === 'complete'
+        && (goal.tokenBudget !== undefined || goal.timeUsedSeconds > 0)) {
+        completionBudgetReport = 'Goal achieved. Report final usage from this tool result\'s structured goal fields. If `goal.tokenBudget` is present, include token usage from `goal.tokensUsed` and `goal.tokenBudget`. If `goal.timeUsedSeconds` is greater than 0, summarize elapsed time in a concise, human-friendly form appropriate to the response language.'
+      }
+      return JSON.stringify({ goal, remainingTokens, completionBudgetReport })
+    }
+    const goalThreadId = (agent) => String(agent?.session?.id ?? agent?.id ?? '')
+    const requireGoalAgent = (exec) => {
+      const goals = goalsService()
+      if (goals === undefined) throw new Error('goal tools require the goals service in this composition')
+      const agent = exec?.agent
+      if (agent === undefined) throw new Error('goal tools require a calling agent')
+      return { goals, agent }
+    }
+
+    ctx.tools.register({
+      name: 'get_goal',
+      description: goalsAssets.get_goal.description,
+      parameters: goalsAssets.get_goal.parameters,
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(_args, exec) {
+        const { goals, agent } = requireGoalAgent(exec)
+        const view = goals.get(agent)
+        return goalResponse(view, goalThreadId(agent), 'omit', await goalTokensUsedIncludingPersisted(agent, ctx), agent)
+      },
+    })
+
+    ctx.tools.register({
+      name: 'create_goal',
+      description: goalsAssets.create_goal.description,
+      parameters: goalsAssets.create_goal.parameters,
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(args, exec) {
+        const { goals, agent } = requireGoalAgent(exec)
+        const objective = String(args.objective ?? '').trim()
+        if (objective.length === 0) throw new Error('goal objective must not be empty')
+        if ([...objective].length > 4000) throw new Error('goal objective must be at most 4000 characters')
+        if (args.token_budget !== undefined && (!Number.isInteger(args.token_budget) || args.token_budget <= 0)) {
+          throw new Error('goal budgets must be positive when provided')
+        }
+        let view
+        try {
+          view = goals.create(agent, { objective })
+        } catch (error) {
+          if (error?.code === 'GOAL_ALREADY_EXISTS') {
+            throw new Error('cannot create a new goal because this thread has an unfinished goal; complete the existing goal first')
+          }
+          throw error
+        }
+        if (args.token_budget !== undefined) setGoalTokenBudget(agent, view.id, args.token_budget)
+        return goalResponse(view, goalThreadId(agent), 'omit', 0, agent)
+      },
+    })
+
+    ctx.tools.register({
+      name: 'update_goal',
+      description: goalsAssets.update_goal.description,
+      parameters: goalsAssets.update_goal.parameters,
+      isConcurrencySafe: () => false,
+      output: textOutput(),
+      async execute(args, exec) {
+        const { goals, agent } = requireGoalAgent(exec)
+        const status = String(args.status ?? '')
+        if (!['complete', 'blocked', 'paused'].includes(status)) {
+          throw new Error('update_goal can only mark the existing goal complete, blocked, or paused at the user\'s explicit request; resume, budget-limited, and usage-limited status changes are controlled by the user or system')
+        }
+        const current = goals.get(agent)
+        if (current === undefined) throw new Error('cannot update goal because this thread has no goal')
+        const ref = (view) => ({ id: view.id, revision: view.revision })
+        let view = current
+        if (current.phase !== status) {
+          // Codex's update_thread_goal can move between paused/blocked directly;
+          // DSH's transitions only accept active as the source for pause/block.
+          // Resume first in those cross-phase cases so the durable phase matches.
+          if (status === 'paused') {
+            if (current.phase === 'blocked') view = goals.resume(agent, ref(current))
+            view = goals.pause(agent, ref(view))
+          } else if (status === 'blocked') {
+            if (current.phase === 'paused') view = goals.resume(agent, ref(current))
+            view = goals.block(agent, ref(view), {
+              code: 'model-reported',
+              message: 'blocked by update_goal',
+            })
+          } else if (status === 'complete') {
+            view = goals.complete(agent, ref(current))
+          }
+        }
+        const response = goalResponse(
+          view,
+          goalThreadId(agent),
+          status === 'complete' ? 'include' : 'omit',
+          await goalTokensUsedIncludingPersisted(agent, ctx),
+          agent,
+        )
+        return response
+      },
+    })
+  }
+
+  // Codex's gpt-5.5 profile exposes a provider-hosted `web_search` tool.
+  // The Chat Completions transport cannot carry a hosted tool, so the
+  // compat surface exposes a single-query function backed by DSH's web seam.
+  const existingWebSearch = ctx.tools.getAll().some((tool) => tool.name === 'web_search')
+  if (!existingWebSearch && ctx.get('web') !== undefined) {
+    ctx.tools.register({
+      name: 'web_search',
+      description: 'Search the web for current information. Provide a single query string.',
+      parameters: objectSchema({
+        query: stringDescription('The search query.'),
+      }, ['query']),
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(args, exec) {
+        const web = ctx.get('web')
+        if (web === undefined) throw new Error('web_search requires the web service')
+        const query = String(args.query ?? '').trim()
+        if (!query) throw new Error('query must be a non-empty string')
+        const result = await web.search({ query, maxResults: 8 }, exec.signal)
+        const lines = []
+        if (typeof result?.content === 'string' && result.content.length > 0) {
+          lines.push(result.content)
+        }
+        for (const source of result?.sources ?? []) {
+          lines.push(`${source.title ?? source.url}\n${source.url}${source.summary ? `\n${source.summary}` : source.snippet ? `\n${source.snippet}` : ''}`)
+        }
+        return lines.join('\n\n')
+      },
+    })
+  }
+
+  return () => execSessions.dispose()
+}

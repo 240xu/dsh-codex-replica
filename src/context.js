@@ -1,0 +1,669 @@
+// Codex-style world-state context injection.
+//
+// Codex injects a user-role contextual message containing AGENTS.md
+// instructions and an <environment_context> snapshot before the first real
+// user message. DSH's standard context plugins use different formats and
+// timing, so the Codex preset leaves those unmounted and this plugin owns the
+// model-visible context instead.
+
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { basename, dirname, join, relative } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { collaborationModeMessage, resolveMode, reviewRequestMessage } from './modes.js'
+import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
+import { environmentPermissionParts, resolvePolicy } from './policy.js'
+
+const PROJECT_DOC_MAX_BYTES = 32_768
+const PROJECT_DOC_SEPARATOR = '\n\n--- project-doc ---\n\n'
+
+function xmlEscape(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+}
+
+function deepFreeze(value) {
+  if (value === null || typeof value !== 'object') return value
+  for (const key of Reflect.ownKeys(value)) deepFreeze(value[key])
+  return Object.freeze(value)
+}
+
+function localDate() {
+  const now = new Date()
+  const year = now.getFullYear()
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+function localTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Etc/UTC'
+  } catch {
+    return 'Etc/UTC'
+  }
+}
+
+function findProjectRoot(cwd) {
+  let current = cwd
+  while (true) {
+    if (existsSync(join(current, '.git'))) return current
+    const parent = dirname(current)
+    if (parent === current) return cwd
+    current = parent
+  }
+}
+
+function isFile(path) {
+  try {
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
+function readAgentsChain(cwd) {
+  const root = findProjectRoot(cwd)
+  const directories = []
+  let current = cwd
+  while (true) {
+    directories.push(current)
+    if (current === root) break
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  directories.reverse()
+  const chain = []
+  for (const directory of directories) {
+    const override = join(directory, 'AGENTS.override.md')
+    const standard = join(directory, 'AGENTS.md')
+    if (isFile(override)) chain.push(override)
+    else if (isFile(standard)) chain.push(standard)
+  }
+  return chain
+}
+
+export function buildAgentsInstructions(cwd) {
+  const files = readAgentsChain(cwd)
+  if (files.length === 0) return undefined
+  let remaining = PROJECT_DOC_MAX_BYTES
+  const pieces = []
+  const utf8Prefix = (bytes) => {
+    let end = bytes.length
+    if (end === 0) return bytes
+    let index = end - 1
+    while (index >= 0 && (bytes[index] & 0xc0) === 0x80 && end - index <= 4) index -= 1
+    if (index < 0) return bytes
+    const lead = bytes[index]
+    const expected = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1
+    if (end - index < expected) end = index
+    return bytes.subarray(0, end)
+  }
+  for (const file of files) {
+    if (remaining <= 0) break
+    try {
+      const buffer = readFileSync(file)
+      if (buffer.length === 0) continue
+      if (buffer.toString('utf8').trim().length === 0) continue
+      const piece = utf8Prefix(buffer.subarray(0, Math.min(buffer.length, remaining))).toString('utf8')
+      if (piece.length === 0) continue
+      pieces.push(piece)
+      remaining -= Buffer.byteLength(piece, 'utf8')
+      if (remaining <= 0) break
+    } catch {
+      // Discovery/read errors are best-effort; a missing file contributes nothing.
+    }
+  }
+  if (pieces.length === 0) return undefined
+  return `# AGENTS.md instructions for ${cwd}\n\n<INSTRUCTIONS>\n${pieces.join(PROJECT_DOC_SEPARATOR)}\n</INSTRUCTIONS>`
+}
+
+export function environmentContextParts(cwd, policy) {
+  const shell = basename(process.env.SHELL || 'bash')
+  const filesystem = `<filesystem><workspace_roots><root>${xmlEscape(cwd)}</root></workspace_roots>`
+    + `${environmentPermissionParts(policy)}</filesystem>`
+  return {
+    cwd: xmlEscape(cwd),
+    shell: xmlEscape(shell),
+    current_date: localDate(),
+    timezone: xmlEscape(localTimeZone()),
+    filesystem,
+  }
+}
+
+export function buildEnvironmentContext(cwd, parts = environmentContextParts(cwd)) {
+  return [
+    '<environment_context>',
+    `  <cwd>${parts.cwd}</cwd>`,
+    `  <shell>${parts.shell}</shell>`,
+    `  <current_date>${parts.current_date}</current_date>`,
+    `  <timezone>${parts.timezone}</timezone>`,
+    `  ${parts.filesystem}`,
+    '</environment_context>',
+  ].join('\n')
+}
+
+/**
+ * Codex world-state environment diffs render only fields that changed.
+ * Returns undefined when the environment is unchanged.
+ */
+export function buildEnvironmentContextDiff(cwd, previous, current = environmentContextParts(cwd)) {
+  if (previous === undefined) return buildEnvironmentContext(cwd, current)
+  const environmentChanged = previous.cwd !== current.cwd || previous.shell !== current.shell
+  const turnContextChanged = previous.current_date !== current.current_date
+    || previous.timezone !== current.timezone
+    || previous.filesystem !== current.filesystem
+  if (!environmentChanged && !turnContextChanged) return undefined
+  const fields = []
+  if (environmentChanged) {
+    fields.push(`  <cwd>${current.cwd}</cwd>`)
+    fields.push(`  <shell>${current.shell}</shell>`)
+  }
+  // Codex's environment diff always renders the turn-context fields that
+  // remain current whenever a world-state fragment is emitted.
+  fields.push(`  <current_date>${current.current_date}</current_date>`)
+  fields.push(`  <timezone>${current.timezone}</timezone>`)
+  fields.push(`  ${current.filesystem}`)
+  return ['<environment_context>', ...fields, '</environment_context>'].join('\n')
+}
+
+const AGENTS_REPLACEMENT_NOTICE =
+  'These AGENTS.md instructions replace all previously provided AGENTS.md instructions.'
+const AGENTS_REMOVAL_NOTICE = 'The previously provided AGENTS.md instructions no longer apply.'
+
+function agentsInnerText(agentsText) {
+  if (agentsText === undefined) return undefined
+  const start = agentsText.indexOf('<INSTRUCTIONS>\n')
+  const end = agentsText.lastIndexOf('\n</INSTRUCTIONS>')
+  if (start === -1 || end === -1) return agentsText
+  return agentsText.slice(start + '<INSTRUCTIONS>\n'.length, end)
+}
+
+export function buildAgentsUpdate(previousAgents, nextAgents, cwd) {
+  if (previousAgents === nextAgents) return undefined
+  if (nextAgents === undefined) {
+    return `# AGENTS.md instructions\n\n<INSTRUCTIONS>\n${AGENTS_REMOVAL_NOTICE}\n</INSTRUCTIONS>`
+  }
+  if (previousAgents === undefined) return nextAgents
+  const inner = agentsInnerText(nextAgents)
+  const header = typeof cwd === 'string' && cwd.length > 0
+    ? `# AGENTS.md instructions for ${cwd}`
+    : '# AGENTS.md instructions'
+  return `${header}\n\n<INSTRUCTIONS>\n${AGENTS_REPLACEMENT_NOTICE}\n\n${inner}\n</INSTRUCTIONS>`
+}
+
+function makeCodexContextMessage(cwd, policy) {
+  const content = []
+  const agents = buildAgentsInstructions(cwd)
+  if (agents !== undefined) content.push({ type: 'text', text: agents })
+  content.push({ type: 'text', text: buildEnvironmentContext(cwd, environmentContextParts(cwd, policy)) })
+  return deepFreeze({
+    id: randomUUID(),
+    role: 'user',
+    content,
+    source: { kind: 'codex-context', form: 'instructions' },
+  })
+}
+
+function contextSnapshot(cwd, policy) {
+  return {
+    cwd,
+    agents: buildAgentsInstructions(cwd),
+    environment: environmentContextParts(cwd, policy),
+  }
+}
+
+function contextFingerprint(cwd, policy) {
+  return JSON.stringify(contextSnapshot(cwd, policy))
+}
+
+function makeWorldStateMessage(parts) {
+  const texts = Array.isArray(parts) ? parts : [parts]
+  return deepFreeze({
+    id: randomUUID(),
+    role: 'user',
+    content: texts.map((text) => ({ type: 'text', text })),
+    source: { kind: 'codex-context', form: 'instructions' },
+  })
+}
+
+function sessionHasCodexContext(agent) {
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    for (let index = events.length - 1; index >= 0; index--) {
+      const event = events[index]
+      if (event?.type !== 'user/message') continue
+      if (event.data?.source?.kind === 'codex-context') return true
+    }
+  } catch {
+    // History inspection is best-effort; the in-memory set still prevents
+    // duplicate injection within one process lifetime.
+  }
+  return false
+}
+
+// Codex re-injects the canonical initial context after compaction because the
+// compaction shadowed it. Detect a checkpoint newer than the last Codex
+// context in the durable session log.
+function sessionNeedsPostCompactionContext(agent) {
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    let lastContext = -1
+    let lastCheckpoint = -1
+    for (let index = 0; index < events.length; index++) {
+      const event = events[index]
+      if (event?.type !== 'user/message') continue
+      const kind = event.data?.source?.kind
+      if (kind === 'codex-context') lastContext = index
+      if (kind === 'compact-checkpoint') lastCheckpoint = index
+    }
+    return lastCheckpoint > lastContext
+  } catch {
+    return false
+  }
+}
+
+// Human input, Codex's own context, and DSH's multi-agent relay/settlement
+// messages (the transport for Codex multi_agent_v1 input/results). Other DSH
+// host injections (repeat reminders, runtime context, etc.) are dropped.
+const ALLOWED_MESSAGE_SOURCES = new Set([
+  undefined,
+  'user',
+  'codex-context',
+  'agent-message',
+  'subagent-settled',
+  'compact-checkpoint',
+  'codex-mode',
+  'codex-review',
+  'codex-hook',
+  'codex-goal-budget',
+  'codex-goal-objective',
+  'codex-hook-prompt',
+  'goal',
+  'tool-goal',
+])
+
+const GOAL_CONTINUATION_PATH = fileURLToPath(
+  new URL('../assets/gpt-5.5/goals/continuation.md', import.meta.url),
+)
+let goalContinuationTemplate
+
+function goalContinuationBody(tokensUsed, tokenBudget) {
+  if (goalContinuationTemplate === undefined) {
+    goalContinuationTemplate = readFileSync(GOAL_CONTINUATION_PATH, 'utf8')
+  }
+  const used = String(tokensUsed)
+  const budget = tokenBudget === undefined ? 'none' : String(tokenBudget)
+  const remaining = tokenBudget === undefined ? 'unbounded' : String(Math.max(0, tokenBudget - tokensUsed))
+  // Port of Codex's without_update_plan_instructions for the goal
+  // continuation template: update_plan is disabled in the gpt-5.5 profile.
+  const lines = goalContinuationTemplate
+    .replaceAll('{{ tokens_used }}', () => used)
+    .replaceAll('{{ token_budget }}', () => budget)
+    .replaceAll('{{ remaining_tokens }}', () => remaining)
+    .split(/(?<=\n)/)
+  const out = []
+  let index = 0
+  while (index < lines.length) {
+    const line = lines[index].trimEnd()
+    if (line === 'Progress visibility:' && lines[index + 1]?.startsWith('If update_plan is available')) {
+      index += 2
+      if (lines[index] !== undefined && lines[index].trim() === '') index += 1
+      continue
+    }
+    out.push(lines[index])
+    index += 1
+  }
+  return out.join('')
+}
+
+function goalContinuationText(tokensUsed, tokenBudget) {
+  return `<codex_internal_context source="goal">\n${goalContinuationBody(tokensUsed, tokenBudget)}\n</codex_internal_context>`
+}
+
+const GOAL_BUDGET_LIMIT_PATH = fileURLToPath(
+  new URL('../assets/gpt-5.5/goals/budget_limit.md', import.meta.url),
+)
+let goalBudgetLimitTemplate
+const GOAL_OBJECTIVE_UPDATED_PATH = fileURLToPath(
+  new URL('../assets/gpt-5.5/goals/objective_updated.md', import.meta.url),
+)
+let goalObjectiveUpdatedTemplate
+
+function goalBudgetLimitText(objective, timeUsedSeconds, tokensUsed, tokenBudget) {
+  if (goalBudgetLimitTemplate === undefined) {
+    goalBudgetLimitTemplate = readFileSync(GOAL_BUDGET_LIMIT_PATH, 'utf8')
+  }
+  const escaped = String(objective)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+  const body = goalBudgetLimitTemplate
+    .replaceAll('{{ objective }}', () => escaped)
+    .replaceAll('{{ time_used_seconds }}', () => String(timeUsedSeconds))
+    .replaceAll('{{ tokens_used }}', () => String(tokensUsed))
+    .replaceAll('{{ token_budget }}', () => String(tokenBudget))
+  return `<codex_internal_context source="goal">\n${body}\n</codex_internal_context>`
+}
+
+function goalObjectiveUpdatedText(objective, tokensUsed, tokenBudget) {
+  if (goalObjectiveUpdatedTemplate === undefined) {
+    goalObjectiveUpdatedTemplate = readFileSync(GOAL_OBJECTIVE_UPDATED_PATH, 'utf8')
+  }
+  const escaped = String(objective)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+  const budget = tokenBudget === undefined ? 'none' : String(tokenBudget)
+  const remaining = tokenBudget === undefined ? 'unknown' : String(Math.max(0, tokenBudget - tokensUsed))
+  const body = goalObjectiveUpdatedTemplate
+    .replaceAll('{{ objective }}', () => escaped)
+    .replaceAll('{{ tokens_used }}', () => String(tokensUsed))
+    .replaceAll('{{ token_budget }}', () => budget)
+    .replaceAll('{{ remaining_tokens }}', () => remaining)
+  return `<codex_internal_context source="goal">\n${body}\n</codex_internal_context>`
+}
+
+
+/**
+ * Register the Codex context pre-step listener.
+ * @param {any} ctx plugin context
+ * @param {{startInjected?: Set<string>}} [state]
+ */
+export function registerContext(ctx, state = {
+  startInjected: new Set(),
+  modes: new Map(),
+  lastModes: new Map(),
+  fingerprints: new Map(),
+  snapshots: new Map(),
+  goalObjectives: new Map(),
+}, options = {}) {
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject') return decision
+
+    // Drop DSH-internal injections (repeat-tool-reminder, etc.) so only real
+    // user messages and Codex's own durable context reach the model.
+    let messages = decision.messages.filter((message) => {
+      const kind = message?.source?.kind
+      return ALLOWED_MESSAGE_SOURCES.has(kind)
+    })
+
+    // Some DSH adapters (notably the SDK JSON-RPC server) only dispatch
+    // first-party command identities and pass custom `/codex-*` lines through
+    // as prompts. Recognize them here so the replica behaves the same on every
+    // surface, and keep them out of the model-visible history.
+    const agentKey = String(payload.agent.id)
+    messages = messages.flatMap((message) => {
+      const isUser = message?.role === 'user'
+        && (message?.source?.kind === 'user' || message?.source?.kind === undefined)
+      if (!isUser) return [message]
+      const raw = message.content
+        ?.filter((part) => part?.type === 'text')
+        .map((part) => part.text)
+        .join('')
+        .trim() ?? ''
+      if (raw === '/codex-plan') {
+        state.modes?.set(agentKey, 'plan')
+        return []
+      }
+      if (raw === '/codex-default') {
+        state.modes?.set(agentKey, 'default')
+        return []
+      }
+      const review = /^\/codex-review(?:\s+([\s\S]*))?$/.exec(raw)
+      if (review !== null) {
+        const request = reviewRequestMessage(review[1] ?? '')
+        return [deepFreeze({ ...request, id: randomUUID() })]
+      }
+      return [message]
+    })
+
+    // DSH's goal-round-driver queues a `<goal_round>` prompt for each
+    // automatic continuation. Codex instead emits a user-role internal
+    // context fragment (`<codex_internal_context source="goal">`) carrying the
+    // continuation template with the goal's token accounting.
+    messages = await Promise.all(messages.map(async (message) => {
+      if (message?.role !== 'user' || message?.source?.kind !== 'goal') return message
+      let current
+      try {
+        current = ctx.get?.('goals')?.get?.(payload.agent)
+      } catch {
+        current = undefined
+      }
+      const tokensUsed = await goalTokensUsedIncludingPersisted(payload.agent, ctx, payload.signal)
+      const tokenBudget = getGoalTokenBudget(payload.agent, current?.id)
+      const overBudget = current !== undefined
+        && (isGoalBudgetLimited(payload.agent, current.id)
+          || (tokenBudget !== undefined && tokensUsed >= tokenBudget && current.phase === 'active'))
+      let text
+      if (overBudget) {
+        // Codex marks the goal budget_limited, injects the budget_limit
+        // steering fragment, and stops automatic continuation. DSH has no
+        // budget_limited phase, so the goal is paused to disarm the round
+        // driver while the goal tool responses report status "budgetLimited".
+        text = goalBudgetLimitText(
+          current.objective,
+          goalTimeUsedSeconds(payload.agent, current),
+          tokensUsed,
+          tokenBudget,
+        )
+        markGoalBudgetLimited(payload.agent, current.id)
+      } else {
+        text = goalContinuationText(tokensUsed, tokenBudget)
+      }
+      return deepFreeze({
+        ...message,
+        content: [{ type: 'text', text }],
+      })
+    }))
+
+    const hasContext = [...payload.messages, ...messages]
+      .some((message) => message?.source?.kind === 'codex-context')
+    const hasUserMessage = messages.some(
+      (message) => message?.role === 'user'
+        && ALLOWED_MESSAGE_SOURCES.has(message?.source?.kind)
+        && message?.source?.kind !== 'codex-context',
+    )
+    if (!hasContext && sessionNeedsPostCompactionContext(payload.agent)) {
+      // Codex rebuilds the initial context after compaction: the shadowed
+      // environment/AGENTS context is re-inserted before the checkpoint.
+      let cwd
+      try {
+        cwd = await ctx.workingDirectory.ensure(payload.agent, payload.signal)
+      } catch {
+        cwd = process.cwd()
+      }
+      const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
+      messages = [makeCodexContextMessage(cwd, policy), ...messages]
+      state.fingerprints?.set(agentKey, contextFingerprint(cwd, policy))
+      state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
+      state.startInjected.add(agentKey)
+    } else if (!hasContext && !state.startInjected.has(agentKey) && hasUserMessage) {
+      let cwd
+      try {
+        cwd = await ctx.workingDirectory.ensure(payload.agent, payload.signal)
+      } catch {
+        cwd = process.cwd()
+      }
+      const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
+      const fingerprint = contextFingerprint(cwd, policy)
+      if (sessionHasCodexContext(payload.agent)) {
+        // Resumed session already carries Codex context; remember its current
+        // fingerprint without duplicating the initial message.
+        state.fingerprints?.set(agentKey, fingerprint)
+        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
+      } else {
+        messages = [makeCodexContextMessage(cwd, policy), ...messages]
+        state.fingerprints?.set(agentKey, fingerprint)
+        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
+      }
+      state.startInjected.add(agentKey)
+    } else if (hasUserMessage) {
+      // Codex emits world-state updates when AGENTS.md or the environment
+      // changes: a replacement/removal notice for AGENTS.md and a diff
+      // environment_context fragment with only the changed fields.
+      let cwd
+      try {
+        cwd = await ctx.workingDirectory.ensure(payload.agent, payload.signal)
+      } catch {
+        cwd = process.cwd()
+      }
+      const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
+      const fingerprint = contextFingerprint(cwd, policy)
+      const previousFingerprint = state.fingerprints?.get(agentKey)
+      const previous = state.snapshots?.get(agentKey)
+      if (previousFingerprint !== undefined && previousFingerprint !== fingerprint) {
+        const current = contextSnapshot(cwd, policy)
+        const updateParts = []
+        const agentsUpdate = buildAgentsUpdate(previous?.agents, current.agents, cwd)
+        if (agentsUpdate !== undefined) updateParts.push(agentsUpdate)
+        const environmentDiff = previous === undefined
+          ? buildEnvironmentContext(cwd, current.environment)
+          : buildEnvironmentContextDiff(cwd, previous.environment, current.environment)
+        if (environmentDiff !== undefined) updateParts.push(environmentDiff)
+        if (updateParts.length > 0) messages = [makeWorldStateMessage(updateParts), ...messages]
+        state.fingerprints?.set(agentKey, fingerprint)
+        state.snapshots?.set(agentKey, current)
+      }
+    }
+    // Codex collaboration mode instructions are developer context emitted on
+    // mode changes (and when a session starts in a non-default mode).
+    const desiredMode = resolveMode(payload.agent, state) ?? 'default'
+    const lastMode = state.lastModes?.get(agentKey)
+    if (lastMode === undefined && desiredMode === 'default') {
+      state.lastModes?.set(agentKey, 'default')
+    } else if (lastMode !== desiredMode && hasUserMessage) {
+      const modeMessage = collaborationModeMessage(desiredMode, {
+        updatePlanEnabled: options.updatePlanEnabled === true || state.updatePlanEnabled === true,
+      })
+      if (modeMessage !== undefined) {
+        const message = deepFreeze({ ...modeMessage, id: randomUUID() })
+        // World-state mode updates follow the existing context and precede
+        // the current user message, like Codex's collaboration_mode fragment.
+        const userIndex = messages.findIndex((item) =>
+          item?.role === 'user' && item?.source?.kind !== 'codex-context')
+        if (userIndex === -1) messages = [...messages, message]
+        else messages = [...messages.slice(0, userIndex), message, ...messages.slice(userIndex)]
+      }
+      state.lastModes?.set(agentKey, desiredMode)
+    }
+    return { ...decision, messages }
+  })
+
+  // Codex stops automatic goal continuation once the goal is budget_limited
+  // (the current turn wraps up with the budget_limit steering fragment). DSH
+  // has no budget_limited phase, so pause the active goal after the turn to
+  // disarm the goal-round-driver; goal tool responses still report
+  // `budgetLimited` until the goal is completed or cleared.
+  ctx.on('agent/turn-stopping', async ({ agent }) => {
+    let current
+    try {
+      current = ctx.get?.('goals')?.get?.(agent)
+    } catch {
+      current = undefined
+    }
+    if (current === undefined || current.phase !== 'active') return
+    const tokenBudget = getGoalTokenBudget(agent, current.id)
+    if (tokenBudget === undefined) return
+    if (await goalTokensUsedIncludingPersisted(agent, ctx) < tokenBudget) return
+    markGoalBudgetLimited(agent, current.id)
+    try {
+      ctx.get?.('goals')?.pause?.(agent, { id: current.id, revision: current.revision })
+    } catch {
+      // The goal may have changed in another path.
+    }
+    // Codex injects the budget_limit steering fragment into the active turn
+    // after the tool finish that crossed the budget. Steering the same
+    // internal-context message here gives the model one wrap-up step in this
+    // turn; the pre-step reframer renders it as the pinned budget_limit
+    // template.
+    try {
+      const text = goalBudgetLimitText(
+        current.objective,
+        goalTimeUsedSeconds(agent, current),
+        await goalTokensUsedIncludingPersisted(agent, ctx),
+        tokenBudget,
+      )
+      agent.steer?.(deepFreeze({
+        role: 'user',
+        source: { kind: 'codex-goal-budget', form: 'notice' },
+        content: [{ type: 'text', text }],
+        id: randomUUID(),
+      }))
+    } catch {
+      // Steering is best effort on adapters without a steer seam.
+    }
+  })
+
+  const goalObjectiveKey = (agent, goalId) => `${String(agent?.id ?? agent?.session?.id ?? '')}:${String(goalId ?? '')}`
+  const lastKnownGoalObjective = (agent, goal) => {
+    const key = goalObjectiveKey(agent, goal.id)
+    const stored = state.goalObjectives?.get(key)
+    if (stored !== undefined) return stored
+    let previous
+    try {
+      const events = agent?.session?.snapshotEvents?.() ?? []
+      for (const event of events) {
+        if (event?.type !== 'goal/change') continue
+        if (event.data?.operation === 'clear') {
+          const cleared = event.data?.cleared?.id ?? event.data?.ref?.id
+          if (String(cleared ?? '') === String(goal.id ?? '')) previous = undefined
+          continue
+        }
+        const eventGoal = event.data?.goal
+        if (eventGoal?.id === undefined || String(eventGoal.id) !== String(goal.id ?? '')) continue
+        if (typeof eventGoal.objective === 'string') previous = eventGoal.objective
+      }
+    } catch {
+      previous = undefined
+    }
+    return previous ?? goal.objective
+  }
+
+  ctx.on('goal/changed', ({ agent, change }) => {
+    if (agent === undefined) return
+    state.goalObjectives ??= new Map()
+    if (change?.operation === 'clear') {
+      const clearedId = change.cleared?.id ?? change.ref?.id
+      if (clearedId !== undefined) {
+        state.goalObjectives.delete(goalObjectiveKey(agent, clearedId))
+        clearGoalTokenBudget(agent, clearedId)
+      }
+      return
+    }
+    if (change?.operation !== 'edit') return
+    let goal = change.goal
+    if (goal === undefined) {
+      try {
+        goal = ctx.get?.('goals')?.get?.(agent)
+      } catch {
+        goal = undefined
+      }
+    }
+    if (goal === undefined) return
+    const previousObjective = lastKnownGoalObjective(agent, goal)
+    const key = goalObjectiveKey(agent, goal.id)
+    state.goalObjectives.set(key, goal.objective)
+    if (goal.phase !== undefined && goal.phase !== 'active') return
+    if (previousObjective === goal.objective) return
+    const tokensUsed = goalTokensUsed(agent, ctx)
+    const tokenBudget = getGoalTokenBudget(agent, goal.id)
+    const text = goalObjectiveUpdatedText(goal.objective, tokensUsed, tokenBudget)
+    try {
+      agent.steer?.(deepFreeze({
+        role: 'user',
+        source: { kind: 'codex-goal-objective', form: 'notice' },
+        content: [{ type: 'text', text }],
+        id: randomUUID(),
+      }))
+    } catch {
+      // Steering is best effort on adapters without a steer seam.
+    }
+  })
+}

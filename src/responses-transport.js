@@ -1,0 +1,1965 @@
+// Codex-shaped OpenAI Responses transport for the Codex replica.
+//
+// WorkBuddy's `/v1/responses` endpoint accepts Codex's Responses fields
+// (developer input items, function/custom tools, tool_choice,
+// parallel_tool_calls, reasoning, include, ...), so this route serializes
+// DSH's canonical request into that shape and parses the SSE stream back into
+// DSH StreamChunks. It stays dependency-free (global fetch + Node builtins).
+
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
+import { dirname } from 'node:path'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { filterCodexMessages, reorderTools } from './provider.js'
+import { permissionTextFor, resolvePolicy } from './policy.js'
+import { reviewRubricText } from './modes.js'
+import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
+import * as execSessionsModule from './exec-sessions.js'
+// Namespace import keeps a long-lived host's older cached exec-sessions module
+// loadable (HMR can re-import this file before exec-sessions is evicted).
+const commandSessionsSnapshot = typeof execSessionsModule.commandSessionsSnapshot === 'function'
+  ? execSessionsModule.commandSessionsSnapshot
+  : () => []
+
+const APPLY_PATCH_GRAMMAR_PATH = fileURLToPath(
+  new URL('../assets/gpt-5.5/apply_patch.lark', import.meta.url),
+)
+const INSTRUCTIONS_PATH = fileURLToPath(
+  new URL('../assets/gpt-5.5/instructions.md', import.meta.url),
+)
+const APPLY_PATCH_GRAMMAR = readFileSync(APPLY_PATCH_GRAMMAR_PATH, 'utf8')
+let pinnedInstructions
+
+function normalizeBasePrompt(base) {
+  if (pinnedInstructions === undefined) {
+    try {
+      pinnedInstructions = readFileSync(INSTRUCTIONS_PATH, 'utf8')
+    } catch {
+      pinnedInstructions = null
+    }
+  }
+  if (pinnedInstructions === null) return base
+  return base.trimEnd() === pinnedInstructions.trimEnd() ? pinnedInstructions : base
+}
+const APPLY_PATCH_FREEFORM_DESCRIPTION =
+  'The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.'
+const COMPACT_PROMPT_PATH = fileURLToPath(
+  new URL('../assets/gpt-5.5/compact/prompt.md', import.meta.url),
+)
+const COMPACT_SUMMARY_PREFIX_PATH = fileURLToPath(
+  new URL('../assets/gpt-5.5/compact/summary_prefix.md', import.meta.url),
+)
+const CODEX_COMPACT_PROMPT = readFileSync(COMPACT_PROMPT_PATH, 'utf8')
+const CODEX_SUMMARY_PREFIX = readFileSync(COMPACT_SUMMARY_PREFIX_PATH, 'utf8')
+const DSH_COMPACT_INSTRUCTION = 'You are performing a CONTEXT CHECKPOINT COMPACTION.'
+// Codex's gpt-5.5 model truncation_policy is tokens:10000; live history
+// truncates function output payloads with a 20% serialization allowance.
+const HISTORY_TOOL_OUTPUT_TOKENS = 12_000
+
+const CODEX_NAMESPACES = new Map([
+  ['request_user_input', { name: 'message_user', description: 'Ask the user questions.' }],
+  ['spawn_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
+  ['send_input', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
+  ['wait_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
+  ['close_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
+  ['resume_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
+  ['get_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
+  ['create_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
+  ['update_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
+])
+
+
+function activatedDeferredTools(messages, tools) {
+  const activated = new Set()
+  for (const message of messages ?? []) {
+    if (message.role !== 'assistant') continue
+    for (const block of message.content ?? []) {
+      if (block.type !== 'tool-call' || block.name !== 'tool_search') continue
+      let args = {}
+      try {
+        args = JSON.parse(block.arguments ?? '{}') ?? {}
+      } catch {
+        args = {}
+      }
+      const query = String(args.query ?? '').trim()
+      if (query.length === 0) continue
+      let limit = 8
+      if (args.limit !== undefined) {
+        const requested = Number(args.limit)
+        if (!Number.isInteger(requested) || requested <= 0) continue
+        limit = requested
+      }
+      for (const name of searchDeferredTools(tools, query, limit)) activated.add(name)
+    }
+  }
+  return activated
+}
+
+// Build Codex's `tool_search_output.tools` namespace payload for a
+// tool_search result. Codex returns namespaced tools grouped under their
+// namespace (goals, message_user, multi_agent_v1) with `defer_loading: true`.
+function toolSearchOutputPayload(matchedNames, toolDefs) {
+  const byNamespace = new Map()
+  const ordered = []
+  for (const name of matchedNames) {
+    const definition = toolDefs.get(name)
+    if (definition === undefined) continue
+    const namespace = CODEX_NAMESPACES.get(name)
+    const entry = {
+      type: 'function',
+      name,
+      description: definition.description,
+      strict: false,
+      defer_loading: true,
+      parameters: definition.parameters,
+    }
+    if (namespace === undefined) {
+      ordered.push(entry)
+      continue
+    }
+    let group = byNamespace.get(namespace.name)
+    if (group === undefined) {
+      group = {
+        type: 'namespace',
+        name: namespace.name,
+        description: namespace.description,
+        tools: [],
+      }
+      byNamespace.set(namespace.name, group)
+      ordered.push(group)
+    }
+    group.tools.push(entry)
+  }
+  return ordered
+}
+
+function skillAllowsImplicitInvocation(skillDir) {
+  try {
+    const metaPath = join(skillDir, 'agents', 'openai.yaml')
+    if (!existsSync(metaPath)) return true
+    const meta = readFileSync(metaPath, 'utf8')
+    return !/^\s*allow_implicit_invocation:\s*false\s*$/m.test(meta)
+  } catch {
+    return true
+  }
+}
+
+export function buildSkillsInstructions(skillRoot) {
+  const systemRoot = join(skillRoot, 'skills', '.system')
+  let names = []
+  try {
+    names = readdirSync(systemRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && existsSync(join(systemRoot, entry.name, 'SKILL.md')))
+      .filter((entry) => skillAllowsImplicitInvocation(join(systemRoot, entry.name)))
+      .map((entry) => entry.name)
+      .sort()
+  } catch {
+    names = []
+  }
+  const available = names.length > 0
+    ? names.map((name) => `- ${name}: (file: r0/${name}/SKILL.md)`).join('\n')
+    : '- (no skills installed)'
+  return `<skills_instructions>
+## Skills
+A skill is a set of local instructions to follow that is stored in a \`SKILL.md\` file. Below is the list of skills that can be used. Each entry includes a name and a short path that can be expanded into an absolute path using the skill roots table.
+### Skill roots
+- \`r0\` = \`${systemRoot}\`
+### Available skills
+${available}
+### How to use skills
+- Discovery: The list above is the skills available in this session (name + short path). Skill bodies live on disk at the listed paths after expanding the matching alias from \`### Skill roots\`.
+- Trigger rules: If the user names a skill (with \`$SkillName\` or plain text) OR the task clearly matches a skill's name shown above, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.
+- Missing/blocked: If a named skill isn't in the list or the path can't be read, say so briefly and continue with the best fallback.
+- How to use a skill (progressive disclosure):
+  1) After deciding to use a skill, the main agent must expand the listed short \`path\` with the matching alias from \`### Skill roots\`, then open and read its \`SKILL.md\` completely before taking task actions. If a read is truncated or paginated, continue until EOF.
+  2) When \`SKILL.md\` references relative paths (e.g., \`scripts/foo.py\`), resolve them relative to the directory containing that expanded \`SKILL.md\` first, and only consider other paths if needed.
+  3) If \`SKILL.md\` points to extra folders such as \`references/\`, use its routing instructions to identify the files required for the task. The main agent must read each required instruction or reference file itself before acting on it. Do not delegate reading, summarizing, or interpreting skill instructions to a subagent. Subagents may still perform task work when the selected skill allows it.
+  4) If \`scripts/\` exist, prefer running or patching them instead of retyping large code blocks.
+  5) If \`assets/\` or templates exist, reuse them instead of recreating from scratch.
+- Coordination and sequencing:
+  - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.
+  - Announce which skill(s) you're using and why (one short line). If you skip an obvious skill, say why.
+- Context hygiene:
+  - Progressive disclosure applies to selecting relevant files, not partially reading a selected instruction file. Do not load unrelated references, scripts, or assets.
+  - Avoid deep reference-chasing: prefer opening only files directly linked from \`SKILL.md\` unless you're blocked.
+  - When variants exist (frameworks, providers, domains), pick only the relevant reference file(s) and note that choice.
+- Safety and fallback: If a skill can't be applied cleanly (missing files, unclear instructions), state the issue, pick the next-best approach, and continue.
+</skills_instructions>`
+}
+
+
+function gitOutput(args, cwd) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+  } catch {
+    return undefined
+  }
+}
+
+function sanitizeGitUrl(url) {
+  const value = String(url).trim()
+  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/]*)(.*)$/.exec(value)
+  if (match === null) return value
+  const [, scheme, authority, rest] = match
+  const at = authority.lastIndexOf('@')
+  if (at === -1) return value
+  const user = authority.slice(0, at)
+  const host = authority.slice(at + 1)
+  if (scheme === 'ssh' && user === 'git') return value
+  return `${scheme}://${host}${rest}`
+}
+
+/**
+ * Codex turn metadata includes the git workspace snapshot:
+ * root, sanitized fetch remotes, HEAD commit, and (for turn requests)
+ * whether the worktree has changes.
+ */
+const workspaceMetadataCache = new Map()
+const WORKSPACE_METADATA_TTL_MS = 1000
+
+export function collectWorkspaceMetadata(cwd, includeChanges = true) {
+  if (typeof cwd !== 'string' || cwd.length === 0) return undefined
+  const cacheKey = `${cwd}:${includeChanges ? 'turn' : 'compaction'}`
+  const cached = workspaceMetadataCache.get(cacheKey)
+  if (cached !== undefined && cached.expiresAt > Date.now()) return cached.metadata
+  const metadata = collectWorkspaceMetadataUncached(cwd, includeChanges)
+  if (workspaceMetadataCache.size >= 64) {
+    const oldest = workspaceMetadataCache.keys().next().value
+    if (oldest !== undefined) workspaceMetadataCache.delete(oldest)
+  }
+  workspaceMetadataCache.set(cacheKey, { metadata, expiresAt: Date.now() + WORKSPACE_METADATA_TTL_MS })
+  return metadata
+}
+
+export function resolveWorkspaceCwd(ctx, session, fallback) {
+  if (typeof fallback === 'string' && fallback.length > 0) return fallback
+  if (session === undefined) return undefined
+  try {
+    const workingDirectory = ctx?.get?.('workingDirectory')
+    if (workingDirectory !== undefined) {
+      const host = workingDirectory.host?.(session)
+      if (typeof host?.cwd === 'string' && host.cwd.length > 0) return host.cwd
+      const dir = workingDirectory.get?.(session)
+      if (typeof dir === 'string' && dir.length > 0) return dir
+    }
+  } catch {
+    // Fall back to the durable session header below.
+  }
+  const headerCwd = session?.header?.cwd
+  return typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : undefined
+}
+
+function collectWorkspaceMetadataUncached(cwd, includeChanges) {
+  const root = gitOutput(['rev-parse', '--show-toplevel'], cwd)
+  if (root === undefined || root.length === 0) return undefined
+  const workspace = {}
+  const remotesRaw = gitOutput(['config', '--get-regexp', '^remote\\..*\\.url$'], root)
+  if (remotesRaw !== undefined && remotesRaw.length > 0) {
+    const remotes = {}
+    for (const line of remotesRaw.split('\n')) {
+      const space = line.indexOf(' ')
+      if (space === -1) continue
+      const key = line.slice(0, space)
+      const name = key.slice('remote.'.length, -'.url'.length)
+      if (name.length === 0) continue
+      remotes[name] = sanitizeGitUrl(line.slice(space + 1))
+    }
+    if (Object.keys(remotes).length > 0) workspace.associated_remote_urls = remotes
+  }
+  const head = gitOutput(['rev-parse', 'HEAD'], root)
+  if (head !== undefined && head.length > 0) workspace.latest_git_commit_hash = head
+  if (includeChanges) {
+    const status = gitOutput(['status', '--porcelain'], root)
+    workspace.has_changes = status !== undefined && status.length > 0
+  }
+  if (Object.keys(workspace).length === 0) return undefined
+  return { [root]: workspace }
+}
+
+function uuidFrom(seed) {
+  const hex = createHash('sha256').update(String(seed)).digest('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
+function stableId(prefix, value) {
+  return `${prefix}_${createHash('sha256').update(String(value)).digest('hex').slice(0, 24)}`
+}
+
+const MAX_SESSION_STATES = 500
+
+function createSessionState(sessionId) {
+  const initialTurn = randomUUID()
+  const now = Date.now()
+  return {
+    windowNumber: 0,
+    turnId: initialTurn,
+    rootTurnId: initialTurn,
+    contextWindowId: uuidFrom(`${sessionId}:0`),
+    lastUserKey: undefined,
+    historyInitialization: 'new',
+    turnStartedAt: now,
+    turnTrigger: 'exec',
+  }
+}
+
+function ensureSessionState(config, sessionId) {
+  if (sessionId === undefined || sessionId === null) return createSessionState('')
+  const key = String(sessionId)
+  const sessions = config?.__state?.sessions
+  let sessionState = sessions?.get(key)
+  if (sessionState === undefined) {
+    sessionState = createSessionState(key)
+    if (sessions !== undefined) {
+      if (sessions.size >= MAX_SESSION_STATES) {
+        const oldest = sessions.keys().next().value
+        if (oldest !== undefined) sessions.delete(oldest)
+      }
+      sessions.set(key, sessionState)
+    }
+    return sessionState
+  }
+  if (sessionState.turnStartedAt === undefined) sessionState.turnStartedAt = Date.now()
+  if (sessionState.historyInitialization === undefined) sessionState.historyInitialization = 'new'
+  if (sessionState.turnTrigger === undefined) sessionState.turnTrigger = 'exec'
+  if (sessionState.windowNumber === undefined) sessionState.windowNumber = 0
+  return sessionState
+}
+
+function offloadedImagePlaceholder(ref) {
+  const id = String(ref?.attachmentId ?? '')
+  const identity = ref?.name === undefined
+    ? id
+    : `${JSON.stringify(ref.name)} (${id})`
+  return `[image omitted to fit request image limits; ${identity}. No local normalized image path is available; ask the user to attach it again if needed.]`
+}
+
+function textOfContent(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block) => block && (block.type === 'text' || block.type === 'input_text' || block.type === 'output_text'))
+    .map((block) => block.text ?? '')
+    .join('\n')
+}
+
+// Codex's multi_agent_v1 completion watcher injects a user-role
+// `<subagent_notification>` fragment carrying `{agent_path, status}` where
+// status is the child's AgentStatus JSON (e.g. {"completed":"CHILD-OK"}).
+function subagentNotificationText(message) {
+  if (message.source?.kind !== 'subagent-settled') return undefined
+  const content = message.content ?? []
+  const closing = content
+    .filter((part) => part?.type === 'text')
+    .map((part) => part.text)
+  const closingIndex = closing.findIndex((text) => text === 'Its closing message:')
+  const payload = closingIndex === -1 ? '' : closing.slice(closingIndex + 1).join('')
+  const sender = String(message.source.senderSessionId ?? '')
+  const stopReason = String(message.source.stopReason ?? 'completed')
+  let status
+  if (stopReason === 'completed') status = { completed: payload }
+  else if (stopReason === 'aborted') status = 'interrupted'
+  else if (stopReason === 'error') status = { errored: payload || 'error' }
+  else status = { errored: payload || stopReason }
+  const body = JSON.stringify({ agent_path: sender, status })
+  return `<subagent_notification>\n${body}\n</subagent_notification>`
+}
+
+function floorUtf8Boundary(buffer, index) {
+  let cursor = Math.min(index, buffer.length)
+  while (cursor > 0 && cursor < buffer.length && (buffer[cursor] & 0xc0) === 0x80) cursor -= 1
+  return cursor
+}
+
+function ceilUtf8Boundary(buffer, index) {
+  let cursor = Math.min(index, buffer.length)
+  while (cursor < buffer.length && (buffer[cursor] & 0xc0) === 0x80) cursor += 1
+  return cursor
+}
+
+/**
+ * Codex's `truncate_text` for Tokens(n): retain the head and tail of the byte
+ * budget and insert `…N tokens truncated…` outside the retained budget.
+ */
+function truncateHistoryOutput(text) {
+  const buffer = Buffer.from(text, 'utf8')
+  const maxBytes = HISTORY_TOOL_OUTPUT_TOKENS * 4
+  if (buffer.length <= maxBytes) return text
+  const left = Math.floor(maxBytes / 2)
+  const right = maxBytes - left
+  const prefix = buffer.subarray(0, floorUtf8Boundary(buffer, left)).toString('utf8')
+  const suffix = buffer.subarray(ceilUtf8Boundary(buffer, buffer.length - right)).toString('utf8')
+  const removed = Math.ceil((buffer.length - maxBytes) / 4)
+  return `${prefix}…${removed} tokens truncated…${suffix}`
+}
+
+const RESULT_DELIVERY_GUIDANCE =
+  'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.'
+
+function agentMessagePayload(message) {
+  const parts = (message.content ?? [])
+    .filter((part) => part?.type === 'text')
+    .map((part) => part.text)
+  const first = parts[0] ?? ''
+  const prefix = /^Agent (\S+) sent a message: ?/.exec(first)
+  if (prefix === null) return undefined
+  const rest = [first.slice(prefix[0].length), ...parts.slice(1)]
+  while (rest.length > 0 && rest[rest.length - 1].trim() === RESULT_DELIVERY_GUIDANCE) {
+    rest.pop()
+  }
+  return {
+    sender: prefix[1],
+    senderSessionId: String(message.source?.senderSessionId ?? prefix[1]),
+    payload: rest.join(''),
+  }
+}
+
+function imageDataUrl(mediaType, data) {
+  const base64 = Buffer.from(data).toString('base64')
+  return `data:${mediaType || 'image/png'};base64,${base64}`
+}
+
+function convertUserContent(content, resolveImage) {
+  if (typeof content === 'string') {
+    return [{ type: 'input_text', text: content }]
+  }
+  const out = []
+  let imageNumber = 0
+  for (const block of content ?? []) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      out.push({ type: 'input_text', text: block.text })
+    } else if (block.type === 'image') {
+      if (block.offloaded === true) {
+        out.push({ type: 'input_text', text: offloadedImagePlaceholder(block.attachment) })
+        continue
+      }
+      const resolved = resolveImage?.(block.attachment)
+      if (resolved !== undefined) {
+        imageNumber += 1
+        // Codex wraps user-supplied local images in a labelled open/close
+        // tag pair; the stored attachment only retains the display name, so
+        // the path attribute uses that name.
+        const label = block.attachment?.name || `image-${imageNumber}`
+        out.push({ type: 'input_text', text: `<image name=[Image #${imageNumber}] path="${label}">` })
+        out.push({ type: 'input_image', image_url: resolved, detail: 'original' })
+        out.push({ type: 'input_text', text: '</image>' })
+      } else {
+        // No attachment service (unit tests / offline projection): keep a
+        // deterministic textual placeholder rather than dropping the block.
+        out.push({ type: 'input_text', text: '[image attachment]' })
+      }
+    }
+  }
+  return out
+}
+
+function codexCompactionText(message, purpose) {
+  let text = textOfContent(message.content)
+  if (purpose === 'compaction' && text.includes(DSH_COMPACT_INSTRUCTION)) {
+    return CODEX_COMPACT_PROMPT
+  }
+  if (message.source?.kind === 'compact-checkpoint') {
+    const start = text.indexOf('<compacted-summary>')
+    const end = text.indexOf('</compacted-summary>')
+    if (start !== -1 && end !== -1 && end > start) {
+      const summary = text.slice(start + '<compacted-summary>'.length, end).trim()
+      return `${CODEX_SUMMARY_PREFIX}\n${summary}`
+    }
+  }
+  return text
+}
+
+function splitBaseAndPermissions(systemText) {
+  const marker = '\n\nFilesystem sandboxing defines which files can be read or written.'
+  const index = systemText.indexOf(marker)
+  if (index === -1) return [systemText]
+  const base = systemText.slice(0, index)
+  const permissions = systemText.slice(index + 2)
+  return [base, permissions].filter((part) => part.trim().length > 0)
+}
+
+function convertToolSchema(tool, config) {
+  if (tool.name === 'web_search' && config.hostedWebSearch === true) {
+    return {
+      type: 'web_search',
+      external_web_access: true,
+      search_content_types: ['text', 'image'],
+    }
+  }
+  if (tool.name === 'tool_search' && config.toolSearch === true) {
+    return {
+      type: 'tool_search',
+      execution: 'client',
+      description: tool.description,
+      parameters: tool.parameters,
+    }
+  }
+  if (tool.name === 'apply_patch' && config.freeformApplyPatch === true) {
+    return {
+      type: 'custom',
+      name: 'apply_patch',
+      description: APPLY_PATCH_FREEFORM_DESCRIPTION,
+      format: {
+        type: 'grammar',
+        syntax: 'lark',
+        definition: APPLY_PATCH_GRAMMAR,
+      },
+    }
+  }
+  const parameters = { ...(tool.parameters ?? {}) }
+  if (Array.isArray(parameters.required) && parameters.required.length === 0) {
+    delete parameters.required
+  }
+  if (parameters.properties && Object.keys(parameters.properties).length === 0) {
+    parameters.properties = {}
+  }
+  return {
+    type: 'function',
+    name: tool.name,
+    description: tool.description,
+    parameters,
+    strict: false,
+  }
+}
+
+/**
+ * Build a Codex-shaped Responses request body from DSH GenerateOptions.
+ * Exported for unit tests.
+ */
+export function buildResponsesRequest(options, config = {}, resolveImage = undefined) {
+  const input = []
+  const leadingSystem = []
+  let sawRealUserItem = false
+  const isRealUserMessage = (message) => message?.role === 'user'
+    && (message?.source?.kind === undefined || message?.source?.kind === 'user' || message?.source?.kind === 'codex-review')
+  const lastUserMessage = [...(options.messages ?? [])].reverse()
+    .find(isRealUserMessage)
+  const isReview = lastUserMessage?.source?.kind === 'codex-review'
+  // DSH subagent sessions carry origin "subagent" (or a delegation depth);
+  // presence of parentSession alone is not a classification signal (side/rewind
+  // and historical user forks may also carry it).
+  const sessionHeader = config.__sessionHeader
+  const sessionOrigin = sessionHeader?.origin
+  const isSubagent = !isReview
+    && (sessionOrigin === 'subagent'
+      || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0))
+  let index = 0
+  while (index < (options.messages?.length ?? 0) && options.messages[index].role === 'system') {
+    leadingSystem.push(textOfContent(options.messages[index].content))
+    index++
+  }
+  if (options.system) leadingSystem.unshift(options.system)
+  const systemText = leadingSystem.filter(Boolean).join('\n\n')
+  if (systemText.length > 0) {
+    const parts = splitBaseAndPermissions(systemText)
+    if (parts.length > 0) {
+      const base = isReview ? reviewRubricText() : normalizeBasePrompt(parts[0])
+      input.push({
+        type: 'message',
+        id: stableId('msg', base),
+        role: 'developer',
+        content: [{ type: 'input_text', text: base }],
+      })
+    }
+    const permissions = parts.length > 1
+      ? parts.slice(1).join('\n\n')
+      : typeof config.__permissionText === 'string' && config.__permissionText.trim().length > 0
+        ? config.__permissionText
+        : undefined
+    if (permissions !== undefined) {
+      const content = []
+      const skills = typeof config.skillsInstructions === 'string'
+        ? config.skillsInstructions
+        : config.skillsInstructions === true
+          ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'))
+          : ''
+      if (skills.trim().length > 0) {
+        content.push({ type: 'input_text', text: skills })
+      }
+      content.push({
+        type: 'input_text',
+        text: `<permissions instructions>\n${permissions}\n</permissions instructions>`,
+      })
+      input.push({
+        type: 'message',
+        id: stableId('msg', permissions),
+        role: 'developer',
+        content,
+      })
+    }
+    // Codex appends the deferred-tool-namespace context to the same
+    // developer message as the permissions instructions; enabled by default
+    // (toolsContext:false opts out for backends without deferred namespaces).
+    if (config.toolsContext === true) {
+      const last = input[input.length - 1]
+      if (last?.role === 'developer' && Array.isArray(last.content)) {
+        last.content.push({
+          type: 'input_text',
+          // Codex's review sub-agent disables collab/multi-agent tools and
+          // omits the goals namespace, leaving only message_user.
+          text: isReview
+            ? '<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.\n</tools>'
+            : isSubagent
+              ? '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>'
+              : '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>',
+        })
+      }
+    }
+  }
+
+  const customTools = new Set()
+  if (config.freeformApplyPatch === true) customTools.add('apply_patch')
+  /** @type {Map<string, string>} call id -> tool name */
+  const callNames = new Map()
+
+  for (; index < (options.messages?.length ?? 0); index++) {
+    const message = options.messages[index]
+    if (message.role === 'user') {
+      if (message.source?.kind === 'codex-hook-prompt') {
+        const prompt = String(message.source.prompt ?? textOfContent(message.content))
+        const escaped = prompt
+          .replaceAll('&', '&amp;')
+          .replaceAll('<', '&lt;')
+          .replaceAll('>', '&gt;')
+          .replaceAll('"', '&quot;')
+          .replaceAll("'", '&#39;')
+        const runId = String(message.source.hookRunId ?? '')
+        input.push({
+          type: 'message',
+          id: stableId('msg', `hook_prompt:${runId}:${prompt}`),
+          role: 'user',
+          content: [{ type: 'input_text', text: `<hook_prompt hook_run_id="${runId}">${escaped}</hook_prompt>` }],
+        })
+        continue
+      }
+      if (message.source?.kind === 'codex-mode'
+        && !sawRealUserItem
+        && input.length > 1
+        && input[1]?.role === 'developer'
+        && Array.isArray(input[1].content)) {
+        const modePart = {
+          type: 'input_text',
+          text: textOfContent(message.content),
+        }
+        const toolsIndex = input[1].content.findIndex((part) =>
+          typeof part?.text === 'string' && part.text.startsWith('<tools>'))
+        if (toolsIndex === -1) input[1].content.push(modePart)
+        else input[1].content.splice(toolsIndex, 0, modePart)
+        continue
+      }
+      if (message.source?.kind === 'codex-mode' || message.source?.kind === 'codex-hook') {
+        input.push({
+          type: 'message',
+          id: stableId('msg', textOfContent(message.content)),
+          role: 'developer',
+          content: [{ type: 'input_text', text: textOfContent(message.content) }],
+        })
+        continue
+      }
+      if (message.source?.kind === 'subagent-settled') {
+        const text = subagentNotificationText(message)
+        if (text !== undefined) {
+          input.push({
+            type: 'message',
+            id: stableId('msg', text),
+            role: 'user',
+            content: [{ type: 'input_text', text }],
+          })
+          continue
+        }
+      }
+      if (message.source?.kind === 'agent-message') {
+        const parsed = agentMessagePayload(message)
+        if (parsed !== undefined && sawRealUserItem) {
+          const text = `Message Type: MESSAGE\nTask name: ${parsed.senderSessionId}\nSender: ${parsed.senderSessionId}\nPayload:\n${parsed.payload}`
+          input.push({
+            type: 'message',
+            id: stableId('msg', text),
+            role: 'assistant',
+            content: [{ type: 'output_text', text, annotations: [] }],
+            status: 'completed',
+          })
+          continue
+        }
+        if (parsed !== undefined) {
+          // DSH wraps a child's initial task in an agent-message envelope and
+          // appends result-delivery guidance. Codex seeds the child with the
+          // raw task as a user message instead.
+          sawRealUserItem = true
+          input.push({
+            type: 'message',
+            id: stableId('msg', parsed.payload),
+            role: 'user',
+            content: [{ type: 'input_text', text: parsed.payload }],
+          })
+          continue
+        }
+      }
+      const rewritten = codexCompactionText(message, options.purpose)
+      const content = rewritten === textOfContent(message.content)
+        ? convertUserContent(message.content, resolveImage)
+        : [{ type: 'input_text', text: rewritten }]
+      if (content.length > 0) {
+        input.push({
+          type: 'message',
+          id: stableId('msg', `${message.id ?? ''}:${textOfContent(message.content)}`),
+          role: 'user',
+          content,
+        })
+        if (message.source?.kind !== 'codex-context') sawRealUserItem = true
+      }
+      continue
+    }
+    if (message.role === 'developer') {
+      const text = textOfContent(message.content)
+      if (text.length > 0) {
+        input.push({
+          type: 'message',
+          id: stableId('msg', text),
+          role: 'developer',
+          content: [{ type: 'input_text', text }],
+        })
+      }
+      continue
+    }
+    if (message.role === 'assistant') {
+      for (const block of message.content ?? []) {
+        if (block.type === 'text' && typeof block.text === 'string') {
+          input.push({
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: block.text, annotations: [] }],
+            status: 'completed',
+            id: stableId('msg', block.text),
+          })
+        } else if (block.type === 'tool-call') {
+          const callId = String(block.id)
+          const name = String(block.name)
+          callNames.set(callId, name)
+          let args = String(block.arguments ?? '{}')
+          if (customTools.has(name)) {
+            let rawInput = ''
+            try {
+              const parsed = JSON.parse(args)
+              rawInput = typeof parsed?.input === 'string' ? parsed.input : args
+            } catch {
+              rawInput = args
+            }
+            input.push({
+              type: 'custom_tool_call',
+              id: stableId('ctc', `${callId}:${rawInput}`),
+              call_id: callId,
+              name,
+              input: rawInput,
+              status: 'completed',
+            })
+          } else if (name === 'tool_search' && config.toolSearchCall === true) {
+            let searchArgs = {}
+            try {
+              searchArgs = JSON.parse(args)
+            } catch {
+              searchArgs = { query: '' }
+            }
+            input.push({
+              type: 'tool_search_call',
+              id: stableId('tsc', callId),
+              call_id: callId,
+              status: 'completed',
+              execution: 'client',
+              arguments: searchArgs,
+            })
+          } else {
+            const namespace = CODEX_NAMESPACES.get(name)?.name
+            input.push({
+              type: 'function_call',
+              id: stableId('fc', callId),
+              call_id: callId,
+              name,
+              ...(namespace !== undefined ? { namespace } : {}),
+              arguments: args,
+              status: 'completed',
+            })
+          }
+        }
+        // Reasoning blocks are not replayed because DSH history does not
+        // preserve encrypted reasoning content; Codex replays reasoning items
+        // only when the provider supports that round-trip.
+      }
+      continue
+    }
+    if (message.role === 'tool') {
+      const callId = String(message.toolCallId)
+      const name = callNames.get(callId)
+      const content = Array.isArray(message.content) ? message.content : []
+      const hasImage = content.some((block) => block?.type === 'image')
+      const text = truncateHistoryOutput(textOfContent(message.content))
+      let output = text
+      if (hasImage) {
+        const items = []
+        for (const block of content) {
+          if (block?.type === 'image') {
+            if (block.offloaded === true) {
+              items.push({ type: 'input_text', text: offloadedImagePlaceholder(block.attachment) })
+              continue
+            }
+            const resolved = resolveImage?.(block.attachment)
+            if (resolved !== undefined) {
+              items.push({ type: 'input_image', image_url: resolved, detail: 'original' })
+            }
+          } else if (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') {
+            const value = truncateHistoryOutput(block.text ?? '')
+            if (value.length > 0) items.push({ type: 'input_text', text: value })
+          }
+        }
+        if (items.length > 0) output = items
+      }
+      if (name === 'tool_search' && config.toolSearchOutput === true) {
+        // Codex replays a tool_search call as tool_search_call +
+        // tool_search_output with the matched tools payload. The compat tool
+        // result text lists the matched names; expand them back to their
+        // registered definitions.
+        const matched = String(text)
+          .replace(/^Available deferred tools:\s*/i, '')
+          .split(/[,\s]+/)
+          .map((value) => value.trim())
+          .filter((value) => value.length > 0 && value !== 'No')
+        const toolDefs = new Map((options.tools ?? []).map((tool) => [tool.name, tool]))
+        const tools = toolSearchOutputPayload(matched, toolDefs)
+        input.push({
+          type: 'tool_search_output',
+          id: stableId('tso', `${callId}:${text}`),
+          call_id: callId,
+          status: 'completed',
+          execution: 'client',
+          tools,
+        })
+      } else if (name !== undefined && customTools.has(name)) {
+        input.push({
+          type: 'custom_tool_call_output',
+          id: stableId('ctco', `${callId}:${text}`),
+          call_id: callId,
+          output,
+        })
+      } else {
+        input.push({
+          type: 'function_call_output',
+          id: stableId('fco', `${callId}:${text}`),
+          call_id: callId,
+          output,
+        })
+      }
+      if (name === 'create_goal' && typeof text === 'string' && config.goalObjectiveContext === true) {
+        // Codex's create_goal registers the goal objective as untrusted
+        // additional context, replayed as a name=goal_objective agent output.
+        // Codex sends an orphan function_call_output with name=goal_objective;
+        // providers that reject orphan outputs can set goalObjectiveContext:false.
+        try {
+          const parsed = JSON.parse(text)
+          const objective = parsed?.goal?.objective
+          if (typeof objective === 'string' && objective.length > 0) {
+            input.push({
+              type: 'function_call_output',
+              id: stableId('fco', `goal_objective:${objective}`),
+              name: 'goal_objective',
+              namespace: 'agent',
+              output: objective,
+            })
+          }
+        } catch {
+          // Non-JSON create_goal output carries no objective.
+        }
+      }
+    }
+  }
+
+  const body = {
+    model: options.model,
+    input,
+    stream: true,
+    store: false,
+    tool_choice: 'auto',
+    parallel_tool_calls: true,
+    include: ['reasoning.encrypted_content'],
+    reasoning: {
+      effort: options.reasoningEffort ?? 'medium',
+    },
+    text: { verbosity: 'low' },
+  }
+  const isCompaction = options.purpose === 'compaction'
+  if (isCompaction) {
+    // Codex's local compaction request sends no tools and disables parallel
+    // tool calls.
+    body.tools = []
+    body.parallel_tool_calls = false
+  } else if (options.tools !== undefined && options.tools.length > 0) {
+    let ordered = reorderTools(options.tools)
+    if (isReview) {
+      const reviewBlocked = new Set([
+        'web_search',
+        'list_agent_models',
+        'spawn_agent',
+        'send_input',
+        'wait_agent',
+        'close_agent',
+        'resume_agent',
+        'get_goal',
+        'create_goal',
+        'update_goal',
+        'request_user_input',
+      ])
+      ordered = ordered.filter((tool) => !reviewBlocked.has(tool.name))
+    }
+    if (isSubagent) {
+      // Codex's agent_max_depth default is 1: a spawned child cannot spawn
+      // further agents, and list_agent_models is only registered when
+      // spawn_agent is allowed.
+      const childBlocked = new Set([
+        'list_agent_models',
+        'spawn_agent',
+        'send_input',
+        'wait_agent',
+        'close_agent',
+        'resume_agent',
+      ])
+      ordered = ordered.filter((tool) => !childBlocked.has(tool.name))
+    }
+    if (config.deferTools === true) {
+      if (config.toolSearchOutput === true) {
+        // Codex-native mode: deferred tools are exposed only through the
+        // tool_search_output item in model history, never added to the
+        // request-level tools list.
+        ordered = ordered.filter((tool) => !DEFERRED_TOOL_NAMES.has(tool.name))
+      } else {
+        // Compatibility mode for backends without native tool_search_output.
+        const activated = activatedDeferredTools(options.messages, ordered)
+        ordered = ordered.filter((tool) => !DEFERRED_TOOL_NAMES.has(tool.name) || activated.has(tool.name))
+      }
+    }
+    if (config.namespaces === true) {
+      const grouped = []
+      const byNamespace = new Map()
+      for (const tool of ordered) {
+        const namespace = CODEX_NAMESPACES.get(tool.name)
+        if (namespace === undefined) {
+          grouped.push(convertToolSchema(tool, config))
+          continue
+        }
+        let group = byNamespace.get(namespace.name)
+        if (group === undefined) {
+          group = {
+            type: 'namespace',
+            name: namespace.name,
+            description: namespace.description,
+            tools: [],
+          }
+          byNamespace.set(namespace.name, group)
+          grouped.push(group)
+        }
+        group.tools.push({
+          type: 'function',
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters,
+          strict: false,
+        })
+      }
+      body.tools = grouped
+    } else {
+      body.tools = ordered.map((tool) => convertToolSchema(tool, config))
+    }
+  }
+  // Codex's default request does not carry max_output_tokens unless the
+  // deployment configured an output cap; DSH materializes its adapter
+  // default, so omit it unless explicitly requested by the transport config.
+  if (config.sendMaxOutputTokens === true && options.maxTokens !== undefined) {
+    body.max_output_tokens = options.maxTokens
+  }
+  if (options.temperature !== undefined) body.temperature = options.temperature
+  const parentSessionId = typeof sessionHeader?.parentSession === 'string'
+    ? sessionHeader.parentSession
+    : undefined
+  const cacheSessionId = isSubagent ? parentSessionId : options.sessionId
+  if (cacheSessionId !== undefined) body.prompt_cache_key = String(cacheSessionId)
+  if (config.clientMetadata !== false && options.sessionId !== undefined) {
+    const sessionId = String(options.sessionId)
+    const state = config.__state
+    const sessionState = ensureSessionState(config, sessionId)
+    // Codex appends a developer <command_sessions> world-state fragment only
+    // when the retained unified exec session snapshot changes.
+    if (config.commandSessions !== false) {
+      const snapshot = commandSessionsSnapshot(sessionId)
+      const running = snapshot.filter((entry) => entry.status === 'running')
+        .map((entry) => entry.inUse ? `${entry.sessionId} (in use)` : String(entry.sessionId))
+      const exited = snapshot.filter((entry) => entry.status === 'exited')
+        .map((entry) => entry.inUse ? `${entry.sessionId} (in use)` : String(entry.sessionId))
+      const parts = []
+      if (running.length > 0) parts.push(`running ${running.join(' ')}`)
+      if (exited.length > 0) parts.push(`exited; poll to collect ${exited.join(' ')}`)
+      if ((snapshot.omitted ?? 0) > 0) parts.push(`${snapshot.omitted} omitted`)
+      const text = parts.length > 0 ? parts.join(' | ') : 'none'
+      if (sessionState.commandSessionsKey !== text) {
+        const firstObservation = sessionState.commandSessionsKey === undefined
+        sessionState.commandSessionsKey = text
+        // The initial empty state is absent in Codex (only changes are shown).
+        if (!(firstObservation && text === 'none')) {
+          let anchorCallId
+          for (let i = input.length - 1; i >= 0; i -= 1) {
+            if (input[i]?.type === 'function_call_output') {
+              anchorCallId = input[i].call_id
+              break
+            }
+          }
+          const fragment = {
+            id: stableId('msg', `command_sessions:${text}`),
+            text: `<command_sessions>${text}</command_sessions>`,
+            ...(anchorCallId === undefined ? {} : { anchorCallId }),
+          }
+          sessionState.commandSessionFragments ??= []
+          sessionState.commandSessionFragments.push(fragment)
+        }
+      }
+      for (const fragment of sessionState.commandSessionFragments ?? []) {
+        const item = {
+          type: 'message',
+          id: fragment.id,
+          role: 'developer',
+          content: [{ type: 'input_text', text: fragment.text }],
+        }
+        if (fragment.anchorCallId !== undefined) {
+          const anchorIndex = input.findIndex((entry) =>
+            entry?.type === 'function_call_output' && entry.call_id === fragment.anchorCallId)
+          if (anchorIndex !== -1) {
+            input.splice(anchorIndex + 1, 0, item)
+            continue
+          }
+        }
+        input.push(item)
+      }
+    }
+    const lastUserMessage = [...(options.messages ?? [])].reverse().find((message) =>
+      message?.role === 'user'
+      && message?.source?.kind !== 'codex-context'
+      && message?.source?.kind !== 'compact-checkpoint'
+      && message?.source?.kind !== 'codex-mode'
+      && message?.source?.kind !== 'codex-hook'
+      && message?.source?.kind !== 'codex-goal-budget'
+      && message?.source?.kind !== 'codex-goal-objective'
+      && message?.source?.kind !== 'codex-hook-prompt'
+      // Codex injects multi-agent traffic without starting a new user turn.
+      && message?.source?.kind !== 'agent-message'
+      && message?.source?.kind !== 'subagent-settled')
+    const userKey = lastUserMessage === undefined
+      ? undefined
+      : `${lastUserMessage.id ?? ''}:${textOfContent(lastUserMessage.content)}`
+    const messageKind = lastUserMessage?.source?.kind === 'goal'
+      ? 'goal'
+      : lastUserMessage?.source?.kind === 'codex-review' ? 'review' : 'user'
+    if (!isCompaction && userKey !== undefined && userKey !== sessionState.lastUserKey) {
+      if (!isReview) sessionState.reviewParentTurnId = undefined
+      if (sessionState.lastUserKey !== undefined) {
+        // A new user turn starts a fresh turn id; tool-call follow-ups keep
+        // the turn id of the user message that opened it, like Codex.
+        const previousTurnId = sessionState.turnId
+        sessionState.previousTurnId = previousTurnId
+        sessionState.turnId = randomUUID()
+        sessionState.turnStartedAt = Date.now()
+        if (messageKind === 'goal') {
+          // Codex goal continuations open a goal-triggered turn that keeps
+          // the conversation's root turn and records its parent turn.
+          sessionState.turnTrigger = 'goal'
+          sessionState.parentTurnId = previousTurnId
+        } else {
+          sessionState.rootTurnId = sessionState.turnId
+          sessionState.turnTrigger = 'exec'
+          sessionState.parentTurnId = undefined
+        }
+      } else {
+        sessionState.turnTrigger = messageKind === 'goal' ? 'goal' : 'exec'
+      }
+      sessionState.lastUserKey = userKey
+    }
+    const turnId = sessionState.turnId
+    const windowNumber = sessionState.windowNumber
+    const installationId = config.installationId
+      || process.env.CODEX_INSTALLATION_ID
+      || '00000000-0000-4000-8000-000000000000'
+    const cwd = config.__cwd || config.cwd || process.cwd()
+    const workspaces = collectWorkspaceMetadata(cwd, !isCompaction)
+    // Codex's review runs as a review sub-agent: the parent session keeps
+    // its session_id, while the review thread has its own thread_id/window
+    // and records parent ids.
+    const reviewThreadId = isReview ? uuidFrom(`${sessionId}:review:${turnId}`) : sessionId
+    const reviewWindowNumber = isReview ? 0 : windowNumber
+    const reviewContextWindowId = isReview
+      ? uuidFrom(`${reviewThreadId}:0`)
+      : sessionState.contextWindowId
+    let parentTurnId = sessionState.rootTurnId
+    if (isReview) {
+      if (config.reviewParentTurnId !== undefined) {
+        parentTurnId = config.reviewParentTurnId
+      } else if (sessionState.reviewParentTurnId === undefined) {
+        // The review thread is spawned by the parent turn; Codex records the
+        // parent's turn id, distinct from the review thread's own turn id.
+        sessionState.reviewParentTurnId = sessionState.previousTurnId ?? randomUUID()
+        parentTurnId = sessionState.reviewParentTurnId
+      } else {
+        parentTurnId = sessionState.reviewParentTurnId
+      }
+    }
+    // A collab_spawn child shares its parent's session_id/prompt_cache_key
+    // and records the parent thread/turn ids; its own thread_id and window
+    // are fresh.
+    const parentState = parentSessionId === undefined
+      ? undefined
+      : state?.sessions?.get(parentSessionId)
+    const parentThreadId = isSubagent ? parentSessionId : undefined
+    const parentRootTurnId = parentState?.rootTurnId ?? parentState?.turnId ?? sessionState.rootTurnId
+    const parentTurn = parentState?.turnId ?? parentState?.rootTurnId ?? sessionState.rootTurnId
+    const metadata = {
+      installation_id: installationId,
+      session_id: parentThreadId ?? sessionId,
+      thread_id: isSubagent ? sessionId : reviewThreadId,
+      agent_name: '/root',
+      turn_id: turnId,
+      window_id: `${isSubagent ? sessionId : reviewThreadId}:${reviewWindowNumber}`,
+      window_number: reviewWindowNumber,
+      context_window_id: reviewContextWindowId,
+      request_kind: isCompaction ? 'compaction' : 'turn',
+      // Codex's HistoryInitialization describes how the runtime installed
+      // history (new/cleared/cold_resume/fork), not the context window.
+      history_initialization: sessionState.historyInitialization ?? 'new',
+    }
+    if (isReview) {
+      metadata.parent_thread_id = sessionId
+      metadata.parent_turn_id = parentTurnId
+      metadata.root_turn_id = parentTurnId
+      metadata.subagent_kind = 'review'
+      metadata.thread_source = 'subagent'
+    } else if (isSubagent) {
+      metadata.parent_thread_id = parentThreadId
+      metadata.parent_turn_id = parentTurn
+      metadata.root_turn_id = parentRootTurnId
+      metadata.subagent_kind = 'thread_spawn'
+      metadata.thread_source = 'subagent'
+      metadata.turn_trigger = 'exec'
+    } else {
+      metadata.root_turn_id = sessionState.rootTurnId
+      metadata.thread_source = 'user'
+      metadata.turn_trigger = sessionState.turnTrigger ?? 'exec'
+      if (sessionState.parentTurnId !== undefined) {
+        metadata.parent_turn_id = sessionState.parentTurnId
+      }
+    }
+    const policyMode = config.__policy?.mode ?? 'danger-full-access'
+    metadata.sandbox = policyMode === 'danger-full-access' ? 'none' : 'seccomp'
+    metadata.sandbox_mode = policyMode
+    metadata.auto_review_enabled = false
+    metadata.node_repl_auto_review_required = false
+    metadata.node_repl_disabled = false
+    if (workspaces !== undefined) metadata.workspaces = workspaces
+    metadata.turn_started_at_unix_ms = sessionState.turnStartedAt ?? Date.now()
+    metadata.analytics_enabled = true
+    if (isCompaction) {
+      metadata.compaction = sessionState.compactionMetadata ?? {
+        trigger: 'auto',
+        reason: 'context_limit',
+        implementation: 'responses',
+        phase: 'pre_turn',
+        strategy: 'memento',
+      }
+    } else {
+      metadata.model = options.model
+      metadata.reasoning_effort = options.reasoningEffort ?? 'medium'
+    }
+    const metadataSessionId = isSubagent ? parentThreadId : sessionId
+    const metadataThreadId = isSubagent ? sessionId : reviewThreadId
+    body.client_metadata = {
+      originator: config.originator || 'codex_exec',
+      'x-codex-installation-id': installationId,
+      turn_id: turnId,
+      'x-codex-turn-metadata': JSON.stringify(metadata),
+      session_id: metadataSessionId,
+      'x-codex-window-id': `${metadataThreadId}:${reviewWindowNumber}`,
+      thread_id: metadataThreadId,
+      root_turn_id: metadata.root_turn_id,
+    }
+    if (isReview) {
+      body.client_metadata['x-codex-parent-thread-id'] = sessionId
+      body.client_metadata['x-openai-subagent'] = 'review'
+      body.client_metadata.parent_turn_id = parentTurnId
+    } else if (isSubagent) {
+      body.client_metadata['x-codex-parent-thread-id'] = parentThreadId
+      body.client_metadata['x-openai-subagent'] = 'collab_spawn'
+      body.client_metadata.parent_turn_id = parentTurn
+    } else if (sessionState.parentTurnId !== undefined) {
+      body.client_metadata.parent_turn_id = sessionState.parentTurnId
+    }
+  }
+  return body
+}
+
+function mapUsage(usage) {
+  if (!usage) return undefined
+  const cached = Number(usage.input_tokens_details?.cached_tokens ?? 0)
+  const inputTokens = Math.max(0, Number(usage.input_tokens ?? 0) - cached)
+  const outputTokens = Number(usage.output_tokens ?? 0)
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens: Number(usage.total_tokens ?? inputTokens + cached + outputTokens),
+    ...(cached > 0 ? { cacheReadTokens: cached } : {}),
+  }
+}
+
+const CONTEXT_OVERFLOW_PATTERN = /context[_ ]length|context[_ ]window|maximum context|too many tokens|token limit|context_length_exceeded|context window exceeded/i
+
+function redactSecrets(text) {
+  return String(text ?? '')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/(authorization\s*[:=]\s*)["']?[^\s"',;]+/gi, '$1[REDACTED]')
+}
+
+function failureCodeFor({ code, errorCode, message, status }) {
+  const rawCode = typeof errorCode === 'string' ? errorCode.toLowerCase() : ''
+  if (rawCode.length > 0) {
+    if (rawCode.includes('rate_limit')) return 'RATE_LIMIT'
+    if (rawCode.includes('context_length') || rawCode.includes('context_window')) return 'CONTEXT_WINDOW_EXCEEDED'
+    if (rawCode.includes('invalid_api_key') || rawCode.includes('authentication') || rawCode.includes('unauthorized')) return 'AUTH'
+    if (rawCode.includes('server_error') || rawCode.includes('internal')) return 'SERVER'
+    if (rawCode.includes('timeout')) return 'TIMEOUT'
+  }
+  if (typeof code === 'string' && code.length > 0) return code
+  if (status === 401 || status === 403) return 'AUTH'
+  if (status === 429) return 'RATE_LIMIT'
+  if (typeof status === 'number' && status >= 500) return 'SERVER'
+  if ((status === 400 || status === 413) && CONTEXT_OVERFLOW_PATTERN.test(message)) {
+    return 'CONTEXT_WINDOW_EXCEEDED'
+  }
+  if (CONTEXT_OVERFLOW_PATTERN.test(message)) return 'CONTEXT_WINDOW_EXCEEDED'
+  return undefined
+}
+
+function failureChunk(message, signal, options = {}) {
+  const safeMessage = redactSecrets(options.messageOverride ?? (message || (signal?.aborted ? 'aborted' : 'response error')))
+  let code = failureCodeFor({
+    code: options.code,
+    errorCode: options.errorCode,
+    message: safeMessage,
+    status: options.status,
+  })
+  if (code === undefined && signal?.aborted) code = 'ABORTED'
+  if (code === undefined && options.network === true) code = 'TRANSPORT'
+  if (code === undefined && options.timeout === true) code = 'TIMEOUT'
+  if (code === undefined && options.streamClosed === true) code = 'STREAM_CLOSED'
+  if (code === undefined && options.empty === true) code = 'EMPTY_RESPONSE'
+  if (code === undefined && /ended before response\.completed|stream closed/i.test(safeMessage)) code = 'STREAM_CLOSED'
+  if (code === undefined && /fetch failed|ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|socket hang up|network/i.test(safeMessage)) code = 'TRANSPORT'
+  if (code === undefined) code = 'PI_AI_ERROR'
+  const failure = {
+    message: safeMessage,
+    code,
+    ...(options.status !== undefined ? { status: options.status } : {}),
+    ...(options.retryAfterMs !== undefined && options.retryAfterMs > 0
+      ? { providerRetryAfterMs: options.retryAfterMs }
+      : {}),
+    ...(options.errorCode !== undefined ? { errorCode: options.errorCode } : {}),
+  }
+  const aborted = code === 'ABORTED' && signal?.aborted === true
+  return {
+    type: 'finish',
+    reason: aborted
+      ? { kind: 'aborted', failure }
+      : { kind: 'error', failure },
+  }
+}
+
+function retryAfterMsFromHeaders(headers) {
+  if (headers === undefined || headers === null) return undefined
+  const rawMs = headers.get?.('retry-after-ms')
+  if (rawMs !== null && rawMs !== undefined) {
+    const value = Number(rawMs)
+    if (Number.isFinite(value) && value >= 0) return Math.trunc(value)
+  }
+  const raw = headers.get?.('retry-after')
+  if (raw === null || raw === undefined) return undefined
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.trunc(seconds * 1000)
+  const timestamp = Date.parse(raw)
+  if (Number.isFinite(timestamp)) return Math.max(0, timestamp - Date.now())
+  return undefined
+}
+
+async function resolveApiKey(ctx, ref) {
+  const credentials = ctx.get('credentials')
+  if (credentials !== undefined) {
+    try {
+      const hit = await credentials.resolve(ref)
+      if (hit?.value && hit.value.trim().length > 0) return hit.value.trim()
+    } catch {
+      // fall through to env
+    }
+  }
+  const env = process.env[ref]
+  if (env && env.trim().length > 0) return env.trim()
+  throw new Error(`codex-replica: no credential for ${ref}`)
+}
+
+const MAX_CAPTURE_BYTES = 64 * 1024 * 1024
+
+function appendCapture(captureFile, record) {
+  if (!captureFile) return
+  try {
+    const directory = dirname(captureFile)
+    const directoryExisted = existsSync(directory)
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    if (!directoryExisted) {
+      try {
+        chmodSync(directory, 0o700)
+      } catch {
+        // Keep the newly created directory if the filesystem refuses chmod.
+      }
+    }
+    try {
+      if (statSync(captureFile).size >= MAX_CAPTURE_BYTES) {
+        renameSync(captureFile, `${captureFile}.1`)
+      }
+    } catch {
+      // First write: no existing capture to rotate.
+    }
+    appendFileSync(captureFile, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 })
+  } catch (error) {
+    process.stderr.write(`codex-replica capture failed: ${error?.message ?? error}\n`)
+  }
+}
+
+function recordBody(captureFile, body, transport = 'responses', purpose = undefined) {
+  if (!captureFile) return
+  appendCapture(captureFile, {
+    capturedAt: new Date().toISOString(),
+    transport,
+    purpose,
+    body,
+  })
+}
+
+function recordStreamEvent(captureFile, event) {
+  if (!captureFile) return
+  appendCapture(captureFile, {
+    capturedAt: new Date().toISOString(),
+    transport: 'responses',
+    streamEvent: event,
+  })
+}
+
+function webSearchText(item) {
+  const action = item?.action
+  if (typeof action?.query === 'string' && action.query.length > 0) {
+    return `Web search: ${action.query}`
+  }
+  if (typeof action?.type === 'string' && action.type.length > 0) {
+    return `Web search: ${action.type}`
+  }
+  return 'Web search'
+}
+
+/**
+ * Stream a Codex-shaped Responses request and translate SSE events into DSH
+ * StreamChunks.
+ */
+export async function* streamResponses(ctx, options, config = {}) {
+  const baseURL = String(config.baseURL || 'https://workbuddy.sepic.space/v1').replace(/\/+$/, '')
+  const apiKeyEnv = config.apiKeyEnv || 'WBCN_API_KEY'
+  let apiKey
+  try {
+    apiKey = await resolveApiKey(ctx, apiKeyEnv)
+  } catch (error) {
+    yield failureChunk(error?.message ?? String(error), options.signal)
+    return
+  }
+  const filteredOptions = options.messages === undefined
+    ? options
+    : { ...options, messages: filterCodexMessages(options.messages) }
+  const attachments = ctx.get('attachments')
+  const imageCache = new Map()
+  const resolveImage = (attachment) => {
+    if (attachments === undefined || attachment?.attachmentId === undefined) return undefined
+    return imageCache.get(attachment.attachmentId)
+  }
+  if (attachments !== undefined) {
+    const refs = []
+    for (const message of filteredOptions.messages ?? []) {
+      for (const block of message?.content ?? []) {
+        if (block?.type === 'image' && block.offloaded !== true && block.attachment?.attachmentId !== undefined) {
+          refs.push(block.attachment)
+        }
+      }
+    }
+    for (const ref of refs) {
+      if (imageCache.has(ref.attachmentId)) continue
+      try {
+        const stored = await attachments.readImage(ref, options.signal)
+        imageCache.set(ref.attachmentId, imageDataUrl(stored.ref?.mediaType ?? ref.mediaType, stored.data))
+      } catch {
+        imageCache.set(ref.attachmentId, undefined)
+      }
+    }
+  }
+  let sessionHeader
+  let session
+  if (options.sessionId !== undefined) {
+    try {
+      session = ctx.get('sessions')?.get?.(options.sessionId)
+      sessionHeader = session?.header
+    } catch {
+      sessionHeader = undefined
+      session = undefined
+    }
+  }
+  const cwd = resolveWorkspaceCwd(ctx, session, config.cwd)
+  const policy = resolvePolicy(ctx, session, cwd)
+  const body = buildResponsesRequest(
+    filteredOptions,
+    {
+      ...config,
+      ...(cwd === undefined ? {} : { __cwd: cwd }),
+      ...(sessionHeader === undefined ? {} : { __sessionHeader: sessionHeader }),
+      __permissionText: permissionTextFor(policy),
+      __policy: policy,
+    },
+    resolveImage,
+  )
+  recordBody(config.captureFile, body, 'responses', options.purpose)
+  if (options.signal?.aborted) {
+    yield failureChunk('aborted', options.signal)
+    return
+  }
+  const idleTimeoutMs = Number.isFinite(config.streamIdleTimeoutMs) && config.streamIdleTimeoutMs > 0
+    ? Math.trunc(config.streamIdleTimeoutMs)
+    : 120_000
+  let idleTimedOut = false
+  let idleTimer
+  const idleController = new AbortController()
+  const resetIdle = () => {
+    if (idleTimer !== undefined) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      idleTimedOut = true
+      idleController.abort(new Error('stream idle timeout'))
+    }, idleTimeoutMs)
+  }
+  const clearIdle = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+  }
+  let combinedSignal
+  try {
+    combinedSignal = options.signal === undefined
+      ? idleController.signal
+      : AbortSignal.any([options.signal, idleController.signal])
+  } catch {
+    combinedSignal = idleController.signal
+  }
+  resetIdle()
+  let response
+  try {
+    response = await fetch(`${baseURL}/responses`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'User-Agent': 'deepseek-harness-codex-replica',
+      },
+      body: JSON.stringify(body),
+      signal: combinedSignal,
+    })
+  } catch (error) {
+    clearIdle()
+    if (idleTimedOut) {
+      yield failureChunk('Responses request timed out', options.signal, { timeout: true })
+    } else if (options.signal?.aborted) {
+      yield failureChunk(error?.message ?? 'aborted', options.signal)
+    } else {
+      yield failureChunk(error?.message ?? String(error), options.signal, { network: true })
+    }
+    return
+  }
+  if (!response.ok) {
+    let text = ''
+    try {
+      text = await response.text()
+    } catch {
+      // ignore
+    }
+    clearIdle()
+    const retryAfterMs = retryAfterMsFromHeaders(response.headers)
+    const redacted = redactSecrets(text).slice(0, 1200)
+    let upstreamCode
+    let upstreamMessage
+    try {
+      const parsed = JSON.parse(text)
+      const error = parsed?.error ?? parsed
+      if (typeof error?.code === 'string') upstreamCode = error.code
+      if (typeof error?.message === 'string') upstreamMessage = error.message
+    } catch {
+      // Non-JSON error body; fall back to the raw truncated text.
+    }
+    yield failureChunk(`Responses error ${response.status}: ${redacted}`, options.signal, {
+      status: response.status,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      ...(upstreamCode !== undefined ? { errorCode: upstreamCode } : {}),
+      ...(upstreamMessage !== undefined ? { errorMessage: upstreamMessage } : {}),
+      ...(upstreamMessage !== undefined ? { messageOverride: upstreamMessage } : {}),
+    })
+    return
+  }
+  resetIdle()
+
+  const blocks = new Map()
+  let nextIndex = 0
+  let finished = false
+  let sawToolCall = false
+  const advanceCompactionWindow = () => {
+    if (options.purpose !== 'compaction') return
+    const sessionState = ensureSessionState(config, options.sessionId)
+    sessionState.windowNumber = (sessionState.windowNumber ?? 0) + 1
+    sessionState.contextWindowId = uuidFrom(`${String(options.sessionId)}:${sessionState.windowNumber}`)
+    delete sessionState.compactionMetadata
+  }
+  const normalizeToolName = (item, fallback) => {
+    let name = String(item?.name ?? fallback ?? '')
+    const namespace = typeof item?.namespace === 'string' && item.namespace.length > 0
+      ? item.namespace
+      : (CODEX_NAMESPACES.get(name)?.name)
+    if (namespace !== undefined && name.startsWith(`${namespace}.`)) name = name.slice(namespace.length + 1)
+    return name
+  }
+  const ensureBlock = (outputIndex, kind, item) => {
+    let block = blocks.get(outputIndex)
+    if (block !== undefined) return block
+    const index = nextIndex++
+    block = {
+      kind,
+      index,
+      id: item?.call_id ?? item?.id ?? '',
+      name: normalizeToolName(item, undefined),
+      text: '',
+      item,
+    }
+    blocks.set(outputIndex, block)
+    return block
+  }
+  const yieldBlockStart = (block) => {
+    if (block.kind === 'reasoning') {
+      return { type: 'block-start', index: block.index, blockType: 'reasoning' }
+    }
+    if (block.kind === 'text') {
+      return { type: 'block-start', index: block.index, blockType: 'text' }
+    }
+    return { type: 'block-start', index: block.index, blockType: 'tool-call' }
+  }
+  const chunks = []
+  const push = (chunk) => chunks.push(chunk)
+  let stop = false
+  const handleEvent = (event) => {
+    const type = event?.type
+    if (type === 'response.output_item.added') {
+      const item = event.item
+      if (item?.type === 'reasoning') {
+        const block = ensureBlock(event.output_index, 'reasoning', item)
+        push(yieldBlockStart(block))
+      } else if (item?.type === 'message') {
+        const block = ensureBlock(event.output_index, 'text', item)
+        push(yieldBlockStart(block))
+      } else if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
+        sawToolCall = true
+        const block = ensureBlock(event.output_index, 'tool-call', item)
+        push(yieldBlockStart(block))
+      } else if (item?.type === 'web_search_call') {
+        const block = ensureBlock(event.output_index, 'text', item)
+        block.webSearch = true
+        push(yieldBlockStart(block))
+      }
+    } else if (type.startsWith('response.web_search_call.')) {
+      const block = ensureBlock(event.output_index, 'text', event.item)
+      block.webSearch = true
+      if (event.item !== undefined) block.item = event.item
+    } else if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') {
+      const block = ensureBlock(event.output_index, 'reasoning', event.item)
+      block.text += event.delta ?? ''
+      push({ type: 'reasoning-delta', index: block.index, text: event.delta ?? '' })
+    } else if (type === 'response.output_text.delta') {
+      const block = ensureBlock(event.output_index, 'text', event.item)
+      block.text += event.delta ?? ''
+      push({ type: 'text-delta', index: block.index, text: event.delta ?? '' })
+    } else if (type === 'response.function_call_arguments.delta') {
+      const block = ensureBlock(event.output_index, 'tool-call', event.item)
+      block.text += event.delta ?? ''
+      push({
+        type: 'tool-call-delta',
+        index: block.index,
+        id: block.id,
+        ...(block.name !== undefined ? { name: block.name } : {}),
+        argumentsDelta: event.delta ?? '',
+      })
+    } else if (type === 'response.custom_tool_call_input.delta') {
+      const block = ensureBlock(event.output_index, 'tool-call', event.item)
+      block.text += event.delta ?? ''
+      push({
+        type: 'tool-call-delta',
+        index: block.index,
+        id: block.id,
+        ...(block.name !== undefined ? { name: block.name } : {}),
+        argumentsDelta: event.delta ?? '',
+      })
+    } else if (type === 'response.output_item.done') {
+      const item = event.item
+      let block = blocks.get(event.output_index)
+      if (block === undefined && (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call')) {
+        sawToolCall = true
+        block = ensureBlock(event.output_index, 'tool-call', item)
+        push(yieldBlockStart(block))
+      }
+      if (block === undefined) return
+      if (block.kind === 'reasoning') {
+        const full = (item?.summary ?? []).map((part) => part.text ?? '').join('') || block.text
+        block.text = full
+        push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: full } })
+      } else if (block.kind === 'text' && (block.webSearch === true || item?.type === 'web_search_call')) {
+        const full = webSearchText(item)
+        block.text = full
+        recordStreamEvent(config.captureFile, { item })
+        push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
+      } else if (block.kind === 'text') {
+        const full = (item?.content ?? []).map((part) => part.text ?? '').join('') || block.text
+        block.text = full
+        push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
+      } else if (block.kind === 'tool-call') {
+        if (item?.type === 'tool_search_call') {
+          const args = typeof item.arguments === 'string'
+            ? item.arguments
+            : JSON.stringify(item.arguments ?? {})
+          block.text = args
+          push({
+            type: 'block-end',
+            index: block.index,
+            block: {
+              type: 'tool-call',
+              id: String(item.call_id ?? item.id ?? block.id),
+              name: String(item.name ?? 'tool_search'),
+              arguments: args,
+            },
+          })
+        } else if (item?.type === 'custom_tool_call') {
+          const rawInput = String(item.input ?? block.text ?? '')
+          const args = JSON.stringify({ input: rawInput })
+          block.text = args
+          push({
+            type: 'block-end',
+            index: block.index,
+            block: {
+              type: 'tool-call',
+              id: String(item.call_id ?? block.id),
+              name: normalizeToolName(item, block.name),
+              arguments: args,
+            },
+          })
+        } else {
+          const args = String(item?.arguments ?? block.text ?? '{}')
+          block.text = args
+          push({
+            type: 'block-end',
+            index: block.index,
+            block: {
+              type: 'tool-call',
+              id: String(item?.call_id ?? block.id),
+              name: normalizeToolName(item, block.name),
+              arguments: args,
+            },
+          })
+        }
+      }
+    } else if (type === 'response.completed' || type === 'response.incomplete') {
+      const responseInfo = event.response ?? {}
+      const usage = mapUsage(responseInfo.usage)
+      if (usage !== undefined) push({ type: 'usage', usage })
+      if (blocks.size === 0 && !sawToolCall) {
+        push(failureChunk('Responses stream completed without output', options.signal, { empty: true }))
+        finished = true
+        return
+      }
+      if (type === 'response.completed' && options.purpose === 'compaction') {
+        advanceCompactionWindow()
+      }
+      let reason
+      if (responseInfo.status === 'incomplete' && responseInfo.incomplete_details?.reason === 'max_output_tokens') {
+        reason = { kind: 'max-tokens' }
+      } else if (sawToolCall) {
+        reason = { kind: 'tool-calls' }
+      } else {
+        reason = { kind: 'stop' }
+      }
+      push({ type: 'finish', reason })
+      finished = true
+    } else if (type === 'response.failed' || type === 'error') {
+      const message = event.response?.error?.message
+        ?? event.error?.message
+        ?? event.message
+        ?? 'Responses API error'
+      const errorCode = event.response?.error?.code
+        ?? event.error?.code
+        ?? event.code
+      const status = typeof event.response?.status === 'number' ? event.response.status : undefined
+      push(failureChunk(message, options.signal, {
+        ...(typeof errorCode === 'string' ? { errorCode } : {}),
+        ...(status !== undefined ? { status } : {}),
+      }))
+      finished = true
+    }
+  }
+
+  const reader = response.body?.getReader()
+  if (reader === undefined) {
+    clearIdle()
+    yield failureChunk('Responses returned no body', options.signal, { streamClosed: true })
+    return
+  }
+  let abortReject
+  const abortPromise = new Promise((_, reject) => { abortReject = reject })
+  abortPromise.catch(() => {})
+  const onAbort = () => {
+    abortReject(Object.assign(new Error(idleTimedOut ? 'stream idle timeout' : 'aborted'), { name: 'AbortError' }))
+  }
+  combinedSignal.addEventListener('abort', onAbort, { once: true })
+  if (combinedSignal.aborted) onAbort()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let dataLines = []
+  const dispatch = (data) => {
+    if (data.trim() === '[DONE]') {
+      if (!finished) {
+        if (blocks.size > 0) {
+          if (options.purpose === 'compaction') advanceCompactionWindow()
+          push({ type: 'finish', reason: { kind: sawToolCall ? 'tool-calls' : 'stop' } })
+          finished = true
+        } else {
+          push(failureChunk('Responses stream ended with [DONE] without output', options.signal, { empty: true }))
+          finished = true
+        }
+      }
+      stop = true
+      return true
+    }
+    try {
+      handleEvent(JSON.parse(data))
+    } catch {
+      // Ignore malformed SSE frames; the stream still terminates with a
+      // response.completed or response.failed event.
+    }
+    return false
+  }
+  const consumeLine = (rawLine) => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (line === '') {
+      if (dataLines.length === 0) return false
+      const data = dataLines.join('\n')
+      dataLines = []
+      return dispatch(data)
+    }
+    if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+    return false
+  }
+  try {
+    while (!finished && !stop) {
+      const { value, done } = await Promise.race([reader.read(), abortPromise])
+      if (done) break
+      resetIdle()
+      buffer += decoder.decode(value, { stream: true })
+      let newline
+      while ((newline = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, newline)
+        buffer = buffer.slice(newline + 1)
+        const ended = consumeLine(line)
+        while (chunks.length > 0) yield chunks.shift()
+        if (ended) break
+      }
+      if (stop) break
+    }
+    if (!stop) {
+      buffer += decoder.decode()
+      if (buffer.length > 0) {
+        const ended = consumeLine(buffer)
+        while (chunks.length > 0) yield chunks.shift()
+        if (ended) stop = true
+      }
+      if (!stop && dataLines.length > 0) {
+        dispatch(dataLines.join('\n'))
+        dataLines = []
+        while (chunks.length > 0) yield chunks.shift()
+      }
+    }
+    while (chunks.length > 0) yield chunks.shift()
+    if (!finished) {
+      yield failureChunk('WorkBuddy Responses stream ended before response.completed', options.signal, { streamClosed: true })
+    }
+  } catch (error) {
+    while (chunks.length > 0) yield chunks.shift()
+    if (idleTimedOut) {
+      yield failureChunk('Responses stream timed out after idle', options.signal, { timeout: true })
+    } else if (options.signal?.aborted) {
+      yield failureChunk(error?.message ?? 'aborted', options.signal)
+    } else {
+      yield failureChunk(error?.message ?? String(error), options.signal, { network: true })
+    }
+  } finally {
+    clearIdle()
+    combinedSignal.removeEventListener('abort', onAbort)
+    await reader.cancel().catch(() => {})
+  }
+}
+
+export const CODEX_TRANSPORT_DEFAULTS = Object.freeze({
+  freeformApplyPatch: true,
+  namespaces: true,
+  toolSearch: true,
+  toolSearchCall: true,
+  toolSearchOutput: true,
+  goalObjectiveContext: true,
+  hostedWebSearch: true,
+  toolsContext: true,
+  skillsInstructions: true,
+  deferTools: true,
+})
+
+export function applyCodexTransportDefaults(config = {}) {
+  return { ...CODEX_TRANSPORT_DEFAULTS, ...config }
+}
+
+export function createCodexResponsesAdapter(ctx, config = {}) {
+  const provider = config.provider || 'codex-replica'
+  const upstream = config.upstreamProvider || 'wbcn'
+  if (upstream === provider) throw new Error('codex-replica: upstreamProvider must differ from provider')
+
+  const state = { sessions: new Map() }
+  config = { ...applyCodexTransportDefaults(config), __state: state }
+  if (typeof ctx?.on === 'function') {
+    ctx.on('agent/created', ({ agent, source }) => {
+      const id = agent?.session?.id ?? agent?.id
+      if (id === undefined) return
+      const sessionState = ensureSessionState(config, String(id))
+      sessionState.historyInitialization = source === 'resume'
+        ? 'cold_resume'
+        : source === 'clear' ? 'cleared' : 'new'
+      if (source === 'resume') {
+        try {
+          const events = agent?.session?.snapshotEvents?.() ?? []
+          const completedCompactions = events.filter((event) =>
+            event?.type === 'compaction/end' && event?.data?.error === undefined).length
+          sessionState.windowNumber = completedCompactions
+          sessionState.contextWindowId = uuidFrom(`${String(id)}:${completedCompactions}`)
+        } catch {
+          // Keep the in-memory window if history is unavailable.
+        }
+      }
+    })
+    ctx.on('session/event', (session, event) => {
+      if (session?.id === undefined) return
+      if (event?.type === 'compaction/start') {
+        const sessionState = ensureSessionState(config, String(session.id))
+        const manual = event?.data?.sourceCommandId !== undefined
+        sessionState.compactionMetadata = {
+          trigger: manual ? 'manual' : 'auto',
+          reason: manual ? 'user_requested' : 'context_limit',
+          implementation: 'responses',
+          phase: manual ? 'standalone_turn' : 'pre_turn',
+          strategy: 'memento',
+        }
+      } else if (event?.type === 'compaction/end') {
+        const sessionState = state.sessions.get(String(session.id))
+        if (sessionState !== undefined) delete sessionState.compactionMetadata
+      }
+    })
+    ctx.on('agent/disposed', ({ agent }) => {
+      const id = agent?.session?.id ?? agent?.id
+      if (id !== undefined) state.sessions.delete(String(id))
+    })
+  }
+  return {
+    providerInfo(route) {
+      return { id: route, name: config.displayName || 'Codex Replica' }
+    },
+    providerRetryPolicy() {
+      return undefined
+    },
+    imageRequestPricing() {
+      return undefined
+    },
+    imageRequestTarget(_route, _model, image) {
+      return {
+        width: image.width,
+        height: image.height,
+        maxImageBytes: image.bytes,
+        imageTargetBytes: image.bytes,
+      }
+    },
+    async listModels(route) {
+      // DSH validates that every catalog entry belongs to the queried route,
+      // so re-brand upstream entries with this route's provider id.
+      const models = await ctx.llm.listModels(upstream)
+      const seen = new Set()
+      const out = []
+      for (const model of models ?? []) {
+        const id = model?.id
+        if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
+        seen.add(id)
+        out.push({
+          ...model,
+          provider: route,
+          id,
+          name: model.name || id,
+        })
+      }
+      return out
+    },
+    async resolveModel(route, model, signal) {
+      const info = await ctx.llm.resolveModelInfo(upstream, model, signal)
+      // DSH materializes the route's reasoning default when a call omits an
+      // effort (notably compaction). Codex's compaction shares the request's
+      // selected effort (medium for the gpt-5.5 profile), so pin this route's
+      // default to the replica effort rather than the upstream provider's.
+      const desiredEffort = config.reasoningEffort || 'medium'
+      const supportsEffort = info?.reasoning?.efforts?.some((effort) => effort.id === desiredEffort) === true
+      const reasoning = info?.reasoning === undefined
+        ? info?.reasoning
+        : supportsEffort
+          ? { ...info.reasoning, defaultEffort: desiredEffort }
+          : info.reasoning
+      return {
+        ...info,
+        ...(reasoning === undefined ? {} : { reasoning }),
+        provider: route,
+        id: model,
+        name: info?.name ?? model,
+      }
+    },
+    async prepareCall(route, model, signal) {
+      const info = await this.resolveModel(route, model, signal)
+      return {
+        model: info,
+        stream: (options) => this.stream(options),
+      }
+    },
+    async *stream(options) {
+      yield* streamResponses(ctx, options, config)
+    },
+  }
+}
