@@ -142,3 +142,93 @@ test('PreCompact skips hooks when compaction does not run and manual compactNow 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('compaction carryover selects newest real user text under the 20k budget and preserves order', async () => {
+  const { computeCompactionCarryover, COMPACT_USER_MESSAGE_MAX_TOKENS } = await import('../src/compaction-state.js')
+  assert.equal(COMPACT_USER_MESSAGE_MAX_TOKENS, 20_000)
+  const events = [
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'oldest' }] } },
+    { type: 'assistant/message', data: { content: [{ type: 'text', text: 'assistant' }] } },
+    { type: 'user/message', data: { source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'env' }] } },
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'newest' }] } },
+  ]
+  assert.deepEqual(computeCompactionCarryover(events, 20_000), [{ text: 'oldest' }, { text: 'newest' }])
+  assert.deepEqual(computeCompactionCarryover(events, 2), [{ text: 'newest' }])
+  const truncated = computeCompactionCarryover([
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'abcdefghij'.repeat(20) }] } },
+  ], 10)
+  assert.equal(truncated.length, 1)
+  assert.match(truncated[0].text, /tokens truncated/)
+  assert.ok(Buffer.byteLength(truncated[0].text, 'utf8') <= 40)
+  const media = computeCompactionCarryover([
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'caption' }, { type: 'image', attachment: { name: 'x.png' } }] } },
+  ], 20_000)
+  assert.deepEqual(media, [{ text: 'caption' }])
+})
+
+test('Responses request places post-compaction context and carryover before the summary', async () => {
+  const { buildResponsesRequest } = await import('../src/responses-transport.js')
+  const { setCompactionCarryover, clearCompactionCarryover } = await import('../src/compaction-state.js')
+  setCompactionCarryover('sess-carry', [{ text: 'old user' }])
+  try {
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [
+        { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: '<compacted-summary>SUMMARY</compacted-summary>' }] },
+        { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: '<environment_context>ENV</environment_context>' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'new user' }] },
+      ],
+    }, { __sessionHeader: { id: 'sess-carry' } })
+    const texts = body.input.map((item) => item.content?.[0]?.text ?? '')
+    assert.equal(texts.length, 4)
+    assert.match(texts[0], /<environment_context>ENV<\/environment_context>/)
+    assert.equal(texts[1], 'old user')
+    assert.match(texts[2], /Another language model started to solve this problem/)
+    assert.match(texts[2], /SUMMARY/)
+    assert.equal(texts[3], 'new user')
+  } finally {
+    clearCompactionCarryover('sess-carry')
+  }
+})
+
+test('compaction wrapper expands auto selection to the full prefix and records carryover with fallback', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-compact-select-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: { PreCompact: [{ hooks: [{ type: 'command', command: `printf '{"continue":true}'` }] }] },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const calls = []
+    let failExpanded = true
+    const engine = {
+      async compactIfNeeded(agent, trigger, signal) {
+        return this.compactRegion('u1', 'u1', agent, signal)
+      },
+      async compactRegion(start, end) {
+        calls.push([start, end])
+        if (failExpanded && start === 'u1' && end === 'a1') throw new Error('compactRegion: end seq a1 is not a balanced boundary')
+        return { shadowedSeqs: [start, end] }
+      },
+      async compactNow() { return null },
+    }
+    const { agent } = makeHarness(dir, engine)
+    agent.session.surface = { nodes: ['sys', 'u1', 'a1'] }
+    agent.session.eventAt = (seq) => (seq === 'sys' ? { type: 'system/message' } : { type: 'user/message' })
+    agent.session.snapshotEvents = () => [
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'old user' }] } },
+    ]
+    const result = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal)
+    assert.deepEqual(result, { shadowedSeqs: ['u1', 'u1'] })
+    assert.deepEqual(calls, [['u1', 'a1'], ['u1', 'u1']])
+    const { getCompactionCarryover, clearCompactionCarryover } = await import('../src/compaction-state.js')
+    assert.deepEqual(getCompactionCarryover('sess-1'), [{ text: 'old user' }])
+    clearCompactionCarryover('sess-1')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})

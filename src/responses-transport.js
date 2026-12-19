@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { filterCodexMessages, reorderTools } from './provider.js'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { reviewRubricText } from './modes.js'
+import { getCompactionCarryover } from './compaction-state.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
@@ -617,11 +618,36 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
 
   const customTools = new Set()
   if (config.freeformApplyPatch === true) customTools.add('apply_patch')
+  const compactionSessionId = String(options.sessionId ?? config.__sessionHeader?.id ?? '')
+  let pendingCompaction
+  const appendCompactionCarryover = () => {
+    const carryover = getCompactionCarryover(compactionSessionId)
+    if (carryover === undefined) return
+    for (const entry of carryover) {
+      input.push({
+        type: 'message',
+        id: stableId('msg', `compaction-carryover:${entry.text}`),
+        role: 'user',
+        content: [{ type: 'input_text', text: entry.text }],
+      })
+      sawRealUserItem = true
+    }
+  }
+  const flushPendingCompaction = () => {
+    if (pendingCompaction === undefined) return
+    appendCompactionCarryover()
+    input.push(pendingCompaction)
+    pendingCompaction = undefined
+  }
   /** @type {Map<string, string>} call id -> tool name */
   const callNames = new Map()
 
   for (; index < (options.messages?.length ?? 0); index++) {
     const message = options.messages[index]
+    if (pendingCompaction !== undefined
+      && !(message.role === 'user' && message.source?.kind === 'codex-context')) {
+      flushPendingCompaction()
+    }
     if (message.role === 'user') {
       if (message.source?.kind === 'codex-hook-prompt') {
         const prompt = String(message.source.prompt ?? textOfContent(message.content))
@@ -708,13 +734,19 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         ? convertUserContent(message.content, resolveImage)
         : [{ type: 'input_text', text: rewritten }]
       if (content.length > 0) {
-        input.push({
+        const item = {
           type: 'message',
           id: stableId('msg', `${message.id ?? ''}:${textOfContent(message.content)}`),
           role: 'user',
           content,
-        })
+        }
+        if (message.source?.kind === 'compact-checkpoint') {
+          pendingCompaction = item
+          continue
+        }
+        input.push(item)
         if (message.source?.kind !== 'codex-context') sawRealUserItem = true
+        else if (pendingCompaction !== undefined) flushPendingCompaction()
       }
       continue
     }
@@ -879,6 +911,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
     }
   }
+
+  flushPendingCompaction()
 
   const body = {
     model: options.model,

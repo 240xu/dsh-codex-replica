@@ -1,0 +1,135 @@
+// Shared in-process carryover state for Codex's post-compaction user messages.
+//
+// DSH keeps its shadowed history out of the active surface after compaction,
+// while Codex retains the newest real user messages up to a 20,000-token
+// budget before appending the summary. The compaction wrapper computes those
+// messages before the transaction; the transport replays them immediately
+// before the summary item. Context refresh on resume rebuilds the state from
+// the durable DSH session log if the process was restarted.
+
+export const COMPACT_USER_MESSAGE_MAX_TOKENS = 20_000
+const APPROX_BYTES_PER_TOKEN = 4
+
+/** @type {Map<string, Array<{ text: string }>>} */
+const carryovers = new Map()
+
+function byteLength(text) {
+  return Buffer.byteLength(text, 'utf8')
+}
+
+function approxTokens(text) {
+  const bytes = byteLength(text)
+  return bytes === 0 ? 0 : Math.ceil(bytes / APPROX_BYTES_PER_TOKEN)
+}
+
+function truncateHeadTail(text, maxBytes) {
+  if (maxBytes <= 0) return ''
+  if (byteLength(text) <= maxBytes) return text
+  const notice = `…${Math.max(1, Math.ceil((byteLength(text) - maxBytes) / APPROX_BYTES_PER_TOKEN))} tokens truncated…`
+  const noticeBytes = byteLength(notice)
+  if (maxBytes <= noticeBytes) return text.slice(0, Math.max(0, maxBytes))
+  const available = maxBytes - noticeBytes
+  const headBytes = Math.floor(available / 2)
+  const tailBytes = available - headBytes
+  const chars = [...text]
+  let head = ''
+  let headUsed = 0
+  for (const char of chars) {
+    const bytes = byteLength(char)
+    if (headUsed + bytes > headBytes) break
+    head += char
+    headUsed += bytes
+  }
+  let tail = ''
+  let tailUsed = 0
+  for (let index = chars.length - 1; index >= 0; index--) {
+    const char = chars[index]
+    const bytes = byteLength(char)
+    if (tailUsed + bytes > tailBytes) break
+    tail = char + tail
+    tailUsed += bytes
+  }
+  return `${head}${notice}${tail}`
+}
+
+function realUserMessageText(event) {
+  if (event?.type !== 'user/message') return undefined
+  const data = event.data ?? {}
+  const sourceKind = data.source?.kind ?? data.message?.source?.kind
+  if (sourceKind !== undefined && sourceKind !== 'user') return undefined
+  const content = data.content ?? data.message?.content
+  if (!Array.isArray(content)) return undefined
+  const parts = []
+  let hasNonText = false
+  for (const block of content) {
+    if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+    else hasNonText = true
+  }
+  const text = parts.join('')
+  // Codex's non-text input drops media and keeps only the text parts (or an
+  // empty text fallback for media-only input).
+  return { text, hasNonText }
+}
+
+/**
+ * Select real user messages newest-first under Codex's 20k-token carryover
+ * budget, then restore chronological order.
+ * @param {readonly any[]} events session events in log order.
+ * @param {number} maxTokens carryover token budget.
+ * @returns {Array<{ text: string }>}
+ */
+export function computeCompactionCarryover(events, maxTokens = COMPACT_USER_MESSAGE_MAX_TOKENS) {
+  const candidates = []
+  for (const event of events ?? []) {
+    const candidate = realUserMessageText(event)
+    if (candidate !== undefined) candidates.push(candidate)
+  }
+  const selected = []
+  let remaining = maxTokens
+  for (let index = candidates.length - 1; index >= 0; index--) {
+    if (remaining === 0) break
+    const candidate = candidates[index]
+    const text = candidate.text
+    const tokens = approxTokens(text)
+    if (tokens <= remaining && !candidate.hasNonText) {
+      selected.push({ text })
+      remaining -= tokens
+    } else {
+      const truncated = truncateHeadTail(text, Math.max(0, remaining) * APPROX_BYTES_PER_TOKEN)
+      selected.push({ text: truncated })
+      remaining = 0
+    }
+  }
+  selected.reverse()
+  return selected
+}
+
+export function setCompactionCarryover(sessionId, messages) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return
+  if (!Array.isArray(messages) || messages.length === 0) carryovers.delete(key)
+  else carryovers.set(key, messages.map((message) => ({ text: String(message.text ?? '') })))
+}
+
+export function getCompactionCarryover(sessionId) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return undefined
+  return carryovers.get(key)
+}
+
+export function ensureCompactionCarryover(sessionId, events) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return undefined
+  if (carryovers.has(key)) return carryovers.get(key)
+  const messages = computeCompactionCarryover(events)
+  if (messages.length > 0) carryovers.set(key, messages)
+  return carryovers.get(key)
+}
+
+export function clearCompactionCarryover(sessionId) {
+  carryovers.delete(String(sessionId ?? ''))
+}
+
+export function resetCompactionCarryoverForTests() {
+  carryovers.clear()
+}

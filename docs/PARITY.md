@@ -470,18 +470,23 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
    that output, matching the interleaving position in
    `codex-golden-tty-requests.jsonl` (fragments with no tool-output anchor
    replay at the end of input).
-   Two compaction-shape differences remain because of DSH's compaction
-   selection policy: DSH's `selectCompactableRange` (dsh-compaction-basic/lib/
-   index.js:415-446) always retains the most recent surface tail node(s), and
-   `buildSummarizationInput` (:701-705) replays only the shadowed region
-   (environment context and earlier user messages) without the last assistant
-   reply, while Codex's compaction input includes the complete conversation
-   prefix up to the compaction instruction; DSH's public config exposes only
-   threshold/retention token budgets and model policies (types.d.ts:41-80),
-   not the selection algorithm, so this cannot be changed through bundle
-   configuration or public compaction commands; and after compaction DSH keeps the trailing
-   assistant message plus the checkpoint, while Codex retains real user
-   messages up to its 20,000-token carryover budget and appends the summary.
+   The bundle's `codex-compaction` wrapper (src/compaction-entry.js, loaded in
+   the preset's isolated compaction group) now aligns automatic compaction
+   shape without DSH edits: before calling the engine's public `compactRegion`
+   it expands the range to the full non-system surface so the summary input
+   covers the complete conversation prefix including the last assistant reply
+   (falling back to DSH's range if an expanded edge is unbalanced); it captures
+   real user messages newest-first under Codex's 20,000-token carryover budget
+   (approx. ceil(UTF-8 bytes / 4), preserving text and dropping non-text
+   parts), and the Responses transport replays them after post-compaction
+   context re-injection and before the summary item, matching the golden order
+   `context -> carryover user -> summary -> new user`. Carryover state is
+   rebuilt from durable session events on resume. Residual differences:
+   manual `/compact` still uses DSH `compactNow`'s own range selection (the
+   private transaction cannot accept an injected range) though it records the
+   carryover before/after the summary; carryover truncation uses a bundle
+   head/tail marker approximation, and media-only carryover is reduced to the
+   text fallback rather than preserving timestamped media.
    The replica's own hook bridge implements the
    Codex `hooks.json` command-hook subset across `PreToolUse`, `PostToolUse`,
    `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `SubagentStart`,
@@ -636,4 +641,4 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
 - `scripts/sdk-drive.js` — dependency-free SDK JSON-RPC client (default provider
   `codex-replica`, cwd from `CODEX_SDK_CWD` or process cwd)
 - `scripts/parity-check.py` — session request parity summary (`--strict`)
-- `tests/*.test.js` — unit tests (`npm test`, 177 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 180 passing)

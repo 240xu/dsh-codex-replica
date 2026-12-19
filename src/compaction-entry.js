@@ -13,12 +13,42 @@
 // after compaction-basic's listener in this preset.
 
 import { runCompactionHook } from './hooks.js'
+import { computeCompactionCarryover, setCompactionCarryover } from './compaction-state.js'
 
 export const name = 'dsh-codex-replica-compaction'
 export const inject = ['compaction']
 
 function agentKey(agent) {
   return String(agent?.session?.id ?? agent?.id ?? '')
+}
+
+function fullPrefixRange(agent, start, end) {
+  const nodes = agent?.session?.surface?.nodes
+  if (!Array.isArray(nodes) || nodes.length === 0) return undefined
+  let firstIdx = 0
+  try {
+    if (agent.session.eventAt?.(nodes[0])?.type === 'system/message') firstIdx = 1
+  } catch {
+    firstIdx = 0
+  }
+  if (firstIdx >= nodes.length) return undefined
+  const expandedStart = nodes[firstIdx]
+  const expandedEnd = nodes[nodes.length - 1]
+  if (expandedStart === start && expandedEnd === end) return undefined
+  return { start: expandedStart, end: expandedEnd }
+}
+
+function isRangeValidationError(error) {
+  const message = String(error?.message ?? '')
+  return /not a balanced boundary|not found in surface|includes the protected initial system message/.test(message)
+}
+
+function currentCarryover(agent) {
+  try {
+    return computeCompactionCarryover(agent?.session?.snapshotEvents?.() ?? [])
+  } catch {
+    return []
+  }
 }
 
 function stopReason(outcome) {
@@ -91,7 +121,20 @@ export function apply(ctx, config = {}) {
         if (trigger === 'auto') recordAutoAbort(agent, preStop)
         throw new Error(preStop)
       }
-      const result = await original.compactRegion.call(this, start, end, agent, signal)
+      const carryover = currentCarryover(agent)
+      const expanded = fullPrefixRange(agent, start, end)
+      let result
+      if (expanded !== undefined) {
+        try {
+          result = await original.compactRegion.call(this, expanded.start, expanded.end, agent, signal)
+        } catch (error) {
+          if (!isRangeValidationError(error)) throw error
+          result = await original.compactRegion.call(this, start, end, agent, signal)
+        }
+      } else {
+        result = await original.compactRegion.call(this, start, end, agent, signal)
+      }
+      setCompactionCarryover(agentKey(agent), carryover)
       const post = await runCompactionHook(agent, 'PostCompact', trigger, {
         ...hookOptions,
         cwd,
@@ -116,8 +159,10 @@ export function apply(ctx, config = {}) {
       })
       const preStop = stopReason(pre)
       if (preStop !== undefined) throw new Error(preStop)
+      const carryover = currentCarryover(agent)
       const result = await original.compactNow.call(this, agent, signal, sourceCommandId)
       if (result === null) return result
+      setCompactionCarryover(agentKey(agent), carryover)
       const post = await runCompactionHook(agent, 'PostCompact', 'manual', {
         ...hookOptions,
         cwd,

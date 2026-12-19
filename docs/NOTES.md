@@ -17,7 +17,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 177 tests passing at the time of this note.
+- `npm test` — 180 tests passing at the time of this note.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -62,10 +62,15 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      methods, runs hooks before/after, and turns automatic hook stops into a
      pending-turn rejection through a later `agent/pre-step` listener. Manual
      hook stops raise command errors.
-   - [ ] Codex-compatible compaction selection and 20k-token carryover (DSH
-     currently retains the trailing tail and excludes it from the summary
-     input; full-prefix summary input plus carryover user messages still
-     pending).
+   - [x] Automatic compaction selection expands to the full non-system
+     surface so the summary input includes the complete prefix (fallback to the
+     DSH range when the expanded edge is unbalanced); the wrapper records the
+     newest real user messages under Codex's 20k-token budget (ceil UTF-8
+     bytes/4, text parts only, head/tail truncation notice) and the transport
+     replays them after post-compaction context and before the summary.
+   - [ ] Manual `/compact` still uses DSH's own range selection (the private
+     transaction does not accept an injected range); media-only carryover is
+     reduced to the text fallback rather than preserving media.
 3. [ ] **Reasoning replay** — capture SSE reasoning items with
    `encrypted_content` into a plugin sidecar and replay them in history.
 4. [ ] **Collab audio** — accept `audio`/`local_audio` via a bundle-internal

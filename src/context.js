@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { collaborationModeMessage, resolveMode, reviewRequestMessage } from './modes.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, resolvePolicy } from './policy.js'
+import { ensureCompactionCarryover } from './compaction-state.js'
 
 const PROJECT_DOC_MAX_BYTES = 32_768
 const PROJECT_DOC_SEPARATOR = '\n\n--- project-doc ---\n\n'
@@ -399,6 +400,14 @@ export function registerContext(ctx, state = {
     // as prompts. Recognize them here so the replica behaves the same on every
     // surface, and keep them out of the model-visible history.
     const agentKey = String(payload.agent.id)
+    try {
+      const events = payload.agent?.session?.snapshotEvents?.() ?? []
+      if (events.some((event) => event?.type === 'user/message' && event?.data?.source?.kind === 'compact-checkpoint')) {
+        ensureCompactionCarryover(String(payload.agent?.session?.id ?? payload.agent?.id ?? ''), events)
+      }
+    } catch {
+      // Carryover rebuild is best-effort; the transport simply omits it.
+    }
     messages = messages.flatMap((message) => {
       const isUser = message?.role === 'user'
         && (message?.source?.kind === 'user' || message?.source?.kind === undefined)
