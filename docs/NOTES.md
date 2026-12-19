@@ -17,7 +17,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 174 tests passing at the time of this note.
+- `npm test` — 177 tests passing at the time of this note.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -55,9 +55,17 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      `<hook_prompt>` continuation when blocked (external subagents still use
      observe-only `subagent/end`);
    - regression tests added for both paths; hooks suite 25/25 passing.
-2. [ ] **PreCompact/PostCompact + compaction selection/carryover** — wrap the
-   live compaction service via `ctx.inject(['compaction'])` (no DSH edits) to
-   run hooks before/after and provide Codex-compatible selection/carryover.
+2. [ ] **PreCompact/PostCompact + compaction selection/carryover**:
+   - [x] PreCompact/PostCompact hooks via a bundle plugin loaded inside the
+     preset's isolated `compaction` group (`src/compaction-entry.js`): wraps the
+     live engine's public `compactIfNeeded`/`compactRegion`/`compactNow`
+     methods, runs hooks before/after, and turns automatic hook stops into a
+     pending-turn rejection through a later `agent/pre-step` listener. Manual
+     hook stops raise command errors.
+   - [ ] Codex-compatible compaction selection and 20k-token carryover (DSH
+     currently retains the trailing tail and excludes it from the summary
+     input; full-prefix summary input plus carryover user messages still
+     pending).
 3. [ ] **Reasoning replay** — capture SSE reasoning items with
    `encrypted_content` into a plugin sidecar and replay them in history.
 4. [ ] **Collab audio** — accept `audio`/`local_audio` via a bundle-internal

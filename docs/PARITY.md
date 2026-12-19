@@ -243,17 +243,24 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
      questions; it rejects non-root/delegated callers and maps cancellation to
      Codex's message, but DSH's UI question projection is the source of truth.
    - Hook limitations: DSH's `subagent/start`/`subagent/end` and compaction
-     `session/event` dispatches are observe-only; PreCompact/PostCompact cannot
-     block continuation from those events. SubagentStart is now run before
+     `session/event` dispatches are observe-only, but the bundle now covers the
+     Codex lifecycle hooks through public seams: `SubagentStart` is run before
      `spawn_agent` activation (reserved childId, context/block consumed by the
-     child's first pre-step); SubagentStop runs on DSH's serial
-     `agent/turn-stopping` seam for local subagents and steers a continuation
-     when blocked (external/local=false subagents still fall back to
-     observe-only `subagent/end`). SessionStart `continue:false` or
-     `onFailure:block` throws from the `agent/created` listener, rejecting
-     `AgentRegistry.register` and preventing agent creation (DSH serial
-     creation dispatch, dsh-agent/lib/index.js:758); the pre-step start guard
-     remains as a fallback if creation dispatch is bypassed. `write_stdin` completion
+     child's first pre-step); `SubagentStop` runs on DSH's serial
+     `agent/turn-stopping` for local subagents and steers a continuation when
+     blocked (external/local=false subagents still fall back to observe-only
+     `subagent/end`). `PreCompact`/`PostCompact` run from the bundle's
+     `codex-compaction` wrapper around the live `compaction` service in the
+     preset's isolated compaction group (wrapping public engine methods only;
+     PreCompact stops before the summary transaction, PostCompact runs after
+     success; automatic stops reject the pending turn from a later pre-step
+     listener because compaction-basic catches automatic errors and continues;
+     manual `/compact` hook stops surface as command errors rather than a turn
+     abort). SessionStart `continue:false` or `onFailure:block` throws from the
+     `agent/created` listener, rejecting `AgentRegistry.register` and preventing
+     agent creation (DSH serial creation dispatch, dsh-agent/lib/index.js:758);
+     the pre-step start guard remains as a fallback if creation dispatch is
+     bypassed. `write_stdin` completion
      attributes PostToolUse to the original `exec_command` call id; running
      `write_stdin` polls skip PostToolUse. Async hook
      additionalContext/systemMessage are delivered on the next pre-step; the
@@ -629,4 +636,4 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
 - `scripts/sdk-drive.js` — dependency-free SDK JSON-RPC client (default provider
   `codex-replica`, cwd from `CODEX_SDK_CWD` or process cwd)
 - `scripts/parity-check.py` — session request parity summary (`--strict`)
-- `tests/*.test.js` — unit tests (`npm test`, 174 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 177 passing)

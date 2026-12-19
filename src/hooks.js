@@ -1050,6 +1050,27 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
 }
 
 /**
+ * Run Codex's PreCompact or PostCompact command hook for a compaction
+ * transaction. The caller owns aborting/rolling back on a stop/deny outcome.
+ */
+export async function runCompactionHook(agent, event, trigger, options = {}) {
+  const cwd = options.cwd ?? agent?.session?.header?.cwd ?? process.cwd()
+  const config = loadHooksConfig(cwd, { trustProject: options.trustProject === true })
+  const model = options.model ?? agent?.options?.model ?? agent?.session?.requestHeader?.()?.config?.model ?? 'gpt-5.5'
+  const payload = {
+    ...hookBase(agent, event, model, cwd, currentTurnNumber(agent)),
+    trigger,
+    transcript_path: null,
+  }
+  return runHookEvent(config, event, payload, {
+    cwd,
+    signal: options.signal,
+    hookOutputDir: options.hookOutputDir,
+    session: agent?.session,
+  })
+}
+
+/**
  * Register Codex hook handlers on DSH's interception seams.
  * @param {any} ctx plugin context
  * @param {{model?: string}} options

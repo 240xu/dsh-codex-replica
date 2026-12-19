@@ -11,7 +11,8 @@
     "./provider": "./src/provider-entry.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./compaction": "./src/compaction-entry.js"
   },
   "files": [
     "index.js",

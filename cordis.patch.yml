@@ -184,6 +184,8 @@
             config:
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
+              - id: codex-compaction
+                name: '@local/dsh-codex-replica/compaction'
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
     - id: codex-replica-provider
