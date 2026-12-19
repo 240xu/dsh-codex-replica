@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Codex Replica live monitor every 30 seconds
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=30s
+AccuracySec=1s
+Unit=codex-replica-monitor.service
+
+[Install]
+WantedBy=timers.target

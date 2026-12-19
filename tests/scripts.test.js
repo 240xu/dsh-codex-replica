@@ -57,3 +57,77 @@ test('evidence README classifies fixture markers and hashes every golden file', 
   assert.match(readme, /`codex-golden-compact-requests\.jsonl` \| 3 \| scripted-fixture/)
   assert.match(readme, /`codex-golden-viewimage-requests\.jsonl` \| 2 \| scripted-fixture/)
 })
+
+test('codex-monitor reports provider/layout gaps on an openai-codex live-style session', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-monitor-'))
+  try {
+    const instructions = await readFile(join(root, 'assets/gpt-5.5/instructions.md'), 'utf8')
+    const toolNames = [
+      'apply_patch', 'close_agent', 'create_goal', 'exec_command', 'get_goal',
+      'list_agent_models', 'request_user_input', 'resume_agent', 'send_input',
+      'spawn_agent', 'tool_search', 'update_goal', 'view_image', 'wait_agent',
+      'web_search', 'write_stdin',
+    ]
+    const tools = toolNames.map((name) => ({
+      name,
+      description: name,
+      parameters: name === 'apply_patch' ? { type: 'object', properties: { input: { type: 'string' } } } : { type: 'object', properties: {} },
+    }))
+    const sessionPath = join(dir, 'session.jsonl')
+    const events = [
+      { type: 'session', id: 'session-monitor-test', agentPreset: 'ptc', cwd: '/tmp/work' },
+      { type: 'agent-preset/selected', data: { agentPreset: 'codex' } },
+      { type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: instructions.slice(0, -1) }] } } },
+      { type: 'user/message', data: { source: { kind: 'codex-context' }, role: 'user', content: [{ type: 'text', text: '<environment_context>\n  <cwd>/tmp/work</cwd>\n</environment_context>' }] } },
+      { type: 'user/message', data: { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'do the task' }] } },
+      { type: 'request/header', data: { header: { config: { provider: 'openai-codex', model: 'gpt-6.3-astra' }, tools } } },
+      { type: 'assistant/message', data: { message: { source: { kind: 'model', provider: 'openai-codex', model: 'gpt-6.3-astra', replayState: { response: { kind: 'pi-ai', version: 2 } } }, content: [{ type: 'text', text: 'done' }] } } },
+    ]
+    await writeFile(sessionPath, `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8')
+    const result = runPython('codex-monitor.py', ['--session', sessionPath, '--json', '--strict'])
+    assert.equal(result.status, 1)
+    const report = JSON.parse(result.output)
+    assert.equal(report.summary.nonCompliant, 1)
+    assert.equal(report.sessions[0].effectivePreset, 'codex')
+    assert.equal(report.sessions[0].provider, 'openai-codex')
+    assert.equal(report.sessions[0].systemPrompt.matchesPinnedPrompt, true)
+    assert.equal(report.sessions[0].context.environmentPresent, true)
+    for (const code of ['provider-route', 'tools-layout', 'deferred-tools', 'apply-patch', 'tool-search', 'web-search', 'developer-context']) {
+      assert.ok(report.summary.failingCodes.includes(code), `reports ${code}`)
+    }
+    assert.ok(report.summary.warningCodes.includes('model-profile'))
+    assert.equal(report.sessions[0].messages.assistantWithReplayState, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('codex-monitor treats codex-replica canonical sessions as awaiting transport capture', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-monitor-'))
+  try {
+    const instructions = await readFile(join(root, 'assets/gpt-5.5/instructions.md'), 'utf8')
+    const toolNames = [
+      'apply_patch', 'close_agent', 'create_goal', 'exec_command', 'get_goal',
+      'list_agent_models', 'request_user_input', 'resume_agent', 'send_input',
+      'spawn_agent', 'tool_search', 'update_goal', 'view_image', 'wait_agent',
+      'web_search', 'write_stdin',
+    ]
+    const sessionPath = join(dir, 'session.jsonl')
+    const events = [
+      { type: 'session', id: 'session-monitor-custom', agentPreset: 'codex', cwd: '/tmp/work' },
+      { type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: instructions }] } } },
+      { type: 'user/message', data: { source: { kind: 'codex-context' }, role: 'user', content: [{ type: 'text', text: '<environment_context>\n  <cwd>/tmp/work</cwd>\n</environment_context>' }] } },
+      { type: 'user/message', data: { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'do the task' }] } },
+      { type: 'request/header', data: { header: { config: { provider: 'codex-replica', model: 'gpt-5.5' }, tools: toolNames.map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } })) } } },
+    ]
+    await writeFile(sessionPath, `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8')
+    const result = runPython('codex-monitor.py', ['--session', sessionPath, '--json', '--strict'])
+    assert.equal(result.status, 0)
+    const report = JSON.parse(result.output)
+    assert.equal(report.sessions[0].status, 'degraded')
+    assert.ok(report.summary.warningCodes.includes('transport-capture'))
+    assert.equal(report.summary.nonCompliant, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

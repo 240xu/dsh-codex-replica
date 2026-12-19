@@ -17,7 +17,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 186 tests passing at the time of this note.
+- `npm test` — 188 tests passing at the time of this note.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -114,6 +114,12 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 8. [x] **Final verification and documentation** — full tests (186/186), strict
    diff/parity (exit 0), provenance (20/20), and docs truth pass completed;
    pushed to `main`.
+9. [x] **Live monitoring** — `scripts/codex-monitor.py` audits real DSH Codex
+   sessions (system prompt, context, message sources, tool layout, provider
+   boundaries, developer context, reasoning replay, preset health) and writes
+   privacy-preserving JSON reports/history; see `docs/MONITORING.md` and
+   `deploy/codex-replica-monitor.{service,timer}`. The installed timer runs every
+   30 seconds as `dsh`.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

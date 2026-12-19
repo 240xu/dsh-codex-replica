@@ -1,0 +1,16 @@
+[Unit]
+Description=Audit live Codex Replica sessions against the pinned Codex environment
+Wants=dsh-web.service
+After=dsh-web.service
+
+[Service]
+Type=oneshot
+User=dsh
+Group=dsh
+WorkingDirectory=/home/dsh/dsh-codex-replica
+Environment=HOME=/home/dsh
+Environment=DSH_HOME=/home/dsh/.dsh
+Environment=PATH=/opt/node24.22.3/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 /home/dsh/dsh-codex-replica/scripts/codex-monitor.py --since-minutes 180 --check-presets --report /home/dsh/.dsh/state/codex-replica/monitor-report.json --log /home/dsh/.dsh/state/codex-replica/monitor-history.jsonl
+Nice=5
+TimeoutStartSec=30
