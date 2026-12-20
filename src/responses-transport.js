@@ -22,6 +22,7 @@ import { findSubagentPathByName, lookupSubagentPath } from './subagent-paths.js'
 import { presetConfigOverrides } from './preset-config.js'
 import { recallImageOriginal } from './image-originals.js'
 import { recallCodeModeGoalObjective, recallCodeModeNotifications } from './code-mode-notify.js'
+import { lookupChildFork, rememberRequestInput, rememberResponseToolItems } from './fork-history.js'
 import { loadGpt6Assets, profileFor, requiresResponsesLite } from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import {
@@ -207,11 +208,13 @@ function mergeNamespaceEntries(baseEntries, tools, config = {}, includeMcp = tru
       : `- ${namespace}`))
 }
 
-function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent) {
+function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent, v2 = false) {
   const available = new Set((options.tools ?? [])
     .map((tool) => tool?.name)
     .filter((name) => typeof name === 'string'))
-  const restricted = isReview || isSubagent
+  // MultiAgentV2 children remain able to delegate (and list models), so the
+  // collaboration surface stays visible; only V1 children lose those tools.
+  const restricted = isReview || (isSubagent && !v2)
   const filtered = []
   for (const namespace of additionalTools ?? []) {
     const tools = (namespace.tools ?? []).filter((tool) =>
@@ -1028,6 +1031,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     && (sessionOrigin === 'subagent'
       || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0))
   const isCompaction = options.purpose === 'compaction'
+  const forkSnapshot = isSubagent && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2'
+    ? lookupChildFork(options.sessionId)
+    : undefined
   const effort = options.reasoningEffort ?? modelProfile?.defaultReasoningLevel ?? 'medium'
   let index = 0
   while (index < (options.messages?.length ?? 0) && options.messages[index].role === 'system') {
@@ -1138,7 +1144,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
     }
     if (rlite !== undefined && modelProfile?.multiAgentVersion === 'v2' && !isReview && !isCompaction) {
-      const role = wrapMultiAgentTag(isSubagent ? rlite.roleSubagent : rlite.roleRoot, 'multi_agent_role')
+      const role = wrapMultiAgentTag(forkSnapshot !== undefined ? rlite.roleRoot : (isSubagent ? rlite.roleSubagent : rlite.roleRoot), 'multi_agent_role')
       const mode = wrapMultiAgentTag(
         effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit,
         'multi_agent_mode',
@@ -1185,11 +1191,119 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   /** @type {Map<string, string>} call id -> tool name */
   const callNames = new Map()
 
+  let forkRendered = false
+  const appendForkHistory = (payload) => {
+    if (forkSnapshot === undefined || rlite === undefined) return
+    const parentInput = Array.isArray(forkSnapshot.parentInput) ? forkSnapshot.parentInput : []
+    const envIndex = parentInput.findIndex((item) => item?.role === 'user'
+      && Array.isArray(item.content)
+      && item.content.some((part) => typeof part?.text === 'string' && part.text.startsWith('<environment_context>')))
+    if (envIndex !== -1) {
+      for (const item of JSON.parse(JSON.stringify(parentInput.slice(envIndex)))) input.push(item)
+    }
+    let spawnItem
+    if (forkSnapshot.toolItem !== undefined && forkSnapshot.toolItem !== null) {
+      spawnItem = JSON.parse(JSON.stringify(forkSnapshot.toolItem))
+      spawnItem.type = 'function_call'
+      spawnItem.status = 'completed'
+      if (spawnItem.namespace === undefined) spawnItem.namespace = 'collaboration'
+      if (spawnItem.name === undefined) spawnItem.name = 'spawn_agent'
+    } else {
+      spawnItem = {
+        type: 'function_call',
+        id: stableId('fc', `fork:${forkSnapshot.callId ?? ''}`),
+        call_id: forkSnapshot.callId ?? '',
+        name: 'spawn_agent',
+        namespace: 'collaboration',
+        arguments: JSON.stringify({ task_name: forkSnapshot.taskName, message: forkSnapshot.message }),
+        status: 'completed',
+      }
+    }
+    input.push(spawnItem)
+    input.push({
+      type: 'function_call_output',
+      id: stableId('fco', `fork:${spawnItem.call_id}:aborted`),
+      call_id: spawnItem.call_id,
+      output: 'aborted',
+    })
+    const preface = 'You are now a newly spawned child agent. The preceding conversation is inherited parent context. Follow your own role, identity, and task below; earlier identities, tasks, and action-specific approvals belong to your ancestors. Inherited tool calls are historical records; live tool sessions and process handles are not inherited. Report your result to your parent.'
+    input.push({
+      type: 'message',
+      id: stableId('msg', preface),
+      role: 'developer',
+      content: [{ type: 'input_text', text: preface }],
+    })
+    const childRole = wrapMultiAgentTag(rlite.roleSubagent, 'multi_agent_role')
+    input.push({
+      type: 'message',
+      id: stableId('msg', childRole),
+      role: 'developer',
+      content: [{ type: 'input_text', text: childRole }],
+    })
+    const parentToolNames = new Set()
+    for (const item of parentInput) {
+      if (item?.type !== 'additional_tools') continue
+      for (const namespace of item.tools ?? []) {
+        for (const tool of namespace.tools ?? []) {
+          if (typeof namespace.name === 'string' && typeof tool?.name === 'string') {
+            parentToolNames.add(`${namespace.name}.${tool.name}`)
+          }
+        }
+      }
+    }
+    const removedTools = ['functions.request_user_input_async', 'functions.send_message_to_user_async']
+      .filter((name) => parentToolNames.size === 0 || parentToolNames.has(name))
+    if (removedTools.length > 0) {
+      const removedText = `The following tools are no longer available. Do not call them:\n${removedTools.map((name) => `- ${name}`).join('\n')}`
+      input.push({
+        type: 'message',
+        id: stableId('msg', removedText),
+        role: 'developer',
+        content: [{ type: 'input_text', text: removedText }],
+      })
+    }
+    const mode = wrapMultiAgentTag(effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit, 'multi_agent_mode')
+    input.push({
+      type: 'message',
+      id: stableId('msg', mode),
+      role: 'developer',
+      content: [{ type: 'input_text', text: mode }],
+    })
+    const author = forkSnapshot.authorPath ?? '/root'
+    const recipient = forkSnapshot.taskPath
+      ?? lookupSubagentPath(options.sessionId)?.taskPath
+      ?? '/root/worker'
+    const taskText = typeof payload === 'string' && payload.length > 0
+      ? payload
+      : String(forkSnapshot.message ?? '')
+    input.push({
+      type: 'agent_message',
+      id: stableId('amsg', `${spawnItem.call_id}:${taskText}`),
+      author,
+      recipient,
+      content: [
+        { type: 'input_text', text: `Message Type: NEW_TASK\nTask name: ${recipient}\nSender: ${author}\nPayload:\n` },
+        { type: 'encrypted_content', encrypted_content: taskText },
+      ],
+    })
+  }
+
   for (; index < (options.messages?.length ?? 0); index++) {
     const message = options.messages[index]
     if (pendingCompaction !== undefined
       && !(message.role === 'user' && message.source?.kind === 'codex-context')) {
       flushPendingCompaction()
+    }
+    if (forkSnapshot !== undefined && !forkRendered) {
+      if (message.source?.kind === 'agent-message') {
+        const parsed = agentMessagePayload(message)
+        const payload = parsed?.payload ?? textOfContent(message.content)
+        appendForkHistory(payload)
+        forkRendered = true
+        sawRealUserItem = true
+        continue
+      }
+      if (message.role === 'user' || message.role === 'developer') continue
     }
     if (message.role === 'user') {
       if (message.source?.kind === 'codex-skills') continue
@@ -1236,46 +1350,107 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
       if (message.source?.kind === 'subagent-settled') {
         const v2 = modelProfile?.multiAgentVersion === 'v2'
+        if (!v2 && typeof message.source.senderSessionId === 'string') {
+          // Codex's V1 completion watcher injects one <subagent_notification>
+          // when the child first reaches a final status; later turns started by
+          // send_input update wait_agent/close_agent results without a second
+          // notification. DSH emits a settlement message per residency epoch;
+          // keep the first notice in every later replay, drop later epochs.
+          const sessionState = ensureSessionState(config, options.sessionId)
+          sessionState.v1FirstSettlement ??= new Map()
+          const sender = message.source.senderSessionId
+          const key = message.id ?? textOfContent(message.content)
+          if (sessionState.v1FirstSettlement.has(sender)) {
+            if (sessionState.v1FirstSettlement.get(sender) !== key) continue
+          } else {
+            sessionState.v1FirstSettlement.set(sender, key)
+          }
+        }
         const text = subagentNotificationText(message, { v2, sessionId: options.sessionId })
         if (text !== undefined) {
-          input.push({
-            type: 'message',
-            id: stableId('msg', text),
-            role: v2 ? 'assistant' : 'user',
-            content: v2
-              ? [{ type: 'output_text', text, annotations: [] }]
-              : [{ type: 'input_text', text }],
-            ...(v2 ? { status: 'completed' } : {}),
-          })
+          if (v2) {
+            const senderSessionId = String(message.source.senderSessionId ?? '')
+            const parentPath = lookupSubagentPath(options.sessionId)?.taskPath ?? '/root'
+            let childPath = lookupSubagentPath(senderSessionId)?.taskPath
+            if (childPath === undefined) {
+              const summary = (message.content ?? []).filter((part) => part?.type === 'text').map((part) => part.text)[0] ?? ''
+              const match = /^Background subagent (\S+) /.exec(summary)
+              if (match !== null) childPath = findSubagentPathByName(match[1])?.taskPath
+            }
+            childPath = childPath ?? senderSessionId
+            input.push({
+              type: 'agent_message',
+              id: stableId('amsg', text),
+              author: childPath,
+              recipient: parentPath,
+              content: [{ type: 'input_text', text }],
+            })
+          } else {
+            input.push({
+              type: 'message',
+              id: stableId('msg', text),
+              role: 'user',
+              content: [{ type: 'input_text', text }],
+            })
+          }
           continue
         }
       }
       if (message.source?.kind === 'agent-message') {
         const parsed = agentMessagePayload(message)
-        if (parsed !== undefined && sawRealUserItem) {
+        if (parsed !== undefined) {
           const v2 = modelProfile?.multiAgentVersion === 'v2'
-          const text = v2
-            ? `Message Type: MESSAGE\nTask name: ${lookupSubagentPath(options.sessionId)?.taskPath ?? '/root'}\nSender: ${resolveV2SenderPath(parsed.senderSessionId, parsed.sender)}\nPayload:\n${parsed.payload}`
-            : `Message Type: MESSAGE\nTask name: ${parsed.senderSessionId}\nSender: ${parsed.senderSessionId}\nPayload:\n${parsed.payload}`
+          if (v2) {
+            if (sawRealUserItem) {
+              const recipient = lookupSubagentPath(options.sessionId)?.taskPath ?? '/root'
+              const sender = resolveV2SenderPath(parsed.senderSessionId, parsed.sender)
+              const text = `Message Type: MESSAGE\nTask name: ${recipient}\nSender: ${sender}\nPayload:\n${parsed.payload}`
+              input.push({
+                type: 'agent_message',
+                id: stableId('amsg', text),
+                author: sender,
+                recipient,
+                content: [{ type: 'input_text', text }],
+              })
+              continue
+            }
+            const parentPath = parsed.sender?.startsWith('/') ? parsed.sender : '/root'
+            const recipient = lookupSubagentPath(options.sessionId)?.taskPath ?? '/root'
+            const text = `Message Type: NEW_TASK\nTask name: ${recipient}\nSender: ${parentPath}\nPayload:\n`
+            sawRealUserItem = true
+            input.push({
+              type: 'agent_message',
+              id: stableId('amsg', `${text}${parsed.payload}`),
+              author: parentPath,
+              recipient,
+              content: [
+                { type: 'input_text', text },
+                { type: 'encrypted_content', encrypted_content: parsed.payload },
+              ],
+            })
+            continue
+          }
+          if (isSubagent || !sawRealUserItem) {
+            // V1 child deliveries (initial task and send_input follow-ups) are
+            // plain user messages; DSH wraps them in an agent-message envelope
+            // with result-delivery guidance.
+            sawRealUserItem = true
+            input.push({
+              type: 'message',
+              id: stableId('msg', parsed.payload),
+              role: 'user',
+              content: [{ type: 'input_text', text: parsed.payload }],
+            })
+            continue
+          }
+          // Parent-side V1 relay remains a Message Type: MESSAGE assistant item.
+          const text = `Message Type: MESSAGE\nTask name: ${parsed.senderSessionId}\nSender: ${parsed.senderSessionId}\nPayload:\n${parsed.payload}`
           input.push({
             type: 'message',
             id: stableId('msg', text),
             role: 'assistant',
             content: [{ type: 'output_text', text, annotations: [] }],
             status: 'completed',
-          })
-          continue
-        }
-        if (parsed !== undefined) {
-          // DSH wraps a child's initial task in an agent-message envelope and
-          // appends result-delivery guidance. Codex seeds the child with the
-          // raw task as a user message instead.
-          sawRealUserItem = true
-          input.push({
-            type: 'message',
-            id: stableId('msg', parsed.payload),
-            role: 'user',
-            content: [{ type: 'input_text', text: parsed.payload }],
           })
           continue
         }
@@ -1549,9 +1724,15 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
   }
 
+  if (forkSnapshot !== undefined && !forkRendered) {
+    appendForkHistory(String(forkSnapshot.message ?? ''))
+    forkRendered = true
+    sawRealUserItem = true
+  }
   flushPendingCompaction()
   if (rlite !== undefined && !isCompaction) {
-    let additionalTools = filterRliteAdditionalTools(rlite.additionalTools, options, isReview, isSubagent)
+    const v2Surface = modelProfile?.multiAgentVersion === 'v2'
+    let additionalTools = filterRliteAdditionalTools(rlite.additionalTools, options, isReview, isSubagent, v2Surface)
     const availableTools = new Map((options.tools ?? []).map((tool) => [tool?.name, tool]))
     if (skillsToolsVisible) {
       const members = [['skills__list', 'list'], ['skills__read', 'read']]
@@ -1581,7 +1762,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       if (represented.has(name)) continue
       if (name.startsWith('mcp__') || name.startsWith('skills__') || RLITE_ONLY_TOOLS.has(name)) continue
       if (isReview && REVIEW_BLOCKED_TOOLS.has(name)) continue
-      if (isSubagent && SUBAGENT_BLOCKED_TOOLS.has(name)) continue
+      if (isSubagent && !v2Surface && SUBAGENT_BLOCKED_TOOLS.has(name)) continue
       const tool = availableTools.get(name)
       if (tool === undefined) continue
       represented.add(name)
@@ -1907,19 +2088,32 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     const parentThreadId = isSubagent ? parentSessionId : undefined
     const parentRootTurnId = parentState?.rootTurnId ?? parentState?.turnId ?? sessionState.rootTurnId
     const parentTurn = parentState?.turnId ?? parentState?.rootTurnId ?? sessionState.rootTurnId
+    const subagentTaskPath = isSubagent && modelProfile?.multiAgentVersion === 'v2'
+      ? lookupSubagentPath(sessionId)?.taskPath
+      : undefined
+    const forkChild = forkSnapshot !== undefined
     const metadata = {
       installation_id: installationId,
       session_id: parentThreadId ?? sessionId,
       thread_id: isSubagent ? sessionId : reviewThreadId,
-      agent_name: '/root',
+      agent_name: subagentTaskPath ?? '/root',
       turn_id: turnId,
       window_id: `${isSubagent ? sessionId : reviewThreadId}:${reviewWindowNumber}`,
       window_number: reviewWindowNumber,
-      context_window_id: reviewContextWindowId,
+      context_window_id: forkChild
+        ? (parentState?.contextWindowId ?? sessionState.contextWindowId ?? reviewContextWindowId)
+        : reviewContextWindowId,
       request_kind: isCompaction ? 'compaction' : 'turn',
       // Codex's HistoryInitialization describes how the runtime installed
-      // history (new/cleared/cold_resume/fork), not the context window.
-      history_initialization: sessionState.historyInitialization ?? 'new',
+      // history (new/cleared/cold_resume/warm_fork), not the context window.
+      // DSH disposes a settled local child and cold-resumes its session when
+      // send_input starts another turn; Codex keeps that child live and reports
+      // a fresh continuation, so do not leak DSH's internal cold_resume.
+      history_initialization: forkChild
+        ? 'warm_fork'
+        : (isSubagent && sessionState.historyInitialization === 'cold_resume'
+          ? 'new'
+          : (sessionState.historyInitialization ?? 'new')),
     }
     if (isReview) {
       metadata.parent_thread_id = sessionId
@@ -1990,6 +2184,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       body.client_metadata.parent_turn_id = sessionState.parentTurnId
     }
   }
+  if (options.sessionId !== undefined) rememberRequestInput(options.sessionId, body.input)
   return body
 }
 
@@ -2261,13 +2456,30 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const cwd = resolveWorkspaceCwd(ctx, session, config.cwd)
   const policy = resolvePolicy(ctx, session, cwd)
+  // DSH pins delegated children to approval=never for host safety, while Codex
+  // children inherit the parent's approval policy (and its model-visible
+  // escalation instructions). Render the parent's effective approval policy for
+  // the child's permissions block without changing DSH's runtime enforcement.
+  let promptPolicy = policy
+  if (sessionHeader?.parentSession !== undefined && policy.approval === 'never') {
+    try {
+      const parentSession = ctx.get('sessions')?.get?.(sessionHeader.parentSession)
+        ?? ctx.get('agents')?.get?.(sessionHeader.parentSession)?.session
+      const parentApproval = parentSession === undefined
+        ? undefined
+        : ctx.get('approval')?.effectivePolicy?.(parentSession)
+      if (parentApproval === 'ask') promptPolicy = { ...policy, approval: 'ask' }
+    } catch {
+      // Fall back to the child's own policy if the parent is unavailable.
+    }
+  }
   const body = buildResponsesRequest(
     filteredOptions,
     {
       ...config,
       ...(cwd === undefined ? {} : { __cwd: cwd }),
       ...(sessionHeader === undefined ? {} : { __sessionHeader: sessionHeader }),
-      __permissionText: permissionTextFor(policy),
+      __permissionText: permissionTextFor(promptPolicy),
       __policy: policy,
     },
     resolveImage,
@@ -2391,6 +2603,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   const blocks = new Map()
   const reasoningByIndex = new Map()
   const toolItemsByCallId = new Map()
+  const fullToolItemsByCallId = new Map()
   const messageItems = []
   const rememberMessageItem = (item) => {
     if (item === null || typeof item !== 'object' || item.type !== 'message') return
@@ -2416,6 +2629,12 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (typeof item.name === 'string' && item.name.length > 0) entry.name = item.name
     if (typeof item.namespace === 'string' && item.namespace.length > 0) entry.namespace = item.namespace
     toolItemsByCallId.set(callId, entry)
+    try { fullToolItemsByCallId.set(callId, JSON.parse(JSON.stringify(item))) } catch { /* ignore */ }
+  }
+  const persistResponseToolItems = () => {
+    if (options.sessionId === undefined) return
+    if (fullToolItemsByCallId.size === 0) return
+    rememberResponseToolItems(options.sessionId, [...fullToolItemsByCallId.values()])
   }
   let nextIndex = 0
   let finished = false
@@ -2738,6 +2957,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       } else {
         reason = { kind: 'stop' }
       }
+      persistResponseToolItems()
       const replayState = reasoningReplayState()
       push({ type: 'finish', reason, ...(replayState === undefined ? {} : { replayState }) })
       finished = true
@@ -2780,6 +3000,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (!finished) {
         if (blocks.size > 0) {
           if (options.purpose === 'compaction') advanceCompactionWindow()
+          persistResponseToolItems()
           const replayState = reasoningReplayState()
           push({
             type: 'finish',

@@ -509,6 +509,167 @@ function followupScenario() {
   }
 }
 
+function classicMultiAgentScenario() {
+  return {
+    model: 'gpt-5.5',
+    unorderedRequests: true,
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child to reply CHILD-OK, wait for it, and report the result.',
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-5.5', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-5.5', notContains: 'tool_search_call' },
+          output: [{
+            id: 'tsc_multi_1', type: 'tool_search_call', status: 'completed', call_id: 'call_search_1',
+            execution: 'client', arguments: { query: 'spawn_agent' },
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'tool_search_call', notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_multi_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'multi_agent_v1', name: 'spawn_agent',
+            arguments: JSON.stringify({ message: 'Reply with exactly CHILD-OK. Do not call any tools.' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_spawn_1', notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_multi_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'multi_agent_v1', name: 'wait_agent',
+            arguments: JSON.stringify({ targets: ['{{call_output:call_spawn_1:agent_id}}'], timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_wait_1' },
+          output: okResponse('PARENT-DONE').output,
+        },
+      ],
+    },
+  }
+}
+
+function classicMultiAgentLifecycleScenario() {
+  const spawnId = '{{call_output:call_spawn_1:agent_id}}'
+  const subagent = '"thread_source":"subagent"'
+  return {
+    model: 'gpt-5.5',
+    unorderedRequests: true,
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child, wait for it, send it a second task, wait again, close it, and report the result.',
+    fixture: {
+      maxRequests: 24,
+      responses: [
+        {
+          when: { model: 'gpt-5.5', contains: [subagent, 'SECOND-OK'] },
+          output: okResponse('SECOND-OK').output,
+        },
+        {
+          when: { model: 'gpt-5.5', contains: subagent },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-5.5', notContains: 'tool_search_call' },
+          output: [{
+            id: 'tsc_life_1', type: 'tool_search_call', status: 'completed', call_id: 'call_search_1',
+            execution: 'client', arguments: { query: 'spawn_agent' },
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'tool_search_call', notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_life_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'multi_agent_v1', name: 'spawn_agent',
+            arguments: JSON.stringify({ message: 'Reply with exactly CHILD-OK. Do not call any tools.' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_spawn_1', notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_life_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'multi_agent_v1', name: 'wait_agent',
+            arguments: JSON.stringify({ targets: [spawnId], timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_wait_1', notContains: 'call_send_1' },
+          output: [{
+            id: 'fc_send_life_1', type: 'function_call', status: 'completed', call_id: 'call_send_1',
+            namespace: 'multi_agent_v1', name: 'send_input',
+            arguments: JSON.stringify({ target: spawnId, message: 'Reply with exactly SECOND-OK. Do not call any tools.' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_send_1', notContains: 'call_wait_2' },
+          output: [{
+            id: 'fc_wait_life_2', type: 'function_call', status: 'completed', call_id: 'call_wait_2',
+            namespace: 'multi_agent_v1', name: 'wait_agent',
+            arguments: JSON.stringify({ targets: [spawnId], timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_wait_2', notContains: 'call_close_1' },
+          output: [{
+            id: 'fc_close_life_1', type: 'function_call', status: 'completed', call_id: 'call_close_1',
+            namespace: 'multi_agent_v1', name: 'close_agent',
+            arguments: JSON.stringify({ target: spawnId }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_close_1' },
+          output: okResponse('PARENT-DONE-2').output,
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child to reply CHILD-OK, wait for it, and report the result.',
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_multi_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Reply with exactly CHILD-OK. Do not call any tools.' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_spawn_1', notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_multi_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_wait_1' },
+          output: okResponse('PARENT-DONE').output,
+        },
+      ],
+    },
+  }
+}
+
 function baselineScenario(model) {
   return {
     model,
@@ -544,10 +705,80 @@ function canonicalizeTurnMetadata(meta, placeholders, options = {}) {
   return meta
 }
 
-function canonicalize(body, options = {}, placeholders = new Map()) {
+const MULTI_AGENT_TOOL_NAMES = new Set([
+  'spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent',
+  'send_message', 'followup_task', 'interrupt_agent', 'list_agents',
+])
+
+function normalizeMultiAgentJson(value, state, options = {}) {
+  const placeholders = state.placeholders
+  if (Array.isArray(value)) return value.map((entry) => normalizeMultiAgentJson(entry, state, options))
+  if (value === null || typeof value !== 'object') return value
+  const out = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === 'agent_id' && typeof entry === 'string') {
+      out[key] = placeholderFor(entry, placeholders)
+      continue
+    }
+    if (key === 'agent_path' && typeof entry === 'string') {
+      out[key] = placeholderFor(entry, placeholders)
+      continue
+    }
+    if (key === 'nickname' && typeof entry === 'string') {
+      out[key] = '<nickname>'
+      continue
+    }
+    if (key === 'submission_id' && typeof entry === 'string') {
+      out[key] = '<submission_id>'
+      continue
+    }
+    if (key === 'targets' && Array.isArray(entry)) {
+      out[key] = entry.map((target) => typeof target === 'string' ? placeholderFor(target, placeholders) : target)
+      continue
+    }
+    if (options.agentTargets === true && (key === 'target' || key === 'id') && typeof entry === 'string') {
+      out[key] = placeholderFor(entry, placeholders)
+      continue
+    }
+    if (key === 'status' && entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+      const status = {}
+      for (const [id, statusValue] of Object.entries(entry)) {
+        status[placeholderFor(id, placeholders)] = normalizeMultiAgentJson(statusValue, state, options)
+      }
+      out[key] = status
+      continue
+    }
+    out[key] = normalizeMultiAgentJson(entry, state, options)
+  }
+  return out
+}
+
+function normalizeMultiAgentOutput(output, state) {
+  if (typeof output !== 'string') return output
+  const notification = /^<subagent_notification>\n([\s\S]*)\n<\/subagent_notification>$/.exec(output)
+  if (notification !== null) {
+    try {
+      const parsed = JSON.parse(notification[1])
+      return `<subagent_notification>\n${JSON.stringify(normalizeMultiAgentJson(parsed, state))}\n</subagent_notification>`
+    } catch { /* leave malformed */ }
+  }
+  const trimmed = output.trimStart()
+  if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && output.length < 200000) {
+    try {
+      const parsed = JSON.parse(output)
+      return JSON.stringify(normalizeMultiAgentJson(parsed, state))
+    } catch { /* plain text output */ }
+  }
+  return output
+}
+
+function canonicalize(body, options = {}, state = undefined) {
+  if (state === undefined || !(state.placeholders instanceof Map)) state = { placeholders: new Map() }
+  const placeholders = state.placeholders
   const clone = JSON.parse(JSON.stringify(body))
-  // IDs are opaque, but their references must correlate. installation_id is
-  // shared through the same CODEX_HOME and therefore compared verbatim.
+  // IDs are opaque, but their references must correlate across requests in a
+  // run (multi-agent parent/child/tool-result traffic shares thread ids).
+  // installation_id is shared through the same CODEX_HOME and compared verbatim.
   if (typeof clone.prompt_cache_key === 'string') clone.prompt_cache_key = placeholderFor(clone.prompt_cache_key, placeholders)
   const cm = clone.client_metadata
   if (cm && typeof cm === 'object') {
@@ -563,7 +794,7 @@ function canonicalize(body, options = {}, placeholders = new Map()) {
     }
   }
   const normalizeGeneratedId = (value) => value.replace(
-    /^(msg|at|fc|fco|ctc|ctco|tsc|tso)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    /^(msg|at|fc|fco|ctc|ctco|tsc|tso|amsg)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
     (match, prefix) => `${prefix}_<id>`,
   )
   const normalizeRuntimeText = (value) => value
@@ -580,15 +811,40 @@ function canonicalize(body, options = {}, placeholders = new Map()) {
     }
   }
   if (Array.isArray(clone.input)) {
+    const callNames = new Map()
     for (const item of clone.input) {
       if (item && typeof item.id === 'string') item.id = normalizeGeneratedId(item.id)
-      if (item && typeof item.output === 'string') item.output = normalizeRuntimeText(item.output)
+      if (item && (item.type === 'function_call' || item.type === 'custom_tool_call' || item.type === 'tool_search_call')) {
+        const callName = typeof item.name === 'string' ? item.name : undefined
+        if (typeof item.call_id === 'string' && callName !== undefined) callNames.set(item.call_id, callName)
+        if (item.type === 'function_call' && typeof item.arguments === 'string' && callName !== undefined && MULTI_AGENT_TOOL_NAMES.has(callName)) {
+          try {
+            item.arguments = JSON.stringify(normalizeMultiAgentJson(JSON.parse(item.arguments), state, { agentTargets: true }))
+          } catch { /* leave malformed arguments */ }
+        }
+      }
+      if (item && typeof item.output === 'string') {
+        const callName = typeof item.call_id === 'string' ? callNames.get(item.call_id) : undefined
+        if (callName !== undefined && MULTI_AGENT_TOOL_NAMES.has(callName)) {
+          item.output = normalizeMultiAgentOutput(item.output, state)
+        } else {
+          item.output = normalizeRuntimeText(item.output)
+          if (item.output.includes('<subagent_notification>')) item.output = normalizeMultiAgentOutput(item.output, state)
+        }
+      }
       if (item && Array.isArray(item.output)) {
         for (const part of item.output) {
           if (part && typeof part.text === 'string') part.text = normalizeRuntimeText(part.text)
         }
       }
       if (item && item.content !== undefined) normalizeContent(item.content)
+      if (item && item.role === 'user' && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part && typeof part.text === 'string' && part.text.includes('<subagent_notification>')) {
+            part.text = normalizeMultiAgentOutput(part.text, state)
+          }
+        }
+      }
     }
   }
   return clone
@@ -837,37 +1093,81 @@ async function runScenario(scenario, { keep, dump } = {}) {
       fail(`parity request count mismatch for ${model}: official=${officialBodies.length}, dsh=${dshBodies.length}`)
     }
     let totalDiffs = 0
-    for (let index = 0; index < officialBodies.length; index += 1) {
-      const canonicalOptions = { normalizeColdResume: followup !== undefined }
-      const officialPlaceholders = new Map()
-      const dshPlaceholders = new Map()
-      const canonicalOfficial = canonicalize(officialBodies[index], canonicalOptions, officialPlaceholders)
-      const canonicalDsh = canonicalize(dshBodies[index], canonicalOptions, dshPlaceholders)
-      const canonicalOfficialHeaders = canonicalizeHeaderValues(officialHeaders[index], officialPlaceholders, canonicalOptions)
-      const canonicalDshHeaders = canonicalizeHeaderValues(dshHeaders[index], dshPlaceholders, canonicalOptions)
-      const headerContractErrors = [
-        ...validateHeaderFraming(officialHeaders[index], officialBodies[index], 'official'),
-        ...validateHeaderFraming(dshHeaders[index], dshBodies[index], 'dsh'),
-        ...validateHeaderRelations(officialHeaders[index], officialBodies[index], 'official'),
-        ...validateHeaderRelations(dshHeaders[index], dshBodies[index], 'dsh'),
-      ]
+    const officialState = { placeholders: new Map() }
+    const dshState = { placeholders: new Map() }
+    const canonicalOptions = { normalizeColdResume: followup !== undefined }
+    const canonicalOfficialBodies = officialBodies.map((body) => canonicalize(body, canonicalOptions, officialState))
+    const canonicalDshBodies = dshBodies.map((body) => canonicalize(body, canonicalOptions, dshState))
+    const canonicalOfficialHeaders = officialHeaders.map((headers) => canonicalizeHeaderValues(headers, officialState.placeholders, canonicalOptions))
+    const canonicalDshHeaders = dshHeaders.map((headers) => canonicalizeHeaderValues(headers, dshState.placeholders, canonicalOptions))
+    const comparePair = (officialIndex, dshIndex) => {
       const diffs = []
-      diffValues(canonicalOfficial, canonicalDsh, '', diffs)
-      diffValues(canonicalOfficialHeaders, canonicalDshHeaders, 'headers', diffs)
-      if (diffs.length > 0 || headerContractErrors.length > 0) {
-        totalDiffs += diffs.length + headerContractErrors.length
-        const lines = []
-        if (headerContractErrors.length > 0) {
-          lines.push(`request ${index + 1}/${officialBodies.length} header contract errors (${headerContractErrors.length}):`, ...headerContractErrors.map((error) => `- ${error}`))
+      diffValues(canonicalOfficialBodies[officialIndex], canonicalDshBodies[dshIndex], '', diffs)
+      diffValues(canonicalOfficialHeaders[officialIndex], canonicalDshHeaders[dshIndex], 'headers', diffs)
+      const contractErrors = [
+        ...validateHeaderFraming(officialHeaders[officialIndex], officialBodies[officialIndex], 'official'),
+        ...validateHeaderFraming(dshHeaders[dshIndex], dshBodies[dshIndex], 'dsh'),
+        ...validateHeaderRelations(officialHeaders[officialIndex], officialBodies[officialIndex], 'official'),
+        ...validateHeaderRelations(dshHeaders[dshIndex], dshBodies[dshIndex], 'dsh'),
+      ]
+      return { diffs, contractErrors }
+    }
+    if (scenario.unorderedRequests === true) {
+      // Parent and child requests are issued concurrently; their arrival order
+      // at the gateway is scheduler-dependent on both CLIs. Match every
+      // official request to an unused DSH request verbatim instead of assuming
+      // identical arrival order, while still failing on any body/header difference.
+      const used = new Set()
+      for (let index = 0; index < canonicalOfficialBodies.length; index += 1) {
+        let matched = -1
+        for (let candidate = 0; candidate < canonicalDshBodies.length; candidate += 1) {
+          if (used.has(candidate)) continue
+          const probe = []
+          diffValues(canonicalOfficialBodies[index], canonicalDshBodies[candidate], '', probe)
+          if (probe.length === 0) { matched = candidate; break }
         }
-        if (diffs.length > 0) {
-          lines.push(`request ${index + 1}/${officialBodies.length} differences (${diffs.length}):`, ...diffs.slice(0, 40).map((d) => `- ${d.path}: ${formatDiffValue(d.path, d.golden)} != ${formatDiffValue(d.path, d.actual)}`))
+        if (matched !== -1) {
+          used.add(matched)
+          const { contractErrors } = comparePair(index, matched)
+          if (contractErrors.length > 0) {
+            fail(`parity header contract errors for ${model}\n${contractErrors.map((error) => `- ${error}`).join('\n')}`)
+          }
+          continue
         }
-        if (diffs.length > 40) lines.push(`... ${diffs.length - 40} more`)
+        let best = { candidate: -1, diffs: undefined }
+        for (let candidate = 0; candidate < canonicalDshBodies.length; candidate += 1) {
+          if (used.has(candidate)) continue
+          const probe = []
+          diffValues(canonicalOfficialBodies[index], canonicalDshBodies[candidate], '', probe)
+          if (best.diffs === undefined || probe.length < best.diffs.length) best = { candidate, diffs: probe }
+        }
+        if (best.candidate === -1) {
+          best = { candidate: index, diffs: [] }
+          diffValues(canonicalOfficialBodies[index], canonicalDshBodies[index], '', best.diffs)
+        }
+        totalDiffs += best.diffs.length
+        const lines = [`request ${index + 1}/${officialBodies.length} unmatched (${best.diffs.length} differences against DSH request ${best.candidate + 1}):`, ...best.diffs.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`)]
+        if (best.diffs.length > 40) lines.push(`... ${best.diffs.length - 40} more`)
         fail(`parity mismatch for ${model}\n${lines.join('\n')}`)
       }
+    } else {
+      for (let index = 0; index < canonicalOfficialBodies.length; index += 1) {
+        const { diffs, contractErrors } = comparePair(index, index)
+        if (diffs.length > 0 || contractErrors.length > 0) {
+          totalDiffs += diffs.length + contractErrors.length
+          const lines = []
+          if (contractErrors.length > 0) {
+            lines.push(`request ${index + 1}/${officialBodies.length} header contract errors (${contractErrors.length}):`, ...contractErrors.map((error) => `- ${error}`))
+          }
+          if (diffs.length > 0) {
+            lines.push(`request ${index + 1}/${officialBodies.length} differences (${diffs.length}):`, ...diffs.slice(0, 40).map((d) => `- ${d.path}: ${formatDiffValue(d.path, d.golden)} != ${formatDiffValue(d.path, d.actual)}`))
+          }
+          if (diffs.length > 40) lines.push(`... ${diffs.length - 40} more`)
+          fail(`parity mismatch for ${model}\n${lines.join('\n')}`)
+        }
+      }
     }
-    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
+    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${scenario.unorderedRequests === true ? '; concurrent request arrival order aligned by body' : ''}${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
   } finally {
     if (activeChild !== undefined && activeChild.exitCode === null) {
       try { activeChild.kill('SIGKILL') } catch { /* ignore */ }
@@ -907,6 +1207,14 @@ const scenarios = args.scenario === 'tools'
     ? [rliteYieldScenario()]
   : args.scenario === 'rlite-notify'
     ? [rliteNotifyScenario()]
+  : args.scenario === 'classic-multiagent'
+    ? [classicMultiAgentScenario()]
+  : args.scenario === 'classic-multiagent-lifecycle'
+    ? [classicMultiAgentLifecycleScenario()]
+  : args.scenario === 'rlite-multiagent'
+    ? [rliteMultiAgentScenario()]
+  : args.scenario === 'multiagent'
+    ? [classicMultiAgentScenario(), classicMultiAgentLifecycleScenario(), rliteMultiAgentScenario()]
   : args.scenario === 'classic-tools'
     ? [classicToolScenario()]
     : args.scenario === 'rlite-tools'

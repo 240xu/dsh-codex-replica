@@ -57,7 +57,9 @@ export function loadGpt6Assets(model = 'gpt-6.3-astra') {
   const roleRoot = slug === 'gpt-6.3-astra'
     ? readText('role_root.md')
     : (readAsset(slug, 'role_root.md') ?? readText('role_root.md'))
-  const roleSubagent = readAsset(slug, 'role_subagent.md') ?? readAsset('gpt-6.3-astra', 'role_subagent.md') ?? readText('role_root.md')
+  const roleSubagent = slug === 'gpt-6.3-astra'
+    ? readText('role_subagent.md')
+    : (readAsset(slug, 'role_subagent.md') ?? readAsset('gpt-6.3-astra', 'role_subagent.md') ?? readText('role_root.md'))
   const assets = Object.freeze({
     instructions: modelInstructions(slug),
     roleRoot,

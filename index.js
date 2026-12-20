@@ -103,7 +103,13 @@ export function apply(ctx, config = {}) {
       const id = agent?.id ?? agent?.session?.id
       if (id !== undefined) {
         resetAgentState(state, id)
-        clearSubagentPathsForRoot(id)
+        // Only drop the tree's /root/... path registry when its root goes
+        // away. DSH also disposes settled child Agents, and clearing paths on
+        // that event makes FINAL_ANSWER fall back to the raw child session id.
+        const header = agent?.session?.header
+        if (header?.parentSession === undefined && header?.origin !== 'subagent') {
+          clearSubagentPathsForRoot(id)
+        }
       }
     })
   }

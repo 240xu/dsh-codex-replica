@@ -1613,13 +1613,13 @@ test('multi-agent operations reject foreign sessions without reading their final
   await h.dispose()
 })
 
-test('spawn_agent RLite validates task_name/fork_turns, maps DSH names, and returns task_name/nickname', async () => {
+test('spawn_agent RLite validates task_name/fork_turns, maps DSH names, and returns task_name', async () => {
   const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
   const parent = { id: 'p', session: { id: 'root-session', header: { id: 'root-session' } } }
   h.headers.set('root-session', { id: 'root-session' })
   const spawn = h.tools.get('spawn_agent')
   const result = JSON.parse(await spawn.execute({ message: 'work', task_name: 'my_task' }, { agent: parent, signal: undefined }))
-  assert.deepEqual(result, { task_name: '/root/my_task', nickname: 'my-task' })
+  assert.deepEqual(result, { task_name: '/root/my_task' })
   const firstSpec = h.managerCalls.find(([name]) => name === 'startActivation')[1]
   assert.equal(firstSpec.provider, 'fork')
   assert.equal(firstSpec.name, 'my-task')
@@ -1877,7 +1877,7 @@ test('web_search registration tolerates ctx.tools.getAll throwing in scoped comp
   assert.match(output, /results for dsh/)
 })
 
-test('multiAgents and Code Mode store state are cleaned when an agent is disposed', async () => {
+test('completed children stay tracked until their root is disposed while Code Mode state is cleaned', async () => {
   const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
   const parent = { id: 'root-agent', session: { id: 'root-session', header: { id: 'root-session' } } }
   h.headers.set('root-session', { id: 'root-session' })
@@ -1887,12 +1887,19 @@ test('multiAgents and Code Mode store state are cleaned when an agent is dispose
   const childAgent = { id: 'child-1', session: { id: 'child-1' } }
   const stored = await h.tools.get('exec').execute({ input: 'store("k", 1)' }, { agent: childAgent, callId: 'cs', signal: undefined })
   assert.match(stored, /Script completed/)
+  h.activations.get('child-1').resolve({ output: [{ type: 'text', text: 'DONE' }], stopReason: 'completed' })
+  await Promise.resolve()
   h.emit('agent/disposed', { agent: { id: 'child-1', session: { id: 'child-1' } } })
   listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parent, signal: undefined }))
-  assert.equal(listed.agents.some((agent) => agent.agent_name === '/root/worker'), false)
+  assert.equal(listed.agents.some((agent) => agent.agent_name === '/root/worker'), true)
+  const waited = JSON.parse(await h.tools.get('wait_agent').execute({ targets: ['child-1'], timeout_ms: 1000 }, { agent: parent, signal: undefined }))
+  assert.deepEqual(waited, { status: { 'child-1': { completed: 'DONE' } }, timed_out: false })
   const after = await h.tools.get('exec').execute({ input: 'text(String(load("k")))' }, { agent: childAgent, callId: 'cs2', signal: undefined })
   assert.match(after, /Script completed/)
   assert.match(after, /Output:\nundefined/)
+  h.emit('agent/disposed', { agent: parent })
+  listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parent, signal: undefined }))
+  assert.equal(listed.agents.some((agent) => agent.agent_name === '/root/worker'), false)
   await h.dispose()
 })
 
@@ -1980,7 +1987,7 @@ test('spawn_agent allows recursive V2 children and accepts numeric/case-insensit
     { task_name: 'worker', message: 'do work', fork_turns: '3' },
     { agent: rootAgent, callId: 'spawn-v2', signal: undefined },
   ))
-  assert.deepEqual(result, { task_name: '/root/worker', nickname: 'worker' })
+  assert.deepEqual(result, { task_name: '/root/worker' })
   const spec = managerCalls.find((entry) => entry[0] === 'startActivation')[1]
   assert.equal(spec.maxDepth, undefined)
   assert.equal(spec.provider, 'fork')

@@ -279,6 +279,49 @@ function responseObject(model, output, id, options = {}) {
   }
 }
 
+function fixtureCallOutputValue(body, callId, path) {
+  const input = Array.isArray(body?.input) ? body.input : []
+  let output
+  for (let index = input.length - 1; index >= 0; index -= 1) {
+    const item = input[index]
+    if (item?.type === 'function_call_output' && item.call_id === callId) {
+      output = item.output
+      break
+    }
+  }
+  if (output === undefined) throw new Error(`fixture placeholder references missing function_call_output ${callId}`)
+  let value = output
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value) } catch { /* keep raw string */ }
+  }
+  for (const segment of path.split('.').filter((part) => part.length > 0)) {
+    if (value === null || typeof value !== 'object' || !Object.hasOwn(value, segment)) {
+      throw new Error(`fixture placeholder path ${path} not found in function_call_output ${callId}`)
+    }
+    value = value[segment]
+  }
+  if (typeof value === 'string') return value
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  return JSON.stringify(value)
+}
+
+function resolveFixtureValue(value, body) {
+  if (typeof value === 'string') {
+    return value.replace(/\{\{([^{}]+)\}\}/g, (_match, expression) => {
+      const match = /^call_output:([^:]+):(.+)$/.exec(expression.trim())
+      if (match === null) throw new Error(`invalid fixture placeholder {{${expression}}}`)
+      return fixtureCallOutputValue(body, match[1], match[2])
+    })
+  }
+  if (Array.isArray(value)) return value.map((item) => resolveFixtureValue(item, body))
+  if (isPlainObject(value)) {
+    const resolved = {}
+    for (const [key, entry] of Object.entries(value)) resolved[key] = resolveFixtureValue(entry, body)
+    return resolved
+  }
+  return value
+}
+
 function defaultOutput(text) {
   return [{
     id: 'msg_mock',
@@ -635,7 +678,9 @@ export async function startMockGateway(options = {}) {
       sendSse(res, normalizeCustomEvents(entry.sse), entryDone(entry))
       return
     }
-    const output = entry?.output ?? defaultOutput('OK')
+    const output = entry?.output === undefined
+      ? defaultOutput('OK')
+      : resolveFixtureValue(entry.output, body)
     if (body.stream !== true) {
       respondJson(res, 200, responseObject(model, output, id, entry?.usage === undefined ? {} : { usage: entry.usage }))
       return

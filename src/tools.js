@@ -29,6 +29,7 @@ import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalToke
 import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
 import { formatAgentModelOverrides, parentModelFromAgent } from './agent-models.js'
 import { rememberSubagentPath } from './subagent-paths.js'
+import { aliasChildFork, captureChildForkSnapshot } from './fork-history.js'
 import { registerSkillsTools } from './skills-tools.js'
 
 const MAX_IMAGE_BYTES = 79 * 1024 * 1024
@@ -811,8 +812,26 @@ export function registerTools(ctx, config = {}) {
     const rawSessionId = agent?.session?.id
     if (rawId !== undefined) ids.add(String(rawId))
     if (rawSessionId !== undefined) ids.add(String(rawSessionId))
+    // DSH disposes a local child Agent as soon as its activation settles,
+    // while Codex keeps completed agents visible to wait_agent/close_agent
+    // until the tree is torn down. Keep the parent's tracking entry for a
+    // settled child; only root disposal clears the tree's entries.
+    let trackedChild = false
+    for (const [, entry] of multiAgents) {
+      const childIds = [
+        entry?.activation?.childId,
+        entry?.activation?.sessionId,
+        entry?.activation?.childSessionId,
+      ]
+      if (childIds.some((id) => id !== undefined && ids.has(String(id)))) {
+        trackedChild = true
+        break
+      }
+    }
+    if (!trackedChild) {
+      for (const id of ids) multiAgents.delete(id)
+    }
     for (const id of ids) {
-      multiAgents.delete(id)
       codeModeStores.delete(id)
       codeModeCellCounters.delete(id)
     }
@@ -822,12 +841,14 @@ export function registerTools(ctx, config = {}) {
         try { cell.dispose?.() } catch { /* ignore */ }
       }
     }
-    for (const [childId, entry] of [...multiAgents]) {
-      const parentId = entry.parentId === undefined ? '' : String(entry.parentId)
-      const rootId = entry.rootId === undefined ? '' : String(entry.rootId)
-      if (ids.has(parentId) || ids.has(rootId)) {
-        multiAgents.delete(childId)
-        codeModeStores.delete(childId)
+    if (!trackedChild) {
+      for (const [childId, entry] of [...multiAgents]) {
+        const parentId = entry.parentId === undefined ? '' : String(entry.parentId)
+        const rootId = entry.rootId === undefined ? '' : String(entry.rootId)
+        if (ids.has(parentId) || ids.has(rootId)) {
+          multiAgents.delete(childId)
+          codeModeStores.delete(childId)
+        }
       }
     }
   }
@@ -841,6 +862,44 @@ export function registerTools(ctx, config = {}) {
         disposers.push(offDisposed)
       } else if (typeof ctx.off === 'function') {
         disposers.push(() => { try { ctx.off('agent/disposed', onDisposed) } catch { /* ignore */ } })
+      }
+    } catch {
+      // Event subscription unavailable in minimal compositions.
+    }
+    // Track every residency epoch's lifecycle (including a child resumed by
+    // send_input/followup_task): starting a new epoch clears the previous
+    // terminal status, and ending it records the new output so wait_agent and
+    // close_agent never report a stale first-turn status.
+    const onSubagentStart = (info) => {
+      if (info?.id === undefined) return
+      const entry = multiAgents.get(String(info.id))
+      if (entry !== undefined) entry.settled = undefined
+    }
+    try {
+      const offStart = ctx.on('subagent/start', onSubagentStart)
+      if (typeof offStart === 'function') {
+        disposers.push(offStart)
+      } else if (typeof ctx.off === 'function') {
+        disposers.push(() => { try { ctx.off('subagent/start', onSubagentStart) } catch { /* ignore */ } })
+      }
+    } catch {
+      // Event subscription unavailable in minimal compositions.
+    }
+    const onSubagentEnd = (info) => {
+      if (info?.id === undefined) return
+      const entry = multiAgents.get(String(info.id))
+      if (entry === undefined) return
+      entry.settled = agentStatusForResult({
+        output: Array.isArray(info.lastAssistantMessage) ? info.lastAssistantMessage : [],
+        stopReason: info.stopReason ?? 'completed',
+      })
+    }
+    try {
+      const offEnd = ctx.on('subagent/end', onSubagentEnd)
+      if (typeof offEnd === 'function') {
+        disposers.push(offEnd)
+      } else if (typeof ctx.off === 'function') {
+        disposers.push(() => { try { ctx.off('subagent/end', onSubagentEnd) } catch { /* ignore */ } })
       }
     } catch {
       // Event subscription unavailable in minimal compositions.
@@ -2025,6 +2084,28 @@ export function registerTools(ctx, config = {}) {
           dshAgentName = taskNameToDshName(taskName, canonicalTaskPath)
         }
         const reservedChildId = randomUUID()
+        if (rliteSpawn) {
+          const prePathInfo = {
+            taskName,
+            taskPath: canonicalTaskPath,
+            parentPath: callerTaskPath,
+            rootId: rootInfo.rootId,
+            name: dshAgentName,
+          }
+          rememberSubagentPath(reservedChildId, prePathInfo)
+          if (provider === 'fork') {
+            captureChildForkSnapshot({
+              childId: reservedChildId,
+              parentSessionId: callerSessionId,
+              callId: exec.callId,
+              taskName,
+              taskPath: canonicalTaskPath,
+              message: args.message,
+              authorPath: callerTaskPath,
+              fork: true,
+            })
+          }
+        }
         await runSubagentStartHook(ctx, exec.agent, reservedChildId, spawnCwd, exec.signal, {
           model: config.hookModel ?? 'gpt-5.5',
           trustProject: config.hooksTrustProject === true,
@@ -2051,6 +2132,11 @@ export function registerTools(ctx, config = {}) {
           ...(rliteSpawn ? {} : { maxDepth: 1 }),
           ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
         })
+        if (rliteSpawn && provider === 'fork') {
+          for (const aliasId of [activation.childId, activation.sessionId, activation.childSessionId]) {
+            aliasChildFork(aliasId, reservedChildId)
+          }
+        }
         const entry = {
           activation,
           name: activation.name,
@@ -2081,7 +2167,10 @@ export function registerTools(ctx, config = {}) {
           (error) => { entry.settled = { errored: String(error?.message ?? error) } },
         )
         if (rliteSpawn) {
-          return JSON.stringify({ task_name: canonicalTaskPath, nickname: activation.name ?? null })
+          // Codex 0.179's MultiAgentV2 spawn result hides the nickname unless
+          // the model catalog exposes it; the default gpt-6.3-astra surface
+          // returns only the canonical task name.
+          return JSON.stringify({ task_name: canonicalTaskPath })
         }
         return JSON.stringify({ agent_id: String(activation.childId), nickname: activation.name ?? null })
       },
@@ -2168,9 +2257,15 @@ export function registerTools(ctx, config = {}) {
         }
         const entryIsFinal = (entry) => {
           if (activationResult(entry) !== undefined) return true
-          const handleAgent = entry.handle?.agent
-          const child = handleAgent ?? (entry.activation?.childId !== undefined
-            ? ctx.get('agents')?.get?.(entry.activation.childId)
+          // A resumed handle is final when its live Agent is idle. Activation
+          // entries must wait for the recorded settlement (subagent/end or
+          // activation.result): the child Agent can turn idle slightly before
+          // DSH delivers the completion notice, and returning early would let
+          // the parent request race ahead of the notice.
+          if (entry.handle === undefined) return false
+          const handleAgent = entry.handle.agent
+          const child = handleAgent ?? (entry.handle.agent?.id !== undefined
+            ? ctx.get('agents')?.get?.(entry.handle.agent.id)
             : undefined)
           return child !== undefined && child.status !== 'running'
         }
@@ -2285,15 +2380,21 @@ export function registerTools(ctx, config = {}) {
           const entry = multiAgents.get(id)
           if (entry !== undefined) {
             if (entry.rootId !== rootInfo.rootId) return 'not_found'
-            const settled = activationResult(entry)
-            if (settled !== undefined) return settled
             if (entry.handle !== undefined) {
               const child = entry.handle.agent ?? ctx.get('agents')?.get?.(entry.handle.agent?.id)
               if (child?.status === 'running') return 'running'
               return { completed: finalAssistantText(child) }
             }
-            const child = ctx.get('agents')?.get?.(entry.activation.childId)
-            return child?.status === 'running' ? 'running' : 'pending_init'
+            const liveChild = ctx.get('agents')?.get?.(entry.activation.childId)
+            if (liveChild?.status === 'running') return 'running'
+            const settled = activationResult(entry)
+            if (settled !== undefined) return settled
+            // A settled child Agent can become idle briefly before DSH emits
+            // subagent/end (and before the completion notice enters the parent
+            // inbox). Wait for the recorded settlement instead of reporting the
+            // live agent's partial text early, or the next parent request can
+            // race ahead of <subagent_notification>.
+            return 'pending_init'
           }
           const agent = ctx.get('agents')?.get?.(id)
           if (agent === undefined) return 'not_found'

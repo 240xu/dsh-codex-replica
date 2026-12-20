@@ -407,6 +407,46 @@ test('mock gateway supports custom SSE, explicit done options and non-stream res
   }
 })
 
+test('fixture placeholders resolve values from prior function_call_output items', async () => {
+  const gateway = await startMockGateway({
+    fixture: {
+      maxRequests: 4,
+      responses: [
+        {
+          output: [{
+            id: 'fc_dynamic_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            name: 'spawn_agent', namespace: 'multi_agent_v1', arguments: '{}',
+          }],
+        },
+        {
+          when: { contains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_dynamic_2', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            name: 'wait_agent', namespace: 'multi_agent_v1',
+            arguments: '{"targets":["{{call_output:call_spawn_1:agent_id}}"],"timeout_ms":30000}',
+          }],
+        },
+      ],
+    },
+  })
+  try {
+    const first = await postJson(gateway, { model: 'gpt-5.5', stream: false, input: [] })
+    assert.equal(first.status, 200)
+    const second = await postJson(gateway, {
+      model: 'gpt-5.5',
+      stream: false,
+      input: [{ type: 'function_call_output', call_id: 'call_spawn_1', output: '{"agent_id":"agent-xyz"}' }],
+    })
+    assert.equal(second.status, 200)
+    const json = await second.json()
+    assert.equal(json.output[0].arguments, '{"targets":["agent-xyz"],"timeout_ms":30000}')
+    const missing = await postJson(gateway, { model: 'gpt-5.5', stream: false, input: [] })
+    assert.equal(missing.status, 500)
+  } finally {
+    await gateway.close()
+  }
+})
+
 test('when contains/notContains match raw string values with newlines quotes and backslashes', async () => {
   const gateway = await startMockGateway({
     fixture: {
