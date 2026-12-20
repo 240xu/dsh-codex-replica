@@ -17,8 +17,8 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 216 tests passing at the time of this note.
-- `npm run test:mock` — deterministic local mock-gateway E2E: `exec_command`, reasoning replay, custom `apply_patch`, and native `tool_search` (6 requests).
+- `npm test` — 220 tests passing at the time of this note.
+- `npm run test:mock` — deterministic local mock-gateway E2E for both profiles: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests) and gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, reasoning replay, 4 requests).
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -155,6 +155,21 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     messages and skip Codex developer/tool shaping instead of being filtered by
     `filterCodexMessages`), and made subagent/goal/web tools register reactively
     through `ctx.inject` when their optional services activate later.
+
+14. [x] **Model profiles and Responses Lite/Code Mode** — added
+    `assets/model-profiles.json` (official `models.json` fields for gpt-5.5 and
+    gpt-6.x/gpt-5.6-luna), per-model GPT-6 instruction assets, and pinned
+    gpt-6.3-astra `additional_tools`/multi-agent role/mode assets. The transport
+    now emits the RLite envelope for models whose official profile sets
+    `use_responses_lite` (`additional_tools` input item, no top-level tools,
+    `parallel_tool_calls: false`, `reasoning.context: "all_turns"`, GPT-6
+    instructions, RLite header, profile default reasoning effort); `exec`
+    registers a Node vm-based Code Mode tool with nested
+    `exec_command`/`write_stdin`/`apply_patch`/`view_image`/`clock__curr_time`.
+    Verified by `scripts/codex-mock-e2e-rlite.js` and unit tests. Remaining
+    limitations: top-level RLite async/collaboration tools are not yet mapped
+    one-to-one to DSH handlers, MCP nested tools are unsupported, and the exec
+    runtime is a Node vm rather than a separate V8 isolate.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

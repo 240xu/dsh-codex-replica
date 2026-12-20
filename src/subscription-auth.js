@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib'
 import tls from 'node:tls'
+import { requiresResponsesLite } from './model-profiles.js'
 
 export const SUBSCRIPTION_PROVIDER = 'openai-codex'
 export const SUBSCRIPTION_VAULT_KEY = 'codex-subscription/accounts'
@@ -480,6 +481,9 @@ export function subscriptionHeaders(auth, options = {}, config = {}) {
     headers['x-client-request-id'] = String(options.sessionId)
   }
   if (auth.fedramp === true) headers['x-openai-fedramp'] = 'true'
+  if (requiresResponsesLite(options.model) || config.responsesLite === true) {
+    headers['x-openai-internal-codex-responses-lite'] = 'true'
+  }
   return headers
 }
 

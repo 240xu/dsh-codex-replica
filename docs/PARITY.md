@@ -177,6 +177,23 @@ through a custom local provider.
 
 ## Known differences and unimplemented items
 
+- **Responses Lite / Code Mode envelope (gpt-6.x profiles)**: models whose
+  official profile sets `use_responses_lite` now receive GPT-6 instructions
+  (per-model templates from `models.json`), pinned `additional_tools`
+  namespaces, multi-agent role/mode developer blocks, no top-level tools,
+  `parallel_tool_calls: false`, `reasoning.context: "all_turns"`, and the
+  `x-openai-internal-codex-responses-lite` header. The preset registers an
+  `exec` Code Mode tool that evaluates JavaScript in a Node `vm` context with
+  nested `exec_command`/`write_stdin`/`apply_patch`/`view_image`/`clock__curr_time`
+  and returns Codex's `Script completed / Wall time / Output` text. Verified
+  offline against `codex-mock-e2e-rlite.js`. Known residuals: top-level RLite
+  async/collaboration tools (`wait`, `request_user_input_async`,
+  `send_message_to_user_async`, `sleep`, `followup_task`, `interrupt_agent`,
+  `list_agents`, `send_message`) do not yet have one-to-one DSH handlers;
+  collaboration v1/v2 parameter differences and MCP nested tools remain
+  unverified; the runtime is Node `vm`, not a hostile-code V8 isolate.
+
+
 1. **Transport is now Codex-shaped Responses, but not byte-identical.**
    `codex-replica` with `transport: responses` sends WorkBuddy `/v1/responses`
    a request whose visible shape matches Codex: developer base prompt,
@@ -694,4 +711,4 @@ through a custom local provider.
 - `scripts/sdk-drive.js` — dependency-free SDK JSON-RPC client (default provider
   `codex-replica`, cwd from `CODEX_SDK_CWD` or process cwd)
 - `scripts/parity-check.py` — session request parity summary (`--strict`)
-- `tests/*.test.js` — unit tests (`npm test`, 216 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 220 passing)

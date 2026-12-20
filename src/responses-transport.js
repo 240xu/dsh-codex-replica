@@ -18,6 +18,7 @@ import { filterCodexMessages, reorderTools } from './provider.js'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { reviewRubricText } from './modes.js'
 import { getCompactionCarryover } from './compaction-state.js'
+import { loadGpt6Assets, profileFor, requiresResponsesLite } from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import { proxyFetch, resolveSubscriptionAuth, resolveSubscriptionProxy, subscriptionEndpoint, subscriptionHeaders } from './subscription-auth.js'
 import * as execSessionsModule from './exec-sessions.js'
@@ -150,7 +151,7 @@ function skillAllowsImplicitInvocation(skillDir) {
   }
 }
 
-export function buildSkillsInstructions(skillRoot) {
+export function buildSkillsInstructions(skillRoot, includeUsage = true) {
   const systemRoot = join(skillRoot, 'skills', '.system')
   let names = []
   try {
@@ -165,7 +166,7 @@ export function buildSkillsInstructions(skillRoot) {
   const available = names.length > 0
     ? names.map((name) => `- ${name}: (file: r0/${name}/SKILL.md)`).join('\n')
     : '- (no skills installed)'
-  return `<skills_instructions>
+  const instructions = `<skills_instructions>
 ## Skills
 A skill is a set of local instructions to follow that is stored in a \`SKILL.md\` file. Below is the list of skills that can be used. Each entry includes a name and a short path that can be expanded into an absolute path using the skill roots table.
 ### Skill roots
@@ -191,6 +192,9 @@ ${available}
   - When variants exist (frameworks, providers, domains), pick only the relevant reference file(s) and note that choice.
 - Safety and fallback: If a skill can't be applied cleanly (missing files, unclear instructions), state the issue, pick the next-best approach, and continue.
 </skills_instructions>`
+  if (includeUsage) return instructions
+  const usageStart = instructions.indexOf('\n### How to use skills')
+  return `${instructions.slice(0, usageStart)}\n</skills_instructions>`
 }
 
 
@@ -628,6 +632,10 @@ function buildAuxiliaryResponsesRequest(options) {
 
 export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined) {
   if (isAuxiliaryRequestPurpose(options.purpose)) return buildAuxiliaryResponsesRequest(options)
+  const modelProfile = config.__modelProfile ?? profileFor(options.model)
+  const useResponsesLite = config.responsesLite === true
+    || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
+  const rlite = useResponsesLite ? loadGpt6Assets(options.model) : undefined
   const input = []
   const leadingSystem = []
   let sawRealUserItem = false
@@ -654,7 +662,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   if (systemText.length > 0) {
     const parts = splitBaseAndPermissions(systemText)
     if (parts.length > 0) {
-      const base = isReview ? reviewRubricText() : normalizeBasePrompt(parts[0])
+      const base = isReview ? reviewRubricText() : rlite ? rlite.instructions : normalizeBasePrompt(parts[0])
       input.push({
         type: 'message',
         id: stableId('msg', base),
@@ -672,7 +680,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const skills = typeof config.skillsInstructions === 'string'
         ? config.skillsInstructions
         : config.skillsInstructions === true
-          ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'))
+          ? buildSkillsInstructions(
+            config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'),
+            modelProfile?.includeSkillsUsageInstructions !== false,
+          )
           : ''
       if (skills.trim().length > 0) {
         content.push({ type: 'input_text', text: skills })
@@ -698,18 +709,35 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           type: 'input_text',
           // Codex's review sub-agent disables collab/multi-agent tools and
           // omits the goals namespace, leaving only message_user.
-          text: isReview
-            ? '<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.\n</tools>'
-            : isSubagent
-              ? '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>'
-              : '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>',
+          text: rlite
+            ? '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n</tools>'
+            : isReview
+              ? '<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.\n</tools>'
+              : isSubagent
+                ? '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>'
+                : '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>',
         })
       }
+    }
+    if (rlite !== undefined) {
+      input.push({
+        type: 'message',
+        id: stableId('msg', rlite.multiAgentRole),
+        role: 'developer',
+        content: [{ type: 'input_text', text: rlite.multiAgentRole }],
+      })
+      input.push({
+        type: 'message',
+        id: stableId('msg', rlite.multiAgentMode),
+        role: 'developer',
+        content: [{ type: 'input_text', text: rlite.multiAgentMode }],
+      })
     }
   }
 
   const customTools = new Set()
   if (config.freeformApplyPatch === true) customTools.add('apply_patch')
+  if (rlite !== undefined) customTools.add('exec')
   const compactionSessionId = String(options.sessionId ?? config.__sessionHeader?.id ?? '')
   let pendingCompaction
   const appendCompactionCarryover = () => {
@@ -1019,19 +1047,26 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
 
   flushPendingCompaction()
+  if (rlite !== undefined) {
+    input.unshift({
+      type: 'additional_tools',
+      id: stableId('at', JSON.stringify(rlite.additionalTools)),
+      role: 'developer',
+      tools: rlite.additionalTools,
+    })
+  }
 
+  const effort = options.reasoningEffort ?? modelProfile?.defaultReasoningLevel ?? 'medium'
   const body = {
     model: options.model,
     input,
     stream: true,
     store: false,
     tool_choice: 'auto',
-    parallel_tool_calls: true,
+    parallel_tool_calls: rlite === undefined,
     include: ['reasoning.encrypted_content'],
-    reasoning: {
-      effort: options.reasoningEffort ?? 'medium',
-    },
-    text: { verbosity: 'low' },
+    reasoning: rlite === undefined ? { effort } : { effort, context: 'all_turns' },
+    text: { verbosity: rlite === undefined ? 'low' : (modelProfile?.defaultVerbosity ?? 'low') },
   }
   const isCompaction = options.purpose === 'compaction'
   if (isCompaction) {
@@ -1039,8 +1074,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     // tool calls.
     body.tools = []
     body.parallel_tool_calls = false
-  } else if (options.tools !== undefined && options.tools.length > 0) {
-    let ordered = reorderTools(options.tools)
+  } else if (rlite === undefined && options.tools !== undefined && options.tools.length > 0) {
+    let ordered = reorderTools(options.tools).filter((tool) => tool.name !== 'exec')
     if (isReview) {
       const reviewBlocked = new Set([
         'web_search',
@@ -1317,7 +1352,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
     } else {
       metadata.model = options.model
-      metadata.reasoning_effort = options.reasoningEffort ?? 'medium'
+      metadata.reasoning_effort = options.reasoningEffort ?? modelProfile?.defaultReasoningLevel ?? 'medium'
     }
     const metadataSessionId = isSubagent ? parentThreadId : sessionId
     const metadataThreadId = isSubagent ? sessionId : reviewThreadId
@@ -1651,6 +1686,9 @@ export async function* streamResponses(ctx, options, config = {}) {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
       'User-Agent': 'deepseek-harness-codex-replica',
+      ...(requiresResponsesLite(options.model) || config.responsesLite === true
+        ? { 'x-openai-internal-codex-responses-lite': 'true' }
+        : {}),
     }
   }
   let response
@@ -2139,10 +2177,12 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
     async resolveModel(route, model, signal) {
       const info = await ctx.llm.resolveModelInfo(upstream, model, signal)
       // DSH materializes the route's reasoning default when a call omits an
-      // effort (notably compaction). Codex's compaction shares the request's
-      // selected effort (medium for the gpt-5.5 profile), so pin this route's
-      // default to the replica effort rather than the upstream provider's.
-      const desiredEffort = config.reasoningEffort || 'medium'
+      // effort (notably compaction). Codex's model profile owns that default
+      // (medium for gpt-5.5, low for gpt-6.x), so pin this route's default to
+      // the profile/default rather than the upstream provider's.
+      const desiredEffort = config.reasoningEffort
+        || profileFor(model).defaultReasoningLevel
+        || 'medium'
       const supportsEffort = info?.reasoning?.efforts?.some((effort) => effort.id === desiredEffort) === true
       const reasoning = info?.reasoning === undefined
         ? info?.reasoning

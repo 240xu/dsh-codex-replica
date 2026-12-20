@@ -13,6 +13,7 @@ import { searchDeferredTools } from './tool-search.js'
 import { applyCodexPatch } from './apply-patch.js'
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { Script, createContext } from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, setGoalTokenBudget } from './goal-state.js'
 import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
@@ -643,6 +644,120 @@ export function registerTools(ctx, config = {}) {
       return `Available deferred tools: ${matched.join(', ')}`
     },
   })
+
+  if (config.enableExecTool === true) {
+    const codeModeStore = new Map()
+    const CODE_MODE_EXIT = Symbol('code-mode-exit')
+    const parseExecResult = (text) => {
+      const raw = String(text ?? '')
+      const result = { output: raw, wall_time_seconds: 0 }
+      const chunk = /^Chunk ID: (.+)$/m.exec(raw)
+      if (chunk !== null) result.chunk_id = chunk[1]
+      const wall = /^Wall time: ([\d.]+) seconds/m.exec(raw)
+      if (wall !== null) result.wall_time_seconds = Number(wall[1])
+      const exit = /^Process exited with code (-?\d+)/m.exec(raw)
+      if (exit !== null) result.exit_code = Number(exit[1])
+      const running = /^Process running with session ID (\d+)/m.exec(raw)
+      if (running !== null) result.session_id = Number(running[1])
+      const outputMarker = raw.indexOf('Output:\n')
+      if (outputMarker >= 0) result.output = raw.slice(outputMarker + 'Output:\n'.length)
+      return result
+    }
+    const runCodeMode = async (args, exec) => {
+      const source = String(args?.input ?? '')
+      const lines = source.split(/\r?\n/)
+      const code = lines.length > 0 && /^\s*\/\/\s*@exec:/.test(lines[0]) ? lines.slice(1).join('\n') : source
+      const output = []
+      const append = (value) => {
+        if (value === undefined || value === null) return
+        if (typeof value === 'string') output.push(value)
+        else {
+          try { output.push(JSON.stringify(value)) } catch { output.push(String(value)) }
+        }
+      }
+      const cwd = await resolveCwd(ctx, exec)
+      const sessionKey = exec?.agent?.session?.id ?? exec?.agent?.id
+      const nested = {
+        exec_command: async (input) => {
+          const inputArgs = typeof input === 'string' ? { cmd: input } : (input ?? {})
+          const workdir = inputArgs.workdir ? resolve(cwd, inputArgs.workdir) : cwd
+          let policy = resolveToolPolicy(ctx, exec, cwd)
+          if (inputArgs.sandbox_permissions === 'require_escalated') {
+            policy = await requestToolEscalation(ctx, exec, policy, {
+              requestedMode: 'danger-full-access',
+              justification: inputArgs.justification,
+              toolName: 'exec_command',
+            })
+          }
+          const text = await execSessions.execCommand(inputArgs, workdir, exec.signal, sessionKey, {
+            policy,
+            sandbox: ctx.get('sandbox'),
+            origin: { callId: exec?.callId, toolName: 'exec_command', arguments: inputArgs },
+          })
+          return parseExecResult(text)
+        },
+        write_stdin: async (input) => {
+          const inputArgs = typeof input === 'string' ? { chars: input } : (input ?? {})
+          const text = await execSessions.writeStdin(inputArgs, exec.signal, sessionKey)
+          return parseExecResult(text)
+        },
+        apply_patch: async (input) => {
+          const patch = typeof input === 'string' ? input : String(input?.input ?? '')
+          const policy = resolveToolPolicy(ctx, exec, cwd)
+          return applyCodexPatch(patch, cwd, { policy })
+        },
+        view_image: async (input) => {
+          const inputArgs = typeof input === 'string' ? { path: input } : (input ?? {})
+          const target = resolve(cwd, String(inputArgs.path ?? ''))
+          const policy = resolveToolPolicy(ctx, exec, cwd)
+          await assertPathAllowed(policy, target, { write: false })
+          const data = await readFile(target)
+          const mediaType = detectImageMediaType(data)
+          if (mediaType === undefined) throw new Error('unable to process image: invalid or unsupported image data')
+          return { image_url: `data:${mediaType};base64,${data.toString('base64')}` }
+        },
+        clock__curr_time: async () => ({
+          current_time: `${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC`,
+        }),
+      }
+      const sandbox = {
+        tools: nested,
+        text: append,
+        notify: append,
+        image: append,
+        audio: append,
+        generatedImage: append,
+        store: (key, value) => { codeModeStore.set(String(key), value) },
+        load: (key) => codeModeStore.get(String(key)),
+        exit: () => { throw CODE_MODE_EXIT },
+        ALL_TOOLS: Object.entries(nested).map(([name, fn]) => ({ name, description: fn.description ?? '' })),
+        setTimeout,
+        clearTimeout,
+        yield_control: () => {},
+      }
+      sandbox.globalThis = sandbox
+      const context = createContext(sandbox)
+      const started = Date.now()
+      try {
+        const script = new Script(`(async () => {\n${code}\n})()`, { filename: 'codex-exec.js' })
+        await script.runInContext(context, { timeout: 30_000 })
+      } catch (error) {
+        if (error !== CODE_MODE_EXIT) throw new Error(`exec failed: ${error?.message ?? String(error)}`)
+      }
+      const elapsed = ((Date.now() - started) / 1000).toFixed(1)
+      return `Script completed\nWall time ${elapsed} seconds\nOutput:\n${output.join('\n')}`
+    }
+    ctx.tools.register({
+      name: 'exec',
+      description: 'Run JavaScript code to orchestrate/compose tool calls. Nested tools are available on the global `tools` object; use text(...) to append output.',
+      parameters: objectSchema({ input: stringDescription('Raw JavaScript source text.') }, ['input']),
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(args, exec) {
+        return runCodeMode(args, exec)
+      },
+    })
+  }
 
   // Codex multi_agent_v1 namespace. DSH's tool contract has no namespaces and
   // its Chat Completions transport flattens function names, so the compat

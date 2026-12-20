@@ -60,8 +60,8 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
 ## Verification
 
 ```bash
-npm test              # unit tests (216 passing)
-npm run test:mock     # deterministic mock-gateway Codex preset E2E
+npm test              # unit tests (220 passing)
+npm run test:mock     # deterministic mock-gateway E2E (classic + RLite)
 ```
 
 The mock gateway (`scripts/mock-responses-gateway.js`) records requests and

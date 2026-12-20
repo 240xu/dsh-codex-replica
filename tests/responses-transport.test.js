@@ -1605,3 +1605,33 @@ test('adapter does not drop title-generation messages through the Codex source f
     else process.env.WBCN_API_KEY = previousKey
   }
 })
+
+test('gpt-6 Responses Lite request matches the official golden prompt/tool envelope', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const golden = JSON.parse((await readFile(new URL('../docs/evidence/codex-golden-gpt63-astra-requests.jsonl', import.meta.url), 'utf8')).split('\n')[0])
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    system: 'BASE PROMPT',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Reply with exactly OK.' }] },
+    ],
+    tools: [{ name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } }],
+  }, {
+    freeformApplyPatch: true,
+    toolsContext: true,
+    skillsInstructions: false,
+    __permissionText: 'Filesystem sandboxing defines which files can be read or written.',
+  })
+  assert.equal(body.tools, undefined)
+  assert.equal(body.parallel_tool_calls, false)
+  assert.equal(body.tool_choice, 'auto')
+  assert.deepEqual(body.reasoning, { effort: 'low', context: 'all_turns' })
+  assert.deepEqual(body.text, { verbosity: 'low' })
+  assert.equal(body.input[0].type, 'additional_tools')
+  assert.deepEqual(body.input[0].tools, golden.input[0].tools)
+  assert.equal(body.input[1].content[0].text, golden.input[1].content[0].text)
+  assert.ok(body.input[2].content.some((part) => part.text.startsWith('<permissions instructions>')))
+  assert.equal(body.input[3].content[0].text, golden.input[3].content[0].text)
+  assert.equal(body.input[4].content[0].text, golden.input[4].content[0].text)
+  assert.equal(body.input.some((item) => item.role === 'developer' && item.content?.[0]?.text === 'BASE PROMPT'), false)
+})

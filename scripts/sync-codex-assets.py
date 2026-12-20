@@ -183,6 +183,7 @@ def main() -> int:
     prefix = prompt
     allow = [
         "exec_command",
+        "exec",
         "write_stdin",
         "apply_patch",
         "update_plan",
@@ -233,6 +234,7 @@ def main() -> int:
             name: '@local/dsh-codex-replica'
             config:
               enableUpdatePlan: false
+              enableExecTool: true
           - id: compaction
             name: cordis:group
             group: true

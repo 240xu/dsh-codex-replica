@@ -171,11 +171,12 @@
           - id: tool-registry-native
             name: '@deepseek-ai/dsh-tool-registry-native'
             config:
-              allow: [exec_command, write_stdin, apply_patch, update_plan, view_image, list_agent_models, tool_search, spawn_agent, send_input, wait_agent, close_agent, resume_agent, request_user_input, get_goal, create_goal, update_goal, web_search]
+              allow: [exec_command, exec, write_stdin, apply_patch, update_plan, view_image, list_agent_models, tool_search, spawn_agent, send_input, wait_agent, close_agent, resume_agent, request_user_input, get_goal, create_goal, update_goal, web_search]
           - id: codex-replica
             name: '@local/dsh-codex-replica'
             config:
               enableUpdatePlan: false
+              enableExecTool: true
           - id: compaction
             name: cordis:group
             group: true

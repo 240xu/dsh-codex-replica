@@ -1117,3 +1117,26 @@ test('optional subagent, goal, and web tools register when their services arrive
     assert.ok(names.includes(expected), `${expected} should register after its service activates`)
   }
 })
+
+test('exec code-mode tool runs JavaScript and exposes nested tools', async () => {
+  const tools = new Map()
+  const ctx = {
+    tools: {
+      register(definition) { tools.set(definition.name, definition); return () => {} },
+      getAll() { return [...tools.values()] },
+    },
+    get(name) {
+      if (name === 'sandboxPolicy') return { resolve: () => ({ mode: 'danger-full-access' }) }
+      return undefined
+    },
+    workingDirectory: { async ensure() { return process.cwd() } },
+  }
+  registerTools(ctx, { enableExecTool: true })
+  const execTool = tools.get('exec')
+  assert.ok(execTool, 'exec tool is registered when enableExecTool is true')
+  const result = await execTool.execute({
+    input: 'text((await tools.exec_command({ cmd: "printf EXEC-CODE-OK" })).output)',
+  }, { agent: { id: 'agent-exec', session: { id: 'sess-exec' } }, callId: 'call-exec', signal: undefined })
+  assert.match(result, /Script completed/)
+  assert.match(result, /EXEC-CODE-OK/)
+})
