@@ -73,9 +73,16 @@ function toolsMessagesFromConfig(config = {}) {
     ?? {}
 }
 
+function prefixConflict(namespace, firstSource, secondSource) {
+  return new Error(`Conflicting indirect description prefixes for namespace \`${namespace}\`: \`${firstSource}\` and \`${secondSource}\``)
+}
+
 // Resolve the official model-owned prefix dictionaries from either the
 // camelCase preset config or the catalog's snake_case model_messages.tools.
-export function resolveDescriptionPrefixes(config = {}) {
+// `options.builtinNamespaces` limits builtin_tool_namespaces to registered
+// builtin tool namespaces, matching official IndirectNamespacePrefixes::new;
+// missing options retain the legacy permissive validation behavior.
+export function resolveDescriptionPrefixes(config = {}, options = {}) {
   const messages = toolsMessagesFromConfig(config)
   const indirect = config?.indirectDescriptionPrefixes
     ?? config?.indirect_description_prefixes
@@ -87,11 +94,11 @@ export function resolveDescriptionPrefixes(config = {}) {
     ?? messages.functions_namespace_functions_description_prefixes
     ?? messages.functionsNamespaceFunctionPrefixes
     ?? {}
-  const trimMap = (value) => {
+  const trimMap = (value, { keepEmpty = true } = {}) => {
     const out = {}
     for (const [key, raw] of Object.entries(stringRecord(value))) {
       const trimmed = raw.trim()
-      if (trimmed.length > 0) out[key] = trimmed
+      if (keepEmpty || trimmed.length > 0) out[key] = trimmed
     }
     return out
   }
@@ -100,14 +107,21 @@ export function resolveDescriptionPrefixes(config = {}) {
   const rawBuiltin = indirect?.builtinToolNamespaces ?? indirect?.builtin_tool_namespaces
   const namespaces = trimMap(rawNamespaces)
   const mcpServers = trimMap(rawMcpServers)
-  const builtinToolNamespaces = trimMap(rawBuiltin)
-  const functionsMap = trimMap(functions)
-  for (const namespace of new Set([...Object.keys(namespaces), ...Object.keys(builtinToolNamespaces)])) {
-    const fromNamespaces = namespaces[namespace]?.trim()
-    const fromBuiltin = builtinToolNamespaces[namespace]?.trim()
-    if (fromNamespaces !== undefined && fromBuiltin !== undefined && fromNamespaces !== fromBuiltin) {
-      throw new Error(`Conflicting indirect description prefixes for namespace \`${namespace}\``)
+  const allBuiltin = trimMap(rawBuiltin)
+  const functionsMap = trimMap(functions, { keepEmpty: false })
+  const registered = options?.builtinNamespaces === undefined
+    ? null
+    : (options.builtinNamespaces instanceof Set
+      ? options.builtinNamespaces
+      : new Set(options.builtinNamespaces))
+  const builtinToolNamespaces = {}
+  for (const [namespace, prefix] of Object.entries(allBuiltin)) {
+    if (registered !== null && !registered.has(namespace)) continue
+    if (Object.prototype.hasOwnProperty.call(namespaces, namespace)
+      && namespaces[namespace] !== prefix) {
+      throw prefixConflict(namespace, `namespaces.${namespace}`, `builtin_tool_namespaces.${namespace}`)
     }
+    builtinToolNamespaces[namespace] = prefix
   }
   return { namespaces, mcpServers, builtinToolNamespaces, functions: functionsMap }
 }
@@ -132,18 +146,46 @@ export function namespaceForCodeModeName(name) {
   return { namespace: 'functions' }
 }
 
-export function resolveIndirectPrefixesForTool({ name, namespace, server, config, prefixes }) {
-  const resolved = prefixes ?? resolveDescriptionPrefixes(config)
+function resolveHeaderPrefix({ namespace, server, prefixes }) {
+  const fromNamespace = prefixes.namespaces[namespace]
+  const fromServer = server === undefined ? undefined : prefixes.mcpServers[server]
+  if (fromNamespace !== undefined && fromServer !== undefined && fromNamespace !== fromServer) {
+    throw prefixConflict(namespace, `namespaces.${namespace}`, `mcp_servers.${server}`)
+  }
+  const resolvedPrefix = fromNamespace ?? fromServer
+  const builtinPrefix = prefixes.builtinToolNamespaces[namespace]
+  if (resolvedPrefix !== undefined && builtinPrefix !== undefined && resolvedPrefix !== builtinPrefix) {
+    const firstSource = fromNamespace !== undefined
+      ? `namespaces.${namespace}`
+      : `mcp_servers.${server}`
+    throw prefixConflict(namespace, firstSource, `builtin_tool_namespaces.${namespace}`)
+  }
+  return resolvedPrefix ?? builtinPrefix ?? ''
+}
+
+export function resolveIndirectPrefixesForTool({ name, namespace, server, config, prefixes, builtinNamespaces }) {
+  const resolved = prefixes ?? resolveDescriptionPrefixes(config, { builtinNamespaces })
   const fromNamespace = resolved.namespaces[namespace]
   const fromServer = server === undefined ? undefined : resolved.mcpServers[server]
   if (fromNamespace !== undefined && fromServer !== undefined && fromNamespace !== fromServer) {
-    throw new Error(`Conflicting indirect description prefixes for namespace \`${namespace}\``)
+    throw prefixConflict(namespace, `namespaces.${namespace}`, `mcp_servers.${server}`)
   }
-  const namespacePrefix = fromNamespace ?? fromServer ?? ''
+  const resolvedPrefix = fromNamespace ?? fromServer
+  const resolvedSource = fromNamespace !== undefined
+    ? `namespaces.${namespace}`
+    : (fromServer !== undefined ? `mcp_servers.${server}` : undefined)
+  const builtinPrefix = resolved.builtinToolNamespaces[namespace]
+  if (resolvedPrefix !== undefined && builtinPrefix !== undefined && resolvedPrefix !== builtinPrefix) {
+    throw prefixConflict(namespace, resolvedSource, `builtin_tool_namespaces.${namespace}`)
+  }
+  const headerPrefix = resolvedPrefix ?? builtinPrefix ?? ''
+  // builtin_tool_namespaces annotates exec namespace headers only; flat
+  // ALL_TOOLS entries receive only namespaces/mcp_servers prefixes.
+  const namespacePrefix = resolvedPrefix ?? ''
   const functionPrefix = namespace === 'functions'
     ? (resolved.functions[name] ?? '')
     : ''
-  return { namespacePrefix, functionPrefix }
+  return { namespacePrefix, headerPrefix, functionPrefix }
 }
 
 function defaultNamespaceDescription(namespace, config) {
@@ -174,16 +216,18 @@ export function resolveCodeModeToolMeta({
   tool,
   config = {},
   prefixes,
+  builtinNamespaces,
 }) {
   const exposedName = CODEX_NESTED_TOOL_NAME_MAP.get(dshName) ?? dshName
   const rawDescription = String(description ?? '')
   const { namespace, server } = namespaceForCodeModeName(exposedName)
-  const { namespacePrefix, functionPrefix } = resolveIndirectPrefixesForTool({
+  const { namespacePrefix, headerPrefix, functionPrefix } = resolveIndirectPrefixesForTool({
     name: dshName,
     namespace,
     server,
     config,
     prefixes,
+    builtinNamespaces,
   })
   let metadata
   const official = OFFICIAL_NESTED_TOOL_METADATA[dshName]
@@ -220,13 +264,13 @@ export function resolveCodeModeToolMeta({
       }),
     }
   }
-  if (typeof metadata.namespaceDescription === 'string' && namespace !== 'functions') {
+  if (typeof metadata.namespaceDescription === 'string') {
     const configured = resolveNamespaceDescriptions(config)[namespace]
     if (configured !== undefined) metadata.namespaceDescription = configured
   }
   if (namespacePrefix.length > 0) metadata.prefix = namespacePrefix
   if (functionPrefix.length > 0) metadata.functionPrefix = functionPrefix
-  return { exposedName, namespace, server, metadata }
+  return { exposedName, namespace, server, metadata, headerPrefix, functionPrefix }
 }
 
 
@@ -241,11 +285,16 @@ export function renderCodeModeExecToolSection({ exposedName, metadata }) {
 }
 
 // Merge extra tool definitions into the static official clean exec prompt.
-// Existing baseline tool sections are kept verbatim; extra namespaces are
-// rendered with official namespace headers/prefixes and sorted order.
-export function augmentCodeModeExecDescription(description, entries, config = {}, prefixes) {
+// Existing baseline tool sections are kept verbatim except for configured
+// function prefixes; namespace headers, prefixes and ordering mirror official
+// codex-code-mode-protocol description assembly.
+export function augmentCodeModeExecDescription(description, entries, config = {}, prefixes, options = {}) {
   if (typeof description !== 'string' || !Array.isArray(entries) || entries.length === 0) return description
-  const resolvedPrefixes = prefixes ?? resolveDescriptionPrefixes(config)
+  const builtinNamespaces = options.builtinNamespaces === undefined
+    ? undefined
+    : new Set(options.builtinNamespaces)
+  const resolvedPrefixes = prefixes ?? resolveDescriptionPrefixes(config, { builtinNamespaces })
+  const configuredDescriptions = resolveNamespaceDescriptions(config)
   const lines = description.split('\n')
   let firstHeading = -1
   for (let i = 0; i < lines.length; i += 1) {
@@ -270,7 +319,7 @@ export function augmentCodeModeExecDescription(description, entries, config = {}
   const ensureGroup = (namespace) => {
     let group = groups.get(namespace)
     if (group === undefined) {
-      group = { namespace, header: null, toolNames: [] }
+      group = { namespace, header: null, toolNames: [], server: undefined }
       groups.set(namespace, group)
     }
     return group
@@ -295,21 +344,54 @@ export function augmentCodeModeExecDescription(description, entries, config = {}
       if (!currentGroup.toolNames.includes(name)) currentGroup.toolNames.push(name)
     }
   }
+  // Apply configured functions.* prefixes to baseline function tools.
+  for (const [name, body] of toolBodies) {
+    const info = namespaceForCodeModeName(name)
+    if (info.namespace !== 'functions') continue
+    const functionPrefix = resolvedPrefixes.functions[name] ?? ''
+    if (functionPrefix.length > 0) toolBodies.set(name, prependText(functionPrefix, body))
+  }
+  // Update existing namespace headers with indirect prefixes/config overrides.
+  for (const group of groups.values()) {
+    if (group.toolNames.length === 0) continue
+    const base = configuredDescriptions[group.namespace] !== undefined
+      ? configuredDescriptions[group.namespace]
+      : (group.header ?? '')
+    const headerPrefix = resolveHeaderPrefix({
+      namespace: group.namespace,
+      server: group.server,
+      prefixes: resolvedPrefixes,
+    })
+    if (group.namespace === 'functions') {
+      group.header = base.length > 0 || headerPrefix.length > 0 ? prependText(headerPrefix, base) : null
+    } else if (group.header !== null || base.length > 0 || headerPrefix.length > 0) {
+      group.header = prependText(headerPrefix, base)
+    }
+  }
   for (const entry of entries) {
     const name = entry.exposedName
-    if (typeof name !== 'string' || name.length === 0 || toolBodies.has(name)) continue
-    const metadata = entry.metadata
-    const namespace = entry.namespace ?? 'functions'
+    if (typeof name !== 'string' || name.length === 0) continue
+    const namespace = entry.namespace ?? namespaceForCodeModeName(name).namespace
+    const server = entry.server
     const group = ensureGroup(namespace)
-    if (namespace !== 'functions' && group.header === null) {
+    if (group.server === undefined && server !== undefined) group.server = server
+    if (toolBodies.has(name)) {
+      if (!group.toolNames.includes(name)) group.toolNames.push(name)
+      continue
+    }
+    const metadata = entry.metadata
+    if (group.header === null) {
       const baseDescription = typeof metadata.namespaceDescription === 'string'
         ? metadata.namespaceDescription.trim()
         : ''
-      const builtinPrefix = resolvedPrefixes.builtinToolNamespaces[namespace] ?? ''
-      const headerPrefix = resolvedPrefixes.namespaces[namespace]
-        ?? (entry.server === undefined ? undefined : resolvedPrefixes.mcpServers[entry.server])
-        ?? builtinPrefix
-      group.header = prependText(headerPrefix, baseDescription)
+      const headerPrefix = typeof entry.headerPrefix === 'string'
+        ? entry.headerPrefix
+        : resolveHeaderPrefix({ namespace, server, prefixes: resolvedPrefixes })
+      if (namespace === 'functions' && baseDescription.length === 0 && headerPrefix.length === 0) {
+        group.header = null
+      } else {
+        group.header = prependText(headerPrefix, baseDescription)
+      }
     }
     if (!group.toolNames.includes(name)) group.toolNames.push(name)
     toolBodies.set(name, renderCodeModeExecToolSection({ exposedName: name, metadata }).replace(/^### `[^`]+`\n/, ''))
@@ -317,7 +399,9 @@ export function augmentCodeModeExecDescription(description, entries, config = {}
   const renderGroupSections = (group) => {
     const names = [...new Set(group.toolNames)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
     const sections = names.map((name) => `### \`${name}\`\n${toolBodies.get(name) ?? ''}`)
-    if (group.namespace === 'functions') return sections
+    if (group.namespace === 'functions' && (group.header === null || group.header.trim().length === 0)) {
+      return sections
+    }
     if (group.header !== null && group.header.trim().length > 0) {
       return [`## ${group.namespace}\n${group.header}`, ...sections]
     }
@@ -325,12 +409,16 @@ export function augmentCodeModeExecDescription(description, entries, config = {}
   }
   const out = [prefix]
   const functionsGroup = groups.get('functions')
-  if (functionsGroup !== undefined && functionsGroup.toolNames.length > 0) {
+  const functionsHasHeader = functionsGroup !== undefined
+    && functionsGroup.header !== null
+    && functionsGroup.header.trim().length > 0
+  if (functionsGroup !== undefined && functionsGroup.toolNames.length > 0 && !functionsHasHeader) {
     out.push(...renderGroupSections(functionsGroup))
   }
-  const otherGroups = [...groups.values()]
-    .filter((group) => group.namespace !== 'functions' && group.toolNames.length > 0)
+  const namedGroups = [...groups.values()]
+    .filter((group) => group.toolNames.length > 0
+      && !(group.namespace === 'functions' && !functionsHasHeader))
     .sort((a, b) => (a.namespace < b.namespace ? -1 : a.namespace > b.namespace ? 1 : 0))
-  for (const group of otherGroups) out.push(...renderGroupSections(group))
+  for (const group of namedGroups) out.push(...renderGroupSections(group))
   return out.join('\n\n')
 }

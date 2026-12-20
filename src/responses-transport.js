@@ -25,6 +25,7 @@ import {
   augmentCodeModeExecDescription,
   resolveCodeModeToolMeta,
   resolveDescriptionPrefixes,
+  namespaceForCodeModeName,
 } from './code-mode-meta.js'
 import { getCompactionCarryover, getCompactionEffort, getCompactionTriggerMetadata, getCompactionTurnModel } from './compaction-state.js'
 import { MODEL_SWITCH_SOURCE_KIND } from './model-switch.js'
@@ -383,11 +384,21 @@ function filterRliteAdditionalTools(additionalTools, options, isReview, isSubage
 }
 
 function codeModeExecEntries(tools, config, skillsToolsVisible) {
+  const list = Array.isArray(tools) ? tools : []
+  const builtinNamespaces = new Set(['clock', 'functions'])
+  for (const tool of list) {
+    const dshName = tool?.name
+    if (typeof dshName !== 'string' || dshName.length === 0) continue
+    if (isMcpToolName(dshName)) continue
+    if (Array.isArray(config.extraTools) && config.extraTools.includes(dshName)) continue
+    const exposed = CODEX_NESTED_TOOL_NAME_MAP.get(dshName) ?? dshName
+    builtinNamespaces.add(namespaceForCodeModeName(exposed).namespace)
+  }
+  const prefixes = resolveDescriptionPrefixes(config, { builtinNamespaces })
   const entries = []
   const seen = new Set()
-  const prefixes = resolveDescriptionPrefixes(config)
   const deferredMcp = mcpToolMode(config) !== 'direct'
-  for (const tool of Array.isArray(tools) ? tools : []) {
+  for (const tool of list) {
     const dshName = tool?.name
     if (typeof dshName !== 'string' || dshName.length === 0) continue
     if (CODEX_NESTED_BLOCKED_TOOLS.has(dshName)) continue
@@ -399,12 +410,19 @@ function codeModeExecEntries(tools, config, skillsToolsVisible) {
       tool,
       config,
       prefixes,
+      builtinNamespaces,
     })
     if (resolved.namespace === 'goals' || resolved.namespace === 'message_user') continue
     const exposedName = CODEX_NESTED_TOOL_NAME_MAP.get(dshName) ?? dshName
     if (seen.has(exposedName)) continue
     seen.add(exposedName)
-    entries.push({ ...resolved, exposedName })
+    entries.push({
+      ...resolved,
+      exposedName,
+      builtinNamespaces,
+      thirdParty: isMcpToolName(dshName)
+        || (Array.isArray(config.extraTools) && config.extraTools.includes(dshName)),
+    })
   }
   return entries
 }
@@ -2268,13 +2286,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     if (skillsToolsVisible || additionalTools.some((namespace) => namespace.name === 'functions')) {
       const entries = codeModeExecEntries(options.tools, config, skillsToolsVisible)
       if (entries.length > 0) {
-        const prefixes = resolveDescriptionPrefixes(config)
+        const builtinNamespaces = entries[0].builtinNamespaces
+        const prefixes = resolveDescriptionPrefixes(config, { builtinNamespaces })
         additionalTools = additionalTools.map((namespace) => {
           if (namespace.name !== 'functions') return namespace
           return {
             ...namespace,
             tools: (namespace.tools ?? []).map((tool) => (tool.name === 'exec'
-              ? { ...tool, description: augmentCodeModeExecDescription(tool.description, entries, config, prefixes) }
+              ? { ...tool, description: augmentCodeModeExecDescription(tool.description, entries, config, prefixes, { builtinNamespaces }) }
               : tool)),
           }
         })

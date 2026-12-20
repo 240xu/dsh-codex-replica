@@ -504,6 +504,43 @@ function readHostSkill(discoveryPath, root, scope, rootOrder) {
   }
 }
 
+function canonicalPathWithin(root, candidate) {
+  return candidate === root || candidate.startsWith(`${root}${sep}`)
+}
+
+// Discover host skills whose canonical files live under CODEX_HOME/skills
+// (user + bundled system roots) in official host-list order. This is the
+// read-only fallback surface for skills__list / skills__read when DSH's own
+// ctx.skills providers do not contain CODEX_HOME host skills. Paths escaping
+// the canonical CODEX_HOME are rejected.
+export function discoverCodexHomeSkills(codexHome) {
+  const home = resolve(String(codexHome))
+  let realHome
+  try {
+    realHome = realpathSync(home)
+  } catch {
+    return []
+  }
+  const roots = [
+    { path: join(home, 'skills'), scope: 'User' },
+    { path: join(home, 'skills', '.system'), scope: 'System' },
+  ]
+  const skills = []
+  const seen = new Set()
+  roots.forEach((root, rootOrder) => {
+    const scanned = scanRootSkills(root.path, root.scope)
+    for (const discoveryPath of scanned.skillFiles) {
+      const skill = readHostSkill(discoveryPath, scanned.root, root.scope, rootOrder)
+      if (skill === undefined) continue
+      if (!canonicalPathWithin(realHome, skill.canonicalPath)) continue
+      if (seen.has(skill.canonicalPath)) continue
+      seen.add(skill.canonicalPath)
+      skills.push(skill)
+    }
+  })
+  return skills
+}
+
 function nodePathIsInside(parent, child) {
   if (parent === undefined || child === undefined) return false
   const parentResolved = resolve(parent)

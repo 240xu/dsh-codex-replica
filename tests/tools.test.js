@@ -2612,8 +2612,38 @@ test('Code Mode ALL_TOOLS defaults custom namespaces and rejects conflicting ind
         callId: 'call-alltools-conflict',
         signal: undefined,
       }),
-      /Conflicting indirect description prefixes for namespace `demo`/,
+      /Conflicting indirect description prefixes for namespace `demo`: `namespaces\.demo` and `builtin_tool_namespaces\.demo`/,
     )
+  } finally {
+    await dispose()
+  }
+})
+
+test('Code Mode ignores unregistered builtin_tool_namespaces selectors', async () => {
+  const { tools, dispose } = makeExecHarness({
+    config: {
+      indirectDescriptionPrefixes: {
+        namespaces: { demo: 'Demo guidance.', ghost: 'Ghost namespace guidance.' },
+        builtin_tool_namespaces: { ghost: 'Ignored builtin guidance.' },
+      },
+    },
+  })
+  try {
+    tools.set('demo__tool', {
+      name: 'demo__tool',
+      description: 'Demo tool.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => 'x',
+    })
+    const result = await tools.get('exec').execute({
+      input: 'text(JSON.stringify(ALL_TOOLS))',
+    }, {
+      agent: { id: 'alltools-unregistered-builtin', session: { id: 'alltools-unregistered-builtin-session' } },
+      callId: 'call-alltools-unregistered-builtin',
+      signal: undefined,
+    })
+    const entries = new Map(JSON.parse(/Output:\n(\[.*\])/.exec(result)[1]).map((entry) => [entry.name, entry.description]))
+    assert.match(entries.get('demo__tool'), /^Demo guidance\.\n\nDemo tool\./)
   } finally {
     await dispose()
   }

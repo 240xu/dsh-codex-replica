@@ -30,6 +30,7 @@ import {
   CODEX_NESTED_TOOL_NAME_MAP,
   resolveCodeModeToolMeta,
   resolveDescriptionPrefixes,
+  namespaceForCodeModeName,
 } from './code-mode-meta.js'
 import { applyCodexPatch, formatApplyPatchExecOutput } from './apply-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
@@ -737,6 +738,10 @@ export function registerTools(ctx, config = {}) {
   // Codex 0.179's gpt-5.5 default has update_plan disabled
   // (`tools.update_plan.enabled` defaults to false); keep it opt-in.
   const enableUpdatePlan = config.enableUpdatePlan === true
+  const hostSkillsReadEnabled = () => config.hostSkillsRead === true
+    || config.pathlessHostSkills === true
+    || config.features?.host_skills_read === true
+    || config.features?.pathless_host_skills === true
   const tokenBudgetConfig = tokenBudgetFromConfig(config) ?? getTokenBudgetRuntimeConfig()
   /** @type {Map<string, { activation?: any, handle?: any, name?: string, parentId?: string, rootId?: string, taskName?: string, taskPath?: string, settled?: any }>} */
   const multiAgents = new Map()
@@ -1419,14 +1424,11 @@ export function registerTools(ctx, config = {}) {
       }
       return undefined
     }
-    const hostSkillsReadEnabled = () => config.hostSkillsRead === true
-      || config.pathlessHostSkills === true
-      || config.features?.host_skills_read === true
-      || config.features?.pathless_host_skills === true
     const collectNestedTools = (exec) => {
       const seen = new Set()
       const list = []
-      const prefixes = resolveDescriptionPrefixes(config)
+      let prefixes
+      let builtinNamespaces
       const add = (name, description, tool) => {
         if (typeof name !== 'string' || name.length === 0) return
         if (nestedBlockedTools.has(name)) return
@@ -1442,6 +1444,7 @@ export function registerTools(ctx, config = {}) {
           tool,
           config,
           prefixes,
+          builtinNamespaces,
         })
         list.push(codeModeToolEntry({
           name: exposedName,
@@ -1471,6 +1474,16 @@ export function registerTools(ctx, config = {}) {
           // Core fallback below.
         }
       }
+      const builtinSet = new Set(['clock', 'functions'])
+      for (const tool of tools) {
+        const toolName = typeof tool?.name === 'string' ? tool.name : ''
+        if (toolName.length === 0 || isMcpToolName(toolName)) continue
+        if (Array.isArray(config.extraTools) && config.extraTools.includes(toolName)) continue
+        const exposed = nestedToolNameMap.get(toolName) ?? toolName
+        builtinSet.add(namespaceForCodeModeName(exposed).namespace)
+      }
+      builtinNamespaces = builtinSet
+      prefixes = resolveDescriptionPrefixes(config, { builtinNamespaces })
       for (const tool of tools) {
         if (tool === null || typeof tool !== 'object') continue
         add(String(tool.name ?? ''), tool.description ?? '', tool)
@@ -3162,16 +3175,29 @@ export function registerTools(ctx, config = {}) {
       })
     }
   }
+  const skillsToolOptions = {
+    codexHome: config.codexHome,
+    includeDshSkills: config.includeDshSkills,
+    hostSkillsRead: config.hostSkillsRead === true || config.features?.host_skills_read === true,
+    pathlessHostSkills: config.pathlessHostSkills === true || config.features?.pathless_host_skills === true,
+  }
+  let skillsToolsRegistered = false
+  const registerSkillsOnce = (target) => {
+    if (skillsToolsRegistered) return
+    skillsToolsRegistered = true
+    registerSkillsTools(target, skillsToolOptions)
+  }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['subagents'], (subCtx) => {
       registerMultiAgentTools(subCtx)
     })
     ctx.inject(['skills'], (subCtx) => {
-      registerSkillsTools(subCtx)
+      registerSkillsOnce(subCtx)
     })
+    if (hostSkillsReadEnabled() && ctx.get?.('skills') === undefined) registerSkillsOnce(ctx)
   } else {
     if (subagents() !== undefined) registerMultiAgentTools(ctx)
-    if (ctx.get?.('skills') !== undefined) registerSkillsTools(ctx)
+    if (ctx.get?.('skills') !== undefined || hostSkillsReadEnabled()) registerSkillsOnce(ctx)
   }
 
   const modeOf = (agent) => {

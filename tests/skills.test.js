@@ -87,6 +87,88 @@ test('hostSkillsRead exposes official Code Mode skills declarations and exec sec
   })
 })
 
+test('exec description matches official indirect prefix and function prefix fixture', async () => {
+  await withCodexHome(async (root) => {
+    const { registerSkillsTools } = await import('../src/skills-tools.js')
+    const toolMap = new Map()
+    registerSkillsTools({
+      tools: { register(definition) { toolMap.set(definition.name, definition); return () => {} } },
+      get: () => undefined,
+      workingDirectory: { async ensure() { return root } },
+    }, { codexHome: root, pathlessHostSkills: true, includeDshSkills: false })
+    const asset = JSON.parse(readFileSync(new URL('../assets/gpt-6.3-astra/additional_tools.json', import.meta.url), 'utf8'))
+    const assetExec = asset.flatMap((namespace) => namespace.tools ?? []).find((tool) => tool.name === 'exec')
+    const expected = readFileSync(new URL('./fixtures/official-gpt-6.3-exec-prefixes.txt', import.meta.url), 'utf8')
+    const body = buildResponsesRequest({
+      model: 'gpt-6.3-astra',
+      system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+      tools: [assetExec, ...toolMap.values()],
+    }, {
+      ...applyCodexTransportDefaults({}),
+      skillsInstructions: true,
+      codexHome: root,
+      __permissionText: PERMISSIONS,
+      toolsContext: false,
+      includeDshSkills: false,
+      pathlessHostSkills: true,
+      indirectDescriptionPrefixes: {
+        namespaces: {
+          functions: 'Functions namespace guidance.',
+          skills: 'Skills namespace guidance.',
+          unused_ns: 'Unused namespace guidance.',
+        },
+        builtin_tool_namespaces: {
+          clock: 'Clock header guidance.',
+          unused_builtin: 'Ignored builtin guidance.',
+        },
+        mcp_servers: {},
+      },
+      functionsNamespaceFunctionPrefixes: {
+        exec_command: 'Exec function guidance.',
+        view_image: 'View function guidance.',
+      },
+    })
+    const additional = body.input.find((item) => item.type === 'additional_tools')
+    const execTool = additional.tools.find((namespace) => namespace.name === 'functions').tools.find((tool) => tool.name === 'exec')
+    assert.equal(execTool.description, expected)
+  })
+})
+
+test('exec description renders configured custom namespace descriptions and indirect prefixes', async () => {
+  const asset = JSON.parse(readFileSync(new URL('../assets/gpt-6.3-astra/additional_tools.json', import.meta.url), 'utf8'))
+  const assetExec = asset.flatMap((namespace) => namespace.tools ?? []).find((tool) => tool.name === 'exec')
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+    tools: [assetExec, {
+      name: 'editor__apply_patch',
+      description: 'Apply an editor patch.',
+      parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'], additionalProperties: false },
+      output: { schema: { type: 'string' } },
+      execute: async () => '',
+    }],
+  }, {
+    ...applyCodexTransportDefaults({}),
+    skillsInstructions: false,
+    __permissionText: PERMISSIONS,
+    toolsContext: false,
+    indirectDescriptionPrefixes: {
+      namespaces: { editor: 'Editor namespace prefix.' },
+      builtin_tool_namespaces: { ghost: 'Ignored unregistered builtin guidance.' },
+    },
+    namespaceDescriptions: { editor: 'Configured editor tools.' },
+  })
+  const additional = body.input.find((item) => item.type === 'additional_tools')
+  const execTool = additional.tools.find((namespace) => namespace.name === 'functions').tools.find((tool) => tool.name === 'exec')
+  assert.ok(execTool.description.includes(
+    '## editor\nEditor namespace prefix.\n\nConfigured editor tools.\n\n### `editor__apply_patch`\nApply an editor patch.\n\nexec tool declaration:\n```ts\ndeclare const tools: { editor__apply_patch(args: { input: string; }): Promise<string>; };\n```'))
+  const clockIndex = execTool.description.indexOf('## clock')
+  const editorIndex = execTool.description.indexOf('## editor')
+  assert.ok(clockIndex >= 0 && editorIndex > clockIndex)
+})
+
 test('codex-skills catalog messages are merged and not replayed as user input', async () => {
   await withCodexHome(async (root) => {
     const body = buildResponsesRequest({
@@ -397,9 +479,9 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
     assert.equal(demoEntry.authority.kind, 'host')
     assert.equal(demoEntry.package, 'demo')
     assert.equal(demoEntry.description, 'Demo skill')
-    assert.equal(demoEntry.main_resource, join(demoDir, 'SKILL.md'))
+    assert.equal(demoEntry.main_resource, 'SKILL.md')
     const runtimeEntry = listed.skills.find((skill) => skill.name === 'runtime')
-    assert.equal(runtimeEntry.main_resource, 'skill://runtime/SKILL.md')
+    assert.equal(runtimeEntry.main_resource, 'SKILL.md')
 
     const hostOnly = await harness.tools.get('skills__list').execute({ authority: { kind: 'host' } }, { agent, signal: undefined })
     assert.deepEqual(hostOnly.skills.map((skill) => skill.name), ['big', 'demo', 'runtime'])
@@ -470,6 +552,138 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
   }
 })
 
+
+test('host-read skills fallback serves CODEX_HOME host skills with official outputs and safety boundaries', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-host-skills-'))
+  try {
+    const codexHome = join(root, 'codex-home')
+    const customDir = join(codexHome, 'skills', 'custom-skill')
+    await mkdir(join(customDir, 'references'), { recursive: true })
+    await writeFile(join(customDir, 'SKILL.md'), '---\nname: custom-skill\ndescription: Custom parity skill.\n---\n\nBODY-CUSTOM\n', 'utf8')
+    await writeFile(join(customDir, 'references', 'guide.md'), 'GUIDE-BODY\n', 'utf8')
+    const hiddenDir = join(codexHome, 'skills', 'hidden-skill')
+    await mkdir(join(hiddenDir, 'agents'), { recursive: true })
+    await writeFile(join(hiddenDir, 'SKILL.md'), '---\nname: hidden-skill\ndescription: Hidden parity skill.\n---\n\nHIDDEN-BODY\n', 'utf8')
+    await writeFile(join(hiddenDir, 'agents', 'openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n', 'utf8')
+    const systemDir = join(codexHome, 'skills', '.system', 'sys-skill')
+    await mkdir(systemDir, { recursive: true })
+    await writeFile(join(systemDir, 'SKILL.md'), '---\nname: sys-skill\ndescription: System skill.\n---\n\nSYS-BODY\n', 'utf8')
+    const outsideDir = join(root, 'outside-skill')
+    await mkdir(outsideDir, { recursive: true })
+    await writeFile(join(outsideDir, 'SKILL.md'), '---\nname: outside-link\ndescription: Outside.\n---\n\nOUTSIDE\n', 'utf8')
+    await writeFile(join(codexHome, 'outside-secret.txt'), 'OUTSIDE-SECRET\n', 'utf8')
+    await symlink(join(codexHome, 'outside-secret.txt'), join(customDir, 'escape.txt'))
+    await symlink(join(customDir, 'references'), join(customDir, 'linked-dir'))
+    await symlink(outsideDir, join(codexHome, 'skills', 'outside-link'))
+
+    const { registerTools } = await import('../src/tools.js')
+    const tools = new Map()
+    const ctx = {
+      tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+      get: () => undefined,
+      workingDirectory: { async ensure() { return root } },
+    }
+    const dispose = registerTools(ctx, {
+      codexHome,
+      pathlessHostSkills: true,
+      includeDshSkills: false,
+    })
+    try {
+      const agent = { id: 'host-skills-agent', session: { id: 'host-skills-session' } }
+      const listed = await tools.get('skills__list').execute({}, { agent, signal: undefined })
+      assert.deepEqual(listed, {
+        skills: [
+          {
+            authority: { kind: 'host' },
+            package: 'custom-skill',
+            name: 'custom-skill',
+            description: 'Custom parity skill.',
+            main_resource: 'SKILL.md',
+          },
+          {
+            authority: { kind: 'host' },
+            package: 'sys-skill',
+            name: 'sys-skill',
+            description: 'System skill.',
+            main_resource: 'SKILL.md',
+          },
+        ],
+        warnings: [],
+        next_cursor: null,
+      })
+      const pluginList = await tools.get('skills__list').execute({ plugin: 'custom-skill' }, { agent, signal: undefined })
+      assert.deepEqual(pluginList.skills, [])
+      await assert.rejects(
+        () => tools.get('skills__list').execute({ authority: { kind: 'cloud' } }, { agent, signal: undefined }),
+        /skill authority is not available/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__list').execute({ cursor: 'bogus' }, { agent, signal: undefined }),
+        /skills\.list cursor is invalid/,
+      )
+
+      const custom = await tools.get('skills__read').execute({ package: 'custom-skill' }, { agent, signal: undefined })
+      assert.equal(custom.resource, 'SKILL.md')
+      assert.equal(custom.contents, '---\nname: custom-skill\ndescription: Custom parity skill.\n---\n\nBODY-CUSTOM\n')
+      assert.equal(custom.skill_root, customDir)
+      assert.equal(custom.next_cursor, null)
+      const guide = await tools.get('skills__read').execute({ package: 'custom-skill', resource: 'references/guide.md' }, { agent, signal: undefined })
+      assert.equal(guide.resource, 'references/guide.md')
+      assert.equal(guide.contents, 'GUIDE-BODY\n')
+      assert.equal(guide.skill_root, customDir)
+      const hidden = await tools.get('skills__read').execute({ package: 'hidden-skill' }, { agent, signal: undefined })
+      assert.equal(hidden.contents, '---\nname: hidden-skill\ndescription: Hidden parity skill.\n---\n\nHIDDEN-BODY\n')
+      const unknownArg = await tools.get('skills__read').execute({ package: 'custom-skill', bogus: 1 }, { agent, signal: undefined })
+      assert.equal(unknownArg.resource, 'SKILL.md')
+
+      for (const resource of [
+        'skill://custom-skill/SKILL.md',
+        '../outside-secret.txt',
+        '/etc/passwd',
+        '..\\outside-secret.txt',
+        'C:/absolute',
+        'references//guide.md',
+        '%2e%2e/hidden',
+        '',
+      ]) {
+        await assert.rejects(
+          () => tools.get('skills__read').execute({ package: 'custom-skill', resource }, { agent, signal: undefined }),
+          /Use a relative resource inside the selected skill package\./,
+          resource,
+        )
+      }
+      for (const resource of ['escape.txt', 'linked-dir/guide.md', 'missing.txt']) {
+        await assert.rejects(
+          () => tools.get('skills__read').execute({ package: 'custom-skill', resource }, { agent, signal: undefined }),
+          /failed to read skill resource/,
+          resource,
+        )
+      }
+      for (const pkg of ['missing-skill', 'outside-link']) {
+        await assert.rejects(
+          () => tools.get('skills__read').execute({ package: pkg }, { agent, signal: undefined }),
+          /skill package is not available/,
+          pkg,
+        )
+      }
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'custom-skill', source: { kind: 'cloud' } }, { agent, signal: undefined }),
+        /skill package is not available from the requested source/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'custom-skill', cursor: 'bogus' }, { agent, signal: undefined }),
+        /skills\.read cursor is invalid/,
+      )
+      // Host fallback also works when the DSH skills service is absent.
+      assert.ok(tools.has('skills__list'))
+      assert.ok(tools.has('skills__read'))
+    } finally {
+      await dispose()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 test('filterCodexMessages keeps codex-skills only for the Responses transport', async () => {
   const { filterCodexMessages } = await import('../src/provider.js')

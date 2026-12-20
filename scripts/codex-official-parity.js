@@ -264,7 +264,7 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
   })
 }
 
-function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, hooksEnvMode, tokenBudget) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, hooksEnvMode, tokenBudget) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -281,6 +281,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
   ]
   if (hostSkillsRead === true) trustConfig.push('          hostSkillsRead: true')
   if (pathlessHostSkills === true) trustConfig.push('          pathlessHostSkills: true')
+  if (codeModeAllToolsSchema === true) trustConfig.push('          codeModeAllToolsSchema: true')
   if (hookStates !== undefined) trustConfig.push(`          hookStates: ${JSON.stringify(hookStates)}`)
   if (reviewModel !== undefined) trustConfig.push(`          reviewModel: ${JSON.stringify(reviewModel)}`)
   if (hooksEnvMode !== undefined) trustConfig.push(`          hooksEnvMode: ${JSON.stringify(hooksEnvMode)}`)
@@ -321,7 +322,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, tokenBudget }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, tokenBudget }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -364,7 +365,7 @@ ${additionalWritableRoots.map((root) => `      - ${JSON.stringify(root)}`).join(
         args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]
         failOnStartupError: true`).join('\n    ')}
 `
-  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, hooksEnvMode, tokenBudget)}
+  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, codeModeAllToolsSchema, hooksEnvMode, tokenBudget)}
 ${sandboxPolicyConfig}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
@@ -2118,6 +2119,76 @@ function rliteAllToolsSkillsScenario() {
       responses: [
         { output: [{ id: 'ctc_alltools_skills', type: 'custom_tool_call', status: 'completed', call_id: 'call_alltools_skills', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS))\n' }] },
         okResponse('ALLTOOLS-SKILLS-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteAllToolsSkillsStructuredScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Print structured ALL_TOOLS from code mode and report.',
+    officialEnable: ['pathless_host_skills', 'code_mode_all_tools_schema'],
+    pathlessHostSkills: true,
+    codeModeAllToolsSchema: true,
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_alltools_skills_structured', type: 'custom_tool_call', status: 'completed', call_id: 'call_alltools_skills_structured', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS))\n' }] },
+        okResponse('ALLTOOLS-SKILLS-STRUCTURED-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteHostSkillsScenario() {
+  const source = `const out = {};
+for (const [k, args] of Object.entries({
+  list: {},
+  listHost: { authority: { kind: "host" } },
+  listCloud: { authority: { kind: "cloud" } },
+  listPlugin: { plugin: "custom-skill" },
+  listBadCursor: { cursor: "bogus" },
+  custom: { package: "custom-skill" },
+  guide: { package: "custom-skill", resource: "references/guide.md" },
+  openaiDocs: { package: "openai-docs" },
+  hidden: { package: "hidden-skill" },
+  customUri: { package: "custom-skill", resource: "skill://custom-skill/SKILL.md" },
+  traversal: { package: "custom-skill", resource: "../outside-secret.txt" },
+  abs: { package: "custom-skill", resource: "/etc/passwd" },
+  missing: { package: "missing-skill" },
+  cloud: { package: "custom-skill", source: { kind: "cloud" } },
+  unknownArg: { package: "custom-skill", bogus: 1 },
+  readBadCursor: { package: "custom-skill", cursor: "bogus" },
+})) {
+  try {
+    out[k] = k.startsWith("list") ? await tools.skills__list(args) : await tools.skills__read(args);
+  } catch (error) {
+    out[k] = { error: String(error && error.message || error) };
+  }
+}
+text(JSON.stringify(out));
+`
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'List and read host-only skills from code mode.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    codexHomeFiles: {
+      'skills/custom-skill/SKILL.md': '---\nname: custom-skill\ndescription: Custom parity skill.\n---\n\n# Custom Skill\n\nBODY-CUSTOM\n',
+      'skills/custom-skill/references/guide.md': 'GUIDE-BODY\n',
+      'skills/hidden-skill/SKILL.md': '---\nname: hidden-skill\ndescription: Hidden parity skill.\n---\n\nHIDDEN-BODY\n',
+      'skills/hidden-skill/agents/openai.yaml': 'policy:\n  allow_implicit_invocation: false\n',
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_host_skills', type: 'custom_tool_call', status: 'completed', call_id: 'call_host_skills', name: 'exec', input: source }] },
+        okResponse('HOST-SKILLS-DONE'),
       ],
     },
   }
@@ -5778,6 +5849,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     officialEnable,
     hostSkillsRead,
     pathlessHostSkills,
+    codeModeAllToolsSchema,
     officialCatalogCompHashChange,
     resumeCodexCompactionConfig,
   } = scenario
@@ -5966,6 +6038,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       mcpServers: resolvedMcpServers,
       hostSkillsRead,
       pathlessHostSkills,
+      codeModeAllToolsSchema,
     }
     await writeFile(join(profile, 'cordis.patch.yml'), dshPatch(dshPatchInput))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir, envOverrides: hostEnv })
@@ -6542,6 +6615,10 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMediaHelperErrorsScenario()]
   : args.scenario === 'rlite-alltools-skills'
     ? [rliteAllToolsSkillsScenario()]
+  : args.scenario === 'rlite-alltools-skills-structured'
+    ? [rliteAllToolsSkillsStructuredScenario()]
+  : args.scenario === 'rlite-host-skills'
+    ? [rliteHostSkillsScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'

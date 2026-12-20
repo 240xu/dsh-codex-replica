@@ -283,7 +283,22 @@ execution:
   `hostSkillsRead` preset switches, including the pathless host catalog
   (`- name` entries with no skill roots) and the CodeModeOnly rule that skills
   are nested in `exec` rather than emitted as an RLite `additional_tools`
-  namespace. Setting `codeModeAllToolsSchema: true` (or
+  namespace. When host-read mode is on, `skills__list`/`skills__read` fall back
+  to CODEX_HOME host skills (`CODEX_HOME/skills` and `skills/.system`) even when
+  DSH `ctx.skills` does not contain them: list entries match official host
+  shape (`package` = name, `main_resource` = `SKILL.md`, frontmatter
+  description, hidden skills unlisted but explicitly readable, plugin filter
+  empty, cloud authority rejected); reads return official `resource`/
+  `contents`/`skill_root`/`next_cursor` fields and official invalid-relative /
+  failed-read / unavailable / unavailable-source errors while confining reads
+  to canonical CODEX_HOME skill roots (symlink components, traversal, absolute
+  and Windows/URL-encoded escapes rejected; no files outside CODEX_HOME are
+  exposed). Indirect prefix handling also matches official: `namespaces.functions`
+  applies to ALL_TOOLS entries and adds the `## functions` header (namespace
+  order `clock`, `functions`, `skills`), `builtin_tool_namespaces` applies only
+  to registered builtin namespaces and annotates headers only, selector
+  conflicts report both sources, and per-function prefixes prepend to baseline
+  static exec tool sections. Setting `codeModeAllToolsSchema: true` (or
   `features.code_mode_all_tools_schema`) selects the official structured
   catalog (`{ name, description, signature }` with declarations removed from
   descriptions and the two matching `exec` prompt lines switched); it defaults
@@ -292,16 +307,23 @@ execution:
   `low`/`medium`/`high`/`xhigh`/`max` and `gpt-6.1-sol`; classic `gpt-5.5` has
   no Code Mode `exec`. The `--scenario rlite-alltools` differential fixture
   prints full `JSON.stringify(ALL_TOOLS)` for strict body/header/key-order
-  comparison, and `--scenario rlite-alltools-skills` enables official
+  comparison; `--scenario rlite-alltools-skills` enables official
   `pathless_host_skills` against DSH `pathlessHostSkills` to compare the
   dynamic exec description, pathless skills catalog and ALL_TOOLS entries
-  byte-for-byte. `update_plan` is supported with its official declaration when
-  enabled; goals/message_user remain deferred nested tools omitted from the
-  exec prompt like official CodeModeOnly. Residual: DSH flat tool names do not
-  carry official namespace-spec metadata, so custom namespace descriptions not
-  supplied via `namespaceDescriptions`/tool `namespaceDescription` fall back to
-  the dynamic-namespace default; MCP tools stay omitted from the exec prompt
-  while DSH defers them through tool search.
+  byte-for-byte; `--scenario rlite-alltools-skills-structured` compares the
+  structured catalog with skills; and `--scenario rlite-host-skills` compares
+  host skill list/read outputs and error paths against official. `update_plan`
+  is supported with its official declaration when enabled; goals/message_user
+  remain deferred nested tools omitted from the exec prompt like official
+  CodeModeOnly. Residual: DSH flat tool names do not carry official
+  namespace-spec metadata, so custom namespace descriptions not supplied via
+  `namespaceDescriptions`/tool `namespaceDescription` fall back to the
+  dynamic-namespace default; host fallback is limited to CODEX_HOME roots
+  (project `.codex/skills`, `.agents/skills`, `~/.agents/skills`, and
+  `/etc/codex/skills` host skills are not served by the fallback), duplicate
+  host skill names are not read-locator qualified, and list/read cursor
+  encoding and page budgets differ from official for larger pages; MCP tools
+  stay omitted from the exec prompt while DSH defers them through tool search.
 - **Plugin tools**: `extraTools` is an explicit allowlist for DSH plugin tool
   names; it does not auto-expose other host tools. DSH plugins can still supply
   skills through `ctx.skills` or services consumed by Codex tools. Because the
@@ -1349,6 +1371,9 @@ provider.
    `JSON.stringify(ALL_TOOLS)` metadata), `--scenario rlite-alltools-skills`
    (official `pathless_host_skills` vs DSH `pathlessHostSkills`: dynamic exec
    description, pathless host skills catalog and ALL_TOOLS entries),
+   `--scenario rlite-alltools-skills-structured` (same with
+   `code_mode_all_tools_schema`), `--scenario rlite-host-skills` (CODEX_HOME
+   host-only `skills.list`/`skills.read` outputs and error paths),
    multi-agent lifecycle/notification flows
    (including V2 `list_agents`, queue-only `send_message`/`followup_task`
    MESSAGE/NEW_TASK flows, encrypted vs plaintext `encrypted_function_args`,
@@ -1561,4 +1586,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 584 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 590 passing)
