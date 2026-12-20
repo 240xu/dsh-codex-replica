@@ -774,7 +774,23 @@ function decodeAudioSentinel(text) {
   return undefined
 }
 
-function convertUserContent(content, resolveImage, resolveImagePath = undefined) {
+function userImageLabel(attachment, imageNumber, resolveImagePath) {
+  // Codex labels each user image with the path string supplied on the CLI.
+  // DSH only retains the sanitized display name (basename) and a host cache
+  // path for the normalized object; prefer the client display name because it
+  // matches the original filename/relative path, falling back to the host path
+  // when the upload carried no name.
+  const name = typeof attachment?.name === 'string' && attachment.name.length > 0 ? attachment.name : undefined
+  return name || resolveImagePath?.(attachment) || `image-${imageNumber}`
+}
+
+function inputImageItem(imageUrl, detail) {
+  return detail === undefined
+    ? { type: 'input_image', image_url: imageUrl }
+    : { type: 'input_image', image_url: imageUrl, detail }
+}
+
+function convertUserContent(content, resolveImage, resolveImagePath = undefined, imageDetail) {
   if (typeof content === 'string') {
     return [{ type: 'input_text', text: content }]
   }
@@ -790,16 +806,19 @@ function convertUserContent(content, resolveImage, resolveImagePath = undefined)
         out.push({ type: 'input_text', text: offloadedImagePlaceholder(block.attachment) })
         continue
       }
+      imageNumber += 1
       const resolved = resolveImage?.(block.attachment)
       if (resolved !== undefined) {
-        imageNumber += 1
-        // Codex wraps user-supplied local images in a labelled open/close
-        // tag pair. DSH does not retain the original client path; prefer the
-        // resolvable host attachment path over the display name so the model
-        // does not receive a nonexistent path.
-        const label = resolveImagePath?.(block.attachment) || block.attachment?.name || `image-${imageNumber}`
+        const label = userImageLabel(block.attachment, imageNumber, resolveImagePath)
         out.push({ type: 'input_text', text: `<image name=[Image #${imageNumber}] path="${label}">` })
-        out.push({ type: 'input_image', image_url: resolved, detail: 'original' })
+        out.push(inputImageItem(resolved, imageDetail))
+        out.push({ type: 'input_text', text: '</image>' })
+      } else if (resolveImage !== undefined && block.attachment?.attachmentId !== undefined) {
+        // Codex keeps an unreadable/unprocessable image in the message as a
+        // labelled placeholder and still counts it in [Image #N] numbering.
+        const label = userImageLabel(block.attachment, imageNumber, resolveImagePath)
+        out.push({ type: 'input_text', text: `<image name=[Image #${imageNumber}] path="${label}">` })
+        out.push({ type: 'input_text', text: 'image content omitted because it could not be processed' })
         out.push({ type: 'input_text', text: '</image>' })
       } else {
         // No attachment service (unit tests / offline projection): keep a
@@ -926,7 +945,7 @@ function buildAuxiliaryResponsesRequest(options) {
         })
       }
     } else if (message.role === 'user') {
-      const content = convertUserContent(message.content)
+      const content = convertUserContent(message.content, undefined, undefined, 'original')
       if (content.length > 0) {
         input.push({
           type: 'message',
@@ -968,6 +987,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const useResponsesLite = config.responsesLite === true
     || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
   const rlite = useResponsesLite ? loadGpt6Assets(options.model) : undefined
+  // Codex normalizes original-detail images away for Responses Lite models.
+  const imageDetail = rlite === undefined ? 'original' : undefined
   const dshSkills = config.includeDshSkills === false ? [] : dshSkillsFromMessages(options.messages)
   const pathlessSkills = dshSkills.some((skill) => skill.filePath === undefined)
   const skillsToolsVisible = pathlessSkills && config.skillsInstructions !== false
@@ -1243,7 +1264,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const originalText = textOfContent(message.content)
       const rewritten = codexCompactionText(message, options.purpose)
       const content = rewritten === originalText
-        ? convertUserContent(message.content, resolveImage, resolveImagePath)
+        ? convertUserContent(message.content, resolveImage, resolveImagePath, imageDetail)
         : [{ type: 'input_text', text: rewritten }]
       if (content.length > 0) {
         const compactionPrompt = isCompaction && originalText.includes(DSH_COMPACT_INSTRUCTION)
@@ -1401,7 +1422,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             }
             const resolved = resolveImage?.(block.attachment)
             if (resolved !== undefined) {
-              items.push({ type: 'input_image', image_url: resolved, detail: 'original' })
+              items.push(inputImageItem(resolved, imageDetail))
             }
           } else if (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') {
             const value = truncateHistoryOutput(block.text ?? '')

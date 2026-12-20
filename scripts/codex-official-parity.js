@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startMockGateway } from './mock-responses-gateway.js'
 
@@ -381,6 +381,41 @@ function viewImageScenario() {
   }
 }
 
+function imageMimeType(bytes) {
+  if (bytes.length >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.length >= 6) {
+    const header = bytes.subarray(0, 6).toString('ascii')
+    if (header === 'GIF87a' || header === 'GIF89a') return 'image/gif'
+  }
+  if (bytes.length >= 12
+    && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+    && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
+  fail('userimage scenario contains an unsupported image')
+}
+
+function userImageScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Describe these images.',
+    images: ['red.png', 'alpha.png', 'alpha_meta.png', 'gray16.png', 'photo.jpg', 'photo_exif.jpg', 'pic.webp'],
+    files: {
+      'red.png': 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==',
+      'alpha.png': 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAHUlEQVR4nGNkYPjPYMPAoADDLAw2DAoMDAhMWAAAu9sEVSZe5YsAAAAASUVORK5CYII=',
+      'alpha_meta.png': 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEnRFWHRDb21tZW50AGhlbGxvLW1ldGEmjFD0AAAAHUlEQVR4nGNkYPjPYMPAoADDLAw2DAoMDAhMWAAAu9sEVSZe5YsAAAAASUVORK5CYII=',
+      'gray16.png': 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAEEAAAAADcCh3hAAAAJElEQVR4nGNkYGB+wfKC5QUj/wIWCEPegeUFywvmF4x6DyAiANXPDS+ranaJAAAAAElFTkSuQmCC',
+      'photo.jpg': '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDmaKKK/og/CT//2Q==',
+      'photo_exif.jpg': '/9j/4AAQSkZJRgABAQAAAQABAAD/4QA4RXhpZgAATU0AKgAAAAgAAgEOAAIAAAAKAAAAJgESAAMAAAABAAYAAAAAAABleGlmLWRlc2MA/9sAQwAIBgYHBgUIBwcHCQkICgwUDQwLCwwZEhMPFB0aHx4dGhwcICQuJyAiLCMcHCg3KSwwMTQ0NB8nOT04MjwuMzQy/9sAQwEJCQkMCwwYDQ0YMiEcITIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy/8AAEQgAEAAQAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/aAAwDAQACEQMRAD8Ax6KKK/TD89P/2Q==',
+      'pic.webp': 'UklGRjoAAABXRUJQVlA4IC4AAAAQAgCdASoIAAgAAUAmJaACdLoB+AH4AAPIAP7Lt//TRRhTH3Jv/u82AMJf8IAA',
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
 function edgeCaseScenario() {
   return {
     model: 'gpt-5.5',
@@ -561,7 +596,7 @@ function diffValues(a, b, path, out) {
 }
 
 async function runScenario(scenario, { keep, dump } = {}) {
-  const { model, effort, prompt, followup, fixture, files, workspaceTextFiles, codexHomeFiles, sandbox = 'read-only' } = scenario
+  const { model, effort, prompt, followup, fixture, files, images, workspaceTextFiles, codexHomeFiles, sandbox = 'read-only' } = scenario
   const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
   let activeChild
   let gateway
@@ -588,9 +623,12 @@ async function runScenario(scenario, { keep, dump } = {}) {
       '-c', 'model_providers.mock.wire_api="responses"',
       ...(effort !== undefined ? ['-c', `model_reasoning_effort="${effort}"`] : []),
     ]
+    const officialImageArgs = (images ?? []).flatMap((image) => ['-i', image])
     const officialArgs = [
       'exec', '--skip-git-repo-check', '-C', workspace, '-m', model, '-s', sandbox,
       ...providerConfig,
+      ...officialImageArgs,
+      ...(officialImageArgs.length > 0 ? ['--'] : []),
       prompt,
     ]
     await runCommand(officialBin, officialArgs, {
@@ -636,6 +674,22 @@ async function runScenario(scenario, { keep, dump } = {}) {
     dshEnv.CODEX_SDK_TIMEOUT_MS = '120000'
     dshEnv.CODEX_SDK_SETTLE_MS = '0'
     if (followup !== undefined) dshEnv.CODEX_SDK_FOLLOWUP = followup
+    if (Array.isArray(images) && images.length > 0) {
+      const contentBlocks = []
+      for (const image of images) {
+        const bytes = await readFile(join(workspace, image))
+        contentBlocks.push({
+          type: 'image',
+          data: bytes.toString('base64'),
+          mimeType: imageMimeType(bytes),
+          name: basename(image),
+        })
+      }
+      contentBlocks.push({ type: 'text', text: prompt })
+      const blocksFile = join(workRoot, 'sdk-content-blocks.json')
+      await writeFile(blocksFile, JSON.stringify(contentBlocks))
+      dshEnv.CODEX_SDK_CONTENT_BLOCKS_FILE = blocksFile
+    }
     await runCommand(process.execPath, [sdkDrive, prompt], {
       cwd: workspace,
       env: dshEnv,
@@ -701,6 +755,8 @@ const scenarios = args.scenario === 'tools'
     ? [edgeCaseScenario()]
   : args.scenario === 'image'
     ? [viewImageScenario()]
+  : args.scenario === 'userimage'
+    ? [userImageScenario()]
   : args.scenario === 'skills'
     ? [skillsScenario()]
   : args.scenario === 'repo-skills'

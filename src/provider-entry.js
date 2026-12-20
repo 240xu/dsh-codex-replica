@@ -8,6 +8,35 @@ import { normalizeBindings } from './bridge-config.js'
 import { registerBridgeSettingsRoutes } from './bridge-settings.js'
 import { registerCodexProvider } from './provider.js'
 import { createCodexResponsesAdapter } from './responses-transport.js'
+import { rememberImageOriginal } from './image-originals.js'
+
+function sniffImageMediaType(data) {
+  if (!(data instanceof Uint8Array)) return undefined
+  if (data.length >= 8
+    && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47
+    && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a) return 'image/png'
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  if (data.length >= 6) {
+    const header = Buffer.from(data.subarray(0, 6)).toString('ascii')
+    if (header === 'GIF87a' || header === 'GIF89a') return 'image/gif'
+  }
+  if (data.length >= 12
+    && Buffer.from(data.subarray(0, 4)).toString('ascii') === 'RIFF'
+    && Buffer.from(data.subarray(8, 12)).toString('ascii') === 'WEBP') return 'image/webp'
+  return undefined
+}
+
+// Codex 0.179.0 preserves PNG/JPEG/WebP bytes while the image fits within a
+// 6000px long edge and 10,240,000 pixels; outside those limits it downscales
+// and re-encodes, and GIF input is converted to PNG. Only remember originals
+// that Codex itself would keep verbatim.
+function restorableImageOriginal(ref, mediaType) {
+  if (mediaType === undefined || mediaType === 'image/gif') return false
+  const width = ref?.originalDimensions?.width ?? ref?.width
+  const height = ref?.originalDimensions?.height ?? ref?.height
+  if (!(Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0)) return false
+  return Math.max(width, height) <= 6000 && width * height <= 10_240_000
+}
 
 export const name = 'codex-replica-provider'
 export const inject = ['llm']
@@ -57,6 +86,50 @@ export function apply(ctx, config = {}) {
         getConfig: () => ctx.fiber?.entry?.options?.config ?? config,
         getEntry: () => ctx.fiber?.entry,
       }), 'codex-replica: bridge settings routes')
+    })
+  }
+  // Capture original user-upload bytes before DSH normalizes the attachment.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['attachments'], (attCtx) => {
+      const store = attCtx.attachments
+      if (store === undefined || typeof store.saveImages !== 'function') return
+      const originalSaveImages = store.saveImages
+      const originalSaveImage = typeof store.saveImage === 'function' ? store.saveImage : undefined
+      const wrappedSaveImages = async function (inputs) {
+        // DSH requires the declared media type to match the bytes; Codex sniffs
+        // bytes and ignores the filename/declared MIME. Normalize the declaration
+        // before DSH admission so a mislabeled but valid image is still accepted.
+        const normalized = inputs.map((input) => {
+          const detected = sniffImageMediaType(input?.data)
+          return detected !== undefined && detected !== input?.mediaType ? { ...input, mediaType: detected } : input
+        })
+        const refs = await originalSaveImages.call(store, normalized)
+        if (Array.isArray(refs)) {
+          for (let i = 0; i < refs.length; i += 1) {
+            const input = normalized[i]
+            if (input?.data !== undefined && restorableImageOriginal(refs[i], input.mediaType)) {
+              rememberImageOriginal(refs[i], input.data, input.mediaType)
+            }
+          }
+        }
+        return refs
+      }
+      const wrappedSaveImage = async function (input) {
+        const detected = sniffImageMediaType(input?.data)
+        const normalized = detected !== undefined && detected !== input?.mediaType ? { ...input, mediaType: detected } : input
+        const ref = await originalSaveImage.call(store, normalized)
+        if (normalized?.data !== undefined && restorableImageOriginal(ref, normalized.mediaType)) {
+          rememberImageOriginal(ref, normalized.data, normalized.mediaType)
+        }
+        return ref
+      }
+      store.saveImages = wrappedSaveImages
+      if (originalSaveImage !== undefined) store.saveImage = wrappedSaveImage
+      const restore = () => {
+        if (store.saveImages === wrappedSaveImages) store.saveImages = originalSaveImages
+        if (originalSaveImage !== undefined && store.saveImage === wrappedSaveImage) store.saveImage = originalSaveImage
+      }
+      if (typeof attCtx.effect === 'function') attCtx.effect(() => restore, 'codex-replica: capture user image originals')
     })
   }
 }

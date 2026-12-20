@@ -1568,7 +1568,7 @@ test('response.completed output provides reasoning replayState when no output_it
 })
 
 
-test('user image tag prefers the resolvable attachment host path over the display name', () => {
+test('user image tag uses the attachment display name and falls back to the host path', () => {
   const body = buildResponsesRequest({
     model: 'gpt-5.5',
     messages: [{
@@ -1578,8 +1578,60 @@ test('user image tag prefers the resolvable attachment host path over the displa
     }],
   }, {}, (attachment) => `data:${attachment.mediaType};base64,AA==`, (attachment) => `/host/attachments/${attachment.attachmentId}`)
   const content = body.input[0].content
-  assert.equal(content[0].text, '<image name=[Image #1] path="/host/attachments/att-1">')
+  assert.equal(content[0].text, '<image name=[Image #1] path="pic.png">')
   assert.equal(content[1].image_url, 'data:image/png;base64,AA==')
+  const unnamed = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png' } }],
+    }],
+  }, {}, (attachment) => `data:${attachment.mediaType};base64,AA==`, (attachment) => `/host/attachments/${attachment.attachmentId}`)
+  assert.equal(unnamed.input[0].content[0].text, '<image name=[Image #1] path="/host/attachments/att-1">')
+})
+
+test('responses-lite omits input_image detail while classic keeps original', () => {
+  const options = {
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', name: 'pic.png' } }],
+    }],
+    tools: [],
+  }
+  const resolve = (attachment) => `data:${attachment.mediaType};base64,AA==`
+  const rlite = buildResponsesRequest({ ...options, model: 'gpt-6.3-astra' }, {}, resolve)
+  const rliteImage = rlite.input.find((item) => item.role === 'user').content.find((part) => part.type === 'input_image')
+  assert.deepEqual(rliteImage, { type: 'input_image', image_url: 'data:image/png;base64,AA==' })
+  const classic = buildResponsesRequest({ ...options, model: 'gpt-5.5' }, {}, resolve)
+  const classicImage = classic.input.find((item) => item.role === 'user').content.find((part) => part.type === 'input_image')
+  assert.deepEqual(classicImage, { type: 'input_image', image_url: 'data:image/png;base64,AA==', detail: 'original' })
+})
+
+test('unresolved user image attachments keep Codex placeholder shape and numbering', () => {
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [
+        { type: 'image', attachment: { attachmentId: 'sha256:missing', mediaType: 'image/png', name: 'gone.png' } },
+        { type: 'image', attachment: { attachmentId: 'sha256:present', mediaType: 'image/png', name: 'red.png' } },
+        { type: 'text', text: 'see' },
+      ],
+    }],
+  }, {}, (attachment) => attachment.attachmentId === 'sha256:present' ? 'data:image/png;base64,AA==' : undefined)
+  const content = body.input.find((item) => item.role === 'user').content
+  assert.deepEqual(content, [
+    { type: 'input_text', text: '<image name=[Image #1] path="gone.png">' },
+    { type: 'input_text', text: 'image content omitted because it could not be processed' },
+    { type: 'input_text', text: '</image>' },
+    { type: 'input_text', text: '<image name=[Image #2] path="red.png">' },
+    { type: 'input_image', image_url: 'data:image/png;base64,AA==', detail: 'original' },
+    { type: 'input_text', text: '</image>' },
+    { type: 'input_text', text: 'see' },
+  ])
 })
 
 test('session-title requests keep their own system/user messages without Codex agent shaping', () => {

@@ -13,6 +13,7 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
+import { readFile } from 'node:fs/promises'
 
 function positiveNumber(raw, fallback) {
   if (raw === undefined || raw === '') return fallback
@@ -269,6 +270,23 @@ async function finish() {
   throw new Error(`dsh did not exit after SIGKILL (pid=${child.pid})`)
 }
 
+
+async function initialContentBlocks(task) {
+  const file = process.env.CODEX_SDK_CONTENT_BLOCKS_FILE
+  if (file !== undefined && file !== '') {
+    const parsed = JSON.parse(await readFile(file, 'utf8'))
+    if (!Array.isArray(parsed) || parsed.length === 0) throw new Error('CODEX_SDK_CONTENT_BLOCKS_FILE must contain a non-empty JSON array')
+    return parsed
+  }
+  const raw = process.env.CODEX_SDK_CONTENT_BLOCKS
+  if (raw !== undefined && raw !== '') {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed) || parsed.length === 0) throw new Error('CODEX_SDK_CONTENT_BLOCKS must be a non-empty JSON array')
+    return parsed
+  }
+  return [{ type: 'text', text: task }]
+}
+
 async function main() {
   await request('initialize', {
     cwd,
@@ -280,9 +298,10 @@ async function main() {
   })
   // `session/query` dispatches slash commands to the native command registry
   // and ordinary text to the model; `session/prompt` always prompts the model.
+  const contentBlocks = await initialContentBlocks(task)
   const result = await request('session/query', {
     sessionId: activeSessionId,
-    contentBlocks: [{ type: 'text', text: task }],
+    contentBlocks,
   })
   if (result?.kind === 'command') {
     process.stdout.write(`[session] ${activeSessionId} command=${result.execution?.result?.kind}:${result.execution?.result?.text ?? ''}\n`)
