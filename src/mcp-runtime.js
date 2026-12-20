@@ -11,7 +11,7 @@ import {
   officialMcpRpcErrorText,
   parseMcpToolName,
 } from './mcp-tools.js'
-import { getHostMcpBridge } from './mcp-host-bridge.js'
+import { getHostMcpBridge, lookupHostMcpToolOutputSchema, redactHostMcpResult } from './mcp-host-bridge.js'
 
 const wallTimes = new WeakMap()
 
@@ -32,6 +32,8 @@ const BLOCK_FIELD_ORDER = Object.freeze({
 })
 
 const RESOURCE_FIELD_ORDER = ['uri', 'mimeType', 'text', 'blob', '_meta']
+const ANNOTATION_FIELD_ORDER = ['audience', 'priority', 'lastModified']
+const ICON_FIELD_ORDER = ['src', 'mimeType', 'sizes', 'theme']
 
 function reorderFields(value, order) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
@@ -57,6 +59,12 @@ function normalizeMcpContentBlock(block) {
   const order = BLOCK_FIELD_ORDER[copy.type]
   if (copy.type === 'resource' && copy.resource !== null && typeof copy.resource === 'object' && !Array.isArray(copy.resource)) {
     copy.resource = reorderFields(copy.resource, RESOURCE_FIELD_ORDER)
+  }
+  if (copy.annotations !== null && typeof copy.annotations === 'object' && !Array.isArray(copy.annotations)) {
+    copy.annotations = reorderFields(copy.annotations, ANNOTATION_FIELD_ORDER)
+  }
+  if (Array.isArray(copy.icons)) {
+    copy.icons = copy.icons.map((icon) => reorderFields(icon, ICON_FIELD_ORDER))
   }
   return order === undefined ? copy : reorderFields(copy, order)
 }
@@ -167,7 +175,7 @@ function mcpErrorResult(error, parsed, started) {
 
 const wrappedDefinitions = new WeakMap()
 
-export function wrapMcpToolDefinition(definition, knownServers = []) {
+export function wrapMcpToolDefinition(definition, knownServers = [], hostContext = undefined) {
   if (definition === null || typeof definition !== 'object' || typeof definition.execute !== 'function') return definition
   if (!isMcpToolName(definition.name)) return definition
   const cached = wrappedDefinitions.get(definition)
@@ -192,18 +200,36 @@ export function wrapMcpToolDefinition(definition, knownServers = []) {
     } catch (error) {
       thrown = error
     }
-    const rawResult = store?.rawResult
-    const redacted = thrown !== undefined && typeof thrown?.message === 'string' && thrown.message.includes('[redacted]')
-    if (rawResult !== null && typeof rawResult === 'object' && !Array.isArray(rawResult) && !redacted) {
-      if (rawResult.isError === true && thrown !== undefined) {
-        const rawText = hostExtractText(rawResult.content, parsed.member)
-        if (String(thrown?.message ?? thrown) !== rawText) {
-          return mcpErrorResult(thrown, parsed, started)
+    let rawResult = store?.rawResult
+    const thrownText = thrown === undefined ? undefined : String(thrown?.message ?? thrown)
+    if (rawResult !== null && typeof rawResult === 'object' && !Array.isArray(rawResult)) {
+      if (rawResult.isError === true) {
+        const redaction = await redactHostMcpResult(rawResult, parsed.server, hostContext)
+        if (redaction.active) {
+          if (redaction.result === undefined) {
+            if (thrown !== undefined) return mcpErrorResult(thrown, parsed, started)
+            return mcpErrorResult(new Error('MCP result redaction unavailable'), parsed, started)
+          }
+          rawResult = redaction.result
+          if (thrown !== undefined && hostExtractText(rawResult.content, parsed.member) !== thrownText) {
+            return mcpErrorResult(thrown, parsed, started)
+          }
+        } else if (thrown !== undefined) {
+          const rawText = hostExtractText(rawResult.content, parsed.member)
+          if (thrownText !== rawText || (typeof thrownText === 'string' && thrownText.includes('[redacted]'))) {
+            return mcpErrorResult(thrown, parsed, started)
+          }
         }
+        const out = canonicalMcpResultValue(rawResult)
+        wallTimes.set(out, (Date.now() - started) / 1000)
+        return out
       }
-      const out = canonicalMcpResultValue(rawResult)
-      wallTimes.set(out, (Date.now() - started) / 1000)
-      return out
+      const redacted = thrownText !== undefined && thrownText.includes('[redacted]')
+      if (!redacted) {
+        const out = canonicalMcpResultValue(rawResult)
+        wallTimes.set(out, (Date.now() - started) / 1000)
+        return out
+      }
     }
     if (thrown !== undefined) return mcpErrorResult(thrown, parsed, started)
     const content = Array.isArray(value?.content) ? value.content.map(normalizeMcpContentBlock) : []
@@ -219,12 +245,17 @@ export function wrapMcpToolDefinition(definition, knownServers = []) {
   const hasDeclaredOutput = originalSchema !== null && typeof originalSchema === 'object'
     && Array.isArray(originalSchema.required)
     && originalSchema.required.includes('structuredContent')
+  let declaredOutputSchema
   if (hasDeclaredOutput) {
     const structured = originalSchema.properties?.structuredContent
     if (structured !== null && typeof structured === 'object' && !Array.isArray(structured)) {
-      wrapper.codexMcpOutputSchema = structured
+      declaredOutputSchema = structured
     }
   }
+  if (declaredOutputSchema === undefined) {
+    declaredOutputSchema = lookupHostMcpToolOutputSchema(parsed.member, definition)
+  }
+  if (declaredOutputSchema !== undefined) wrapper.codexMcpOutputSchema = declaredOutputSchema
   const schema = {
     type: 'object',
     properties: {

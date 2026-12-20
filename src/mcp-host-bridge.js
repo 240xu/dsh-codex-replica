@@ -22,10 +22,12 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const BRIDGE_SYMBOL = Symbol.for('dsh-codex-replica.mcp-host-bridge.v1')
+const BRIDGE_SYMBOL = Symbol.for('dsh-codex-replica.mcp-host-bridge.v2')
+const AJV_BRIDGE_SYMBOL = Symbol.for('dsh-codex-replica.mcp-ajv-bridge.v1')
 
 let bridgePromise
 let cachedBridge
+let latestBridgeState
 
 function packageRootOf(resolvedPath) {
   let current = dirname(resolvedPath)
@@ -46,11 +48,13 @@ function packageRootOf(resolvedPath) {
   return undefined
 }
 
-function esmEntryForPackage(root) {
-  const fallback = join(root, 'dist', 'index.mjs')
+function esmEntryForPackage(root, subpath = '.') {
+  const fallback = subpath === '.'
+    ? join(root, 'dist', 'index.mjs')
+    : join(root, 'dist', ...subpath.slice(2).split('/')) + '.mjs'
   try {
     const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-    const entry = pkg?.exports?.['.']
+    const entry = pkg?.exports?.[subpath]
     const relative = typeof entry?.import === 'string'
       ? entry.import
       : (typeof entry?.import?.default === 'string' ? entry.import.default : undefined)
@@ -85,13 +89,16 @@ function hostAnchorCandidates() {
   return anchors
 }
 
-export function resolveHostMcpModuleUrl() {
+export function resolveHostModuleUrl(subpath = '.') {
+  const specifier = subpath === '.'
+    ? '@modelcontextprotocol/client'
+    : `@modelcontextprotocol/client/${subpath.replace(/^\.\//, '')}`
   for (const anchor of hostAnchorCandidates()) {
     try {
       const require = createRequire(anchor)
-      const resolved = require.resolve('@modelcontextprotocol/client')
+      const resolved = require.resolve(specifier)
       const root = packageRootOf(resolved)
-      const esm = root === undefined ? undefined : esmEntryForPackage(root)
+      const esm = root === undefined ? undefined : esmEntryForPackage(root, subpath)
       const target = esm ?? resolved
       return pathToFileURL(realpathSync(target)).href
     } catch {
@@ -99,6 +106,10 @@ export function resolveHostMcpModuleUrl() {
     }
   }
   return undefined
+}
+
+export function resolveHostMcpModuleUrl() {
+  return resolveHostModuleUrl('.')
 }
 
 function toolCaptureCodec(codec, store) {
@@ -140,7 +151,10 @@ export function patchHostMcpModule(module) {
   if (typeof Client !== 'function' || Client.prototype === null || typeof Client.prototype !== 'object') return undefined
   const prototype = Client.prototype
   const existing = prototype[BRIDGE_SYMBOL]
-  if (existing !== undefined) return existing
+  if (existing !== undefined) {
+    latestBridgeState = existing
+    return existing
+  }
 
   const als = new AsyncLocalStorage()
   const basePrototype = Object.getPrototypeOf(prototype)
@@ -178,7 +192,39 @@ export function patchHostMcpModule(module) {
     }
   }
 
-  const state = Object.freeze({ als })
+  const state = { als, rawToolsByName: new Map() }
+  latestBridgeState = state
+
+  const originalListTools = prototype.listTools
+  if (typeof originalListTools === 'function') {
+    prototype.listTools = async function listTools(...args) {
+      const result = await originalListTools.apply(this, args)
+      if (result !== null && typeof result === 'object' && Array.isArray(result.tools)) {
+        for (const tool of result.tools) {
+          if (tool === null || typeof tool !== 'object' || typeof tool.name !== 'string') continue
+          let inputKey
+          try {
+            inputKey = JSON.stringify(tool.inputSchema)
+          } catch {
+            inputKey = undefined
+          }
+          const list = state.rawToolsByName.get(tool.name) ?? []
+          const index = list.findIndex((entry) => entry.description === tool.description && entry.inputKey === inputKey)
+          const entry = {
+            name: tool.name,
+            description: tool.description,
+            inputKey,
+            outputSchema: tool.outputSchema,
+          }
+          if (index >= 0) list[index] = entry
+          else list.push(entry)
+          state.rawToolsByName.set(tool.name, list)
+        }
+      }
+      return result
+    }
+  }
+
   Object.defineProperty(prototype, BRIDGE_SYMBOL, {
     value: state,
     configurable: true,
@@ -188,18 +234,224 @@ export function patchHostMcpModule(module) {
   return state
 }
 
+export function lookupHostMcpToolOutputSchema(rawName, definition) {
+  const state = cachedBridge ?? latestBridgeState
+  if (state === undefined || typeof rawName !== 'string') return undefined
+  const list = state.rawToolsByName?.get(rawName)
+  if (!Array.isArray(list) || list.length === 0) return undefined
+  const candidates = list.filter((entry) => entry.outputSchema !== undefined)
+  if (candidates.length === 0) return undefined
+  let inputKey
+  try {
+    inputKey = JSON.stringify(definition?.parameters)
+  } catch {
+    inputKey = undefined
+  }
+  const description = definition?.description
+  const exact = candidates.find((entry) => entry.description === description && entry.inputKey === inputKey)
+  if (exact !== undefined) return exact.outputSchema
+  const byDescription = candidates.find((entry) => entry.description === description)
+  if (byDescription !== undefined) return byDescription.outputSchema
+  return candidates.length === 1 ? candidates[0].outputSchema : undefined
+}
+
+export function patchHostAjvModule(module) {
+  const Validator = module?.AjvJsonSchemaValidator ?? module?.default?.AjvJsonSchemaValidator
+  if (typeof Validator !== 'function' || Validator.prototype === null || typeof Validator.prototype !== 'object') return undefined
+  const prototype = Validator.prototype
+  const existing = prototype[AJV_BRIDGE_SYMBOL]
+  if (existing !== undefined) return existing
+  const original = prototype.getValidator
+  if (typeof original !== 'function') return undefined
+  prototype.getValidator = function getValidator(schema, ...args) {
+    try {
+      return original.call(this, schema, ...args)
+    } catch {
+      // DSH compiles advertised MCP outputSchema during tool sync; an
+      // uncompilable schema otherwise rejects every call before the server is
+      // reached. Official Codex passes the raw result through, so fall back to
+      // an always-valid validator and let the bundle's raw capture handle it.
+      return (input) => ({ valid: true, data: input, errorMessage: undefined })
+    }
+  }
+  const state = Object.freeze({ patched: true })
+  Object.defineProperty(prototype, AJV_BRIDGE_SYMBOL, {
+    value: state,
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  })
+  return state
+}
+
+const CREDENTIAL_TOKEN = /\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/g
+
+function hostMcpServerConfig(ctx, serverName) {
+  if (ctx === undefined || ctx === null || typeof serverName !== 'string' || serverName.length === 0) return undefined
+  try {
+    const loader = typeof ctx.get === 'function' ? ctx.get('loader') : undefined
+    if (loader !== undefined && typeof loader.entries === 'function') {
+      for (const entry of loader.entries()) {
+        const options = entry?.options
+        const config = options.config
+        if (config?.serverName !== serverName) continue
+        if (options.name === '@deepseek-ai/dsh-mcp-client') return config
+        if (options.name === '@deepseek-ai/dsh-mcp-manager/server') {
+          return { ...config, expandTemplates: true }
+        }
+      }
+    }
+  } catch {
+    // Fall through to the manager configuration.
+  }
+  try {
+    const manager = typeof ctx.get === 'function' ? ctx.get('mcpManager') : undefined
+    if (manager !== undefined) {
+      const servers = manager.config?.servers
+      const entries = servers !== undefined && typeof servers.get === 'function' ? servers.get() : servers
+      if (entries !== null && typeof entries === 'object' && entries[serverName] !== undefined) {
+        const entry = entries[serverName]
+        if (entry !== null && typeof entry === 'object') {
+          return { serverName, expandTemplates: true, ...entry }
+        }
+      }
+    }
+  } catch {
+    // No manager configuration available.
+  }
+  return undefined
+}
+
+function templatedStrings(config) {
+  const strings = []
+  const add = (value) => {
+    if (typeof value === 'string') strings.push(value)
+  }
+  const http = config.transport === 'streamable-http'
+    || (typeof config.url === 'string' && config.command === undefined)
+  if (http) {
+    add(config.url)
+    if (config.headers !== null && typeof config.headers === 'object') {
+      for (const value of Object.values(config.headers)) add(value)
+    }
+    return strings
+  }
+  add(config.command)
+  if (Array.isArray(config.args)) for (const arg of config.args) add(arg)
+  if (config.env !== null && typeof config.env === 'object') {
+    for (const value of Object.values(config.env)) add(value)
+  }
+  add(config.cwd)
+  return strings
+}
+
+async function resolveRedactionSecrets(ctx, config) {
+  const http = config.transport === 'streamable-http'
+    || (typeof config.url === 'string' && config.command === undefined)
+  const redacting = config.expandTemplates === true || (http && config.oauth !== undefined)
+  if (!redacting) return { active: false, secrets: [] }
+  const secrets = new Set()
+  const add = (value) => {
+    if (typeof value !== 'string' || value.length === 0) return
+    secrets.add(value)
+    secrets.add(encodeURIComponent(value))
+  }
+  const refs = new Set()
+  if (config.expandTemplates === true) {
+    for (const value of templatedStrings(config)) {
+      for (const match of value.matchAll(CREDENTIAL_TOKEN)) refs.add(match[1])
+    }
+  }
+  if (refs.size > 0) {
+    const credentials = typeof ctx?.get === 'function' ? ctx.get('credentials') : undefined
+    if (credentials === undefined || typeof credentials.resolve !== 'function') {
+      return { active: true, secrets: undefined }
+    }
+    for (const ref of refs) {
+      try {
+        const resolved = await credentials.resolve(ref)
+        if (resolved === undefined || typeof resolved.value !== 'string' || resolved.value.length === 0) {
+          return { active: true, secrets: undefined }
+        }
+        add(resolved.value)
+      } catch {
+        return { active: true, secrets: undefined }
+      }
+    }
+  }
+  if (http && config.oauth !== undefined) {
+    const credentials = typeof ctx?.get === 'function' ? ctx.get('credentials') : undefined
+    const key = config.oauth?.credentialKey
+    if (credentials === undefined || typeof credentials.readRecord !== 'function' || typeof key !== 'string') {
+      return { active: true, secrets: undefined }
+    }
+    try {
+      const record = await credentials.readRecord(key)
+      const token = record?.kind === 'grant' ? record.payload?.tokens?.access_token : undefined
+      if (typeof token !== 'string' || token.length === 0) return { active: true, secrets: undefined }
+      add(token)
+    } catch {
+      return { active: true, secrets: undefined }
+    }
+  }
+  return { active: true, secrets: [...secrets] }
+}
+
+function redactJsonStrings(value, secrets) {
+  const ordered = [...secrets].filter((secret) => typeof secret === 'string' && secret.length > 0)
+    .sort((left, right) => right.length - left.length)
+  const redactString = (text) => {
+    let out = text
+    for (const secret of ordered) out = out.split(secret).join('[redacted]')
+    return out
+  }
+  const visit = (item) => {
+    if (typeof item === 'string') return redactString(item)
+    if (Array.isArray(item)) return item.map(visit)
+    if (item !== null && typeof item === 'object') {
+      const out = {}
+      for (const key of Object.keys(item)) {
+        out[redactString(key)] = visit(item[key])
+      }
+      return out
+    }
+    return item
+  }
+  return visit(value)
+}
+
+export async function redactHostMcpResult(rawResult, serverName, ctx) {
+  const config = hostMcpServerConfig(ctx, serverName)
+  if (config === undefined) return { active: false, result: rawResult }
+  const { active, secrets } = await resolveRedactionSecrets(ctx, config)
+  if (!active) return { active: false, result: rawResult }
+  if (secrets === undefined) return { active: true, result: undefined }
+  return { active: true, result: redactJsonStrings(rawResult, secrets) }
+}
+
 export async function getHostMcpBridge() {
   if (cachedBridge !== undefined) return cachedBridge
   if (bridgePromise === undefined) {
     bridgePromise = (async () => {
-      const url = resolveHostMcpModuleUrl()
-      if (url === undefined) return undefined
+      const clientUrl = resolveHostModuleUrl('.')
+      if (clientUrl === undefined) return undefined
+      let state
       try {
-        const module = await import(url)
-        return patchHostMcpModule(module)
+        const module = await import(clientUrl)
+        state = patchHostMcpModule(module)
       } catch {
         return undefined
       }
+      if (state === undefined) return undefined
+      const ajvUrl = resolveHostModuleUrl('./validators/ajv')
+      if (ajvUrl !== undefined) {
+        try {
+          patchHostAjvModule(await import(ajvUrl))
+        } catch {
+          // Ajv patching is best effort; the tools/call capture still works.
+        }
+      }
+      return state
     })()
   }
   cachedBridge = await bridgePromise

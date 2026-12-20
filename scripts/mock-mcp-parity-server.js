@@ -173,6 +173,17 @@ const TOOLS = [
     },
   },
   {
+    name: 'output_schema_uncompilable',
+    description: 'Declare an invalid/uncompilable output schema and return content',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: {
+      type: 'object',
+      properties: { value: { $ref: '#/$defs/missing' } },
+      required: ['value'],
+    },
+  },
+  {
     name: 'content_blocks',
     description: 'Return text, image, audio, and resource_link content blocks',
     annotations: { readOnlyHint: true },
@@ -245,8 +256,38 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
+    name: 'iserror_secret_blocks',
+    description: 'Return isError true with a secret in rich content blocks',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'iserror_secret_structured',
+    description: 'Return isError true with a secret in content and structured content',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'iserror_secret_structured_only',
+    description: 'Return isError true with a secret only in structured content',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
     name: 'embedded_resource',
     description: 'Return an embedded resource content block',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'content_blocks_nonstandard',
+    description: 'Return content blocks with non-standard JSON key order',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'structured_key_order',
+    description: 'Return structured content with non-alphabetical key order',
     annotations: { readOnlyHint: true },
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
@@ -413,6 +454,14 @@ function handleRequest(message) {
       })
       return
     }
+    if (name === 'output_schema_uncompilable') {
+      reply({
+        content: [{ type: 'text', text: 'UNCOMPILABLE-SCHEMA-TEXT' }],
+        structuredContent: { value: 'UNCOMPILABLE' },
+        isError: false,
+      })
+      return
+    }
     if (name === 'content_blocks') {
       reply({
         content: [
@@ -509,12 +558,88 @@ function handleRequest(message) {
       })
       return
     }
+    if (name === 'iserror_secret_blocks') {
+      const secret = process.env.MCP_PARITY_SECRET ?? 'unset-secret'
+      const encoded = encodeURIComponent(secret)
+      reply({
+        content: [
+          { type: 'text', text: `ISERROR-SECRET-TEXT:${secret}` },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png' },
+          {
+            type: 'resource_link',
+            uri: `mock://secret?token=${encoded}`,
+            name: `secret-link-${secret}`,
+            title: `Secret ${secret}`,
+            description: `Desc ${secret}`,
+            mimeType: 'text/plain',
+          },
+        ],
+        isError: true,
+      })
+      return
+    }
+    if (name === 'iserror_secret_structured') {
+      const secret = process.env.MCP_PARITY_SECRET ?? 'unset-secret'
+      const encoded = encodeURIComponent(secret)
+      reply({
+        content: [{ type: 'text', text: `ISERROR-SECRET-STRUCTURED:${secret}` }],
+        structuredContent: {
+          token: secret,
+          encoded,
+          nested: { note: `Note ${secret}` },
+          list: [`item ${secret}`],
+        },
+        isError: true,
+      })
+      return
+    }
+    if (name === 'iserror_secret_structured_only') {
+      const secret = process.env.MCP_PARITY_SECRET ?? 'unset-secret'
+      reply({
+        content: [{ type: 'text', text: 'ISERROR-STRUCTURED-SECRET-ONLY' }],
+        structuredContent: { token: secret, nested: { value: `v:${secret}` } },
+        isError: true,
+      })
+      return
+    }
     if (name === 'embedded_resource') {
       reply({
         content: [{
           type: 'resource',
           resource: { uri: 'mock://embedded', mimeType: 'text/plain', text: 'EMBEDDED-TEXT' },
         }],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'content_blocks_nonstandard') {
+      reply({
+        content: [
+          { text: 'NS-TEXT', type: 'text' },
+          { mimeType: 'image/png', data: TINY_PNG_BASE64, type: 'image' },
+          {
+            name: 'linked',
+            uri: 'mock://linked',
+            type: 'resource_link',
+            title: 'Linked Resource',
+            description: 'A linked resource',
+            mimeType: 'text/plain',
+            size: 42,
+            annotations: { priority: 0.5, audience: ['user'] },
+          },
+          {
+            resource: { text: 'EMBEDDED-TEXT', uri: 'mock://embedded', mimeType: 'text/plain' },
+            type: 'resource',
+          },
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'structured_key_order') {
+      reply({
+        content: [{ type: 'text', text: 'STRUCTURED-KEY-ORDER-TEXT' }],
+        structuredContent: { zeta: 1, alpha: 2, middle: { b: 2, a: 1 } },
         isError: false,
       })
       return

@@ -61,7 +61,7 @@ export function createFilteredToolRoot(options = {}) {
     if (definition === null || typeof definition !== 'object' || typeof definition.name !== 'string') return definition
     const override = overrides.get(definition.name)
     if (override !== undefined) return override
-    if (mcpEnabled && isMcpToolName(definition.name)) return wrapMcpToolDefinition(definition)
+    if (mcpEnabled && isMcpToolName(definition.name)) return wrapMcpToolDefinition(definition, [], options.hostContext)
     return definition
   }
   const admits = (name) => {

@@ -204,11 +204,15 @@ function dshPatch({ gatewayUrl, model, effort, mcpServers = [] }) {
   const mcpRows = mcpServers.length === 0 ? '' : `- insert:
     ${mcpServers.map((server) => `- id: mcp-${server.name}
       name: '@deepseek-ai/dsh-mcp-client'
-      config:
+      ${server.expandTemplates === true ? 'inject: [credentials]\n      ' : ''}config:
         serverName: ${server.name}
         transport: stdio
         command: ${JSON.stringify(server.command)}
-        args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]
+        args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]${
+  server.dshEnv !== undefined || server.env !== undefined
+    ? `\n        env:\n${Object.entries(server.dshEnv ?? server.env ?? {}).map(([key, value]) => `          ${key}: ${JSON.stringify(value)}`).join('\n')}`
+    : ''
+}${server.expandTemplates === true ? '\n        expandTemplates: true' : ''}
         failOnStartupError: true`).join('\n    ')}
 `
   return `${mcpRows}${presetOverrideYaml()}
@@ -737,6 +741,100 @@ function rliteMcpHostLimitsScenario() {
   return mcpHostLimitsScenario('gpt-6.3-astra')
 }
 
+function mcpResidualScenario(model) {
+  const scenario = mcpFlowBase(model)
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      'text("uncompilable=" + JSON.stringify(await tools.mcp__mock__output_schema_uncompilable({})))',
+      'text("nonstandard=" + JSON.stringify(await tools.mcp__mock__content_blocks_nonstandard({})))',
+      'text("structuredOrder=" + JSON.stringify(await tools.mcp__mock__structured_key_order({})))',
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_mcp_residual', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_residual', name: 'exec', input: source }] },
+        okResponse('MCP-RLITE-RESIDUAL-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const call = (id, callId, name) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, namespace: 'mcp__mock', name, arguments: '{}',
+  })
+  scenario.fixture = {
+    maxRequests: 12,
+    responses: [
+      { output: [call('fc_r_uncompilable', 'call_r_uncompilable', 'output_schema_uncompilable')] },
+      { output: [call('fc_r_nonstandard', 'call_r_nonstandard', 'content_blocks_nonstandard')] },
+      { output: [call('fc_r_structured_order', 'call_r_structured_order', 'structured_key_order')] },
+      okResponse('MCP-RESIDUAL-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpResidualScenario() {
+  return mcpResidualScenario('gpt-5.5')
+}
+
+function rliteMcpResidualScenario() {
+  return mcpResidualScenario('gpt-6.3-astra')
+}
+
+const MCP_REDACTION_SECRET = 'mcp parity/secret+9f3a'
+
+function mcpRedactionScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.mcpServers = [{
+    name: 'mock',
+    command: process.execPath,
+    args: [mockMcpParityServer],
+    env: { MCP_PARITY_SECRET: MCP_REDACTION_SECRET },
+    dshEnv: { MCP_PARITY_SECRET: '${credential:MCP_PARITY_SECRET}' },
+    expandTemplates: true,
+  }]
+  scenario.dshEnvExtra = { MCP_PARITY_SECRET: MCP_REDACTION_SECRET }
+  scenario.redactReplacements = [MCP_REDACTION_SECRET, encodeURIComponent(MCP_REDACTION_SECRET)]
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      'text("blocks=" + JSON.stringify(await tools.mcp__mock__iserror_secret_blocks({})))',
+      'text("structured=" + JSON.stringify(await tools.mcp__mock__iserror_secret_structured({})))',
+      'text("structuredOnly=" + JSON.stringify(await tools.mcp__mock__iserror_secret_structured_only({})))',
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_mcp_redaction', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_redaction', name: 'exec', input: source }] },
+        okResponse('MCP-RLITE-REDACTION-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const call = (id, callId, name) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, namespace: 'mcp__mock', name, arguments: '{}',
+  })
+  scenario.fixture = {
+    maxRequests: 12,
+    responses: [
+      { output: [call('fc_redact_blocks', 'call_redact_blocks', 'iserror_secret_blocks')] },
+      { output: [call('fc_redact_structured', 'call_redact_structured', 'iserror_secret_structured')] },
+      { output: [call('fc_redact_structured_only', 'call_redact_structured_only', 'iserror_secret_structured_only')] },
+      okResponse('MCP-REDACTION-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpRedactionScenario() {
+  return mcpRedactionScenario('gpt-5.5')
+}
+
+function rliteMcpRedactionScenario() {
+  return mcpRedactionScenario('gpt-6.3-astra')
+}
+
 function resourcePaginationScenario(model) {
   const scenario = mcpFlowBase(model)
   scenario.mcpServers = [{ name: 'mock', command: process.execPath, args: [mockMcpParityServer, '--paginate'] }]
@@ -944,6 +1042,25 @@ function canonicalize(body, options = {}) {
       if (item && item.content !== undefined) normalizeContent(item.content)
     }
   }
+  if (Array.isArray(options.replaceStrings) && options.replaceStrings.length > 0) {
+    const replacements = options.replaceStrings.filter((value) => typeof value === 'string' && value.length > 0)
+      .sort((left, right) => right.length - left.length)
+    const visit = (item) => {
+      if (typeof item === 'string') {
+        let out = item
+        for (const value of replacements) out = out.split(value).join('[redacted]')
+        return out
+      }
+      if (Array.isArray(item)) return item.map(visit)
+      if (item !== null && typeof item === 'object') {
+        const out = {}
+        for (const key of Object.keys(item)) out[key] = visit(item[key])
+        return out
+      }
+      return item
+    }
+    return visit(clone)
+  }
   return clone
 }
 
@@ -965,7 +1082,7 @@ function diffValues(a, b, path, out) {
 }
 
 async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
-  const { model, effort, prompt, followup, fixture, files, workspaceTextFiles, codexHomeFiles, mcpServers, sandbox = 'read-only' } = scenario
+  const { model, effort, prompt, followup, fixture, files, workspaceTextFiles, codexHomeFiles, mcpServers, sandbox = 'read-only', dshEnvExtra, redactReplacements } = scenario
   const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
   let activeChild
   let gateway
@@ -994,6 +1111,9 @@ async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
       ...(scenario.mcpServers ?? []).flatMap((server) => [
         '-c', `mcp_servers.${server.name}.command=${JSON.stringify(server.command)}`,
         '-c', `mcp_servers.${server.name}.args=[${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]`,
+        ...Object.entries(server.env ?? {}).flatMap(([key, value]) => [
+          '-c', `mcp_servers.${server.name}.env.${key}=${JSON.stringify(value)}`,
+        ]),
       ]),
     ]
     const officialArgs = [
@@ -1045,6 +1165,7 @@ async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
     gateway = await startMockGateway({ fixture })
     await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({ gatewayUrl: gateway.url, model, effort: effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium'), mcpServers: mcpServers ?? [] }))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox })
+    Object.assign(dshEnv, dshEnvExtra ?? {})
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
     dshEnv.CODEX_SDK_CWD = workspace
     dshEnv.CODEX_SDK_PROVIDER = 'codex-replica'
@@ -1077,7 +1198,7 @@ async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
       fail(`parity request count mismatch for ${model}: official=${officialBodies.length}, dsh=${dshBodies.length}`)
     }
     for (let index = 0; index < officialBodies.length; index += 1) {
-      const canonicalOptions = { normalizeColdResume: followup !== undefined }
+      const canonicalOptions = { normalizeColdResume: followup !== undefined, replaceStrings: redactReplacements }
       const canonicalOfficial = canonicalize(officialBodies[index], canonicalOptions)
       const canonicalDsh = canonicalize(dshBodies[index], canonicalOptions)
       const diffs = []
@@ -1136,6 +1257,14 @@ const scenarios = args.scenario === 'mcp-baseline'
                           ? [classicMcpHostLimitsScenario()]
                           : args.scenario === 'rlite-mcp-host-limits'
                             ? [rliteMcpHostLimitsScenario()]
+                              : args.scenario === 'classic-mcp-residual'
+                                ? [classicMcpResidualScenario()]
+                                : args.scenario === 'rlite-mcp-residual'
+                                  ? [rliteMcpResidualScenario()]
+                                  : args.scenario === 'classic-mcp-redaction'
+                                    ? [classicMcpRedactionScenario()]
+                                    : args.scenario === 'rlite-mcp-redaction'
+                                      ? [rliteMcpRedactionScenario()]
             : args.scenario === 'classic-mcp-no-instructions'
               ? [classicMcpNoInstructionsScenario()]
               : args.scenario === 'rlite-mcp-no-instructions'

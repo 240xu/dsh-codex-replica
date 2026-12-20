@@ -7,6 +7,7 @@ import { registerModeCommands, resolveMode } from './src/modes.js'
 import { registerHooks } from './src/hooks.js'
 import { installFilteredToolRoot } from './src/tool-root.js'
 import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
+import { getHostMcpBridge } from './src/mcp-host-bridge.js'
 import { setMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
@@ -14,6 +15,8 @@ import { ensureCodexSystemSkills } from './src/system-skills.js'
 
 export const name = 'dsh-codex-replica'
 export const inject = ['tools', 'workingDirectory']
+
+const hostMcpBridgePreload = getHostMcpBridge()
 
 export function resetAgentState(state, agentId) {
   const key = String(agentId)
@@ -33,6 +36,9 @@ export function apply(ctx, config = {}) {
   // Host-level carrier row for the bundle's client settings page; it shares
   // the package manifest (and therefore dsh.client) without registering tools.
   if (config?.uiOnly === true) return
+  // Start resolving/patching the host MCP SDK immediately (Ajv compile
+  // fallback must be in place before later mcp-client rows sync tools).
+  const hostMcpBridgeReady = hostMcpBridgePreload
   // Match official Codex startup: materialize bundled system skills in
   // CODEX_HOME before skills discovery/instructions can run.
   try {
@@ -77,6 +83,7 @@ export function apply(ctx, config = {}) {
       extraTools: config.extraTools,
       mcpTools: config.mcpTools,
       overrides,
+      hostContext: ctx,
     })
     ctx.effect(() => disposeRoot, 'codex-replica tool root')
   }
@@ -169,4 +176,5 @@ export function apply(ctx, config = {}) {
   } else {
     registerModeCommands(ctx, state, commandOptions)
   }
+  return hostMcpBridgeReady
 }
