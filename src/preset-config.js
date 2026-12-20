@@ -19,7 +19,9 @@ export function setPresetTransportConfig(config = {}) {
     next.codeModeAllToolsSchema = codeModeAllToolsSchemaEnabled(config)
   }
   const reviewModel = config.reviewModel ?? config.review_model
-  if (typeof reviewModel === 'string') next.reviewModel = reviewModel.trim()
+  // Preserve the exact configured slug: official model lookup is case- and
+  // whitespace-sensitive (longest prefix / namespaced suffix matching).
+  if (typeof reviewModel === 'string') next.reviewModel = reviewModel
   presetTransportConfig = next
   return next
 }

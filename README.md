@@ -75,6 +75,12 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   bridge binding to mirror Codex's `review_model` override: review turns use
   that model's profile, default/validated reasoning effort, metadata, and
   headers while normal turns keep the selected model (Responses transport).
+  Model lookup matches official Codex (case-sensitive longest prefix, then a
+  single `namespace/slug` suffix retry); unmatched slugs use Codex's synthetic
+  fallback profile (classic Responses without `text`/verbosity, `summary:
+  "auto"` reasoning, no default effort, no `apply_patch`/`tool_search`, direct
+  `message_user` tool, short skills instructions, full configured slug in
+  `model`/metadata).
 
 ## Limitations and data flow
 

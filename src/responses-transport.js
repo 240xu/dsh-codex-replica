@@ -27,7 +27,12 @@ import { presetConfigOverrides } from './preset-config.js'
 import { recallImageOriginal } from './image-originals.js'
 import { recallCodeModeGoalObjective, recallCodeModeNotificationRecordsForHistory } from './code-mode-notify.js'
 import { lookupChildFork, rememberRequestInput, rememberResponseToolItems } from './fork-history.js'
-import { loadGpt6Assets, profileFor, requiresResponsesLite } from './model-profiles.js'
+import {
+  loadGpt6Assets,
+  profileFor,
+  requiresResponsesLite,
+  resolveReviewModelProfile,
+} from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import {
   formatMcpToolSpecs,
@@ -214,6 +219,30 @@ const CODEX_NAMESPACES = new Map([
   ['get_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
   ['create_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
   ['update_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
+])
+
+// Official core-utility registration order: request_user_input is added
+// before apply_patch and view_image. Synthetic review models expose it
+// directly (no tool_search deferral), so its namespace must appear before
+// view_image in the classic tool list.
+const SYNTHETIC_TOOL_ORDER = Object.freeze([
+  'exec_command',
+  'write_stdin',
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
+  'update_plan',
+  'request_user_input',
+  'apply_patch',
+  'view_image',
+  'list_agent_models',
+  'tool_search',
+  'web_search',
+  'spawn_agent',
+  'send_input',
+  'wait_agent',
+  'close_agent',
+  'resume_agent',
 ])
 
 const REVIEW_BLOCKED_TOOLS = new Set([
@@ -1048,23 +1077,41 @@ function buildAuxiliaryResponsesRequest(options) {
   }
 }
 
+function buildReasoningField(modelProfile, effort, context) {
+  const reasoning = {}
+  if (effort !== undefined) reasoning.effort = effort
+  if (modelProfile?.defaultReasoningSummary !== undefined
+    && modelProfile.defaultReasoningSummary !== 'none'
+    && modelProfile?.supportsReasoningSummaryParameter !== false) {
+    reasoning.summary = modelProfile.defaultReasoningSummary
+  }
+  if (context !== undefined) reasoning.context = context
+  return reasoning
+}
+
+function isReviewTurn(messages) {
+  const lastUserMessage = [...(messages ?? [])].reverse()
+    .find((message) => message?.role === 'user'
+      && (message?.source?.kind === undefined || message?.source?.kind === 'user' || message?.source?.kind === 'codex-review'))
+  return lastUserMessage?.source?.kind === 'codex-review'
+}
+
 export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined) {
   if (isAuxiliaryRequestPurpose(options.purpose)) return buildAuxiliaryResponsesRequest(options)
-  const isRealUserMessage = (message) => message?.role === 'user'
-    && (message?.source?.kind === undefined || message?.source?.kind === 'user' || message?.source?.kind === 'codex-review')
-  const lastUserMessage = [...(options.messages ?? [])].reverse()
-    .find(isRealUserMessage)
-  const isReview = lastUserMessage?.source?.kind === 'codex-review'
+  const isReview = isReviewTurn(options.messages)
   const reviewModel = isReview ? resolveReviewModel(config) : undefined
   const effectiveModel = reviewModel ?? options.model
+  const reviewProfile = reviewModel === undefined ? undefined : resolveReviewModelProfile(reviewModel)
   const modelProfile = config.__modelProfile !== undefined && reviewModel === undefined
     ? config.__modelProfile
-    : profileFor(effectiveModel)
+    : (reviewProfile?.profile ?? profileFor(effectiveModel))
   const useResponsesLite = config.responsesLite === true
     || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
   const rlite = useResponsesLite ? loadGpt6Assets(effectiveModel) : undefined
   // Codex normalizes original-detail images away for Responses Lite models.
-  const imageDetail = rlite === undefined ? 'original' : undefined
+  const imageDetail = modelProfile?.supportsImageDetailOriginal === false || rlite !== undefined
+    ? undefined
+    : 'original'
   const supportsAudio = Array.isArray(modelProfile?.inputModalities)
     && modelProfile.inputModalities.includes('audio')
   const dshSkills = config.includeDshSkills === false ? [] : dshSkillsFromMessages(options.messages)
@@ -1086,7 +1133,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const forkSnapshot = isSubagent && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2'
     ? lookupChildFork(options.sessionId)
     : undefined
-  const defaultEffort = modelProfile?.defaultReasoningLevel ?? 'medium'
+  const defaultEffort = modelProfile?.synthetic === true
+    ? undefined
+    : (modelProfile?.defaultReasoningLevel ?? 'medium')
   const requestedEffort = config.__reasoningEffortDefaulted === true ? undefined : options.reasoningEffort
   const adjustedEffort = reviewModel === undefined
     ? options.reasoningEffort
@@ -1181,9 +1230,13 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         } else if (isReview) {
           // Codex's review sub-agent disables collab/multi-agent tools and
           // omits the goals namespace, leaving message_user plus MCP tools.
-          const base = new Map([['message_user', 'Ask the user questions.']])
-          const lines = mergeNamespaceEntries(base, options.tools, config, mcpToolsDeferred(config))
-          toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
+          // Synthetic fallback metadata has no tool_search and exposes
+          // message_user directly, so it has no deferred namespace block.
+          if (modelProfile?.synthetic !== true) {
+            const base = new Map([['message_user', 'Ask the user questions.']])
+            const lines = mergeNamespaceEntries(base, options.tools, config, mcpToolsDeferred(config))
+            toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
+          }
         } else if (isSubagent) {
           const base = new Map([
             ['goals', 'Tools in the goals namespace.'],
@@ -1984,10 +2037,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     input,
     tool_choice: 'auto',
     parallel_tool_calls: rlite === undefined,
-    reasoning: rlite === undefined ? { effort } : { effort, context: 'all_turns' },
+    reasoning: buildReasoningField(modelProfile, effort, rlite === undefined ? undefined : 'all_turns'),
     store: false,
     include: ['reasoning.encrypted_content'],
-    text: { verbosity: rlite === undefined ? 'low' : (modelProfile?.defaultVerbosity ?? 'low') },
+    ...(modelProfile?.supportVerbosity === false
+      ? {}
+      : { text: { verbosity: rlite === undefined ? 'low' : (modelProfile?.defaultVerbosity ?? 'low') } }),
   }
   if (isCompaction) {
     // Codex's local compaction request sends no tools and disables parallel
@@ -1995,7 +2050,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     requestFields.tools = []
     requestFields.parallel_tool_calls = false
   } else if (rlite === undefined) {
-    let ordered = reorderTools(options.tools ?? []).filter((tool) => !RLITE_ONLY_TOOLS.has(tool.name))
+    let ordered = reorderTools(
+      options.tools ?? [],
+      modelProfile?.synthetic === true ? SYNTHETIC_TOOL_ORDER : undefined,
+    ).filter((tool) => !RLITE_ONLY_TOOLS.has(tool.name))
     if (mcpToolMode(config) !== 'off') {
       ordered = ordered.map((tool) => {
         if (!isMcpResourceToolName(tool?.name)) return tool
@@ -2012,7 +2070,18 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       ordered = ordered.filter((tool) => tool.name !== 'skills__list' && tool.name !== 'skills__read')
     }
     if (isReview) {
-      ordered = ordered.filter((tool) => !REVIEW_BLOCKED_TOOLS.has(tool.name))
+      ordered = ordered.filter((tool) => {
+        // Synthetic fallback metadata has no tool_search, so the message_user
+        // namespace is exposed directly instead of deferred.
+        if (modelProfile?.synthetic === true && tool.name === 'request_user_input') return true
+        return !REVIEW_BLOCKED_TOOLS.has(tool.name)
+      })
+    }
+    if (modelProfile?.applyPatchToolType === null) {
+      ordered = ordered.filter((tool) => tool.name !== 'apply_patch')
+    }
+    if (modelProfile?.supportsSearchTool === false) {
+      ordered = ordered.filter((tool) => tool.name !== 'tool_search')
     }
     if (isSubagent) {
       // Codex's agent_max_depth default is 1: a spawned child cannot spawn
@@ -2034,7 +2103,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       ])
     }
     const deferredMcp = mcpToolsDeferred(config)
-    if (config.deferTools === true || deferredMcp) {
+    if ((config.deferTools === true || deferredMcp) && modelProfile?.supportsSearchTool !== false) {
       const nativeDeferred = config.deferTools === true
       const activated = nativeDeferred && config.toolSearchOutput !== true
         ? activatedDeferredTools(options.messages, ordered)
@@ -2366,7 +2435,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
     } else {
       metadata.model = effectiveModel
-      metadata.reasoning_effort = effort
+      if (effort !== undefined) metadata.reasoning_effort = effort
     }
     const metadataSessionId = isSubagent ? parentThreadId : sessionId
     const metadataThreadId = isSubagent ? sessionId : reviewThreadId
@@ -2403,7 +2472,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     store: requestFields.store,
     include: requestFields.include,
     ...(requestFields.prompt_cache_key !== undefined ? { prompt_cache_key: requestFields.prompt_cache_key } : {}),
-    text: requestFields.text,
+    ...(requestFields.text !== undefined ? { text: requestFields.text } : {}),
     ...(requestFields.client_metadata !== undefined ? { client_metadata: requestFields.client_metadata } : {}),
     ...(requestFields.max_output_tokens !== undefined ? { max_output_tokens: requestFields.max_output_tokens } : {}),
     ...(requestFields.temperature !== undefined ? { temperature: requestFields.temperature } : {}),
@@ -2755,9 +2824,14 @@ export async function* streamResponses(ctx, options, config = {}) {
   let requestHeaders
   let fetchImpl = fetch
   const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
+  const reviewTurn = !auxiliary && isReviewTurn(options.messages)
+  const reviewModelForHeader = reviewTurn ? resolveReviewModel(config) : undefined
+  const modelIsResponsesLite = reviewTurn && reviewModelForHeader !== undefined
+    ? resolveReviewModelProfile(reviewModelForHeader).profile.useResponsesLite === true
+    : requiresResponsesLite(body.model)
   const responsesLite = !auxiliary
     && (config.responsesLite === true
-      || (config.responsesLite !== false && requiresResponsesLite(body.model)))
+      || (config.responsesLite !== false && modelIsResponsesLite))
   if (subscription) {
     let proxy
     try {

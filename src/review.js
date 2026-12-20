@@ -5,7 +5,7 @@
 // the `review_model` config override used by the review sub-agent thread.
 
 import { execFileSync } from 'node:child_process'
-import { getModelProfile } from './model-profiles.js'
+import { resolveReviewModelProfile } from './model-profiles.js'
 
 export const REVIEW_UNCOMMITTED_PROMPT =
   'Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.'
@@ -314,12 +314,14 @@ export function reviewRequestMessage(rawInput = '', options = {}) {
 
 export function normalizeReviewModel(value) {
   if (typeof value !== 'string') return undefined
-  const trimmed = value.trim()
-  return trimmed.length > 0 ? trimmed : undefined
+  return value
 }
 
 export function resolveReviewModel(config = {}) {
-  return normalizeReviewModel(config?.reviewModel ?? config?.review_model)
+  const value = normalizeReviewModel(config?.reviewModel ?? config?.review_model)
+  if (value === undefined) return undefined
+  if (value.trim().length === 0) throw new Error('reviewModel must not be empty')
+  return value
 }
 
 /**
@@ -330,7 +332,9 @@ export function resolveReviewModel(config = {}) {
  */
 export function adjustReviewEffort({ parentModel, reviewModel, effort, defaulted = false } = {}) {
   if (reviewModel === undefined || reviewModel === parentModel) return effort
-  const profile = getModelProfile(reviewModel)
+  const { profile, synthetic } = resolveReviewModelProfile(reviewModel)
+  // Codex skips effort clamping for Synthetic fallback metadata.
+  if (synthetic) return effort
   if (defaulted || effort === undefined) {
     return profile?.defaultReasoningLevel ?? effort
   }

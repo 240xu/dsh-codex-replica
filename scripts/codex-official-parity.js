@@ -2598,9 +2598,9 @@ function reviewCustomScenario(model) {
   }
 }
 
-function reviewModelScenario(parentModel, reviewModel, { effort, omitDshEffort = false } = {}) {
+function reviewModelScenario(parentModel, reviewModel, { effort, omitDshEffort = false, name } = {}) {
   return {
-    name: `review-model-${reviewModel}`,
+    name: name ?? `review-model-${reviewModel}`,
     model: parentModel,
     review: true,
     ...(effort === undefined ? {} : { effort }),
@@ -3584,6 +3584,22 @@ const scenarios = args.scenario === 'tools'
       reviewCustomScenario('gpt-5.5'),
       reviewModelScenario('gpt-5.5', 'gpt-6.3-astra', { omitDshEffort: true }),
       reviewModelScenario('gpt-6.3-astra', 'gpt-5.5', { effort: 'max' }),
+      reviewModelScenario('gpt-5.5', 'nonexistent-model', {
+        omitDshEffort: true,
+        name: 'review-model-unknown-default',
+      }),
+      reviewModelScenario('gpt-5.5', 'nonexistent-model', {
+        effort: 'high',
+        name: 'review-model-unknown-high',
+      }),
+      reviewModelScenario('gpt-5.5', 'openai/gpt-6.3-astra', {
+        omitDshEffort: true,
+        name: 'review-model-namespaced-astra',
+      }),
+      reviewModelScenario('gpt-6.3-astra', 'gpt-5.5-extra', {
+        effort: 'max',
+        name: 'review-model-prefix-gpt55',
+      }),
     ])
   : args.scenario === 'compaction-auto'
     ? [compactionAutoScenario()]

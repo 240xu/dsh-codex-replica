@@ -19,6 +19,71 @@ export const CLASSIC_MODEL_PROFILE = Object.freeze({
   defaultVerbosity: 'low',
 })
 
+// Official `model_info_from_slug` fallback for slugs that match no catalog
+// entry (codex-rs/models-manager/src/model_info.rs). The origin is Synthetic,
+// so review.rs skips reasoning-effort clamping and the request keeps the
+// classic Responses shape with the synthetic metadata defaults.
+export const SYNTHETIC_MODEL_PROFILE = Object.freeze({
+  synthetic: true,
+  useResponsesLite: false,
+  inputModalities: ['text', 'image'],
+  toolMode: null,
+  multiAgentVersion: null,
+  includeSkillsUsageInstructions: false,
+  defaultReasoningLevel: null,
+  defaultReasoningSummary: 'auto',
+  supportsReasoningSummaryParameter: true,
+  supportedReasoningLevels: [],
+  defaultVerbosity: null,
+  supportVerbosity: false,
+  applyPatchToolType: null,
+  supportsImageDetailOriginal: false,
+  webSearchToolType: 'text',
+  supportsSearchTool: false,
+  deferredMessageUserTools: false,
+  nodeReplAutoReviewRequired: false,
+  nodeReplDisabled: false,
+  supportsReasoningEffortUpdates: false,
+  truncationPolicy: { mode: 'bytes', limit: 10000 },
+})
+
+const MODEL_SLUGS = Object.keys(MODEL_PROFILES)
+
+function longestPrefixMatch(model) {
+  let best
+  for (const slug of MODEL_SLUGS) {
+    if (!model.startsWith(slug)) continue
+    if (best === undefined || slug.length > best.slug.length) {
+      best = { slug, profile: MODEL_PROFILES[slug] }
+    }
+  }
+  return best
+}
+
+// Official `find_model_from_candidates`: longest prefix match first, then a
+// single namespaced suffix retry (`namespace/slug`) when the namespace looks
+// like a simple provider id.
+export function findModelProfileMatch(model) {
+  if (typeof model !== 'string' || model.length === 0) return undefined
+  const direct = longestPrefixMatch(model)
+  if (direct !== undefined) return direct
+  const slash = model.indexOf('/')
+  if (slash === -1) return undefined
+  const namespace = model.slice(0, slash)
+  const suffix = model.slice(slash + 1)
+  if (suffix.includes('/')) return undefined
+  if (namespace.length === 0 || !/^[A-Za-z0-9_-]+$/.test(namespace)) return undefined
+  return longestPrefixMatch(suffix)
+}
+
+export function resolveReviewModelProfile(model) {
+  const match = findModelProfileMatch(model)
+  if (match === undefined) {
+    return { profile: SYNTHETIC_MODEL_PROFILE, matchedSlug: undefined, synthetic: true }
+  }
+  return { profile: match.profile, matchedSlug: match.slug, synthetic: false }
+}
+
 export function getModelProfile(model) {
   if (typeof model !== 'string' || model.length === 0) return null
   return Object.prototype.hasOwnProperty.call(MODEL_PROFILES, model) ? MODEL_PROFILES[model] : null

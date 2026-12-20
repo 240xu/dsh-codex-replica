@@ -321,6 +321,17 @@ provider.
 
 ## Known differences and unimplemented items
 
+- **`review_model` synthetic fallback / empty config**: non-empty unmatched
+  slugs (including case variants, dotted/multi-segment namespaces, and slugs
+  with leading whitespace) use the synthetic fallback profile above; matched
+  prefix/namespaced slugs keep the matched catalog profile while preserving the
+  full configured slug in `model`/metadata. Residual: an empty or
+  whitespace-only `review_model` makes official `codex exec review` abort
+  before any HTTP request with `Review was interrupted. Please re-run /review
+  and wait for it to complete.` (empty model telemetry tag validation); the
+  replica fails closed before provider I/O with `reviewModel must not be empty`
+  on review turns, and leaves non-review turns unaffected. The legacy Chat
+  Completions forwarding transport still does not apply `reviewModel`.
 - **Responses Lite / Code Mode envelope (official RLite profiles)**: all 14
   official `use_responses_lite` models from `models.json` (`gpt-6.x` family plus
   `gpt-5.6-*`, `gpt-daybreak-*`, `codex-auto-review`) are present in
@@ -679,7 +690,17 @@ provider.
    override for review turns: the request model, classic/Responses Lite
    profile, metadata, headers, tools, and reasoning effort follow the review
    model, including the official defaulted-effort and unsupported-effort
-   fallback rules. That turn is a one-shot review turn: the base developer instruction is
+   fallback rules. Model lookup mirrors official
+   `find_model_from_candidates`: a case-sensitive longest-prefix match over the
+   bundled catalog, then a single namespaced-suffix retry (`namespace/slug`
+   with an ASCII alphanumeric/`_`/`-` namespace and no additional slash).
+   Unmatched slugs resolve to official synthetic fallback metadata (classic
+   Responses shape, no `text`/verbosity, `reasoning.summary: "auto"` with no
+   default effort, no `apply_patch`/`tool_search`/deferred-tools block,
+   `message_user.request_user_input` directly in `tools`, short skills
+   instructions without usage guidance, `reasoning_effort` omitted from
+   metadata when no effort was requested, and the full configured slug kept in
+   `model` and metadata). That turn is a one-shot review turn: the base developer instruction is
    replaced by Codex's pinned review rubric (byte-identical to the official
    review capture), the permissions block switches to Codex's
    approval-policy-never template, and the tool set matches the official
@@ -969,8 +990,10 @@ provider.
    `--scenario review` (`codex exec review --uncommitted/--base main/--commit
    <sha> [--title]/custom` vs the matching `/codex-review` invocation in
    deterministic git workspaces, plus `reviewModel` override scenarios with
-   defaulted and adjusted reasoning effort, canonicalizing parent thread/turn
-   IDs and headers), `--scenario compaction-auto` (official `exec` + `exec
+   defaulted and adjusted reasoning effort, official synthetic fallback for
+   unmatched slugs, namespaced-suffix matching, and prefix matching,
+   canonicalizing parent thread/turn IDs and headers), `--scenario
+   compaction-auto` (official `exec` + `exec
    resume --last` pre-turn auto compaction vs DSH two-turn pressure
    compaction), `--scenario compaction-manual` (official app-server
    `thread/compact/start` vs DSH `/compact`), and a deterministic multi-query

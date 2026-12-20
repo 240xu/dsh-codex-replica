@@ -9,11 +9,13 @@ import {
   REVIEW_UNCOMMITTED_PROMPT,
   adjustReviewEffort,
   parseReviewInput,
+  resolveReviewModel,
   resolveBaseBranchPrompt,
   reviewBaseBranchBackupPrompt,
   reviewCommitPrompt,
   reviewRequestMessage,
 } from '../src/review.js'
+import { SYNTHETIC_MODEL_PROFILE, resolveReviewModelProfile } from '../src/model-profiles.js'
 import {
   buildResponsesRequest,
   streamResponses,
@@ -243,13 +245,18 @@ test('codex-review command and context fallback resolve target prompts identical
 test('reviewModel preset config propagates and review effort follows official rules', () => {
   try {
     setPresetTransportConfig({ reviewModel: ' gpt-6.3-astra ' })
-    assert.equal(presetConfigOverrides({}).reviewModel, 'gpt-6.3-astra')
-    setPresetTransportConfig({ review_model: 'gpt-5.5' })
-    assert.equal(presetConfigOverrides({}).reviewModel, 'gpt-5.5')
+    assert.equal(presetConfigOverrides({}).reviewModel, ' gpt-6.3-astra ')
+    setPresetTransportConfig({ review_model: 'gpt-5.5 ' })
+    assert.equal(presetConfigOverrides({}).reviewModel, 'gpt-5.5 ')
   } finally {
     resetPresetTransportConfig()
   }
   assert.equal(presetConfigOverrides({}).reviewModel, undefined)
+
+  assert.equal(resolveReviewModel({}), undefined)
+  assert.equal(resolveReviewModel({ reviewModel: ' gpt-5.5 ' }), ' gpt-5.5 ')
+  assert.throws(() => resolveReviewModel({ reviewModel: '' }), /reviewModel must not be empty/)
+  assert.throws(() => resolveReviewModel({ review_model: '   ' }), /reviewModel must not be empty/)
 
   assert.equal(adjustReviewEffort({ parentModel: 'gpt-5.5', reviewModel: 'gpt-6.3-astra', defaulted: true }), 'low')
   assert.equal(adjustReviewEffort({ parentModel: 'gpt-5.5', reviewModel: 'gpt-6.3-astra', effort: 'medium' }), 'medium')
@@ -257,6 +264,62 @@ test('reviewModel preset config propagates and review effort follows official ru
   assert.equal(adjustReviewEffort({ parentModel: 'gpt-6.3-astra', reviewModel: 'gpt-5.5', effort: 'persistent' }), 'medium')
   assert.equal(adjustReviewEffort({ parentModel: 'gpt-5.5', reviewModel: 'gpt-5.5', effort: 'max' }), 'max')
   assert.equal(adjustReviewEffort({ parentModel: 'gpt-5.5', reviewModel: 'gpt-6.3-astra', effort: 'max' }), 'max')
+  // Synthetic fallback metadata skips effort clamping and has no default.
+  assert.equal(adjustReviewEffort({ parentModel: 'gpt-5.5', reviewModel: 'nonexistent-model', defaulted: true }), undefined)
+  assert.equal(adjustReviewEffort({ parentModel: 'gpt-5.5', reviewModel: 'nonexistent-model', effort: 'high' }), 'high')
+  assert.equal(adjustReviewEffort({ parentModel: 'gpt-6.3-astra', reviewModel: 'GPT-5.5', effort: 'max' }), 'max')
+  // Matched catalog profiles keep their own default/supported levels.
+  assert.equal(adjustReviewEffort({ parentModel: 'gpt-5.5', reviewModel: 'openai/gpt-6.3-astra', defaulted: true }), 'low')
+  assert.equal(adjustReviewEffort({ parentModel: 'gpt-6.3-astra', reviewModel: 'gpt-5.5-extra', effort: 'max' }), 'medium')
+  assert.equal(adjustReviewEffort({ parentModel: 'gpt-6.3-astra', reviewModel: 'openai/gpt-6.3-astra', effort: 'max' }), 'max')
+})
+
+test('review model matching mirrors official longest-prefix and namespaced-suffix lookup', () => {
+  const cases = [
+    ['gpt-5.5', false, 'gpt-5.5', false, 'medium'],
+    ['openai/gpt-5.5', false, 'gpt-5.5', false, 'medium'],
+    ['openai-codex/gpt-5.5', false, 'gpt-5.5', false, 'medium'],
+    ['a_b/gpt-5.5', false, 'gpt-5.5', false, 'medium'],
+    ['a.b/gpt-5.5', true, undefined, false, null],
+    ['/gpt-5.5', true, undefined, false, null],
+    ['ns1/ns2/gpt-5.5', true, undefined, false, null],
+    ['gpt-5.5-extra', false, 'gpt-5.5', false, 'medium'],
+    ['gpt-5.5foo', false, 'gpt-5.5', false, 'medium'],
+    ['gpt-6.3-astra-extra', false, 'gpt-6.3-astra', true, 'low'],
+    ['gpt-6.3', true, undefined, false, null],
+    ['GPT-5.5', true, undefined, false, null],
+    ['gpt-5.5 ', false, 'gpt-5.5', false, 'medium'],
+    [' gpt-5.5', true, undefined, false, null],
+    ['gpt-5.5/gpt-5.5', false, 'gpt-5.5', false, 'medium'],
+    ['custom/gpt-6.3-astra', false, 'gpt-6.3-astra', true, 'low'],
+    ['openai/codex-auto-review', false, 'codex-auto-review', true, 'medium'],
+    ['nonexistent-model', true, undefined, false, null],
+    ['', true, undefined, false, null],
+  ]
+  for (const [model, synthetic, matchedSlug, lite, defaultEffort] of cases) {
+    const resolved = resolveReviewModelProfile(model)
+    assert.equal(resolved.synthetic, synthetic, `${JSON.stringify(model)} synthetic`)
+    assert.equal(resolved.matchedSlug, matchedSlug, `${JSON.stringify(model)} matchedSlug`)
+    assert.equal(resolved.profile.useResponsesLite, lite, `${JSON.stringify(model)} useResponsesLite`)
+    assert.equal(resolved.profile.defaultReasoningLevel, defaultEffort, `${JSON.stringify(model)} defaultReasoningLevel`)
+  }
+  assert.equal(SYNTHETIC_MODEL_PROFILE.synthetic, true)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.useResponsesLite, false)
+  assert.deepEqual(SYNTHETIC_MODEL_PROFILE.inputModalities, ['text', 'image'])
+  assert.equal(SYNTHETIC_MODEL_PROFILE.includeSkillsUsageInstructions, false)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.defaultReasoningLevel, null)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.defaultReasoningSummary, 'auto')
+  assert.equal(SYNTHETIC_MODEL_PROFILE.supportsReasoningSummaryParameter, true)
+  assert.deepEqual(SYNTHETIC_MODEL_PROFILE.supportedReasoningLevels, [])
+  assert.equal(SYNTHETIC_MODEL_PROFILE.supportVerbosity, false)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.defaultVerbosity, null)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.applyPatchToolType, null)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.supportsSearchTool, false)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.deferredMessageUserTools, false)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.supportsImageDetailOriginal, false)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.nodeReplAutoReviewRequired, false)
+  assert.equal(SYNTHETIC_MODEL_PROFILE.nodeReplDisabled, false)
+  assert.deepEqual(SYNTHETIC_MODEL_PROFILE.truncationPolicy, { mode: 'bytes', limit: 10000 })
 })
 
 test('buildResponsesRequest applies reviewModel to model, profile, effort, and metadata', () => {
@@ -332,6 +395,129 @@ test('buildResponsesRequest applies reviewModel to model, profile, effort, and m
   assert.deepEqual(nonReview.reasoning, { effort: 'medium' })
 })
 
+test('buildResponsesRequest mirrors official synthetic and matched review model profiles', () => {
+  const reviewMessages = [
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'change' }] },
+    { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'review' }] },
+  ]
+  const tools = [
+    { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+    { name: 'write_stdin', description: 'stdin', parameters: { type: 'object', properties: {} } },
+    { name: 'apply_patch', description: 'patch', parameters: { type: 'object', properties: {} } },
+    { name: 'view_image', description: 'view', parameters: { type: 'object', properties: {} } },
+    { name: 'tool_search', description: 'search', parameters: { type: 'object', properties: {} } },
+    { name: 'request_user_input', description: 'ask', parameters: { type: 'object', properties: {} } },
+    { name: 'web_search', description: 'web', parameters: { type: 'object', properties: {} } },
+    { name: 'exec', description: 'code mode', parameters: { type: 'object', properties: {} } },
+    { name: 'wait', description: 'wait', parameters: { type: 'object', properties: {} } },
+  ]
+  const baseConfig = {
+    freeformApplyPatch: true,
+    namespaces: true,
+    toolSearch: true,
+    toolSearchCall: true,
+    toolSearchOutput: true,
+    goalObjectiveContext: true,
+    hostedWebSearch: true,
+    toolsContext: true,
+    deferTools: true,
+    skillsInstructions: false,
+    __permissionText: 'Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `read-only`: The sandbox only permits reading files. Network access is restricted.',
+  }
+  const request = (model, options = {}) => buildResponsesRequest({
+    model,
+    sessionId: `sess-${options.name ?? 'review'}`,
+    system: 'BASE',
+    messages: reviewMessages,
+    tools,
+    ...options,
+  }, {
+    ...baseConfig,
+    ...(options.reviewModel === undefined ? {} : { reviewModel: options.reviewModel }),
+    ...(options.__reasoningEffortDefaulted === true ? { __reasoningEffortDefaulted: true } : {}),
+  })
+
+  const synthetic = request('gpt-5.5', {
+    name: 'synthetic',
+    reviewModel: 'nonexistent-model',
+    __reasoningEffortDefaulted: true,
+  })
+  assert.equal(synthetic.model, 'nonexistent-model')
+  assert.deepEqual(synthetic.reasoning, { summary: 'auto' })
+  assert.equal(Object.hasOwn(synthetic, 'text'), false)
+  assert.equal(synthetic.parallel_tool_calls, true)
+  assert.deepEqual(
+    synthetic.tools.map((tool) => tool.type === 'namespace'
+      ? `${tool.name}:${tool.tools.map((inner) => inner.name).join(',')}`
+      : tool.name),
+    ['exec_command', 'write_stdin', 'message_user:request_user_input', 'view_image'],
+  )
+  const syntheticDeveloper = synthetic.input.find((item) => item.role === 'developer'
+    && item.content?.some((part) => part.text?.startsWith('<permissions instructions>')))
+  assert.equal(syntheticDeveloper.content.length, 1)
+  assert.equal(syntheticDeveloper.content[0].text.startsWith('<permissions instructions>'), true)
+  const syntheticMeta = JSON.parse(synthetic.client_metadata['x-codex-turn-metadata'])
+  assert.equal(syntheticMeta.model, 'nonexistent-model')
+  assert.equal(Object.hasOwn(syntheticMeta, 'reasoning_effort'), false)
+  assert.equal(syntheticMeta.node_repl_auto_review_required, false)
+  assert.equal(syntheticMeta.node_repl_disabled, false)
+
+  const explicitHigh = request('gpt-5.5', {
+    name: 'synthetic-high',
+    reviewModel: 'nonexistent-model',
+    reasoningEffort: 'high',
+    __reasoningEffortDefaulted: false,
+  })
+  assert.deepEqual(explicitHigh.reasoning, { effort: 'high', summary: 'auto' })
+  assert.equal(JSON.parse(explicitHigh.client_metadata['x-codex-turn-metadata']).reasoning_effort, 'high')
+
+  const upperCase = request('gpt-5.5', {
+    name: 'synthetic-upper',
+    reviewModel: 'GPT-5.5',
+    __reasoningEffortDefaulted: true,
+  })
+  assert.equal(upperCase.model, 'GPT-5.5')
+  assert.deepEqual(upperCase.reasoning, { summary: 'auto' })
+  assert.equal(Object.hasOwn(upperCase, 'text'), false)
+
+  assert.throws(() => request('gpt-5.5', { name: 'empty', reviewModel: '' }), /reviewModel must not be empty/)
+  assert.throws(() => request('gpt-5.5', { name: 'space', reviewModel: '   ' }), /reviewModel must not be empty/)
+
+  const namespaced = request('gpt-5.5', {
+    name: 'namespaced-astra',
+    reviewModel: 'openai/gpt-6.3-astra',
+    __reasoningEffortDefaulted: true,
+  })
+  assert.equal(namespaced.model, 'openai/gpt-6.3-astra')
+  assert.deepEqual(namespaced.reasoning, { effort: 'low', context: 'all_turns' })
+  assert.equal(namespaced.parallel_tool_calls, false)
+  assert.equal(namespaced.tools, undefined)
+  assert.ok(Array.isArray(namespaced.input[0].tools))
+  assert.deepEqual(namespaced.text, { verbosity: 'low' })
+  const namespacedMeta = JSON.parse(namespaced.client_metadata['x-codex-turn-metadata'])
+  assert.equal(namespacedMeta.model, 'openai/gpt-6.3-astra')
+  assert.equal(namespacedMeta.reasoning_effort, 'low')
+  assert.equal(namespacedMeta.node_repl_auto_review_required, true)
+
+  const prefix = request('gpt-6.3-astra', {
+    name: 'prefix-gpt55',
+    reviewModel: 'gpt-5.5-extra',
+    reasoningEffort: 'max',
+    __reasoningEffortDefaulted: false,
+  })
+  assert.equal(prefix.model, 'gpt-5.5-extra')
+  assert.deepEqual(prefix.reasoning, { effort: 'medium' })
+  assert.deepEqual(prefix.text, { verbosity: 'low' })
+  assert.equal(prefix.tools.some((tool) => tool.name === 'apply_patch'), true)
+  assert.equal(prefix.tools.some((tool) => tool.type === 'tool_search'), true)
+  assert.equal(prefix.tools.some((tool) => tool.name === 'request_user_input'
+    || (tool.type === 'namespace' && tool.name === 'message_user')), false)
+  const prefixMeta = JSON.parse(prefix.client_metadata['x-codex-turn-metadata'])
+  assert.equal(prefixMeta.model, 'gpt-5.5-extra')
+  assert.equal(prefixMeta.reasoning_effort, 'medium')
+  assert.equal(prefixMeta.node_repl_auto_review_required, false)
+})
+
 test('streamResponses uses the review model for Responses Lite headers and defaulted effort', async () => {
   const previousKey = process.env.WBCN_API_KEY
   const previousFetch = globalThis.fetch
@@ -396,6 +582,41 @@ test('streamResponses uses the review model for Responses Lite headers and defau
     assert.equal(explicitBody.model, 'gpt-6.3-astra')
     assert.equal(explicitBody.reasoning.effort, 'medium')
     assert.equal(explicitCall.headers['x-openai-internal-codex-responses-lite'], 'true')
+
+    for await (const _chunk of streamResponses(ctxWith(header({ reasoningEffort: true })), {
+      model: 'gpt-5.5',
+      sessionId: 'sess-review-namespaced',
+      reasoningEffort: 'medium',
+      messages,
+      tools: [],
+    }, {
+      baseURL: 'http://127.0.0.1:9/v1',
+      reviewModel: 'openai/gpt-6.3-astra',
+      skillsInstructions: false,
+    })) { /* drain */ }
+    const namespacedCall = calls.at(-1)
+    const namespacedBody = JSON.parse(namespacedCall.body)
+    assert.equal(namespacedBody.model, 'openai/gpt-6.3-astra')
+    assert.deepEqual(namespacedBody.reasoning, { effort: 'low', context: 'all_turns' })
+    assert.equal(namespacedCall.headers['x-openai-internal-codex-responses-lite'], 'true')
+
+    for await (const _chunk of streamResponses(ctxWith(header({ reasoningEffort: true })), {
+      model: 'gpt-5.5',
+      sessionId: 'sess-review-synthetic',
+      reasoningEffort: 'medium',
+      messages,
+      tools: [],
+    }, {
+      baseURL: 'http://127.0.0.1:9/v1',
+      reviewModel: 'nonexistent-model',
+      skillsInstructions: false,
+    })) { /* drain */ }
+    const syntheticCall = calls.at(-1)
+    const syntheticBody = JSON.parse(syntheticCall.body)
+    assert.equal(syntheticBody.model, 'nonexistent-model')
+    assert.deepEqual(syntheticBody.reasoning, { summary: 'auto' })
+    assert.equal(Object.hasOwn(syntheticBody, 'text'), false)
+    assert.equal(syntheticCall.headers['x-openai-internal-codex-responses-lite'], undefined)
   } finally {
     globalThis.fetch = previousFetch
     if (previousKey === undefined) delete process.env.WBCN_API_KEY
