@@ -241,7 +241,17 @@ function normalizeRuntimeText(value, sessionMap, placeholders) {
 function normalizeContent(content, sessionMap) {
   if (!Array.isArray(content)) return
   for (const part of content) {
-    if (part && typeof part.text === 'string') part.text = normalizeCommandSessionsText(part.text, sessionMap)
+    if (part && typeof part.text === 'string') {
+      let text = normalizeCommandSessionsText(part.text, sessionMap)
+      if (text.includes('<environment_context>')) {
+        // Both CLIs derive the prompt date from the wall clock; a long parity
+        // run crossing midnight must not turn that runtime value into a diff.
+        // Only the exact YYYY-MM-DD shape inside environment_context is
+        // normalized; malformed or unexpected dates remain visible.
+        text = text.replace(/<current_date>\d{4}-\d{2}-\d{2}<\/current_date>/g, '<current_date><date></date></current_date>')
+      }
+      part.text = text
+    }
   }
 }
 

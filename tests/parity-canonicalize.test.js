@@ -255,3 +255,25 @@ test('prepareProfileDirectory is hermetic by default and validates explicit prof
     await rm(base, { recursive: true, force: true })
   }
 })
+
+test('canonicalize normalizes only well-formed environment_context dates', () => {
+  const inputBody = (date) => ({
+    model: 'gpt-5.5',
+    input: [
+      {
+        type: 'message',
+        role: 'user',
+        content: [{
+          type: 'input_text',
+          text: `<environment_context>\n  <cwd>/work</cwd>\n  <current_date>${date}</current_date>\n</environment_context>`,
+        }],
+      },
+    ],
+  })
+  const first = canonicalize(inputBody('2026-12-20'))
+  const second = canonicalize(inputBody('2026-12-21'))
+  assert.deepEqual(first, second)
+  assert.match(first.input[0].content[0].text, /<current_date><date><\/date><\/current_date>/)
+  const malformed = canonicalize(inputBody('2026-1-1'))
+  assert.match(malformed.input[0].content[0].text, /<current_date>2026-1-1<\/current_date>/)
+})
