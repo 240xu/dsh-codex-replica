@@ -394,7 +394,7 @@ async function runClassicScenario() {
       fail(`classic top-level tools missing skills namespace: ${JSON.stringify(first.tools)}`)
     }
     const toolsText = findToolsText(first)
-    if (!String(toolsText).includes('- mcp__mock: Tools in the mcp__mock namespace.')) fail(`classic deferred context missing MCP namespace: ${JSON.stringify(toolsText)}`)
+    if (!String(toolsText).includes('- mcp__mock: Mock MCP server for Codex Replica integration tests.')) fail(`classic deferred context missing MCP namespace: ${JSON.stringify(toolsText)}`)
     const skillsText = findSkillsText(first)
     const skillRoot = join(workspace, '.dsh', 'skills', 'mock-skill')
     const alias = skillAlias(skillsText, skillRoot)
@@ -414,7 +414,7 @@ async function runClassicScenario() {
     const echoCall = third.input.find((item) => item.type === 'function_call' && item.call_id === 'call_mcp_echo')
     if (!echoCall || echoCall.namespace !== 'mcp__mock' || echoCall.name !== 'echo') fail(`classic MCP function_call history missing namespace/member: ${JSON.stringify(echoCall)}`)
     const echoOutput = third.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_mcp_echo')
-    if (!echoOutput || !String(echoOutput.output).includes('ECHO:MOCK-MCP-OK')) fail(`classic MCP tool result missing: ${JSON.stringify(echoOutput)}`)
+    if (!echoOutput || !JSON.stringify(echoOutput.output).includes('ECHO:MOCK-MCP-OK')) fail(`classic MCP tool result missing: ${JSON.stringify(echoOutput)}`)
 
     const fourth = requests[3]
     const skillCall = fourth.input.find((item) => item.type === 'function_call' && item.call_id === 'call_skill_read')
@@ -482,7 +482,7 @@ async function runRliteScenario() {
       fail(`RLite additional_tools missing skills namespace: ${JSON.stringify(additional.tools.map((namespace) => namespace.name))}`)
     }
     const toolsText = findToolsText(first)
-    if (!String(toolsText).includes('- mcp__mock: Tools in the mcp__mock namespace.')) fail(`RLite deferred context missing MCP namespace: ${JSON.stringify(toolsText)}`)
+    if (!String(toolsText).includes('- mcp__mock: Mock MCP server for Codex Replica integration tests.')) fail(`RLite deferred context missing MCP namespace: ${JSON.stringify(toolsText)}`)
     const skillsText = findSkillsText(first)
     const alias = skillAlias(skillsText, skillRoot)
     if (!alias) fail(`RLite skills roots missing project skill root: ${JSON.stringify(skillsText)}`)
