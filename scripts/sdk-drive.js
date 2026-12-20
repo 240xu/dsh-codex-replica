@@ -44,7 +44,8 @@ const child = spawn('dsh', ['--profile', profile], {
 const rl = createInterface({ input: child.stdout })
 const pending = new Map()
 let nextId = 1
-const activeSessionId = `codex-${randomUUID()}`
+const activeSessionId = process.env.CODEX_SDK_SESSION_ID || `codex-${randomUUID()}`
+const shouldResume = process.env.CODEX_SDK_RESUME === '1' || process.env.CODEX_SDK_RESUME === 'true'
 const events = []
 let exited = false
 let exitInfo
@@ -296,6 +297,9 @@ async function main() {
     approvalRequests: true,
     capabilities: { userQuestions: true },
   })
+  if (shouldResume) {
+    await request('session/resume', { sessionId: activeSessionId })
+  }
   // `session/query` dispatches slash commands to the native command registry
   // and ordinary text to the model; `session/prompt` always prompts the model.
   const contentBlocks = await initialContentBlocks(task)

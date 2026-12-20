@@ -87,7 +87,7 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
 ## Verification
 
 ```bash
-npm test              # unit tests (358 passing)
+npm test              # unit tests
 npm run test:mock     # deterministic mock-gateway E2E (classic + RLite + DSH MCP/skills)
 npm run test:parity   # differential CLI parity vs official Codex 0.179.0 (requires official binary)
 ```
@@ -101,32 +101,48 @@ top-level aliases, reasoning replay), and `scripts/codex-mock-e2e-dsh.js`
 exercises a real stdio MCP server (`tools/mock-mcp-server.js`) plus a project
 `.dsh/skills` fixture across classic `tool_search`/namespace calls and RLite
 nested Code Mode calls. All three scripts resolve the plugin from the current
-checkout, isolate `CODEX_HOME`, and run without external network access.
+checkout, isolate `CODEX_HOME`, `HOME`, `TMPDIR`, and `XDG_*`, and create work
+roots under a `.git`-free temporary base so host `/tmp` pollution cannot change
+project-root discovery; they run without external network access. Profiles are
+generated from a minimal manifest unless `CODEX_MOCK_PROFILE` explicitly points
+to an existing profile (missing or malformed explicit profiles fail fast).
 
 `scripts/codex-official-parity.js` is a differential mock-gateway check: it
-runs the official Codex 0.179.0 CLI and the DSH Codex Replica against the same
-scripted Responses fixture in the same workspace/HOME/`CODEX_HOME`, then
-compares the captured request bodies and functional HTTP headers field by
-field. Only nondeterministic IDs, timestamps, and timing fields (Chunk ID /
-Wall time) are canonicalized; all model-visible instructions, tools, context
-blocks, history, metadata, outputs, and Codex functional headers are compared
-verbatim. Header IDs are normalized through the same placeholder table as
-`client_metadata` and cross-checked against it. Transport framing
-(`host`/`content-length`) is verified for consistency, while the known DSH
-fetch-layer extras (`accept-language`, `connection`, `sec-fetch-mode`) are
-explicitly exempted. Set `CODEX_OFFICIAL_BIN` to an official binary, or provide
-the pinned `codex-0.179.0-linux-x64.tgz` tarball; baseline single-turn and
-scripted `exec_command`/`apply_patch`/`tool_search` + RLite Code Mode scenarios
-are covered. `--scenario review` covers `gpt-5.5` and `gpt-6.3-astra`
-`codex exec review --uncommitted` vs `/codex-review` in a dirty git workspace;
-`--scenario compaction-auto` drives official `exec` + `exec resume --last`
-pre-turn auto compaction (fixture usage + `model_auto_compact_token_limit`)
-against the DSH two-turn pressure-compaction path with a small
-`compaction-basic` threshold; `--scenario compaction-manual` drives official
-app-server `thread/compact/start` against DSH `/compact`. Compaction scenarios
+runs the official Codex 0.179.0 CLI (with `features.plugins=false`, so no plugin
+network sync) and the DSH Codex Replica against the same scripted Responses
+fixture in the same isolated workspace/HOME/`CODEX_HOME`, then compares the
+captured request bodies and functional HTTP headers field by field. Header IDs
+are normalized through the same placeholder table as `client_metadata` and
+cross-checked against it. Transport framing (`host`/`content-length`) is
+verified for consistency, while the known DSH fetch-layer extras
+(`accept-language`, `connection`, `sec-fetch-mode`) are explicitly exempted.
+Strict JSON object key order and raw `x-codex-turn-metadata` serialization are
+checked by default (`client_metadata` map order excepted; disable with
+`--no-strict-key-order`). Only opaque generated item IDs, session/thread/turn/
+window IDs (shape/derived-window validated and correlated across requests),
+numeric `turn_started_at_unix_ms` timestamps, runtime tool-output `Chunk ID`/
+`Wall time`/`Process running with session ID`/`<command_sessions>` session-ID
+tokens, and multi-agent opaque JSON fields are canonicalized; omitted counts,
+cell IDs, and all other strings/structures are compared verbatim. The warm
+follow-up and auto-compaction scenarios explicitly map official `cold_resume`
+to DSH warm `new`; the separate `cold-resume` scenario resumes DSH in a new
+process and requires `cold_resume` on both sides. The parity preset disables
+DSH-extra skill providers (`includeDshSkills: false`) for a clean official
+comparison; DSH skill integration is covered by `test:mock`. `CODEX_OFFICIAL_BIN`
+must point to a Codex 0.179.0 binary (version-checked); alternatively
+`CODEX_OFFICIAL_ARCHIVE` or `~/codex-docker/downloads/codex-0.179.0-linux-x64.tgz`
+is extracted and verified. Scenarios cover gpt-5.5/gpt-6.3-astra baselines,
+classic/RLite tool chains, review, follow-up and cold-resume turns, error paths,
+view_image/user images, custom/repo/system skills plus skills discovery and
+ancestor roots, Code Mode yield/notify, classic `list_agent_models`,
+multi-agent flows, auto/manual compaction, and a deterministic multi-query
+`tool_search` chain. The exec-environment scenarios (`tty`, `tty-env`,
+`tty-parallel`) cover unified-exec PTY sessions, environment probes, and
+parallel sessions, including dynamic numeric session-ID/placeholder
+normalization and `{{match.N}}` fixture matching. Review and skills-ancestor
+scenarios exercise git workspace metadata; compaction scenarios intentionally
 use a non-git workspace because official compaction `workspaces` metadata is
-published asynchronously and may be absent, hash-only, or complete; the
-official resumed-process `history_initialization: "cold_resume"` value is
-normalized against the warm DSH follow-up and called out in PASS output.
-Official CLI invocations pass `-c features.plugins=false` so the background
-curated-plugin sync stays offline.
+published asynchronously and can be absent, hash-only, or complete.
+`--dump <prefix>` writes
+`<prefix>.<model>.<side>.<n>.json` (and `.headers.json`) so multi-model runs do
+not overwrite each other.

@@ -3,24 +3,16 @@
 // the Codex preset and the deterministic local Responses gateway.
 
 import { rmSync } from 'node:fs'
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { homedir, tmpdir } from 'node:os'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { startMockGateway } from './mock-responses-gateway.js'
+import { createIsolatedWorkRoot, prepareProfileDirectory, verifyProfileResolution } from './harness-utils.js'
 import { loadGpt6Assets } from '../src/model-profiles.js'
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
-const sourceProfile = resolve(process.env.CODEX_MOCK_PROFILE || join(homedir(), '.dsh', 'profiles', 'codesdk'))
 const sdkDrive = join(root, 'scripts', 'sdk-drive.js')
-const REQUIRED_BUNDLES = [
-  '@deepseek-ai/dsh-base',
-  '@deepseek-ai/dsh-sdk-app',
-  '@deepseek-ai/dsh-sdk-preset',
-  '@local/dsh-codex-replica',
-]
 
 function fail(message) {
   throw new Error(message)
@@ -34,104 +26,9 @@ function outputText(value) {
   return String(value ?? '')
 }
 
-async function pathExists(path) {
-  try {
-    await stat(path)
-    return true
-  } catch (error) {
-    if (error?.code === 'ENOENT') return false
-    throw error
-  }
-}
-
 async function prepareProfile(profileDir) {
-  const sourceExists = await pathExists(sourceProfile)
-  let sourceManifest
-  if (sourceExists) {
-    await mkdir(dirname(profileDir), { recursive: true })
-    await cp(sourceProfile, profileDir, {
-      recursive: true,
-      filter: (src) => {
-        const rel = relative(sourceProfile, src)
-        if (rel === '') return true
-        const first = rel.split(sep)[0]
-        return first !== 'node_modules' && first !== '.plugin-manager' && rel !== 'pnpm-lock.yaml'
-      },
-    })
-    const manifestPath = join(profileDir, 'package.json')
-    if (await pathExists(manifestPath)) {
-      let parsed
-      try {
-        parsed = JSON.parse(await readFile(manifestPath, 'utf8'))
-      } catch (error) {
-        fail(`invalid source profile package.json: ${error?.message ?? error}`)
-      }
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        fail('invalid source profile package.json: expected an object')
-      }
-      sourceManifest = parsed
-    }
-  } else {
-    await mkdir(profileDir, { recursive: true })
-  }
-  const existingBundles = Array.isArray(sourceManifest?.dsh?.profile?.bundles)
-    ? sourceManifest.dsh.profile.bundles
-    : []
-  const dependencies = sourceManifest?.dependencies && typeof sourceManifest.dependencies === 'object' && !Array.isArray(sourceManifest.dependencies)
-    ? sourceManifest.dependencies
-    : {}
-  const manifest = {
-    ...(sourceManifest ?? {}),
-    name: typeof sourceManifest?.name === 'string' && sourceManifest.name.length > 0 ? sourceManifest.name : 'dsh-profile-codesdk',
-    private: true,
-    dependencies: {
-      ...dependencies,
-      '@local/dsh-codex-replica': `link:${root}`,
-    },
-    dsh: {
-      ...(sourceManifest?.dsh && typeof sourceManifest.dsh === 'object' ? sourceManifest.dsh : {}),
-      profile: {
-        ...(sourceManifest?.dsh?.profile && typeof sourceManifest.dsh.profile === 'object' ? sourceManifest.dsh.profile : {}),
-        bundles: [...new Set([...existingBundles, ...REQUIRED_BUNDLES])],
-      },
-    },
-  }
-  await writeFile(join(profileDir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-  if (!(await pathExists(join(profileDir, 'pnpm-workspace.yaml')))) {
-    await writeFile(join(profileDir, 'pnpm-workspace.yaml'), 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n')
-  }
-  const modulesDir = join(profileDir, 'node_modules')
-  const linkPath = join(modulesDir, '@local', 'dsh-codex-replica')
-  await mkdir(dirname(linkPath), { recursive: true })
-  await rm(linkPath, { recursive: true, force: true })
-  await symlink(root, linkPath, 'dir')
-  await writeFile(join(profileDir, 'cordis.patch.yml'), '# replaced after gateway starts\n')
-
-  // Verify the temporary profile actually resolves the current checkout,
-  // never a stale link in the source profile or another clone.
-  const repoReal = await realpath(root)
-  const resolvedLink = await realpath(linkPath)
-  if (resolvedLink !== repoReal) fail(`temporary profile resolves @local/dsh-codex-replica to ${resolvedLink}, expected ${repoReal}`)
-  const requireFromProfile = createRequire(join(profileDir, 'package.json'))
-  let providerEntry
-  try {
-    providerEntry = requireFromProfile.resolve('@local/dsh-codex-replica/provider')
-  } catch (error) {
-    fail(`temporary profile cannot resolve @local/dsh-codex-replica/provider: ${error?.message ?? error}`)
-  }
-  const providerReal = await realpath(providerEntry)
-  if (providerReal !== join(repoReal, 'src', 'provider-entry.js')) {
-    fail(`temporary profile resolves provider entry to ${providerReal}, expected ${join(repoReal, 'src', 'provider-entry.js')}`)
-  }
-  let manifestResolved
-  try {
-    manifestResolved = requireFromProfile.resolve('@local/dsh-codex-replica/package.json')
-  } catch (error) {
-    fail(`temporary profile cannot resolve @local/dsh-codex-replica/package.json: ${error?.message ?? error}`)
-  }
-  if (await realpath(manifestResolved) !== join(repoReal, 'package.json')) {
-    fail('temporary profile manifest does not resolve to the current checkout')
-  }
+  await prepareProfileDirectory({ profileDir, root })
+  await verifyProfileResolution({ profileDir, root })
 }
 
 const SAFE_ENV_KEYS = [
@@ -227,7 +124,7 @@ function runSdkDrive(args, { cwd, env, timeoutMs, onSpawn }) {
 }
 
 async function run() {
-  const workRoot = await mkdtemp(join(tmpdir(), 'codex-mock-rlite-'))
+  const workRoot = await createIsolatedWorkRoot('codex-mock-rlite-')
   let gateway
   let activeChild
   let handleSigint

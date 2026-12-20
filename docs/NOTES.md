@@ -18,27 +18,32 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 358 tests passing at the time of this note.
-- `npm run test:mock` — deterministic local mock-gateway E2E for both profiles plus DSH integration: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests), gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests), and `codex-mock-e2e-dsh.js` with a real stdio MCP server + project `.dsh/skills` fixture (classic deferred `tool_search` → MCP namespace call → `skills.read`, RLite nested MCP call + skills catalog/`skills.list`, 4 + 2 requests).
+- `npm test` — unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm run test:mock` — deterministic local mock-gateway E2E for both profiles plus DSH integration: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests), gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests), and `codex-mock-e2e-dsh.js` with a real stdio MCP server + project `.dsh/skills` fixture (classic deferred `tool_search` → MCP namespace call → `skills.read`, RLite nested MCP call + skills catalog/`skills.list`, 4 + 2 requests). Work roots use a `.git`-free temp base with isolated `TMPDIR`/`XDG_*`; profiles are minimal unless `CODEX_MOCK_PROFILE` explicitly supplies one.
 - `npm run test:parity` — differential mock-gateway verification against the
-  official Codex 0.179.0 CLI (`scripts/codex-official-parity.js`): baseline
-  gpt-5.5 + gpt-6.3-astra requests and scripted classic/RLite tool chains
-  match in both body and functional HTTP headers after canonicalizing only
-  nondeterministic IDs, timestamps, and runtime Chunk ID/Wall time / session/cell
-  ID values (transport-layer host/content-length framing is consistency-checked
-  and accept-language/connection/sec-fetch-mode are explicitly exempted);
-  scenarios now cover baselines,
-  tool chains, review (`codex exec review --uncommitted` vs `/codex-review` on
-  gpt-5.5 and gpt-6.3-astra in a dirty git workspace), follow-up turns, error
-  paths, view_image, skills roots, Code Mode yield/notify, pre-turn automatic
-  compaction (`exec` + `exec resume --last` vs two-turn DSH pressure
-  compaction), and manual compaction (official app-server
-  `thread/compact/start` vs DSH `/compact`). Compaction scenarios use a
-  non-git workspace because official compaction `workspaces` metadata is
-  filled asynchronously and is not deterministic; `history_initialization`
-  cold_resume vs warm DSH follow-up is normalized and reported in PASS output.
-  Official CLI invocations disable `features.plugins` so curated-plugin sync
-  cannot access the network.
+  official Codex 0.179.0 CLI (`scripts/codex-official-parity.js`) with
+  `features.plugins=false` (offline) and process-group cleanup. It compares
+  parsed body values, functional HTTP headers (transport framing verified,
+  DSH fetch-layer extras exempted), and strict JSON key-order/raw
+  `x-codex-turn-metadata` serialization (`client_metadata` map order excepted;
+  disable with `--no-strict-key-order`). Generated item IDs, session/thread/
+  turn/window IDs (shape/derived-window validated and correlated across
+  requests), numeric `turn_started_at_unix_ms`, runtime tool-output Chunk
+  ID/Wall time/`Process running with session ID`/`<command_sessions>`
+  session-ID tokens, and multi-agent opaque JSON fields are canonicalized;
+  omitted counts, cell IDs, and everything else are compared verbatim. The
+  warm follow-up and auto-compaction scenarios explicitly map official
+  `cold_resume` to DSH warm `new`; the separate cold-resume scenario resumes
+  DSH in a new process and requires `cold_resume` on both sides. Scenarios cover
+  baselines, classic/RLite tool chains, review, follow-up/cold-resume turns,
+  error paths, view_image/user images, skills roots/discovery/ancestors, Code
+  Mode yield/notify, classic `list_agent_models`, multi-agent flows,
+  auto/manual compaction, a deterministic multi-query `tool_search` chain, and
+  exec-environment PTY scenarios (`tty`, `tty-env`, `tty-parallel`; dynamic
+  session IDs and `{{match.N}}` fixture matching). `--dump` names include the
+  model so multi-model runs do not overwrite each
+  other. The official binary must be Codex 0.179.0 (verified via `--version`);
+  profiles are hermetic by default.
 - `scripts/codex-official-parity.js` also preserves original view_image bytes
   and Code Mode notify outputs via `DSH_HOME/cache` sidecars for replay.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline

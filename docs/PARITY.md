@@ -817,40 +817,58 @@ provider.
    explicit wait/terminate/dispose model).
 7. **Differential mock-gateway verification**: `scripts/codex-official-parity.js`
    runs the official Codex 0.179.0 CLI and the Codex Replica against identical
-   deterministic Responses fixtures in the same workspace/HOME/`CODEX_HOME`
-   (including the official-installed system skills and shared `installation_id`),
-   then compares full request bodies and functional HTTP headers. Only
-   nondeterministic IDs, timestamps, and runtime `Chunk ID`/`Wall time` values
-   are canonicalized; all remaining strings, structure, and functional headers
-   are compared verbatim. Header IDs are canonicalized with the same placeholder
-   table as `client_metadata` and validated against it; transport framing
-   (`host`/`content-length`) is consistency-checked, and the known DSH
-   fetch-layer extras (`accept-language`, `connection`, `sec-fetch-mode`) are
-   exempted. Covered scenarios include
-   gpt-5.5 and gpt-6.3-astra baselines and scripted classic/RLite tool chains
+   deterministic Responses fixtures in the same isolated workspace/HOME/
+   `CODEX_HOME` (including the official-installed system skills and shared
+   `installation_id`; work roots are created under a `.git`-free temp base with
+   isolated `TMPDIR`/`XDG_*`). The official CLI is invoked with
+   `features.plugins=false` so plugin sync cannot access the network, and child
+   processes run in their own process group with finally/timeout/SIGINT/SIGTERM
+   cleanup. Parity compares parsed request-body values, functional HTTP headers,
+   and strict JSON key-order/raw `x-codex-turn-metadata` serialization by default
+   (`client_metadata` map order is exempt because official Codex serializes it
+   from a Rust HashMap; disable strict key order with `--no-strict-key-order`).
+   Header IDs use the same placeholder table as `client_metadata` and are
+   validated against it; transport framing (`host`/`content-length`) is
+   consistency-checked while the known DSH fetch-layer extras
+   (`accept-language`, `connection`, `sec-fetch-mode`) are exempted. Only opaque
+   generated item IDs, session/thread/turn/window IDs (shape- and
+   derived-window-validated, with placeholders correlated across requests),
+   numeric `turn_started_at_unix_ms` timestamps, runtime tool-output `Chunk ID`/
+   `Wall time`/`Process running with session ID`/`<command_sessions>` session-ID
+   tokens, and multi-agent opaque JSON fields are canonicalized; omitted counts,
+   cell IDs, and all other strings/structures are compared verbatim. Multi-agent
+   scenarios retain prefix-only opaque item-ID normalization for concurrent
+   child/notification requests. The warm follow-up and auto-compaction scenarios
+   explicitly assert official `history_initialization: "cold_resume"` and map it
+   to DSH warm `"new"`; the separate `cold-resume` scenario resumes DSH in a new
+   process and requires `"cold_resume"` on both sides. Covered scenarios include
+   gpt-5.5 and gpt-6.3-astra baselines, scripted classic/RLite tool chains
    (`exec_command`, reasoning replay, custom `apply_patch`, native
    `tool_search`, RLite `exec` nested tools, `list_agent_models`, `sleep`,
-   user follow-up turns, error paths, view_image, custom/repo/system skills,
-   Code Mode yield_control cells, and `notify`). Additional scenarios:
-   `--scenario review` runs `codex exec review --uncommitted` vs DSH
-   `/codex-review` for both gpt-5.5 and gpt-6.3-astra against a dirty git
-   workspace and review fixture (canonicalizing parent thread/turn IDs and their
-   headers); `--scenario compaction-auto` drives official `exec` + `exec
-   resume --last` pre-turn auto compaction using fixture `usage` and
-   `model_auto_compact_token_limit` against DSH's two-turn automatic pressure
-   compaction with a small `compaction-basic` threshold; `--scenario
-   compaction-manual` drives official app-server `thread/compact/start`
-   against DSH `/compact`. Compaction scenarios intentionally use a non-git
-   workspace because official `workspaces` metadata on compaction requests is
-   published asynchronously and can be absent, hash-only, or complete.
-   `npm run test:parity` runs the full matrix; only opaque IDs (including
-   review parent IDs), timestamps, runtime timing/session/cell IDs are
-   canonicalized, plus the resumed-process `history_initialization` note
-   (`cold_resume` vs warm DSH follow-up) for the follow-up and compaction-auto
-   scenarios. Official CLI invocations pass `-c features.plugins=false` so the
-   background curated-plugin sync stays offline.
-   The official binary is located via `CODEX_OFFICIAL_BIN` or the pinned
-   `codex-0.179.0-linux-x64.tgz` archive.
+   user follow-up turns, cold resume, error paths, view_image/user images,
+   custom/repo/system skills, skills discovery/ancestor roots, Code Mode
+   yield_control cells, `notify`, multi-agent lifecycle/notification flows,
+   `--scenario review` (`codex exec review --uncommitted` vs `/codex-review`
+   for both models in a dirty git workspace, canonicalizing parent thread/turn
+   IDs and headers), `--scenario compaction-auto` (official `exec` + `exec
+   resume --last` pre-turn auto compaction vs DSH two-turn pressure
+   compaction), `--scenario compaction-manual` (official app-server
+   `thread/compact/start` vs DSH `/compact`), and a deterministic multi-query
+   `tool_search` chain), plus the exec-environment scenarios (`tty`,
+   `tty-env`, `tty-parallel`) covering unified-exec PTY sessions, env probes,
+   and parallel sessions with dynamic session-ID/CODEX env placeholder
+   normalization and `{{match.N}}` fixture matching. Compaction scenarios intentionally use a non-git
+   workspace because official compaction `workspaces` metadata is published
+   asynchronously and can be absent, hash-only, or complete; review and
+   skills-ancestor scenarios exercise git workspace metadata. `npm run
+   test:parity` runs the full matrix. The parity preset sets
+   `includeDshSkills: false` for a clean official comparison; DSH skill
+   integration is exercised by `test:mock`. `--dump <prefix>` writes
+   `<prefix>.<model>.<side>.<n>.json` (and `.headers.json`) so multi-model runs
+   do not overwrite each other. The official binary is located via
+   `CODEX_OFFICIAL_BIN` (version-checked for Codex 0.179.0),
+   `CODEX_OFFICIAL_ARCHIVE`, or `~/codex-docker/downloads/codex-0.179.0-linux-x64.tgz`;
+   extraction and version failures are reported explicitly.
 8. **Golden reference**: the captures live in `docs/evidence/`
    (`docs/evidence/README.md` records source class, request counts and sha256
    for all 16 files). `scripts/diff-requests.py` defaults to the repo-local

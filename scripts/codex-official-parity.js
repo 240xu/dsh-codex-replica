@@ -10,59 +10,124 @@
 // connection, sec-fetch-mode) are explicitly exempted.
 
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { chmod, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { startMockGateway } from './mock-responses-gateway.js'
+import { createIsolatedWorkRoot, prepareProfileDirectory, verifyProfileResolution } from './harness-utils.js'
+import {
+  canonicalize,
+  canonicalizeTurnMetadata,
+  createCanonicalState,
+  diffValues,
+  placeholderFor,
+} from './parity-canonicalize.js'
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
-const sourceProfile = resolve(process.env.CODEX_MOCK_PROFILE || join(homedir(), '.dsh', 'profiles', 'codesdk'))
 const sdkDrive = join(root, 'scripts', 'sdk-drive.js')
-const REQUIRED_BUNDLES = [
-  '@deepseek-ai/dsh-base',
-  '@deepseek-ai/dsh-sdk-app',
-  '@deepseek-ai/dsh-sdk-preset',
-  '@local/dsh-codex-replica',
-]
 const SAFE_ENV_KEYS = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SHELL', 'TERM', 'USER', 'LOGNAME', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR']
+const IS_WINDOWS = process.platform === 'win32'
+let archiveTargetCounter = 0
 
 function fail(message) {
   throw new Error(message)
 }
 
-async function pathExists(path) {
+function verifyOfficialBinary(binaryPath, label) {
+  if (!existsSync(binaryPath)) throw new Error(`${label}: file not found: ${binaryPath}`)
   try {
-    await stat(path)
-    return true
+    const info = statSync(binaryPath)
+    if (!info.isFile()) throw new Error('not a regular file')
+    accessSync(binaryPath, fsConstants.X_OK)
   } catch (error) {
-    if (error?.code === 'ENOENT') return false
-    throw error
+    throw new Error(`${label}: not an executable file: ${binaryPath} (${error?.message ?? error})`)
   }
+  let versionOutput
+  try {
+    versionOutput = execFileSync(binaryPath, ['--version'], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  } catch (error) {
+    const detail = error?.stderr ? Buffer.from(error.stderr).toString('utf8').trim() : error?.message ?? String(error)
+    throw new Error(`${label}: failed to run ${binaryPath} --version: ${detail}`)
+  }
+  if (!/\b0\.179\.0\b/.test(versionOutput)) {
+    throw new Error(`${label}: expected Codex 0.179.0, got ${JSON.stringify(versionOutput)} (${binaryPath})`)
+  }
+  return binaryPath
+}
+
+function extractOfficialArchive(archive, workRoot, label) {
+  if (!existsSync(archive)) throw new Error(`${label}: archive not found: ${archive}`)
+  const target = join(workRoot, 'official', String(archiveTargetCounter++))
+  mkdirSync(target, { recursive: true })
+  try {
+    execFileSync('tar', ['-xzf', archive, '-C', target, '--strip-components=1'], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 120000 })
+  } catch (error) {
+    const detail = error?.stderr ? Buffer.from(error.stderr).toString('utf8').trim() : error?.message ?? String(error)
+    throw new Error(`${label}: extraction failed for ${archive}: ${detail}`)
+  }
+  return verifyOfficialBinary(join(target, 'vendor', 'x86_64-unknown-linux-musl', 'bin', 'codex'), label)
 }
 
 function resolveOfficialBinary(workRoot) {
-  if (process.env.CODEX_OFFICIAL_BIN) return process.env.CODEX_OFFICIAL_BIN
-  const candidates = [
-    join(homedir(), 'codex-docker', 'downloads', 'codex-0.179.0-linux-x64.tgz'),
-    '/home/dsh/codex-docker/downloads/codex-0.179.0-linux-x64.tgz',
-  ]
-  for (const archive of candidates) {
-    try {
-      const target = join(workRoot, 'official')
-      mkdirSync(target, { recursive: true })
-      execFileSync('tar', ['-xzf', archive, '-C', target, '--strip-components=1'], { stdio: 'ignore' })
-      return join(target, 'vendor', 'x86_64-unknown-linux-musl', 'bin', 'codex')
-    } catch {
-      // Try the next candidate.
-    }
+  if (process.env.CODEX_OFFICIAL_BIN) {
+    const explicit = resolve(process.env.CODEX_OFFICIAL_BIN)
+    try { return verifyOfficialBinary(explicit, 'CODEX_OFFICIAL_BIN') } catch (error) { fail(error?.message ?? String(error)) }
   }
-  const fixed = '/tmp/codex-official-0179/package/vendor/x86_64-unknown-linux-musl/bin/codex'
-  if (existsSync(fixed)) return fixed
-  fail('official Codex 0.179.0 binary not found; set CODEX_OFFICIAL_BIN or provide /home/dsh/codex-docker/downloads/codex-0.179.0-linux-x64.tgz')
+  if (process.env.CODEX_OFFICIAL_ARCHIVE) {
+    const explicitArchive = resolve(process.env.CODEX_OFFICIAL_ARCHIVE)
+    try { return extractOfficialArchive(explicitArchive, workRoot, 'CODEX_OFFICIAL_ARCHIVE') } catch (error) { fail(error?.message ?? String(error)) }
+  }
+  const archives = [join(homedir(), 'codex-docker', 'downloads', 'codex-0.179.0-linux-x64.tgz')]
+  const errors = []
+  for (const archive of archives) {
+    try { return extractOfficialArchive(archive, workRoot, 'official archive') } catch (error) { errors.push(error?.message ?? String(error)) }
+  }
+  fail(`official Codex 0.179.0 binary not found or unusable:\n${errors.map((entry) => `- ${entry}`).join('\n')}\nSet CODEX_OFFICIAL_BIN to a Codex 0.179.0 binary, set CODEX_OFFICIAL_ARCHIVE to the pinned tarball, or place codex-0.179.0-linux-x64.tgz under ~/codex-docker/downloads/.`)
+}
+
+function killProcessTree(child, signal) {
+  if (!child) return false
+  if (!IS_WINDOWS && typeof child.pid === 'number') {
+    try { process.kill(-child.pid, signal); return true } catch (error) { if (error?.code !== 'ESRCH') { /* fallback */ } }
+  }
+  try { child.kill(signal); return true } catch { return false }
+}
+
+function reapProcessGroup(child) {
+  if (IS_WINDOWS || !child || typeof child.pid !== 'number') return
+  try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ }
+}
+
+function waitForChildClose(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+  return new Promise((resolvePromise) => {
+    let settled = false
+    let timer
+    const finish = () => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      child.removeListener('close', finish)
+      resolvePromise()
+    }
+    timer = setTimeout(finish, timeoutMs)
+    child.once('close', finish)
+  })
+}
+
+async function terminateProcessTree(child, graceMs = 500) {
+  if (!child || typeof child.pid !== 'number' || child.exitCode !== null || child.signalCode !== null) {
+    reapProcessGroup(child)
+    return
+  }
+  killProcessTree(child, 'SIGTERM')
+  await waitForChildClose(child, graceMs)
+  if (child.exitCode === null && child.signalCode === null) killProcessTree(child, 'SIGKILL')
+  reapProcessGroup(child)
 }
 
 function parseArgs(argv) {
@@ -83,7 +148,7 @@ function parseArgs(argv) {
   return out
 }
 
-function buildBaseEnv({ home, codexHome, dshHome, modal }) {
+function buildBaseEnv({ home, codexHome, dshHome, modal, tmpDir }) {
   const env = {}
   for (const key of SAFE_ENV_KEYS) {
     if (typeof process.env[key] === 'string') env[key] = process.env[key]
@@ -91,6 +156,10 @@ function buildBaseEnv({ home, codexHome, dshHome, modal }) {
   env.HOME = home
   env.CODEX_HOME = codexHome
   env.DSH_HOME = dshHome
+  env.TMPDIR = tmpDir
+  env.XDG_CONFIG_HOME = join(home, '.config')
+  env.XDG_CACHE_HOME = join(home, '.cache')
+  env.XDG_DATA_HOME = join(home, '.local', 'share')
   env.TZ = 'Asia/Shanghai'
   env.SHELL = '/bin/bash'
   // Pin unified-exec env defaults that are otherwise restored from the host
@@ -106,12 +175,40 @@ function buildBaseEnv({ home, codexHome, dshHome, modal }) {
   env.NO_PROXY = '127.0.0.1,localhost,::1'
   env.no_proxy = env.NO_PROXY
   env.MOCK_API_KEY = 'mock-key'
+  env.GIT_ALLOW_PROTOCOL = 'file'
+  env.GIT_TERMINAL_PROMPT = '0'
   if (modal) env.DSH_PERMISSION_MODE = modal
   return env
 }
 
+const activeResources = { child: undefined, gateway: undefined, workRoot: undefined, keep: false }
+let signalExitScheduled = false
+
+function handleTerminationSignal(signal) {
+  if (signalExitScheduled) return
+  signalExitScheduled = true
+  killProcessTree(activeResources.child, 'SIGTERM')
+  try { activeResources.gateway?.close?.() } catch { /* best effort */ }
+  setTimeout(() => {
+    killProcessTree(activeResources.child, 'SIGKILL')
+    reapProcessGroup(activeResources.child)
+    if (activeResources.workRoot !== undefined && !activeResources.keep) {
+      try { rmSync(activeResources.workRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+    process.exit(signal === 'SIGINT' ? 130 : 143)
+  }, 500)
+}
+process.once('SIGINT', () => handleTerminationSignal('SIGINT'))
+process.once('SIGTERM', () => handleTerminationSignal('SIGTERM'))
+
 function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
-  const child = spawn(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(command, args, {
+    cwd,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: !IS_WINDOWS,
+  })
+  activeResources.child = child
   onSpawn?.(child)
   child.stdout.setEncoding('utf8')
   child.stderr.setEncoding('utf8')
@@ -137,66 +234,27 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
     }
     const watchdog = setTimeout(() => {
       timedOut = true
-      try { child.kill('SIGTERM') } catch { /* ignore */ }
-      killTimer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* ignore */ } }, 1000)
+      killProcessTree(child, 'SIGTERM')
+      killTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL')
+        reapProcessGroup(child)
+      }, 1000)
       giveUpTimer = setTimeout(() => {
         settle(rejectPromise, new Error(`command timed out after ${timeoutMs}ms\n${stdout}\n${stderr}`))
       }, 3000)
     }, timeoutMs)
-    child.once('error', (error) => settle(rejectPromise, new Error(`failed to spawn ${command}: ${error.message}`)))
+    child.once('error', (error) => {
+      if (activeResources.child === child) activeResources.child = undefined
+      settle(rejectPromise, new Error(`failed to spawn ${command}: ${error.message}`))
+    })
     child.once('close', (code, signal) => {
+      reapProcessGroup(child)
+      if (activeResources.child === child) activeResources.child = undefined
       if (timedOut) settle(rejectPromise, new Error(`command timed out after ${timeoutMs}ms (code=${code}, signal=${signal})\n${stdout}\n${stderr}`))
       else if (code !== 0) settle(rejectPromise, new Error(`command exited ${code}${signal ? ` (signal ${signal})` : ''}\n${stdout}\n${stderr}`))
       else settle(resolvePromise, { stdout, stderr })
     })
   })
-}
-
-async function prepareProfile(profileDir) {
-  const sourceExists = await pathExists(sourceProfile)
-  let sourceManifest
-  if (sourceExists) {
-    await mkdir(dirname(profileDir), { recursive: true })
-    await cp(sourceProfile, profileDir, {
-      recursive: true,
-      filter: (src) => {
-        const rel = relative(sourceProfile, src)
-        if (rel === '') return true
-        const first = rel.split(sep)[0]
-        return first !== 'node_modules' && first !== '.plugin-manager' && rel !== 'pnpm-lock.yaml'
-      },
-    })
-    const manifestPath = join(profileDir, 'package.json')
-    if (await pathExists(manifestPath)) {
-      try { sourceManifest = JSON.parse(await readFile(manifestPath, 'utf8')) } catch { /* ignore */ }
-    }
-  } else {
-    await mkdir(profileDir, { recursive: true })
-  }
-  const existingBundles = Array.isArray(sourceManifest?.dsh?.profile?.bundles) ? sourceManifest.dsh.profile.bundles : []
-  const dependencies = sourceManifest?.dependencies && typeof sourceManifest.dependencies === 'object' ? sourceManifest.dependencies : {}
-  const manifest = {
-    ...(sourceManifest ?? {}),
-    name: 'dsh-profile-codesdk',
-    private: true,
-    dependencies: { ...dependencies, '@local/dsh-codex-replica': `link:${root}` },
-    dsh: {
-      ...(sourceManifest?.dsh && typeof sourceManifest.dsh === 'object' ? sourceManifest.dsh : {}),
-      profile: {
-        ...(sourceManifest?.dsh?.profile && typeof sourceManifest.dsh.profile === 'object' ? sourceManifest.dsh.profile : {}),
-        bundles: [...new Set([...existingBundles, ...REQUIRED_BUNDLES])],
-      },
-    },
-  }
-  await writeFile(join(profileDir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-  if (!(await pathExists(join(profileDir, 'pnpm-workspace.yaml')))) {
-    await writeFile(join(profileDir, 'pnpm-workspace.yaml'), 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n')
-  }
-  const modulesDir = join(profileDir, 'node_modules')
-  const linkPath = join(modulesDir, '@local', 'dsh-codex-replica')
-  await mkdir(dirname(linkPath), { recursive: true })
-  await rm(linkPath, { recursive: true, force: true })
-  await symlink(root, linkPath, 'dir')
 }
 
 function presetOverrideYaml(compactionConfig) {
@@ -705,6 +763,21 @@ function rliteYieldScenario() {
   }
 }
 
+function toolSearchScenario() {
+  const queries = ['spawn_agent', 'goal budget token', 'user question ask', 'message', 'web search']
+  const responses = queries.map((query, index) => ({
+    output: [{ id: `tsc_q_${index}`, type: 'tool_search_call', status: 'completed', call_id: `call_q_${index}`, execution: 'client', arguments: { query } }],
+  }))
+  responses.push(okResponse('SEARCH-DONE'))
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Search the deferred tools and report.',
+    fixture: { maxRequests: 20, responses },
+  }
+}
+
 function followupScenario() {
   return {
     model: 'gpt-5.5',
@@ -725,6 +798,13 @@ function followupScenario() {
         ] },
       ],
     },
+  }
+}
+
+function coldResumeScenario() {
+  return {
+    ...followupScenario(),
+    coldResume: true,
   }
 }
 
@@ -903,6 +983,7 @@ function ttyScenario() {
   })
   return {
     model: 'gpt-5.5',
+    opaqueItemIds: true,
     effort: 'medium',
     sandbox: 'workspace-write',
     prompt: 'Run tty test.',
@@ -1078,6 +1159,7 @@ function compactionAutoScenario() {
   return {
     name: 'compaction-auto',
     model: 'gpt-5.5',
+    opaqueItemIds: true,
     effort: 'medium',
     sandbox: 'read-only',
     prompt: 'Reply with a long sentence.',
@@ -1101,6 +1183,7 @@ function compactionManualScenario() {
   return {
     name: 'compaction-manual',
     model: 'gpt-5.5',
+    opaqueItemIds: true,
     effort: 'medium',
     sandbox: 'read-only',
     prompt: 'Reply with a long sentence.',
@@ -1119,11 +1202,6 @@ function compactionManualScenario() {
   }
 }
 
-function placeholderFor(value, placeholders) {
-  if (!placeholders.has(value)) placeholders.set(value, `<id:${placeholders.size + 1}>`)
-  return placeholders.get(value)
-}
-
 const HEADER_TRANSPORT_EXEMPT = new Set(['accept-language', 'connection', 'sec-fetch-mode'])
 const HEADER_FRAMING = new Set(['host', 'content-length'])
 const HEADER_ID_FIELDS = new Set([
@@ -1133,231 +1211,6 @@ const HEADER_ID_FIELDS = new Set([
   'x-codex-window-id',
   'x-codex-parent-thread-id',
 ])
-
-function canonicalizeTurnMetadata(meta, placeholders, options = {}) {
-  for (const key of ['session_id', 'thread_id', 'turn_id', 'window_id', 'context_window_id', 'root_turn_id', 'parent_thread_id', 'parent_turn_id']) {
-    if (typeof meta[key] === 'string') meta[key] = placeholderFor(meta[key], placeholders)
-  }
-  if (meta.turn_started_at_unix_ms !== undefined) meta.turn_started_at_unix_ms = '<ms>'
-  if (options.normalizeColdResume === true && meta.history_initialization === 'cold_resume') {
-    meta.history_initialization = 'new'
-  }
-  return meta
-}
-
-const MULTI_AGENT_TOOL_NAMES = new Set([
-  'spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent',
-  'send_message', 'followup_task', 'interrupt_agent', 'list_agents',
-])
-
-function normalizeMultiAgentJson(value, state, options = {}) {
-  const placeholders = state.placeholders
-  if (Array.isArray(value)) return value.map((entry) => normalizeMultiAgentJson(entry, state, options))
-  if (value === null || typeof value !== 'object') return value
-  const out = {}
-  for (const [key, entry] of Object.entries(value)) {
-    if (key === 'agent_id' && typeof entry === 'string') {
-      out[key] = placeholderFor(entry, placeholders)
-      continue
-    }
-    if (key === 'agent_path' && typeof entry === 'string') {
-      out[key] = placeholderFor(entry, placeholders)
-      continue
-    }
-    if (key === 'nickname' && typeof entry === 'string') {
-      out[key] = '<nickname>'
-      continue
-    }
-    if (key === 'submission_id' && typeof entry === 'string') {
-      out[key] = '<submission_id>'
-      continue
-    }
-    if (key === 'targets' && Array.isArray(entry)) {
-      out[key] = entry.map((target) => typeof target === 'string' ? placeholderFor(target, placeholders) : target)
-      continue
-    }
-    if (options.agentTargets === true && (key === 'target' || key === 'id') && typeof entry === 'string') {
-      out[key] = placeholderFor(entry, placeholders)
-      continue
-    }
-    if (key === 'status' && entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
-      const status = {}
-      for (const [id, statusValue] of Object.entries(entry)) {
-        status[placeholderFor(id, placeholders)] = normalizeMultiAgentJson(statusValue, state, options)
-      }
-      out[key] = status
-      continue
-    }
-    out[key] = normalizeMultiAgentJson(entry, state, options)
-  }
-  return out
-}
-
-function normalizeMultiAgentOutput(output, state) {
-  if (typeof output !== 'string') return output
-  const notification = /^<subagent_notification>\n([\s\S]*)\n<\/subagent_notification>$/.exec(output)
-  if (notification !== null) {
-    try {
-      const parsed = JSON.parse(notification[1])
-      return `<subagent_notification>\n${JSON.stringify(normalizeMultiAgentJson(parsed, state))}\n</subagent_notification>`
-    } catch { /* leave malformed */ }
-  }
-  const trimmed = output.trimStart()
-  if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && output.length < 200000) {
-    try {
-      const parsed = JSON.parse(output)
-      return JSON.stringify(normalizeMultiAgentJson(parsed, state))
-    } catch { /* plain text output */ }
-  }
-  return output
-}
-
-function canonicalize(body, options = {}, state = undefined) {
-  if (state === undefined || !(state.placeholders instanceof Map)) state = { placeholders: new Map() }
-  const placeholders = state.placeholders
-  if (!(state.sessions instanceof Map)) state.sessions = new Map()
-  const sessionMap = state.sessions
-  const clone = JSON.parse(JSON.stringify(body))
-  // IDs are opaque, but their references must correlate across requests in a
-  // run (multi-agent parent/child/tool-result traffic shares thread ids).
-  // installation_id is shared through the same CODEX_HOME and compared verbatim.
-  if (typeof clone.prompt_cache_key === 'string') clone.prompt_cache_key = placeholderFor(clone.prompt_cache_key, placeholders)
-  const cm = clone.client_metadata
-  if (cm && typeof cm === 'object') {
-    for (const key of ['session_id', 'thread_id', 'x-codex-window-id', 'root_turn_id', 'turn_id', 'x-codex-parent-thread-id', 'parent_turn_id']) {
-      if (typeof cm[key] === 'string') cm[key] = placeholderFor(cm[key], placeholders)
-    }
-    const metaText = cm['x-codex-turn-metadata']
-    if (typeof metaText === 'string') {
-      try {
-        const meta = JSON.parse(metaText)
-        cm['x-codex-turn-metadata'] = canonicalizeTurnMetadata(meta, placeholders, options)
-      } catch { /* leave malformed for diff */ }
-    }
-  }
-  const normalizeGeneratedId = (value) => value.replace(
-    /^(msg|at|fc|fco|ctc|ctco|tsc|tso|amsg)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
-    (match, prefix) => `${prefix}_<id>`,
-  )
-  const registerSessions = (texts) => {
-    for (const text of texts) {
-      if (typeof text !== 'string') continue
-      for (const match of text.matchAll(/Process running with session ID (\d+)/g)) {
-        const id = Number(match[1])
-        if (!sessionMap.has(id)) sessionMap.set(id, `<session:${sessionMap.size + 1}>`)
-      }
-    }
-  }
-  const sessionToken = (digits) => {
-    const id = Number(digits)
-    return sessionMap.has(id) ? sessionMap.get(id) : digits
-  }
-  const normalizeRuntimeText = (value) => {
-    const normalized = value
-      .replace(/Chunk ID: [0-9a-f]+/g, 'Chunk ID: <chunk>')
-      .replace(/Wall time: [0-9.]+ seconds/g, 'Wall time: <seconds> seconds')
-      .replace(/Wall time [0-9.]+ seconds/g, 'Wall time <seconds> seconds')
-      .replace(/CODEX_THREAD_ID=([^\s|"\\]+)/g, (_match, id) => `CODEX_THREAD_ID=${placeholders.get(id) ?? id}`)
-      .replace(/CODEX_SESSION_ID=([^\s|"\\]+)/g, (_match, id) => `CODEX_SESSION_ID=${placeholders.get(id) ?? id}`)
-      .replace(/Process running with session ID (\d+)/g, (_match, id) => `Process running with session ID ${sessionToken(id)}`)
-      .replace(/<command_sessions>([\s\S]*?)<\/command_sessions>/g, (_match, body) => {
-        const normalized = body.replace(/\b\d+\b/g, (digits) => sessionToken(digits))
-        // Numeric session ordering is nondeterministic across runs because the
-        // official IDs are random. Verify numeric ascending order in
-        // assertRuntimeFormats and compare the sets in canonical creation order.
-        const sortedSegments = normalized.split(' | ').map((segment) => {
-          for (const prefix of ['running ', 'exited; poll to collect ']) {
-            if (!segment.startsWith(prefix)) continue
-            const tokens = segment.slice(prefix.length).split(' ').filter(Boolean)
-            tokens.sort()
-            return `${prefix}${tokens.join(' ')}`
-          }
-          return segment
-        })
-        return `<command_sessions>${sortedSegments.join(' | ')}</command_sessions>`
-      })
-      .replace(/write_stdin failed: Unknown process id (\d+)/g, (match, id) => (
-        sessionMap.has(Number(id)) ? `write_stdin failed: Unknown process id ${sessionToken(id)}` : match
-      ))
-    // Official session/thread ids are 36-char UUIDs while DSH uses its own
-    // session-id shape, so a probe that prints them can legitimately report a
-    // different raw token count. Only relax the count when those ids appear.
-    if (/CODEX_(?:THREAD|SESSION)_ID=/.test(value)) {
-      return normalized.replace(/Original token count: \d+/g, 'Original token count: <tokens>')
-    }
-    return normalized
-  }
-  const normalizeContent = (content) => {
-    if (!Array.isArray(content)) return
-    for (const part of content) {
-      if (part && typeof part.text === 'string') part.text = normalizeRuntimeText(part.text)
-    }
-  }
-  if (Array.isArray(clone.input)) {
-    registerSessions(clone.input.flatMap((item) => {
-      if (item && typeof item.output === 'string') return [item.output]
-      if (item && Array.isArray(item.output)) {
-        return item.output
-          .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
-          .filter((text) => text.length > 0)
-      }
-      if (item && Array.isArray(item.content)) {
-        return item.content
-          .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
-          .filter((text) => text.length > 0)
-      }
-      return []
-    }))
-    const callNames = new Map()
-    for (const item of clone.input) {
-      if (item && typeof item.id === 'string') item.id = normalizeGeneratedId(item.id)
-      if (item && (item.type === 'function_call' || item.type === 'custom_tool_call' || item.type === 'tool_search_call')) {
-        const callName = typeof item.name === 'string' ? item.name : undefined
-        if (typeof item.call_id === 'string' && callName !== undefined) callNames.set(item.call_id, callName)
-        if (item.type === 'function_call' && typeof item.arguments === 'string' && callName !== undefined && MULTI_AGENT_TOOL_NAMES.has(callName)) {
-          try {
-            item.arguments = JSON.stringify(normalizeMultiAgentJson(JSON.parse(item.arguments), state, { agentTargets: true }))
-          } catch { /* leave malformed arguments */ }
-        }
-      }
-      if (item && typeof item.output === 'string') {
-        const callName = typeof item.call_id === 'string' ? callNames.get(item.call_id) : undefined
-        if (callName !== undefined && MULTI_AGENT_TOOL_NAMES.has(callName)) {
-          item.output = normalizeMultiAgentOutput(item.output, state)
-        } else {
-          item.output = normalizeRuntimeText(item.output)
-          if (item.output.includes('<subagent_notification>')) item.output = normalizeMultiAgentOutput(item.output, state)
-        }
-      }
-      if (item && Array.isArray(item.output)) {
-        for (const part of item.output) {
-          if (part && typeof part.text === 'string') part.text = normalizeRuntimeText(part.text)
-        }
-      }
-      if (item && item.content !== undefined) normalizeContent(item.content)
-      if (item && typeof item.arguments === 'string') {
-        try {
-          const parsed = JSON.parse(item.arguments)
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            && typeof parsed.session_id === 'number' && sessionMap.has(parsed.session_id)) {
-            parsed.session_id = sessionMap.get(parsed.session_id)
-            item.arguments = JSON.stringify(parsed)
-          }
-        } catch {
-          // Leave malformed or non-JSON arguments for the diff.
-        }
-      }
-      if (item && item.role === 'user' && Array.isArray(item.content)) {
-        for (const part of item.content) {
-          if (part && typeof part.text === 'string' && part.text.includes('<subagent_notification>')) {
-            part.text = normalizeMultiAgentOutput(part.text, state)
-          }
-        }
-      }
-    }
-  }
-  return clone
-}
 
 function lowerCaseHeaders(headers) {
   const out = {}
@@ -1379,12 +1232,11 @@ function canonicalizeHeaderValues(headers, placeholders, options = {}) {
     if (HEADER_ID_FIELDS.has(name)) {
       value = placeholderFor(value, placeholders)
     } else if (name === 'x-codex-turn-metadata') {
-      try {
-        const meta = JSON.parse(value)
-        if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
-          value = canonicalizeTurnMetadata(meta, placeholders, options)
-        }
-      } catch { /* leave malformed for diff */ }
+      let meta
+      try { meta = JSON.parse(value) } catch { /* leave malformed for diff */ }
+      if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+        value = canonicalizeTurnMetadata(meta, placeholders, options)
+      }
     }
     out[name] = value
   }
@@ -1461,23 +1313,6 @@ function redactHeadersForDump(headers) {
   return out
 }
 
-function diffValues(a, b, path, out) {
-  if (a === b) return
-  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
-    if (a !== b) out.push({ path, golden: a, actual: b })
-    return
-  }
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b)) { out.push({ path, golden: a, actual: b }); return }
-    if (a.length !== b.length) out.push({ path: `${path}.length`, golden: a.length, actual: b.length })
-    const n = Math.max(a.length, b.length)
-    for (let i = 0; i < n; i += 1) diffValues(a[i], b[i], `${path}[${i}]`, out)
-    return
-  }
-  const keys = new Set([...Object.keys(a), ...Object.keys(b)])
-  for (const key of keys) diffValues(a[key], b[key], path ? `${path}.${key}` : key, out)
-}
-
 function diffKeyOrder(a, b, path, out) {
   if (a === b) return
   if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return
@@ -1510,15 +1345,15 @@ function rawMetadataToken(rawBody) {
   return match?.[1]
 }
 
-function normalizeMetadataRawToken(token, normalizeColdResume) {
+function normalizeMetadataRawToken(token, options = {}) {
   if (typeof token !== 'string') return token
   let normalized = token
     .replace(/codex-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
     .replace(/turn_started_at_unix_ms\\":\d+/g, 'turn_started_at_unix_ms\\":<ms>')
-  if (normalizeColdResume) {
+  if (options.resumeKind === 'warm' && options.side === 'official' && options.requestIndex > 0) {
     normalized = normalized.replace(
-      /history_initialization\\":\\"(?:cold_resume|new)\\"/g,
+      /history_initialization\\":\\"cold_resume\\"/g,
       'history_initialization\\":\\"new\\"',
     )
   }
@@ -1595,7 +1430,10 @@ function assertRuntimeFormats(bodies, label) {
         if (typeof parsed.session_id !== 'number' || !Number.isInteger(parsed.session_id)) {
           fail(`${label} request ${requestIndex + 1}: write_stdin session_id is not an integer: ${JSON.stringify(parsed.session_id)}`)
         }
-        if (parsed.session_id !== 0 && !runningIds.includes(parsed.session_id)) {
+        // Valid unified-exec session IDs are 1000..99999; out-of-range IDs are
+        // intentional invalid-input fixtures (e.g. the edge scenario's 999999)
+        // that must be allowed to reach the tool and produce an error output.
+        if (parsed.session_id !== 0 && parsed.session_id >= 1000 && parsed.session_id <= 99999 && !runningIds.includes(parsed.session_id)) {
           fail(`${label} request ${requestIndex + 1}: write_stdin targets ${parsed.session_id} without a prior running output (${runningIds.join(',')})`)
         }
       }
@@ -1609,7 +1447,9 @@ async function runOfficialManualCompaction({ officialBin, workspace, env, provid
       cwd: workspace,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: !IS_WINDOWS,
     })
+    activeResources.child = child
     onSpawn?.(child)
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
@@ -1630,7 +1470,9 @@ async function runOfficialManualCompaction({ officialBin, workspace, env, provid
       settled = true
       clearTimeout(watchdog)
       try { rl.close() } catch { /* ignore */ }
-      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      killProcessTree(child, 'SIGKILL')
+      reapProcessGroup(child)
+      if (activeResources.child === child) activeResources.child = undefined
       fn(value)
     }
     const watchdog = setTimeout(() => {
@@ -1731,6 +1573,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     effort,
     prompt,
     followup,
+    coldResume = false,
     fixture,
     files,
     images,
@@ -1752,7 +1595,9 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     normalizeColdResume,
   } = scenario
   const scenarioCwd = scenario.cwd
-  const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
+  const workRoot = await createIsolatedWorkRoot('codex-official-parity-')
+  activeResources.workRoot = workRoot
+  activeResources.keep = keep === true
   let activeChild
   let gateway
   try {
@@ -1761,8 +1606,16 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const codexHome = join(workRoot, 'codex-home')
     const dshHome = join(workRoot, 'dsh-home')
     const workspace = join(workRoot, 'workspace')
+    const tmpDir = join(workRoot, 'tmp')
     const runCwd = scenarioCwd === undefined ? workspace : join(workspace, scenarioCwd)
-    await Promise.all([mkdir(home, { recursive: true }), mkdir(codexHome, { recursive: true }), mkdir(dshHome, { recursive: true }), mkdir(workspace, { recursive: true }), mkdir(runCwd, { recursive: true })])
+    await Promise.all([
+      mkdir(home, { recursive: true }),
+      mkdir(codexHome, { recursive: true }),
+      mkdir(dshHome, { recursive: true }),
+      mkdir(workspace, { recursive: true }),
+      mkdir(runCwd, { recursive: true }),
+      mkdir(tmpDir, { recursive: true }),
+    ])
     await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home })
     await prepareTextFiles(codexHome, codexHomeFiles)
     await prepareGitWorkspace(workspace, gitWorkspace, home)
@@ -1770,7 +1623,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     // 1. Official Codex CLI against the mock gateway. This also installs the
     // official system skills and installation_id into the shared CODEX_HOME.
     gateway = await startMockGateway({ fixture, includeRaw: rawDump !== undefined || strictKeyOrder === true })
-    const officialEnv = buildBaseEnv({ home, codexHome, dshHome: join(workRoot, 'official-dsh-home'), modal: undefined })
+    activeResources.gateway = gateway
+    const officialEnv = buildBaseEnv({ home, codexHome, dshHome: join(workRoot, 'official-dsh-home'), modal: undefined, tmpDir })
     const providerConfig = [
       '-c', 'features.plugins=false',
       '-c', 'model_provider="mock"',
@@ -1843,6 +1697,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     if (officialBodies.length === 0) fail('official CLI produced no captured request')
     await gateway.close()
     gateway = undefined
+    activeResources.gateway = undefined
     if (gitWorkspace !== undefined) {
       await resetGitWorkspace(workspace, gitWorkspace, home, { files, workspaceTextFiles, directories, modes, symlinks, gitInit })
       await mkdir(runCwd, { recursive: true })
@@ -1855,8 +1710,10 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
 
     // 2. DSH Codex Replica against an identical gateway/fixture/environment.
     const profile = join(dshHome, 'profiles', 'codesdk')
-    await prepareProfile(profile)
+    await prepareProfileDirectory({ profileDir: profile, root })
+    await verifyProfileResolution({ profileDir: profile, root })
     gateway = await startMockGateway({ fixture, includeRaw: rawDump !== undefined || strictKeyOrder === true })
+    activeResources.gateway = gateway
     await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({
       gatewayUrl: gateway.url,
       model,
@@ -1864,7 +1721,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       compactionConfig,
       modelConfig,
     }))
-    const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox })
+    const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
     dshEnv.CODEX_SDK_CWD = runCwd
     dshEnv.CODEX_SDK_PROVIDER = 'codex-replica'
@@ -1873,8 +1730,10 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     dshEnv.CODEX_SDK_TIMEOUT_MS = '120000'
     dshEnv.CODEX_SDK_SETTLE_MS = '0'
     const resolvedDshFollowups = dshFollowups ?? (followup !== undefined ? [followup] : [])
-    if (resolvedDshFollowups[0] !== undefined) dshEnv.CODEX_SDK_FOLLOWUP = resolvedDshFollowups[0]
-    if (resolvedDshFollowups[1] !== undefined) dshEnv.CODEX_SDK_FOLLOWUP2 = resolvedDshFollowups[1]
+    if (!coldResume) {
+      if (resolvedDshFollowups[0] !== undefined) dshEnv.CODEX_SDK_FOLLOWUP = resolvedDshFollowups[0]
+      if (resolvedDshFollowups[1] !== undefined) dshEnv.CODEX_SDK_FOLLOWUP2 = resolvedDshFollowups[1]
+    }
     if (Array.isArray(images) && images.length > 0) {
       const contentBlocks = []
       for (const image of images) {
@@ -1892,13 +1751,32 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       dshEnv.CODEX_SDK_CONTENT_BLOCKS_FILE = blocksFile
     }
     const dshInput = dshPrompt ?? prompt
-    await runCommand(process.execPath, [sdkDrive, dshInput], {
-      cwd: runCwd,
-      env: dshEnv,
-      timeoutMs: 150000,
-      onSpawn: (child) => { activeChild = child },
-    })
-    activeChild = undefined
+    if (coldResume) {
+      const sessionId = `codex-${randomUUID()}`
+      const firstEnv = { ...dshEnv, CODEX_SDK_SESSION_ID: sessionId }
+      await runCommand(process.execPath, [sdkDrive, dshInput], {
+        cwd: runCwd,
+        env: firstEnv,
+        timeoutMs: 150000,
+        onSpawn: (child) => { activeChild = child },
+      })
+      activeChild = undefined
+      await runCommand(process.execPath, [sdkDrive, followup], {
+        cwd: runCwd,
+        env: { ...firstEnv, CODEX_SDK_RESUME: '1' },
+        timeoutMs: 150000,
+        onSpawn: (child) => { activeChild = child },
+      })
+      activeChild = undefined
+    } else {
+      await runCommand(process.execPath, [sdkDrive, dshInput], {
+        cwd: runCwd,
+        env: dshEnv,
+        timeoutMs: 150000,
+        onSpawn: (child) => { activeChild = child },
+      })
+      activeChild = undefined
+    }
     const dshRequests = gateway.requests.map((record) => ({ headers: record.headers, body: record.body, rawBody: record.rawBody }))
     const dshBodies = dshRequests.map((record) => record.body)
     const dshHeaders = dshRequests.map((record) => record.headers)
@@ -1906,6 +1784,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     if (dshBodies.length === 0) fail('DSH replica produced no captured request')
     await gateway.close()
     gateway = undefined
+    activeResources.gateway = undefined
 
     if (rawDump) {
       await mkdir(rawDump, { recursive: true })
@@ -1918,10 +1797,12 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     }
 
     if (dump) {
+      const modelSlug = String(model).replace(/[^A-Za-z0-9._-]+/g, '_') || 'model'
+      await mkdir(dirname(dump), { recursive: true })
       for (const [name, requests] of [['official', officialRequests], ['dsh', dshRequests]]) {
         for (let i = 0; i < requests.length; i += 1) {
-          await writeFile(`${dump}.${name}.${i + 1}.json`, `${JSON.stringify(requests[i].body, null, 2)}\n`)
-          await writeFile(`${dump}.${name}.${i + 1}.headers.json`, `${JSON.stringify(redactHeadersForDump(requests[i].headers), null, 2)}\n`)
+          await writeFile(`${dump}.${modelSlug}.${name}.${i + 1}.json`, `${JSON.stringify(requests[i].body, null, 2)}\n`)
+          await writeFile(`${dump}.${modelSlug}.${name}.${i + 1}.headers.json`, `${JSON.stringify(redactHeadersForDump(requests[i].headers), null, 2)}\n`)
         }
       }
     }
@@ -1933,15 +1814,49 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     assertRuntimeFormats(officialBodies, 'official')
     assertRuntimeFormats(dshBodies, 'dsh')
     let totalDiffs = 0
-    const officialState = { placeholders: new Map() }
-    const dshState = { placeholders: new Map() }
-    const canonicalOptions = {
-      normalizeColdResume: normalizeColdResume === true || (followup !== undefined && manualCompaction !== true),
+    const officialState = createCanonicalState()
+    const dshState = createCanonicalState()
+    const warmResume = !coldResume && (normalizeColdResume === true || (followup !== undefined && manualCompaction !== true))
+    const resumeKind = coldResume ? 'cold' : warmResume ? 'warm' : undefined
+    const historyMapperFor = (requestIndex, side) => {
+      if (resumeKind === undefined) return undefined
+      return (value) => {
+        if (requestIndex === 0) {
+          if (value !== 'new') {
+            fail(`history_initialization mismatch for request 1 (${side}): expected "new", got ${JSON.stringify(value)}`)
+          }
+          return value
+        }
+        if (resumeKind === 'cold') {
+          if (value !== 'cold_resume') {
+            fail(`cold-resume request ${requestIndex + 1} (${side}): expected history_initialization "cold_resume", got ${JSON.stringify(value)}`)
+          }
+          return value
+        }
+        if (side === 'official') {
+          if (value !== 'cold_resume') {
+            fail(`warm follow-up/compaction request ${requestIndex + 1} (official): expected history_initialization "cold_resume", got ${JSON.stringify(value)}`)
+          }
+          return 'warm-followup'
+        }
+        if (side === 'dsh') {
+          if (value !== 'new') {
+            fail(`warm follow-up/compaction request ${requestIndex + 1} (dsh): expected history_initialization "new", got ${JSON.stringify(value)}`)
+          }
+          return 'warm-followup'
+        }
+        return value
+      }
     }
-    const canonicalOfficialBodies = officialBodies.map((body) => canonicalize(body, canonicalOptions, officialState))
-    const canonicalDshBodies = dshBodies.map((body) => canonicalize(body, canonicalOptions, dshState))
-    const canonicalOfficialHeaders = officialHeaders.map((headers) => canonicalizeHeaderValues(headers, officialState.placeholders, canonicalOptions))
-    const canonicalDshHeaders = dshHeaders.map((headers) => canonicalizeHeaderValues(headers, dshState.placeholders, canonicalOptions))
+    const canonicalOptionsFor = (requestIndex, side) => ({
+      side,
+      opaqueItemIds: scenario.unorderedRequests === true || scenario.opaqueItemIds === true,
+      historyInitialization: historyMapperFor(requestIndex, side),
+    })
+    const canonicalOfficialBodies = officialBodies.map((body, index) => canonicalize(body, canonicalOptionsFor(index, 'official'), officialState))
+    const canonicalDshBodies = dshBodies.map((body, index) => canonicalize(body, canonicalOptionsFor(index, 'dsh'), dshState))
+    const canonicalOfficialHeaders = officialHeaders.map((headers, index) => canonicalizeHeaderValues(headers, officialState.placeholders, canonicalOptionsFor(index, 'official')))
+    const canonicalDshHeaders = dshHeaders.map((headers, index) => canonicalizeHeaderValues(headers, dshState.placeholders, canonicalOptionsFor(index, 'dsh')))
     const orderDiffsFor = (officialIndex, dshIndex) => {
       if (!strictKeyOrder) return []
       const orderDiffs = []
@@ -1955,8 +1870,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
           actual: dshToken,
         })
       } else {
-        const expectedToken = normalizeMetadataRawToken(officialToken, canonicalOptions.normalizeColdResume)
-        const actualToken = normalizeMetadataRawToken(dshToken, canonicalOptions.normalizeColdResume)
+        const expectedToken = normalizeMetadataRawToken(officialToken, { side: 'official', requestIndex: officialIndex, resumeKind })
+        const actualToken = normalizeMetadataRawToken(dshToken, { side: 'dsh', requestIndex: dshIndex, resumeKind })
         if (expectedToken !== actualToken) {
           orderDiffs.push({
             path: 'client_metadata.x-codex-turn-metadata (raw)',
@@ -2041,14 +1956,23 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         }
       }
     }
-    process.stdout.write(`codex-official-parity ${displayName}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${scenario.unorderedRequests === true ? '; concurrent request arrival order aligned by body' : ''}${canonicalOptions.normalizeColdResume ? '; resumed-process history_initialization normalized against warm DSH follow-up/compaction' : ''}${strictKeyOrder ? '; key order and turn-metadata serialization exact (client_metadata map order excepted)' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
+    const resumeNote = resumeKind === 'warm'
+      ? '; official cold_resume explicitly mapped to warm DSH follow-up/compaction new'
+      : resumeKind === 'cold'
+        ? '; both sides cold-resumed'
+        : ''
+    process.stdout.write(`codex-official-parity ${displayName}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${scenario.unorderedRequests === true ? '; concurrent request arrival order aligned by body' : ''}${resumeNote}${strictKeyOrder ? '; key order and turn-metadata serialization exact (client_metadata map order excepted)' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
   } finally {
-    if (activeChild !== undefined && activeChild.exitCode === null) {
-      try { activeChild.kill('SIGKILL') } catch { /* ignore */ }
-    }
+    try {
+      await terminateProcessTree(activeChild, 500)
+    } catch { /* best effort */ }
     if (gateway !== undefined) await gateway.close()
     if (!keep) await rm(workRoot, { recursive: true, force: true })
     else process.stdout.write(`kept workRoot: ${workRoot}\n`)
+    activeResources.child = undefined
+    activeResources.gateway = undefined
+    activeResources.workRoot = undefined
+    activeResources.keep = false
   }
 }
 
@@ -2071,6 +1995,10 @@ const scenarios = args.scenario === 'tools'
     ? [compactionManualScenario()]
   : args.scenario === 'followup'
     ? [followupScenario()]
+  : args.scenario === 'cold-resume'
+    ? [coldResumeScenario()]
+  : args.scenario === 'toolsearch'
+    ? [toolSearchScenario()]
   : args.scenario === 'edge'
     ? [edgeCaseScenario()]
   : args.scenario === 'image'
@@ -2112,4 +2040,9 @@ const scenarios = args.scenario === 'tools'
       : args.model
         ? [{ ...baselineScenario(args.model), effort: args.effort, prompt: args.prompt ?? 'Reply with exactly OK.' }]
         : [baselineScenario('gpt-5.5'), baselineScenario('gpt-6.3-astra')]
-for (const scenario of scenarios) await runScenario(withOverrides(scenario), { keep: args.keep, dump: args.dump, rawDump: args.rawDump, strictKeyOrder: args.strictKeyOrder !== false })
+try {
+  for (const scenario of scenarios) await runScenario(withOverrides(scenario), { keep: args.keep, dump: args.dump, rawDump: args.rawDump, strictKeyOrder: args.strictKeyOrder !== false })
+} catch (error) {
+  if (!signalExitScheduled) throw error
+  // The signal handler owns cleanup and the process exit code.
+}
