@@ -119,7 +119,7 @@ const BOOTSTRAP_SOURCE = String.raw`
     return normalized.length === 0 ? '_' : normalized;
   }
   const specs = JSON.parse(toolsJson);
-  const tools = Object.create(null);
+  const tools = {};
   const allTools = [];
   for (const spec of specs) {
     const name = String(spec.name);
@@ -132,14 +132,6 @@ const BOOTSTRAP_SOURCE = String.raw`
       Object.defineProperty(tools, identifier, {
         value: wrapper,
         enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    if (identifier !== name) {
-      Object.defineProperty(tools, name, {
-        value: wrapper,
-        enumerable: false,
         writable: true,
         configurable: true,
       });
@@ -292,19 +284,19 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
 
   Object.defineProperties(globalThis, {
-    tools: { value: tools, enumerable: true, writable: false, configurable: false },
-    ALL_TOOLS: { value: allTools, enumerable: true, writable: false, configurable: false },
-    text: { value: appendOutput, enumerable: true, writable: false, configurable: false },
-    notify: { value: notifyOutput, enumerable: true, writable: false, configurable: false },
-    image: { value: appendImage, enumerable: true, writable: false, configurable: false },
-    audio: { value: appendAudio, enumerable: true, writable: false, configurable: false },
-    generatedImage: { value: appendGeneratedImage, enumerable: true, writable: false, configurable: false },
-    store: { value: storeValue, enumerable: true, writable: false, configurable: false },
-    load: { value: loadValue, enumerable: true, writable: false, configurable: false },
-    exit: { value: exitNow, enumerable: true, writable: false, configurable: false },
-    setTimeout: { value: setTimeoutInContext, enumerable: true, writable: false, configurable: false },
-    clearTimeout: { value: clearTimeoutInContext, enumerable: true, writable: false, configurable: false },
-    yield_control: { value: () => { sendYieldHost(); }, enumerable: true, writable: false, configurable: false },
+    tools: { value: tools, enumerable: true, writable: true, configurable: true },
+    ALL_TOOLS: { value: allTools, enumerable: true, writable: true, configurable: true },
+    text: { value: appendOutput, enumerable: true, writable: true, configurable: true },
+    notify: { value: notifyOutput, enumerable: true, writable: true, configurable: true },
+    image: { value: appendImage, enumerable: true, writable: true, configurable: true },
+    audio: { value: appendAudio, enumerable: true, writable: true, configurable: true },
+    generatedImage: { value: appendGeneratedImage, enumerable: true, writable: true, configurable: true },
+    store: { value: storeValue, enumerable: true, writable: true, configurable: true },
+    load: { value: loadValue, enumerable: true, writable: true, configurable: true },
+    exit: { value: exitNow, enumerable: true, writable: true, configurable: true },
+    setTimeout: { value: setTimeoutInContext, enumerable: true, writable: true, configurable: true },
+    clearTimeout: { value: clearTimeoutInContext, enumerable: true, writable: true, configurable: true },
+    yield_control: { value: () => { sendYieldHost(); }, enumerable: true, writable: true, configurable: true },
   });
 })()
 `

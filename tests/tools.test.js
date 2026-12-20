@@ -2569,6 +2569,10 @@ test('Code Mode ALL_TOOLS entries and tools globals are mutable like official', 
       'text(String(ALL_TOOLS.length))',
       'tools.apply_patch = null',
       'text(String(typeof tools.apply_patch))',
+      'const originalText = text',
+      'originalText(String(Object.getPrototypeOf(tools) === Object.prototype))',
+      'text = null',
+      'originalText(String(text))',
     ].join('; '),
   }, {
     agent: { id: 'mutable-agent', session: { id: 'mutable-session' } },
@@ -2576,7 +2580,7 @@ test('Code Mode ALL_TOOLS entries and tools globals are mutable like official', 
     signal: undefined,
   })
   assert.match(result, /Script completed/)
-  assert.match(result, /Output:\nchanged\0\d+\0object/)
+  assert.match(result, /Output:\nchanged\0\d+\0object\0true\0null/)
   await dispose()
 })
 
