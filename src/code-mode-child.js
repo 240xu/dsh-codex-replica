@@ -51,6 +51,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   const sendStoreHost = globalThis.__dshSendStore;
   const sendNotifyHost = globalThis.__dshSendNotify;
   const sendYieldHost = globalThis.__dshSendYield;
+  const exitHost = globalThis.__dshRequestExit;
   const setTimerHost = globalThis.__dshSetTimer;
   const clearTimerHost = globalThis.__dshClearTimer;
   const toolsJson = globalThis.__dshToolsJson;
@@ -62,6 +63,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   delete globalThis.__dshSendStore;
   delete globalThis.__dshSendNotify;
   delete globalThis.__dshSendYield;
+  delete globalThis.__dshRequestExit;
   delete globalThis.__dshSetTimer;
   delete globalThis.__dshClearTimer;
   delete globalThis.__dshToolsJson;
@@ -311,9 +313,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
 
   function exitNow() {
-    const error = new Error('__dsh_code_mode_exit__');
-    error.__dshCodeModeExit = true;
-    throw error;
+    exitHost();
   }
 
   Object.defineProperties(globalThis, {
@@ -433,6 +433,9 @@ function handleStart(message) {
   context.__dshSendYield = () => {
     if (finished) return
     sendMessage({ type: 'yield' })
+  }
+  context.__dshRequestExit = () => {
+    finish({ type: 'done', ok: true })
   }
   context.__dshSetTimer = (callback, delay) => {
     if (typeof callback !== 'function') return 0

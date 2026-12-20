@@ -1636,6 +1636,23 @@ function rliteContentHelperScenario() {
   }
 }
 
+function rliteExitScenario() {
+  const source = 'text("BEFORE")\ntry { exit() } catch { text("CAUGHT") } finally { text("FINALLY") }\ntext("AFTER")\n'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Exit early from code mode.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_exit', type: 'custom_tool_call', status: 'completed', call_id: 'call_exit', name: 'exec', input: source }] },
+        okResponse('EXIT-DONE'),
+      ],
+    },
+  }
+}
+
 function toolSearchScenario() {
   const queries = ['spawn_agent', 'goal budget token', 'user question ask', 'message', 'web search']
   const responses = queries.map((query, index) => ({
@@ -4675,6 +4692,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteAllToolsScenario()]
   : args.scenario === 'rlite-content-helper'
     ? [rliteContentHelperScenario()]
+  : args.scenario === 'rlite-exit'
+    ? [rliteExitScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'

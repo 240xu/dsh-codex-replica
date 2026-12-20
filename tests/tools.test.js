@@ -2622,6 +2622,21 @@ test('Code Mode content helper emits MCP text, media, resource, and iterable blo
   await dispose()
 })
 
+test('Code Mode exit finishes successfully and suppresses later output like official', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const result = await tools.get('exec').execute({
+    input: 'text("BEFORE"); try { exit() } catch { text("CAUGHT") } finally { text("FINALLY") } text("AFTER")',
+  }, {
+    agent: { id: 'exit-agent', session: { id: 'exit-session' } },
+    callId: 'c-exit',
+    signal: undefined,
+  })
+  assert.match(result, /Script completed/)
+  assert.match(result, /Output:\nBEFORE$/)
+  assert.doesNotMatch(result, /CAUGHT|FINALLY|AFTER/)
+  await dispose()
+})
+
 test('Code Mode image() and audio() render typed media blocks in output order', async () => {
   const { tools, dispose } = makeExecHarness()
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
