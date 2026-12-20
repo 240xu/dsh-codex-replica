@@ -12,6 +12,10 @@ const APPROX_BYTES_PER_TOKEN = 4
 
 /** @type {Map<string, Array<{ text: string }>>} */
 const carryovers = new Map()
+/** @type {Map<string, { trigger: string, reason: string, implementation: string, phase: string, strategy: string }>} */
+const compactionTriggerMetadata = new Map()
+/** @type {Map<string, string>} */
+const compactionTurnModels = new Map()
 
 function byteLength(text) {
   return Buffer.byteLength(text, 'utf8')
@@ -132,4 +136,56 @@ export function clearCompactionCarryover(sessionId) {
 
 export function resetCompactionCarryoverForTests() {
   carryovers.clear()
+}
+
+/**
+ * Record the official trigger metadata for the next compaction request on a
+ * session. The transport copies it into transport session state when the
+ * durable `compaction/start` event is emitted.
+ * @param {string} sessionId
+ * @param {{ trigger: string, reason: string, implementation: string, phase: string, strategy: string }} metadata
+ */
+export function setCompactionTriggerMetadata(sessionId, metadata) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return
+  compactionTriggerMetadata.set(key, {
+    trigger: String(metadata?.trigger ?? 'auto'),
+    reason: String(metadata?.reason ?? 'context_limit'),
+    implementation: String(metadata?.implementation ?? 'responses'),
+    phase: String(metadata?.phase ?? 'pre_turn'),
+    strategy: String(metadata?.strategy ?? 'memento'),
+  })
+}
+
+export function getCompactionTriggerMetadata(sessionId) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return undefined
+  const metadata = compactionTriggerMetadata.get(key)
+  return metadata === undefined ? undefined : { ...metadata }
+}
+
+export function clearCompactionTriggerMetadata(sessionId) {
+  compactionTriggerMetadata.delete(String(sessionId ?? ''))
+}
+
+export function setCompactionTurnModel(sessionId, model) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return
+  if (typeof model === 'string' && model.length > 0) compactionTurnModels.set(key, model)
+  else compactionTurnModels.delete(key)
+}
+
+export function getCompactionTurnModel(sessionId) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return undefined
+  return compactionTurnModels.get(key)
+}
+
+export function clearCompactionTurnModel(sessionId) {
+  compactionTurnModels.delete(String(sessionId ?? ''))
+}
+
+export function resetCompactionTriggerMetadataForTests() {
+  compactionTriggerMetadata.clear()
+  compactionTurnModels.clear()
 }

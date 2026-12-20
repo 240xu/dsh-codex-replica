@@ -101,6 +101,25 @@ function readText(name) {
   return readFileSync(fileURLToPath(new URL(`../assets/gpt-6.3-astra/${name}`, import.meta.url)), 'utf8')
 }
 
+// Port of Codex rust-v0.179.0 prompts/src/multi_agent_instructions.rs
+// MultiAgentRoleInstructions::Composed for default runtime capabilities
+// (4 concurrency slots, wait_agent enabled, model overrides exposed, config
+// tools disabled). gpt-6.3-astra ships a precomposed runtime capture; other
+// catalog models ship their raw models.json role base and compose here.
+const MULTI_AGENT_V2_SHARED_HINT = `Note that collaboration tools cannot be called from inside \`functions.exec\`. Call \`spawn_agent\`, \`send_message\`, \`followup_task\`, \`wait_agent\`, \`interrupt_agent\`, and \`list_agents\` only as direct tool calls using the recipient shown in their tool definitions, such as \`to=functions.collaboration.spawn_agent\`, since they are intentionally absent from the \`functions.exec\` \`tools.*\` namespace. Available tools in \`functions.exec\` are explicitly described with a \`tools\` namespace in the developer message.
+
+All agents share the same directory. In detail:
+- All agents have access to the same container and filesystem as you.
+- All agents use the same current working directory.
+- As a result, edits made by one agent are immediately visible to all other agents.
+`
+const MULTI_AGENT_V2_WAIT_HINT = 'When calling `wait_agent`, prefer longer waits (minutes) to avoid busy polling.'
+const MULTI_AGENT_V2_MODEL_OVERRIDE_HINT = 'Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort and do not accept overrides. Only set `model` or `reasoning_effort` when explicitly requested by the user, applicable `AGENTS.md` instructions, or skill instructions; when doing so, set `fork_turns` to `"none"`.'
+
+function composeMultiAgentRole(base) {
+  return `${String(base)}\n${MULTI_AGENT_V2_SHARED_HINT}\n${MULTI_AGENT_V2_WAIT_HINT}\n\nThere are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.\n\n${MULTI_AGENT_V2_MODEL_OVERRIDE_HINT}`
+}
+
 function safeSlug(model) {
   return typeof model === 'string' && /^[A-Za-z0-9._-]+$/.test(model) ? model : 'gpt-6.3-astra'
 }
@@ -120,12 +139,18 @@ export function loadGpt6Assets(model = 'gpt-6.3-astra') {
   const slug = safeSlug(model)
   const cached = assetsCache.get(slug)
   if (cached !== undefined) return cached
+  const baseRoleRoot = slug === 'gpt-6.3-astra' ? undefined : readAsset(slug, 'role_root.md')
   const roleRoot = slug === 'gpt-6.3-astra'
     ? readText('role_root.md')
-    : (readAsset(slug, 'role_root.md') ?? readText('role_root.md'))
+    : baseRoleRoot !== undefined
+      ? composeMultiAgentRole(baseRoleRoot)
+      : readText('role_root.md')
+  const baseRoleSubagent = slug === 'gpt-6.3-astra' ? undefined : readAsset(slug, 'role_subagent.md')
   const roleSubagent = slug === 'gpt-6.3-astra'
     ? readText('role_subagent.md')
-    : (readAsset(slug, 'role_subagent.md') ?? readAsset('gpt-6.3-astra', 'role_subagent.md') ?? readText('role_root.md'))
+    : baseRoleSubagent !== undefined
+      ? composeMultiAgentRole(baseRoleSubagent)
+      : (readAsset('gpt-6.3-astra', 'role_subagent.md') ?? readText('role_root.md'))
   const assets = Object.freeze({
     instructions: modelInstructions(slug),
     roleRoot,

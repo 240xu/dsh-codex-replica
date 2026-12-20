@@ -131,6 +131,46 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      generic `Error` with a `code` field (cannot construct DSH's
      `ManualCompactionError` without importing `@deepseek-ai/*`), and
      media-only carryover is reduced to the text fallback.
+2b. [x] **Official auto-compaction trigger policy (bundle-only)**:
+   - [x] `src/compaction-policy.js` ports Codex 0.179.0's local trigger math
+     (`model_auto_compact_token_limit` = min(config, 90% context window),
+     usable context window = 95%, `model_post_turn_compact_threshold_percent`
+     default 0, `comp_hash_changed` only when both hashes exist and differ,
+     `model_downshift` only when the new model is smaller and active tokens
+     exceed its new limit/window). Config accepts Codex snake_case and
+     camelCase keys, plus optional per-model profile overrides.
+   - [x] `src/compaction-entry.js` intercepts the host engine's
+     `compactIfNeeded('pressure')` (pre-turn/mid-turn via tokenMeter usage and
+     turn phase), `compactPressure` (model-switch path, previous model
+     summarizes), and `agent/turn-stopping` (post-turn compaction when the
+     explicit percent is non-zero). Trigger metadata is shared through
+     `compaction-state.js` into the transport so `reason`/`phase`/turn-id
+     allocation match official (only `pre_turn` opens a fresh turn; `mid_turn`
+     and `post_turn` stay in the current turn; model-switch metadata node_repl
+     flags use the incoming turn model).
+   - [x] Deterministic parity scenarios added: `compaction-mid-turn`,
+     `compaction-post-turn`, `compaction-comp-hash-change`, and
+     `compaction-model-downshift` (cold-resume model switch via
+     `CODEX_SDK_MODEL`; `compaction-auto` now passes the official limit config
+     to the bundle). RLite compaction requests keep `additional_tools` and
+     role/mode context without a top-level `tools` field; classic -> RLite
+     model switches emulate the session-pinned V1 `multi_agent_v1` surface and
+     non-Astra GPT-6 role assets compose Codex's runtime usage hints.
+   - [x] Residuals kept documented rather than faked: async/remote
+     `remote_compaction_v2` (requires a backend supporting remote compaction;
+     local mock/official path stays synchronous), experimental token-budget
+     feature (`new_context` resets, reminder/fallback prompts,
+     `body_after_prefix` scope — bundle falls back to compaction-basic when the
+     scope is not `total`), non-compacting model switches (`<model_switch>`
+     developer instructions/world-state diffs), same-slug catalog `comp_hash`
+     changes across process restarts (per-process in-memory fingerprint only),
+     DSH tokenMeter heuristic deltas near exact thresholds, compaction
+     summarization effort defaulting to the route profile default, and host
+     compaction lock/error semantics (post-turn failures log and preserve the
+     completed turn). `compaction-basic`'s automatic listener still drives
+     pre-step cadence, so the model-switch path relies on the current host's
+     `compactPressure` method; if a future host removes it, unknown/unsupported
+     policy cases fall back to host behavior.
 3. [x] **Reasoning replay** — capture reasoning output items (id, summary,
    content, encrypted_content) from the SSE stream into DSH's first-class
    assistant `source.replayState` finish envelope; DSH persists them durably, and

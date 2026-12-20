@@ -14,7 +14,21 @@
 
 import { randomUUID } from 'node:crypto'
 import { runCompactionHook } from './hooks.js'
-import { computeCompactionCarryover, setCompactionCarryover } from './compaction-state.js'
+import {
+  clearCompactionTriggerMetadata,
+  clearCompactionTurnModel,
+  computeCompactionCarryover,
+  setCompactionCarryover,
+  setCompactionTriggerMetadata,
+  setCompactionTurnModel,
+} from './compaction-state.js'
+import {
+  compactionModelSwitchReason,
+  compactionPhaseForSessionEvents,
+  evaluateCompactionTokenStatus,
+  normalizeCompactionPolicyConfig,
+  resolveModelCompactionProfile,
+} from './compaction-policy.js'
 
 export const name = 'dsh-codex-replica-compaction'
 export const inject = ['compaction']
@@ -178,12 +192,180 @@ function stopReason(outcome) {
 export function apply(ctx, config = {}) {
   const engine = ctx.compaction ?? ctx.get?.('compaction')
   if (engine === undefined || engine === null) return
+  const policy = normalizeCompactionPolicyConfig(config)
   const original = {
     compactIfNeeded: engine.compactIfNeeded,
+    compactPressure: engine.compactPressure,
     compactRegion: engine.compactRegion,
     compactNow: engine.compactNow,
   }
   const pendingAbort = new Map()
+  const sessionFingerprints = new Map()
+  const resolveService = (serviceName) => {
+    try {
+      const fromGet = ctx.get?.(serviceName)
+      if (fromGet !== undefined) return fromGet
+    } catch {
+      // Fall through to direct property access.
+    }
+    for (const candidate of [engine.ctx, ctx]) {
+      try {
+        const value = candidate?.[serviceName]
+        if (value !== undefined) return value
+      } catch {
+        // Property access can throw on contexts without the service injected.
+      }
+    }
+    return undefined
+  }
+  const meterFor = () => resolveService('tokenMeter')
+  const eventsFor = (session) => {
+    try {
+      return session?.snapshotEvents?.() ?? []
+    } catch {
+      return []
+    }
+  }
+  const previousModelFor = (agent) => {
+    try {
+      const model = agent?.session?.requestHeader?.()?.config?.model
+      return typeof model === 'string' && model.length > 0 ? model : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const currentSelectionFor = (agent) => {
+    try {
+      const selection = agent?.model?.current?.()
+      if (selection !== undefined && selection !== null) return selection
+    } catch {
+      // Fall through to the session header or agent options.
+    }
+    const header = previousModelFor(agent)
+    if (header !== undefined) return { model: header }
+    const optionModel = agent?.options?.model
+    return typeof optionModel === 'string' && optionModel.length > 0 ? { model: optionModel } : undefined
+  }
+  const currentModelFor = (agent) => {
+    const selection = currentSelectionFor(agent)
+    return typeof selection?.model === 'string' && selection.model.length > 0
+      ? selection.model
+      : previousModelFor(agent)
+  }
+  const rememberedProfile = (agent, model) => {
+    const profile = resolveModelCompactionProfile(model, policy)
+    const stored = sessionFingerprints.get(agentKey(agent))
+    if (stored !== undefined && stored.model === model && typeof stored.compHash === 'string') {
+      return { ...profile, compHash: stored.compHash }
+    }
+    return profile
+  }
+  const rememberFingerprint = (agent, model) => {
+    if (typeof model !== 'string' || model.length === 0) return
+    const key = agentKey(agent)
+    if (key.length === 0) return
+    const profile = resolveModelCompactionProfile(model, policy)
+    sessionFingerprints.set(key, {
+      model,
+      ...(typeof profile.compHash === 'string' ? { compHash: profile.compHash } : {}),
+    })
+  }
+  const readActiveTokens = (agent) => {
+    const meter = meterFor()
+    if (typeof meter?.measure !== 'function' || agent?.session === undefined) return undefined
+    try {
+      const measurement = meter.measure(agent.session)
+      const tokens = measurement?.totalTokens
+      return typeof tokens === 'number' && Number.isFinite(tokens) ? tokens : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const decidePressureCompaction = (agent) => {
+    if (policy.autoCompactTokenLimitScope !== 'total') return undefined
+    const session = agent?.session
+    if (session === undefined || typeof meterFor()?.measure !== 'function') return undefined
+    const currentModel = currentModelFor(agent)
+    if (currentModel === undefined) return undefined
+    const currentProfile = resolveModelCompactionProfile(currentModel, policy)
+    if (!currentProfile.known) return undefined
+    const activeTokens = readActiveTokens(agent)
+    if (activeTokens === undefined) return undefined
+    const phase = compactionPhaseForSessionEvents(eventsFor(session))
+    const previousModel = previousModelFor(agent)
+    if (phase === 'pre_turn' && previousModel !== undefined) {
+      const previousProfile = rememberedProfile(agent, previousModel)
+      const reason = compactionModelSwitchReason({
+        previousModel,
+        previousProfile,
+        currentModel,
+        currentProfile,
+        activeTokens,
+        policy,
+      })
+      if (reason !== undefined) return { reason, phase: 'pre_turn' }
+    }
+    const status = evaluateCompactionTokenStatus(activeTokens, currentProfile, policy)
+    if (status.tokenLimitReached) return { reason: 'context_limit', phase }
+    return null
+  }
+  const decideModelSwitchCompaction = (agent, header) => {
+    if (policy.autoCompactTokenLimitScope !== 'total') return undefined
+    if (typeof meterFor()?.measure !== 'function') return undefined
+    const previousModel = previousModelFor(agent)
+    if (previousModel === undefined) return null
+    const headerModel = header?.config?.model
+    const currentModel = typeof headerModel === 'string' && headerModel.length > 0
+      ? headerModel
+      : currentModelFor(agent)
+    if (currentModel === undefined) return null
+    const previousProfileBase = resolveModelCompactionProfile(previousModel, policy)
+    const currentProfile = resolveModelCompactionProfile(currentModel, policy)
+    if (!previousProfileBase.known || !currentProfile.known) return undefined
+    const activeTokens = readActiveTokens(agent)
+    if (activeTokens === undefined) return undefined
+    const previousProfile = rememberedProfile(agent, previousModel)
+    const reason = compactionModelSwitchReason({
+      previousModel,
+      previousProfile,
+      currentModel,
+      currentProfile,
+      activeTokens,
+      policy,
+    })
+    if (reason !== undefined) return { reason, phase: 'pre_turn', turnModel: currentModel }
+    // Codex runs the normal context-limit check with the new model after
+    // deciding not to compact against the previous model.
+    const status = evaluateCompactionTokenStatus(activeTokens, currentProfile, policy)
+    if (status.tokenLimitReached) {
+      return { reason: 'context_limit', phase: 'pre_turn', turnModel: currentModel }
+    }
+    return null
+  }
+  const runOfficialCompaction = async (agent, decision, signal) => {
+    const session = agent?.session
+    if (session === undefined) return null
+    const selection = fullPrefixSelection(session)
+    if (selection === null) return null
+    const key = agentKey(agent)
+    setCompactionTriggerMetadata(key, {
+      trigger: 'auto',
+      reason: decision.reason,
+      implementation: 'responses',
+      phase: decision.phase,
+      strategy: 'memento',
+    })
+    setCompactionTurnModel(key, decision.turnModel ?? currentModelFor(agent) ?? previousModelFor(agent))
+    const previousTrigger = currentTrigger
+    currentTrigger = 'auto'
+    try {
+      return await engine.compactRegion(selection.start, selection.end, agent, signal)
+    } finally {
+      currentTrigger = previousTrigger
+      clearCompactionTriggerMetadata(key)
+      clearCompactionTurnModel(key)
+    }
+  }
   const hookOptions = {
     model: config.hookModel ?? 'gpt-5.5',
     trustProject: config.hooksTrustProject === true,
@@ -204,6 +386,10 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on === 'function') {
     ctx.on('agent/pre-step', async (payload, next) => {
+      const selectedModel = payload?.modelSelection?.model
+      if (typeof selectedModel === 'string' && selectedModel.length > 0) {
+        rememberFingerprint(payload?.agent, selectedModel)
+      }
       const key = agentKey(payload?.agent)
       const abort = pendingAbort.get(key)
       if (abort !== undefined) {
@@ -216,6 +402,11 @@ export function apply(ctx, config = {}) {
 
   if (typeof original.compactIfNeeded === 'function') {
     engine.compactIfNeeded = async function compactIfNeeded(agent, trigger, signal) {
+      if (trigger === 'pressure') {
+        const decision = decidePressureCompaction(agent)
+        if (decision === null) return null
+        if (decision !== undefined) return runOfficialCompaction(agent, decision, signal)
+      }
       const previous = currentTrigger
       currentTrigger = 'auto'
       try {
@@ -224,6 +415,46 @@ export function apply(ctx, config = {}) {
         currentTrigger = previous
       }
     }
+  }
+
+  if (typeof original.compactPressure === 'function') {
+    engine.compactPressure = async function compactPressure(agent, header, signal, requireBelowThreshold) {
+      const decision = decideModelSwitchCompaction(agent, header)
+      if (decision === null) return null
+      if (decision !== undefined) return runOfficialCompaction(agent, decision, signal)
+      return original.compactPressure.call(this, agent, header, signal, requireBelowThreshold)
+    }
+  }
+
+  if (typeof ctx.on === 'function') {
+    ctx.on('agent/turn-stopping', async ({ agent, signal } = {}) => {
+      try {
+        if (policy.autoCompactTokenLimitScope !== 'total') return
+        if (!(policy.modelPostTurnCompactThresholdPercent > 0)) return
+        if (signal?.aborted === true) return
+        if (typeof meterFor()?.measure !== 'function') return
+        const session = agent?.session
+        if (session === undefined) return
+        const model = currentModelFor(agent) ?? previousModelFor(agent)
+        if (model === undefined) return
+        const profile = resolveModelCompactionProfile(model, policy)
+        if (!profile.known) return
+        const activeTokens = readActiveTokens(agent)
+        if (activeTokens === undefined) return
+        const status = evaluateCompactionTokenStatus(activeTokens, profile, policy)
+        if (!status.turnEndCompactionThresholdReached) return
+        await runOfficialCompaction(agent, { reason: 'context_limit', phase: 'post_turn' }, signal)
+      } catch (error) {
+        // Official post-turn compaction failures preserve the completed turn.
+        // Do not leak a PreCompact auto-stop rejection into the next turn.
+        pendingAbort.delete(agentKey(agent))
+        try {
+          ctx.logger?.warn?.(`post-turn compaction failed: ${error?.message ?? error}; preserving completed turn`)
+        } catch {
+          // Logging is best effort.
+        }
+      }
+    })
   }
 
   if (typeof original.compactRegion === 'function') {
@@ -280,23 +511,6 @@ export function apply(ctx, config = {}) {
       if (preStop !== undefined) throw new Error(preStop)
       const carryover = currentCarryover(agent)
       let result
-      const resolveService = (serviceName) => {
-        try {
-          const fromGet = ctx.get?.(serviceName)
-          if (fromGet !== undefined) return fromGet
-        } catch {
-          // Fall through to direct property access.
-        }
-        for (const candidate of [engine.ctx, ctx]) {
-          try {
-            const value = candidate?.[serviceName]
-            if (value !== undefined) return value
-          } catch {
-            // Property access can throw on contexts without the service injected.
-          }
-        }
-        return undefined
-      }
       const meter = resolveService('tokenMeter')
       const canCustom = typeof engine.summarize === 'function'
         && meter !== undefined
@@ -447,8 +661,10 @@ export function apply(ctx, config = {}) {
     wrapped = false
     pendingAbort.clear()
     if (original.compactIfNeeded !== undefined) engine.compactIfNeeded = original.compactIfNeeded
+    if (original.compactPressure !== undefined) engine.compactPressure = original.compactPressure
     if (original.compactRegion !== undefined) engine.compactRegion = original.compactRegion
     if (original.compactNow !== undefined) engine.compactNow = original.compactNow
+    sessionFingerprints.clear()
   }
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => restore, 'codex-replica compaction hooks')

@@ -730,8 +730,26 @@ provider.
    compaction instruction to Codex's pinned `compact/prompt.md` on
    `purpose: "compaction"` calls and reframes a persisted
    `compact-checkpoint` message as Codex's
-   `summary_prefix.md + summary`; DSH's compaction selection/trigger policy
-   still differs from Codex's. The compaction request now shares the route's
+   `summary_prefix.md + summary`. Auto-compaction triggers now follow Codex
+   0.179.0's local policy (`src/compaction-policy.js` + the compaction wrapper):
+   pre-turn, mid-turn (tool continuation), and opt-in post-turn (`-c
+   model_post_turn_compact_threshold_percent=N` / codex-compaction
+   `modelPostTurnCompactThresholdPercent`) context-limit compaction from
+   server usage, pre-turn `comp_hash_changed` and `model_downshift` switching
+   with the previous model summarizing, Codex's `90%` auto limit and `95%`
+   usable context window defaults, and matching `trigger`/`reason`/`phase`
+   metadata. The wrapper falls back to DSH's compaction-basic thresholds for
+   unknown models or the upstream-gated `body_after_prefix` scope. Responses
+   Lite compaction requests keep their `additional_tools`/multi-agent context
+   without a top-level `tools` field, classic-session -> RLite model switches
+   keep the pinned V1 deferred `multi_agent_v1` surface, and non-Astra GPT-6
+   roles compose Codex's runtime multi-agent usage hints. Residual differences:
+   async/remote-compaction-v2, token-budget `new_context`/reminder prompts and
+   `body_after_prefix`, non-compacting model switches (`<model_switch>` /
+   world-state deltas), cross-process same-slug `comp_hash` catalog changes,
+   DSH token-meter heuristic deltas near thresholds, compaction summarization
+   effort defaulting to the route profile default, and DSH's host compaction
+   lock/error semantics. The compaction request now shares the route's
    selected reasoning effort (Codex's `RequestEffortUsage::Compaction` uses
    the same pinned effort as sampling; the replica pins the route default to
    `config.reasoningEffort || profileFor(model).defaultReasoningLevel || medium`
@@ -996,7 +1014,12 @@ provider.
    compaction-auto` (official `exec` + `exec
    resume --last` pre-turn auto compaction vs DSH two-turn pressure
    compaction), `--scenario compaction-manual` (official app-server
-   `thread/compact/start` vs DSH `/compact`), and a deterministic multi-query
+   `thread/compact/start` vs DSH `/compact`), `--scenario compaction-mid-turn`
+   (usage-driven tool-continuation compaction), `--scenario compaction-post-turn`
+   (explicit post-turn threshold with cold-resume follow-up),
+   `--scenario compaction-comp-hash-change` (classic->RLite comp_hash switch),
+   `--scenario compaction-model-downshift` (same comp_hash 500k->272k model
+   switch with server usage above the new limit), and a deterministic multi-query
    `tool_search` chain), plus the exec-environment scenarios (`tty`,
    `tty-env`, `tty-parallel`) covering unified-exec PTY sessions, env probes,
    and parallel sessions with dynamic session-ID/CODEX env placeholder
@@ -1094,7 +1117,10 @@ provider.
 - `src/goal-state.js` — goal token/budget state
 - `src/policy.js` — DSH sandbox/approval policy resolution and path enforcement
 - `src/model-profiles.js`, `assets/model-profiles.json` — official Codex model
-  profiles; `assets/gpt-6/provenance.json` records extracted prompt assets
+  profiles (including composed runtime multi-agent role hints);
+  `assets/gpt-6/provenance.json` records extracted prompt assets
+- `src/compaction-policy.js` — Codex 0.179.0 auto-compaction trigger policy
+  (context-window limits, post-turn threshold, comp_hash/downshift decisions)
 - `src/responses-transport.js` — classical + RLite Responses transport
 - `src/codex-headers.js` — Codex functional HTTP request headers, metadata
   correlation, and derived User-Agent

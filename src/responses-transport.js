@@ -20,7 +20,7 @@ import { buildSkillsCatalog, PACKAGE_GUIDANCE } from './skills-discovery.js'
 import { reviewRubricText } from './modes.js'
 import { adjustReviewEffort, resolveReviewModel } from './review.js'
 import { applyStructuredExecDescription, codeModeAllToolsSchemaEnabled } from './all-tools.js'
-import { getCompactionCarryover } from './compaction-state.js'
+import { getCompactionCarryover, getCompactionTriggerMetadata, getCompactionTurnModel } from './compaction-state.js'
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { presetConfigOverrides } from './preset-config.js'
@@ -343,7 +343,7 @@ function mergeNamespaceEntries(baseEntries, tools, config = {}, includeMcp = tru
       : `- ${namespace}`))
 }
 
-function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent, v2 = false, forkChild = false) {
+function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent, v2 = false, forkChild = false, legacyMultiAgent = false) {
   const available = new Set((options.tools ?? [])
     .map((tool) => tool?.name)
     .filter((name) => typeof name === 'string'))
@@ -352,8 +352,10 @@ function filterRliteAdditionalTools(additionalTools, options, isReview, isSubage
   const restricted = isReview || (isSubagent && !v2)
   const filtered = []
   for (const namespace of additionalTools ?? []) {
+    if (legacyMultiAgent && namespace.name === 'collaboration') continue
     const tools = (namespace.tools ?? []).filter((tool) =>
       available.has(tool.name)
+      && !(legacyMultiAgent && tool.name === 'list_agent_models')
       && !(restricted && RLITE_BLOCKED_TOOLS.has(tool.name))
       && !(isSubagent && v2 && !forkChild && V2_NON_FORK_CHILD_BLOCKED_TOOLS.has(tool.name))
       && !(isReview && REVIEW_BLOCKED_TOOLS.has(tool.name)))
@@ -361,6 +363,26 @@ function filterRliteAdditionalTools(additionalTools, options, isReview, isSubage
     filtered.push(canonicalizeToolSpec({ ...namespace, type: namespace.type ?? 'namespace', tools }))
   }
   return filtered
+}
+
+// Codex's V1 multi-agent surface exposes list_agent_models as a nested code
+// mode tool inside exec (not as a direct RLite additional tool). Port the
+// missing exec description section for classic-session -> RLite switches.
+function addLegacyCodeModeToolSection(description, tool) {
+  if (typeof description !== 'string' || tool?.name !== 'list_agent_models') return description
+  if (description.includes('### `list_agent_models`')) return description
+  const section = '### `list_agent_models`\n' + `${tool.description ?? ''}\n\nexec tool declaration:\n\`\`\`ts\ndeclare const tools: { list_agent_models(args: {}): Promise<unknown>; };\n\`\`\`\n\n`
+  const headings = [...description.matchAll(/^### `([^`]+)`/gm)]
+  const next = headings.find((match) => match[1] > 'list_agent_models')
+  if (next !== undefined) {
+    return `${description.slice(0, next.index)}${section}${description.slice(next.index)}`
+  }
+  const top = /^## /m.exec(description.slice(description.search(/^### /m)))
+  if (top !== null) {
+    const offset = description.search(/^### /m) + top.index
+    return `${description.slice(0, offset)}${section}${description.slice(offset)}`
+  }
+  return `${description}${description.endsWith('\n') ? '' : '\n'}${section}`
 }
 
 function buildAllowedToolDefs(options, isReview, isSubagent, config = {}) {
@@ -1108,6 +1130,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const useResponsesLite = config.responsesLite === true
     || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
   const rlite = useResponsesLite ? loadGpt6Assets(effectiveModel) : undefined
+  const stateSession = options.sessionId === undefined
+    ? undefined
+    : ensureSessionState(config, String(options.sessionId))
+  // Codex pins a session's multi-agent version from its first model; a
+  // classic (V1) session that switches to a Responses Lite model keeps the V1
+  // deferred multi_agent_v1 surface instead of the RLite collaboration tools.
+  const pinnedMultiAgentVersion = stateSession?.pinnedMultiAgentVersion
+    ?? (profileFor(effectiveModel)?.multiAgentVersion === 'v2' ? 'v2' : 'v1')
+  const legacyRliteSurface = rlite !== undefined && !isReview
+    && pinnedMultiAgentVersion === 'v1' && modelProfile?.multiAgentVersion === 'v2'
   // Codex normalizes original-detail images away for Responses Lite models.
   const imageDetail = modelProfile?.supportsImageDetailOriginal === false || rlite !== undefined
     ? undefined
@@ -1223,7 +1255,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           if (['request_user_input', 'request_user_input_async'].some((name) => available.has(name))) {
             base.set('message_user', 'Ask the user questions.')
           }
-          const lines = mergeNamespaceEntries(base, options.tools, config, !isCompaction)
+          if (legacyRliteSurface) {
+            base.set('multi_agent_v1', 'Tools for spawning and managing sub-agents.')
+          }
+          const lines = mergeNamespaceEntries(base, options.tools, config)
           if (lines.length > 0) {
             toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
           }
@@ -1258,7 +1293,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         }
       }
     }
-    if (rlite !== undefined && modelProfile?.multiAgentVersion === 'v2' && !isReview && !isCompaction) {
+    if (rlite !== undefined && modelProfile?.multiAgentVersion === 'v2' && !isReview && !legacyRliteSurface) {
       const role = wrapMultiAgentTag(forkSnapshot !== undefined ? rlite.roleRoot : (isSubagent ? rlite.roleSubagent : rlite.roleRoot), 'multi_agent_role')
       const mode = wrapMultiAgentTag(
         effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit,
@@ -1947,7 +1982,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     input.push(item)
   }
-  if (rlite !== undefined && !isCompaction) {
+  if (rlite !== undefined) {
     const v2Surface = modelProfile?.multiAgentVersion === 'v2'
     let additionalTools = filterRliteAdditionalTools(
       rlite.additionalTools,
@@ -1956,7 +1991,21 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       isSubagent,
       v2Surface,
       forkSnapshot !== undefined,
+      legacyRliteSurface,
     )
+    if (legacyRliteSurface) {
+      const listAgentTool = (options.tools ?? []).find((tool) => tool?.name === 'list_agent_models')
+      if (listAgentTool !== undefined) {
+        additionalTools = additionalTools.map((namespace) => namespace.name !== 'functions'
+          ? namespace
+          : {
+            ...namespace,
+            tools: namespace.tools.map((tool) => tool.name !== 'exec'
+              ? tool
+              : { ...tool, description: addLegacyCodeModeToolSection(tool.description, listAgentTool) }),
+          })
+      }
+    }
     if (codeModeAllToolsSchemaEnabled(config)) {
       additionalTools = additionalTools.map((namespace) => {
         if (namespace.name !== 'functions') return namespace
@@ -2045,9 +2094,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       : { text: { verbosity: rlite === undefined ? 'low' : (modelProfile?.defaultVerbosity ?? 'low') } }),
   }
   if (isCompaction) {
-    // Codex's local compaction request sends no tools and disables parallel
-    // tool calls.
-    requestFields.tools = []
+    // Codex's local classic compaction request sends no tools and disables
+    // parallel tool calls. Responses Lite compaction keeps its additional_tools
+    // item and omits the top-level tools field.
+    if (rlite === undefined) requestFields.tools = []
     requestFields.parallel_tool_calls = false
   } else if (rlite === undefined) {
     let ordered = reorderTools(
@@ -2271,9 +2321,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           sessionState.turnId = compactionMetadata.turnId
           sessionState.rootTurnId = compactionMetadata.turnId
         }
-      } else if (!isReview && sessionState.preTurnCompactionTurnId === undefined) {
+      } else if (compactionPhase === 'pre_turn' && !isReview && sessionState.preTurnCompactionTurnId === undefined) {
         // Codex's pre-turn compaction opens the upcoming user turn with a
-        // fresh turn id/root turn; the next real user turn reuses it.
+        // fresh turn id/root turn; the next real user turn reuses it. Mid-turn
+        // and post-turn compactions stay inside the current turn.
         const previousTurnId = sessionState.turnId
         sessionState.previousTurnId = previousTurnId
         sessionState.turnId = randomUUID()
@@ -2413,8 +2464,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     metadata.sandbox = policyMode === 'danger-full-access' ? 'none' : 'seccomp'
     metadata.sandbox_mode = policyMode
     metadata.auto_review_enabled = false
-    metadata.node_repl_auto_review_required = modelProfile?.nodeReplAutoReviewRequired === true
-    metadata.node_repl_disabled = modelProfile?.nodeReplDisabled === true
+    const metadataProfile = isCompaction && typeof sessionState.compactionTurnModel === 'string'
+      ? profileFor(sessionState.compactionTurnModel)
+      : modelProfile
+    metadata.node_repl_auto_review_required = metadataProfile?.nodeReplAutoReviewRequired === true
+    metadata.node_repl_disabled = metadataProfile?.nodeReplDisabled === true
     if (workspaces !== undefined) metadata.workspaces = workspaces
     metadata.turn_started_at_unix_ms = sessionState.turnStartedAt ?? Date.now()
     metadata.analytics_enabled = true
@@ -2773,6 +2827,26 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
   } catch {
     // Session header lookup is best-effort; treat the effort as explicit.
+  }
+  if (options.sessionId !== undefined && !isAuxiliaryRequestPurpose(options.purpose)) {
+    try {
+      const sessionState = ensureSessionState(config, String(options.sessionId))
+      if (sessionState.pinnedMultiAgentVersion === undefined) {
+        let initialModel = options.model
+        const events = session?.snapshotEvents?.() ?? []
+        for (const event of events) {
+          if (event?.type !== 'request/header') continue
+          const model = event?.data?.header?.config?.model
+          if (typeof model === 'string' && model.length > 0) {
+            initialModel = model
+            break
+          }
+        }
+        sessionState.pinnedMultiAgentVersion = profileFor(initialModel)?.multiAgentVersion === 'v2' ? 'v2' : 'v1'
+      }
+    } catch {
+      // Best effort: request shaping falls back to the current model profile.
+    }
   }
   const body = buildResponsesRequest(
     filteredOptions,
@@ -3443,16 +3517,25 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       if (event?.type === 'compaction/start') {
         const sessionState = ensureSessionState(config, String(session.id))
         const manual = event?.data?.sourceCommandId !== undefined
-        sessionState.compactionMetadata = {
-          trigger: manual ? 'manual' : 'auto',
-          reason: manual ? 'user_requested' : 'context_limit',
-          implementation: 'responses',
-          phase: manual ? 'standalone_turn' : 'pre_turn',
-          strategy: 'memento',
-        }
+        const triggered = getCompactionTriggerMetadata(session.id)
+        const turnModel = getCompactionTurnModel(session.id)
+        sessionState.compactionMetadata = triggered !== undefined
+          ? triggered
+          : {
+            trigger: manual ? 'manual' : 'auto',
+            reason: manual ? 'user_requested' : 'context_limit',
+            implementation: 'responses',
+            phase: manual ? 'standalone_turn' : 'pre_turn',
+            strategy: 'memento',
+          }
+        if (turnModel !== undefined) sessionState.compactionTurnModel = turnModel
+        else delete sessionState.compactionTurnModel
       } else if (event?.type === 'compaction/end') {
         const sessionState = state.sessions.get(String(session.id))
-        if (sessionState !== undefined) delete sessionState.compactionMetadata
+        if (sessionState !== undefined) {
+          delete sessionState.compactionMetadata
+          delete sessionState.compactionTurnModel
+        }
       }
     })
     ctx.on('agent/disposed', ({ agent }) => {

@@ -2377,7 +2377,10 @@ test('Responses Lite additional_tools are filtered by available tools in officia
   const none = build([])
   assert.equal(none.input.some((item) => item.type === 'additional_tools'), false)
   const compaction = build(['exec', 'sleep'], { purpose: 'compaction' })
-  assert.equal(compaction.input.some((item) => item.type === 'additional_tools'), false)
+  assert.deepEqual(compaction.input[0].tools.map((ns) => [ns.name, ns.tools.map((tool) => tool.name)]), [
+    ['functions', ['exec']],
+    ['clock', ['sleep']],
+  ])
 })
 
 test('Responses Lite role/mode blocks follow profile version, review/subagent and ultra effort', () => {
@@ -2466,10 +2469,11 @@ test('Responses Lite role/mode blocks follow profile version, review/subagent an
   }
 
   const compaction = buildResponsesRequest({ ...base, purpose: 'compaction' }, baseConfig)
-  assert.equal(toolsOf(compaction), undefined)
-  assert.equal(roleOf(compaction), undefined)
-  assert.equal(modeOf(compaction), undefined)
-  assert.deepEqual(compaction.tools, [])
+  assert.deepEqual(namespacedNames(toolsOf(compaction)), namespacedNames(toolsOf(root)))
+  assert.equal(roleOf(compaction).content[0].text.startsWith('<multi_agent_role>You are `/root`'), true)
+  assert.equal(modeOf(compaction).content[0].text.startsWith('<multi_agent_mode>Any earlier instruction'), true)
+  assert.equal(Object.hasOwn(compaction, 'tools'), false)
+  assert.equal(compaction.parallel_tool_calls, false)
 
   const untagged = buildResponsesRequest({ ...base, model: 'gpt-6.2-sol' }, baseConfig)
   assert.equal(roleOf(untagged).content[0].text.startsWith('<multi_agent_role>You are `/root`'), true)

@@ -50,6 +50,9 @@ test('pinned GPT-6 assets carry the official instructions, multi-agent blocks, a
   const gpt62 = loadGpt6Assets('gpt-6.2-astra')
   assert.equal(gpt62.instructions.length, 25933)
   assert.notEqual(gpt62.instructions, assets.instructions)
+  const sol = loadGpt6Assets('gpt-6.2-sol')
+  assert.ok(sol.roleRoot.includes('There are 4 available concurrency slots'))
+  assert.ok(sol.roleRoot.endsWith('set `fork_turns` to `"none"`.'))
 })
 
 test('all official RLite models are covered and provenance hashes match the assets', async () => {

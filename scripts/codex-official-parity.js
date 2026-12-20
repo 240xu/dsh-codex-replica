@@ -257,7 +257,7 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
   })
 }
 
-function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -289,11 +289,28 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
     const insertAt = index + needle.length
     block = `${block.slice(0, insertAt)}\n${configLines.join('\n')}${block.slice(insertAt)}`
   }
+  if (codexCompactionConfig !== undefined) {
+    const needle = "name: '@local/dsh-codex-replica/compaction'"
+    const index = block.indexOf(needle)
+    if (index === -1) fail('preset-codex row has no codex-compaction plugin')
+    const lineStart = block.lastIndexOf('\n', index) + 1
+    const indent = /^\s*/.exec(block.slice(lineStart))[0]
+    const configLines = [`${indent}config:`]
+    for (const [key, value] of Object.entries(codexCompactionConfig)) {
+      if (value === undefined) continue
+      if (typeof value === 'number' || typeof value === 'boolean') configLines.push(`${indent}  ${key}: ${value}`)
+      else if (typeof value === 'string') configLines.push(`${indent}  ${key}: ${JSON.stringify(value)}`)
+      else if (value === null || typeof value === 'object') configLines.push(`${indent}  ${key}: ${JSON.stringify(value)}`)
+      else fail(`unsupported codex compaction config value for ${key}`)
+    }
+    const insertAt = index + needle.length
+    block = `${block.slice(0, insertAt)}\n${configLines.join('\n')}${block.slice(insertAt)}`
+  }
   return block
 }
 
 
-function dshPatch({ gatewayUrl, model, effort, compactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -301,7 +318,22 @@ function dshPatch({ gatewayUrl, model, effort, compactionConfig, modelConfig, re
     `    model: ${model}`,
     ...(effort === undefined ? [] : [`    reasoningEffort: ${effort}`]),
   ].join('\n')
-  return `${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel)}
+  const configuredModels = resumeModel !== undefined && resumeModel !== model ? [model, resumeModel] : [model]
+  const modelCatalog = configuredModels.map((entry) => `          - id: ${entry}
+            name: ${entry}
+            contextWindow: ${contextWindow}
+            maxTokens: ${maxTokens}
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: none
+              low: low
+              medium: medium
+              high: high
+              xhigh: xhigh
+              max: max`).join('\n')
+  return `${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig)}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
@@ -315,20 +347,7 @@ function dshPatch({ gatewayUrl, model, effort, compactionConfig, modelConfig, re
         compat:
           supportsReasoningEffort: true
         models:
-          - id: ${model}
-            name: ${model}
-            contextWindow: ${contextWindow}
-            maxTokens: ${maxTokens}
-            input:
-              - text
-              - image
-            reasoningEfforts:
-              off: none
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max
+${modelCatalog}
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
@@ -2643,12 +2662,179 @@ function compactionAutoScenario() {
     normalizeColdResume: true,
     officialConfigArgs: ['-c', 'model_auto_compact_token_limit=10000'],
     compactionConfig: { thresholdRatio: 0.25, headroomTokens: 1000, retainRatio: 0.1 },
+    codexCompactionConfig: { modelAutoCompactTokenLimit: 10000, modelPostTurnCompactThresholdPercent: 0 },
     modelConfig: { contextWindow: 30000, maxTokens: 1000 },
     fixture: {
       maxRequests: 10,
       responses: [
         { usage: bigUsage, output: [messageOutput('msg_first', firstReply)] },
         { usage: smallUsage, output: [messageOutput('msg_summary', 'SUMMARY-OF-EARLIER-CONTEXT')] },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionMidTurnScenario() {
+  const bigUsage = {
+    input_tokens: 20000,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 20005,
+  }
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-mid-turn',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: "Run printf 'MID-TURN' using exec_command, then reply DONE.",
+    officialConfigArgs: [
+      '-c', 'model_auto_compact_token_limit=10000',
+      '-c', 'model_post_turn_compact_threshold_percent=0',
+    ],
+    codexCompactionConfig: {
+      modelAutoCompactTokenLimit: 10000,
+      modelPostTurnCompactThresholdPercent: 0,
+    },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        {
+          usage: bigUsage,
+          output: [{
+            id: 'fc_mid_1', type: 'function_call', status: 'completed', call_id: 'call_mid_1',
+            name: 'exec_command', arguments: JSON.stringify({ cmd: "printf 'MID-TURN'" }),
+          }],
+        },
+        {
+          when: { contains: 'You are performing a CONTEXT CHECKPOINT COMPACTION' },
+          usage: smallUsage,
+          output: [messageOutput('msg_summary', 'SUMMARY-MID-TURN')],
+        },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionPostTurnScenario() {
+  const bigUsage = {
+    input_tokens: 150000,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 150005,
+  }
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-post-turn',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    followup: 'Now reply DONE.',
+    coldResume: true,
+    coldResumeFromRequest: 3,
+    officialConfigArgs: ['-c', 'model_post_turn_compact_threshold_percent=50'],
+    codexCompactionConfig: { modelPostTurnCompactThresholdPercent: 50 },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: bigUsage, output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        {
+          when: { contains: 'You are performing a CONTEXT CHECKPOINT COMPACTION' },
+          usage: smallUsage,
+          output: [messageOutput('msg_summary', 'SUMMARY-POST-TURN')],
+        },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionCompHashChangeScenario() {
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-comp-hash-change',
+    model: 'gpt-5.5',
+    resumeModel: 'gpt-6.3-astra',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    followup: 'Now reply DONE.',
+    coldResume: true,
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: smallUsage, output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        {
+          when: { contains: 'You are performing a CONTEXT CHECKPOINT COMPACTION' },
+          usage: smallUsage,
+          output: [messageOutput('msg_summary', 'SUMMARY-COMP-HASH')],
+        },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionModelDownshiftScenario() {
+  const bigUsage = {
+    input_tokens: 250000,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 250005,
+  }
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-model-downshift',
+    model: 'gpt-6.2-sol',
+    resumeModel: 'gpt-6.3-astra',
+    opaqueItemIds: true,
+    effort: 'low',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    followup: 'Now reply DONE.',
+    coldResume: true,
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: bigUsage, output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        {
+          when: { contains: 'You are performing a CONTEXT CHECKPOINT COMPACTION' },
+          usage: smallUsage,
+          output: [messageOutput('msg_summary', 'SUMMARY-DOWNSHIFT')],
+        },
         { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
       ],
     },
@@ -3046,10 +3232,12 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
   const {
     name: scenarioName,
     model,
+    resumeModel,
     effort,
     prompt,
     followup,
     coldResume = false,
+    coldResumeFromRequest,
     dshCleanCodexHome = false,
     fixture,
     files,
@@ -3063,6 +3251,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     sandbox = 'read-only',
     gitWorkspace,
     compactionConfig,
+    codexCompactionConfig,
     modelConfig,
     officialConfigArgs,
     review,
@@ -3168,7 +3357,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       activeChild = undefined
       if (followup !== undefined) {
         await runCommand(officialBin, [
-          'exec', 'resume', '--last', '--skip-git-repo-check', '-m', model,
+          'exec', 'resume', '--last', '--skip-git-repo-check', '-m', resumeModel ?? model,
           ...providerConfig,
           followup,
         ], {
@@ -3222,8 +3411,10 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({
       gatewayUrl: gateway.url,
       model,
+      resumeModel,
       effort: dshEffort,
       compactionConfig,
+      codexCompactionConfig,
       modelConfig,
       reviewModel,
       bypassHookTrust,
@@ -3269,9 +3460,11 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         onSpawn: (child) => { activeChild = child },
       })
       activeChild = undefined
+      const resumeEnv = { ...firstEnv, CODEX_SDK_RESUME: '1' }
+      if (resumeModel !== undefined) resumeEnv.CODEX_SDK_MODEL = resumeModel
       await runCommand(process.execPath, [sdkDrive, followup], {
         cwd: runCwd,
-        env: { ...firstEnv, CODEX_SDK_RESUME: '1' },
+        env: resumeEnv,
         timeoutMs: 150000,
         onSpawn: (child) => { activeChild = child },
       })
@@ -3343,12 +3536,19 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const dshState = createCanonicalState()
     const warmResume = !coldResume && (normalizeColdResume === true || (followup !== undefined && manualCompaction !== true))
     const resumeKind = coldResume ? 'cold' : warmResume ? 'warm' : undefined
+    const coldResumeStart = Number.isInteger(coldResumeFromRequest) && coldResumeFromRequest > 1 ? coldResumeFromRequest : 2
     const historyMapperFor = (requestIndex, side) => {
       if (resumeKind === undefined) return undefined
       return (value) => {
         if (requestIndex === 0) {
           if (value !== 'new') {
             fail(`history_initialization mismatch for request 1 (${side}): expected "new", got ${JSON.stringify(value)}`)
+          }
+          return value
+        }
+        if (resumeKind === 'cold' && requestIndex + 1 < coldResumeStart) {
+          if (value !== 'new') {
+            fail(`pre-resume request ${requestIndex + 1} (${side}): expected history_initialization "new", got ${JSON.stringify(value)}`)
           }
           return value
         }
@@ -3605,6 +3805,14 @@ const scenarios = args.scenario === 'tools'
     ? [compactionAutoScenario()]
   : args.scenario === 'compaction-manual'
     ? [compactionManualScenario()]
+  : args.scenario === 'compaction-mid-turn'
+    ? [compactionMidTurnScenario()]
+  : args.scenario === 'compaction-post-turn'
+    ? [compactionPostTurnScenario()]
+  : args.scenario === 'compaction-comp-hash-change'
+    ? [compactionCompHashChangeScenario()]
+  : args.scenario === 'compaction-model-downshift'
+    ? [compactionModelDownshiftScenario()]
   : args.scenario === 'followup'
     ? [followupScenario()]
   : args.scenario === 'cold-resume'
