@@ -158,8 +158,11 @@ const BOOTSTRAP_SOURCE = String.raw`
     try {
       const json = JSON.stringify(value);
       return typeof json === 'string' ? json : String(value);
-    } catch {
-      return String(value);
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && typeof error.stack === 'string' && error.stack.length > 0) {
+        throw error.stack;
+      }
+      throw String(error);
     }
   }
 

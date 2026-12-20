@@ -2832,6 +2832,21 @@ test('Code Mode content helper matches official encrypted, iterator, and short-a
   await dispose()
 })
 
+test('Code Mode text helper reports JSON serialization failures like official', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const result = await tools.get('exec').execute({
+    input: 'const value = {}; value.self = value; text(value); text("AFTER")',
+  }, {
+    agent: { id: 'text-error', session: { id: 'text-error-session' } },
+    callId: 'c-text-error',
+    signal: undefined,
+  })
+  assert.match(result, /Script failed/)
+  assert.match(result, /Converting circular structure to JSON/)
+  assert.doesNotMatch(result, /AFTER/)
+  await dispose()
+})
+
 test('Code Mode exit finishes successfully and suppresses later output like official', async () => {
   const { tools, dispose } = makeExecHarness()
   const result = await tools.get('exec').execute({
