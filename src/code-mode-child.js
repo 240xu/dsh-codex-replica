@@ -69,6 +69,9 @@ const BOOTSTRAP_SOURCE = String.raw`
   delete globalThis.__dshToolsJson;
   delete globalThis.__dshStoreJson;
   delete globalThis.console;
+  delete globalThis.Atomics;
+  delete globalThis.SharedArrayBuffer;
+  delete globalThis.WebAssembly;
 
   const toolWaiters = new Map();
   let nextToolId = 1;
