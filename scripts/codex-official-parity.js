@@ -250,6 +250,24 @@ function dshPatch({ gatewayUrl, model, effort }) {
 `
 }
 
+async function prepareWorkspaceFiles(workspace, files) {
+  if (files === undefined) return
+  for (const [relativePath, base64] of Object.entries(files)) {
+    const target = join(workspace, relativePath)
+    await mkdir(dirname(target), { recursive: true })
+    await writeFile(target, Buffer.from(base64, 'base64'))
+  }
+}
+
+async function prepareTextFiles(root, files) {
+  if (files === undefined) return
+  for (const [relativePath, text] of Object.entries(files)) {
+    const target = join(root, relativePath)
+    await mkdir(dirname(target), { recursive: true })
+    await writeFile(target, text)
+  }
+}
+
 function okResponse(text = 'OK') {
   return {
     output: [{
@@ -315,6 +333,144 @@ function rliteToolScenario() {
   }
 }
 
+function skillsScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply with exactly OK.',
+    codexHomeFiles: {
+      'skills/custom-skill/SKILL.md': '---\nname: custom-skill\ndescription: Custom parity skill.\n---\n\n# Custom Skill\n',
+      'skills/hidden-skill/SKILL.md': '---\nname: hidden-skill\ndescription: Hidden parity skill.\n---\n\n# Hidden Skill\n',
+      'skills/hidden-skill/agents/openai.yaml': 'policy:\n  allow_implicit_invocation: false\n',
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function repoSkillsScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply with exactly OK.',
+    workspaceTextFiles: {
+      '.agents/skills/agents-skill/SKILL.md': '---\nname: agents-skill\ndescription: Agents project skill.\n---\n\n# Agents Skill\n',
+      '.codex/skills/codex-skill/SKILL.md': '---\nname: codex-skill\ndescription: Codex project skill.\n---\n\n# Codex Skill\n',
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function viewImageScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Inspect image.png and report what you see.',
+    files: {
+      'image.png': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'fc_view', type: 'function_call', status: 'completed', call_id: 'call_view', name: 'view_image', arguments: JSON.stringify({ path: 'image.png' }) }] },
+        okResponse('VIEW-DONE'),
+      ],
+    },
+  }
+}
+
+function edgeCaseScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Exercise the requested tools and report the outcome.',
+    fixture: {
+      maxRequests: 16,
+      responses: [
+        { output: [{ id: 'fc_pty', type: 'function_call', status: 'completed', call_id: 'call_pty', name: 'exec_command', arguments: JSON.stringify({ cmd: "printf 'PTY-OK'", tty: true, yield_time_ms: 1000 }) }] },
+        { output: [{ id: 'fc_unknown', type: 'function_call', status: 'completed', call_id: 'call_unknown', name: 'write_stdin', arguments: JSON.stringify({ session_id: 999999, chars: '', yield_time_ms: 100 }) }] },
+        { output: [{ id: 'ctc_badpatch', type: 'custom_tool_call', status: 'completed', call_id: 'call_badpatch', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: missing-here.txt\n@@\n-nope\n+yes\n*** End Patch\n' }] },
+        { output: [{ id: 'fc_missing_image', type: 'function_call', status: 'completed', call_id: 'call_missing_image', name: 'view_image', arguments: JSON.stringify({ path: '/nonexistent/codex-parity-image.png' }) }] },
+        { output: [{ id: 'fc_sleep', type: 'function_call', status: 'completed', call_id: 'call_sleep_session', name: 'exec_command', arguments: JSON.stringify({ cmd: 'sleep 5', tty: true, yield_time_ms: 100 }) }] },
+        okResponse('ALL-DONE'),
+      ],
+    },
+  }
+}
+
+function classicListModelsScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Call list_agent_models and report.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'fc_models_classic', type: 'function_call', status: 'completed', call_id: 'call_models_classic', name: 'list_agent_models', arguments: '{}' }] },
+        okResponse('MODELS-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteNotifyScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Notify once from code mode and report.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_notify', type: 'custom_tool_call', status: 'completed', call_id: 'call_notify', name: 'exec', input: 'notify("NOTIFY-1"); text("TAIL")\n' }] },
+        okResponse('NOTIFY-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteYieldScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Yield once from code mode and report.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_yield', type: 'custom_tool_call', status: 'completed', call_id: 'call_yield', name: 'exec', input: '// @exec: {"yield_time_ms": 100}\nyield_control(); text("YIELD-OK")\n' }] },
+        okResponse('YIELD-DONE'),
+      ],
+    },
+  }
+}
+
+function followupScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply with exactly FIRST-REPLY.',
+    followup: 'Reply with exactly SECOND-REPLY.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [
+          { id: 'rs_follow_1', type: 'reasoning', summary: [{ type: 'summary_text', text: 'first plan' }], encrypted_content: 'ENC-FOLLOW-1' },
+          { id: 'msg_first', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'FIRST-REPLY', annotations: [] }] },
+        ] },
+        { output: [
+          { id: 'msg_second', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'SECOND-REPLY', annotations: [] }] },
+        ] },
+      ],
+    },
+  }
+}
+
 function baselineScenario(model) {
   return {
     model,
@@ -329,7 +485,7 @@ function placeholderFor(value, placeholders) {
   return placeholders.get(value)
 }
 
-function canonicalize(body) {
+function canonicalize(body, options = {}) {
   const placeholders = new Map()
   const clone = JSON.parse(JSON.stringify(body))
   // IDs are opaque, but their references must correlate. installation_id is
@@ -348,6 +504,9 @@ function canonicalize(body) {
           if (typeof meta[key] === 'string') meta[key] = placeholderFor(meta[key], placeholders)
         }
         if (meta.turn_started_at_unix_ms !== undefined) meta.turn_started_at_unix_ms = '<ms>'
+        if (options.normalizeColdResume === true && meta.history_initialization === 'cold_resume') {
+          meta.history_initialization = 'new'
+        }
         cm['x-codex-turn-metadata'] = meta
       } catch { /* leave malformed for diff */ }
     }
@@ -360,6 +519,15 @@ function canonicalize(body) {
     .replace(/Chunk ID: [0-9a-f]+/g, 'Chunk ID: <chunk>')
     .replace(/Wall time: [0-9.]+ seconds/g, 'Wall time: <seconds> seconds')
     .replace(/Wall time [0-9.]+ seconds/g, 'Wall time <seconds> seconds')
+    .replace(/Process running with session ID \d+/g, 'Process running with session ID <session>')
+    .replace(/<command_sessions>([\s\S]*?)<\/command_sessions>/g, (_match, body) =>
+      `<command_sessions>${body.replace(/\b\d+\b/g, '<session>')}</command_sessions>`)
+  const normalizeContent = (content) => {
+    if (!Array.isArray(content)) return
+    for (const part of content) {
+      if (part && typeof part.text === 'string') part.text = normalizeRuntimeText(part.text)
+    }
+  }
   if (Array.isArray(clone.input)) {
     for (const item of clone.input) {
       if (item && typeof item.id === 'string') item.id = normalizeGeneratedId(item.id)
@@ -369,6 +537,7 @@ function canonicalize(body) {
           if (part && typeof part.text === 'string') part.text = normalizeRuntimeText(part.text)
         }
       }
+      if (item && item.content !== undefined) normalizeContent(item.content)
     }
   }
   return clone
@@ -392,7 +561,7 @@ function diffValues(a, b, path, out) {
 }
 
 async function runScenario(scenario, { keep, dump } = {}) {
-  const { model, effort, prompt, fixture, sandbox = 'read-only' } = scenario
+  const { model, effort, prompt, followup, fixture, files, workspaceTextFiles, codexHomeFiles, sandbox = 'read-only' } = scenario
   const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
   let activeChild
   let gateway
@@ -403,21 +572,27 @@ async function runScenario(scenario, { keep, dump } = {}) {
     const dshHome = join(workRoot, 'dsh-home')
     const workspace = join(workRoot, 'workspace')
     await Promise.all([mkdir(home, { recursive: true }), mkdir(codexHome, { recursive: true }), mkdir(dshHome, { recursive: true }), mkdir(workspace, { recursive: true })])
+    await prepareWorkspaceFiles(workspace, files)
+    await prepareTextFiles(workspace, workspaceTextFiles)
+    await prepareTextFiles(codexHome, codexHomeFiles)
 
     // 1. Official Codex CLI against the mock gateway. This also installs the
     // official system skills and installation_id into the shared CODEX_HOME.
     gateway = await startMockGateway({ fixture })
     const officialEnv = buildBaseEnv({ home, codexHome, dshHome: join(workRoot, 'official-dsh-home'), modal: undefined })
-    const officialArgs = [
-      'exec', '--skip-git-repo-check', '-C', workspace, '-m', model, '-s', sandbox,
+    const providerConfig = [
       '-c', 'model_provider="mock"',
       '-c', 'model_providers.mock.name="Mock"',
       '-c', `model_providers.mock.base_url="${gateway.url}/v1"`,
       '-c', 'model_providers.mock.env_key="MOCK_API_KEY"',
       '-c', 'model_providers.mock.wire_api="responses"',
+      ...(effort !== undefined ? ['-c', `model_reasoning_effort="${effort}"`] : []),
+    ]
+    const officialArgs = [
+      'exec', '--skip-git-repo-check', '-C', workspace, '-m', model, '-s', sandbox,
+      ...providerConfig,
       prompt,
     ]
-    if (effort !== undefined) officialArgs.splice(8, 0, '-c', `model_reasoning_effort="${effort}"`)
     await runCommand(officialBin, officialArgs, {
       cwd: workspace,
       env: officialEnv,
@@ -425,12 +600,27 @@ async function runScenario(scenario, { keep, dump } = {}) {
       onSpawn: (child) => { activeChild = child },
     })
     activeChild = undefined
+    if (followup !== undefined) {
+      await runCommand(officialBin, [
+        'exec', 'resume', '--last', '--skip-git-repo-check', '-m', model,
+        ...providerConfig,
+        followup,
+      ], {
+        cwd: workspace,
+        env: officialEnv,
+        timeoutMs: 60000,
+        onSpawn: (child) => { activeChild = child },
+      })
+      activeChild = undefined
+    }
     const officialBodies = gateway.requests.map((record) => record.body)
     if (officialBodies.length === 0) fail('official CLI produced no captured request')
     await gateway.close()
     gateway = undefined
     await rm(workspace, { recursive: true, force: true })
     await mkdir(workspace, { recursive: true })
+    await prepareWorkspaceFiles(workspace, files)
+    await prepareTextFiles(workspace, workspaceTextFiles)
 
     // 2. DSH Codex Replica against an identical gateway/fixture/environment.
     const profile = join(dshHome, 'profiles', 'codesdk')
@@ -445,6 +635,7 @@ async function runScenario(scenario, { keep, dump } = {}) {
     dshEnv.CODEX_SDK_EFFORT = effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium')
     dshEnv.CODEX_SDK_TIMEOUT_MS = '120000'
     dshEnv.CODEX_SDK_SETTLE_MS = '0'
+    if (followup !== undefined) dshEnv.CODEX_SDK_FOLLOWUP = followup
     await runCommand(process.execPath, [sdkDrive, prompt], {
       cwd: workspace,
       env: dshEnv,
@@ -470,8 +661,9 @@ async function runScenario(scenario, { keep, dump } = {}) {
     }
     let totalDiffs = 0
     for (let index = 0; index < officialBodies.length; index += 1) {
-      const canonicalOfficial = canonicalize(officialBodies[index])
-      const canonicalDsh = canonicalize(dshBodies[index])
+      const canonicalOptions = { normalizeColdResume: followup !== undefined }
+      const canonicalOfficial = canonicalize(officialBodies[index], canonicalOptions)
+      const canonicalDsh = canonicalize(dshBodies[index], canonicalOptions)
       const diffs = []
       diffValues(canonicalOfficial, canonicalDsh, '', diffs)
       if (diffs.length > 0) {
@@ -481,7 +673,7 @@ async function runScenario(scenario, { keep, dump } = {}) {
         fail(`parity mismatch for ${model}\n${lines.join('\n')}`)
       }
     }
-    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), exact after ID/time canonicalization)\n`)
+    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), exact after ID/time canonicalization${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''})\n`)
   } finally {
     if (activeChild !== undefined && activeChild.exitCode === null) {
       try { activeChild.kill('SIGKILL') } catch { /* ignore */ }
@@ -503,6 +695,22 @@ function withOverrides(scenario) {
 }
 const scenarios = args.scenario === 'tools'
   ? [classicToolScenario(), rliteToolScenario()]
+  : args.scenario === 'followup'
+    ? [followupScenario()]
+  : args.scenario === 'edge'
+    ? [edgeCaseScenario()]
+  : args.scenario === 'image'
+    ? [viewImageScenario()]
+  : args.scenario === 'skills'
+    ? [skillsScenario()]
+  : args.scenario === 'repo-skills'
+    ? [repoSkillsScenario()]
+  : args.scenario === 'classic-list-models'
+    ? [classicListModelsScenario()]
+  : args.scenario === 'rlite-yield'
+    ? [rliteYieldScenario()]
+  : args.scenario === 'rlite-notify'
+    ? [rliteNotifyScenario()]
   : args.scenario === 'classic-tools'
     ? [classicToolScenario()]
     : args.scenario === 'rlite-tools'

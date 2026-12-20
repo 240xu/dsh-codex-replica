@@ -185,7 +185,7 @@ export async function applyCodexPatch(input, cwd, options = {}) {
         info = await stat(source)
       } catch (error) {
         if (error?.code === 'ENOENT') {
-          throw new Error(`apply_patch verification failed: Failed to delete file ${op.path}: No such file or directory`)
+          throw new Error(`apply_patch verification failed: Failed to delete file ${source}: No such file or directory (os error 2)`)
         }
         throw error
       }
@@ -207,10 +207,17 @@ export async function applyCodexPatch(input, cwd, options = {}) {
         ? { text: plannedContents.get(source) }
         : await readText(source)
       if (original === undefined) {
-        throw new Error(`apply_patch verification failed: Failed to read file to update ${op.path}`)
+        let detail = 'No such file or directory (os error 2)'
+        try {
+          const info = await stat(source)
+          if (info.isDirectory()) detail = 'Is a directory (os error 21)'
+        } catch {
+          // Keep the ENOENT detail when the file is absent.
+        }
+        throw new Error(`apply_patch verification failed: Failed to read file to update ${source}: ${detail}`)
       }
       if (original.invalid === true) {
-        throw new Error(`apply_patch verification failed: Failed to read file to update ${op.path}: invalid UTF-8`)
+        throw new Error(`apply_patch verification failed: Failed to read file to update ${source}: invalid UTF-8`)
       }
       const result = applyHunks(normalizeLineEndings(original.text), op.hunks)
       if (!result.ok) {

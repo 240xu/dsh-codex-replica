@@ -87,7 +87,7 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
 ## Verification
 
 ```bash
-npm test              # unit tests (326 passing)
+npm test              # unit tests (328 passing)
 npm run test:mock     # deterministic mock-gateway E2E (classic + RLite + DSH MCP/skills)
 npm run test:parity   # differential CLI parity vs official Codex 0.179.0 (requires official binary)
 ```

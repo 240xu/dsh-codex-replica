@@ -1502,7 +1502,10 @@ test('reasoning output is carried in replayState and replayed before its assista
     }, {})) chunks.push(chunk)
     const finish = chunks.find((chunk) => chunk.type === 'finish')
     assert.ok(finish)
-    assert.deepEqual(finish.replayState, { response: { reasoningItems: [reasoningItem] } })
+    assert.deepEqual(finish.replayState, { response: {
+      reasoningItems: [reasoningItem],
+      messageItems: [{ id: 'msg_1', text: 'answer' }],
+    } })
     const body = buildResponsesRequest({
       model: 'm',
       messages: [
@@ -1518,6 +1521,7 @@ test('reasoning output is carried in replayState and replayed before its assista
     assert.deepEqual(body.input.map((item) => item.type), ['message', 'reasoning', 'message', 'message'])
     assert.deepEqual(body.input[1], { ...reasoningItem, content: null })
     assert.equal(body.input[2].role, 'assistant')
+    assert.equal(body.input[2].id, 'msg_1')
   } finally {
     globalThis.fetch = previousFetch
     if (previousKey === undefined) delete process.env.WBCN_API_KEY
@@ -1544,7 +1548,10 @@ test('response.completed output provides reasoning replayState when no output_it
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
     }, {})) chunks.push(chunk)
     const finish = chunks.find((chunk) => chunk.type === 'finish')
-    assert.deepEqual(finish.replayState, { response: { reasoningItems: [reasoningItem] } })
+    assert.deepEqual(finish.replayState, { response: {
+      reasoningItems: [reasoningItem],
+      messageItems: [{ id: 'msg_2', text: 'ok' }],
+    } })
   } finally {
     globalThis.fetch = previousFetch
     if (previousKey === undefined) delete process.env.WBCN_API_KEY
@@ -1961,6 +1968,7 @@ test('response.completed with only response.output synthesizes blocks, usage and
     assert.equal(finish.reason.kind, 'tool-calls')
     assert.deepEqual(finish.replayState, { response: {
       reasoningItems: [reasoningItem],
+      messageItems: [{ id: 'msg_out', text: 'hello' }],
       toolItems: [
         { id: 'fc_out', call_id: 'call_f1', type: 'function_call', name: 'exec_command' },
         { id: 'ctc_out', call_id: 'call_f2', type: 'custom_tool_call', name: 'apply_patch' },
@@ -2424,4 +2432,41 @@ test('RLite custom exec output preserves Code Mode content items and omits histo
     { type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
     { type: 'input_text', text: 'OK' },
   ])
+})
+
+
+test('Code Mode notify outputs replay as extra custom_tool_call_output items', async () => {
+  const { rememberCodeModeNotification } = await import('../src/code-mode-notify.js')
+  rememberCodeModeNotification('sess-notify-history', 'call_notify', 'NOTIFY-1')
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: 'sess-notify-history',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_notify', name: 'exec', arguments: '{"input":"notify(\"NOTIFY-1\"); text(\"TAIL\")"}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_notify' },
+        toolCallId: 'call_notify',
+        content: [
+          { type: 'text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+          { type: 'text', text: 'TAIL' },
+        ],
+      },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true, toolSearchCall: true })
+  const outputs = body.input.filter((item) => item.type === 'custom_tool_call_output')
+  assert.equal(outputs.length, 2)
+  assert.deepEqual(outputs[0].output, [
+    { type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+    { type: 'input_text', text: 'TAIL' },
+  ])
+  assert.equal(outputs[1].name, 'exec')
+  assert.equal(outputs[1].call_id, 'call_notify')
+  assert.equal(outputs[1].output, 'NOTIFY-1')
 })

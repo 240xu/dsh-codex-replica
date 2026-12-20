@@ -17,13 +17,17 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 326 tests passing at the time of this note.
+- `npm test` — 328 tests passing at the time of this note.
 - `npm run test:mock` — deterministic local mock-gateway E2E for both profiles plus DSH integration: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests), gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests), and `codex-mock-e2e-dsh.js` with a real stdio MCP server + project `.dsh/skills` fixture (classic deferred `tool_search` → MCP namespace call → `skills.read`, RLite nested MCP call + skills catalog/`skills.list`, 4 + 2 requests).
 - `npm run test:parity` — differential mock-gateway verification against the
   official Codex 0.179.0 CLI (`scripts/codex-official-parity.js`): baseline
   gpt-5.5 + gpt-6.3-astra requests and scripted classic/RLite tool chains
   match after canonicalizing only nondeterministic IDs, timestamps, and runtime
-  Chunk ID/Wall time values.
+  Chunk ID/Wall time / session/cell ID values; scenarios now cover baselines,
+  tool chains, follow-up turns, error paths, view_image, skills roots, and
+  Code Mode yield/notify.
+- `scripts/codex-official-parity.js` also preserves original view_image bytes
+  and Code Mode notify outputs via `DSH_HOME/cache` sidecars for replay.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -214,8 +218,8 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       provider item id in replay); Code Mode yielded cells are supported
       (`yield_time_ms` / `yield_control()` return `Script running with cell
       ID ...`, and `wait` returns new output, completion, or termination),
-      while `notify()` is folded into the exec result rather than a separate
-      `custom_tool_call_output` item; `send_message` to a cold target may fall
+      `notify()` emits a separate `custom_tool_call_output` item and cell IDs
+      use the official numeric per-session format; `send_message` to a cold target may fall
       back to a wake-capable DSH send; `send_message_to_user_async` uses
       `userQuestions.askTimed` as the available UI channel; async tool result
       shapes may differ from official V2 in edge cases; Codex `agent_type`

@@ -450,3 +450,27 @@ test('codex-skills catalog messages do not advance the Codex user turn id', () =
   assert.equal(meta2.turn_id, meta1.turn_id)
   assert.equal(meta2.root_turn_id, meta1.root_turn_id)
 })
+
+
+test('user skills use the official root order, visibility filter, and prioritized listing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-skills-user-'))
+  try {
+    await mkdir(join(root, 'skills', '.system', 'zeta'), { recursive: true })
+    await writeFile(join(root, 'skills', '.system', 'zeta', 'SKILL.md'), '---\nname: zeta\ndescription: Zeta\n---\n', 'utf8')
+    await mkdir(join(root, 'skills', '.system', 'alpha'), { recursive: true })
+    await writeFile(join(root, 'skills', '.system', 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: Alpha\n---\n', 'utf8')
+    await mkdir(join(root, 'skills', 'custom-skill'), { recursive: true })
+    await writeFile(join(root, 'skills', 'custom-skill', 'SKILL.md'), '---\nname: custom-skill\ndescription: Custom\n---\n', 'utf8')
+    await mkdir(join(root, 'skills', 'hidden-skill', 'agents'), { recursive: true })
+    await writeFile(join(root, 'skills', 'hidden-skill', 'SKILL.md'), '---\nname: hidden-skill\ndescription: Hidden\n---\n', 'utf8')
+    await writeFile(join(root, 'skills', 'hidden-skill', 'agents', 'openai.yaml'), 'policy:\n  allow_implicit_invocation: false\n', 'utf8')
+    const instructions = buildSkillsInstructions(root, true, [])
+    assert.ok(instructions.includes(`- \`r0\` = \`${root}/skills\``))
+    assert.ok(instructions.includes(`- \`r1\` = \`${root}/skills/.system\``))
+    const available = instructions.slice(instructions.indexOf('### Available skills'), instructions.indexOf('### How to use skills'))
+    assert.match(available, /- alpha: \(file: r1\/alpha\/SKILL\.md\)\n- zeta: \(file: r1\/zeta\/SKILL\.md\)\n- custom-skill: \(file: r0\/custom-skill\/SKILL\.md\)/)
+    assert.doesNotMatch(available, /hidden-skill/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

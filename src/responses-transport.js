@@ -20,6 +20,8 @@ import { reviewRubricText } from './modes.js'
 import { getCompactionCarryover } from './compaction-state.js'
 import { findSubagentPathByName, lookupSubagentPath } from './subagent-paths.js'
 import { presetConfigOverrides } from './preset-config.js'
+import { recallImageOriginal } from './image-originals.js'
+import { recallCodeModeNotifications } from './code-mode-notify.js'
 import { loadGpt6Assets, profileFor, requiresResponsesLite } from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import {
@@ -319,26 +321,71 @@ function skillAllowsImplicitInvocation(skillDir) {
   }
 }
 
-export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkills = []) {
-  const systemRoot = join(skillRoot, 'skills', '.system')
-  let names = []
-  try {
-    names = readdirSync(systemRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && existsSync(join(systemRoot, entry.name, 'SKILL.md')))
-      .filter((entry) => skillAllowsImplicitInvocation(join(systemRoot, entry.name)))
-      .map((entry) => entry.name)
-      .sort()
-  } catch {
-    names = []
+export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkills = [], options = {}) {
+  const codexHome = skillRoot
+  const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
+  const repoCodexRoot = cwd === undefined ? undefined : join(cwd, '.codex', 'skills')
+  const userRoot = join(codexHome, 'skills')
+  const homeAgentsRoot = join(homedir(), '.agents', 'skills')
+  const systemRoot = join(userRoot, '.system')
+  const repoAgentsRoot = cwd === undefined ? undefined : join(cwd, '.agents', 'skills')
+  const scanSkillRoot = (directory, excludeSystem = false) => {
+    if (directory === undefined) return []
+    let names = []
+    try {
+      names = readdirSync(directory, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .filter((entry) => !(excludeSystem && entry.name === '.system'))
+        .filter((entry) => existsSync(join(directory, entry.name, 'SKILL.md')))
+        .filter((entry) => skillAllowsImplicitInvocation(join(directory, entry.name)))
+        .map((entry) => entry.name)
+        .sort()
+    } catch {
+      names = []
+    }
+    return names
   }
-  const roots = [systemRoot]
-  const rootAliases = new Map([[systemRoot, 'r0']])
-  const entries = []
+  // Official root discovery order: project .codex/skills, legacy user
+  // $CODEX_HOME/skills, $HOME/.agents/skills, system .system cache, then
+  // repository .agents/skills. Empty roots are omitted from the alias table.
+  const rootSpecs = [
+    { directory: repoCodexRoot, prioritized: false, excludeSystem: false },
+    { directory: userRoot, prioritized: false, excludeSystem: true },
+    { directory: homeAgentsRoot, prioritized: false, excludeSystem: true },
+    { directory: systemRoot, prioritized: true, excludeSystem: false },
+    { directory: repoAgentsRoot, prioritized: false, excludeSystem: true },
+  ]
+  const roots = []
+  const rootAliases = new Map()
+  const skillRows = []
   const seen = new Set()
-  for (const name of names) {
-    seen.add(name)
-    entries.push(`- ${name}: (file: r0/${name}/SKILL.md)`)
+  for (const spec of rootSpecs) {
+    const directory = spec.directory
+    if (directory === undefined || rootAliases.has(directory)) continue
+    const names = scanSkillRoot(directory, spec.excludeSystem)
+    if (names.length === 0) continue
+    const alias = `r${roots.length}`
+    roots.push(directory)
+    rootAliases.set(directory, alias)
+    for (const name of names) {
+      if (seen.has(name)) continue
+      seen.add(name)
+      skillRows.push({ name, alias, prioritized: spec.prioritized })
+    }
   }
+  if (roots.length === 0) {
+    roots.push(systemRoot)
+    rootAliases.set(systemRoot, 'r0')
+  }
+  // System/admin skills are prioritized; all remaining skills follow in
+  // alphabetical order across scopes, matching the official prompt catalog.
+  skillRows.sort((left, right) => {
+    if (left.prioritized !== right.prioritized) return left.prioritized ? -1 : 1
+    const byLower = left.name.toLowerCase().localeCompare(right.name.toLowerCase())
+    if (byLower !== 0) return byLower
+    return left.name.localeCompare(right.name)
+  })
+  const entries = skillRows.map((row) => `- ${row.name}: (file: ${row.alias}/${row.name}/SKILL.md)`)
   let hasPackages = false
   for (const skill of Array.isArray(dshSkills) ? dshSkills : []) {
     const name = typeof skill?.name === 'string' ? skill.name : ''
@@ -396,7 +443,6 @@ ${available}
   const usageStart = instructions.indexOf('\n### How to use skills')
   return `${instructions.slice(0, usageStart)}\n</skills_instructions>`
 }
-
 
 function gitOutput(args, cwd) {
   try {
@@ -963,6 +1009,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'),
             modelProfile?.includeSkillsUsageInstructions !== false,
             dshSkills,
+            { cwd: config.__cwd || config.cwd },
           )
           : ''
       if (skills.trim().length > 0) {
@@ -1232,14 +1279,20 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           }
         }
       }
+      const replayMessageItems = Array.isArray(message.source?.replayState?.response?.messageItems)
+        ? message.source.replayState.response.messageItems.filter((item) => item !== null && typeof item === 'object' && typeof item.id === 'string' && item.id.length > 0)
+        : []
+      const usedMessageItems = new Set()
       for (const block of message.content ?? []) {
         if (block.type === 'text' && typeof block.text === 'string') {
+          const messageIndex = replayMessageItems.findIndex((item, index) => !usedMessageItems.has(index) && item.text === block.text)
+          if (messageIndex !== -1) usedMessageItems.add(messageIndex)
           input.push({
             type: 'message',
             role: 'assistant',
             content: [{ type: 'output_text', text: block.text, annotations: [] }],
             status: 'completed',
-            id: stableId('msg', block.text),
+            id: messageIndex !== -1 ? replayMessageItems[messageIndex].id : stableId('msg', block.text),
           })
         } else if (block.type === 'tool-call') {
           const callId = String(block.id)
@@ -1312,7 +1365,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const name = callNames.get(callId)
       const content = Array.isArray(message.content) ? message.content : []
       const hasImage = content.some((block) => block?.type === 'image')
-      const text = truncateHistoryOutput(textOfContent(message.content))
+      const rawText = textOfContent(message.content)
+      const normalizedText = message.isError === true && rawText.startsWith('Error: ')
+        ? rawText.slice('Error: '.length)
+        : rawText
+      const text = truncateHistoryOutput(normalizedText)
       let output = text
       if (hasImage) {
         const items = []
@@ -1365,6 +1422,19 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           call_id: callId,
           output,
         })
+        if (name === 'exec') {
+          const notifications = recallCodeModeNotifications(options.sessionId, callId)
+          for (let index = 0; index < notifications.length; index += 1) {
+            const notification = notifications[index]
+            input.push({
+              type: 'custom_tool_call_output',
+              id: stableId('ctco', `${callId}:notify:${index}:${notification}`),
+              call_id: callId,
+              name: 'exec',
+              output: notification,
+            })
+          }
+        }
       } else {
         input.push({
           type: 'function_call_output',
@@ -2075,6 +2145,11 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     for (const ref of refs) {
       if (imageCache.has(ref.attachmentId)) continue
+      const original = recallImageOriginal(ref)
+      if (original !== undefined) {
+        imageCache.set(ref.attachmentId, imageDataUrl(original.mediaType, original.data))
+        continue
+      }
       try {
         const stored = await attachments.readImage(ref, options.signal)
         imageCache.set(ref.attachmentId, imageDataUrl(stored.ref?.mediaType ?? ref.mediaType, stored.data))
@@ -2222,6 +2297,19 @@ export async function* streamResponses(ctx, options, config = {}) {
   const blocks = new Map()
   const reasoningByIndex = new Map()
   const toolItemsByCallId = new Map()
+  const messageItems = []
+  const rememberMessageItem = (item) => {
+    if (item === null || typeof item !== 'object' || item.type !== 'message') return
+    if (typeof item.id !== 'string' || item.id.length === 0) return
+    const text = typeof item.content === 'string'
+      ? item.content
+      : (Array.isArray(item.content) ? item.content.map((part) => part?.text ?? '').join('') : '')
+    if (text.length === 0) return
+    const existing = messageItems.findIndex((entry) => entry.id === item.id)
+    const entry = { id: item.id, text }
+    if (existing === -1) messageItems.push(entry)
+    else messageItems[existing] = entry
+  }
   const rememberToolItem = (item) => {
     if (item === null || typeof item !== 'object') return
     if (item.type !== 'function_call' && item.type !== 'custom_tool_call' && item.type !== 'tool_search_call') return
@@ -2315,6 +2403,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     const response = {}
     if (items.length > 0) response.reasoningItems = items
+    if (messageItems.length > 0) response.messageItems = messageItems
     if (toolItemsByCallId.size > 0) response.toolItems = [...toolItemsByCallId.values()]
     return Object.keys(response).length > 0 ? { response } : undefined
   }
@@ -2333,6 +2422,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         block.text = full
         push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: full } })
       } else if (item.type === 'message') {
+        rememberMessageItem(item)
         const block = ensureBlock(outputIndex, 'text', item)
         push(yieldBlockStart(block))
         const full = typeof item.content === 'string'
@@ -2475,6 +2565,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         recordStreamEvent(config.captureFile, { item })
         push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
       } else if (block.kind === 'text') {
+        rememberMessageItem(item)
         const full = (item?.content ?? []).map((part) => part.text ?? '').join('') || block.text
         block.text = full
         push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
@@ -2528,6 +2619,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (Array.isArray(responseInfo.output)) {
         responseInfo.output.forEach((item, index) => {
           if (item?.type === 'reasoning') rememberReasoning(Number.isInteger(item.output_index) ? item.output_index : index, item)
+          else if (item?.type === 'message') rememberMessageItem(item)
           else if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') rememberToolItem(item)
         })
       }

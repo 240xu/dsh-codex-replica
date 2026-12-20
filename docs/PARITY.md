@@ -272,8 +272,9 @@ provider.
   MCP servers (on-demand loaders are not); Code Mode yielded cells are
   supported (`exec` returns `Script running with cell ID ...` on
   `yield_time_ms` or `yield_control()`, and `wait` resumes, yields new output,
-  or terminates the cell), while `notify()` output is still folded into the
-  exec result instead of emitting a separate `custom_tool_call_output` item.
+  or terminates the cell); cell IDs are per-session numeric strings like the
+  official runtime, and `notify()` emits a separate `custom_tool_call_output`
+  item after the main exec output in replay.
   The Code Mode runtime is isolated from host objects, runs in a child process
   with a `DONT_CONTEXTIFY` + `codeGeneration:false` VM, and is killable on
   timeout/abort/terminate, but is not a separate OS/V8 sandbox;
@@ -305,7 +306,9 @@ provider.
      emits the same tag pair around a user `input_image` item, using the
      attachment's display name for `path` because DSH's stored attachment ref
      drops the original absolute path; `view_image` tool results stay a bare
-     `input_image` item, matching the official view_image capture;
+     `input_image` item and preserve the original file bytes/media type via a
+     small `DSH_HOME/cache/codex-replica-image-originals` sidecar so alpha PNGs
+     are not replaced by DSH's normalized WebP projection;
    - Codex's review sub-agent spawns a separate review thread with its own
      thread id, while the replica keeps the same DSH session id and derives a
      review thread id for metadata; each new non-review user turn clears the
@@ -752,7 +755,13 @@ provider.
    strings and structure are compared verbatim. Covered scenarios include
    gpt-5.5 and gpt-6.3-astra baselines and scripted classic/RLite tool chains
    (`exec_command`, reasoning replay, custom `apply_patch`, native
-   `tool_search`, RLite `exec` nested tools, `list_agent_models`, `sleep`).
+   `tool_search`, RLite `exec` nested tools, `list_agent_models`, `sleep`,
+   user follow-up turns, error paths, view_image, custom/repo/system skills,
+   Code Mode yield_control cells, and `notify`). `npm run test:parity` runs the
+   full matrix; only opaque IDs, timestamps, runtime timing/session/cell IDs
+   are canonicalized, plus the resumed-process `history_initialization` note
+   for the follow-up scenario where the official CLI cold-resumes while the
+   DSH harness sends an in-process follow-up.
    The official binary is located via `CODEX_OFFICIAL_BIN` or the pinned
    `codex-0.179.0-linux-x64.tgz` archive.
 8. **Golden reference**: the captures live in `docs/evidence/`

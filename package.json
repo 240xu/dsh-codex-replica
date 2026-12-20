@@ -33,7 +33,7 @@
     "test": "node --test tests/*.test.js",
     "sync": "python3 scripts/sync-codex-assets.py",
     "test:mock": "node scripts/codex-mock-e2e.js && node scripts/codex-mock-e2e-rlite.js && node scripts/codex-mock-e2e-dsh.js",
-    "test:parity": "node scripts/codex-official-parity.js && node scripts/codex-official-parity.js --scenario tools"
+    "test:parity": "node scripts/codex-official-parity.js && node scripts/codex-official-parity.js --scenario tools && node scripts/codex-official-parity.js --scenario followup && node scripts/codex-official-parity.js --scenario edge && node scripts/codex-official-parity.js --scenario image && node scripts/codex-official-parity.js --scenario skills && node scripts/codex-official-parity.js --scenario repo-skills && node scripts/codex-official-parity.js --scenario classic-list-models && node scripts/codex-official-parity.js --scenario rlite-yield && node scripts/codex-official-parity.js --scenario rlite-notify"
   },
   "engines": {
     "node": ">=22",

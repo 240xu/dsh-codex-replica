@@ -224,7 +224,7 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
               const skills = typeof config.skillsInstructions === 'string'
                 ? config.skillsInstructions
                 : config.skillsInstructions === true
-                  ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'))
+                  ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'), true, [], { cwd })
                   : ''
               if (skills.trim().length > 0) blocks.push(skills)
               blocks.push(`<permissions instructions>\n${permissionTextFor(policy)}\n</permissions instructions>`)

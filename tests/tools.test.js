@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { recallCodeModeNotifications } from '../src/code-mode-notify.js'
 import assert from 'node:assert/strict'
 import { registerTools } from '../src/tools.js'
 
@@ -1345,7 +1346,8 @@ text('LAST')
 `)
   assert.match(first, /Script completed/)
   assert.ok(Date.now() - started < 1000, 'pending timeouts must not keep exec alive')
-  assert.ok(first.indexOf('FIRST') < first.indexOf('LAST'))
+  assert.doesNotMatch(first, /FIRST/)
+  assert.deepEqual(recallCodeModeNotifications('store-sess-a', 'call-store'), ['FIRST'])
   assert.match(first, /\{"value":42\}/)
   assert.doesNotMatch(first, /LATE/)
   assert.match(first, /clock__curr_time/)
@@ -1371,8 +1373,9 @@ notify('NOTIFY-2')
 text('TAIL')
 `, 'call-store-6')
   assert.match(ordered, /Script completed/)
-  assert.ok(ordered.indexOf('NOTIFY-1') < ordered.indexOf('NOTIFY-2'))
-  assert.ok(ordered.indexOf('NOTIFY-2') < ordered.indexOf('TAIL'))
+  assert.doesNotMatch(ordered, /NOTIFY-1|NOTIFY-2/)
+  assert.match(ordered, /Output:\nTAIL/)
+  assert.deepEqual(recallCodeModeNotifications('store-sess-a', 'call-store-6'), ['NOTIFY-1', 'NOTIFY-2'])
   const allTools = await run(agentA, `text(String(ALL_TOOLS.some((tool) => tool.name === 'exec_command' && tool.description.includes('Runs a command'))))`, 'call-store-7')
   assert.match(allTools, /Output:\ntrue/)
   await dispose()

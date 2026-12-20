@@ -87,7 +87,7 @@ test('apply_patch reports Codex errors for empty patches, missing files and dupl
     )
     await assert.rejects(
       () => applyCodexPatch('*** Begin Patch\n*** Update File: missing.txt\n@@\n-a\n+b\n*** End Patch\n', dir),
-      /apply_patch verification failed: Failed to read file to update missing\.txt/,
+      /apply_patch verification failed: Failed to read file to update .*missing\.txt: No such file or directory \(os error 2\)/,
     )
     const multi = await applyCodexPatch('*** Begin Patch\n*** Update File: a.txt\n@@\n-alpha\n+beta\n*** Update File: a.txt\n@@\n-beta\n+gamma\n*** End Patch\n', dir)
     assert.equal(multi, 'Success. Updated the following files:\nM a.txt\nM a.txt')
@@ -200,7 +200,7 @@ test('apply_patch rejects updating non-UTF-8 source files without corrupting byt
     await writeFile(join(dir, 'bin.dat'), original)
     await assert.rejects(
       () => applyCodexPatch('*** Begin Patch\n*** Update File: bin.dat\n@@\n-b\n+B\n*** End Patch\n', dir),
-      /Failed to read file to update bin\.dat/,
+      /Failed to read file to update .*bin\.dat: invalid UTF-8/,
     )
     assert.deepEqual(await readFile(join(dir, 'bin.dat')), original)
   } finally {

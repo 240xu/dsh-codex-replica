@@ -12,6 +12,8 @@ import { ExecSessionManager } from './exec-sessions.js'
 import { consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
 import { searchDeferredTools } from './tool-search.js'
 import { applyCodexPatch, formatApplyPatchExecOutput } from './apply-patch.js'
+import { rememberImageOriginal } from './image-originals.js'
+import { rememberCodeModeNotification } from './code-mode-notify.js'
 import { readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -117,6 +119,14 @@ function stringDescription(description) {
   return { type: 'string', description }
 }
 
+function osErrorDetail(error) {
+  if (error?.code === 'ENOENT') return 'No such file or directory (os error 2)'
+  if (error?.code === 'EACCES' || error?.code === 'EPERM') return 'Permission denied (os error 13)'
+  if (error?.code === 'EISDIR') return 'Is a directory (os error 21)'
+  if (error?.code === 'ENOTDIR') return 'Not a directory (os error 20)'
+  return error?.message ?? String(error)
+}
+
 function textOutput() {
   return {
     schema: { type: 'string' },
@@ -180,7 +190,7 @@ async function readViewImageFile(ctx, exec, requestedPath, cwd, options = {}) {
   try {
     info = await stat(target)
   } catch (error) {
-    throw new Error(`unable to locate image at \`${rawPath}\`: ${error?.message ?? error}`)
+    throw new Error(`unable to locate image at \`${rawPath}\`: ${osErrorDetail(error)}`)
   }
   if (!info.isFile()) throw new Error(`image path \`${rawPath}\` is not a file`)
   if (info.size > MAX_IMAGE_BYTES) {
@@ -190,7 +200,7 @@ async function readViewImageFile(ctx, exec, requestedPath, cwd, options = {}) {
   try {
     data = await readFile(target)
   } catch (error) {
-    throw new Error(`unable to read image at \`${rawPath}\`: ${error?.message ?? error}`)
+    throw new Error(`unable to read image at \`${rawPath}\`: ${osErrorDetail(error)}`)
   }
   if (data.length > MAX_IMAGE_BYTES) {
     throw new Error('unable to process image: invalid or unsupported image data')
@@ -209,6 +219,7 @@ async function readViewImageFile(ctx, exec, requestedPath, cwd, options = {}) {
       mediaType,
       name: basename(target),
     })
+    rememberImageOriginal(ref, data, mediaType)
     return { target, data, mediaType, ref }
   }
   return { target, data, mediaType }
@@ -645,6 +656,7 @@ export function registerTools(ctx, config = {}) {
   /** @type {Map<string, Map<string, string>>} session-scoped Code Mode store */
   const codeModeStores = new Map()
   const codeModeCells = new Map()
+  const codeModeCellCounters = new Map()
   let codeModeWaitCell
   const pendingAsyncAsks = new Set()
   const disposers = [() => execSessions.dispose()]
@@ -785,6 +797,7 @@ export function registerTools(ctx, config = {}) {
     for (const id of ids) {
       multiAgents.delete(id)
       codeModeStores.delete(id)
+      codeModeCellCounters.delete(id)
     }
     for (const [cellId, cell] of [...codeModeCells]) {
       if (ids.has(String(cell.sessionKey)) || (cell.agentId !== undefined && ids.has(String(cell.agentId)))) {
@@ -1242,9 +1255,12 @@ export function registerTools(ctx, config = {}) {
       }
     }
     const createCodeModeCell = ({ code, maxOutputTokens, nestedTools, storeJson, exec, sessionKey }) => {
+      const nextCellNumber = Number(codeModeCellCounters.get(sessionKey) ?? 0) + 1
+      codeModeCellCounters.set(sessionKey, String(nextCellNumber))
       const cell = {
-        id: `cell-${randomUUID()}`,
+        id: String(nextCellNumber),
         sessionKey,
+        callId: String(exec?.callId ?? ''),
         agentId: exec?.agent?.id,
         startedAt: Date.now(),
         exec,
@@ -1361,6 +1377,10 @@ export function registerTools(ctx, config = {}) {
             cell.output.push(message.text)
             notifyWaiters()
           }
+          return
+        }
+        if (message.type === 'notify') {
+          if (typeof message.text === 'string') rememberCodeModeNotification(cell.sessionKey, cell.callId, message.text)
           return
         }
         if (message.type === 'yield') {

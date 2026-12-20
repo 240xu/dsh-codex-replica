@@ -22,6 +22,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   const setToolResultHandlerHost = globalThis.__dshSetToolResultHandler;
   const sendOutputHost = globalThis.__dshSendOutput;
   const sendStoreHost = globalThis.__dshSendStore;
+  const sendNotifyHost = globalThis.__dshSendNotify;
   const sendYieldHost = globalThis.__dshSendYield;
   const setTimerHost = globalThis.__dshSetTimer;
   const clearTimerHost = globalThis.__dshClearTimer;
@@ -31,6 +32,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   delete globalThis.__dshSetToolResultHandler;
   delete globalThis.__dshSendOutput;
   delete globalThis.__dshSendStore;
+  delete globalThis.__dshSendNotify;
   delete globalThis.__dshSendYield;
   delete globalThis.__dshSetTimer;
   delete globalThis.__dshClearTimer;
@@ -128,7 +130,8 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
 
   function notifyOutput(value) {
-    appendOutput(value);
+    const text = formatValue(value);
+    if (text !== undefined) sendNotifyHost(text);
   }
 
   function mediaUrl(value, directKey, mimePrefix) {
@@ -343,6 +346,10 @@ function handleStart(message) {
   context.__dshSendStore = (key, json) => {
     if (finished || typeof key !== 'string' || typeof json !== 'string') return
     sendMessage({ type: 'store', key, json })
+  }
+  context.__dshSendNotify = (text) => {
+    if (finished || typeof text !== 'string') return
+    sendMessage({ type: 'notify', text })
   }
   context.__dshSendYield = () => {
     if (finished) return
