@@ -274,7 +274,7 @@ async function prepareTextFiles(root, files) {
   }
 }
 
-async function prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes }) {
+async function prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home }) {
   await prepareWorkspaceFiles(workspace, files)
   await prepareTextFiles(workspace, workspaceTextFiles)
   for (const relativePath of directories ?? []) {
@@ -282,6 +282,19 @@ async function prepareWorkspace(workspace, { files, workspaceTextFiles, director
   }
   for (const [relativePath, mode] of Object.entries(modes ?? {})) {
     await chmod(join(workspace, relativePath), mode)
+  }
+  if (gitInit === true) {
+    execFileSync('git', ['init', '-q'], {
+      cwd: workspace,
+      env: { ...process.env, ...(home === undefined ? {} : { HOME: home }), GIT_CONFIG_NOSYSTEM: '1' },
+      stdio: 'ignore',
+    })
+  }
+  for (const [relativePath, target] of Object.entries(symlinks ?? {})) {
+    const linkPath = join(workspace, relativePath)
+    await mkdir(dirname(linkPath), { recursive: true })
+    await rm(linkPath, { recursive: true, force: true })
+    await symlink(target, linkPath)
   }
 }
 
@@ -374,6 +387,91 @@ function repoSkillsScenario() {
     workspaceTextFiles: {
       '.agents/skills/agents-skill/SKILL.md': '---\nname: agents-skill\ndescription: Agents project skill.\n---\n\n# Agents Skill\n',
       '.codex/skills/codex-skill/SKILL.md': '---\nname: codex-skill\ndescription: Codex project skill.\n---\n\n# Codex Skill\n',
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function skillsDiscoveryScenario() {
+  const hidden = (name, yaml) => ({
+    [`skills/${name}/SKILL.md`]: `---\nname: ${name}\ndescription: ${name} desc\n---\n`,
+    [`skills/${name}/agents/openai.yaml`]: yaml,
+  })
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply with exactly OK.',
+    codexHomeFiles: {
+      'skills/front-dir/SKILL.md': '---\nname: front-name\ndescription: Front\n---\n',
+      'skills/quoted-dir/SKILL.md': '---\nname: "quoted-name"\ndescription: "Quoted"\n---\n',
+      'skills/no-front/SKILL.md': 'plain body without frontmatter\n',
+      'skills/no-desc/SKILL.md': '---\nname: no-desc\n---\n',
+      'skills/desc-only/SKILL.md': '---\ndescription: only description\n---\n',
+      'skills/empty-name/SKILL.md': '---\nname: ""\ndescription: D\n---\n',
+      'skills/bad-yaml/SKILL.md': '---\nname: [oops\ndescription: bad\n---\n',
+      'skills/colon-desc/SKILL.md': '---\nname: colon-desc\ndescription: Build for AWS: ECS\n---\n',
+      'skills/long-name/SKILL.md': `---\nname: ${'a'.repeat(65)}\ndescription: D\n---\n`,
+      ...hidden('hidden-false', 'policy:\n  allow_implicit_invocation: false\n'),
+      ...hidden('hidden-comment', 'policy:\n  allow_implicit_invocation: false # comment\n'),
+      ...hidden('hidden-False', 'policy:\n  allow_implicit_invocation: False\n'),
+      ...hidden('hidden-flow', 'policy: { allow_implicit_invocation: false }\n'),
+      ...hidden('hidden-quoted', 'policy:\n  allow_implicit_invocation: "false"\n'),
+      ...hidden('hidden-malformed', 'policy:\n  allow_implicit_invocation: false\n  bad: [\n'),
+      ...hidden('hidden-top', 'allow_implicit_invocation: false\n'),
+      ...hidden('hidden-other', 'other:\n  allow_implicit_invocation: false\n'),
+    },
+    workspaceTextFiles: {
+      'external-skill/SKILL.md': '---\nname: linked-name\ndescription: Linked\n---\n',
+      'external-skill.md': '---\nname: symlinked-md\ndescription: Symlinked\n---\n',
+      'external-false.yaml': 'policy:\n  allow_implicit_invocation: false\n',
+      '.codex/skills/normal/SKILL.md': '---\nname: normal-skill\ndescription: Normal\n---\n',
+      '.codex/skills/nested-group/nested-skill/SKILL.md': '---\nname: nested-skill\ndescription: Nested\n---\n',
+      '.codex/skills/.hidden-dir/SKILL.md': '---\nname: hidden-dir-skill\ndescription: Hidden\n---\n',
+      '.codex/skills/policy-link/SKILL.md': '---\nname: policy-link\ndescription: Policy link\n---\n',
+    },
+    directories: ['.codex/skills/md-is-dir/SKILL.md'],
+    symlinks: {
+      '.codex/skills/link-dir': '../../external-skill',
+      '.codex/skills/normal-link': 'normal',
+      '.codex/skills/md-link/SKILL.md': '../../../external-skill.md',
+      '.codex/skills/policy-link/agents/openai.yaml': '../../../../external-false.yaml',
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function skillsAncestorsScenario() {
+  const hidden = (name, prefix) => ({
+    [`${prefix}/${name}/SKILL.md`]: `---\nname: ${name}\ndescription: ${name} desc\n---\n`,
+    [`${prefix}/${name}/agents/openai.yaml`]: 'policy:\n  allow_implicit_invocation: false\n',
+  })
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply with exactly OK.',
+    gitInit: true,
+    cwd: 'sub/deep',
+    directories: ['sub/deep'],
+    codexHomeFiles: {
+      'skills/u-shared/SKILL.md': '---\nname: shared\ndescription: user shared\n---\n',
+      'skills/Alpha/SKILL.md': '---\nname: Alpha\ndescription: Alpha\n---\n',
+      'skills/beta/SKILL.md': '---\nname: beta\ndescription: beta\n---\n',
+    },
+    workspaceTextFiles: {
+      '.codex/skills/root-codex/SKILL.md': '---\nname: root-codex\ndescription: Root codex\n---\n',
+      '.agents/skills/root-agents/SKILL.md': '---\nname: root-agents\ndescription: Root agents\n---\n',
+      'sub/.codex/skills/sub-codex/SKILL.md': '---\nname: sub-codex\ndescription: Sub codex\n---\n',
+      'sub/.agents/skills/sub-agents/SKILL.md': '---\nname: sub-agents\ndescription: Sub agents\n---\n',
+      'sub/deep/.codex/skills/deep-codex/SKILL.md': '---\nname: deep-codex\ndescription: Deep codex\n---\n',
+      'sub/deep/.agents/skills/deep-agents/SKILL.md': '---\nname: deep-agents\ndescription: Deep agents\n---\n',
+      '.codex/skills/a1/SKILL.md': '---\nname: shared\ndescription: repo codex shared\n---\n',
+      '.agents/skills/b1/SKILL.md': '---\nname: shared\ndescription: repo agents shared\n---\n',
+      'sub/.agents/skills/c1/SKILL.md': '---\nname: shared\ndescription: sub agents shared\n---\n',
+      '.codex/skills/Beta/SKILL.md': '---\nname: Beta\ndescription: Beta\n---\n',
+      ...hidden('hidden-project', '.codex/skills'),
+      ...hidden('hidden-agents', '.agents/skills'),
     },
     fixture: { maxRequests: 8, responses: [okResponse('OK')] },
   }
@@ -1071,7 +1169,8 @@ function normalizeMetadataRawToken(token, normalizeColdResume) {
 }
 
 async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {}) {
-  const { model, effort, prompt, followup, fixture, files, images, workspaceTextFiles, codexHomeFiles, directories, modes, sandbox = 'read-only' } = scenario
+  const { model, effort, prompt, followup, fixture, files, images, workspaceTextFiles, codexHomeFiles, directories, modes, symlinks, gitInit, sandbox = 'read-only' } = scenario
+  const scenarioCwd = scenario.cwd
   const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
   let activeChild
   let gateway
@@ -1081,8 +1180,9 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const codexHome = join(workRoot, 'codex-home')
     const dshHome = join(workRoot, 'dsh-home')
     const workspace = join(workRoot, 'workspace')
-    await Promise.all([mkdir(home, { recursive: true }), mkdir(codexHome, { recursive: true }), mkdir(dshHome, { recursive: true }), mkdir(workspace, { recursive: true })])
-    await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes })
+    const runCwd = scenarioCwd === undefined ? workspace : join(workspace, scenarioCwd)
+    await Promise.all([mkdir(home, { recursive: true }), mkdir(codexHome, { recursive: true }), mkdir(dshHome, { recursive: true }), mkdir(workspace, { recursive: true }), mkdir(runCwd, { recursive: true })])
+    await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home })
     await prepareTextFiles(codexHome, codexHomeFiles)
 
     // 1. Official Codex CLI against the mock gateway. This also installs the
@@ -1100,14 +1200,14 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     ]
     const officialImageArgs = (images ?? []).flatMap((image) => ['-i', image])
     const officialArgs = [
-      'exec', '--skip-git-repo-check', '-C', workspace, '-m', model, '-s', sandbox,
+      'exec', '--skip-git-repo-check', '-C', runCwd, '-m', model, '-s', sandbox,
       ...providerConfig,
       ...officialImageArgs,
       ...(officialImageArgs.length > 0 ? ['--'] : []),
       prompt,
     ]
     await runCommand(officialBin, officialArgs, {
-      cwd: workspace,
+      cwd: runCwd,
       env: officialEnv,
       timeoutMs: 120000,
       onSpawn: (child) => { activeChild = child },
@@ -1119,7 +1219,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         ...providerConfig,
         followup,
       ], {
-        cwd: workspace,
+        cwd: runCwd,
         env: officialEnv,
         timeoutMs: 120000,
         onSpawn: (child) => { activeChild = child },
@@ -1135,7 +1235,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     gateway = undefined
     await rm(workspace, { recursive: true, force: true })
     await mkdir(workspace, { recursive: true })
-    await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes })
+    await mkdir(runCwd, { recursive: true })
+    await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home })
 
     // 2. DSH Codex Replica against an identical gateway/fixture/environment.
     const profile = join(dshHome, 'profiles', 'codesdk')
@@ -1144,7 +1245,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({ gatewayUrl: gateway.url, model, effort: effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium') }))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
-    dshEnv.CODEX_SDK_CWD = workspace
+    dshEnv.CODEX_SDK_CWD = runCwd
     dshEnv.CODEX_SDK_PROVIDER = 'codex-replica'
     dshEnv.CODEX_SDK_MODEL = model
     dshEnv.CODEX_SDK_EFFORT = effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium')
@@ -1168,7 +1269,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       dshEnv.CODEX_SDK_CONTENT_BLOCKS_FILE = blocksFile
     }
     await runCommand(process.execPath, [sdkDrive, prompt], {
-      cwd: workspace,
+      cwd: runCwd,
       env: dshEnv,
       timeoutMs: 150000,
       onSpawn: (child) => { activeChild = child },
@@ -1345,6 +1446,10 @@ const scenarios = args.scenario === 'tools'
     ? [skillsScenario()]
   : args.scenario === 'repo-skills'
     ? [repoSkillsScenario()]
+  : args.scenario === 'skills-discovery'
+    ? [skillsDiscoveryScenario()]
+  : args.scenario === 'skills-ancestors'
+    ? [skillsAncestorsScenario()]
   : args.scenario === 'classic-list-models'
     ? [classicListModelsScenario()]
   : args.scenario === 'rlite-yield'

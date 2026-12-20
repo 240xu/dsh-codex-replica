@@ -468,10 +468,12 @@ function readCodexSkillEntries(source) {
     if (typeof entry.name !== 'string' || entry.name.length === 0) return undefined
     if (typeof entry.description !== 'string') return undefined
     if (entry.filePath !== undefined && typeof entry.filePath !== 'string') return undefined
+    if (entry.source !== undefined && typeof entry.source !== 'string') return undefined
     entries.push({
       name: entry.name,
       description: entry.description,
       ...(entry.filePath === undefined ? {} : { filePath: entry.filePath }),
+      ...(entry.source === undefined ? {} : { source: entry.source }),
     })
   }
   return entries
@@ -479,7 +481,7 @@ function readCodexSkillEntries(source) {
 
 function codexSkillCatalogDigest(entries, incomplete = false) {
   const canonical = entries
-    .map((entry) => JSON.stringify([entry.name, entry.description, entry.filePath ?? null]))
+    .map((entry) => JSON.stringify([entry.name, entry.description, entry.filePath ?? null, entry.source ?? null]))
     .join('\n')
   return createHash('sha256')
     .update(incomplete ? 'incomplete\n' : '')
@@ -605,6 +607,7 @@ async function injectCodexSkills(ctx, payload, messages) {
         name: skill.name,
         description: normalizeSkillDescription(skill.description),
         ...(filePath === undefined ? {} : { filePath }),
+        ...(typeof skill.source === 'string' && skill.source.length > 0 ? { source: skill.source } : {}),
       }
     })
     .filter((entry) => typeof entry.name === 'string' && entry.name.length > 0)

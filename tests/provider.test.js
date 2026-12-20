@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createCodexForwardingAdapter, filterCodexMessages, CODEX_TOOL_ORDER } from '../src/provider.js'
@@ -264,6 +264,68 @@ test('forward capture chmods an existing capture file to 0600', async () => {
     const records = (await readFile(captureFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
     assert.equal(records.length, 1)
     assert.equal(records[0].transport, 'chat-completions-forwarded')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('legacy forwarding merges DSH skills from the codex-skills catalog without replaying it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-provider-skills-'))
+  try {
+    const codexHome = join(dir, 'codex-home')
+    const cwd = join(dir, 'project')
+    await mkdir(join(codexHome, 'skills', '.system', 'sys'), { recursive: true })
+    await writeFile(join(codexHome, 'skills', '.system', 'sys', 'SKILL.md'), '---\nname: sys\ndescription: Sys\n---\n', 'utf8')
+    await mkdir(cwd, { recursive: true })
+    const catalog = {
+      role: 'user',
+      source: {
+        kind: 'codex-skills',
+        entries: [
+          { name: 'demo', description: 'Demo', filePath: join(cwd, '.dsh', 'skills', 'demo', 'SKILL.md') },
+          { name: 'runtime', description: 'Runtime' },
+        ],
+      },
+      id: 'skills-1',
+      content: [{ type: 'text', text: 'CATALOG-MARKER' }],
+    }
+    const user = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }
+    const seen = []
+    const ctx = {
+      get(name) {
+        if (name === 'sessions') return { get: (id) => ({ id, header: { cwd } }) }
+        return undefined
+      },
+      llm: {
+        async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+        async *stream(options) {
+          seen.push(options)
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      },
+    }
+    const adapter = createCodexForwardingAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      skillsInstructions: true,
+      codexHome,
+    })
+    for await (const _chunk of adapter.stream({
+      provider: 'codex-replica',
+      model: 'm',
+      sessionId: 's-legacy-skills',
+      messages: [catalog, user],
+    })) { /* drain */ }
+    assert.equal(seen.length, 1)
+    const messages = seen[0].messages
+    assert.equal(messages[0].role, 'developer')
+    const text = messages[0].content.map((part) => part.text).join('\n')
+    assert.match(text, /- sys: \(file: r0\/sys\/SKILL\.md\)/)
+    assert.match(text, /- demo: \(file: r1\/SKILL\.md\)/)
+    assert.match(text, /- runtime: \(package: runtime\)/)
+    assert.equal(JSON.stringify(messages).includes('CATALOG-MARKER'), false)
+    assert.equal(messages.some((message) => message.source?.kind === 'codex-skills'), false)
+    assert.equal(messages[1].role, 'user')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

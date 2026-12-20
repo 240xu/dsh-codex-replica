@@ -9,7 +9,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, statSync 
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { permissionTextFor, resolvePolicy } from './policy.js'
-import { buildSkillsInstructions, isAuxiliaryRequestPurpose, resolveWorkspaceCwd } from './responses-transport.js'
+import { buildSkillsInstructions, dshSkillsFromMessages, isAuxiliaryRequestPurpose, resolveWorkspaceCwd } from './responses-transport.js'
 
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
@@ -217,8 +217,14 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
       if (options.messages !== undefined) {
         let messages = options.messages
         if (!auxiliary) {
-          messages = filterCodexMessages(options.messages)
-          if (options.sessionId !== undefined && Array.isArray(messages)) {
+          // Keep the durable codex-skills catalog long enough to merge its
+          // entries into the Codex skills instructions, but never forward the
+          // internal catalog message as user input upstream.
+          const withCatalog = filterCodexMessages(options.messages, { keepCodexSkills: true })
+          const dshSkills = dshSkillsFromMessages(withCatalog)
+          const forwarded = filterCodexMessages(withCatalog)
+          messages = forwarded
+          if (options.sessionId !== undefined && Array.isArray(withCatalog)) {
             try {
               const session = ctx.get?.('sessions')?.get?.(options.sessionId)
               const cwd = resolveWorkspaceCwd(ctx, session, undefined)
@@ -227,7 +233,7 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
               const skills = typeof config.skillsInstructions === 'string'
                 ? config.skillsInstructions
                 : config.skillsInstructions === true
-                  ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'), true, [], { cwd })
+                  ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'), true, dshSkills, { cwd })
                   : ''
               if (skills.trim().length > 0) blocks.push(skills)
               blocks.push(`<permissions instructions>\n${permissionTextFor(policy)}\n</permissions instructions>`)
@@ -238,9 +244,10 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
                 role: 'developer',
                 source: { kind: 'codex-context' },
                 content: [{ type: 'text', text: blocks.join('\n\n') }],
-              }, ...messages]
+              }, ...forwarded]
             } catch {
-              // Legacy forwarding is best-effort; keep messages unchanged on failure.
+              // Legacy forwarding is best-effort; keep forwarded messages unchanged on failure.
+              messages = forwarded
             }
           }
         }

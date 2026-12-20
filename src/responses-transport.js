@@ -16,6 +16,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { filterCodexMessages, reorderTools } from './provider.js'
 import { permissionTextFor, resolvePolicy } from './policy.js'
+import { buildSkillsCatalog, PACKAGE_GUIDANCE } from './skills-discovery.js'
 import { reviewRubricText } from './modes.js'
 import { getCompactionCarryover } from './compaction-state.js'
 import { findSubagentPathByName, lookupSubagentPath } from './subagent-paths.js'
@@ -407,7 +408,7 @@ function toolSearchOutputPayload(matchedNames, toolDefs, config = {}) {
   return ordered.map(canonicalizeToolSpec)
 }
 
-function dshSkillsFromMessages(messages) {
+export function dshSkillsFromMessages(messages) {
   let entries = []
   for (const message of Array.isArray(messages) ? messages : []) {
     if (message?.source?.kind !== 'codex-skills') continue
@@ -422,10 +423,12 @@ function dshSkillsFromMessages(messages) {
       if (typeof entry.name !== 'string' || entry.name.length === 0) continue
       const description = typeof entry.description === 'string' ? entry.description : ''
       const filePath = typeof entry.filePath === 'string' && entry.filePath.length > 0 ? entry.filePath : undefined
+      const source = typeof entry.source === 'string' && entry.source.length > 0 ? entry.source : undefined
       validated.push({
         name: entry.name,
         description,
         ...(filePath === undefined ? {} : { filePath }),
+        ...(source === undefined ? {} : { source }),
       })
     }
     entries = validated
@@ -433,115 +436,23 @@ function dshSkillsFromMessages(messages) {
   return entries
 }
 
-function skillAllowsImplicitInvocation(skillDir) {
-  try {
-    const metaPath = join(skillDir, 'agents', 'openai.yaml')
-    if (!existsSync(metaPath)) return true
-    const meta = readFileSync(metaPath, 'utf8')
-    return !/^\s*allow_implicit_invocation:\s*false\s*$/m.test(meta)
-  } catch {
-    return true
-  }
-}
-
 export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkills = [], options = {}) {
   const codexHome = skillRoot
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
-  const repoCodexRoot = cwd === undefined ? undefined : join(cwd, '.codex', 'skills')
-  const userRoot = join(codexHome, 'skills')
-  const homeAgentsRoot = join(homedir(), '.agents', 'skills')
-  const systemRoot = join(userRoot, '.system')
-  const repoAgentsRoot = cwd === undefined ? undefined : join(cwd, '.agents', 'skills')
-  const scanSkillRoot = (directory, excludeSystem = false) => {
-    if (directory === undefined) return []
-    let names = []
-    try {
-      names = readdirSync(directory, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .filter((entry) => !(excludeSystem && entry.name === '.system'))
-        .filter((entry) => existsSync(join(directory, entry.name, 'SKILL.md')))
-        .filter((entry) => skillAllowsImplicitInvocation(join(directory, entry.name)))
-        .map((entry) => entry.name)
-        .sort()
-    } catch {
-      names = []
-    }
-    return names
-  }
-  // Official root discovery order: project .codex/skills, legacy user
-  // $CODEX_HOME/skills, $HOME/.agents/skills, system .system cache, then
-  // repository .agents/skills. Empty roots are omitted from the alias table.
-  const rootSpecs = [
-    { directory: repoCodexRoot, prioritized: false, excludeSystem: false },
-    { directory: userRoot, prioritized: false, excludeSystem: true },
-    { directory: homeAgentsRoot, prioritized: false, excludeSystem: true },
-    { directory: systemRoot, prioritized: true, excludeSystem: false },
-    { directory: repoAgentsRoot, prioritized: false, excludeSystem: true },
-  ]
-  const roots = []
-  const rootAliases = new Map()
-  const skillRows = []
-  const seen = new Set()
-  for (const spec of rootSpecs) {
-    const directory = spec.directory
-    if (directory === undefined || rootAliases.has(directory)) continue
-    const names = scanSkillRoot(directory, spec.excludeSystem)
-    if (names.length === 0) continue
-    const alias = `r${roots.length}`
-    roots.push(directory)
-    rootAliases.set(directory, alias)
-    for (const name of names) {
-      if (seen.has(name)) continue
-      seen.add(name)
-      skillRows.push({ name, alias, prioritized: spec.prioritized })
-    }
-  }
-  if (roots.length === 0) {
-    roots.push(systemRoot)
-    rootAliases.set(systemRoot, 'r0')
-  }
-  // System/admin skills are prioritized; all remaining skills follow in
-  // alphabetical order across scopes, matching the official prompt catalog.
-  skillRows.sort((left, right) => {
-    if (left.prioritized !== right.prioritized) return left.prioritized ? -1 : 1
-    const byLower = left.name.toLowerCase().localeCompare(right.name.toLowerCase())
-    if (byLower !== 0) return byLower
-    return left.name.localeCompare(right.name)
-  })
-  const entries = skillRows.map((row) => `- ${row.name}: (file: ${row.alias}/${row.name}/SKILL.md)`)
-  let hasPackages = false
-  for (const skill of Array.isArray(dshSkills) ? dshSkills : []) {
-    const name = typeof skill?.name === 'string' ? skill.name : ''
-    if (name.length === 0 || seen.has(name)) continue
-    seen.add(name)
-    if (typeof skill.filePath === 'string' && skill.filePath.length > 0) {
-      const directory = dirname(skill.filePath)
-      const file = basename(skill.filePath) || 'SKILL.md'
-      let alias = rootAliases.get(directory)
-      if (alias === undefined) {
-        alias = `r${roots.length}`
-        roots.push(directory)
-        rootAliases.set(directory, alias)
-      }
-      entries.push(`- ${name}: (file: ${alias}/${file})`)
-    } else {
-      hasPackages = true
-      entries.push(`- ${name}: (package: ${name})`)
-    }
-  }
-  const available = entries.length > 0
-    ? entries.join('\n')
-    : '- (no skills installed)'
-  const skillRoots = roots.map((directory, index) => `- \`r${index}\` = \`${directory}\``).join('\n')
+  const { rootLines, available, hasPackages } = buildSkillsCatalog(codexHome, dshSkills, { cwd })
+  const skillRoots = rootLines.join('\n')
   const packageUsage = hasPackages
-    ? '\n- Package entries: Entries marked `(package: <name>)` have no local `SKILL.md` path; call `skills.read` with that package before acting. Use `skills.list` if you need the package list.'
+    ? `\n${PACKAGE_GUIDANCE}`
+    : ''
+  const packageNote = hasPackages && !includeUsage
+    ? `${PACKAGE_GUIDANCE.replace(/^- /u, '')}\n`
     : ''
   const instructions = `<skills_instructions>
 ## Skills
 A skill is a set of local instructions to follow that is stored in a \`SKILL.md\` file. Below is the list of skills that can be used. Each entry includes a name and a short path that can be expanded into an absolute path using the skill roots table.
 ### Skill roots
 ${skillRoots}
-### Available skills
+${packageNote}### Available skills
 ${available}
 ### How to use skills
 - Discovery: The list above is the skills available in this session (name + short path). Skill bodies live on disk at the listed paths after expanding the matching alias from \`### Skill roots\`.

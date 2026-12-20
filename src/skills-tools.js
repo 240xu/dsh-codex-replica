@@ -172,11 +172,12 @@ export function registerSkillsTools(ctx) {
       } else if (requested.startsWith('skill://')) {
         const rest = requested.slice('skill://'.length)
         const slash = rest.indexOf('/')
-        if (slash === -1) {
-          relative = rest === packageName ? 'SKILL.md' : rest
-        } else {
-          relative = rest.slice(slash + 1)
+        const authority = slash === -1 ? rest : rest.slice(0, slash)
+        const remainder = slash === -1 ? undefined : rest.slice(slash + 1)
+        if (authority.length === 0 || authority !== packageName || remainder === '') {
+          throw new Error(`skill resource "${requested}" is outside the skill directory`)
         }
+        relative = remainder === undefined ? 'SKILL.md' : remainder
         resourceName = relative
       } else {
         relative = requested

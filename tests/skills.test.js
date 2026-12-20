@@ -230,6 +230,7 @@ test('agent/pre-step publishes durable codex-skills catalog and updates it only 
     assert.equal(catalog.source.entries.length, 3)
     assert.deepEqual(catalog.source.entries.map((entry) => entry.name), ['demo', 'opaque', 'runtime'])
     assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').filePath, join(cwd, '.dsh', 'skills', 'demo', 'SKILL.md'))
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').source, 'project-dsh')
     assert.equal(catalog.source.entries.find((entry) => entry.name === 'runtime').filePath, join(skillDir, 'SKILL.md'))
     assert.equal(catalog.source.entries.find((entry) => entry.name === 'opaque').filePath, undefined)
     assert.equal(catalog.source.entries.some((entry) => entry.name === 'hidden'), false)
@@ -382,6 +383,17 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
     assert.equal(runtimeByUri.skill_root, undefined)
     const runtimeBareUri = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'runtime', resource: 'skill://runtime' }, { agent, signal: undefined }))
     assert.equal(runtimeBareUri.contents, 'RUNTIME BODY')
+    const demoUri = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'demo', resource: 'skill://demo/SKILL.md' }, { agent, signal: undefined }))
+    assert.equal(demoUri.contents, 'DEMO BODY')
+    const demoUriResource = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'demo', resource: 'skill://demo/references/guide.md' }, { agent, signal: undefined }))
+    assert.equal(demoUriResource.contents, 'GUIDE BODY')
+    for (const resource of ['skill://other/SKILL.md', 'skill://other', 'skill://../outside.txt', 'skill:///etc/passwd', 'skill://demo/../../outside.txt']) {
+      await assert.rejects(
+        () => harness.tools.get('skills__read').execute({ package: 'demo', resource }, { agent, signal: undefined }),
+        /outside the skill directory/,
+        resource,
+      )
+    }
 
     const outsideSecret = join(dir, 'outside-secret.txt')
     await writeFile(outsideSecret, 'TOP-SECRET', 'utf8')
