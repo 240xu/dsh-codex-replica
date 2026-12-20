@@ -2829,6 +2829,9 @@ test('Code Mode content helper matches official encrypted, iterator, and short-a
   const badResource = await run('content({ type: "resource", resource: { uri: "file:///x" } })', 'c-content-res')
   assert.match(badResource, /Script failed/)
   assert.match(badResource, /Script error:\ncontent expects one MCP ContentBlock/)
+  const badMime = await run('content({ type: "image", data: "AAAA", mimeType: 123 })', 'c-content-mime')
+  assert.match(badMime, /Script failed/)
+  assert.match(badMime, /Script error:\ncontent expects one MCP ContentBlock/)
   await dispose()
 })
 

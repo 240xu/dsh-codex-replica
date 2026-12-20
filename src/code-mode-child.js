@@ -397,6 +397,12 @@ const BOOTSTRAP_SOURCE = String.raw`
     }
     if (data.type === 'image' || data.type === 'audio') {
       if (typeof data.data !== 'string') throw 'content expects one MCP ContentBlock';
+      if (data.mimeType !== undefined && typeof data.mimeType !== 'string') {
+        throw 'content expects one MCP ContentBlock';
+      }
+      if (data.mime_type !== undefined && typeof data.mime_type !== 'string') {
+        throw 'content expects one MCP ContentBlock';
+      }
       const mimeType = typeof data.mimeType === 'string'
         ? data.mimeType
         : (typeof data.mime_type === 'string' ? data.mime_type : 'application/octet-stream');
