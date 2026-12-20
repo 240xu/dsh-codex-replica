@@ -1,16 +1,21 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -73,6 +78,44 @@ function scriptAvailable() {
   } catch {
     return false
   }
+}
+
+function landlockArgv(commandArgv, roots) {
+  return [
+    '/opt/dsh-0300rc/node_modules/@deepseek-ai/node-addon-system-linux-x64/bin/landlock-run',
+    '--ro', '/',
+    '--rw', '/dev/null',
+    '--rw', '/tmp',
+    ...roots.flatMap((root) => ['--rw', root]),
+    '--',
+    ...commandArgv,
+  ]
+}
+
+function landlockSandbox(roots) {
+  return {
+    async confine(argv) {
+      return {
+        argv: landlockArgv(argv, roots),
+        enforcement: 'full',
+        denialSignatures: ['permission denied'],
+        runnerFailureRules: [{
+          allowedExitCodes: [125],
+          fatalSignatures: ['landlock-run: '],
+          informationalLines: ['landlock-run: partial enforcement (older Landlock ABI)'],
+        }],
+      }
+    },
+  }
+}
+
+function registryRoot() {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user'
+  return join('/tmp', `.dsh-codex-exec-carveout-${uid}`)
+}
+
+function markerDirFor(targetPath) {
+  return join(registryRoot(), createHash('sha256').update(targetPath).digest('hex').slice(0, 32))
 }
 
 function hasArgSequence(args, sequence) {
@@ -347,6 +390,25 @@ test('workspace-write exec_command protects a gitfile target gitdir', async (t) 
   }
 })
 
+test('workspace-write exec_command fails closed on a symlinked gitfile gitdir component', () => {
+  const root = tempRoot()
+  try {
+    const ws = join(root, 'ws')
+    mkdirSync(join(ws, 'realdir', 'gitdir'), { recursive: true })
+    writeFileSync(join(ws, 'realdir', 'gitdir', 'keep'), 'keep\n')
+    symlinkSync('realdir', join(ws, 'linkdir'))
+    writeFileSync(join(ws, '.git'), 'gitdir: linkdir/gitdir\n')
+    const physicalWs = realpathSync(ws)
+    assert.throws(
+      () => protectWorkspaceMetadata(dshBwrapArgv(['/bin/bash', '-lc', 'true'], [physicalWs])),
+      new RegExp(`cannot enforce sandbox read-only path ${physicalWs}/linkdir/gitdir because it crosses writable symlink ${physicalWs}/linkdir`),
+    )
+    assert.equal(existsSync(join(ws, '.codex')), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('workspace-write exec_command fails closed on symlinked metadata without running the command', async (t) => {
   if (!bwrapAvailable()) {
     t.skip('bwrap unavailable')
@@ -493,6 +555,491 @@ test('workspace-write exec_command leaves non-bwrap runners unchanged', async ()
     const result = await manager.execCommand({ cmd: 'printf ok', login: false }, ws, undefined, 'sess-nonbwrap', { policy, sandbox })
     assert.match(result, /Output:\noknon-bwrap/)
     assert.equal(existsSync(join(ws, '.codex')), false)
+  } finally {
+    manager.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('workspace-write exec_command self-wraps a Landlock runner with bwrap carveouts', async (t) => {
+  if (!bwrapAvailable()) {
+    t.skip('bwrap unavailable')
+    return
+  }
+  const root = tempRoot()
+  const manager = new ExecSessionManager()
+  try {
+    const ws = join(root, 'ws')
+    mkdirSync(join(ws, '.git'), { recursive: true })
+    writeFileSync(join(ws, '.git', 'config'), 'root-config\n')
+    const physicalWs = realpathSync(ws)
+    const policy = { mode: 'workspace-write', workspaceRoot: physicalWs }
+    const sandbox = landlockSandbox([physicalWs])
+    const result = await manager.execCommand({
+      cmd: 'set +e; touch .git/new .codex/new 2>&1; echo "touch=$?"; stat -c "%A %a %F" .codex; printf ok > normal.txt; echo "normal=$?"',
+      login: false,
+    }, physicalWs, undefined, 'sess-landlock', { policy, sandbox })
+    assert.match(result, /touch: cannot touch '\.git\/new': Read-only file system/)
+    assert.match(result, /touch: cannot touch '\.codex\/new': Read-only file system/)
+    assert.match(result, /dr-xr-xr-x 555 directory/)
+    assert.match(result, /normal=0/)
+    assert.equal(readFileSync(join(ws, '.git', 'config'), 'utf8'), 'root-config\n')
+    assert.equal(readFileSync(join(ws, 'normal.txt'), 'utf8'), 'ok')
+    assert.equal(existsSync(join(ws, '.codex')), false)
+    assert.equal(existsSync(join(ws, '.git', 'new')), false)
+  } finally {
+    manager.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('protectWorkspaceMetadata builds bwrap fallback args for a Landlock runner', () => {
+  const root = tempRoot()
+  try {
+    const ws = join(root, 'ws')
+    const extra = join(root, 'extra')
+    mkdirSync(join(ws, '.git'), { recursive: true })
+    mkdirSync(join(extra, '.git'), { recursive: true })
+    writeFileSync(join(ws, '.git', 'config'), '[core]\n')
+    writeFileSync(join(extra, '.git', 'config'), 'extra\n')
+    const physicalWs = realpathSync(ws)
+    const physicalExtra = realpathSync(extra)
+    const originalArgv = ['/bin/bash', '-lc', 'printf ok']
+    const prepared = protectWorkspaceMetadata(landlockArgv(originalArgv, [physicalWs, physicalExtra]), {
+      originalArgv,
+      policy: {
+        mode: 'workspace-write',
+        workspaceRoot: physicalWs,
+        additionalWritableRoots: [physicalExtra],
+      },
+    })
+    try {
+      assert.equal(prepared.argv[0], 'bwrap')
+      assert.deepEqual(prepared.argv.slice(prepared.argv.indexOf('--') + 1), originalArgv)
+      assert.ok(hasArgSequence(prepared.argv, ['--bind', physicalWs, physicalWs]))
+      assert.ok(hasArgSequence(prepared.argv, ['--bind', physicalExtra, physicalExtra]))
+      assert.ok(hasArgSequence(prepared.argv, ['--ro-bind', `${physicalWs}/.git`, `${physicalWs}/.git`]))
+      assert.ok(hasArgSequence(prepared.argv, ['--ro-bind', `${physicalExtra}/.git`, `${physicalExtra}/.git`]))
+      assert.ok(hasArgSequence(prepared.argv, ['--perms', '555', '--tmpfs', `${physicalWs}/.codex`, '--remount-ro', `${physicalWs}/.codex`]))
+    } finally {
+      prepared.cleanup()
+    }
+    assert.equal(existsSync(join(extra, '.codex')), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('protectWorkspaceMetadata preserves a bwrap-compatible custom runner prefix', () => {
+  const root = tempRoot()
+  try {
+    const ws = join(root, 'ws')
+    mkdirSync(ws)
+    const physicalWs = realpathSync(ws)
+    const argv = [
+      '/usr/local/bin/custom-runner',
+      '--wrapper-arg',
+      '--ro-bind', '/', '/',
+      '--dev', '/dev',
+      '--unshare-pid',
+      '--proc', '/proc',
+      '--die-with-parent',
+      '--tmpfs', '/tmp',
+      '--bind', physicalWs, physicalWs,
+      '--',
+      '/bin/bash', '-lc', 'true',
+    ]
+    const prepared = protectWorkspaceMetadata(argv)
+    try {
+      assert.equal(prepared.argv[0], '/usr/local/bin/custom-runner')
+      assert.equal(prepared.argv[1], '--wrapper-arg')
+      assert.ok(hasArgSequence(prepared.argv, ['--bind', physicalWs, physicalWs]))
+      assert.ok(hasArgSequence(prepared.argv, ['--perms', '555', '--tmpfs', `${physicalWs}/.codex`, '--remount-ro', `${physicalWs}/.codex`]))
+      assert.deepEqual(prepared.argv.slice(prepared.argv.indexOf('--') + 1), ['/bin/bash', '-lc', 'true'])
+    } finally {
+      prepared.cleanup()
+    }
+    assert.equal(existsSync(join(ws, '.codex')), false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('workspace-write fallback fails closed when the bwrap probe is unavailable', async () => {
+  const root = tempRoot()
+  const manager = new ExecSessionManager()
+  const originalPath = process.env.PATH
+  try {
+    const ws = join(root, 'ws')
+    const emptyBin = join(root, 'empty-bin')
+    mkdirSync(ws)
+    mkdirSync(emptyBin)
+    const physicalWs = realpathSync(ws)
+    const marker = join(ws, 'marker')
+    process.env.PATH = emptyBin
+    const policy = { mode: 'workspace-write', workspaceRoot: physicalWs }
+    const sandbox = landlockSandbox([physicalWs])
+    const result = await manager.execCommand({
+      cmd: `printf ran > ${JSON.stringify(marker)}`,
+      login: false,
+    }, physicalWs, undefined, 'sess-landlock-probe', { policy, sandbox })
+    assert.match(result, /^Chunk ID: [0-9a-f]{6}\nWall time: \d+\.\d{4} seconds\nProcess exited with code 1\nOriginal token count: \d+\nOutput:\nerror building bubblewrap command: Fatal error: .*bubblewrap/i)
+    assert.equal(existsSync(marker), false)
+    assert.equal(existsSync(join(ws, '.codex')), false)
+  } finally {
+    process.env.PATH = originalPath
+    manager.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('workspace-write exec_command self-wraps an unrecognised bwrap profile', async (t) => {
+  if (!bwrapAvailable()) {
+    t.skip('bwrap unavailable')
+    return
+  }
+  const root = tempRoot()
+  const manager = new ExecSessionManager()
+  try {
+    const ws = join(root, 'ws')
+    mkdirSync(ws)
+    const physicalWs = realpathSync(ws)
+    const policy = { mode: 'workspace-write', workspaceRoot: physicalWs }
+    const sandbox = {
+      async confine(argv) {
+        return {
+          argv: [
+            'bwrap',
+            '--ro-bind', '/', '/',
+            '--dev', '/dev',
+            '--unshare-pid',
+            '--unshare-ipc',
+            '--proc', '/proc',
+            '--die-with-parent',
+            '--tmpfs', '/tmp',
+            '--bind', physicalWs, physicalWs,
+            '--',
+            ...argv,
+          ],
+          enforcement: 'full',
+          denialSignatures: ['read-only file system'],
+          runnerFailureRules: [{ fatalSignatures: ['bwrap: '] }],
+        }
+      },
+    }
+    const result = await manager.execCommand({
+      cmd: 'set +e; touch .codex/new 2>&1; echo "touch=$?"; stat -c "%A %a %F" .codex',
+      login: false,
+    }, physicalWs, undefined, 'sess-bwrap-unknown', { policy, sandbox })
+    assert.match(result, /touch: cannot touch '\.codex\/new': Read-only file system/)
+    assert.match(result, /dr-xr-xr-x 555 directory/)
+    assert.equal(existsSync(join(ws, '.codex')), false)
+  } finally {
+    manager.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('workspace-write root slash fails closed with the official bwrap mkdir error', async (t) => {
+  if (existsSync('/.git')) {
+    t.skip('host /.git already exists')
+    return
+  }
+  const root = tempRoot()
+  const manager = new ExecSessionManager()
+  try {
+    const ws = join(root, 'ws')
+    mkdirSync(ws)
+    const physicalWs = realpathSync(ws)
+    const marker = join(ws, 'marker')
+    const cases = [
+      { workspaceRoot: '/', additionalWritableRoots: undefined, roots: ['/'] },
+      { workspaceRoot: physicalWs, additionalWritableRoots: ['/'], roots: [physicalWs, '/'] },
+    ]
+    for (const testCase of cases) {
+      const policy = {
+        mode: 'workspace-write',
+        workspaceRoot: testCase.workspaceRoot,
+        ...(testCase.additionalWritableRoots ? { additionalWritableRoots: testCase.additionalWritableRoots } : {}),
+      }
+      const sandbox = bwrapSandbox(testCase.roots)
+      const result = await manager.execCommand({
+        cmd: `printf ran > ${JSON.stringify(marker)}`,
+        login: false,
+      }, physicalWs, undefined, 'sess-root-slash', { policy, sandbox })
+      assert.equal(
+        result.replace(/^Chunk ID: [0-9a-f]{6}\nWall time: \d+\.\d{4} seconds\n/, ''),
+        'Process exited with code 1\nOriginal token count: 11\nOutput:\nbwrap: Can\'t mkdir /.git: Permission denied\n',
+      )
+      assert.equal(existsSync(marker), false)
+    }
+    const landlockPolicy = { mode: 'workspace-write', workspaceRoot: '/' }
+    const landlockResult = await manager.execCommand({
+      cmd: `printf ran > ${JSON.stringify(marker)}`,
+      login: false,
+    }, physicalWs, undefined, 'sess-root-slash-landlock', { policy: landlockPolicy, sandbox: landlockSandbox(['/']) })
+    assert.equal(
+      landlockResult.replace(/^Chunk ID: [0-9a-f]{6}\nWall time: \d+\.\d{4} seconds\n/, ''),
+      'Process exited with code 1\nOriginal token count: 11\nOutput:\nbwrap: Can\'t mkdir /.git: Permission denied\n',
+    )
+    assert.equal(existsSync(marker), false)
+  } finally {
+    manager.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('workspace-write empty regular metadata files are bound as mode 600 empty files', async (t) => {
+  if (!bwrapAvailable()) {
+    t.skip('bwrap unavailable')
+    return
+  }
+  const root = tempRoot()
+  const manager = new ExecSessionManager()
+  try {
+    const ws = join(root, 'ws')
+    mkdirSync(ws)
+    writeFileSync(join(ws, '.git'), '', { mode: 0o644 })
+    chmodSync(join(ws, '.git'), 0o644)
+    writeFileSync(join(ws, '.aws'), '', { mode: 0o600 })
+    chmodSync(join(ws, '.aws'), 0o600)
+    writeFileSync(join(ws, '.agents'), 'agents-file\n')
+    chmodSync(join(ws, '.agents'), 0o640)
+    const physicalWs = realpathSync(ws)
+    const policy = { mode: 'workspace-write', workspaceRoot: physicalWs }
+    const sandbox = bwrapSandbox([physicalWs])
+
+    const prepared = protectWorkspaceMetadata(dshBwrapArgv(['/bin/bash', '-lc', 'true'], [physicalWs]))
+    try {
+      const gitTarget = `${physicalWs}/.git`
+      const args = prepared.argv
+      const index = args.findIndex((part, i) => part === '--ro-bind' && args[i + 2] === gitTarget)
+      assert.ok(index > 0)
+      const source = args[index + 1]
+      assert.notEqual(source, gitTarget)
+      assert.equal(existsSync(source), true)
+      assert.equal(statSync(source).mode & 0o7777, 0o600)
+      assert.equal(statSync(source).size, 0)
+      assert.equal(statSync(gitTarget).mode & 0o7777, 0o644)
+    } finally {
+      prepared.cleanup()
+    }
+    const result = await manager.execCommand({
+      cmd: 'set +e; for n in .git .aws .agents; do stat -c "%A %a %F %s" "$n"; done; cat .git; echo "cat=$?"; printf x > .git 2>&1; echo "write=$?"; rm .git 2>&1; echo "rm=$?"',
+      login: false,
+    }, physicalWs, undefined, 'sess-empty-file', { policy, sandbox })
+    assert.match(result, /-rw------- 600 regular empty file 0/)
+    assert.match(result, /-rw-r----- 640 regular file 12/)
+    assert.match(result, /cat=0/)
+    assert.match(result, /write=1/)
+    assert.match(result, /rm: cannot remove '\.git': Device or resource busy/)
+    assert.equal(statSync(join(ws, '.git')).mode & 0o7777, 0o644)
+    assert.equal(statSync(join(ws, '.git')).size, 0)
+    assert.equal(statSync(join(ws, '.aws')).mode & 0o7777, 0o600)
+  } finally {
+    manager.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('symlink metadata failures follow official root and name ordering', () => {
+  const root = tempRoot()
+  try {
+    const ws = join(root, 'ws')
+    const extra = join(root, 'extra')
+    mkdirSync(join(ws, 'realgit'), { recursive: true })
+    mkdirSync(join(extra, 'realgit'), { recursive: true })
+    symlinkSync('realgit', join(ws, '.git'))
+    symlinkSync('realgit', join(extra, '.git'))
+    const physicalWs = realpathSync(ws)
+    const physicalExtra = realpathSync(extra)
+    assert.throws(
+      () => protectWorkspaceMetadata(dshBwrapArgv(['/bin/bash', '-lc', 'true'], [physicalWs, physicalExtra])),
+      new RegExp(`cannot enforce sandbox read-only path ${physicalExtra}/\\.git because it crosses writable symlink ${physicalExtra}/\\.git`),
+    )
+    symlinkSync('realgit', join(ws, '.agents'))
+    symlinkSync('realgit', join(ws, '.aws'))
+    symlinkSync('realgit', join(ws, '.codex'))
+    assert.throws(
+      () => protectWorkspaceMetadata(dshBwrapArgv(['/bin/bash', '-lc', 'true'], [physicalWs])),
+      new RegExp(`cannot enforce sandbox read-only path ${physicalWs}/\\.git because it crosses writable symlink ${physicalWs}/\\.git`),
+    )
+    rmSync(join(ws, '.git'))
+    rmSync(join(ws, '.agents'))
+    assert.throws(
+      () => protectWorkspaceMetadata(dshBwrapArgv(['/bin/bash', '-lc', 'true'], [physicalWs])),
+      new RegExp(`cannot enforce sandbox read-only path ${physicalWs}/\\.codex because it crosses writable symlink ${physicalWs}/\\.codex`),
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('stale carveout markers and synthetic mount points are cleaned after a SIGKILL', async (t) => {
+  if (!bwrapAvailable()) {
+    t.skip('bwrap unavailable')
+    return
+  }
+  const root = tempRoot()
+  let child
+  try {
+    const ws = join(root, 'ws')
+    mkdirSync(ws)
+    writeFileSync(join(ws, '.aws'), '')
+    const physicalWs = realpathSync(ws)
+    const moduleUrl = new URL('../src/exec-carveout.js', import.meta.url).href
+    const childScript = `
+      import { protectWorkspaceMetadata } from ${JSON.stringify(moduleUrl)}
+      const ws = ${JSON.stringify(physicalWs)}
+      const argv = ['bwrap','--ro-bind','/','/','--dev','/dev','--unshare-pid','--proc','/proc','--die-with-parent','--tmpfs','/tmp','--bind',ws,ws,'--','/bin/bash','-lc','sleep 30']
+      protectWorkspaceMetadata(argv)
+      process.stdout.write('READY\\n')
+      setInterval(() => {}, 1000)
+    `
+    child = spawn(process.execPath, ['--input-type=module', '-e', childScript], {
+      cwd: physicalWs,
+      env: process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const ready = await new Promise((resolve, reject) => {
+      let stdout = ''
+      let stderr = ''
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk
+        if (stdout.includes('READY\n')) resolve(undefined)
+      })
+      child.stderr.on('data', (chunk) => { stderr += chunk })
+      child.once('error', reject)
+      child.once('exit', (code, signal) => reject(new Error(`stale-marker child exited early: ${code}/${signal}\n${stderr}`)))
+    })
+    void ready
+    const target = join(physicalWs, '.codex')
+    const markerDir = markerDirFor(target)
+    assert.equal(existsSync(target), true)
+    assert.equal(existsSync(markerDir), true)
+    const childEmptySourcePrefix = `empty-file-${child.pid}-`
+    assert.equal(readdirSync(registryRoot()).some((entry) => entry.startsWith(childEmptySourcePrefix)), true)
+
+    // A stale dead marker must not remove a target that a live owner still uses.
+    const deadMarker = join(markerDir, '999999-dead')
+    const targetInfo = lstatSync(target)
+    writeFileSync(deadMarker, JSON.stringify({
+      version: 1,
+      kind: 'synthetic',
+      path: target,
+      dev: targetInfo.dev,
+      ino: targetInfo.ino,
+    }))
+    const overlapping = protectWorkspaceMetadata(dshBwrapArgv(['/bin/bash', '-lc', 'true'], [physicalWs]))
+    try {
+      assert.equal(existsSync(target), true)
+      const entries = readdirSync(markerDir)
+      assert.equal(entries.includes('999999-dead'), false)
+      assert.equal(entries.length, 2)
+      assert.equal(entries.some((entry) => entry.startsWith(`${process.pid}-`)), true)
+      assert.equal(entries.some((entry) => entry.startsWith(`${child.pid}-`)), true)
+    } finally {
+      overlapping.cleanup()
+    }
+    assert.equal(existsSync(target), true)
+    assert.equal(existsSync(markerDir), true)
+
+    child.kill('SIGKILL')
+    await new Promise((resolve) => child.once('close', resolve))
+    child = undefined
+    assert.equal(existsSync(target), true)
+    assert.equal(existsSync(markerDir), true)
+
+    // The next launch cleans the dead owner's synthetic target and marker,
+    // then creates its own protected mount for the duration of its run.
+    const prepared = protectWorkspaceMetadata(dshBwrapArgv(['/bin/bash', '-lc', 'true'], [physicalWs]))
+    try {
+      assert.equal(existsSync(target), true)
+      assert.equal(existsSync(markerDir), true)
+      const records = readdirSync(markerDir)
+      assert.equal(records.length, 1)
+      assert.equal(records[0].startsWith(`${process.pid}-`), true)
+      assert.equal(readdirSync(registryRoot()).some((entry) => entry.startsWith(childEmptySourcePrefix)), false)
+    } finally {
+      prepared.cleanup()
+    }
+    assert.equal(existsSync(target), false)
+    assert.equal(existsSync(markerDir), false)
+    assert.equal(readdirSync(registryRoot()).some((entry) => entry.startsWith(childEmptySourcePrefix)), false)
+  } finally {
+    if (child !== undefined) {
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+    }
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('stale carveout registry lock files are reclaimed', () => {
+  const root = tempRoot()
+  try {
+    const ws = join(root, 'ws')
+    mkdirSync(ws)
+    const physicalWs = realpathSync(ws)
+    const registry = registryRoot()
+    mkdirSync(registry, { recursive: true, mode: 0o700 })
+    const lockPath = join(registry, 'lock')
+    writeFileSync(lockPath, '')
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(lockPath, old, old)
+    const prepared = protectWorkspaceMetadata(dshBwrapArgv(['/bin/bash', '-lc', 'true'], [physicalWs]))
+    try {
+      assert.equal(existsSync(lockPath), false)
+    } finally {
+      prepared.cleanup()
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('read-only exec_command does not create carveout mount points', async (t) => {
+  if (!bwrapAvailable()) {
+    t.skip('bwrap unavailable')
+    return
+  }
+  const root = tempRoot()
+  const manager = new ExecSessionManager()
+  try {
+    const ws = join(root, 'ws')
+    mkdirSync(join(ws, '.git'), { recursive: true })
+    writeFileSync(join(ws, '.git', 'config'), '[core]\n')
+    const physicalWs = realpathSync(ws)
+    const policy = { mode: 'read-only', workspaceRoot: physicalWs }
+    const sandbox = {
+      async confine(argv) {
+        return {
+          argv: [
+            'bwrap',
+            '--ro-bind', '/', '/',
+            '--dev', '/dev',
+            '--unshare-pid',
+            '--proc', '/proc',
+            '--die-with-parent',
+            '--',
+            ...argv,
+          ],
+          enforcement: 'full',
+          denialSignatures: ['read-only file system'],
+          runnerFailureRules: [{ fatalSignatures: ['bwrap: '] }],
+        }
+      },
+    }
+    const result = await manager.execCommand({
+      cmd: 'set +e; stat -c "%A %a %F" .git; cat .git/config; touch .codex 2>&1; echo "touch=$?"',
+      login: false,
+    }, physicalWs, undefined, 'sess-readonly', { policy, sandbox })
+    assert.match(result, /drwxr-xr-x 755 directory/)
+    assert.match(result, /\[core\]/)
+    assert.match(result, /touch: cannot touch '\.codex': Read-only file system/)
+    assert.equal(existsSync(join(ws, '.codex')), false)
+    assert.equal(statSync(join(ws, '.git')).mode & 0o7777, 0o755)
   } finally {
     manager.dispose()
     rmSync(root, { recursive: true, force: true })

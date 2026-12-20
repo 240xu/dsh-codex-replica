@@ -1178,22 +1178,37 @@ provider.
    `exec_command` under `workspace-write`, the bundle
    post-processes the `ctx.sandbox.confine` argv when it matches DSH's Linux
    bwrap profile (`src/exec-carveout.js`): existing metadata directories and
-   files are remounted with `--ro-bind`, existing empty directories and absent
-   paths get read-only `--perms 555 --tmpfs ... --remount-ro ...` masks (with
-   synthetic mount points guarded by registry markers and removed after the
-   last concurrent child exits), `/tmp` metadata gets ephemeral read-only
-   masks, and a `.git` gitfile's existing gitdir target is carved out as well.
-   Symlinked metadata paths fail closed before spawn, matching official
-   bwrap's build error and tool-result shape; workspace root `/` is left
-   unchanged rather than creating mount points at `/`. The carveout is
-   intentionally bwrap-only:
-   non-bwrap runners (Landlock, Seatbelt, Windows ACL) and unrecognised bwrap
-   layouts pass through unchanged, so they retain the old metadata-write
-   residual; empty regular metadata files are read-only bound with their host
-   mode instead of official's 600 empty-file bind-data (write denial matches).
-   The `exec-carveout` differential scenario covers absent/existing metadata,
-   a workdir subdirectory, additional writable roots, and `/tmp` metadata with
-   strict body/headers/key-order parity. `resolvePolicy` forwards
+   non-empty files are remounted with `--ro-bind`, existing empty regular
+   metadata files are bound to a temporary mode-600 empty file (matching
+   official's 600 display), existing empty directories and absent paths get
+   read-only `--perms 555 --tmpfs ... --remount-ro ...` masks, `/tmp`
+   metadata gets ephemeral read-only masks, and a `.git` gitfile's existing
+   gitdir target is carved out as well. Registry markers record the synthetic
+   path and inode, coordinate concurrent runs, and are removed after the last
+   concurrent child exits; stale locks, dead-owner markers, synthetic mount
+   points, and temporary empty-file sources are reclaimed at the next launch.
+   Symlinked metadata paths and gitfile gitdir symlink chains fail closed
+   before spawn with official root-sorted/name-order error paths and tool-result
+   shape. Workspace or additional root `/` fails closed with official's
+   `bwrap: Can't mkdir /.git: Permission denied` tool output when a root
+   metadata path is missing (and fails closed as unsupported if all four root
+   metadata paths pre-exist), rather than leaving `/` writable. When DSH
+   returns a Landlock runner or an unrecognised bwrap layout, the Linux
+   fallback builds a DSH-equivalent bwrap workspace profile from the original
+   argv and policy, applies the same carveouts, and probes the final mount
+   profile with bwrap before use; a probe failure fails closed. The fallback
+   is Linux-only and replaces unrecognised bwrap layouts with the pinned
+   DSH-equivalent profile (future extra bwrap hardening flags are not
+   preserved); non-Linux runners (Seatbelt, Windows ACL) and arbitrary
+   non-Landlock/non-bwrap runners still pass through unchanged and retain the
+   old metadata-write residual. The `exec-carveout` differential scenario
+   covers absent/existing metadata, empty files, a workdir subdirectory,
+   nested and sibling additional writable roots, and `/tmp` metadata;
+   `exec-carveout-readonly` covers read-only mode; `exec-carveout-root` covers
+   the `/` additional-root boundary; and `exec-carveout-symlink` covers
+   multi-root symlink error ordering, all with strict body/headers/key-order
+   parity. The login-shell snapshot capture uses the same post-processed
+   confinement and cleanup. `resolvePolicy` forwards
    `networkAccess` (`enabled`/`restricted`) when supplied and
    `permissionTextFor` renders the matching Codex template; DSH's current
    sandbox policy exposes no network field and its bwrap profile leaves
@@ -1428,4 +1443,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 545 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 558 passing)

@@ -104,17 +104,25 @@ export async function captureLoginShellEnv({
 } = {}) {
   if (typeof shell !== 'string' || shell.length === 0) return undefined
   let argv = [shell, '-lc', snapshotCaptureScript()]
+  let externalCleanup = () => {}
   if (typeof confine === 'function') {
     try {
       const prepared = await confine(argv)
+      if (typeof prepared?.cleanup === 'function') externalCleanup = prepared.cleanup
       if (!Array.isArray(prepared?.argv) || prepared.argv.length === 0
-        || prepared.argv.some((part) => typeof part !== 'string')) return undefined
+        || prepared.argv.some((part) => typeof part !== 'string')) {
+        externalCleanup()
+        return undefined
+      }
       argv = prepared.argv
     } catch {
       return undefined
     }
   }
-  if (signal?.aborted) return undefined
+  if (signal?.aborted) {
+    externalCleanup()
+    return undefined
+  }
   return await new Promise((resolve) => {
     let child
     try {
@@ -126,6 +134,7 @@ export async function captureLoginShellEnv({
         windowsHide: true,
       })
     } catch {
+      externalCleanup()
       resolve(undefined)
       return
     }
@@ -140,6 +149,7 @@ export async function captureLoginShellEnv({
       if (settled) return
       settled = true
       cleanup()
+      externalCleanup()
       resolve(value)
     }
     const onAbort = () => {

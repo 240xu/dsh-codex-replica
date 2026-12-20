@@ -307,7 +307,23 @@ export class ExecSessionManager {
         sessionId,
         signal,
         confine: sandboxNeeded
-          ? async (captureArgv) => sandbox.confine(captureArgv, sandboxOptions)
+          ? async (captureArgv) => {
+            const capturePrepared = await sandbox.confine(captureArgv, sandboxOptions)
+            if (policy.mode !== 'workspace-write') return capturePrepared
+            if (
+              !Array.isArray(capturePrepared?.argv)
+              || capturePrepared.argv.length === 0
+              || capturePrepared.argv.some((part) => typeof part !== 'string')
+            ) {
+              return capturePrepared
+            }
+            const protectedCapture = protectWorkspaceMetadata(capturePrepared.argv, {
+              originalArgv: captureArgv,
+              policy: sandboxOptions,
+              prepared: capturePrepared,
+            })
+            return { ...capturePrepared, argv: protectedCapture.argv, cleanup: protectedCapture.cleanup }
+          }
           : undefined,
       })
       if (captured !== undefined) {
@@ -317,9 +333,11 @@ export class ExecSessionManager {
         shellArg = '-c'
       }
     }
-    let argv = [shell, shellArg, command]
+    const originalArgv = [shell, shellArg, command]
+    let argv = originalArgv
+    let prepared
     if (sandboxNeeded) {
-      const prepared = await sandbox.confine(argv, sandboxOptions, signal)
+      prepared = await sandbox.confine(argv, sandboxOptions, signal)
       argv = prepared?.argv
       if (!Array.isArray(argv) || argv.length === 0 || argv.some((part) => typeof part !== 'string')) {
         const error = new Error(`SANDBOX_UNAVAILABLE: sandbox mode "${policy.mode}" returned no confined argv`)
@@ -329,7 +347,11 @@ export class ExecSessionManager {
     }
     let carveoutCleanup = () => {}
     if (policy !== undefined && policy.mode === 'workspace-write') {
-      const protectedArgv = protectWorkspaceMetadata(argv)
+      const protectedArgv = protectWorkspaceMetadata(argv, {
+        originalArgv,
+        policy: sandboxOptions,
+        prepared,
+      })
       argv = protectedArgv.argv
       carveoutCleanup = protectedArgv.cleanup
     }
@@ -562,7 +584,9 @@ export class ExecSessionManager {
         if (error?.code === 'SANDBOX_UNAVAILABLE') throw error
         if (error?.code === 'SANDBOX_CARVEOUT_FAILED') {
           const wall = (Date.now() - started) / 1000
-          const output = `error building bubblewrap command: Fatal error: ${error.message}\n`
+          const output = typeof error.output === 'string'
+            ? error.output
+            : `error building bubblewrap command: Fatal error: ${error.message}\n`
           return formatExecOutput({
             chunk: chunkId(),
             wallTimeSeconds: wall,

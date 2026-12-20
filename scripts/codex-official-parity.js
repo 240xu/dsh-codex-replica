@@ -1572,6 +1572,38 @@ function execCarveoutScenario() {
     'mv .git .git-moved',
     'echo "git-mv=$?"',
   ].join('\n')
+  const extraEmptyFilesCommand = [
+    'exec 2>&1',
+    'cd ../extra-empty-files',
+    'printf \'pwd=%s\\n\' "$PWD"',
+    'for n in .git .agents .codex .aws; do',
+    '  printf \'%s \' "$n"',
+    '  stat -c \'%A %a %F %s\' "$n"',
+    '  cat "$n"',
+    '  echo "cat=$?"',
+    '  printf x > "$n"',
+    '  echo "write=$?"',
+    '  rm "$n"',
+    '  echo "rm=$?"',
+    '  mv "$n" "$n-moved"',
+    '  echo "mv=$?"',
+    'done',
+    'printf ok > plain.txt',
+    'echo "plain=$?"',
+  ].join('\n')
+  const nestedExtraCommand = [
+    'exec 2>&1',
+    'cd nested-extra',
+    'printf \'pwd=%s\\n\' "$PWD"',
+    'for n in .git .agents .codex .aws; do',
+    '  printf \'%s \' "$n"',
+    '  stat -c \'%A %a %F\' "$n"',
+    '  touch "$n/new"',
+    '  echo "touch=$?"',
+    'done',
+    'printf ok > allowed.txt',
+    'echo "allowed=$?"',
+  ].join('\n')
   const tmpCommand = [
     'exec 2>&1',
     'for n in .git .agents .codex .aws; do',
@@ -1588,7 +1620,7 @@ function execCarveoutScenario() {
     sandbox: 'workspace-write',
     cwd: 'sub',
     prompt: 'Run the requested workspace metadata read-only checks and report.',
-    directories: ['sub/nested', 'extra-absent', 'extra-existing'],
+    directories: ['sub/nested', 'sub/nested-extra', 'extra-absent', 'extra-existing', 'extra-empty-files'],
     workspaceTextFiles: {
       'sub/.git/config': '[core]\n',
       'sub/.git/hooks/pre-commit': '#!/bin/sh\n',
@@ -1597,22 +1629,147 @@ function execCarveoutScenario() {
       'sub/.GIT/keep.txt': 'upper\n',
       'sub/nested/.git/config': '[core]\nnested\n',
       'sub/nested/plain.txt': 'plain\n',
+      'sub/nested-extra/ordinary.txt': 'ordinary\n',
       'extra-absent/.keep': 'keep\n',
       'extra-existing/.git/config': 'extra git\n',
       'extra-existing/.agents/note.txt': 'extra agents\n',
       'extra-existing/.codex/config.toml': 'extra codex\n',
       'extra-existing/.aws': 'aws-file\n',
+      'extra-empty-files/.git': '',
+      'extra-empty-files/.agents': '',
+      'extra-empty-files/.codex': '',
+      'extra-empty-files/.aws': '',
+      'extra-empty-files/plain.txt': 'plain\n',
     },
-    additionalWritableRoots: ['extra-absent', 'extra-existing'],
+    additionalWritableRoots: ['extra-absent', 'extra-existing', 'extra-empty-files', 'sub/nested-extra'],
     fixture: {
-      maxRequests: 16,
+      maxRequests: 20,
       responses: [
         execCall('call_carveout_1', { cmd: workspaceCommand }),
         execCall('call_carveout_2', { cmd: nestedCommand, workdir: 'nested' }),
         execCall('call_carveout_3', { cmd: extraAbsentCommand }),
         execCall('call_carveout_4', { cmd: extraExistingCommand }),
-        execCall('call_carveout_5', { cmd: tmpCommand }),
+        execCall('call_carveout_5', { cmd: extraEmptyFilesCommand }),
+        execCall('call_carveout_6', { cmd: nestedExtraCommand }),
+        execCall('call_carveout_7', { cmd: tmpCommand }),
         okResponse('CARVEOUT-DONE'),
+      ],
+    },
+  }
+}
+
+function execCarveoutReadonlyScenario() {
+  const execCall = (callId, args) => ({
+    output: [{
+      id: `fc_${callId}`,
+      type: 'function_call',
+      status: 'completed',
+      call_id: callId,
+      name: 'exec_command',
+      arguments: JSON.stringify(args),
+    }],
+  })
+  const command = [
+    'exec 2>&1',
+    'printf \'pwd=%s\\n\' "$PWD"',
+    'for n in .git .agents .codex .aws; do',
+    '  printf \'%s \' "$n"',
+    '  stat -c \'%A %a %F %s\' "$n" 2>&1',
+    'done',
+    'cat .git/config',
+    'cat .agents',
+    'cat .aws',
+    'echo "cat-aws=$?"',
+    'touch .git/new',
+    'echo "touch-git=$?"',
+    'touch .codex',
+    'echo "touch-codex=$?"',
+    'printf changed > normal.txt',
+    'echo "normal=$?"',
+  ].join('\n')
+  return {
+    name: 'exec-carveout-readonly',
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Run the requested read-only metadata checks and report.',
+    workspaceTextFiles: {
+      '.git/config': '[core]\n',
+      '.git/hooks/pre-commit': '#!/bin/sh\n',
+      '.agents': 'agents-file\n',
+      '.aws': '',
+      'normal.txt': 'normal\n',
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        execCall('call_carveout_ro_1', { cmd: command }),
+        okResponse('CARVEOUT-RO-DONE'),
+      ],
+    },
+  }
+}
+
+function execCarveoutRootScenario() {
+  const execCall = (callId, args) => ({
+    output: [{
+      id: `fc_${callId}`,
+      type: 'function_call',
+      status: 'completed',
+      call_id: callId,
+      name: 'exec_command',
+      arguments: JSON.stringify(args),
+    }],
+  })
+  return {
+    name: 'exec-carveout-root',
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Run the requested root writable boundary check and report.',
+    workspaceTextFiles: {
+      'ordinary.txt': 'ordinary\n',
+    },
+    additionalWritableRoots: ['/'],
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        execCall('call_carveout_root_1', { cmd: 'printf ran > marker' }),
+        okResponse('CARVEOUT-ROOT-DONE'),
+      ],
+    },
+  }
+}
+
+function execCarveoutSymlinkScenario() {
+  const execCall = (callId, args) => ({
+    output: [{
+      id: `fc_${callId}`,
+      type: 'function_call',
+      status: 'completed',
+      call_id: callId,
+      name: 'exec_command',
+      arguments: JSON.stringify(args),
+    }],
+  })
+  return {
+    name: 'exec-carveout-symlink',
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    cwd: 'sub',
+    prompt: 'Run the requested symlinked metadata ordering check and report.',
+    directories: ['sub/realdir', 'extra-sym/realdir'],
+    symlinks: {
+      'sub/.git': 'realdir',
+      'extra-sym/.aws': 'realdir',
+    },
+    additionalWritableRoots: ['extra-sym'],
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        execCall('call_carveout_symlink_1', { cmd: 'printf ran > marker' }),
+        okResponse('CARVEOUT-SYMLINK-DONE'),
       ],
     },
   }
@@ -5557,6 +5714,12 @@ const scenarios = args.scenario === 'tools'
     ? [edgeCaseScenario()]
   : args.scenario === 'exec-carveout'
     ? [execCarveoutScenario()]
+  : args.scenario === 'exec-carveout-readonly'
+    ? [execCarveoutReadonlyScenario()]
+  : args.scenario === 'exec-carveout-root'
+    ? [execCarveoutRootScenario()]
+  : args.scenario === 'exec-carveout-symlink'
+    ? [execCarveoutSymlinkScenario()]
   : args.scenario === 'image'
     ? [viewImageScenario()]
   : args.scenario === 'userimage'
