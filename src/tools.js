@@ -1473,6 +1473,7 @@ export function registerTools(ctx, config = {}) {
         id: String(nextCellNumber),
         sessionKey,
         callId: String(exec?.callId ?? ''),
+        activeCallId: String(exec?.callId ?? ''),
         agentId: exec?.agent?.id,
         startedAt: Date.now(),
         exec,
@@ -1595,7 +1596,10 @@ export function registerTools(ctx, config = {}) {
           return
         }
         if (message.type === 'notify') {
-          if (typeof message.text === 'string') rememberCodeModeNotification(cell.sessionKey, cell.callId, message.text)
+          if (typeof message.text === 'string') {
+            const activeCallId = cell.activeCallId ?? cell.callId
+            rememberCodeModeNotification(cell.sessionKey, activeCallId, message.text, cell.callId)
+          }
           return
         }
         if (message.type === 'yield') {
@@ -1701,6 +1705,7 @@ export function registerTools(ctx, config = {}) {
       if (cell === undefined || cell.disposed || cell.sessionKey !== sessionKey) {
         throw new Error(`wait: unknown exec cell ${cellId}`)
       }
+      cell.activeCallId = String(exec?.callId ?? cell.callId)
       const yieldRaw = args?.yield_time_ms === undefined ? 10_000 : Number(args.yield_time_ms)
       if (!Number.isFinite(yieldRaw) || yieldRaw <= 0) throw new Error('wait yield_time_ms must be a positive number')
       const yieldWaitMs = Math.min(3_600_000, Math.max(1, Math.round(yieldRaw)))

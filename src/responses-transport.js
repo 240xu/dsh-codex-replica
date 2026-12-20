@@ -22,7 +22,7 @@ import { getCompactionCarryover } from './compaction-state.js'
 import { findSubagentPathByName, lookupSubagentPath } from './subagent-paths.js'
 import { presetConfigOverrides } from './preset-config.js'
 import { recallImageOriginal } from './image-originals.js'
-import { recallCodeModeGoalObjective, recallCodeModeNotifications } from './code-mode-notify.js'
+import { recallCodeModeGoalObjective, recallCodeModeNotificationRecordsForHistory } from './code-mode-notify.js'
 import { lookupChildFork, rememberRequestInput, rememberResponseToolItems } from './fork-history.js'
 import { loadGpt6Assets, profileFor, requiresResponsesLite } from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
@@ -1715,18 +1715,27 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           call_id: callId,
           output,
         })
+      } else {
+        input.push({
+          type: 'function_call_output',
+          id: stableId('fco', `${callId}:${text}`),
+          call_id: callId,
+          output,
+        })
+      }
+      if (name === 'exec' || name === 'wait') {
+        const notifications = recallCodeModeNotificationRecordsForHistory(options.sessionId, callId)
+        for (let index = 0; index < notifications.length; index += 1) {
+          const notification = notifications[index]
+          input.push({
+            type: 'custom_tool_call_output',
+            id: stableId('ctco', `${notification.callId}:notify:${callId}:${index}:${notification.output}`),
+            call_id: notification.callId,
+            name: 'exec',
+            output: notification.output,
+          })
+        }
         if (name === 'exec') {
-          const notifications = recallCodeModeNotifications(options.sessionId, callId)
-          for (let index = 0; index < notifications.length; index += 1) {
-            const notification = notifications[index]
-            input.push({
-              type: 'custom_tool_call_output',
-              id: stableId('ctco', `${callId}:notify:${index}:${notification}`),
-              call_id: callId,
-              name: 'exec',
-              output: notification,
-            })
-          }
           const goalObjective = recallCodeModeGoalObjective(options.sessionId, callId)
           if (goalObjective !== undefined && config.goalObjectiveContext === true) {
             input.push({
@@ -1738,13 +1747,6 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             })
           }
         }
-      } else {
-        input.push({
-          type: 'function_call_output',
-          id: stableId('fco', `${callId}:${text}`),
-          call_id: callId,
-          output,
-        })
       }
       if (name === 'create_goal' && typeof text === 'string' && config.goalObjectiveContext === true) {
         // Codex's create_goal registers the goal objective as untrusted

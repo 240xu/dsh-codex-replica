@@ -2746,6 +2746,57 @@ test('Code Mode notify outputs replay as extra custom_tool_call_output items', a
   assert.equal(outputs[1].output, 'NOTIFY-1')
 })
 
+test('Code Mode notifications replay after the exec or wait output that produced them', async () => {
+  const { rememberCodeModeNotification } = await import('../src/code-mode-notify.js')
+  rememberCodeModeNotification('sess-notify-wait-history', 'call_exec_nw', 'N1', 'call_exec_nw')
+  rememberCodeModeNotification('sess-notify-wait-history', 'call_wait_nw', 'N2', 'call_exec_nw')
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: 'sess-notify-wait-history',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_exec_nw', name: 'exec', arguments: '{"input":"notify(\\"N1\\")"}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_exec_nw' },
+        toolCallId: 'call_exec_nw',
+        content: [
+          { type: 'text', text: 'Script running with cell ID 1\nWall time 0.1 seconds\nOutput:\n' },
+        ],
+      },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_wait_nw', name: 'wait', arguments: '{"cell_id":"1"}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_wait_nw' },
+        toolCallId: 'call_wait_nw',
+        content: [
+          { type: 'text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+          { type: 'text', text: 'DONE' },
+        ],
+      },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true, toolSearchCall: true })
+  const execOutputIndex = body.input.findIndex((item) => item.type === 'custom_tool_call_output' && item.call_id === 'call_exec_nw' && item.name !== 'exec')
+  const waitCallIndex = body.input.findIndex((item) => item.type === 'function_call' && item.call_id === 'call_wait_nw')
+  const waitOutputIndex = body.input.findIndex((item) => item.type === 'function_call_output' && item.call_id === 'call_wait_nw')
+  const notifications = body.input
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.type === 'custom_tool_call_output' && item.name === 'exec')
+  assert.deepEqual(notifications.map(({ item }) => item.output), ['N1', 'N2'])
+  assert.ok(notifications[0].index > execOutputIndex && notifications[0].index < waitCallIndex)
+  assert.ok(notifications[1].index > waitOutputIndex)
+  assert.ok(notifications.every(({ item }) => item.call_id === 'call_exec_nw'))
+})
+
 test('review requests force Codex approval-policy-never permissions instructions', () => {
   const body = buildResponsesRequest({
     model: 'gpt-5.5',

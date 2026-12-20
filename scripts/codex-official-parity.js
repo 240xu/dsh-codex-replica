@@ -747,6 +747,24 @@ function rliteNotifyScenario() {
   }
 }
 
+function rliteNotifyWaitScenario() {
+  const source = 'notify("N1")\nyield_control()\nawait new Promise((resolve) => setTimeout(resolve, 300))\nnotify("N2")\ntext("DONE")\n'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Notify across yield and wait.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_nw_1', type: 'custom_tool_call', status: 'completed', call_id: 'call_nw_1', name: 'exec', input: source }] },
+        { output: [{ id: 'fc_nw_2', type: 'function_call', status: 'completed', call_id: 'call_nw_2', namespace: 'functions', name: 'wait', arguments: JSON.stringify({ cell_id: '1', yield_time_ms: 1000 }) }] },
+        okResponse('NW-DONE'),
+      ],
+    },
+  }
+}
+
 function rliteYieldScenario() {
   return {
     model: 'gpt-6.3-astra',
@@ -2036,6 +2054,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteYieldScenario()]
   : args.scenario === 'rlite-notify'
     ? [rliteNotifyScenario()]
+  : args.scenario === 'rlite-notify-wait'
+    ? [rliteNotifyWaitScenario()]
   : args.scenario === 'rlite-error'
     ? [rliteErrorScenario()]
   : args.scenario === 'classic-multiagent'

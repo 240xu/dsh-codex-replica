@@ -23,12 +23,15 @@ function sidecarFile(sessionId, callId) {
   return join(base, 'cache', 'codex-replica-code-mode-notify', `${name}.json`)
 }
 
-export function rememberCodeModeNotification(sessionId, callId, text) {
+export function rememberCodeModeNotification(sessionId, callId, text, displayCallId = callId) {
   if (typeof callId !== 'string' || callId.length === 0) return
   if (typeof text !== 'string' || text.length === 0) return
   const key = cacheKey(sessionId, callId)
   const list = memory.get(key) ?? []
-  list.push(text)
+  list.push({
+    output: text,
+    callId: typeof displayCallId === 'string' && displayCallId.length > 0 ? displayCallId : callId,
+  })
   memory.set(key, list)
   const file = sidecarFile(sessionId, callId)
   if (file === undefined) return
@@ -41,7 +44,7 @@ export function rememberCodeModeNotification(sessionId, callId, text) {
   }
 }
 
-export function recallCodeModeNotifications(sessionId, callId) {
+function recallCodeModeNotificationRecords(sessionId, callId) {
   if (typeof callId !== 'string' || callId.length === 0) return []
   const key = cacheKey(sessionId, callId)
   let list = memory.get(key)
@@ -50,8 +53,14 @@ export function recallCodeModeNotifications(sessionId, callId) {
     if (file !== undefined && existsSync(file)) {
       try {
         const parsed = JSON.parse(readFileSync(file, 'utf8'))
-        if (Array.isArray(parsed) && parsed.every((value) => typeof value === 'string')) {
-          list = parsed
+        if (Array.isArray(parsed) && parsed.every((value) => typeof value === 'string'
+          || (value !== null && typeof value === 'object' && typeof value.output === 'string'))) {
+          list = parsed.map((value) => typeof value === 'string'
+            ? { output: value, callId }
+            : {
+                output: value.output,
+                callId: typeof value.callId === 'string' && value.callId.length > 0 ? value.callId : callId,
+              })
           memory.set(key, list)
         }
       } catch {
@@ -59,7 +68,18 @@ export function recallCodeModeNotifications(sessionId, callId) {
       }
     }
   }
-  return Array.isArray(list) ? [...list] : []
+  if (!Array.isArray(list)) return []
+  return list.map((value) => typeof value === 'string'
+    ? { output: value, callId }
+    : { output: value.output, callId: value.callId })
+}
+
+export function recallCodeModeNotifications(sessionId, callId) {
+  return recallCodeModeNotificationRecords(sessionId, callId).map((record) => record.output)
+}
+
+export function recallCodeModeNotificationRecordsForHistory(sessionId, callId) {
+  return recallCodeModeNotificationRecords(sessionId, callId)
 }
 
 function objectiveSidecarFile(sessionId, callId) {
