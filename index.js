@@ -10,6 +10,7 @@ import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
 import { setMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
+import { ensureCodexSystemSkills } from './src/system-skills.js'
 
 export const name = 'dsh-codex-replica'
 export const inject = ['tools', 'workingDirectory']
@@ -32,6 +33,13 @@ export function apply(ctx, config = {}) {
   // Host-level carrier row for the bundle's client settings page; it shares
   // the package manifest (and therefore dsh.client) without registering tools.
   if (config?.uiOnly === true) return
+  // Match official Codex startup: materialize bundled system skills in
+  // CODEX_HOME before skills discovery/instructions can run.
+  try {
+    ensureCodexSystemSkills({ codexHome: config.codexHome })
+  } catch {
+    // Best effort: system skill installation must never break plugin startup.
+  }
   setPresetTransportConfig({
     mcpTools: config.mcpTools,
     extraTools: config.extraTools,

@@ -73,9 +73,14 @@
   (`list`/`read`) adapter over DSH providers. Skills whose
   `agents/openai.yaml` sets `policy.allow_implicit_invocation: false` are
   hidden from the prompt, matching Codex's `hidden_from_prompt` rule. When no
-  DSH skills are present and the official CLI and the replica share the same
-  `CODEX_HOME` (`/home/dsh/.codex`), the generated block is byte-identical to
-  Codex's (3,109 chars; `docs/evidence/codex-golden-samehome-requests.jsonl`). A structured diff script
+  DSH skills are present, the generated block is byte-identical to Codex's
+  (3,109 chars; `docs/evidence/codex-golden-samehome-requests.jsonl`). DSH also
+  replicates Codex 0.179.0's startup installer for the bundled
+  `$CODEX_HOME/skills/.system` tree from `assets/codex-system-skills`:
+  a matching trimmed `.codex-system-skills.marker` (`1c4a52356a7ca1c0`) skips
+  installation, while a missing or stale marker removes and replaces `.system`
+  (writing the marker last), preserving user skills outside `.system` and
+  failing open without affecting requests. A structured diff script
   (`scripts/diff-requests.py`) compares a Codex CLI golden capture with a
   DSH capture using repo-relative defaults, `(type, name||type)` tool alignment,
   block-prefix matching, and `--json` / `--strict` modes. `client_metadata` is now emitted with the same keys as Codex
@@ -818,8 +823,8 @@ provider.
 7. **Differential mock-gateway verification**: `scripts/codex-official-parity.js`
    runs the official Codex 0.179.0 CLI and the Codex Replica against identical
    deterministic Responses fixtures in the same isolated workspace/HOME/
-   `CODEX_HOME` (including the official-installed system skills and shared
-   `installation_id`; work roots are created under a `.git`-free temp base with
+   `CODEX_HOME` (including shared `installation_id`; work roots are created
+   under a `.git`-free temp base with
    isolated `TMPDIR`/`XDG_*`). The official CLI is invoked with
    `features.plugins=false` so plugin sync cannot access the network, and child
    processes run in their own process group with finally/timeout/SIGINT/SIGTERM
@@ -846,7 +851,10 @@ provider.
    (`exec_command`, reasoning replay, custom `apply_patch`, native
    `tool_search`, RLite `exec` nested tools, `list_agent_models`, `sleep`,
    user follow-up turns, cold resume, error paths, view_image/user images,
-   custom/repo/system skills, skills discovery/ancestor roots, Code Mode
+   custom/repo/system skills, skills discovery/ancestor roots,
+   `--scenario system-skills` (recreates a clean `CODEX_HOME` for DSH, keeping
+   only `installation_id`, so DSH must install the bundled system skills itself
+   before rendering `<skills_instructions>`), Code Mode
    yield_control cells, `notify`, multi-agent lifecycle/notification flows,
    `--scenario review` (`codex exec review --uncommitted` vs `/codex-review`
    for both models in a dirty git workspace, canonicalizing parent thread/turn

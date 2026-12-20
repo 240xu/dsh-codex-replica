@@ -502,6 +502,22 @@ function skillsScenario() {
   }
 }
 
+function systemSkillsScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply with exactly OK.',
+    dshCleanCodexHome: true,
+    codexHomeFiles: {
+      'skills/custom-skill/SKILL.md': '---\nname: custom-skill\ndescription: Custom parity skill.\n---\n\n# Custom Skill\n',
+      'skills/hidden-skill/SKILL.md': '---\nname: hidden-skill\ndescription: Hidden parity skill.\n---\n\n# Hidden Skill\n',
+      'skills/hidden-skill/agents/openai.yaml': 'policy:\n  allow_implicit_invocation: false\n',
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
 function repoSkillsScenario() {
   return {
     model: 'gpt-5.5',
@@ -1609,6 +1625,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     prompt,
     followup,
     coldResume = false,
+    dshCleanCodexHome = false,
     fixture,
     files,
     images,
@@ -1742,6 +1759,18 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       await mkdir(runCwd, { recursive: true })
       await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home })
     }
+    if (dshCleanCodexHome) {
+      // Recreate a clean CODEX_HOME for DSH (keeping only the shared
+      // installation_id so parity canonicalization need not special-case it).
+      // The official run's system skills, sessions, and state are removed.
+      let installationId
+      try { installationId = await readFile(join(codexHome, 'installation_id'), 'utf8') } catch { installationId = undefined }
+      await rm(codexHome, { recursive: true, force: true })
+      await mkdir(codexHome, { recursive: true })
+      if (installationId !== undefined) await writeFile(join(codexHome, 'installation_id'), installationId)
+      await prepareTextFiles(codexHome, codexHomeFiles)
+      if (existsSync(join(codexHome, 'skills', '.system'))) fail('clean CODEX_HOME for DSH unexpectedly contains system skills')
+    }
 
     // 2. DSH Codex Replica against an identical gateway/fixture/environment.
     const profile = join(dshHome, 'profiles', 'codesdk')
@@ -1817,6 +1846,12 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const dshHeaders = dshRequests.map((record) => record.headers)
     const dshRawBodies = dshRequests.map((record) => record.rawBody)
     if (dshBodies.length === 0) fail('DSH replica produced no captured request')
+    if (dshCleanCodexHome) {
+      const dshMarkerPath = join(codexHome, 'skills', '.system', '.codex-system-skills.marker')
+      if (!existsSync(dshMarkerPath)) fail('DSH clean CODEX_HOME did not install system skills marker')
+      const dshMarker = readFileSync(dshMarkerPath, 'utf8').trim()
+      if (dshMarker !== '1c4a52356a7ca1c0') fail(`DSH clean CODEX_HOME system skills marker mismatch: ${JSON.stringify(dshMarker)}`)
+    }
     await gateway.close()
     gateway = undefined
     activeResources.gateway = undefined
@@ -2042,6 +2077,8 @@ const scenarios = args.scenario === 'tools'
     ? [userImageScenario()]
   : args.scenario === 'skills'
     ? [skillsScenario()]
+  : args.scenario === 'system-skills'
+    ? [systemSkillsScenario()]
   : args.scenario === 'repo-skills'
     ? [repoSkillsScenario()]
   : args.scenario === 'skills-discovery'

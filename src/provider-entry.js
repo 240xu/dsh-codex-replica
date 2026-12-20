@@ -9,6 +9,7 @@ import { registerBridgeSettingsRoutes } from './bridge-settings.js'
 import { registerCodexProvider } from './provider.js'
 import { createCodexResponsesAdapter } from './responses-transport.js'
 import { rememberImageOriginal } from './image-originals.js'
+import { ensureCodexSystemSkills } from './system-skills.js'
 
 function sniffImageMediaType(data) {
   if (!(data instanceof Uint8Array)) return undefined
@@ -50,6 +51,26 @@ export function resolveTransport(config = {}) {
 
 export function apply(ctx, config = {}) {
   const bindings = normalizeBindings(config)
+  // Match official Codex startup before any provider request can render the
+  // skills instructions block. Installation failures are swallowed inside
+  // ensureCodexSystemSkills so provider registration still succeeds.
+  const codexHomes = new Set()
+  for (const binding of bindings) {
+    if (binding.enabled === false) continue
+    codexHomes.add(typeof binding.codexHome === 'string' && binding.codexHome.length > 0
+      ? binding.codexHome
+      : (typeof config.codexHome === 'string' && config.codexHome.length > 0 ? config.codexHome : undefined))
+  }
+  if (codexHomes.size === 0) {
+    codexHomes.add(typeof config.codexHome === 'string' && config.codexHome.length > 0 ? config.codexHome : undefined)
+  }
+  for (const codexHome of codexHomes) {
+    try {
+      ensureCodexSystemSkills({ codexHome })
+    } catch {
+      // Best effort: system skill installation must never break provider init.
+    }
+  }
   const disposers = []
   const disposeAll = () => {
     while (disposers.length > 0) {

@@ -134,7 +134,9 @@ must point to a Codex 0.179.0 binary (version-checked); alternatively
 is extracted and verified. Scenarios cover gpt-5.5/gpt-6.3-astra baselines,
 classic/RLite tool chains, review, follow-up and cold-resume turns, error paths,
 view_image/user images, custom/repo/system skills plus skills discovery and
-ancestor roots, Code Mode yield/notify, classic `list_agent_models`,
+ancestor roots (including `--scenario system-skills`, which resets `CODEX_HOME`
+to a clean state for DSH so it must install the official bundled system skills
+itself), Code Mode yield/notify, classic `list_agent_models`,
 multi-agent flows, auto/manual compaction, and a deterministic multi-query
 `tool_search` chain. The exec-environment scenarios (`tty`, `tty-env`,
 `tty-parallel`) cover unified-exec PTY sessions, environment probes, and
