@@ -15,7 +15,8 @@ It supplies:
   `request_user_input`, goals (`get_goal`/`create_goal`/`update_goal`),
   multi-agent V1 tools, and opt-in `update_plan`, with Codex deferred-tool
   activation. Official Responses Lite models additionally expose the `exec`
-  Code Mode tool and the RLite top-level async/collaboration aliases;
+  Code Mode tool (including `yield_time_ms`/`yield_control()` cells and `wait`
+  resumption/termination) and the RLite top-level async/collaboration aliases;
 - DSH integration through a dynamic preset tool root (replacing the static
   allow-list): DSH MCP tools (`mcp__<server>__<tool>`, deferred through
   `tool_search` and sent as namespaces in classic mode, nested under Code
@@ -86,7 +87,7 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
 ## Verification
 
 ```bash
-npm test              # unit tests (320 passing)
+npm test              # unit tests (321 passing)
 npm run test:mock     # deterministic mock-gateway E2E (classic + RLite + DSH MCP/skills)
 ```
 

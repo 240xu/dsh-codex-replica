@@ -269,10 +269,15 @@ provider.
   `collaboration`/goals/message_user namespaces replay in history. Verified
   offline against the official gpt-6.3-astra golden and the RLite mock E2E.
   Known residuals: MCP nested tools inside Code Mode are supported for eager
-  MCP servers (on-demand loaders are not); the Code Mode runtime is isolated
-  from host objects, runs in a child process with
-  a `DONT_CONTEXTIFY` + `codeGeneration:false` VM, and is killable on
-  timeout/abort, but is not a separate OS/V8 sandbox; `request_user_input_async`
+  MCP servers (on-demand loaders are not); Code Mode yielded cells are
+  supported (`exec` returns `Script running with cell ID ...` on
+  `yield_time_ms` or `yield_control()`, and `wait` resumes, yields new output,
+  or terminates the cell), while `notify()` output is still folded into the
+  exec result instead of emitting a separate `custom_tool_call_output` item.
+  The Code Mode runtime is isolated from host objects, runs in a child process
+  with a `DONT_CONTEXTIFY` + `codeGeneration:false` VM, and is killable on
+  timeout/abort/terminate, but is not a separate OS/V8 sandbox;
+  `request_user_input_async`
   and `send_message_to_user_async` are limited to DSH's available question/user
   message paths rather than Codex's full asynchronous UI flow; and top-level
   async/collaboration return shapes follow the closest DSH contracts where

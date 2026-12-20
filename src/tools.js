@@ -414,12 +414,12 @@ function truncateCodeModeOutput(body, maxOutputTokens) {
   return `Warning: truncated output (original token count: ${originalTokens})\nTotal output lines: ${lines}\n\n${head}…${removedTokens} tokens truncated…${tail}`
 }
 
-function formatCodeModeResult({ ok, error, output, wallTimeMs, maxOutputTokens }) {
+function formatCodeModeResult({ ok = true, error, output, wallTimeMs, maxOutputTokens, status: explicitStatus }) {
   const body = truncateCodeModeOutput(output, maxOutputTokens)
   const wallTime = (Math.round((Math.max(0, wallTimeMs) / 1000) * 10) / 10).toFixed(1)
-  const status = ok ? 'Script completed' : 'Script failed'
+  const status = explicitStatus ?? (ok ? 'Script completed' : 'Script failed')
   let text = `${status}\nWall time ${wallTime} seconds\nOutput:\n${body}`
-  if (!ok && error !== undefined) {
+  if (explicitStatus === undefined && !ok && error !== undefined) {
     const errorText = truncateCodeModeOutput(String(error), maxOutputTokens)
     text += `${body.length > 0 ? '\n' : ''}Script error:\n${errorText}`
   }
@@ -627,6 +627,8 @@ export function registerTools(ctx, config = {}) {
   const subagents = () => ctx.get('subagents')
   /** @type {Map<string, Map<string, string>>} session-scoped Code Mode store */
   const codeModeStores = new Map()
+  const codeModeCells = new Map()
+  let codeModeWaitCell
   const pendingAsyncAsks = new Set()
   const disposers = [() => execSessions.dispose()]
 
@@ -766,6 +768,12 @@ export function registerTools(ctx, config = {}) {
     for (const id of ids) {
       multiAgents.delete(id)
       codeModeStores.delete(id)
+    }
+    for (const [cellId, cell] of [...codeModeCells]) {
+      if (ids.has(String(cell.sessionKey)) || (cell.agentId !== undefined && ids.has(String(cell.agentId)))) {
+        codeModeCells.delete(cellId)
+        try { cell.dispose?.() } catch { /* ignore */ }
+      }
     }
     for (const [childId, entry] of [...multiAgents]) {
       const parentId = entry.parentId === undefined ? '' : String(entry.parentId)
@@ -1164,81 +1172,114 @@ export function registerTools(ctx, config = {}) {
       }
       throw new Error(`${name} is unavailable without ctx.tools.execute in this composition`)
     }
-    const runCodeModeChild = ({ code, timeoutMs, maxOutputTokens, nestedTools, storeJson, exec, sessionKey }) => new Promise((resolve) => {
-      const started = Date.now()
-      const output = []
-      const nestedController = new AbortController()
-      let child
-      let timer
-      let settled = false
-      let stderr = ''
-      let callCounter = 0
-      let timedOutMessage
-      const abortReason = () => {
-        const reason = exec?.signal?.reason
-        if (reason instanceof Error) return reason
-        if (reason !== undefined) return reason
-        const error = new Error('exec aborted')
-        error.name = 'AbortError'
-        return error
-      }
-      const nestedSignal = exec?.signal !== undefined && typeof AbortSignal.any === 'function'
-        ? AbortSignal.any([exec.signal, nestedController.signal])
-        : (exec?.signal ?? nestedController.signal)
-      const cleanup = () => {
-        if (timer !== undefined) {
-          clearTimeout(timer)
-          timer = undefined
-        }
-        try { nestedController.abort(new Error('exec finished')) } catch { /* ignore */ }
-        try { exec?.signal?.removeEventListener?.('abort', onAbort) } catch { /* ignore */ }
-        if (child !== undefined) {
-          try { child.removeAllListeners('message') } catch { /* ignore */ }
-          try { child.removeAllListeners('exit') } catch { /* ignore */ }
-          try { child.removeAllListeners('error') } catch { /* ignore */ }
-          try { if (child.connected) child.disconnect() } catch { /* ignore */ }
-          try { if (child.exitCode === null) child.kill('SIGKILL') } catch { /* ignore */ }
-        }
-      }
-      const finishReject = (error) => {
-        if (settled) return
-        settled = true
-        cleanup()
-        resolve({ kind: 'reject', error })
-      }
-      const finishResult = (outcome) => {
-        if (settled) return
-        settled = true
-        cleanup()
-        resolve({
-          kind: 'result',
-          text: formatCodeModeResult({
-            ok: outcome.ok,
-            error: outcome.error,
-            output: output.join('\n'),
-            wallTimeMs: Date.now() - started,
-            maxOutputTokens,
-          }),
-        })
-      }
-      function onAbort() {
-        finishReject(abortReason())
-      }
-      if (exec?.signal?.aborted) {
-        finishReject(abortReason())
+    const codeModeAbortError = (exec) => {
+      const reason = exec?.signal?.reason
+      if (reason instanceof Error) return reason
+      if (reason !== undefined) return reason
+      const error = new Error('exec aborted')
+      error.name = 'AbortError'
+      return error
+    }
+    const waitForCellWake = (cell, timeoutMs) => new Promise((resolve) => {
+      if (cell.disposed || cell.terminal !== undefined || cell.yieldPending) {
+        resolve()
         return
       }
+      let done = false
+      let timer
+      const wake = () => {
+        if (done) return
+        done = true
+        if (timer !== undefined) clearTimeout(timer)
+        cell.waiters.delete(wake)
+        resolve()
+      }
+      cell.waiters.add(wake)
+      if (timeoutMs !== undefined) timer = setTimeout(wake, Math.max(0, timeoutMs))
+    })
+    const waitForCellCondition = async (cell, condition, timeoutMs, signal) => {
+      const started = Date.now()
+      const deadline = started + timeoutMs
+      let abortError
+      const onAbort = () => {
+        abortError = codeModeAbortError({ signal })
+        for (const waiter of [...cell.waiters]) waiter()
+      }
+      if (signal?.aborted) return { aborted: true, error: codeModeAbortError({ signal }) }
+      try { signal?.addEventListener?.('abort', onAbort, { once: true }) } catch { /* ignore */ }
+      try {
+        for (;;) {
+          if (abortError !== undefined) return { aborted: true, error: abortError }
+          if (condition()) return { condition: true }
+          if (cell.disposed) return { disposed: true }
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) return { timedOut: true }
+          await waitForCellWake(cell, remaining)
+        }
+      } finally {
+        try { signal?.removeEventListener?.('abort', onAbort) } catch { /* ignore */ }
+      }
+    }
+    const createCodeModeCell = ({ code, maxOutputTokens, nestedTools, storeJson, exec, sessionKey }) => {
+      const cell = {
+        id: `cell-${randomUUID()}`,
+        sessionKey,
+        agentId: exec?.agent?.id,
+        startedAt: Date.now(),
+        exec,
+        output: [],
+        waiters: new Set(),
+        yieldPending: false,
+        terminal: undefined,
+        disposed: false,
+        registered: false,
+        child: undefined,
+        callCounter: 0,
+        nestedController: new AbortController(),
+        dispose: undefined,
+        consumeOutput: () => {
+          const chunks = cell.output.splice(0)
+          return chunks.join('\n')
+        },
+      }
+      const notifyWaiters = () => {
+        for (const waiter of [...cell.waiters]) waiter()
+      }
       const sendToChild = (message) => {
-        if (settled || child === undefined || !child.connected) return
+        const child = cell.child
+        if (cell.disposed || child === undefined || !child.connected) return
         try {
-          child.send(message, (error) => {
-            if (error !== undefined && !settled) {
-              // A failed IPC write means the script cannot make progress.
-            }
+          child.send(message, () => {
+            // A failed IPC write means the child cannot make progress; exit
+            // handling reports it if the runtime disappears.
           })
         } catch {
-          // The exit handler settles the run.
+          // The exit handler reports a lost child.
         }
+      }
+      const releaseChild = () => {
+        const child = cell.child
+        cell.child = undefined
+        if (child === undefined) return
+        try { child.removeAllListeners('message') } catch { /* ignore */ }
+        try { child.removeAllListeners('exit') } catch { /* ignore */ }
+        try { child.removeAllListeners('error') } catch { /* ignore */ }
+        try { if (child.connected) child.disconnect() } catch { /* ignore */ }
+        try { if (child.exitCode === null) child.kill('SIGKILL') } catch { /* ignore */ }
+      }
+      const finalize = (terminal) => {
+        if (cell.terminal !== undefined || cell.disposed) return
+        cell.terminal = terminal
+        try { cell.nestedController.abort(new Error('exec cell finished')) } catch { /* ignore */ }
+        releaseChild()
+        notifyWaiters()
+      }
+      cell.dispose = () => {
+        if (cell.disposed) return
+        cell.disposed = true
+        try { cell.nestedController.abort(new Error('exec cell disposed')) } catch { /* ignore */ }
+        releaseChild()
+        notifyWaiters()
       }
       const handleToolRequest = async (message) => {
         const id = message.id
@@ -1251,14 +1292,15 @@ export function registerTools(ctx, config = {}) {
           return
         }
         try {
-          if (settled) return
+          if (cell.disposed) return
           const normalized = normalizeNestedArgs(name, input)
-          const callId = `${String(exec?.callId ?? 'exec')}:exec:${++callCounter}`
+          cell.callCounter += 1
+          const callId = `${String(exec?.callId ?? 'exec')}:exec:${cell.callCounter}`
           const value = await dispatchNestedTool({
             name,
             args: normalized,
             exec,
-            signal: nestedSignal,
+            signal: cell.nestedController.signal,
             callId,
           })
           sendToChild({ type: 'tool-result', id, ok: true, value })
@@ -1266,35 +1308,8 @@ export function registerTools(ctx, config = {}) {
           sendToChild({ type: 'tool-result', id, ok: false, error: String(error?.message ?? error) })
         }
       }
-      const onMessage = (message) => {
-        if (settled || message === null || typeof message !== 'object') return
-        if (message.type === 'ready') {
-          sendToChild({
-            type: 'start',
-            code,
-            tools: nestedTools,
-            storeJson,
-            timeoutMs,
-          })
-          return
-        }
-        if (message.type === 'output') {
-          if (typeof message.text === 'string') output.push(message.text)
-          return
-        }
-        if (message.type === 'store') {
-          applyStoreUpdate(sessionKey, message.key, message.json)
-          return
-        }
-        if (message.type === 'tool') {
-          void handleToolRequest(message)
-          return
-        }
-        if (message.type === 'done') {
-          if (message.ok === true) finishResult({ ok: true })
-          else finishResult({ ok: false, error: message.error ?? 'script failed' })
-        }
-      }
+      let stderr = ''
+      let child
       try {
         child = spawn(process.execPath, [CODE_MODE_CHILD], {
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -1306,55 +1321,182 @@ export function registerTools(ctx, config = {}) {
           windowsHide: true,
         })
       } catch (error) {
-        finishResult({ ok: false, error: `unable to start isolated exec runtime: ${error?.message ?? error}` })
-        return
+        finalize({ ok: false, error: `unable to start isolated exec runtime: ${error?.message ?? error}` })
+        return cell
       }
+      cell.child = child
       child.stdout?.on('data', () => {})
       child.stderr?.on('data', (chunk) => {
         if (stderr.length < 8192) stderr += String(chunk).slice(0, 8192 - stderr.length)
       })
-      child.on('message', onMessage)
-      child.on('error', (error) => {
-        finishResult({ ok: false, error: `exec runtime error: ${error?.message ?? error}` })
-      })
-      child.on('exit', (code, signal) => {
-        if (settled) return
-        if (timedOutMessage !== undefined) {
-          finishResult({ ok: false, error: timedOutMessage })
+      child.on('message', (message) => {
+        if (cell.disposed || message === null || typeof message !== 'object') return
+        if (message.type === 'ready') {
+          sendToChild({ type: 'start', code, tools: nestedTools, storeJson })
           return
         }
+        if (message.type === 'output') {
+          if (typeof message.text === 'string') {
+            cell.output.push(message.text)
+            notifyWaiters()
+          }
+          return
+        }
+        if (message.type === 'yield') {
+          cell.yieldPending = true
+          notifyWaiters()
+          return
+        }
+        if (message.type === 'store') {
+          applyStoreUpdate(sessionKey, message.key, message.json)
+          return
+        }
+        if (message.type === 'tool') {
+          void handleToolRequest(message)
+          return
+        }
+        if (message.type === 'done') {
+          if (message.ok === true) finalize({ ok: true })
+          else finalize({ ok: false, error: message.error ?? 'script failed' })
+        }
+      })
+      child.on('error', (error) => {
+        finalize({ ok: false, error: `exec runtime error: ${error?.message ?? error}` })
+      })
+      child.on('exit', (exitCode, exitSignal) => {
+        if (cell.terminal !== undefined || cell.disposed) return
         const detail = stderr.trim()
         const suffix = detail.length > 0 ? `: ${detail}` : ''
-        finishResult({
+        finalize({
           ok: false,
-          error: `exec runtime exited before completion${code !== null ? ` (code ${code})` : ''}${signal !== null ? ` (signal ${signal})` : ''}${suffix}`,
+          error: `exec runtime exited before completion${exitCode !== null ? ` (code ${exitCode})` : ''}${exitSignal !== null ? ` (signal ${exitSignal})` : ''}${suffix}`,
         })
       })
-      try { exec?.signal?.addEventListener?.('abort', onAbort, { once: true }) } catch { /* ignore */ }
-      timer = setTimeout(() => {
-        if (settled) return
-        timedOutMessage = `Script timed out after ${timeoutMs}ms`
-        finishResult({ ok: false, error: timedOutMessage })
-      }, timeoutMs)
-    })
+      return cell
+    }
     const runCodeMode = async (args, exec) => {
       const source = String(args?.input ?? '')
       const { code, yieldTimeMs, maxOutputTokens } = parseExecSource(source)
       const nestedTools = collectNestedTools(exec)
       const sessionKey = sessionKeyOf(exec)
       const storeJson = storeSnapshotJson(sessionKey)
-      const result = await runCodeModeChild({
+      const cell = createCodeModeCell({
         code,
-        timeoutMs: yieldTimeMs,
         maxOutputTokens,
         nestedTools,
         storeJson,
         exec,
         sessionKey,
       })
-      if (result.kind === 'reject') throw result.error
-      return result.text
+      try {
+        const wait = await waitForCellCondition(
+          cell,
+          () => cell.terminal !== undefined || cell.yieldPending,
+          yieldTimeMs,
+          exec?.signal,
+        )
+        if (wait.aborted) throw wait.error
+        if (cell.terminal !== undefined) {
+          const terminal = cell.terminal
+          const text = formatCodeModeResult({
+            ok: terminal.ok !== false && terminal.terminated !== true,
+            error: terminal.error,
+            status: terminal.terminated === true ? 'Script terminated' : undefined,
+            output: cell.consumeOutput(),
+            wallTimeMs: Date.now() - cell.startedAt,
+            maxOutputTokens,
+          })
+          cell.dispose()
+          return text
+        }
+        if (cell.disposed) {
+          const error = new Error('exec runtime disposed before yielding')
+          error.name = 'AbortError'
+          throw error
+        }
+        cell.yieldPending = false
+        cell.registered = true
+        codeModeCells.set(cell.id, cell)
+        return formatCodeModeResult({
+          status: `Script running with cell ID ${cell.id}`,
+          output: cell.consumeOutput(),
+          wallTimeMs: Date.now() - cell.startedAt,
+          maxOutputTokens,
+        })
+      } catch (error) {
+        codeModeCells.delete(cell.id)
+        cell.dispose()
+        throw error
+      }
     }
+    codeModeWaitCell = async (args, exec) => {
+      const cellId = args?.cell_id
+      if (typeof cellId !== 'string' || cellId.length === 0) throw new Error('wait requires a cell_id')
+      const cell = codeModeCells.get(cellId)
+      if (cell === undefined || cell.disposed || cell.sessionKey !== sessionKeyOf(exec)) {
+        throw new Error(`wait: unknown exec cell ${cellId}`)
+      }
+      const yieldRaw = args?.yield_time_ms === undefined ? 10_000 : Number(args.yield_time_ms)
+      if (!Number.isFinite(yieldRaw) || yieldRaw <= 0) throw new Error('wait yield_time_ms must be a positive number')
+      const yieldWaitMs = Math.min(3_600_000, Math.max(1, Math.round(yieldRaw)))
+      const maxRaw = args?.max_tokens === undefined ? DEFAULT_MAX_OUTPUT_TOKENS : Number(args.max_tokens)
+      if (!Number.isFinite(maxRaw) || maxRaw <= 0) throw new Error('wait max_tokens must be a positive number')
+      const maxTokens = Math.min(MAX_MAX_OUTPUT_TOKENS, Math.max(1, Math.round(maxRaw)))
+      const started = Date.now()
+      if (args?.terminate === true) {
+        if (cell.terminal === undefined) cell.terminal = { terminated: true }
+        const terminal = cell.terminal
+        const output = cell.consumeOutput()
+        codeModeCells.delete(cellId)
+        cell.dispose()
+        return formatCodeModeResult({
+          ok: terminal.terminated === true ? true : terminal.ok !== false,
+          error: terminal.error,
+          status: terminal.terminated === true ? 'Script terminated' : undefined,
+          output,
+          wallTimeMs: Date.now() - started,
+          maxOutputTokens: maxTokens,
+        })
+      }
+      for (;;) {
+        if (cell.terminal !== undefined) {
+          const terminal = cell.terminal
+          const output = cell.consumeOutput()
+          codeModeCells.delete(cellId)
+          cell.dispose()
+          return formatCodeModeResult({
+            ok: terminal.terminated !== true && terminal.ok !== false,
+            error: terminal.error,
+            status: terminal.terminated === true ? 'Script terminated' : undefined,
+            output,
+            wallTimeMs: Date.now() - started,
+            maxOutputTokens: maxTokens,
+          })
+        }
+        if (cell.yieldPending) {
+          cell.yieldPending = false
+          break
+        }
+        if (cell.disposed) throw new Error(`wait: unknown exec cell ${cellId}`)
+        const remaining = yieldWaitMs - (Date.now() - started)
+        if (remaining <= 0) break
+        await waitForCellWake(cell, remaining)
+      }
+      if (cell.disposed) throw new Error(`wait: unknown exec cell ${cellId}`)
+      const output = cell.consumeOutput()
+      return formatCodeModeResult({
+        status: `Script running with cell ID ${cellId}`,
+        output,
+        wallTimeMs: Date.now() - started,
+        maxOutputTokens: maxTokens,
+      })
+    }
+    disposers.push(() => {
+      for (const cell of [...codeModeCells.values()]) {
+        try { cell.dispose() } catch { /* ignore */ }
+      }
+      codeModeCells.clear()
+    })
     const execSpec = rliteToolSpec('exec')
     ctx.tools.register({
       name: 'exec',
@@ -1470,19 +1612,21 @@ export function registerTools(ctx, config = {}) {
       return callId
     }
     const waitSpec = spec('wait')
-    const waitBaseDescription = waitSpec?.description ?? 'Waits on a yielded exec cell and returns new output or completion.'
+    const waitBaseDescription = waitSpec?.description ?? 'Waits on a yielded `exec` cell and returns new output or completion.'
     ctx.tools.register({
       name: 'wait',
-      description: `${waitBaseDescription}\n\nLimitation: this runtime executes scripts to completion within yield_time_ms and does not yield running cells; wait only reports unknown cells.`,
-      parameters: waitSpec?.parameters ?? objectSchema({ cell_id: stringDescription('Identifier of the running exec cell.') }, ['cell_id']),
+      description: waitBaseDescription,
+      parameters: waitSpec?.parameters ?? objectSchema({
+        cell_id: stringDescription('Identifier of the running exec cell.'),
+        yield_time_ms: { type: 'number', description: 'Wait before yielding more output. Defaults to 10000 ms.' },
+        max_tokens: { type: 'number', description: 'Output token budget for this wait call. Defaults to 10000 tokens.' },
+        terminate: { type: 'boolean', description: 'True stops the running exec cell; false or omitted waits for output.' },
+      }, ['cell_id']),
       isConcurrencySafe: () => true,
       output: textOutput(),
-      async execute(args) {
-        const cellId = args?.cell_id
-        if (typeof cellId !== 'string' || cellId.length === 0) {
-          throw new Error('wait requires a cell_id')
-        }
-        throw new Error(`wait: unknown exec cell ${cellId} (running exec cells are not supported)`)
+      async execute(args, exec) {
+        if (codeModeWaitCell === undefined) throw new Error('exec cells are not available in this composition')
+        return await codeModeWaitCell(args, exec)
       },
     })
     const sleepSpec = spec('sleep')

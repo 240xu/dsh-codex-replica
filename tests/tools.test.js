@@ -1251,7 +1251,7 @@ test('exec code-mode tool runs JavaScript and exposes nested tools', async () =>
   assert.match(result, /EXEC-CODE-OK/)
 })
 
-test('RLite top-level aliases register with official schemas and truthful wait limitation', async () => {
+test('RLite top-level aliases register with official schemas and wait cell controls', async () => {
   const tools = new Map()
   const ctx = {
     tools: {
@@ -1279,9 +1279,13 @@ test('RLite top-level aliases register with official schemas and truthful wait l
   assert.equal(tools.get('sleep').parameters.required[0], 'duration_ms')
   assert.ok(tools.get('request_user_input_async').parameters.properties.questions)
   assert.ok(tools.get('wait').parameters.properties.cell_id)
+  assert.ok(tools.get('wait').parameters.properties.yield_time_ms)
+  assert.ok(tools.get('wait').parameters.properties.max_tokens)
+  assert.ok(tools.get('wait').parameters.properties.terminate)
   assert.equal(tools.get('list_agents').parameters.additionalProperties, false)
-  assert.match(tools.get('wait').description, /does not yield running cells|Limitation/)
-  await assert.rejects(() => tools.get('wait').execute({ cell_id: 'cell-9' }, {}), /unknown exec cell cell-9.*not supported/)
+  assert.match(tools.get('wait').description, /Waits on a yielded `exec` cell and returns new output or completion\./)
+  assert.doesNotMatch(tools.get('wait').description, /Limitation|does not yield running cells/)
+  await assert.rejects(() => tools.get('wait').execute({ cell_id: 'cell-9' }, { agent: { id: 'unknown-cell', session: { id: 'unknown-cell-session' } }, signal: undefined }), /unknown exec cell/)
   await assert.rejects(() => tools.get('wait').execute({}, {}), /wait requires a cell_id/)
 })
 
@@ -1379,12 +1383,20 @@ test('exec code mode enforces timeout, abort, failures, pragmas, and output budg
   const execTool = tools.get('exec')
   const agent = { id: 'timeout-agent', session: { id: 'timeout-sess' } }
   const timedStarted = Date.now()
-  const timed = await execTool.execute({
-    input: '// @exec: {"yield_time_ms": 250}\nawait new Promise((resolve) => setTimeout(resolve, 3000)); text("LATE")',
+  const yielded = await execTool.execute({
+    input: '// @exec: {"yield_time_ms": 100}\ntext("BEFORE"); await new Promise((resolve) => setTimeout(resolve, 350)); text("LATE")',
   }, { agent, callId: 'c-timeout', signal: undefined })
   assert.ok(Date.now() - timedStarted < 2000)
-  assert.match(timed, /Script failed/)
-  assert.match(timed, /Script error:\nScript timed out after 250ms/)
+  assert.match(yielded, /Script running with cell ID (\S+)/)
+  assert.match(yielded, /Output:\nBEFORE/)
+  const cellId = /Script running with cell ID (\S+)/.exec(yielded)[1]
+  const resumed = await tools.get('wait').execute({
+    cell_id: cellId,
+    yield_time_ms: 2000,
+  }, { agent, callId: 'c-wait', signal: undefined })
+  assert.match(resumed, /Script completed/)
+  assert.match(resumed, /LATE/)
+  assert.doesNotMatch(resumed, /BEFORE/)
 
   const failed = await execTool.execute({ input: 'throw new Error("boom-err")' }, { agent, callId: 'c-fail', signal: undefined })
   assert.match(failed, /Script failed/)
@@ -2016,5 +2028,61 @@ test('V2 wait_agent clamps low timeouts, reports clamp note, and ignores already
   assert.ok(Date.now() - started < 1000, 'second wait must not return immediately for an already-completed child')
   assert.equal(second.timed_out, false)
   assert.equal(second.message, 'Wait interrupted by new input.')
+  await dispose()
+})
+
+
+test('exec yields on yield_control and wait can collect, terminate, and isolate cells', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const execTool = tools.get('exec')
+  const waitTool = tools.get('wait')
+  const agentA = { id: 'cell-agent-a', session: { id: 'cell-session-a' } }
+  const agentB = { id: 'cell-agent-b', session: { id: 'cell-session-b' } }
+  const started = Date.now()
+  const first = await execTool.execute({
+    input: 'text("BEFORE"); yield_control(); await new Promise((resolve) => setTimeout(resolve, 120)); text("AFTER"); await new Promise((resolve) => setTimeout(resolve, 40)); text("DONE")',
+  }, { agent: agentA, callId: 'cell-exec-1', signal: undefined })
+  assert.ok(Date.now() - started < 500, 'yield_control must return to the model immediately')
+  assert.match(first, /Script running with cell ID (\S+)/)
+  assert.match(first, /Output:\nBEFORE/)
+  const cellId = /Script running with cell ID (\S+)/.exec(first)[1]
+
+  await assert.rejects(
+    () => waitTool.execute({ cell_id: cellId, yield_time_ms: 100 }, { agent: agentB, signal: undefined }),
+    /unknown exec cell/,
+  )
+
+  let collected = ''
+  let finalResult
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const result = await waitTool.execute({ cell_id: cellId, yield_time_ms: 500 }, { agent: agentA, signal: undefined })
+    const output = /Output:\n([\s\S]*)$/.exec(result)?.[1] ?? ''
+    collected += output
+    if (result.startsWith('Script completed')) {
+      finalResult = result
+      break
+    }
+    assert.match(result, /Script running with cell ID/)
+  }
+  assert.ok(finalResult, `cell did not complete; collected=${collected}`)
+  assert.match(collected, /AFTER/)
+  assert.match(collected, /DONE/)
+  assert.doesNotMatch(collected, /BEFORE/)
+  await assert.rejects(
+    () => waitTool.execute({ cell_id: cellId, yield_time_ms: 100 }, { agent: agentA, signal: undefined }),
+    /unknown exec cell/,
+  )
+
+  const second = await execTool.execute({
+    input: '// @exec: {"yield_time_ms": 50}\nawait new Promise((resolve) => setTimeout(resolve, 5000)); text("NEVER")',
+  }, { agent: agentA, callId: 'cell-exec-2', signal: undefined })
+  const secondId = /Script running with cell ID (\S+)/.exec(second)?.[1]
+  assert.ok(secondId)
+  const terminated = await waitTool.execute({ cell_id: secondId, terminate: true, yield_time_ms: 500 }, { agent: agentA, signal: undefined })
+  assert.match(terminated, /Script terminated/)
+  await assert.rejects(
+    () => waitTool.execute({ cell_id: secondId, yield_time_ms: 100 }, { agent: agentA, signal: undefined }),
+    /unknown exec cell/,
+  )
   await dispose()
 })

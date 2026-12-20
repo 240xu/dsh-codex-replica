@@ -22,6 +22,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   const setToolResultHandlerHost = globalThis.__dshSetToolResultHandler;
   const sendOutputHost = globalThis.__dshSendOutput;
   const sendStoreHost = globalThis.__dshSendStore;
+  const sendYieldHost = globalThis.__dshSendYield;
   const setTimerHost = globalThis.__dshSetTimer;
   const clearTimerHost = globalThis.__dshClearTimer;
   const toolsJson = globalThis.__dshToolsJson;
@@ -30,6 +31,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   delete globalThis.__dshSetToolResultHandler;
   delete globalThis.__dshSendOutput;
   delete globalThis.__dshSendStore;
+  delete globalThis.__dshSendYield;
   delete globalThis.__dshSetTimer;
   delete globalThis.__dshClearTimer;
   delete globalThis.__dshToolsJson;
@@ -255,7 +257,7 @@ const BOOTSTRAP_SOURCE = String.raw`
     exit: { value: exitNow, enumerable: true, writable: false, configurable: false },
     setTimeout: { value: setTimeoutInContext, enumerable: true, writable: false, configurable: false },
     clearTimeout: { value: clearTimeoutInContext, enumerable: true, writable: false, configurable: false },
-    yield_control: { value: () => {}, enumerable: true, writable: false, configurable: false },
+    yield_control: { value: () => { sendYieldHost(); }, enumerable: true, writable: false, configurable: false },
   });
 })()
 `
@@ -342,6 +344,10 @@ function handleStart(message) {
     if (finished || typeof key !== 'string' || typeof json !== 'string') return
     sendMessage({ type: 'store', key, json })
   }
+  context.__dshSendYield = () => {
+    if (finished) return
+    sendMessage({ type: 'yield' })
+  }
   context.__dshSetTimer = (callback, delay) => {
     if (typeof callback !== 'function') return 0
     const id = nextHostTimerId++
@@ -375,9 +381,6 @@ function handleStart(message) {
     return
   }
 
-  const timeoutMs = Number.isFinite(Number(message.timeoutMs)) && Number(message.timeoutMs) > 0
-    ? Math.min(Number(message.timeoutMs), 2_147_483_647)
-    : 30_000
   const source = String(message.code ?? '')
   const wrapped = `(async () => {\n${source}\n})()`
   let script
@@ -390,7 +393,7 @@ function handleStart(message) {
 
   Promise.resolve()
     .then(async () => {
-      const promise = script.runInContext(context, { timeout: timeoutMs })
+      const promise = script.runInContext(context)
       await promise
       finish({ type: 'done', ok: true })
     })
