@@ -2227,9 +2227,9 @@ test('Code Mode notify validates non-empty text and stringifies undefined/null l
   assert.match(empty, /Script failed/)
   assert.match(empty, /TypeError: notify expects non-empty text/)
   assert.doesNotMatch(empty, /AFTER/)
-  const omitted = await execTool.execute({ input: 'notify(); notify(null); notify(0); notify(false); text("TAIL")' }, { agent, callId: 'c-notify-values', signal: undefined })
+  const omitted = await execTool.execute({ input: 'notify(); notify(null); notify(0); notify(false); notify(NaN); notify(Infinity); notify(1n); text("TAIL")' }, { agent, callId: 'c-notify-values', signal: undefined })
   assert.match(omitted, /Script completed/)
-  assert.deepEqual(recallCodeModeNotifications('notify-semantics-session', 'c-notify-values'), ['undefined', 'null', '0', 'false'])
+  assert.deepEqual(recallCodeModeNotifications('notify-semantics-session', 'c-notify-values'), ['undefined', 'null', '0', 'false', 'NaN', 'Infinity', '1'])
   await dispose()
 })
 

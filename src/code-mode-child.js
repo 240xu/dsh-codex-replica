@@ -146,6 +146,9 @@ const BOOTSTRAP_SOURCE = String.raw`
     if (value === undefined) return 'undefined';
     if (value === null) return 'null';
     if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint' || typeof value === 'symbol') {
+      return String(value);
+    }
     try {
       const json = JSON.stringify(value);
       return typeof json === 'string' ? json : String(value);
