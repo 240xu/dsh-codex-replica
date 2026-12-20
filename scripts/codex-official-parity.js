@@ -264,7 +264,7 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
   })
 }
 
-function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, hooksEnvMode, tokenBudget) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, hooksEnvMode, tokenBudget, hookConfig) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -286,6 +286,12 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
   if (reviewModel !== undefined) trustConfig.push(`          reviewModel: ${JSON.stringify(reviewModel)}`)
   if (hooksEnvMode !== undefined) trustConfig.push(`          hooksEnvMode: ${JSON.stringify(hooksEnvMode)}`)
   if (tokenBudget !== undefined) trustConfig.push(`          tokenBudget: ${JSON.stringify(tokenBudget)}`)
+  if (hookConfig !== undefined && hookConfig !== null && typeof hookConfig === 'object') {
+    for (const [key, value] of Object.entries(hookConfig)) {
+      if (value === undefined) continue
+      trustConfig.push(`          ${key}: ${JSON.stringify(value)}`)
+    }
+  }
   block = block.replace('includeDshSkills: true', trustConfig.join('\n'))
   if (compactionConfig !== undefined) {
     const needle = "name: '@deepseek-ai/dsh-compaction-basic'"
@@ -322,7 +328,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, tokenBudget }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, tokenBudget, hookConfig }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -365,7 +371,7 @@ ${additionalWritableRoots.map((root) => `      - ${JSON.stringify(root)}`).join(
         args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]
         failOnStartupError: true`).join('\n    ')}
 `
-  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, codeModeAllToolsSchema, hooksEnvMode, tokenBudget)}
+  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, codeModeAllToolsSchema, hooksEnvMode, tokenBudget, hookConfig)}
 ${sandboxPolicyConfig}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
@@ -885,7 +891,43 @@ function verifyHooksTranscriptCaptures({ official, dsh, fail, label }) {
       if (!byEvent.has(entry.event)) byEvent.set(entry.event, [])
       byEvent.get(entry.event).push(projected)
     }
-    projectedSides[side] = Object.fromEntries([...byEvent.entries()].sort(([left], [right]) => left.localeCompare(right)))
+    const initial = entries[0]
+    const expectedShape = [
+      'session_meta',
+      'event_msg:task_started',
+      'response_item:message:developer',
+      'response_item:message:user',
+      'world_state',
+      'turn_context',
+      'event_msg:thread_settings_applied',
+    ]
+    if (JSON.stringify(initial.initial_shape) !== JSON.stringify(expectedShape)) {
+      fail(`${sideLabel}: initial rollout line order mismatch: ${JSON.stringify(initial.initial_shape)}`)
+    }
+    if (!Array.isArray(initial.initial_developer_texts) || initial.initial_developer_texts.length !== 3) {
+      fail(`${sideLabel}: initial developer message parts mismatch: ${JSON.stringify(initial.initial_developer_texts)}`)
+    }
+    if (!initial.initial_developer_texts[0]?.startsWith('<skills_instructions>')
+      || !initial.initial_developer_texts[1]?.startsWith('<permissions instructions>')
+      || !initial.initial_developer_texts[2]?.startsWith('<tools>')) {
+      fail(`${sideLabel}: initial developer message part order mismatch`)
+    }
+    if (!initial.initial_env_text?.startsWith('<environment_context>')) {
+      fail(`${sideLabel}: initial environment context missing`)
+    }
+    if (initial.initial_world_state === null || typeof initial.initial_world_state !== 'object') {
+      fail(`${sideLabel}: initial world_state missing`)
+    }
+    projectedSides[side] = {
+      events: Object.fromEntries([...byEvent.entries()].sort(([left], [right]) => left.localeCompare(right))),
+      initial: {
+        shape: initial.initial_shape,
+        developer_texts: initial.initial_developer_texts,
+        env_text: initial.initial_env_text,
+        world_state: initial.initial_world_state,
+        world_state_keys: initial.initial_world_state_keys,
+      },
+    }
   }
   if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
     fail(`${label}: transcript shadow semantics mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
@@ -975,6 +1017,59 @@ function verifyHooksPluginLayerCaptures({ official, dsh, fail, label, officialBo
   }
   if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
     fail(`${label}: plugin hook env projection mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
+  }
+}
+
+function verifyHooksPluginMcpCaptures({ official, dsh, fail, label, officialBodies, dshBodies }) {
+  const projectedSides = {}
+  for (const [side, captures, bodies] of [
+    ['official', official, officialBodies],
+    ['dsh', dsh, dshBodies],
+  ]) {
+    const sideLabel = `${label} ${side}`
+    const entries = parseCaptureJsonl(captures, 'plugin-mcp-log.jsonl', sideLabel)
+    if (entries.length !== 1) fail(`${sideLabel}: expected 1 plugin MCP hook call, got ${entries.length}`)
+    const entry = entries[0]
+    if (typeof entry?.args?.output !== 'string' || !entry.args.output.includes('PLUGIN-MCP-CTX')) {
+      fail(`${sideLabel}: plugin MCP hook arguments missing output template: ${JSON.stringify(entry)}`)
+    }
+    if (!JSON.stringify(bodies).includes('PLUGIN-MCP-CTX')) {
+      fail(`${sideLabel}: plugin MCP hook additionalContext did not reach the model request`)
+    }
+    if (entry.env?.configured !== 'flag-value') {
+      fail(`${sideLabel}: configured MCP server env was not applied: ${JSON.stringify(entry.env)}`)
+    }
+    if (side === 'dsh') {
+      if (!String(entry.env.pluginRoot).endsWith('/plugins/cache/test/sample/local')
+        || entry.env.pluginRoot !== entry.env.claudeRoot
+        || !String(entry.env.pluginData).endsWith('/plugins/data/sample-test')
+        || entry.env.pluginData !== entry.env.claudeData) {
+        fail(`${sideLabel}: plugin MCP hook did not receive plugin env: ${JSON.stringify(entry.env)}`)
+      }
+    } else if (entry.env.pluginRoot !== null || entry.env.pluginData !== null) {
+      // Official Codex does not pass plugin handler env into MCP server processes.
+      fail(`${sideLabel}: unexpected official plugin MCP env: ${JSON.stringify(entry.env)}`)
+    }
+    projectedSides[side] = {
+      output: entry.args.output,
+      configured: entry.env.configured,
+    }
+  }
+  if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
+    fail(`${label}: plugin MCP hook projection mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
+  }
+}
+
+function verifyHooksContextBodies(expectedContexts) {
+  return ({ officialBodies, dshBodies, fail, label }) => {
+    for (const [side, bodies] of [['official', officialBodies], ['dsh', dshBodies]]) {
+      const serialized = JSON.stringify(bodies)
+      for (const expected of expectedContexts) {
+        if (!serialized.includes(expected)) {
+          fail(`${label} ${side}: expected hook context ${JSON.stringify(expected)} did not reach the model request`)
+        }
+      }
+    }
   }
 }
 
@@ -4130,6 +4225,11 @@ const summary = {
   transcript_private_mode: null,
   response_items: [],
   response_item_types: [],
+  initial_shape: null,
+  initial_developer_texts: null,
+  initial_env_text: null,
+  initial_world_state: null,
+  initial_world_state_keys: null,
   last_turn_context_turn_id: null,
   turn_matches_transcript: null,
   has_task_complete: false,
@@ -4142,6 +4242,35 @@ if (typeof transcript === 'string' && transcript.length > 0) {
     summary.transcript_path_kind = /\\/sessions\\/[0-9]{4}\\/[0-9]{2}\\/[0-9]{2}\\/rollout-.*\\.jsonl$/.test(transcript) ? 'rollout' : 'other'
     try { summary.transcript_private_mode = (statSync(transcript).mode & 0o777) === 0o600 } catch {}
     const lines = text.split('\\n').filter((line) => line.length > 0).map((line) => JSON.parse(line))
+    const firstSeven = lines.slice(0, 7).map((line) => {
+      if (line.type === 'response_item') return 'response_item:' + (line.payload?.type ?? '') + ':' + (line.payload?.role ?? '')
+      if (line.type === 'event_msg') return 'event_msg:' + (line.payload?.type ?? '')
+      return line.type
+    })
+    summary.initial_shape = firstSeven
+    const developer = lines.find((line) => line.type === 'response_item' && line.payload?.type === 'message' && line.payload?.role === 'developer')
+    summary.initial_developer_texts = developer === undefined
+      ? null
+      : (developer.payload.content ?? []).map((part) => part?.text ?? '')
+    const envMessage = lines.find((line) => line.type === 'response_item' && line.payload?.type === 'message' && line.payload?.role === 'user'
+      && (line.payload.content ?? []).some((part) => typeof part?.text === 'string' && part.text.startsWith('<environment_context>')))
+    summary.initial_env_text = envMessage === undefined
+      ? null
+      : (envMessage.payload.content ?? []).map((part) => part?.text ?? '').join('\\n')
+    const worldState = lines.find((line) => line.type === 'world_state')?.payload?.state
+    if (worldState !== undefined) {
+      const selected = {}
+      for (const key of [
+        'agents_md', 'apps_instructions', 'collaboration_mode', 'context_window_guidance',
+        'environments', 'environments_instructions', 'git_attribution', 'host_skills',
+        'managed_developer_instructions', 'model', 'multi_agent_mode', 'permissions',
+        'persistent_mode', 'plugins_instructions', 'realtime', 'skills', 'tools',
+      ]) {
+        selected[key] = worldState[key]
+      }
+      summary.initial_world_state = selected
+      summary.initial_world_state_keys = Object.keys(worldState).sort()
+    }
     for (const line of lines) {
       if (line.type === 'turn_context') summary.last_turn_context_turn_id = line.payload?.turn_id ?? null
       if (line.type === 'event_msg' && line.payload?.type === 'task_complete') summary.has_task_complete = true
@@ -4362,6 +4491,167 @@ process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'Sess
       'plugins/cache/test/sample/local/hooks/plugin-hook.mjs': script,
     },
     fixture: { maxRequests: 4, responses: [okResponse('PLUGIN-OK')] },
+  }
+}
+
+function hooksPluginMcpScenario() {
+  const serverScript = `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const logPath = process.argv[2]
+const send = (message) => process.stdout.write(JSON.stringify(message) + String.fromCharCode(10))
+const tools = [{ name: 'hook', description: 'hook', inputSchema: { type: 'object', properties: { output: { type: 'string' } }, additionalProperties: true } }]
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  const trimmed = line.trim()
+  if (trimmed.length === 0) return
+  let message
+  try { message = JSON.parse(trimmed) } catch { return }
+  if (message.id === undefined) return
+  const reply = (result) => send({ jsonrpc: '2.0', id: message.id, result })
+  if (message.method === 'initialize') {
+    reply({ protocolVersion: '2025-11-25', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'mock-plugin-mcp', version: '1' } })
+  } else if (message.method === 'tools/list') {
+    reply({ tools })
+  } else if (message.method === 'tools/call') {
+    const args = message.params?.arguments ?? {}
+    appendFileSync(logPath, JSON.stringify({
+      args,
+      env: {
+        pluginRoot: process.env.PLUGIN_ROOT ?? null,
+        claudeRoot: process.env.CLAUDE_PLUGIN_ROOT ?? null,
+        pluginData: process.env.PLUGIN_DATA ?? null,
+        claudeData: process.env.CLAUDE_PLUGIN_DATA ?? null,
+        configured: process.env.MCP_FIXTURE_FLAG ?? null,
+      },
+    }) + String.fromCharCode(10))
+    reply({ content: [{ type: 'text', text: typeof args.output === 'string' ? args.output : '{}' }], isError: false })
+  } else {
+    send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'method not found' } })
+  }
+})
+rl.on('close', () => process.exit(0))
+`
+  const output = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'PLUGIN-MCP-CTX' } })
+  const pluginManifest = JSON.stringify({ name: 'sample', hooks: './hooks/hooks.json' }, null, 2)
+  const pluginHooks = JSON.stringify({
+    hooks: {
+      SessionStart: [{
+        hooks: [{
+          type: 'mcp_tool',
+          server: 'hookmock',
+          tool: 'hook',
+          input: { output },
+        }],
+      }],
+    },
+  }, null, 2)
+  const configToml = [
+    '[plugins."sample@test"]',
+    'enabled = true',
+    '',
+    '[mcp_servers.hookmock]',
+    'command = "{{NODE}}"',
+    'args = ["{{CODEX_HOME}}/mcp/plugin-mcp-server.mjs", "{{WORKSPACE}}/plugin-mcp-log.jsonl"]',
+    'env = { MCP_FIXTURE_FLAG = "flag-value" }',
+    '',
+  ].join('\n')
+  return {
+    name: 'hooks-plugin-mcp',
+    verifyCaptures: verifyHooksPluginMcpCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    bypassHookTrust: true,
+    officialConfigArgs: ['-c', 'features.plugins=true'],
+    mcpServers: [{
+      name: 'hookmock',
+      command: process.execPath,
+      args: ['{{CODEX_HOME}}/mcp/plugin-mcp-server.mjs', '{{WORKSPACE}}/plugin-mcp-log.jsonl'],
+    }],
+    captureFiles: ['plugin-mcp-log.jsonl'],
+    prompt: 'Reply with exactly PLUGIN-MCP-OK.',
+    codexHomeFiles: {
+      'config.toml': configToml,
+      'mcp/plugin-mcp-server.mjs': serverScript,
+      'plugins/cache/test/sample/local/.codex-plugin/plugin.json': pluginManifest,
+      'plugins/cache/test/sample/local/hooks/hooks.json': pluginHooks,
+    },
+    fixture: { maxRequests: 4, responses: [okResponse('PLUGIN-MCP-OK')] },
+  }
+}
+
+function hooksSessionFlagsScenario() {
+  const command = `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"SESSION-FLAGS-CTX"}}'`
+  const tomlValue = `hooks.SessionStart=[{hooks=[{type="command",command=${JSON.stringify(command)}}]}]`
+  const sessionFlagsToml = [
+    '[[hooks.SessionStart]]',
+    '[[hooks.SessionStart.hooks]]',
+    'type = "command"',
+    `command = ${JSON.stringify(command)}`,
+    '',
+  ].join('\n')
+  return {
+    name: 'hooks-session-flags',
+    verifyCaptures: verifyHooksContextBodies(['SESSION-FLAGS-CTX']),
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    bypassHookTrust: true,
+    officialConfigArgs: ['-c', tomlValue],
+    prompt: 'Reply with exactly SESSION-FLAGS-OK.',
+    codexHomeFiles: {
+      'config.toml': '',
+    },
+    hookConfig: {
+      sessionFlagsToml,
+    },
+    fixture: { maxRequests: 4, responses: [okResponse('SESSION-FLAGS-OK')] },
+  }
+}
+
+function hooksProfileConfigScenario() {
+  const baseCommand = `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"BASE-USER-CTX"}}'`
+  const profileCommand = `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"PROFILE-USER-CTX"}}'`
+  const baseHash = officialCommandHookHash('session_start', baseCommand)
+  const profileHash = officialCommandHookHash('session_start', profileCommand)
+  const baseToml = [
+    '[[hooks.SessionStart]]',
+    '[[hooks.SessionStart.hooks]]',
+    'type = "command"',
+    `command = ${JSON.stringify(baseCommand)}`,
+    '',
+    `[hooks.state."{{CODEX_HOME}}/config.toml:session_start:0:0"]`,
+    `trusted_hash = ${JSON.stringify(baseHash)}`,
+    '',
+  ].join('\n')
+  const profileToml = [
+    '[[hooks.SessionStart]]',
+    '[[hooks.SessionStart.hooks]]',
+    'type = "command"',
+    `command = ${JSON.stringify(profileCommand)}`,
+    '',
+    `[hooks.state."{{CODEX_HOME}}/work.config.toml:session_start:0:0"]`,
+    `trusted_hash = ${JSON.stringify(profileHash)}`,
+    '',
+  ].join('\n')
+  return {
+    name: 'hooks-profile-config',
+    verifyCaptures: verifyHooksContextBodies(['BASE-USER-CTX', 'PROFILE-USER-CTX']),
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    bypassHookTrust: false,
+    officialConfigArgs: ['--profile', 'work'],
+    prompt: 'Reply with exactly PROFILE-CONFIG-OK.',
+    codexHomeFiles: {
+      'config.toml': baseToml,
+      'work.config.toml': profileToml,
+    },
+    hookConfig: {
+      codexProfile: 'work',
+    },
+    fixture: { maxRequests: 4, responses: [okResponse('PROFILE-CONFIG-OK')] },
   }
 }
 
@@ -6103,6 +6393,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     bypassHookTrust = false,
     hookStates,
     hooksEnvMode,
+    hookConfig,
     captureFiles,
     usePrompt,
     additionalWritableRoots,
@@ -6295,6 +6586,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       bypassHookTrust,
       hookStates,
       hooksEnvMode,
+      hookConfig,
       additionalWritableRoots: resolvedAdditionalWritableRoots,
       mcpServers: resolvedMcpServers,
       hostSkillsRead,
@@ -6695,6 +6987,9 @@ function hooksScenarios() {
     hooksTrustConfigScenario(),
     hooksTomlConfigScenario(),
     hooksPluginLayerScenario(),
+    hooksPluginMcpScenario(),
+    hooksSessionFlagsScenario(),
+    hooksProfileConfigScenario(),
     hooksSubagentScenario(),
   ]
 }
@@ -6979,6 +7274,12 @@ const scenarios = args.scenario === 'tools'
     ? [hooksTomlConfigScenario()]
   : args.scenario === 'hooks-plugin-layer'
     ? [hooksPluginLayerScenario()]
+  : args.scenario === 'hooks-plugin-mcp'
+    ? [hooksPluginMcpScenario()]
+  : args.scenario === 'hooks-session-flags'
+    ? [hooksSessionFlagsScenario()]
+  : args.scenario === 'hooks-profile-config'
+    ? [hooksProfileConfigScenario()]
   : args.scenario === 'hooks-subagent'
     ? [hooksSubagentScenario()]
   : args.scenario === 'classic-tools'

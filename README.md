@@ -37,9 +37,22 @@ It supplies:
   `hooksEnvMode: "official"` for exact replay), TOML hook declarations and
   config-layer discovery (system/user/project/legacy-managed config plus
   `/etc/codex/requirements.toml` managed hooks and `allow_managed_hooks_only`),
+  session-flag TOML hooks (`sessionFlagsToml`, official
+  `/<session-flags>/config.toml` key/source), profile-specific user config
+  layers (`codexProfile` → `$CODEX_HOME/<profile>.config.toml` with its
+  `[hooks.state]`), origin/disabled-reason layer tracking, and requirements
+  layer composition (high-priority-first hook append, `managed_dir` conflict
+  fail-closed),
   enabled Codex plugin hook bundles (official declaration/content hashes,
   `.hook-trust` baseline migration, `trusted_content_hash`, and
-  `PLUGIN_ROOT`/`PLUGIN_DATA` env), and official trust key/hash &
+  `PLUGIN_ROOT`/`PLUGIN_DATA` env; plugin MCP hooks spawn the configured
+  Codex `[mcp_servers.*]` stdio server with plugin env overlaid), official
+  shadow rollout initial context (developer skills/permissions/deferred-tools
+  message, full `<environment_context>`, `world_state` snapshot with
+  deterministic fragment hashes, and `compacted` records for DSH compaction),
+  standalone manual-compaction turn UUID agreement across
+  PreCompact/PostCompact/model-request hooks and the shadow transcript, and
+  official trust key/hash &
   `$CODEX_HOME/config.toml` `[hooks.state]` reading (plus
   `hooksBypassTrust`/`hookStates`, with project hooks behind
   `hooksTrustProject`);
@@ -200,14 +213,18 @@ normalization and `{{match.N}}` fixture matching. The hooks scenarios
 `hooks-rewrite-image`, `hooks-env`, `hooks-model-request`,
 `hooks-permission-allow`, `hooks-permission-deny`, `hooks-mcp-tool`,
 `hooks-transcript`, `hooks-env-exact`, `hooks-trust-config`,
-`hooks-toml-config`, `hooks-plugin-layer`, `hooks-subagent`) cover hook
+`hooks-toml-config`, `hooks-plugin-layer`, `hooks-plugin-mcp`,
+`hooks-session-flags`, `hooks-profile-config`, `hooks-subagent`) cover hook
 additional context, deny, `updatedInput` rewrites, post-tool blocking, Stop
 continuations, config compatibility, image rewrites, hook cwd/environment
 probes, model request observer payloads, PermissionRequest approval
 allow/deny, `mcp_tool` execution with placeholder expansion, shadow rollout
 transcript semantics/timing/turn IDs, official-mode hook environments, and
 `config.toml` `[hooks.state]` trust, TOML hook declarations with trusted-hash
-execution, Codex plugin hook bundles with plugin env, and parent/child
+execution, Codex plugin hook bundles with plugin env, plugin MCP hook
+execution with plugin/config env injection, `-c` session-flag TOML hooks,
+profile-specific user config layers with profile state trust, strict shadow
+initial developer/environment/world_state parity, and parent/child
 SubagentStart/SubagentStop shadow rollout transcripts. They pair the
 official `--dangerously-bypass-hook-trust` flag with the replica preset's
 `hooksBypassTrust` (and `hookStates`), so `hooks-untrusted` verifies that both

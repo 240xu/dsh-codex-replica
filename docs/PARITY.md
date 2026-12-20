@@ -1102,6 +1102,14 @@ provider.
      `agent/disposed` and plugin dispose). The shadow is rebuilt from DSH's
      live session events (`system/message` -> `session_meta.base_instructions`,
      `turn/start` -> `task_started`/`turn_context`/`thread_settings_applied`,
+     plus the official initial sequence (developer message with
+     `<skills_instructions>` / `<permissions instructions>` / `<tools>`
+     deferred namespaces, full `<environment_context>` user message, and a
+     `world_state` snapshot whose `collaboration_mode.instructions`,
+     `permissions.instructions`, `host_skills.body`, `environments`, and
+     `tools` match official), DSH compaction summary/checkpoint/end events ->
+     official `compacted` records (checkpoint messages are not emitted as
+     ordinary user response items),
      `user/message`/`assistant/message`/`tool/result` -> official
      `response_item` message/reasoning/function_call/custom_tool_call and
      function/custom_tool_call_output entries, DSH relay
@@ -1116,19 +1124,24 @@ provider.
      prompt, `PreModelRequest` includes it, `PostToolUse` lacks the current
      tool output, `Stop` lacks `task_complete`, and `SessionEnd` includes it;
      `hooks-transcript` compares filtered response items, task-complete timing,
-     turn-id relationships, rollout path shape, and 0600 privacy across
-     exec_command + apply_patch + reasoning + final message. Residuals: the
-     shadow is schema/conversation-equivalent, not byte-identical (official
-     `world_state`, item-completed metadata passthrough, developer/skills
-     message, compaction `compacted` records, and some token metadata are omitted or
-     simplified; `base_instructions.text` is empty until a system/message event
-     exists; `tool_search_output.tools` is simplified to `[]` because DSH's
-     tool result text lacks Codex namespace tool specs; response-id matching is
-     by completion order and can drift after retries/resume; the host-private path
+     turn-id relationships, rollout path shape, 0600 privacy, and exact initial
+     developer/environment/world_state fields (only the official model-catalog
+     hashes are excluded) across exec_command + apply_patch + reasoning + final
+     message. Residuals: the shadow is schema/conversation-equivalent, not
+     byte-identical (official item-completed metadata passthrough and some
+     token metadata are omitted or simplified; `world_state.model_catalog` /
+     `model_catalog_change` are null because DSH lacks the official catalog
+     hashes and `agents_md` stays `{}`; `compacted` optional fields
+     `replacement_history`/metadata, `retained_context`, window IDs/number,
+     `compaction_response_id`, and `resume_metadata` are null;
+     `base_instructions.text` is empty until a system/message event exists;
+     `tool_search_output.tools` is simplified to `[]` because DSH's tool
+     result text lacks Codex namespace tool specs; response-id matching is by
+     completion order and can drift after retries/resume; the host-private path
      prefix differs; official rollout files persist while the shadow is cleaned
-     up; `SubagentStart`'s child shadow starts with only `session_meta` until
-     child events exist; standalone manual-compaction shadow history uses the
-     current DSH turn).
+     up; the child shadow emits the initial context before child events exist
+     but its policy/model come from the parent/session defaults at
+     `SubagentStart` time).
    - `turn_id` is a deterministic UUID (SHA-256 of session id + DSH numeric
      turn, formatted as UUID v4) shared by lifecycle/tool/model-request hooks
      and the transcript's `turn_context`; the Responses transport adopts the
@@ -1138,11 +1151,12 @@ provider.
      stable across resume. `SubagentStart` uses the child's first-turn UUID
      (matching the child rollout's `turn_context`) and `SubagentStop` the child
      turn UUID; `SessionStart`/`SessionEnd` omit
-     `turn_id` on both sides. Residuals: the value differs from official's
-     time-ordered UUIDv7; standalone manual compaction's `PreCompact`/
-     `PostCompact` hooks use the current DSH turn UUID while the compaction
-     model request opens a fresh standalone transport UUID (no DSH turn/start
-     exists for it).
+     `turn_id` on both sides. Standalone manual compaction binds one fresh UUID
+     before PreCompact and uses it for PreCompact/PostCompact, the compaction
+     model request (`PreModelRequest`/`PostModelRequest` and turn metadata),
+     and a synthetic shadow `turn_context`; multiple manual compactions keep
+     ordered synthetic contexts. Residual: the value differs from official's
+     time-ordered UUIDv7.
    - Hook child environments are captured from a session-start snapshot at
      `registerHooks` (like official `Hooks::new`) and replay official's
      non-inheritable filter (`CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN`). The default
@@ -1197,23 +1211,60 @@ provider.
        `CLAUDE_PLUGIN_DATA` hook env.
      - `discoverHooks()` exposes per-handler origin metadata (`hook.hookSource`,
        `hook.isManaged`, `hook.origin.{layer,source,sourcePath,pluginId}`,
-       `hook.trustStatus`, `hook.enabled`, `hook.allowed`, `hook.displayOrder`)
-       and source layers for inspection. `hooks-toml-config` verifies TOML
+       `hook.layerOrder`, `hook.trustStatus`, `hook.enabled`, `hook.allowed`,
+       `hook.displayOrder`, `hook.stateOrigins`, and discovered `layers` with
+       `enabled`/`disabledReason` such as `project_not_trusted`,
+       `profile_not_selected`, `missing_profile_config`, `managed_dir_conflict`,
+       and `disabled_by_allow_managed_hooks_only`). Session-flag TOML hooks
+       (`sessionFlagsToml` / `sessionFlags`, key/source path
+       `/<session-flags>/config.toml`, hook source `session_flags`) and
+       profile-specific user layers (`codexProfile` →
+       `$CODEX_HOME/<profile>.config.toml`, including its `[hooks.state]`
+       merged above base user config and below session flags) are modeled.
+       Requirements layers accept an explicit low-to-high `requirementsLayers`
+       stack: hook events append high-priority-first, `allow_managed_hooks_only`
+       follows scalar precedence, and conflicting active `managed_dir` values
+       fail closed (managed hooks skipped with a warning). `hooks-toml-config` verifies TOML
        declarations + trusted-hash execution without bypass; `hooks-plugin-layer`
-       verifies plugin discovery/env/context; `hooks-subagent` verifies
-       SubagentStart/SubagentStop parent/child shadow transcripts.
+       verifies plugin discovery/env/context; `hooks-plugin-mcp` verifies a
+       plugin `mcp_tool` hook against a Codex `[mcp_servers.*]` stdio server,
+       config env, and bundle-side plugin env injection; `hooks-session-flags`
+       and `hooks-profile-config` verify session-flag and profile user layers;
+       `hooks-subagent` verifies SubagentStart/SubagentStop parent/child shadow
+       transcripts.
+     - Shadow rollout initial context matches official Codex: `session_meta`,
+       `task_started`, initial developer message (`<skills_instructions>`,
+       `<permissions instructions>`, `<tools>` deferred namespaces),
+       full `<environment_context>` user message, `world_state` snapshot
+       (deterministic `WorldStateHash` fragment hashes, host skills body,
+       environments, permissions, tools), `turn_context`, and
+       `thread_settings_applied`. DSH `compaction/summary`/`compaction/end`
+       checkpoint events map to official `compacted` records (message and
+       `latest_token_usage_record`; remaining optional fields null), and
+       standalone manual compaction binds one fresh turn UUID used by
+       PreCompact/PostCompact, model-request hooks, and a synthetic shadow
+       `turn_context`.
      Residuals: only bundle-readable local layers are read (no cloud-managed
-     enterprise requirements bundles, MDM/macOS managed preferences, packaged
-     defaults, session-flag TOML hook declarations, profile-specific user
-     config layers, or hooks disabled-reason/config-origin fingerprints);
-     requirements layer composition conflicts are simplified; the TOML reader
-     supports the hook subset (no multiline/triple-quoted strings); plugin
+     enterprise requirements bundles, MDM/macOS managed preferences, or
+     packaged defaults); explicit multi-layer requirements composition is
+     exposed via options rather than automatic cloud/MDM readers; the TOML
+     reader supports the hook/plugin/MCP-server subset (no multiline/triple-
+     quoted strings); plugin
      cache resolution picks the last sorted cached version and does not model
      DSH/Codex installed-marketplace metadata, bundled allowlisted cleanup hooks,
      app-connector hook special cases, or execution-time cancellation-bounded
-     content fingerprints; user `config.toml` + `hookStates` remain the only
-     state layers (matching official user/session-flag state filtering); legacy
-     `file:` keys/old DSH hashes remain accepted.
+     content fingerprints; legacy `file:` keys/old DSH hashes remain accepted.
+     Plugin MCP hooks get plugin env only when the server is readable from
+     Codex `[mcp_servers.*]` (bundle-owned stdio client); plugin MCP hooks
+     targeting DSH host-configured MCP servers fall back to the host tool
+     connection and cannot inject per-call plugin env (documented residual).
+     `world_state.model_catalog` / `model_catalog_change` are null because DSH
+     has no official model-catalog asset hash; `compacted` records leave
+     `replacement_history`, `replacement_history_metadata`, `retained_context`,
+     `window_number`/window IDs, `compaction_response_id`, and `resume_metadata`
+     null; shadow `agents_md` remains `{}` (official world-state AGENTS.md
+     summary not reconstructed); DSH hook env mode remains scrubbed by default
+     vs opt-in official replay.
    - `PreModelRequest`/`PostModelRequest` MCP `structuredContent.
      extra_codex_rollout_budget_units` is validated and summed per official
      rules (billable only for completed or failed-with-usage Post hooks;
@@ -1473,7 +1524,8 @@ provider.
    `hooks-model-request`, `hooks-permission-allow`,
    `hooks-permission-deny`, `hooks-mcp-tool`, `hooks-transcript`,
    `hooks-env-exact`, `hooks-trust-config`, `hooks-toml-config`,
-   `hooks-plugin-layer`, `hooks-subagent`) covering
+   `hooks-plugin-layer`, `hooks-plugin-mcp`, `hooks-session-flags`,
+   `hooks-profile-config`, `hooks-subagent`) covering
    model-visible hook additional context, deny, `updatedInput` rewrites
    (`exec_command` and `view_image`), post-tool blocking, Stop continuation,
    config compatibility, hook cwd/environment probes, Pre/PostModelRequest
@@ -1482,10 +1534,16 @@ provider.
    deny (payload, no `tool_use_id`, model-visible tool result), and `mcp_tool`
    hook handlers (placeholder expansion, mock MCP server call log, model-visible
    context and block output), shadow rollout transcript semantics/timing/turn
-   IDs/0600 privacy, official-mode hook environment replay, and
+   IDs/0600 privacy (including strict initial developer message parts, full
+   environment context, and `world_state` snapshot/keys/hash parity),
+   official-mode hook environment replay, and
    `config.toml` `[hooks.state]` trusted-hash execution, TOML hook
    declarations with trusted-hash execution, Codex plugin hook bundles with
-   official hashes/plugin env, and SubagentStart/SubagentStop parent/child
+   official hashes/plugin env, plugin MCP hooks (official MCP server call,
+   config env, and bundle-side `PLUGIN_ROOT`/`PLUGIN_DATA` injection), `-c`
+   session-flag TOML hooks (`/<session-flags>/config.toml`), profile-specific
+   user config layers (`--profile work` / `codexProfile: "work"` with profile
+   `[hooks.state]` trusted hash), and SubagentStart/SubagentStop parent/child
    shadow transcripts. Hook scenarios pass
    official `--dangerously-bypass-hook-trust` for trusted fixtures and wire the
    replica preset's `hooksBypassTrust`/`hookStates` (setting
@@ -1497,7 +1555,9 @@ provider.
    snapshot keys (including `MOCK_API_KEY`, `DSH_HOME`, locale/proxy, and
    normalized `PATH`); `hooks-transcript` compares filtered rollout
    `response_item` sequences, `task_complete` timing, UUID `turn_id`/transcript
-   `turn_context` agreement, and transcript privacy; `hooks-trust-config` runs
+   `turn_context` agreement, transcript privacy, and exact initial
+   developer-message / environment-context / `world_state` fields (only the
+   official model-catalog hashes are excluded); `hooks-trust-config` runs
    without bypass trust and validates `config.toml` `[hooks.state]` trusted
    hash injection and untrusted-sibling skip on both sides;
    `hooks-toml-config` declares hooks in `config.toml` (TOML) and validates
@@ -1505,7 +1565,14 @@ provider.
    enables a Codex plugin cache bundle (`[plugins."sample@test"] enabled=true`)
    and validates `PLUGIN_ROOT`/`CLAUDE_PLUGIN_ROOT`/`PLUGIN_DATA`/
    `CLAUDE_PLUGIN_DATA` env, model-visible context, and plugin log on both
-   sides; `hooks-subagent` runs a classic multi-agent spawn and validates
+   sides; `hooks-plugin-mcp` declares a plugin `mcp_tool` SessionStart hook
+   and validates the configured stdio MCP server call, config env, and that
+   the bundle injects plugin env while official Codex does not pass handler
+   env into MCP server processes; `hooks-session-flags` passes TOML hooks via
+   official `-c` and replica `sessionFlagsToml`; `hooks-profile-config` uses
+   `--profile work` / `codexProfile: "work"` and verifies base + profile hooks
+   and profile `[hooks.state]` trust without bypass; `hooks-subagent` runs a
+   classic multi-agent spawn and validates
    SubagentStart child turn UUID/transcript, SubagentStop parent/child rollout
    paths (`transcript_path` parent, `agent_transcript_path` child), 0600
    shadow privacy, filtered parent/child response items (opaque IDs/nicknames
@@ -1592,6 +1659,9 @@ provider.
 - `src/context.js` — Codex prompt/context injection
 - `src/modes.js` — Codex collaboration modes and `/codex-*` commands
 - `src/hooks.js` — Codex `hooks.json` command/MCP-tool hook bridge
+- `src/hook-config.js` — TOML/JSON hook/plugin/MCP-server config parsing and plugin fingerprints
+- `src/hook-rollout.js`, `src/shadow-context.js`, `src/skills-instructions.js` — official-shaped shadow rollout (initial developer/environment/world_state, `compacted` records, turn UUIDs)
+- `src/mcp-hook-client.js` — bundle-side stdio MCP client for plugin MCP hooks with plugin env
 - `src/tools.js` — Codex tool definitions, Code Mode `exec`, RLite aliases
 - `src/code-mode-child.js` — isolated child-process runtime for Code Mode JS
 - `src/code-mode-watchdog.js` — parent-death watchdog for Code Mode children
@@ -1625,4 +1695,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 603 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 609 passing)

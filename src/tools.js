@@ -2420,6 +2420,9 @@ export function registerTools(ctx, config = {}) {
           bypassHookTrust: config.hooksBypassTrust,
           hookStates: config.hookStates,
           hookOutputDir: config.hookOutputDir,
+          codexProfile: config.codexProfile,
+          sessionFlagsToml: config.sessionFlagsToml,
+          requirementsLayers: config.requirementsLayers,
         })
         const agentOptions = {}
         if (typeof args.model === 'string' && args.model.length > 0) agentOptions.model = args.model

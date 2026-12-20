@@ -66,6 +66,9 @@ export function apply(ctx, config = {}) {
     hooksBypassTrust: config.hooksBypassTrust,
     hookStates: config.hookStates,
     hookOutputDir: config.hookOutputDir,
+    codexProfile: config.codexProfile,
+    sessionFlagsToml: config.sessionFlagsToml,
+    requirementsLayers: config.requirementsLayers,
   })
   const tokenBudget = tokenBudgetFromConfig(config)
   setTokenBudgetRuntimeConfig(tokenBudget)
@@ -141,6 +144,9 @@ export function apply(ctx, config = {}) {
       bypassHookTrust: config.hooksBypassTrust,
       hookStates: config.hookStates,
       hookOutputDir: config.hookOutputDir,
+      codexProfile: config.codexProfile,
+      sessionFlagsToml: config.sessionFlagsToml,
+      requirementsLayers: config.requirementsLayers,
     },
   })
   if (typeof ctx.on === 'function') {
@@ -165,6 +171,9 @@ export function apply(ctx, config = {}) {
       bypassHookTrust: config.hooksBypassTrust,
       hookStates: config.hookStates,
       hookOutputDir: config.hookOutputDir,
+      codexProfile: config.codexProfile,
+      sessionFlagsToml: config.sessionFlagsToml,
+      requirementsLayers: config.requirementsLayers,
       hooksEnvMode: config.hooksEnvMode,
     })
   }

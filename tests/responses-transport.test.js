@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applyCodexTransportDefaults, buildResponsesRequest, createCodexResponsesAdapter, streamResponses } from '../src/responses-transport.js'
+import { bindStandaloneCompactionTurnId, clearStandaloneCompactionTurnId } from '../src/hook-rollout.js'
 
 function sseResponse(events, status = 200) {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
@@ -845,6 +846,40 @@ test('manual compaction metadata comes from the durable compaction/start marker'
   assert.equal(repeatMeta.root_turn_id, manualMeta.turn_id)
 })
 
+test('standalone manual compaction model request uses the bound standalone turn UUID', () => {
+  const state = { sessions: new Map() }
+  state.sessions.set('sess-bound', {
+    windowNumber: 0,
+    turnId: 'turn-1',
+    rootTurnId: 'turn-1',
+    contextWindowId: 'ctx-0',
+    lastUserKey: 'u1:hello',
+    compactionMetadata: {
+      trigger: 'manual',
+      reason: 'user_requested',
+      implementation: 'responses',
+      phase: 'standalone_turn',
+      strategy: 'memento',
+    },
+  })
+  const boundTurnId = '01900000-0000-7000-8000-000000000123'
+  bindStandaloneCompactionTurnId('sess-bound', boundTurnId)
+  try {
+    const compaction = buildResponsesRequest({
+      model: 'm',
+      sessionId: 'sess-bound',
+      purpose: 'compaction',
+      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hello' }] }],
+    }, { __state: state, __hookTurnId: boundTurnId })
+    const meta = JSON.parse(compaction.client_metadata['x-codex-turn-metadata'])
+    assert.equal(meta.turn_id, boundTurnId)
+    assert.equal(meta.root_turn_id, boundTurnId)
+    assert.equal(state.sessions.get('sess-bound').turnId, boundTurnId)
+  } finally {
+    clearStandaloneCompactionTurnId('sess-bound')
+  }
+})
+
 test('turn id is stable across tool follow-ups and changes on the next user turn', () => {
   const state = { sessions: new Map() }
   const config = { __state: state }
@@ -933,7 +968,7 @@ test('history_initialization follows the agent/created source and compaction met
       get() { return undefined },
       llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
     }
-    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn', hooksEnabled: true })
     const agent = { id: 'a1', session: { id: 'sess-meta' } }
     await listeners.get('agent/created')({ agent, source: 'resume' })
     for await (const _ of adapter.stream({
@@ -943,14 +978,22 @@ test('history_initialization follows the agent/created source and compaction met
     let meta = JSON.parse(captured.at(-1).client_metadata['x-codex-turn-metadata'])
     assert.equal(meta.history_initialization, 'cold_resume')
     await listeners.get('session/event')({ id: 'sess-meta' }, { type: 'compaction/start', data: { sourceCommandId: 'cmd-1' } })
-    for await (const _ of adapter.stream({
-      model: 'm', sessionId: 'sess-meta', purpose: 'compaction',
-      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
-    })) { /* drain */ }
-    meta = JSON.parse(captured.at(-1).client_metadata['x-codex-turn-metadata'])
-    assert.equal(meta.compaction.trigger, 'manual')
-    assert.equal(meta.compaction.reason, 'user_requested')
-    assert.equal(meta.compaction.phase, 'standalone_turn')
+    const manualBoundTurn = '01900000-0000-7000-8000-000000000456'
+    bindStandaloneCompactionTurnId('sess-meta', manualBoundTurn)
+    try {
+      for await (const _ of adapter.stream({
+        model: 'm', sessionId: 'sess-meta', purpose: 'compaction',
+        messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+      })) { /* drain */ }
+      meta = JSON.parse(captured.at(-1).client_metadata['x-codex-turn-metadata'])
+      assert.equal(meta.compaction.trigger, 'manual')
+      assert.equal(meta.compaction.reason, 'user_requested')
+      assert.equal(meta.compaction.phase, 'standalone_turn')
+      assert.equal(meta.turn_id, manualBoundTurn)
+      assert.equal(meta.root_turn_id, manualBoundTurn)
+    } finally {
+      clearStandaloneCompactionTurnId('sess-meta')
+    }
     await listeners.get('session/event')({ id: 'sess-meta' }, { type: 'compaction/end', data: {} })
     for await (const _ of adapter.stream({
       model: 'm', sessionId: 'sess-meta', purpose: 'compaction',

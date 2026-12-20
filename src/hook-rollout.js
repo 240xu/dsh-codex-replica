@@ -14,11 +14,13 @@ import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { buildCompactedRecord, buildInitialShadowContext } from './shadow-context.js'
 
 const DEFAULT_HOOK_OUTPUT_DIR = join(tmpdir(), 'hook_outputs')
 const MAX_SHADOW_STATES = 500
 const RESULT_DELIVERY_GUIDANCE = 'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.'
 const turnIdOverrides = new Map()
+const standaloneCompactionTurnIds = new Map()
 const shadowStates = new Map()
 
 function safeComponent(value) {
@@ -93,8 +95,30 @@ export function bindHookTurnId(sessionId, turnNumber, turnId) {
 }
 
 export function clearHookTurnOverrides(sessionId) {
-  if (sessionId === undefined || sessionId === null) turnIdOverrides.clear()
-  else turnIdOverrides.delete(String(sessionId))
+  if (sessionId === undefined || sessionId === null) {
+    turnIdOverrides.clear()
+    standaloneCompactionTurnIds.clear()
+  } else {
+    turnIdOverrides.delete(String(sessionId))
+    standaloneCompactionTurnIds.delete(String(sessionId))
+  }
+}
+
+/** Bind the fresh turn UUID allocated for a standalone manual compaction. */
+export function bindStandaloneCompactionTurnId(sessionId, turnId) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0 || typeof turnId !== 'string' || turnId.length === 0) return turnId
+  standaloneCompactionTurnIds.set(id, turnId)
+  return turnId
+}
+
+export function standaloneCompactionTurnIdFor(sessionId) {
+  return standaloneCompactionTurnIds.get(String(sessionId ?? ''))
+}
+
+export function clearStandaloneCompactionTurnId(sessionId) {
+  if (sessionId === undefined || sessionId === null) standaloneCompactionTurnIds.clear()
+  else standaloneCompactionTurnIds.delete(String(sessionId))
 }
 
 function iso(timestampMs) {
@@ -362,6 +386,21 @@ function buildRolloutEntries(session, options = {}) {
   const model = sessionModel(session, options.model)
   const provider = sessionProvider(session)
   const effort = sessionEffort(session)
+  const isSubagent = options.isSubagent === true
+    || session?.header?.origin === 'subagent'
+    || (typeof session?.header?.delegationDepth === 'number' && session.header.delegationDepth > 0)
+  const initialContext = buildInitialShadowContext({
+    sessionId,
+    cwd,
+    model,
+    policy: options.policy,
+    events,
+    codexHome: options.codexHome,
+    isSubagent,
+    isReview: options.isReview === true,
+    dshSkills: options.dshSkills,
+    pathlessHostSkills: options.pathlessHostSkills,
+  })
   const entries = []
   let ordinal = 0
   const push = (timestampMs, type, payload) => {
@@ -403,7 +442,34 @@ function buildRolloutEntries(session, options = {}) {
   let currentTurn = initialTurn
   let currentTurnId = initialTurnId
   let sawTurnStart = false
-  const pushTurnStarted = (turn, turnId, timestampMs) => {
+  let initialContextEmitted = false
+  const compactionTurnIds = options.compactionTurnIds !== undefined
+    ? (Array.isArray(options.compactionTurnIds) ? options.compactionTurnIds.filter((id) => typeof id === 'string' && id.length > 0) : [])
+    : (typeof options.compactionTurnId === 'string' && options.compactionTurnId.length > 0 ? [options.compactionTurnId] : [])
+  const emittedCompactionTurnIds = new Set()
+  let compactionStartIndex = 0
+  const pushCompactionTurnContext = (compactionTurnId, timestampMs) => {
+    if (compactionTurnId === undefined || emittedCompactionTurnIds.has(compactionTurnId)) return
+    emittedCompactionTurnIds.add(compactionTurnId)
+    push(timestampMs, 'turn_context', {
+      turn_id: compactionTurnId,
+      root_turn_id: compactionTurnId,
+      cwd,
+      approval_policy: options.permissionMode === 'bypassPermissions' ? 'never' : 'on-request',
+      model,
+      effort,
+    })
+  }
+  const pushInitialContext = (timestampMs) => {
+    if (initialContextEmitted) return
+    initialContextEmitted = true
+    if (initialContext.developerMessage !== undefined) {
+      push(timestampMs, 'response_item', initialContext.developerMessage)
+    }
+    push(timestampMs, 'response_item', initialContext.envContextUserMessage)
+    push(timestampMs, 'world_state', initialContext.worldState)
+  }
+  const pushTurnStarted = (turn, turnId, timestampMs, initial = false) => {
     push(timestampMs, 'event_msg', {
       type: 'task_started',
       turn_id: turnId,
@@ -411,6 +477,7 @@ function buildRolloutEntries(session, options = {}) {
       started_at: Math.floor((Number(timestampMs) || Date.now()) / 1000),
       collaboration_mode_kind: 'default',
     })
+    if (initial) pushInitialContext(timestampMs)
     push(timestampMs, 'turn_context', {
       turn_id: turnId,
       root_turn_id: turnId,
@@ -425,7 +492,10 @@ function buildRolloutEntries(session, options = {}) {
       thread_settings: { model, model_provider_id: provider, cwd, reasoning_effort: effort },
     })
   }
-  let sawUserMessage = false
+  let skippedInitialEnvMessage = false
+  let compactionSummaryText = undefined
+  let compactionCheckpointText = undefined
+  let lastTokenUsageRecord = undefined
   let lastAssistantText = null
   let lastEventTime = createdAt
   const callKinds = new Map()
@@ -458,7 +528,7 @@ function buildRolloutEntries(session, options = {}) {
   }
 
   if (turnStartEvents.length === 0) {
-    pushTurnStarted(currentTurn, currentTurnId, createdAt)
+    pushTurnStarted(currentTurn, currentTurnId, createdAt, true)
   }
   for (let eventIndex = 0; eventIndex < events.length; eventIndex += 1) {
     const event = events[eventIndex]
@@ -483,18 +553,31 @@ function buildRolloutEntries(session, options = {}) {
       currentTurn = turn
       currentTurnId = hookTurnIdForSession(sessionId, turn)
       sawTurnStart = true
-      pushTurnStarted(turn, currentTurnId, timestampMs)
+      pushTurnStarted(turn, currentTurnId, timestampMs, !initialContextEmitted)
       continue
     }
     if (event?.type === 'user/message') {
       const message = event?.data ?? {}
+      const sourceKind = message?.source?.kind
+      if (sourceKind === 'codex-skills') continue
+      if (sourceKind === 'compact-checkpoint') {
+        const text = textParts(message.content).join('\n')
+        if (text.length > 0) compactionCheckpointText = text
+        continue
+      }
+      if (sourceKind === 'codex-context' && !skippedInitialEnvMessage) {
+        const rawText = textParts(message.content).join('\n')
+        if (rawText.startsWith('<environment_context>')) {
+          skippedInitialEnvMessage = true
+          continue
+        }
+      }
       const normalizedContent = unwrapAgentMessageContent(message)
       const texts = textParts(normalizedContent)
       const images = contentBlocks(normalizedContent)
         .filter((block) => block?.type === 'image')
         .map(() => ({ type: 'input_image', image_url: '' }))
       if (texts.length === 0 && images.length === 0) continue
-      sawUserMessage = true
       push(timestampMs, 'response_item', {
         type: 'message',
         id: String(message.id ?? `user_${event.seq ?? eventIndex}`),
@@ -560,7 +643,7 @@ function buildRolloutEntries(session, options = {}) {
         addUsage(turnTotal, usage)
         addUsage(threadUsage, usage)
         turnUsage.set(turn, turnTotal)
-        push(timestampMs, 'token_usage_record', {
+        lastTokenUsageRecord = {
           thread_id: sessionId,
           turn_id: turnId,
           session_id: sessionId,
@@ -570,7 +653,8 @@ function buildRolloutEntries(session, options = {}) {
           usage,
           turn_token_usage: { ...turnTotal },
           thread_token_usage: { ...threadUsage },
-        })
+        }
+        push(timestampMs, 'token_usage_record', lastTokenUsageRecord)
         push(timestampMs, 'event_msg', {
           type: 'token_count',
           info: {
@@ -635,27 +719,32 @@ function buildRolloutEntries(session, options = {}) {
       })
       continue
     }
+    if (event?.type === 'compaction/summary') {
+      const summary = textParts(event?.data?.summary).join('\n')
+      if (summary.length > 0) compactionSummaryText = summary
+      continue
+    }
+    if (event?.type === 'compaction/start') {
+      const compactionTurnId = compactionTurnIds[compactionStartIndex] ?? compactionTurnIds.at(-1)
+      compactionStartIndex += 1
+      pushCompactionTurnContext(compactionTurnId, timestampMs)
+      continue
+    }
+    if (event?.type === 'compaction/end') {
+      if (event?.data?.error === undefined) {
+        push(timestampMs, 'compacted', buildCompactedRecord({
+          message: compactionCheckpointText ?? compactionSummaryText ?? '',
+          latestTokenUsageRecord: lastTokenUsageRecord,
+        }))
+      }
+      compactionSummaryText = undefined
+      compactionCheckpointText = undefined
+      continue
+    }
   }
-  if (!sawTurnStart) {
-    // Keep the initial synthetic context entries before the conversation
-    // events without duplicating them when a real turn/start exists.
-  }
-  if (!sawUserMessage) {
-    // Official SessionStart/UserPromptSubmit snapshots include environment
-    // context before the user prompt is recorded.
-    const insertion = entries.findIndex((entry) => entry.type === 'turn_context')
-    const insertAt = insertion === -1 ? entries.length : insertion + 1
-    entries.splice(insertAt, 0, {
-      timestamp: iso(createdAt),
-      ordinal: 0,
-      type: 'response_item',
-      payload: {
-        type: 'message',
-        id: `env_${safeComponent(sessionId)}`,
-        role: 'user',
-        content: [{ type: 'input_text', text: `<environment_context>\n  <cwd>${cwd}</cwd>\n</environment_context>` }],
-      },
-    })
+  for (const compactionTurnId of compactionTurnIds) {
+    // PreCompact snapshots happen before DSH appends compaction/start.
+    pushCompactionTurnContext(compactionTurnId, now)
   }
   const pendingItems = Array.isArray(options.pendingResponseItems) ? options.pendingResponseItems : []
   for (const item of pendingItems) {
@@ -701,6 +790,12 @@ export function ensureShadowTranscript(session, options = {}) {
       shadowStates.delete(oldest)
     }
   }
+  if (typeof options.compactionTurnId === 'string' && options.compactionTurnId.length > 0) {
+    if (state.compactionTurnIds === undefined) state.compactionTurnIds = []
+    if (state.compactionTurnIds.at(-1) !== options.compactionTurnId) {
+      state.compactionTurnIds.push(options.compactionTurnId)
+    }
+  }
   if (typeof options.responseId === 'string' && options.responseId.length > 0) {
     const turn = currentTurnNumber(session)
     let list = state.responseIdsByTurn.get(turn)
@@ -712,6 +807,7 @@ export function ensureShadowTranscript(session, options = {}) {
   }
   const entries = buildRolloutEntries(session, {
     ...options,
+    ...(state.compactionTurnIds === undefined ? {} : { compactionTurnIds: state.compactionTurnIds }),
     responseIdsByTurn: state.responseIdsByTurn,
   })
   const content = `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`
@@ -747,6 +843,7 @@ export function disposeShadowTranscripts() {
   }
   shadowStates.clear()
   turnIdOverrides.clear()
+  standaloneCompactionTurnIds.clear()
 }
 
 export function shadowTranscriptPathFor(session, options = {}) {

@@ -322,6 +322,102 @@ test('manual compactNow uses the Codex full prefix and replaces the whole non-sy
   }
 })
 
+test('manual standalone compaction shares one fresh turn UUID across PreCompact, PostCompact, and the shadow transcript', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-compact-manual-turn-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    process.env.CODEX_HOME = home
+    const log = join(dir, 'compact-hooks.jsonl')
+    const script = join(home, 'compact-hook.mjs')
+    await writeFile(script, `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify({ event: payload.hook_event_name, turn_id: payload.turn_id, trigger: payload.trigger, transcript_path: payload.transcript_path }) + String.fromCharCode(10))
+process.stdout.write('{"continue":true}')
+`, 'utf8')
+    const command = `"${process.execPath}" "${script}" "${log}"`
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreCompact: [{ hooks: [{ type: 'command', command }] }],
+        PostCompact: [{ hooks: [{ type: 'command', command }] }],
+      },
+    }), 'utf8')
+    let nextSeq = 0
+    const events = []
+    const eventBySeq = new Map()
+    const append = (type, data, options = {}) => {
+      const event = { seq: nextSeq++, type, data, ...(options.surfaceOp === undefined ? {} : { surfaceOp: options.surfaceOp }), ...(options.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: options.sourceEventSeqs }) }
+      events.push(event)
+      eventBySeq.set(event.seq, event)
+      return event
+    }
+    append('system/message', { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } })
+    append('turn/start', { turn: 1 })
+    append('user/message', { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'old' }] })
+    append('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'reply' }] } })
+    append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const session = {
+      id: 'sess-manual-turn',
+      header: { id: 'sess-manual-turn', cwd: dir },
+      surface: { nodes: [0, 2, 3] },
+      eventAt: (seq) => eventBySeq.get(seq),
+      snapshotEvents: () => events,
+      requestHeader: () => ({ config: { provider: 'codex-replica', model: 'm' }, tools: [{ name: 't' }] }),
+      deriveEventMessage: (event) => ({ role: event.type === 'system/message' ? 'system' : event.type === 'assistant/message' ? 'assistant' : 'user', content: event.data?.message?.content ?? event.data?.content ?? [] }),
+      append,
+    }
+    const meter = {
+      measure: () => ({ nodes: [{ seq: 0, tokens: 1, heuristicTokens: 1 }, { seq: 2, tokens: 5, heuristicTokens: 5 }, { seq: 3, tokens: 5, heuristicTokens: 5 }] }),
+      estimateMessage: () => 1,
+    }
+    const engine = {
+      ctx: { tokenMeter: meter, sessions: { async flush() {} } },
+      async compactIfNeeded() { return null },
+      async compactRegion() { throw new Error('not used') },
+      async compactNow() { throw new Error('original compactNow should not run') },
+      async summarize() {
+        return { summary: [{ type: 'text', text: 'SUM' }], rawOutput: 'raw', llmStreamCall: true, provider: 'codex-replica', model: 'm', maxTokens: 100 }
+      },
+    }
+    const agent = {
+      id: 'sess-manual-turn',
+      options: { model: 'm' },
+      session,
+      async runMaintenance(task) { return task(new AbortController().signal) },
+    }
+    apply({
+      compaction: engine,
+      on() {},
+      effect() {},
+      get(name) { return name === 'compaction' ? engine : undefined },
+    }, {})
+    const result = await engine.compactNow(agent, new AbortController().signal, 'cmd-turn')
+    assert.ok(result)
+    const hooks = (await readFile(log, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.deepEqual(hooks.map((entry) => entry.event), ['PreCompact', 'PostCompact'])
+    assert.equal(hooks[0].trigger, 'manual')
+    assert.equal(hooks[1].trigger, 'manual')
+    assert.match(hooks[0].turn_id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+    assert.equal(hooks[1].turn_id, hooks[0].turn_id)
+    const preEntries = (await readFile(hooks[0].transcript_path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    const postEntries = (await readFile(hooks[1].transcript_path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    const lastTurnContext = (entries) => entries.filter((entry) => entry.type === 'turn_context').at(-1)?.payload?.turn_id
+    assert.equal(lastTurnContext(preEntries), hooks[0].turn_id)
+    assert.equal(lastTurnContext(postEntries), hooks[0].turn_id)
+    const compacted = postEntries.find((entry) => entry.type === 'compacted')
+    assert.ok(compacted)
+    assert.equal(compacted.payload.message.includes('SUM'), true)
+    const { standaloneCompactionTurnIdFor } = await import('../src/hook-rollout.js')
+    assert.equal(standaloneCompactionTurnIdFor('sess-manual-turn'), undefined)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('manual compact resolves tokenMeter/sessions through ctx.get when direct service access throws', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-compact-inject-'))
   const previous = process.env.CODEX_HOME

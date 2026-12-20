@@ -17,6 +17,10 @@ import { performTokenBudgetReset } from './context.js'
 import { getTokenBudgetRuntimeConfig, getTokenBudgetRuntimeRawConfig, resolveTokenBudgetForModel, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
 import { markCompactionHooksHandled, runCompactionHook } from './hooks.js'
 import {
+  bindStandaloneCompactionTurnId,
+  clearStandaloneCompactionTurnId,
+} from './hook-rollout.js'
+import {
   clearCompactionEffort,
   clearCompactionTriggerMetadata,
   clearCompactionTurnModel,
@@ -497,6 +501,9 @@ export function apply(ctx, config = {}) {
     bypassHookTrust: config.hooksBypassTrust,
     hookStates: config.hookStates,
     hookOutputDir: config.hookOutputDir,
+    codexProfile: config.codexProfile,
+    sessionFlagsToml: config.sessionFlagsToml,
+    requirementsLayers: config.requirementsLayers,
     ctx,
   }
   const cwdFor = (agent) => agent?.session?.header?.cwd ?? process.cwd()
@@ -692,169 +699,178 @@ export function apply(ctx, config = {}) {
         }
         return await task
       }
-      const pre = await runCompactionHook(agent, 'PreCompact', 'manual', {
-        ...hookOptions,
-        cwd,
-        signal,
-      })
-      const preStop = stopReason(pre)
-      if (preStop !== undefined) throw new Error(preStop)
-      const carryover = currentCarryover(agent)
-      const manualKey = agentKey(agent)
-      setCompactionEffort(manualKey, currentCompactionEffortFor(agent))
-      let result
-      const meter = resolveService('tokenMeter')
-      const canCustom = typeof engine.summarize === 'function'
-        && meter !== undefined
-        && typeof agent?.runMaintenance === 'function'
-        && typeof agent?.session?.append === 'function'
-        && typeof agent?.session?.surface === 'object'
-      if (!canCustom) {
-        try {
-          result = await original.compactNow.call(this, agent, signal, sourceCommandId)
-        } finally {
-          clearCompactionEffort(manualKey)
-        }
-      } else {
-        const session = agent.session
-        let task
-        try {
-          task = agent.runMaintenance(async (agentSignal) => {
-            const operationSignal = AbortSignal.any([agentSignal, signal])
-            try {
-              operationSignal.throwIfAborted()
-              const state = compactionEntryState(session)
-              if (state.openTurn !== null || state.unmatchedStart !== undefined) {
-                throw manualBusyError('manual compaction requires an idle agent with no active compaction')
-              }
-              const selection = fullPrefixSelection(session)
-              if (selection === null) return null
-              const measurement = meter.measure(session)
-              const selectedNodes = measurement?.nodes === undefined
-                ? []
-                : measurement.nodes.filter((node) => selection.shadowedSeqs.includes(node.seq))
-              const shadowedTokenCount = selectedNodes.reduce((total, node) => total + (node.heuristicTokens ?? node.tokens ?? 0), 0)
-              const shadowedRouteTokenCount = selectedNodes.reduce((total, node) => total + (node.tokens ?? node.heuristicTokens ?? 0), 0)
-              const compactionId = randomUUID()
-              markCompactionHooksHandled(compactionId)
-              const lifecycle = {
-                compactionId,
-                ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
-                turn: null,
-              }
-              const startEvent = session.append('compaction/start', lifecycle)
-              let closing = false
-              let closed = false
-              let failure
-              let flushFailure
-              let committed
+      const manualSessionId = String(agent?.session?.id ?? agent?.id ?? '')
+      const manualCompactionTurnId = randomUUID()
+      bindStandaloneCompactionTurnId(manualSessionId, manualCompactionTurnId)
+      try {
+        const pre = await runCompactionHook(agent, 'PreCompact', 'manual', {
+          ...hookOptions,
+          cwd,
+          signal,
+          turnId: manualCompactionTurnId,
+        })
+        const preStop = stopReason(pre)
+        if (preStop !== undefined) throw new Error(preStop)
+        const carryover = currentCarryover(agent)
+        const manualKey = agentKey(agent)
+        setCompactionEffort(manualKey, currentCompactionEffortFor(agent))
+        let result
+        const meter = resolveService('tokenMeter')
+        const canCustom = typeof engine.summarize === 'function'
+          && meter !== undefined
+          && typeof agent?.runMaintenance === 'function'
+          && typeof agent?.session?.append === 'function'
+          && typeof agent?.session?.surface === 'object'
+        if (!canCustom) {
+          try {
+            result = await original.compactNow.call(this, agent, signal, sourceCommandId)
+          } finally {
+            clearCompactionEffort(manualKey)
+          }
+        } else {
+          const session = agent.session
+          let task
+          try {
+            task = agent.runMaintenance(async (agentSignal) => {
+              const operationSignal = AbortSignal.any([agentSignal, signal])
               try {
-                const summaryResult = await engine.summarize(buildSummarizationInput(session, selection.shadowedSeqs), agent, operationSignal)
                 operationSignal.throwIfAborted()
-                const checkpointMessage = {
-                  id: randomUUID(),
-                  role: 'user',
-                  source: {
-                    kind: 'compact-checkpoint',
+                const state = compactionEntryState(session)
+                if (state.openTurn !== null || state.unmatchedStart !== undefined) {
+                  throw manualBusyError('manual compaction requires an idle agent with no active compaction')
+                }
+                const selection = fullPrefixSelection(session)
+                if (selection === null) return null
+                const measurement = meter.measure(session)
+                const selectedNodes = measurement?.nodes === undefined
+                  ? []
+                  : measurement.nodes.filter((node) => selection.shadowedSeqs.includes(node.seq))
+                const shadowedTokenCount = selectedNodes.reduce((total, node) => total + (node.heuristicTokens ?? node.tokens ?? 0), 0)
+                const shadowedRouteTokenCount = selectedNodes.reduce((total, node) => total + (node.tokens ?? node.heuristicTokens ?? 0), 0)
+                const compactionId = randomUUID()
+                markCompactionHooksHandled(compactionId)
+                const lifecycle = {
+                  compactionId,
+                  ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+                  turn: null,
+                }
+                const startEvent = session.append('compaction/start', lifecycle)
+                let closing = false
+                let closed = false
+                let failure
+                let flushFailure
+                let committed
+                try {
+                  const summaryResult = await engine.summarize(buildSummarizationInput(session, selection.shadowedSeqs), agent, operationSignal)
+                  operationSignal.throwIfAborted()
+                  const checkpointMessage = {
+                    id: randomUUID(),
+                    role: 'user',
+                    source: {
+                      kind: 'compact-checkpoint',
+                      compactionId,
+                      ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+                    },
+                    content: frameSummary(summaryResult?.summary),
+                  }
+                  const framedSummaryTokenCount = meter.estimateMessage?.(checkpointMessage) ?? 0
+                  if (framedSummaryTokenCount >= shadowedRouteTokenCount) {
+                    throw new Error(`summary is not smaller than the shadowed content (${framedSummaryTokenCount} estimated framed tokens >= ${shadowedRouteTokenCount})`)
+                  }
+                  const summaryEvent = session.append('compaction/summary', {
                     compactionId,
                     ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
-                  },
-                  content: frameSummary(summaryResult?.summary),
-                }
-                const framedSummaryTokenCount = meter.estimateMessage?.(checkpointMessage) ?? 0
-                if (framedSummaryTokenCount >= shadowedRouteTokenCount) {
-                  throw new Error(`summary is not smaller than the shadowed content (${framedSummaryTokenCount} estimated framed tokens >= ${shadowedRouteTokenCount})`)
-                }
-                const summaryEvent = session.append('compaction/summary', {
-                  compactionId,
-                  ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
-                  summary: summaryResult?.summary,
-                  ...summaryCallRecord(summaryResult),
-                  shadowedRange: { start: selection.start, end: selection.end },
-                  shadowedSeqs: [...selection.shadowedSeqs],
-                  shadowedTokenCount,
-                  provider: summaryResult?.provider,
-                  model: summaryResult?.model,
-                  ...(summaryResult?.maxTokens === undefined ? {} : { maxTokens: summaryResult.maxTokens }),
-                  ...(summaryResult?.usage === undefined ? {} : { usage: summaryResult.usage }),
-                })
-                closing = true
-                session.append('user/message', checkpointMessage, {
-                  surfaceOp: { op: 'replace', startSeq: selection.start, endSeq: selection.end },
-                  sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...selection.shadowedSeqs],
-                })
-                const endEvent = session.append('compaction/end', lifecycle)
-                closed = true
-                committed = {
-                  compactionId,
-                  ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
-                  startSeq: startEvent.seq,
-                  summarySeq: summaryEvent.seq,
-                  endSeq: endEvent.seq,
-                  summary: summaryResult?.summary,
-                  shadowedRange: { start: selection.start, end: selection.end },
-                  shadowedSeqs: [...selection.shadowedSeqs],
-                  shadowedTokenCount,
-                }
-              } catch (error) {
-                failure = error
-                if (!closing) {
+                    summary: summaryResult?.summary,
+                    ...summaryCallRecord(summaryResult),
+                    shadowedRange: { start: selection.start, end: selection.end },
+                    shadowedSeqs: [...selection.shadowedSeqs],
+                    shadowedTokenCount,
+                    provider: summaryResult?.provider,
+                    model: summaryResult?.model,
+                    ...(summaryResult?.maxTokens === undefined ? {} : { maxTokens: summaryResult.maxTokens }),
+                    ...(summaryResult?.usage === undefined ? {} : { usage: summaryResult.usage }),
+                  })
                   closing = true
-                  try {
-                    session.append('compaction/end', {
-                      ...lifecycle,
-                      error: String(error?.message ?? error),
-                    })
-                    closed = true
-                  } catch (closeError) {
-                    failure = closeError
+                  session.append('user/message', checkpointMessage, {
+                    surfaceOp: { op: 'replace', startSeq: selection.start, endSeq: selection.end },
+                    sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...selection.shadowedSeqs],
+                  })
+                  const endEvent = session.append('compaction/end', lifecycle)
+                  closed = true
+                  committed = {
+                    compactionId,
+                    ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+                    startSeq: startEvent.seq,
+                    summarySeq: summaryEvent.seq,
+                    endSeq: endEvent.seq,
+                    summary: summaryResult?.summary,
+                    shadowedRange: { start: selection.start, end: selection.end },
+                    shadowedSeqs: [...selection.shadowedSeqs],
+                    shadowedTokenCount,
+                  }
+                } catch (error) {
+                  failure = error
+                  if (!closing) {
+                    closing = true
+                    try {
+                      session.append('compaction/end', {
+                        ...lifecycle,
+                        error: String(error?.message ?? error),
+                      })
+                      closed = true
+                    } catch (closeError) {
+                      failure = closeError
+                    }
                   }
                 }
-              }
-              if (closed) {
-                try {
-                  const sessions = resolveService('sessions')
-                  if (typeof sessions?.flush === 'function') await sessions.flush(session)
-                } catch (error) {
-                  flushFailure = error
+                if (closed) {
+                  try {
+                    const sessions = resolveService('sessions')
+                    if (typeof sessions?.flush === 'function') await sessions.flush(session)
+                  } catch (error) {
+                    flushFailure = error
+                  }
                 }
+                operationSignal.throwIfAborted()
+                if (failure !== undefined) throw failure
+                if (flushFailure !== undefined) throw flushFailure
+                result = committed
+                return result
+              } catch (error) {
+                if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) {
+                  const cancelled = new Error('manual compaction was cancelled')
+                  cancelled.code = 'cancelled'
+                  cancelled.cause = error
+                  throw cancelled
+                }
+                operationSignal.throwIfAborted()
+                throw error
               }
-              operationSignal.throwIfAborted()
-              if (failure !== undefined) throw failure
-              if (flushFailure !== undefined) throw flushFailure
-              result = committed
-              return result
-            } catch (error) {
-              if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) {
-                const cancelled = new Error('manual compaction was cancelled')
-                cancelled.code = 'cancelled'
-                cancelled.cause = error
-                throw cancelled
-              }
-              operationSignal.throwIfAborted()
-              throw error
-            }
-          })
-        } catch (error) {
-          clearCompactionEffort(manualKey)
-          throw manualBusyError('manual compaction requires an idle agent with no waking queued work', error)
+            })
+          } catch (error) {
+            clearCompactionEffort(manualKey)
+            throw manualBusyError('manual compaction requires an idle agent with no waking queued work', error)
+          }
+          try {
+            result = await task
+          } finally {
+            clearCompactionEffort(manualKey)
+          }
         }
-        try {
-          result = await task
-        } finally {
-          clearCompactionEffort(manualKey)
-        }
+        if (result === null || result === undefined) return result
+        setCompactionCarryover(agentKey(agent), carryover)
+        const post = await runCompactionHook(agent, 'PostCompact', 'manual', {
+          ...hookOptions,
+          cwd,
+          signal,
+          turnId: manualCompactionTurnId,
+        })
+        const postStop = stopReason(post)
+        if (postStop !== undefined) throw new Error(postStop)
+        return result
+      } finally {
+        clearStandaloneCompactionTurnId(manualSessionId)
       }
-      if (result === null || result === undefined) return result
-      setCompactionCarryover(agentKey(agent), carryover)
-      const post = await runCompactionHook(agent, 'PostCompact', 'manual', {
-        ...hookOptions,
-        cwd,
-        signal,
-      })
-      const postStop = stopReason(post)
-      if (postStop !== undefined) throw new Error(postStop)
-      return result
     }
   }
 

@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { waitForCondition } from './helpers/async.js'
 import {
   discoverHookFiles,
@@ -28,7 +29,24 @@ import {
   parseHooksTomlDocument,
   pluginContentHash,
 } from '../src/hook-config.js'
+import { shadowFragmentHash } from '../src/shadow-context.js'
 import { hookChildEnv } from '../src/env.js'
+
+function officialCommandHookHash(eventLabel, command, { matcher, timeout = 600, async = false } = {}) {
+  const sortDeep = (value) => {
+    if (Array.isArray(value)) return value.map(sortDeep)
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortDeep(value[key])]))
+    }
+    return value
+  }
+  const identity = {
+    event_name: eventLabel,
+    hooks: [{ type: 'command', command, timeout, async }],
+    ...(matcher === undefined ? {} : { matcher }),
+  }
+  return `sha256:${createHash('sha256').update(JSON.stringify(sortDeep(identity))).digest('hex')}`
+}
 
 test('Codex hook matcher supports exact alternation and regex', () => {
   assert.equal(hookMatcherMatches(undefined, 'Bash'), true)
@@ -2622,7 +2640,7 @@ test('shadow rollout transcript maps DSH session events to official response ite
     const turnContext = entries.find((entry) => entry.type === 'turn_context')
     assert.equal(turnContext.payload.turn_id, hookTurnUuid('sess-shadow', 1))
     const items = entries.filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
-    const user = items.find((item) => item.type === 'message' && item.role === 'user')
+    const user = items.find((item) => item.type === 'message' && item.role === 'user' && item.content?.[0]?.text === 'hello shadow')
     assert.equal(user.content[0].text, 'hello shadow')
     const assistantTexts = items
       .filter((item) => item.type === 'message' && item.role === 'assistant')
@@ -3407,7 +3425,7 @@ test('shadow transcript unwraps agent messages, maps tool_search items, and reta
     let entries = (await readFile(shadowPath, 'utf8'))
       .trim().split('\n').map((line) => JSON.parse(line))
     let items = entries.filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
-    assert.equal(items.find((item) => item.type === 'message' && item.role === 'user').content[0].text, 'Do the delegated task')
+    assert.equal(items.find((item) => item.type === 'message' && item.role === 'user' && item.content?.[0]?.text === 'Do the delegated task').content[0].text, 'Do the delegated task')
     assert.equal(JSON.stringify(entries).includes('Agent lead sent a message'), false)
     assert.equal(JSON.stringify(entries).includes('Your final answer is delivered automatically'), false)
     assert.equal(items.filter((item) => item.type === 'tool_search_call').length, 1)
@@ -3513,6 +3531,490 @@ test('plugin content fingerprint and declaration hash match official Codex hooks
     const plugin = discovered.hooks.find((entry) => entry.layerId === 'plugin').hook
     assert.equal(plugin.hash, expectedDeclaration)
     assert.equal(plugin.currentHash, `${expectedDeclaration}/${expectedContent}`)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('shadow rollout emits official initial developer context, world_state, and compacted records', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-shadow-context-'))
+  try {
+    const home = join(dir, 'codex-home')
+    await mkdir(join(home, 'skills', '.system', 'demo'), { recursive: true })
+    await writeFile(join(home, 'skills', '.system', 'demo', 'SKILL.md'), '---\nname: demo\ndescription: Demo skill\n---\nBody\n', 'utf8')
+    const t0 = Date.now() - 5000
+    const events = [
+      { seq: 0, time: t0, type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: 'BASE-SYSTEM' }] } } },
+      { seq: 1, time: t0 + 10, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, time: t0 + 20, type: 'user/message', data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'real prompt' }] } },
+      {
+        seq: 3,
+        time: t0 + 30,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          message: { id: 'a1', content: [{ type: 'text', text: 'answer' }] },
+          usage: { inputTokens: 10, cacheReadTokens: 0, outputTokens: 2, reasoningTokens: 0, totalTokens: 12 },
+        },
+      },
+      { seq: 4, time: t0 + 40, type: 'compaction/start', data: {} },
+      {
+        seq: 5,
+        time: t0 + 50,
+        type: 'compaction/summary',
+        data: {
+          compactionId: 'comp-1',
+          summary: 'SUMMARY-X',
+          usage: { inputTokens: 20, outputTokens: 5 },
+          model: 'gpt-5.5',
+        },
+      },
+      {
+        seq: 6,
+        time: t0 + 60,
+        type: 'user/message',
+        data: {
+          id: 'checkpoint-1',
+          role: 'user',
+          source: { kind: 'compact-checkpoint' },
+          content: [{ type: 'text', text: 'PREAMBLE\nSUMMARY-X' }],
+        },
+      },
+      { seq: 7, time: t0 + 70, type: 'compaction/end', data: { compactionId: 'comp-1' } },
+      { seq: 8, time: t0 + 80, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const session = {
+      id: 'sess-context',
+      header: { id: 'sess-context', cwd: dir },
+      requestContext: () => ({ model: 'gpt-5.5', provider: 'mock' }),
+      snapshotEvents: () => events,
+    }
+    const outputs = join(dir, 'outputs')
+    const path = ensureShadowTranscript(session, {
+      hookOutputDir: outputs,
+      cwd: dir,
+      model: 'gpt-5.5',
+      codexHome: home,
+      policy: { mode: 'workspace-write', workspaceRoot: dir, approval: 'ask' },
+      responseId: 'resp-context-1',
+    })
+    const entries = (await readFile(path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.deepEqual(entries.slice(0, 7).map((entry) => entry.type === 'event_msg' ? `event_msg:${entry.payload.type}` : entry.type === 'response_item' ? `response_item:${entry.payload.type}:${entry.payload.role}` : entry.type), [
+      'session_meta',
+      'event_msg:task_started',
+      'response_item:message:developer',
+      'response_item:message:user',
+      'world_state',
+      'turn_context',
+      'event_msg:thread_settings_applied',
+    ])
+    const developer = entries[2].payload
+    assert.equal(developer.role, 'developer')
+    assert.equal(developer.content.length, 3)
+    assert.equal(developer.content[0].text.startsWith('<skills_instructions>'), true)
+    assert.equal(developer.content[0].text.includes('demo'), true)
+    assert.equal(developer.content[1].text.startsWith('<permissions instructions>'), true)
+    assert.equal(developer.content[1].text.includes('workspace-write'), true)
+    assert.equal(developer.content[2].text, '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>')
+    const envMessage = entries[3].payload
+    assert.equal(envMessage.content[0].text.startsWith('<environment_context>'), true)
+    assert.equal(envMessage.content[0].text.includes(`<cwd>${dir}</cwd>`), true)
+    assert.equal(envMessage.content[0].text.includes('<current_date>'), true)
+    const worldState = entries[4].payload.state
+    assert.equal(entries[4].payload.full, true)
+    assert.equal(worldState.model, 'gpt-5.5')
+    assert.equal(worldState.collaboration_mode.instructions, 'dfd53114f5f6f9f5fd7816370d0bf2847806246d')
+    assert.equal(worldState.permissions.instructions, shadowFragmentHash('developer', developer.content[1].text))
+    assert.deepEqual(worldState.tools, {
+      goals: 'Tools in the goals namespace.',
+      message_user: 'Ask the user questions.',
+      multi_agent_v1: 'Tools for spawning and managing sub-agents.',
+    })
+    assert.equal(worldState.environments.environments.local.cwd, dir)
+    assert.equal(worldState.environments.environments.local.shell, basename(process.env.SHELL || 'bash'))
+    assert.equal(worldState.host_skills.body, developer.content[0].text.slice('<skills_instructions>'.length, -'</skills_instructions>'.length))
+    assert.equal(worldState.skills.includeInstructions, true)
+    assert.deepEqual(worldState.model_catalog, null)
+    const compacted = entries.find((entry) => entry.type === 'compacted')
+    assert.ok(compacted)
+    assert.deepEqual(Object.keys(compacted.payload).sort(), [
+      'compaction_response_id',
+      'first_window_id',
+      'latest_token_usage_record',
+      'message',
+      'previous_window_id',
+      'replacement_history',
+      'replacement_history_metadata',
+      'resume_metadata',
+      'retained_context',
+      'window_id',
+      'window_number',
+    ])
+    assert.equal(compacted.payload.message, 'PREAMBLE\nSUMMARY-X')
+    assert.equal(compacted.payload.latest_token_usage_record.response_id, 'resp-context-1')
+    assert.equal(compacted.payload.latest_token_usage_record.usage.total_tokens, 12)
+    assert.equal(compacted.payload.replacement_history, null)
+    const responseItems = entries.filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
+    assert.equal(responseItems.some((item) => item.type === 'message' && item.role === 'user' && item.content?.[0]?.text === 'PREAMBLE\nSUMMARY-X'), false)
+    assert.equal(responseItems.filter((item) => item.type === 'message' && item.role === 'user').length, 2)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('plugin MCP hooks spawn configured Codex MCP servers with plugin env', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-plugin-mcp-'))
+  try {
+    const home = join(dir, 'home')
+    const workspace = join(dir, 'workspace')
+    const log = join(dir, 'mcp-call.jsonl')
+    const pluginRoot = join(home, 'plugins', 'cache', 'test', 'sample', 'local')
+    await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+    await mkdir(join(pluginRoot, 'hooks'), { recursive: true })
+    await mkdir(workspace, { recursive: true })
+    const serverScript = join(home, 'mock-mcp-logger.mjs')
+    await writeFile(serverScript, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const logPath = process.argv[2]
+const send = (message) => process.stdout.write(JSON.stringify(message) + String.fromCharCode(10))
+const tools = [{ name: 'hook', description: 'hook', inputSchema: { type: 'object', properties: { output: { type: 'string' } }, additionalProperties: true } }]
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', (line) => {
+  const trimmed = line.trim()
+  if (trimmed.length === 0) return
+  let message
+  try { message = JSON.parse(trimmed) } catch { return }
+  if (message.id === undefined) return
+  const reply = (result) => send({ jsonrpc: '2.0', id: message.id, result })
+  if (message.method === 'initialize') {
+    reply({ protocolVersion: '2025-11-25', capabilities: { tools: { listChanged: false } }, serverInfo: { name: 'mock-logger', version: '1' } })
+  } else if (message.method === 'tools/list') {
+    reply({ tools })
+  } else if (message.method === 'tools/call') {
+    const args = message.params?.arguments ?? {}
+    appendFileSync(logPath, JSON.stringify({
+      args,
+      env: {
+        pluginRoot: process.env.PLUGIN_ROOT ?? null,
+        claudeRoot: process.env.CLAUDE_PLUGIN_ROOT ?? null,
+        pluginData: process.env.PLUGIN_DATA ?? null,
+        claudeData: process.env.CLAUDE_PLUGIN_DATA ?? null,
+        configured: process.env.MCP_FIXTURE_FLAG ?? null,
+      },
+    }) + String.fromCharCode(10))
+    reply({ content: [{ type: 'text', text: typeof args.output === 'string' ? args.output : '{}' }], isError: false })
+  } else {
+    send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'method not found' } })
+  }
+})
+rl.on('close', () => process.exit(0))
+`, 'utf8')
+    const output = JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'PLUGIN-MCP-UNIT' } })
+    await writeFile(join(pluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: {
+        SessionStart: [{
+          hooks: [{
+            type: 'mcp_tool',
+            server: 'hookmock',
+            tool: 'hook',
+            input: { output },
+          }],
+        }],
+      },
+    }), 'utf8')
+    await writeFile(join(pluginRoot, '.codex-plugin', 'plugin.json'), JSON.stringify({
+      name: 'sample',
+      hooks: './hooks/hooks.json',
+    }), 'utf8')
+    const configToml = [
+      '[plugins."sample@test"]',
+      'enabled = true',
+      '',
+      '[mcp_servers.hookmock]',
+      `command = ${JSON.stringify(process.execPath)}`,
+      `args = [${JSON.stringify(serverScript)}, ${JSON.stringify(log)}]`,
+      'env = { MCP_FIXTURE_FLAG = "flag-value" }',
+      '',
+    ].join('\n')
+    await writeFile(join(home, 'config.toml'), configToml, 'utf8')
+    const parsed = parseHooksTomlDocument(configToml)
+    assert.equal(parsed.mcpServers.hookmock.command, process.execPath)
+    assert.deepEqual(parsed.mcpServers.hookmock.args, [serverScript, log])
+    assert.deepEqual(parsed.mcpServers.hookmock.env, { MCP_FIXTURE_FLAG: 'flag-value' })
+    const isolate = {
+      codexHome: home,
+      systemConfigPath: join(dir, 'no-system.toml'),
+      requirementsPath: join(dir, 'no-requirements.toml'),
+      legacyManagedConfigPath: join(dir, 'no-legacy.toml'),
+    }
+    const config = loadHooksConfig(workspace, { ...isolate, bypassHookTrust: true })
+    const hook = config.SessionStart?.[0]?.hooks?.[0]
+    assert.equal(hook.mcpServerConfig.command, process.execPath)
+    const outcome = await runHookEvent(config, 'SessionStart', { hook_event_name: 'SessionStart' }, {
+      cwd: workspace,
+      hookOutputDir: join(dir, 'outputs'),
+      envSnapshot: { PATH: process.env.PATH ?? '/usr/bin' },
+      envMode: 'scrubbed',
+    })
+    assert.equal(outcome.additionalContexts.includes('PLUGIN-MCP-UNIT'), true)
+    const call = JSON.parse((await readFile(log, 'utf8')).trim().split('\n').at(-1))
+    assert.deepEqual(call.args, { output })
+    assert.deepEqual(call.env, {
+      pluginRoot,
+      claudeRoot: pluginRoot,
+      pluginData: join(home, 'plugins', 'data', 'sample-test'),
+      claudeData: join(home, 'plugins', 'data', 'sample-test'),
+      configured: 'flag-value',
+    })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('session-flag TOML hooks, profile-specific user config layers, and origin tracking', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-layers-extra-'))
+  try {
+    const home = join(dir, 'home')
+    const workspace = join(dir, 'workspace')
+    const projectFolder = join(workspace, '.codex')
+    await mkdir(home, { recursive: true })
+    await mkdir(join(workspace, '.git'), { recursive: true })
+    await mkdir(projectFolder, { recursive: true })
+    const isolate = {
+      codexHome: home,
+      systemConfigPath: join(dir, 'no-system.toml'),
+      requirementsPath: join(dir, 'no-requirements.toml'),
+      legacyManagedConfigPath: join(dir, 'no-legacy.toml'),
+    }
+    const baseCommand = `printf '{}'`
+    const profileCommand = `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"PROFILE"}}'`
+    const baseHash = officialCommandHookHash('session_start', baseCommand)
+    const profileHash = officialCommandHookHash('session_start', profileCommand)
+    const userConfigPath = join(home, 'config.toml')
+    await writeFile(userConfigPath, [
+      '[[hooks.SessionStart]]',
+      '[[hooks.SessionStart.hooks]]',
+      'type = "command"',
+      `command = ${JSON.stringify(baseCommand)}`,
+      '',
+      `[hooks.state."${userConfigPath}:session_start:0:0"]`,
+      `trusted_hash = ${JSON.stringify(baseHash)}`,
+      '',
+    ].join('\n'), 'utf8')
+    const profilePath = join(home, 'work.config.toml')
+    await writeFile(profilePath, [
+      '[[hooks.SessionStart]]',
+      '[[hooks.SessionStart.hooks]]',
+      'type = "command"',
+      `command = ${JSON.stringify(profileCommand)}`,
+      '',
+      `[hooks.state."${profilePath}:session_start:0:0"]`,
+      `trusted_hash = ${JSON.stringify(profileHash)}`,
+      '',
+    ].join('\n'), 'utf8')
+    await writeFile(join(projectFolder, 'config.toml'), [
+      '[[hooks.UserPromptSubmit]]',
+      '[[hooks.UserPromptSubmit.hooks]]',
+      'type = "command"',
+      'command = "printf \'{}\'"',
+      '',
+    ].join('\n'), 'utf8')
+
+    // Present but unselected profile config is tracked as disabled.
+    const unselected = discoverHooks(workspace, { ...isolate, bypassHookTrust: false })
+    const unselectedProfileLayer = unselected.layers.find((layer) => layer.layerId === 'user-profile')
+    assert.equal(unselectedProfileLayer.enabled, false)
+    assert.equal(unselectedProfileLayer.disabledReason, 'profile_not_selected')
+    assert.equal(unselectedProfileLayer.configPath, profilePath)
+    assert.equal(unselected.hooks.some((entry) => entry.layerId === 'user-profile'), false)
+
+    // Untrusted project layer is tracked with disabled_reason.
+    const untrusted = discoverHooks(workspace, { ...isolate, bypassHookTrust: false, codexProfile: 'work' })
+    const projectLayer = untrusted.layers.find((layer) => layer.layerId === 'project')
+    assert.equal(projectLayer.enabled, false)
+    assert.equal(projectLayer.disabledReason, 'project_not_trusted')
+    const userEntries = untrusted.hooks.filter((entry) => entry.eventName === 'SessionStart')
+    assert.equal(userEntries.length, 2)
+    assert.deepEqual(userEntries.map((entry) => entry.layerId), ['user', 'user-profile'])
+    const profileEntry = userEntries.find((entry) => entry.layerId === 'user-profile')
+    assert.equal(profileEntry.hook.officialKey, `${profilePath}:session_start:0:0`)
+    assert.equal(profileEntry.hook.hookSource, 'user')
+    assert.equal(profileEntry.hook.origin.layer, 'user-profile')
+    assert.equal(profileEntry.hook.trustStatus, 'trusted')
+    assert.equal(profileEntry.hook.stateOrigins.trustedHash, 'user-profile')
+    assert.equal(profileEntry.hook.allowed, true)
+    const profileLayerRecord = untrusted.layers.find((layer) => layer.layerId === 'user-profile')
+    assert.equal(profileLayerRecord.enabled, true)
+    assert.equal(profileLayerRecord.origin, 'config-user-profile')
+    assert.equal(profileLayerRecord.order > untrusted.layers.find((layer) => layer.layerId === 'user').order, true)
+    assert.equal(profileLayerRecord.order > untrusted.layers.find((layer) => layer.layerId === 'managed-requirements').order, true)
+
+    // Missing selected profile is surfaced as disabled.
+    const missingProfile = discoverHooks(workspace, { ...isolate, bypassHookTrust: true, codexProfile: 'missing' })
+    const missingLayer = missingProfile.layers.find((layer) => layer.layerId === 'user-profile')
+    assert.equal(missingLayer.disabledReason, 'missing_profile_config')
+
+    // Trusted project layer becomes active in precedence order.
+    const trustedProject = discoverHooks(workspace, { ...isolate, bypassHookTrust: true, trustProject: true, codexProfile: 'work' })
+    const activeProject = trustedProject.layers.find((layer) => layer.layerId === 'project')
+    assert.equal(activeProject.enabled, true)
+    assert.equal(activeProject.disabledReason, undefined)
+    const projectEntry = trustedProject.hooks.find((entry) => entry.eventName === 'UserPromptSubmit')
+    assert.equal(projectEntry.layerId, 'project')
+
+    // Session-flag TOML hooks use official synthetic key/source and hash.
+    const sessionFlagsToml = [
+      '[[hooks.PreToolUse]]',
+      '[[hooks.PreToolUse.hooks]]',
+      'type = "command"',
+      `command = ${JSON.stringify(baseCommand)}`,
+      '',
+      '[hooks.state."/<session-flags>/config.toml:pre_tool_use:0:0"]',
+      'enabled = true',
+      'trusted_hash = "sha256:unused"',
+      '',
+    ].join('\n')
+    const flagged = discoverHooks(workspace, {
+      ...isolate,
+      bypassHookTrust: false,
+      sessionFlagsToml,
+    })
+    const sessionEntry = flagged.hooks.find((entry) => entry.eventName === 'PreToolUse')
+    assert.ok(sessionEntry)
+    assert.equal(sessionEntry.layerId, 'session-flags')
+    assert.equal(sessionEntry.hook.sourcePath, '/<session-flags>/config.toml')
+    assert.equal(sessionEntry.hook.officialKey, '/<session-flags>/config.toml:pre_tool_use:0:0')
+    assert.equal(sessionEntry.hook.hookSource, 'session_flags')
+    assert.equal(sessionEntry.hook.hash, 'sha256:3d5c2bc0fbf828a81019a65e4b2e9cf1145f5d6e5f1975724e6eab5c5442215a')
+    assert.equal(sessionEntry.hook.stateOrigins.enabled, 'session-flags')
+    assert.equal(sessionEntry.hook.stateOrigins.trustedHash, 'session-flags')
+    assert.equal(sessionEntry.hook.trustStatus, 'modified')
+    // Session-layer options override session-flag state field-wise.
+    const flaggedOverride = discoverHooks(workspace, {
+      ...isolate,
+      bypassHookTrust: true,
+      sessionFlagsToml,
+      hookStates: {
+        '/<session-flags>/config.toml:pre_tool_use:0:0': {
+          enabled: false,
+          trustedHash: sessionEntry.hook.hash,
+        },
+      },
+    })
+    const overridden = flaggedOverride.hooks.find((entry) => entry.eventName === 'PreToolUse')
+    assert.equal(overridden.hook.enabled, false)
+    assert.equal(overridden.hook.allowed, false)
+    assert.equal(overridden.hook.stateOrigins.enabled, 'session-overrides')
+    assert.equal(overridden.hook.stateOrigins.trustedHash, 'session-overrides')
+    assert.equal(overridden.hook.trustStatus, 'trusted')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('requirements layer composition merges hooks high-priority-first and fails closed on managed_dir conflicts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-requirements-'))
+  try {
+    const home = join(dir, 'home')
+    const workspace = join(dir, 'workspace')
+    await mkdir(home, { recursive: true })
+    await mkdir(workspace, { recursive: true })
+    const isolate = {
+      codexHome: home,
+      systemConfigPath: join(dir, 'no-system.toml'),
+      requirementsPath: join(dir, 'no-requirements.toml'),
+      legacyManagedConfigPath: join(dir, 'no-legacy.toml'),
+    }
+    const lowLayer = {
+      source: 'system',
+      path: join(dir, 'low-requirements.toml'),
+      text: [
+        'allow_managed_hooks_only = true',
+        '',
+        '[[hooks.SessionStart]]',
+        '[[hooks.SessionStart.hooks]]',
+        'type = "command"',
+        'command = "printf \'low\'"',
+        '',
+      ].join('\n'),
+    }
+    const highLayer = {
+      source: 'cloud',
+      path: join(dir, 'high-requirements.toml'),
+      text: [
+        'allow_managed_hooks_only = false',
+        '',
+        '[[hooks.SessionStart]]',
+        '[[hooks.SessionStart.hooks]]',
+        'type = "command"',
+        'command = "printf \'high\'"',
+        '',
+      ].join('\n'),
+    }
+    const composed = discoverHooks(workspace, {
+      ...isolate,
+      bypassHookTrust: false,
+      requirementsLayers: [
+        { ...lowLayer, managedDir: '/managed/shared' },
+        { ...highLayer, managedDir: '/managed/shared' },
+      ],
+    })
+    assert.equal(composed.allowManagedHooksOnly, false)
+    const managedHooks = composed.hooks.filter((entry) => entry.layerId === 'managed-requirements')
+    assert.equal(managedHooks.length, 2)
+    // Requirements hook groups append high-priority-first.
+    assert.equal(managedHooks[0].hook.command, `printf 'high'`)
+    assert.equal(managedHooks[1].hook.command, `printf 'low'`)
+    assert.equal(managedHooks[0].hook.sourcePath, '/managed/shared')
+    assert.equal(managedHooks[0].hook.officialKey, '/managed/shared:session_start:0:0')
+    assert.equal(managedHooks[0].hook.hookSource, 'cloud_requirements')
+    assert.equal(managedHooks[0].hook.isManaged, true)
+    assert.equal(managedHooks[0].hook.trustStatus, 'managed')
+    const managedLayer = composed.layers.find((layer) => layer.layerId === 'managed-requirements')
+    assert.equal(managedLayer.requirementSource, 'cloud')
+
+    // Scalar allow_managed_hooks_only follows higher-precedence layer.
+    const composedTrue = discoverHooks(workspace, {
+      ...isolate,
+      bypassHookTrust: true,
+      requirementsLayers: [
+        { ...lowLayer, allowManagedHooksOnly: true, managedDir: '/managed/shared' },
+        { ...highLayer, allowManagedHooksOnly: false, managedDir: '/managed/shared' },
+      ],
+    })
+    assert.equal(composedTrue.allowManagedHooksOnly, false)
+    assert.equal(composedTrue.layers.some((layer) => layer.layerId === 'user'), true)
+
+    // Conflicting active managed_dir fails closed: no managed hooks are loaded.
+    const conflicted = discoverHooks(workspace, {
+      ...isolate,
+      bypassHookTrust: true,
+      requirementsLayers: [
+        { ...lowLayer, managedDir: '/managed/a' },
+        { ...highLayer, managedDir: '/managed/b' },
+      ],
+    })
+    assert.equal(conflicted.hooks.some((entry) => entry.layerId === 'managed-requirements'), false)
+    assert.equal(conflicted.warnings.some((warning) => warning.includes('managed_dir')), true)
+    const conflictedLayer = conflicted.layers.find((layer) => layer.layerId === 'managed-requirements')
+    assert.equal(conflictedLayer.enabled, false)
+    assert.equal(conflictedLayer.disabledReason, 'managed_dir_conflict')
+
+    // allow_managed_hooks_only hides non-managed layers but keeps managed hooks.
+    const managedOnly = discoverHooks(workspace, {
+      ...isolate,
+      bypassHookTrust: true,
+      requirementsLayers: [
+        { ...lowLayer, allowManagedHooksOnly: true, managedDir: '/managed/shared' },
+      ],
+    })
+    assert.equal(managedOnly.allowManagedHooksOnly, true)
+    assert.equal(managedOnly.hooks.every((entry) => entry.layerId === 'managed-requirements'), true)
+    const userLayer = managedOnly.layers.find((layer) => layer.layerId === 'user')
+    assert.equal(userLayer.enabled, false)
+    assert.equal(userLayer.disabledReason, 'disabled_by_allow_managed_hooks_only')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

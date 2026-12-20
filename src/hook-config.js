@@ -265,6 +265,7 @@ export function parseHooksTomlDocument(text) {
     hookEvents: null,
     hookEventsValid: true,
     plugins: {},
+    mcpServers: {},
     allowManagedHooksOnly: false,
     managedDir: undefined,
     windowsManagedDir: undefined,
@@ -273,6 +274,7 @@ export function parseHooksTomlDocument(text) {
   let target = root
   let targetKind = 'root'
   let targetPlugin = null
+  let targetMcpServer = null
   let hookTable = null
   const lines = String(text ?? '').split('\n')
   let pending = ''
@@ -303,6 +305,27 @@ export function parseHooksTomlDocument(text) {
     }
     if (targetKind === 'plugin' && targetPlugin !== null && key === 'enabled') {
       if (typeof parsed.value === 'boolean') result.plugins[targetPlugin] = { enabled: parsed.value }
+      return
+    }
+    if (targetKind === 'mcp-server' && targetMcpServer !== null) {
+      if (target === null || typeof target !== 'object') return
+      if (key === 'command' && typeof parsed.value === 'string') target.command = parsed.value
+      else if (key === 'cwd' && typeof parsed.value === 'string') target.cwd = parsed.value
+      else if (key === 'enabled' && typeof parsed.value === 'boolean') target.enabled = parsed.value
+      else if (key === 'args' && Array.isArray(parsed.value)) {
+        if (parsed.value.every((entry) => typeof entry === 'string')) target.args = parsed.value
+      } else if (key === 'env' && parsed.value !== null && typeof parsed.value === 'object' && !Array.isArray(parsed.value)) {
+        const env = {}
+        for (const [envKey, envValue] of Object.entries(parsed.value)) {
+          if (typeof envValue === 'string') env[envKey] = envValue
+        }
+        target.env = { ...(target.env ?? {}), ...env }
+      }
+      return
+    }
+    if (targetKind === 'mcp-env' && targetMcpServer !== null) {
+      if (target === null || typeof target !== 'object' || typeof parsed.value !== 'string') return
+      target[key] = parsed.value
       return
     }
     if (targetKind === 'hook-group' || targetKind === 'hook-handler' || targetKind === 'hooks') {
@@ -362,6 +385,25 @@ export function parseHooksTomlDocument(text) {
           targetPlugin = path[1]
           continue
         }
+        if (!isArray && path[0] === 'mcp_servers' && path.length === 2) {
+          if (root.mcpServers === undefined) root.mcpServers = {}
+          const server = root.mcpServers[path[1]] ?? {}
+          root.mcpServers[path[1]] = server
+          target = server
+          targetKind = 'mcp-server'
+          targetMcpServer = path[1]
+          continue
+        }
+        if (!isArray && path[0] === 'mcp_servers' && path.length === 3 && path[2] === 'env') {
+          if (root.mcpServers === undefined) root.mcpServers = {}
+          const server = root.mcpServers[path[1]] ?? {}
+          root.mcpServers[path[1]] = server
+          if (server.env === undefined) server.env = {}
+          target = server.env
+          targetKind = 'mcp-env'
+          targetMcpServer = path[1]
+          continue
+        }
         if (!isArray && path[0] === 'hooks' && path[1] === 'state') {
           target = null
           targetKind = 'unknown'
@@ -394,6 +436,13 @@ export function parseHooksTomlDocument(text) {
   }
   if (result.windowsManagedDir === undefined && root.hooks && typeof root.hooks.windows_managed_dir === 'string') {
     result.windowsManagedDir = root.hooks.windows_managed_dir
+  }
+  if (root.mcpServers !== undefined) {
+    for (const [name, server] of Object.entries(root.mcpServers)) {
+      if (server !== null && typeof server === 'object' && typeof server.command === 'string') {
+        result.mcpServers[name] = server
+      }
+    }
   }
   return result
 }

@@ -57,6 +57,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   `hooks-model-request`, `hooks-permission-allow`, `hooks-permission-deny`,
   `hooks-mcp-tool`, `hooks-transcript`, `hooks-env-exact`,
   `hooks-trust-config`, `hooks-toml-config`, `hooks-plugin-layer`,
+  `hooks-plugin-mcp`, `hooks-session-flags`, `hooks-profile-config`,
   `hooks-subagent`) covering
   model-visible hook context/deny/`updatedInput`/post-block/Stop-continuation
   behavior, config compatibility, hook cwd/environment logs, Pre/PostModelRequest
@@ -64,16 +65,18 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   placeholder expansion, shadow rollout transcript semantics/timing/turn IDs,
   official-mode hook environment replay, and `config.toml` `[hooks.state]`
   trusted-hash execution, TOML hook declarations, Codex plugin hook bundles
-  with plugin env, and SubagentStart/SubagentStop parent/child shadow
-  transcripts. Hook scenarios
+  with plugin env, plugin MCP hooks with plugin/config env, session-flag TOML
+  hooks, profile-specific user config layers, strict shadow initial
+  developer/environment/world_state context, and SubagentStart/SubagentStop
+  parent/child shadow transcripts. Hook scenarios
   pass official `--dangerously-bypass-hook-trust` for trusted fixtures and wire
   the replica preset's `hooksBypassTrust`/`hookStates`; `hooks-untrusted` sets
   `hooksBypassTrust: false` so both sides skip untrusted hooks. Captured
   `hook-log.jsonl` event sequences and `stop-count` are validated on every run,
   and `--dump` writes request/header dumps plus captured hook files; the
-  remaining hook residuals (shadow rollout simplifications, standalone-manual-
-  compaction turn IDs, default env scrubbing vs opt-in official mode, user-only
-  `config.toml` state reading, rollout-budget host accounting, and
+  remaining hook residuals (model-catalog world-state hashes, optional
+  compacted fields, host-configured MCP server plugin env, default env
+  scrubbing vs opt-in official mode, rollout-budget host accounting, and
   `background_compaction`) are documented in `docs/PARITY.md`. `--dump` names include the
   model so multi-model runs do not overwrite each other. The official binary
   must be Codex 0.179.0 (verified via `--version`);
@@ -510,6 +513,67 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       compaction/guardian gating (not expressible as a hooks bridge feature),
       and DSH's synchronous compaction pipeline does not emit background
       consolidation requests; both documented in `docs/PARITY.md`.
+
+19. [x] **Round 6 shadow rollout initial context, plugin MCP env, config
+    layers, and standalone compaction turn IDs** — implemented bundle-only
+    from official source/probes, with unit tests and strict hooks parity:
+    - Shadow rollout initial context now matches official Codex: `session_meta`,
+      `task_started`, initial developer message with the exact
+      `<skills_instructions>` / `<permissions instructions>` / `<tools>`
+      deferred namespace parts, full `<environment_context>` user message,
+      `world_state` snapshot (deterministic `WorldStateHash` fragment hashes
+      verified against official probe values such as
+      `collaboration_mode.instructions = dfd53114...`, permissions hash from
+      `<permissions instructions>`, `host_skills.body`, environments, tools),
+      `turn_context`, and `thread_settings_applied`. `hooks-transcript` now
+      asserts exact equality of these initial fields/keys/order between official
+      and DSH (only official model-catalog hashes are excluded).
+    - DSH compaction checkpoint/summary events map to official `compacted`
+      records (`message` from checkpoint/summary, `latest_token_usage_record`,
+      official key set with optional fields null); compact-checkpoint user
+      messages are no longer emitted as ordinary response items.
+    - Plugin MCP hooks: `src/mcp-hook-client.js` spawns the readable Codex
+      `[mcp_servers.*]` stdio server with config env plus
+      `PLUGIN_ROOT`/`CLAUDE_PLUGIN_ROOT`/`PLUGIN_DATA`/`CLAUDE_PLUGIN_DATA`
+      overlaid; host MCP tool execution remains the fallback. New parity
+      scenario `hooks-plugin-mcp` verifies official's server call/config env,
+      the identical model-visible hook context, and DSH's plugin env injection
+      (official probe confirmed official Codex does not pass plugin handler env
+      into MCP server processes and rejects `${PLUGIN_ROOT}` in MCP argument
+      templates).
+    - Config/trust layers: `sessionFlagsToml` / `sessionFlags` TOML hooks use
+      official synthetic key/source `/<session-flags>/config.toml` and source
+      `session_flags` (hash verified against official `hooks/list`
+      `sha256:3d5c2b...`); `codexProfile` loads
+      `$CODEX_HOME/<profile>.config.toml` as a user-profile layer with its
+      `[hooks.state]` merged above base user state; `discoverHooks` now exposes
+      `layers` with `enabled`/`disabledReason`/order, `hook.layerOrder`, and
+      `hook.stateOrigins`; explicit `requirementsLayers` stacks compose hooks
+      high-priority-first, apply scalar `allow_managed_hooks_only` precedence,
+      and fail closed on conflicting active `managed_dir` (with warning).
+      New parity scenarios `hooks-session-flags` (`-c hooks...` vs
+      `sessionFlagsToml`) and `hooks-profile-config` (`--profile work` vs
+      `codexProfile: "work"`, profile trusted hash without bypass) pass.
+    - Standalone manual compaction now allocates one fresh UUID bound before
+      PreCompact, passed to PreCompact/PostCompact hooks, used by the compaction
+      model request (turn metadata + Pre/PostModelRequest hooks), and reflected
+      as a synthetic shadow `turn_context`; multiple manual compactions retain
+      ordered synthetic turn contexts. Added unit tests in
+      `tests/compaction.test.js` and `tests/responses-transport.test.js`.
+    - Test results: hooks unit suite 60/60, full unit suite 591/591 passing;
+      hooks parity now has 22 scenarios (added `hooks-plugin-mcp`,
+      `hooks-session-flags`, `hooks-profile-config`) with all prior scenarios
+      kept strict.
+    - Residuals documented in `docs/PARITY.md`: official
+      `world_state.model_catalog`/`model_catalog_change` hashes are null in DSH
+      shadow snapshots; optional `compacted` fields
+      (`replacement_history`/metadata, `retained_context`, window IDs/number,
+      `compaction_response_id`, `resume_metadata`) are null; shadow
+      `agents_md` stays `{}`; cloud/enterprise/MDM requirements sources remain
+      unreadable so multi-layer composition is options-driven; plugin MCP hooks
+      whose servers are only configured in DSH host MCP rows fall back to the
+      host tool connection without per-call plugin env; Interrupt remains
+      unit-tested (no clean one-shot parity seam).
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

@@ -9,7 +9,7 @@
 // PostToolUse, and Stop.
 
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
@@ -23,6 +23,7 @@ import {
   parseHooksTomlDocument,
   pluginContentHash,
 } from './hook-config.js'
+import { callMcpServerTool } from './mcp-hook-client.js'
 import { takeCompletedExecOrigin } from './exec-sessions.js'
 import { resolvePolicy } from './policy.js'
 import {
@@ -599,19 +600,47 @@ export function parseOfficialHookStatesToml(text) {
   return states
 }
 
-function officialConfigTomlPath() {
-  const home = process.env.CODEX_HOME || join(homedir(), '.codex')
-  return join(home, 'config.toml')
+function activeConfigProfile(options = {}) {
+  const value = options.userConfigProfile ?? options.codexProfile ?? options.hookProfile
+  return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-function readOfficialHookStates(options = {}) {
+function profileConfigPath(home, profile) {
+  return join(home, `${profile}.config.toml`)
+}
+
+function sessionFlagsConfigPath() {
+  return resolve('/', '<session-flags>', 'config.toml')
+}
+
+function readHookStateFile(path, cachedText) {
   try {
-    const path = join(codexHomeForOptions(options), 'config.toml')
-    if (!existsSync(path)) return {}
-    return parseOfficialHookStatesToml(readFileSync(path, 'utf8'))
+    const text = cachedText ?? (existsSync(path) ? readFileSync(path, 'utf8') : undefined)
+    if (text === undefined) return {}
+    return parseOfficialHookStatesToml(text)
   } catch {
     return {}
   }
+}
+
+function officialHookStateSources(options = {}, userText, profileText) {
+  const home = codexHomeForOptions(options)
+  const sources = []
+  const userStates = readHookStateFile(join(home, 'config.toml'), userText)
+  if (Object.keys(userStates).length > 0) sources.push({ label: 'user', states: userStates })
+  const profile = activeConfigProfile(options)
+  if (profile !== undefined) {
+    const profileStates = readHookStateFile(profileConfigPath(home, profile), profileText)
+    if (Object.keys(profileStates).length > 0) sources.push({ label: 'user-profile', states: profileStates })
+  }
+  if (typeof options.sessionFlagsToml === 'string') {
+    const sessionStates = parseOfficialHookStatesToml(options.sessionFlagsToml)
+    if (Object.keys(sessionStates).length > 0) sources.push({ label: 'session-flags', states: sessionStates })
+  }
+  if (options.hookStates !== null && typeof options.hookStates === 'object') {
+    sources.push({ label: 'session-overrides', states: options.hookStates })
+  }
+  return sources
 }
 
 function normalizeHookState(state) {
@@ -626,19 +655,29 @@ function normalizeHookState(state) {
   return normalized
 }
 
-function resolveHookState(configStates, optionStates, hook) {
+function resolveHookStates(stateSources, hook) {
   const state = {}
-  for (const source of [configStates, optionStates]) {
-    if (source === null || typeof source !== 'object') continue
+  const origins = {}
+  for (const source of stateSources) {
+    if (source?.states === null || typeof source?.states !== 'object') continue
     for (const key of [hook.officialKey, hook.key]) {
-      if (source[key] === undefined) continue
-      const normalized = normalizeHookState(source[key])
-      if (normalized.enabled !== undefined) state.enabled = normalized.enabled
-      if (normalized.trustedHash !== undefined) state.trustedHash = normalized.trustedHash
-      if (normalized.trustedContentHash !== undefined) state.trustedContentHash = normalized.trustedContentHash
+      if (source.states[key] === undefined) continue
+      const normalized = normalizeHookState(source.states[key])
+      if (normalized.enabled !== undefined) {
+        state.enabled = normalized.enabled
+        origins.enabled = source.label
+      }
+      if (normalized.trustedHash !== undefined) {
+        state.trustedHash = normalized.trustedHash
+        origins.trustedHash = source.label
+      }
+      if (normalized.trustedContentHash !== undefined) {
+        state.trustedContentHash = normalized.trustedContentHash
+        origins.trustedContentHash = source.label
+      }
     }
   }
-  return state
+  return { state, origins }
 }
 
 export function loadHooksConfig(cwd, options = {}) {
@@ -672,7 +711,8 @@ function hookConfigDiscoveryOptions(options = {}) {
   for (const key of [
     'trustProject', 'bypassHookTrust', 'hookStates', 'codexHome', 'systemConfigPath',
     'requirementsPath', 'legacyManagedConfigPath', 'allowManagedHooksOnly',
-    'pluginCacheDir', 'pluginDataRoots',
+    'pluginCacheDir', 'pluginDataRoots', 'sessionFlagsToml', 'sessionFlags',
+    'userConfigProfile', 'codexProfile', 'hookProfile', 'requirementsLayers',
   ]) {
     if (options[key] !== undefined) out[key] = options[key]
   }
@@ -708,10 +748,113 @@ function readHookLayerDocument(path, cachedText) {
   return { exists: true, text, doc }
 }
 
+function hookSourceForRequirementSource(source) {
+  switch (source) {
+    case 'system':
+    case 'system_requirements_toml':
+      return 'system'
+    case 'legacy_managed_config_file':
+      return 'legacy_managed_config_file'
+    case 'legacy_managed_config_mdm':
+      return 'legacy_managed_config_mdm'
+    case 'mdm':
+    case 'mdm_managed_preferences':
+      return 'mdm'
+    case 'cloud':
+    case 'enterprise_managed':
+      return 'cloud_requirements'
+    default:
+      return 'unknown'
+  }
+}
+
+function requirementsLayerDescriptor(raw, home) {
+  if (raw === null || typeof raw !== 'object') return undefined
+  let doc = undefined
+  let text = undefined
+  const file = typeof raw.path === 'string' && raw.path.length > 0
+    ? raw.path
+    : (typeof raw.file === 'string' && raw.file.length > 0 ? raw.file : undefined)
+  if (file !== undefined) {
+    const layer = readHookLayerDocument(file, raw.text)
+    text = layer.text
+    if (layer.exists) doc = layer.doc
+  } else if (typeof raw.text === 'string') {
+    text = raw.text
+    try {
+      doc = parseHooksTomlDocument(raw.text)
+    } catch {
+      doc = undefined
+    }
+  }
+  const source = typeof raw.source === 'string' && raw.source.length > 0 ? raw.source : 'system'
+  const hooks = raw.hooks !== undefined ? raw.hooks : (raw.hookEvents !== undefined ? raw.hookEvents : doc?.hookEvents)
+  const managedDir = raw.managedDir ?? raw.managed_dir ?? doc?.managedDir
+  const windowsManagedDir = raw.windowsManagedDir ?? raw.windows_managed_dir ?? doc?.windowsManagedDir
+  const allowManagedHooksOnly = raw.allowManagedHooksOnly ?? raw.allow_managed_hooks_only ?? doc?.allowManagedHooksOnly
+  const hookEventsValid = raw.hooks !== undefined || raw.hookEvents !== undefined
+    ? true
+    : doc?.hookEventsValid !== false
+  return {
+    source,
+    file: file ?? '<requirements>',
+    text,
+    managedDir: typeof managedDir === 'string' ? managedDir : undefined,
+    windowsManagedDir: typeof windowsManagedDir === 'string' ? windowsManagedDir : undefined,
+    allowManagedHooksOnly: typeof allowManagedHooksOnly === 'boolean' ? allowManagedHooksOnly : undefined,
+    hooks: hookEventsValid ? hooks : null,
+  }
+}
+
+function composeRequirementLayers(rawLayers) {
+  const descriptors = rawLayers.map((layer) => requirementsLayerDescriptor(layer)).filter(Boolean)
+  const activeDirs = new Set()
+  for (const layer of descriptors) {
+    const active = process.platform === 'win32'
+      ? (layer.windowsManagedDir ?? layer.managedDir)
+      : layer.managedDir
+    if (typeof active === 'string' && active.length > 0) activeDirs.add(active)
+  }
+  const managedDirConflict = activeDirs.size > 1
+  const mergedEvents = {}
+  let primary = null
+  for (const layer of [...descriptors].reverse()) {
+    if (!hookEventsHaveHandlers(layer.hooks)) continue
+    if (primary === null) primary = layer
+    for (const event of SUPPORTED_EVENTS) {
+      const groups = layer.hooks?.[event]
+      if (!Array.isArray(groups) || groups.length === 0) continue
+      mergedEvents[event] = [...(mergedEvents[event] ?? []), ...groups]
+    }
+  }
+  let allowManagedHooksOnly = false
+  for (const layer of descriptors) {
+    if (typeof layer.allowManagedHooksOnly === 'boolean') {
+      allowManagedHooksOnly = layer.allowManagedHooksOnly
+    }
+  }
+  return {
+    descriptors,
+    primary,
+    mergedEvents,
+    managedDirConflict,
+    activeManagedDir: managedDirConflict ? undefined : [...activeDirs][0],
+    allowManagedHooksOnly,
+    hasHooks: primary !== null,
+  }
+}
+
 function hookLayerSources(cwd, options = {}) {
   const home = codexHomeForOptions(options)
   const userConfigPath = join(home, 'config.toml')
-  const userLayer = readHookLayerDocument(userConfigPath)
+  const userText = readTextFileIfPresent(userConfigPath)
+  const userLayer = readHookLayerDocument(userConfigPath, userText)
+  const profile = activeConfigProfile(options)
+  const profilePath = profile === undefined ? undefined : profileConfigPath(home, profile)
+  const profileText = profilePath === undefined ? undefined : readTextFileIfPresent(profilePath)
+  const profileLayer = profilePath === undefined
+    ? { exists: false, text: undefined, doc: undefined }
+    : readHookLayerDocument(profilePath, profileText)
   const projectRoot = findProjectRoot(cwd)
   const trustProject = options.trustProject === true
     || process.env.CODEX_REPLICA_TRUST_PROJECT_HOOKS === '1'
@@ -719,31 +862,76 @@ function hookLayerSources(cwd, options = {}) {
   const systemConfigPath = options.systemConfigPath ?? '/etc/codex/config.toml'
   const legacyManagedConfigPath = options.legacyManagedConfigPath ?? '/etc/codex/managed_config.toml'
   const requirementsPath = options.requirementsPath ?? '/etc/codex/requirements.toml'
-  const sources = []
-  const warnings = []
-  let allowManagedHooksOnly = options.allowManagedHooksOnly === true
-
-  const requirementsLayer = readHookLayerDocument(requirementsPath)
   const legacyManagedLayer = readHookLayerDocument(legacyManagedConfigPath)
+  const sources = []
+  const layers = []
+  const warnings = []
+  const addLayer = (record) => {
+    const entry = { order: layers.length, ...record }
+    layers.push(entry)
+    return entry
+  }
+  const orderFor = (layerId) => layers.find((layer) => layer.layerId === layerId)?.order ?? layers.length
+
+  // Requirements layers: system /etc/codex/requirements.toml by default, or an
+  // explicit low-to-high stack for callers/tests. Hook events append
+  // high-priority first; conflicting active managed_dir fails closed.
+  let requirementStack
+  if (Array.isArray(options.requirementsLayers)) {
+    requirementStack = options.requirementsLayers
+  } else {
+    const requirementLayer = readHookLayerDocument(requirementsPath)
+    requirementStack = requirementLayer.exists
+      ? [{ source: 'system', path: requirementsPath, text: requirementLayer.text }]
+      : []
+  }
+  const requirements = composeRequirementLayers(requirementStack)
+  let allowManagedHooksOnly = requirements.allowManagedHooksOnly
   if (legacyManagedLayer.doc?.allowManagedHooksOnly === true) allowManagedHooksOnly = true
-  if (requirementsLayer.exists) {
-    const doc = requirementsLayer.doc
-    if (doc?.allowManagedHooksOnly === true) allowManagedHooksOnly = true
-    if (doc?.hookEventsValid !== false && hookEventsHaveHandlers(doc?.hookEvents)) {
-      const managedDir = typeof doc.managedDir === 'string' && isAbsolute(doc.managedDir)
-        ? doc.managedDir
-        : requirementsPath
-      sources.push({
-        kind: 'managed',
-        layerId: 'managed-requirements',
-        sourcePath: managedDir,
-        keySource: managedDir,
-        hookEvents: doc.hookEvents,
-        hookSource: 'system',
-        isManaged: true,
-        origin: 'requirements',
-      })
-    }
+  if (options.allowManagedHooksOnly !== undefined) allowManagedHooksOnly = options.allowManagedHooksOnly === true
+  if (requirements.managedDirConflict) {
+    warnings.push('conflicting requirements hooks.managed_dir across requirements layers')
+  }
+  if (!requirements.managedDirConflict && requirements.hasHooks) {
+    const primary = requirements.primary
+    const sourcePath = typeof requirements.activeManagedDir === 'string' && isAbsolute(requirements.activeManagedDir)
+      ? requirements.activeManagedDir
+      : primary.file
+    const hookSource = hookSourceForRequirementSource(primary.source)
+    const reqOrder = addLayer({
+      layerId: 'managed-requirements',
+      configPath: primary.file,
+      sourcePath,
+      hookSource,
+      source: hookSource,
+      isManaged: true,
+      origin: 'requirements',
+      enabled: true,
+      requirementSource: primary.source,
+    })
+    sources.push({
+      kind: 'managed',
+      layerId: 'managed-requirements',
+      order: reqOrder.order,
+      sourcePath,
+      keySource: sourcePath,
+      hookEvents: requirements.mergedEvents,
+      hookSource,
+      isManaged: true,
+      origin: 'requirements',
+      requirementSource: primary.source,
+    })
+  } else {
+    addLayer({
+      layerId: 'managed-requirements',
+      configPath: requirements.primary?.file ?? requirementsPath,
+      hookSource: 'system',
+      source: 'system',
+      isManaged: true,
+      origin: 'requirements',
+      enabled: false,
+      disabledReason: requirements.managedDirConflict ? 'managed_dir_conflict' : 'no_managed_hooks',
+    })
   }
 
   const layerSpecs = [
@@ -754,7 +942,7 @@ function hookLayerSources(cwd, options = {}) {
       hookSource: 'system',
       isManaged: true,
       origin: 'config-system',
-      cachedText: readHookLayerDocument(systemConfigPath).text,
+      cachedText: readTextFileIfPresent(systemConfigPath),
     },
     {
       id: 'user',
@@ -763,9 +951,20 @@ function hookLayerSources(cwd, options = {}) {
       hookSource: 'user',
       isManaged: false,
       origin: 'config-user',
-      cachedText: userLayer.text,
+      cachedText: userText,
     },
   ]
+  if (profileLayer.exists) {
+    layerSpecs.push({
+      id: 'user-profile',
+      configPath: profilePath,
+      folder: home,
+      hookSource: 'user',
+      isManaged: false,
+      origin: 'config-user-profile',
+      cachedText: profileText,
+    })
+  }
   if (trustProject) {
     layerSpecs.push({
       id: 'project',
@@ -775,6 +974,57 @@ function hookLayerSources(cwd, options = {}) {
       isManaged: false,
       origin: 'config-project',
     })
+  } else {
+    const projectConfigPath = join(projectFolder, 'config.toml')
+    const projectHooksPath = join(projectFolder, 'hooks.json')
+    if (existsSync(projectConfigPath) || existsSync(projectHooksPath)) {
+      addLayer({
+        layerId: 'project',
+        configPath: projectConfigPath,
+        hookSource: 'project',
+        source: 'project',
+        isManaged: false,
+        origin: 'config-project',
+        enabled: false,
+        disabledReason: 'project_not_trusted',
+      })
+    }
+  }
+  let sessionFlagsDoc = null
+  if (typeof options.sessionFlagsToml === 'string') {
+    try {
+      sessionFlagsDoc = parseHooksTomlDocument(options.sessionFlagsToml)
+    } catch {
+      sessionFlagsDoc = { hookEvents: null, hookEventsValid: false, plugins: {}, mcpServers: {} }
+    }
+  }
+  const sessionFlagsEvents = sessionFlagsDoc?.hookEventsValid !== false && hookEventsHaveHandlers(sessionFlagsDoc?.hookEvents)
+    ? sessionFlagsDoc.hookEvents
+    : (options.sessionFlags !== null && typeof options.sessionFlags === 'object' ? options.sessionFlags : null)
+  if (sessionFlagsEvents !== null || options.sessionFlagsToml !== undefined || options.sessionFlags !== undefined) {
+    const sessionOrder = addLayer({
+      layerId: 'session-flags',
+      configPath: sessionFlagsConfigPath(),
+      hookSource: 'session_flags',
+      source: 'session_flags',
+      isManaged: false,
+      origin: 'session-flags',
+      enabled: hookEventsHaveHandlers(sessionFlagsEvents),
+      ...(hookEventsHaveHandlers(sessionFlagsEvents) ? {} : { disabledReason: 'no_hooks' }),
+    })
+    if (hookEventsHaveHandlers(sessionFlagsEvents)) {
+      sources.push({
+        kind: 'toml',
+        layerId: 'session-flags',
+        order: sessionOrder.order,
+        sourcePath: sessionFlagsConfigPath(),
+        keySource: sessionFlagsConfigPath(),
+        hookEvents: sessionFlagsEvents,
+        hookSource: 'session_flags',
+        isManaged: false,
+        origin: 'session-flags',
+      })
+    }
   }
   layerSpecs.push({
     id: 'legacy-managed',
@@ -786,18 +1036,79 @@ function hookLayerSources(cwd, options = {}) {
     cachedText: legacyManagedLayer.text,
   })
 
+  // Present but unselected profile config files are surfaced for origin
+  // tracking without being loaded (matching Codex's --profile selection).
+  if (profile === undefined) {
+    try {
+      const names = readdirSync(home).filter((name) => name.endsWith('.config.toml') && name !== 'config.toml').sort()
+      for (const name of names) {
+        addLayer({
+          layerId: 'user-profile',
+          configPath: join(home, name),
+          hookSource: 'user',
+          source: 'user',
+          isManaged: false,
+          origin: 'config-user-profile',
+          enabled: false,
+          disabledReason: 'profile_not_selected',
+        })
+      }
+    } catch {
+      // home may not exist
+    }
+  } else if (!profileLayer.exists) {
+    addLayer({
+      layerId: 'user-profile',
+      configPath: profilePath,
+      hookSource: 'user',
+      source: 'user',
+      isManaged: false,
+      origin: 'config-user-profile',
+      enabled: false,
+      disabledReason: 'missing_profile_config',
+    })
+  }
+
   const visitedJsonFolders = new Set()
+  const mcpServers = {}
   for (const spec of layerSpecs) {
-    if (allowManagedHooksOnly && !spec.isManaged) continue
     const layer = readHookLayerDocument(spec.configPath, spec.cachedText)
+    if (layer.doc?.mcpServers !== undefined) Object.assign(mcpServers, layer.doc.mcpServers)
     const jsonPath = join(spec.folder, 'hooks.json')
     const hasJson = existsSync(jsonPath)
-    if (!layer.exists && !hasJson && spec.id !== 'user') continue
+    if (allowManagedHooksOnly && !spec.isManaged) {
+      addLayer({
+        layerId: spec.id,
+        configPath: spec.configPath,
+        hookSource: spec.hookSource,
+        source: spec.hookSource,
+        isManaged: spec.isManaged,
+        origin: spec.origin,
+        enabled: false,
+        disabledReason: 'disabled_by_allow_managed_hooks_only',
+      })
+      continue
+    }
+    if (!layer.exists && !hasJson && spec.id !== 'user') {
+      if (spec.id === 'system' || spec.id === 'legacy-managed') continue
+      continue
+    }
+    const specOrder = addLayer({
+      layerId: spec.id,
+      configPath: spec.configPath,
+      hookSource: spec.hookSource,
+      source: spec.hookSource,
+      isManaged: spec.isManaged,
+      origin: spec.origin,
+      enabled: layer.exists || hasJson,
+      ...(layer.exists || hasJson ? {} : { disabledReason: 'missing_config' }),
+    })
     if (!visitedJsonFolders.has(spec.folder) && hasJson) {
       visitedJsonFolders.add(spec.folder)
       sources.push({
         kind: 'json',
         layerId: spec.id,
+        order: specOrder.order,
         sourcePath: jsonPath,
         keySource: jsonPath,
         hookSource: spec.hookSource,
@@ -809,6 +1120,7 @@ function hookLayerSources(cwd, options = {}) {
       sources.push({
         kind: 'toml',
         layerId: spec.id,
+        order: specOrder.order,
         sourcePath: spec.configPath,
         keySource: spec.configPath,
         hookEvents: layer.doc.hookEvents,
@@ -818,13 +1130,27 @@ function hookLayerSources(cwd, options = {}) {
       })
     }
   }
+  if (sessionFlagsDoc?.mcpServers !== undefined) Object.assign(mcpServers, sessionFlagsDoc.mcpServers)
 
+  const pluginLayer = addLayer({
+    layerId: 'plugin',
+    hookSource: 'plugin',
+    source: 'plugin',
+    isManaged: false,
+    origin: 'plugin',
+    enabled: !allowManagedHooksOnly,
+    ...(allowManagedHooksOnly ? { disabledReason: 'disabled_by_allow_managed_hooks_only' } : {}),
+  })
   if (!allowManagedHooksOnly) {
-    const plugins = userLayer.doc?.plugins ?? {}
+    const plugins = {
+      ...(userLayer.doc?.plugins ?? {}),
+      ...(profileLayer.doc?.plugins ?? {}),
+    }
     for (const plugin of discoverPluginHookSources(home, plugins, options)) {
       sources.push({
         kind: 'plugin',
         layerId: 'plugin',
+        order: pluginLayer.order,
         sourcePath: plugin.sourcePath,
         keySource: `${plugin.pluginId}:${plugin.sourceRelativePath}`,
         hookEvents: plugin.hooks,
@@ -842,9 +1168,13 @@ function hookLayerSources(cwd, options = {}) {
     home,
     userConfigPath,
     userLayer,
+    profilePath,
+    profileLayer,
     sources,
+    layers,
     warnings,
     allowManagedHooksOnly,
+    mcpServers,
   }
 }
 
@@ -865,10 +1195,11 @@ export function discoverHooks(cwd, options = {}) {
   const layers = hookLayerSources(cwd, options)
   const bypassHookTrust = options.bypassHookTrust !== false
     || process.env.CODEX_REPLICA_BYPASS_HOOK_TRUST === '1'
-  const hookStates = options.hookStates !== null && typeof options.hookStates === 'object'
-    ? options.hookStates
-    : {}
-  const officialStates = readOfficialHookStates(options)
+  const stateSources = officialHookStateSources(
+    options,
+    layers.userLayer?.text,
+    layers.profileLayer?.text,
+  )
   const entries = []
   let displayOrder = 0
   for (const source of layers.sources) {
@@ -911,6 +1242,7 @@ export function discoverHooks(cwd, options = {}) {
             isManaged: hook.isManaged,
             ...(source.pluginId === undefined ? {} : { pluginId: source.pluginId }),
           }
+          hook.layerOrder = source.order ?? 0
           hook.displayOrder = displayOrder
           hook.runId = `${EVENT_RUN_ID_LABELS[event]}:${displayOrder}:${source.sourcePath}`
           hook.key = `file:${source.sourcePath}:${EVENT_KEY_LABELS[event]}:${groupIndex}:${handlerIndex}`
@@ -922,6 +1254,9 @@ export function discoverHooks(cwd, options = {}) {
             hook.pluginRoot = source.pluginRoot
             hook.pluginDataRoot = source.pluginDataRoot
             hook.env = source.env
+            if (hook.type === 'mcp_tool') {
+              hook.mcpServerConfig = layers.mcpServers?.[hook.server]
+            }
             // Official discovery expands plugin env placeholders in command
             // strings after computing the declaration hash.
             if (typeof hook.command === 'string') {
@@ -933,8 +1268,9 @@ export function discoverHooks(cwd, options = {}) {
             }
           }
           displayOrder += 1
-          const state = resolveHookState(officialStates, hookStates, hook)
+          const { state, origins: stateOrigins } = resolveHookStates(stateSources, hook)
           hook.state = state
+          hook.stateOrigins = stateOrigins
           const enabled = hook.isManaged || state.enabled !== false
           let trustStatus
           let contentHash
@@ -1026,6 +1362,9 @@ export function discoverHooks(cwd, options = {}) {
     warnings: layers.warnings,
     allowManagedHooksOnly: layers.allowManagedHooksOnly,
     userConfigPath: layers.userConfigPath,
+    profilePath: layers.profilePath,
+    activeProfile: activeConfigProfile(options),
+    layers: layers.layers,
     codexHome: layers.home,
   }
 }
@@ -1540,6 +1879,24 @@ async function runMcpHookProcess(hook, payload, options, event) {
     }
   }
   const toolName = `mcp__${hook.server}__${hook.tool}`
+  if (hook.pluginId !== undefined && hook.env !== undefined
+    && typeof hook.mcpServerConfig?.command === 'string' && hook.mcpServerConfig.command.length > 0) {
+    const envSnapshot = options?.envSnapshot ?? runtimeHookEnv?.snapshot
+    const envMode = options?.envMode ?? runtimeHookEnv?.mode ?? 'scrubbed'
+    const baseEnv = hookChildEnv({ snapshot: envSnapshot, mode: envMode })
+    const result = await callMcpServerTool({
+      config: hook.mcpServerConfig,
+      server: hook.server,
+      tool: hook.tool,
+      input,
+      baseEnv,
+      pluginEnv: hook.env,
+      cwd: options?.cwd,
+      timeoutMs: effectiveHookTimeoutMs(hook, event),
+      signal: options?.signal,
+    })
+    return { ...result, timedOut: false, aborted: false }
+  }
   let definition
   try {
     const tools = options?.ctx?.tools ?? options?.ctx?.get?.('tools')
@@ -1574,6 +1931,7 @@ async function runMcpHookProcess(hook, payload, options, event) {
       agent: options?.agent,
       signal: controller.signal,
       callId: `hook-mcp-${randomUUID()}`,
+      ...(hook.env === undefined ? {} : { env: hook.env }),
     })
     if (controller.signal.aborted) {
       return {
@@ -2150,9 +2508,20 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
       session = undefined
     }
   }
+  let resolvedOptions = options
+  if (resolvedOptions.policy === undefined) {
+    try {
+      resolvedOptions = {
+        ...resolvedOptions,
+        policy: resolvePolicy(ctx, session, resolvedOptions.cwd),
+      }
+    } catch {
+      resolvedOptions = options
+    }
+  }
   if (session !== undefined && session !== null) {
     try {
-      return ensureShadowTranscript(session, { ...options, sessionId: id })
+      return ensureShadowTranscript(session, { ...resolvedOptions, sessionId: id })
     } catch {
       // Fall through to the persistence path if shadow materialization fails.
     }
@@ -2161,7 +2530,7 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     try {
       return ensureShadowTranscript(
         { id, header: { id, cwd: options.cwd }, snapshotEvents: () => [] },
-        { ...options, sessionId: id },
+        { ...resolvedOptions, sessionId: id },
       )
     } catch {
       // Fall through to the persistence path.
@@ -2221,6 +2590,7 @@ function resolveHookTurnId(agent, turnId) {
   if (String(turnId).trim().length > 0 && Number.isFinite(numeric) && numeric >= 1) {
     return hookTurnIdForSession(sessionId, Math.trunc(numeric))
   }
+  if (typeof turnId === 'string' && turnId.trim().length > 0) return turnId
   return hookTurnIdForSession(sessionId, currentTurnNumber(agent) ?? 1)
 }
 
@@ -2313,6 +2683,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(parentAgent, model),
+        policy: resolvePolicy(ctx, parentAgent?.session, cwd),
       }),
     }),
     session_id: rootId,
@@ -2355,16 +2726,21 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
     trustProject: options.trustProject === true,
     bypassHookTrust: options.bypassHookTrust,
     hookStates: options.hookStates,
+    codexProfile: options.codexProfile,
+    sessionFlagsToml: options.sessionFlagsToml,
+    requirementsLayers: options.requirementsLayers,
   })
   const model = currentModelFor(agent, options.model ?? 'gpt-5.5')
+  const turnId = options.turnId ?? currentTurnNumber(agent)
   const payload = {
-    ...hookBase(agent, event, model, cwd, currentTurnNumber(agent), {
+    ...hookBase(agent, event, model, cwd, turnId, {
       includePermissionMode: false,
       transcriptPath: await resolveTranscriptPath(options.ctx, agent?.session?.id ?? agent?.id, {
         hookOutputDir: options.hookOutputDir,
         cwd,
         model,
         session: agent?.session,
+        compactionTurnId: typeof options.turnId === 'string' ? options.turnId : undefined,
       }),
     }),
     trigger,
