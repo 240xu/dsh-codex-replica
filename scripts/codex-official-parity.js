@@ -310,7 +310,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, additionalWritableRoots }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -333,7 +333,18 @@ function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, co
               high: high
               xhigh: xhigh
               max: max`).join('\n')
+  const sandboxPolicyConfig = Array.isArray(additionalWritableRoots) && additionalWritableRoots.length > 0
+    ? `- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots:
+${additionalWritableRoots.map((root) => `      - ${JSON.stringify(root)}`).join('\n')}
+`
+    : ''
   return `${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig)}
+${sandboxPolicyConfig}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
@@ -1107,6 +1118,140 @@ function edgeCaseScenario() {
         viewCall('call_eacces_image', 'secret-image.png'),
         { output: [{ id: 'fc_sleep', type: 'function_call', status: 'completed', call_id: 'call_sleep_session', name: 'exec_command', arguments: JSON.stringify({ cmd: 'sleep 5', tty: true, yield_time_ms: 100 }) }] },
         okResponse('ALL-DONE'),
+      ],
+    },
+  }
+}
+
+function execCarveoutScenario() {
+  const execCall = (callId, args) => ({
+    output: [{
+      id: `fc_${callId}`,
+      type: 'function_call',
+      status: 'completed',
+      call_id: callId,
+      name: 'exec_command',
+      arguments: JSON.stringify(args),
+    }],
+  })
+  const workspaceCommand = [
+    'exec 2>&1',
+    'printf \'pwd=%s\\n\' "$PWD"',
+    'for n in .git .agents .codex .aws; do',
+    '  printf \'%s \' "$n"',
+    '  stat -c \'%A %a %F\' "$n"',
+    '  touch "$n/new"',
+    '  echo "touch=$?"',
+    'done',
+    'cat .git/config',
+    'printf changed > .git/config',
+    'echo "write=$?"',
+    'rm .git/config',
+    'echo "rm=$?"',
+    'mv .git/config .git/config2',
+    'echo "rename=$?"',
+    'chmod 600 .git/config',
+    'echo "chmod=$?"',
+    'mv .git .git-moved',
+    'echo "mvdir=$?"',
+    'printf ok > .gitignore',
+    'echo "gitignore=$?"',
+    'printf ok > .GIT/new',
+    'echo "upper=$?"',
+  ].join('\n')
+  const nestedCommand = [
+    'exec 2>&1',
+    'printf \'pwd=%s\\n\' "$PWD"',
+    'stat -c \'%A %a %F\' .git',
+    'touch .git/new',
+    'echo "nested-git=$?"',
+    'printf \'changed\\n\' > .git/config',
+    'echo "nested-write=$?"',
+    'cat .git/config',
+    'touch ../.git/new',
+    'echo "root-git=$?"',
+    'touch ../.codex/new',
+    'echo "root-codex=$?"',
+    'touch .codex/new',
+    'echo "nested-codex=$?"',
+    'printf created > .codex',
+    'echo "nested-codex-create=$?"',
+  ].join('\n')
+  const extraAbsentCommand = [
+    'exec 2>&1',
+    'cd ../extra-absent',
+    'printf \'pwd=%s\\n\' "$PWD"',
+    'for n in .git .agents .codex .aws; do',
+    '  printf \'%s \' "$n"',
+    '  stat -c \'%A %a %F\' "$n"',
+    '  touch "$n/new"',
+    '  echo "touch=$?"',
+    'done',
+    'printf ok > allowed.txt',
+    'echo "allowed=$?"',
+  ].join('\n')
+  const extraExistingCommand = [
+    'exec 2>&1',
+    'cd ../extra-existing',
+    'printf \'pwd=%s\\n\' "$PWD"',
+    'cat .git/config',
+    'cat .agents/note.txt',
+    'cat .codex/config.toml',
+    'cat .aws',
+    'printf changed > .git/config',
+    'echo "git-write=$?"',
+    'printf changed > .agents/note.txt',
+    'echo "agents-write=$?"',
+    'printf changed > .codex/config.toml',
+    'echo "codex-write=$?"',
+    'printf changed > .aws',
+    'echo "aws-write=$?"',
+    'rm .aws',
+    'echo "aws-rm=$?"',
+    'mv .git .git-moved',
+    'echo "git-mv=$?"',
+  ].join('\n')
+  const tmpCommand = [
+    'exec 2>&1',
+    'for n in .git .agents .codex .aws; do',
+    '  printf \'%s \' "/tmp/$n"',
+    '  stat -c \'%A %a %F\' "/tmp/$n"',
+    '  touch "/tmp/$n/new"',
+    '  echo "touch=$?"',
+    'done',
+  ].join('\n')
+  return {
+    name: 'exec-carveout',
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    cwd: 'sub',
+    prompt: 'Run the requested workspace metadata read-only checks and report.',
+    directories: ['sub/nested', 'extra-absent', 'extra-existing'],
+    workspaceTextFiles: {
+      'sub/.git/config': '[core]\n',
+      'sub/.git/hooks/pre-commit': '#!/bin/sh\n',
+      'sub/.agents/note.txt': 'agents\n',
+      'sub/.gitignore': 'ignored\n',
+      'sub/.GIT/keep.txt': 'upper\n',
+      'sub/nested/.git/config': '[core]\nnested\n',
+      'sub/nested/plain.txt': 'plain\n',
+      'extra-absent/.keep': 'keep\n',
+      'extra-existing/.git/config': 'extra git\n',
+      'extra-existing/.agents/note.txt': 'extra agents\n',
+      'extra-existing/.codex/config.toml': 'extra codex\n',
+      'extra-existing/.aws': 'aws-file\n',
+    },
+    additionalWritableRoots: ['extra-absent', 'extra-existing'],
+    fixture: {
+      maxRequests: 16,
+      responses: [
+        execCall('call_carveout_1', { cmd: workspaceCommand }),
+        execCall('call_carveout_2', { cmd: nestedCommand, workdir: 'nested' }),
+        execCall('call_carveout_3', { cmd: extraAbsentCommand }),
+        execCall('call_carveout_4', { cmd: extraExistingCommand }),
+        execCall('call_carveout_5', { cmd: tmpCommand }),
+        okResponse('CARVEOUT-DONE'),
       ],
     },
   }
@@ -3453,6 +3598,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     hookStates,
     captureFiles,
     usePrompt,
+    additionalWritableRoots,
   } = scenario
   const scenarioCwd = scenario.cwd
   const workRoot = await createIsolatedWorkRoot('codex-official-parity-')
@@ -3468,6 +3614,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const workspace = join(workRoot, 'workspace')
     const tmpDir = join(workRoot, 'tmp')
     const runCwd = scenarioCwd === undefined ? workspace : join(workspace, scenarioCwd)
+    const resolvedAdditionalWritableRoots = (additionalWritableRoots ?? [])
+      .map((root) => resolve(workspace, root))
     await Promise.all([
       mkdir(home, { recursive: true }),
       mkdir(codexHome, { recursive: true }),
@@ -3532,6 +3680,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       const officialImageArgs = resolvedImages.flatMap((image) => ['-i', image.arg])
       const officialArgs = [
         'exec', '--skip-git-repo-check', '-C', runCwd, '-m', model, '-s', sandbox,
+        ...resolvedAdditionalWritableRoots.flatMap((root) => ['--add-dir', root]),
         ...(bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
         ...providerConfig,
         ...officialImageArgs,
@@ -3611,6 +3760,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       reviewModel,
       bypassHookTrust,
       hookStates,
+      additionalWritableRoots: resolvedAdditionalWritableRoots,
     }))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
@@ -4035,6 +4185,8 @@ const scenarios = args.scenario === 'tools'
     ? [toolSearchScenario()]
   : args.scenario === 'edge'
     ? [edgeCaseScenario()]
+  : args.scenario === 'exec-carveout'
+    ? [execCarveoutScenario()]
   : args.scenario === 'image'
     ? [viewImageScenario()]
   : args.scenario === 'userimage'

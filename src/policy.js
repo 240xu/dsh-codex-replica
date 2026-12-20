@@ -166,10 +166,10 @@ function escapeXml(value) {
     .replaceAll("'", '&apos;')
 }
 
-const PROTECTED_METADATA_PATHS = ['.git', '.agents', '.codex', '.aws']
-// Tool-layer writes (apply_patch) are checked against these paths below.
-// exec_command confinement is delegated to DSH's sandbox service, whose
-// policy has no protected-metadata carveout yet; see docs/PARITY.md.
+export const PROTECTED_METADATA_PATHS = ['.git', '.agents', '.codex', '.aws']
+// Tool-layer writes (apply_patch) are checked against these paths below;
+// exec_command's bwrap confinement applies the same carveouts in
+// exec-carveout.js.
 
 /**
  * Render the Codex filesystem permission profile for the effective DSH

@@ -947,12 +947,26 @@ provider.
    enforced by the bundle tool layer for `apply_patch` with canonical path
    checks covering add/update/move/delete, symlinks and dangling symlinks,
    relative paths, case variants, and parent-is-file edges; the rendered
-   Codex permission profile lists them read-only. Residual host limitation:
-   DSH's `ctx.sandbox.confine` service accepts only the mode, workspace root,
-   and additional writable roots, and its Linux bwrap backend bind-mounts the
-   whole workspace writable, so `exec_command` can still write those metadata
-   paths under `workspace-write`. Closing that gap requires a DSH
-   sandbox-provider/host change, not a bundle patch. `resolvePolicy` forwards
+   Codex permission profile lists them read-only. For host-local
+   `exec_command` under `workspace-write`, the bundle
+   post-processes the `ctx.sandbox.confine` argv when it matches DSH's Linux
+   bwrap profile (`src/exec-carveout.js`): existing metadata directories and
+   files are remounted with `--ro-bind`, existing empty directories and absent
+   paths get read-only `--perms 555 --tmpfs ... --remount-ro ...` masks (with
+   synthetic mount points guarded by registry markers and removed after the
+   last concurrent child exits), `/tmp` metadata gets ephemeral read-only
+   masks, and a `.git` gitfile's existing gitdir target is carved out as well.
+   Symlinked metadata paths fail closed before spawn, matching official
+   bwrap's build error and tool-result shape; workspace root `/` is left
+   unchanged rather than creating mount points at `/`. The carveout is
+   intentionally bwrap-only:
+   non-bwrap runners (Landlock, Seatbelt, Windows ACL) and unrecognised bwrap
+   layouts pass through unchanged, so they retain the old metadata-write
+   residual; empty regular metadata files are read-only bound with their host
+   mode instead of official's 600 empty-file bind-data (write denial matches).
+   The `exec-carveout` differential scenario covers absent/existing metadata,
+   a workdir subdirectory, additional writable roots, and `/tmp` metadata with
+   strict body/headers/key-order parity. `resolvePolicy` forwards
    `networkAccess` (`enabled`/`restricted`) when supplied and
    `permissionTextFor` renders the matching Codex template; DSH's current
    sandbox policy exposes no network field and its bwrap profile leaves
@@ -1119,6 +1133,7 @@ provider.
 - `src/code-mode-watchdog.js` — parent-death watchdog for Code Mode children
 - `src/os-error.js` — shared Linux errno formatter for model-visible tool errors
 - `src/exec-sessions.js` — exec_command / write_stdin session manager
+- `src/exec-carveout.js` — bwrap workspace-write protected-metadata carveouts
 - `src/apply-patch.js` — Codex-style patch application
 - `src/goal-state.js` — goal token/budget state
 - `src/policy.js` — DSH sandbox/approval policy resolution and path enforcement
@@ -1142,4 +1157,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 288 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 453 passing)

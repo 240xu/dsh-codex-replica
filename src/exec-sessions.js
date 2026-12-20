@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process'
 import { randomBytes, randomInt } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { unifiedExecChildEnv } from './env.js'
+import { protectWorkspaceMetadata } from './exec-carveout.js'
 
 const DEFAULT_EXEC_YIELD_MS = 10_000
 const MIN_EXEC_YIELD_MS = 250
@@ -270,27 +271,38 @@ export class ExecSessionManager {
         throw error
       }
     }
+    let carveoutCleanup = () => {}
+    if (policy !== undefined && policy.mode === 'workspace-write') {
+      const protectedArgv = protectWorkspaceMetadata(argv)
+      argv = protectedArgv.argv
+      carveoutCleanup = protectedArgv.cleanup
+    }
     let child
-    if (tty) {
-      // `script -qefc <command> /dev/null` runs <command> attached to a fresh
-      // PTY and propagates its exit code. The inner shell invocation is
-      // quoted for script's /bin/sh wrapper.
-      const inner = argv.map((part) => shellQuote(part)).join(' ')
-      child = spawn('script', ['-qefc', inner, '/dev/null'], {
-        cwd,
-        env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        detached: true,
-        windowsHide: true,
-      })
-    } else {
-      child = spawn(argv[0], argv.slice(1), {
-        cwd,
-        env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: true,
-        windowsHide: true,
-      })
+    try {
+      if (tty) {
+        // `script -qefc <command> /dev/null` runs <command> attached to a fresh
+        // PTY and propagates its exit code. The inner shell invocation is
+        // quoted for script's /bin/sh wrapper.
+        const inner = argv.map((part) => shellQuote(part)).join(' ')
+        child = spawn('script', ['-qefc', inner, '/dev/null'], {
+          cwd,
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          detached: true,
+          windowsHide: true,
+        })
+      } else {
+        child = spawn(argv[0], argv.slice(1), {
+          cwd,
+          env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: true,
+          windowsHide: true,
+        })
+      }
+    } catch (error) {
+      carveoutCleanup()
+      throw error
     }
     const session = {
       id: undefined,
@@ -348,6 +360,7 @@ export class ExecSessionManager {
     child.stderr?.on('data', (data) => appendText(stderrDecoder.write(data)))
     child.on('error', (error) => {
       cleanupAbortListener()
+      carveoutCleanup()
       this.live.delete(child)
       session.spawnError = error?.message ?? String(error)
       session.exited = true
@@ -356,6 +369,7 @@ export class ExecSessionManager {
     })
     child.on('close', (code, termSignal) => {
       cleanupAbortListener()
+      carveoutCleanup()
       this.live.delete(child)
       appendText(stdoutDecoder.end())
       appendText(stderrDecoder.end())
@@ -489,6 +503,17 @@ export class ExecSessionManager {
         }, cwd, signal, tty, sessionId, options.policy)
       } catch (error) {
         if (error?.code === 'SANDBOX_UNAVAILABLE') throw error
+        if (error?.code === 'SANDBOX_CARVEOUT_FAILED') {
+          const wall = (Date.now() - started) / 1000
+          const output = `error building bubblewrap command: Fatal error: ${error.message}\n`
+          return formatExecOutput({
+            chunk: chunkId(),
+            wallTimeSeconds: wall,
+            exitCode: 1,
+            originalTokenCount: approxTokensFromBytes(Buffer.byteLength(output, 'utf8')),
+            output,
+          })
+        }
         return spawnFailureText(error?.message ?? String(error))
       }
       session.origin = options.origin
