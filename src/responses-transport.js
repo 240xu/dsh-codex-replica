@@ -122,6 +122,93 @@ const DSH_COMPACT_INSTRUCTION = 'You are performing a CONTEXT CHECKPOINT COMPACT
 // truncates function output payloads with a 20% serialization allowance.
 const HISTORY_TOOL_OUTPUT_TOKENS = 12_000
 
+const AUDIO_PROCESSING_PLACEHOLDER = 'audio content omitted because it could not be processed'
+const AUDIO_UNSUPPORTED_FORMAT_PLACEHOLDER = 'audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg'
+const AUDIO_TOO_LARGE_PLACEHOLDER = 'audio content omitted because it exceeded the supported size limit; use a smaller audio file'
+const IMAGE_PROCESSING_PLACEHOLDER = 'image content omitted because it could not be processed'
+const IMAGE_REMOTE_PLACEHOLDER = 'image content omitted because remote image URLs are not supported'
+const MAX_PROMPT_AUDIO_INPUT_BYTES = 50 * 1024 * 1024
+const MAX_PROMPT_AUDIO_BASE64_BYTES = Math.ceil(MAX_PROMPT_AUDIO_INPUT_BYTES / 3) * 4
+const CANONICAL_AUDIO_MIMES = new Map([
+  ['audio/wav', 'audio/wav'],
+  ['audio/x-wav', 'audio/wav'],
+  ['audio/wave', 'audio/wav'],
+  ['audio/vnd.wave', 'audio/wav'],
+  ['audio/mpeg', 'audio/mpeg'],
+  ['audio/mp3', 'audio/mpeg'],
+  ['audio/mp4', 'audio/mp4'],
+  ['audio/m4a', 'audio/mp4'],
+  ['audio/x-m4a', 'audio/mp4'],
+  ['audio/webm', 'audio/webm'],
+  ['audio/ogg', 'audio/ogg'],
+])
+
+function decodeCanonicalBase64(payload) {
+  if (typeof payload !== 'string' || payload.length === 0 || payload.length % 4 !== 0) return undefined
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(payload)) return undefined
+  const bytes = Buffer.from(payload, 'base64')
+  return bytes.toString('base64') === payload ? bytes : undefined
+}
+
+function sniffImageMime(bytes) {
+  if (bytes.length >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+    return 'image/png'
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.length >= 6) {
+    const head = bytes.subarray(0, 6).toString('ascii')
+    if (head === 'GIF87a' || head === 'GIF89a') return 'image/gif'
+  }
+  if (bytes.length >= 12
+    && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+    && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp'
+  }
+  return undefined
+}
+
+function prepareToolImageForHistory(imageUrl) {
+  const processed = () => ({ type: 'text', text: IMAGE_PROCESSING_PLACEHOLDER })
+  if (typeof imageUrl !== 'string' || imageUrl.length === 0) return processed()
+  if (/^https?:/i.test(imageUrl)) return { type: 'text', text: IMAGE_REMOTE_PLACEHOLDER }
+  if (!/^data:/i.test(imageUrl)) return processed()
+  const comma = imageUrl.indexOf(',')
+  if (comma < 0) return processed()
+  const metadata = imageUrl.slice('data:'.length, comma)
+  const parts = metadata.split(';')
+  parts.shift()
+  if (!parts.some((part) => part.toLowerCase() === 'base64')) return processed()
+  const payload = imageUrl.slice(comma + 1)
+  const bytes = decodeCanonicalBase64(payload)
+  if (bytes === undefined || bytes.length === 0) return processed()
+  const mime = sniffImageMime(bytes)
+  if (mime === undefined) return processed()
+  return { type: 'image', imageUrl: `data:${mime};base64,${payload}` }
+}
+
+function prepareToolAudioForHistory(audioUrl) {
+  const processed = () => ({ type: 'text', text: AUDIO_PROCESSING_PLACEHOLDER })
+  if (typeof audioUrl !== 'string' || !/^data:/i.test(audioUrl)) return processed()
+  const comma = audioUrl.indexOf(',')
+  if (comma < 0) return processed()
+  const metadata = audioUrl.slice('data:'.length, comma)
+  const parts = metadata.split(';')
+  const mime = parts.shift()
+  if (typeof mime !== 'string' || mime.length === 0) return processed()
+  const canonical = CANONICAL_AUDIO_MIMES.get(mime.toLowerCase())
+  if (canonical === undefined) return { type: 'text', text: AUDIO_UNSUPPORTED_FORMAT_PLACEHOLDER }
+  if (!parts.some((part) => part.toLowerCase() === 'base64')) return processed()
+  const payload = audioUrl.slice(comma + 1)
+  if (payload.length === 0) return processed()
+  if (payload.length > MAX_PROMPT_AUDIO_BASE64_BYTES) return { type: 'text', text: AUDIO_TOO_LARGE_PLACEHOLDER }
+  const bytes = decodeCanonicalBase64(payload)
+  if (bytes === undefined || bytes.length === 0) return processed()
+  if (bytes.length > MAX_PROMPT_AUDIO_INPUT_BYTES) return { type: 'text', text: AUDIO_TOO_LARGE_PLACEHOLDER }
+  return { type: 'audio', audioUrl: `data:${canonical};base64,${payload}` }
+}
+
 const RLITE_ONLY_TOOLS = new Set([
   'exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'sleep',
   'followup_task', 'interrupt_agent', 'list_agents', 'send_message',
@@ -1930,7 +2017,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const callId = String(message.toolCallId)
       const name = callNames.get(callId)
       const content = Array.isArray(message.content) ? message.content : []
-      const hasMedia = content.some((block) => block?.type === 'image' || block?.type === 'audio')
+      const hasContentItems = content.some((block) =>
+        block?.type === 'image' || block?.type === 'audio' || block?.type === 'encrypted_content')
       const rawText = textOfContent(message.content)
       let normalizedText = message.isError === true && rawText.startsWith('Error: ')
         ? rawText.slice('Error: '.length)
@@ -1945,7 +2033,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const text = truncateHistoryOutput(normalizedText)
       let output = text
       let mcpOutputHandled = false
-      if (!hasMedia && name !== undefined && isMcpToolName(name)) {
+      if (!hasContentItems && name !== undefined && isMcpToolName(name)) {
         const textBlocks = content.filter((block) => (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') && typeof block.text === 'string')
         const first = textBlocks[0]?.text
         if (textBlocks.length === 1 && typeof first === 'string' && /^Wall time: [0-9.]+ seconds\nOutput:\n/.test(first)) {
@@ -1956,7 +2044,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           mcpOutputHandled = true
         }
       }
-      if (hasMedia) {
+      if (hasContentItems) {
         const items = []
         for (const block of content) {
           if (block?.type === 'image') {
@@ -1968,15 +2056,29 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               ? block.dataUrl
               : resolveImage?.(block.attachment)
             if (resolved !== undefined) {
-              items.push(inputImageItem(resolved, imageDetail))
+              if (typeof block.dataUrl === 'string' && block.dataUrl.length > 0) {
+                const prepared = prepareToolImageForHistory(resolved)
+                if (prepared.type === 'image') items.push(inputImageItem(prepared.imageUrl, imageDetail))
+                else items.push({ type: 'input_text', text: prepared.text })
+              } else {
+                items.push(inputImageItem(resolved, imageDetail))
+              }
             }
           } else if (block?.type === 'audio') {
             const audioUrl = typeof block.audioUrl === 'string' && block.audioUrl.length > 0
               ? block.audioUrl
               : (typeof block.url === 'string' && block.url.length > 0 ? block.url : undefined)
             if (audioUrl === undefined) continue
-            if (supportsAudio) items.push({ type: 'input_audio', audio_url: audioUrl })
+            if (supportsAudio) {
+              const prepared = prepareToolAudioForHistory(audioUrl)
+              if (prepared.type === 'audio') items.push({ type: 'input_audio', audio_url: prepared.audioUrl })
+              else items.push({ type: 'input_text', text: prepared.text })
+            }
             else items.push({ type: 'input_text', text: '<audio content omitted because you do not support audio input>' })
+          } else if (block?.type === 'encrypted_content') {
+            if (typeof block.encrypted_content === 'string') {
+              items.push({ type: 'encrypted_content', encrypted_content: block.encrypted_content })
+            }
           } else if (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') {
             const value = truncateHistoryOutput(block.text ?? '')
             if (value.length > 0) items.push({ type: 'input_text', text: value })

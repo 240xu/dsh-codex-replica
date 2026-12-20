@@ -12,6 +12,7 @@ import {
   parseMcpToolName,
 } from './mcp-tools.js'
 import { getHostMcpBridge, lookupHostMcpToolOutputSchema, redactHostMcpResult } from './mcp-host-bridge.js'
+import { CLASSIC_MODEL_PROFILE, getModelProfile } from './model-profiles.js'
 
 const wallTimes = new WeakMap()
 
@@ -23,80 +24,285 @@ function wallTimeOf(value) {
   return 0
 }
 
-const BLOCK_FIELD_ORDER = Object.freeze({
-  text: ['type', 'text', 'annotations', '_meta'],
-  image: ['type', 'data', 'mimeType', 'annotations', '_meta'],
-  audio: ['type', 'data', 'mimeType', 'annotations', '_meta'],
-  resource_link: ['type', 'uri', 'name', 'title', 'description', 'mimeType', 'size', 'annotations', 'icons', '_meta'],
-  resource: ['type', 'resource', 'annotations', '_meta'],
-})
+const INVALID_MCP_CONTENT = Symbol('invalid-mcp-content')
 
-const RESOURCE_FIELD_ORDER = ['uri', 'mimeType', 'text', 'blob', '_meta']
-const ANNOTATION_FIELD_ORDER = ['audience', 'priority', 'lastModified']
-const ICON_FIELD_ORDER = ['src', 'mimeType', 'sizes', 'theme']
-
-function reorderFields(value, order) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
-  const ordered = {}
-  for (const key of order) {
-    if (Object.hasOwn(value, key)) ordered[key] = value[key]
-  }
-  for (const key of Object.keys(value)) {
-    if (!Object.hasOwn(ordered, key)) ordered[key] = value[key]
-  }
-  return ordered
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-// DSH's MCP client validates result blocks into its own schema and annotates
-// admitted images with a host `attachment` reference. Official Codex keeps the
-// server's raw MCP content blocks, so strip the host-only field and restore
-// the standard MCP field order before exposing the value to the model or Code
-// Mode.
-function normalizeMcpContentBlock(block) {
-  if (block === null || typeof block !== 'object' || Array.isArray(block)) return block
-  const copy = { ...block }
-  delete copy.attachment
-  const order = BLOCK_FIELD_ORDER[copy.type]
-  if (copy.type === 'resource' && copy.resource !== null && typeof copy.resource === 'object' && !Array.isArray(copy.resource)) {
-    copy.resource = reorderFields(copy.resource, RESOURCE_FIELD_ORDER)
+function normalizeMcpMeta(value) {
+  if (value === undefined || value === null) return undefined
+  return isPlainObject(value) ? value : INVALID_MCP_CONTENT
+}
+
+function normalizeMcpAnnotations(value) {
+  if (value === undefined || value === null) return undefined
+  if (!isPlainObject(value)) return INVALID_MCP_CONTENT
+  const out = {}
+  if (value.audience !== undefined && value.audience !== null) {
+    if (!Array.isArray(value.audience) || !value.audience.every((role) => role === 'user' || role === 'assistant')) {
+      return INVALID_MCP_CONTENT
+    }
+    out.audience = [...value.audience]
   }
-  if (copy.annotations !== null && typeof copy.annotations === 'object' && !Array.isArray(copy.annotations)) {
-    copy.annotations = reorderFields(copy.annotations, ANNOTATION_FIELD_ORDER)
+  if (value.priority !== undefined && value.priority !== null) {
+    if (typeof value.priority !== 'number' || !Number.isFinite(value.priority)) return INVALID_MCP_CONTENT
+    out.priority = value.priority
   }
-  if (Array.isArray(copy.icons)) {
-    copy.icons = copy.icons.map((icon) => reorderFields(icon, ICON_FIELD_ORDER))
+  if (value.lastModified !== undefined && value.lastModified !== null) {
+    if (typeof value.lastModified !== 'string') return INVALID_MCP_CONTENT
+    out.lastModified = value.lastModified
   }
-  return order === undefined ? copy : reorderFields(copy, order)
+  return out
+}
+
+function normalizeMcpIcon(value) {
+  if (!isPlainObject(value) || typeof value.src !== 'string') return INVALID_MCP_CONTENT
+  const out = { src: value.src }
+  if (value.mimeType !== undefined && value.mimeType !== null) {
+    if (typeof value.mimeType !== 'string') return INVALID_MCP_CONTENT
+    out.mimeType = value.mimeType
+  }
+  if (value.sizes !== undefined && value.sizes !== null) {
+    if (!Array.isArray(value.sizes) || !value.sizes.every((size) => typeof size === 'string')) {
+      return INVALID_MCP_CONTENT
+    }
+    out.sizes = [...value.sizes]
+  }
+  if (value.theme !== undefined && value.theme !== null) {
+    if (typeof value.theme !== 'string') return INVALID_MCP_CONTENT
+    out.theme = value.theme
+  }
+  return out
+}
+
+function optionalMcpString(source, key) {
+  if (!Object.hasOwn(source, key)) return undefined
+  const value = source[key]
+  if (value === undefined || value === null) return undefined
+  return typeof value === 'string' ? value : INVALID_MCP_CONTENT
+}
+
+// Official Codex deserializes MCP results through rmcp's typed ContentBlock
+// structs before any conversion: unknown fields are dropped, known fields use
+// the serde field order (with `_meta` before `annotations`), and any malformed
+// block rejects the entire call with "Unexpected response type".
+function normalizeTypedMcpBlock(block) {
+  if (!isPlainObject(block)) return INVALID_MCP_CONTENT
+  const type = block.type
+  if (type === 'text') {
+    if (typeof block.text !== 'string') return INVALID_MCP_CONTENT
+    const meta = normalizeMcpMeta(block._meta)
+    if (meta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    const annotations = normalizeMcpAnnotations(block.annotations)
+    if (annotations === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    const out = { type: 'text', text: block.text }
+    if (meta !== undefined) out._meta = meta
+    if (annotations !== undefined) out.annotations = annotations
+    return out
+  }
+  if (type === 'image' || type === 'audio') {
+    if (typeof block.data !== 'string' || typeof block.mimeType !== 'string') return INVALID_MCP_CONTENT
+    const meta = normalizeMcpMeta(block._meta)
+    if (meta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    const annotations = normalizeMcpAnnotations(block.annotations)
+    if (annotations === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    const out = { type, data: block.data, mimeType: block.mimeType }
+    if (meta !== undefined) out._meta = meta
+    if (annotations !== undefined) out.annotations = annotations
+    return out
+  }
+  if (type === 'resource_link') {
+    if (typeof block.uri !== 'string' || typeof block.name !== 'string') return INVALID_MCP_CONTENT
+    const title = optionalMcpString(block, 'title')
+    const description = optionalMcpString(block, 'description')
+    const mimeType = optionalMcpString(block, 'mimeType')
+    if (title === INVALID_MCP_CONTENT || description === INVALID_MCP_CONTENT || mimeType === INVALID_MCP_CONTENT) {
+      return INVALID_MCP_CONTENT
+    }
+    let size
+    if (block.size !== undefined && block.size !== null) {
+      if (typeof block.size !== 'number' || !Number.isInteger(block.size) || block.size < 0) {
+        return INVALID_MCP_CONTENT
+      }
+      size = block.size
+    }
+    let icons
+    if (block.icons !== undefined && block.icons !== null) {
+      if (!Array.isArray(block.icons)) return INVALID_MCP_CONTENT
+      icons = []
+      for (const icon of block.icons) {
+        const normalized = normalizeMcpIcon(icon)
+        if (normalized === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+        icons.push(normalized)
+      }
+    }
+    const meta = normalizeMcpMeta(block._meta)
+    if (meta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    const annotations = normalizeMcpAnnotations(block.annotations)
+    if (annotations === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    const out = { type: 'resource_link', uri: block.uri, name: block.name }
+    if (title !== undefined) out.title = title
+    if (description !== undefined) out.description = description
+    if (mimeType !== undefined) out.mimeType = mimeType
+    if (size !== undefined) out.size = size
+    if (icons !== undefined) out.icons = icons
+    if (meta !== undefined) out._meta = meta
+    if (annotations !== undefined) out.annotations = annotations
+    return out
+  }
+  if (type === 'resource') {
+    if (!isPlainObject(block.resource)) return INVALID_MCP_CONTENT
+    const resource = block.resource
+    if (typeof resource.uri !== 'string') return INVALID_MCP_CONTENT
+    const mimeType = optionalMcpString(resource, 'mimeType')
+    if (mimeType === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    const resourceMeta = normalizeMcpMeta(resource._meta)
+    if (resourceMeta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    let contentField
+    let contentValue
+    if (typeof resource.text === 'string') {
+      contentField = 'text'
+      contentValue = resource.text
+    } else if (typeof resource.blob === 'string') {
+      contentField = 'blob'
+      contentValue = resource.blob
+    } else {
+      return INVALID_MCP_CONTENT
+    }
+    const normalizedResource = { uri: resource.uri }
+    if (mimeType !== undefined) normalizedResource.mimeType = mimeType
+    normalizedResource[contentField] = contentValue
+    if (resourceMeta !== undefined) normalizedResource._meta = resourceMeta
+    const meta = normalizeMcpMeta(block._meta)
+    if (meta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    const annotations = normalizeMcpAnnotations(block.annotations)
+    if (annotations === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    const out = { type: 'resource', resource: normalizedResource }
+    if (meta !== undefined) out._meta = meta
+    if (annotations !== undefined) out.annotations = annotations
+    return out
+  }
+  return INVALID_MCP_CONTENT
+}
+
+function normalizeMcpContentBlocks(content) {
+  if (content === undefined || content === null) return []
+  if (!Array.isArray(content)) return INVALID_MCP_CONTENT
+  const out = []
+  for (const block of content) {
+    const normalized = normalizeTypedMcpBlock(block)
+    if (normalized === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    out.push(normalized)
+  }
+  return out
 }
 
 function mcpMediaDataUrl(block) {
-  if (typeof block?.data !== 'string' || typeof block?.mimeType !== 'string') return undefined
-  if (block.data.startsWith('data:')) return block.data
-  return `data:${block.mimeType};base64,${block.data}`
+  if (typeof block?.data !== 'string') return undefined
+  const mimeType = typeof block.mimeType === 'string'
+    ? block.mimeType
+    : (typeof block.mime_type === 'string' ? block.mime_type : 'application/octet-stream')
+  if (/^data:/i.test(block.data)) return block.data
+  return `data:${mimeType};base64,${block.data}`
+}
+
+function encryptedMcpText(block) {
+  if (!isPlainObject(block) || !isPlainObject(block._meta)) return false
+  return block._meta['codex/encryptedContent'] === true
+}
+
+function mcpContentItemForRender(block) {
+  if (!isPlainObject(block)) {
+    return { type: 'text', text: JSON.stringify(block) }
+  }
+  if (block.type === 'text') {
+    if (typeof block.text !== 'string') return { type: 'text', text: JSON.stringify(block) }
+    if (encryptedMcpText(block)) return { type: 'encrypted_content', encrypted_content: block.text }
+    return { type: 'text', text: block.text }
+  }
+  if (block.type === 'image' || block.type === 'audio') {
+    const hasMimeType = Object.hasOwn(block, 'mimeType')
+    const hasAlias = Object.hasOwn(block, 'mime_type')
+    const mimeType = hasMimeType ? block.mimeType : block.mime_type
+    if (typeof block.data !== 'string'
+      || (hasMimeType && hasAlias)
+      || (mimeType !== undefined && mimeType !== null && typeof mimeType !== 'string')) {
+      return { type: 'text', text: JSON.stringify(block) }
+    }
+    const url = mcpMediaDataUrl(block)
+    return block.type === 'image'
+      ? { type: 'image', dataUrl: url }
+      : { type: 'audio', audioUrl: url }
+  }
+  if (block.type === 'resource_link' || block.type === 'resource') {
+    try {
+      return { type: 'text', text: JSON.stringify(block) }
+    } catch {
+      return { type: 'text', text: '<content>' }
+    }
+  }
+  try {
+    return { type: 'text', text: JSON.stringify(block) }
+  } catch {
+    return { type: 'text', text: '<content>' }
+  }
 }
 
 function renderMcpToolValue(value) {
   const header = `Wall time: ${wallTimeOf(value).toFixed(4)} seconds\nOutput:`
-  if (value !== null && typeof value === 'object'
+  const content = Array.isArray(value?.content) ? value.content : []
+  const items = content.map(mcpContentItemForRender)
+  const hasEncrypted = items.some((item) => item.type === 'encrypted_content')
+  if (!hasEncrypted && value !== null && typeof value === 'object'
     && value.structuredContent !== undefined && value.structuredContent !== null) {
     return [{ type: 'text', text: `${header}\n${JSON.stringify(value.structuredContent)}` }]
   }
-  const content = Array.isArray(value?.content) ? value.content : []
-  const blocks = [{ type: 'text', text: header }]
-  for (const block of content) {
-    if (block?.type === 'text' && typeof block.text === 'string') {
-      blocks.push({ type: 'text', text: block.text })
-    } else if (block?.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
-      // Preserve image data as a data URL content item; the transport turns
-      // it into an input_image item when possible.
-      blocks.push({ type: 'image', dataUrl: mcpMediaDataUrl(block) })
-    } else if (block?.type === 'audio' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
-      blocks.push({ type: 'audio', audioUrl: mcpMediaDataUrl(block) })
-    } else if (block !== undefined) {
-      blocks.push({ type: 'text', text: JSON.stringify(block) })
-    }
+  return [{ type: 'text', text: header }, ...items]
+}
+
+function modelProfileForExecution(exec) {
+  const agent = exec?.agent
+  if (agent === undefined || agent === null) return undefined
+  const candidates = []
+  const push = (value) => {
+    if (typeof value === 'string' && value.length > 0) candidates.push(value)
   }
-  return blocks
+  try {
+    const current = typeof agent.model?.current === 'function' ? agent.model.current() : undefined
+    push(current?.model)
+  } catch { /* best effort */ }
+  try { push(agent.session?.requestContext?.()?.model) } catch { /* best effort */ }
+  try { push(agent.session?.requestHeader?.()?.config?.model) } catch { /* best effort */ }
+  try {
+    push(agent.session?.header?.config?.model)
+    push(agent.session?.model)
+    if (typeof agent.model === 'string') push(agent.model)
+  } catch { /* best effort */ }
+  try { push(agent.options?.model) } catch { /* best effort */ }
+  const model = candidates[0]
+  return model === undefined ? undefined : (getModelProfile(model) ?? CLASSIC_MODEL_PROFILE)
+}
+
+function sanitizeMcpContentForModel(content, modelProfile) {
+  if (modelProfile === undefined) return content
+  const modalities = Array.isArray(modelProfile.inputModalities) ? modelProfile.inputModalities : []
+  const supportsImage = modalities.includes('image')
+  const supportsAudio = modalities.includes('audio')
+  if (supportsImage && supportsAudio) return content
+  let changed = false
+  const out = content.map((block) => {
+    if (block.type === 'image' && !supportsImage) {
+      changed = true
+      return { type: 'text', text: '<image content omitted because you do not support image input>' }
+    }
+    if (block.type === 'audio' && !supportsAudio) {
+      changed = true
+      return { type: 'text', text: '<audio content omitted because you do not support audio input>' }
+    }
+    return block
+  })
+  return changed ? out : content
 }
 
 function hostImageDiagnostic(block, reason) {
@@ -148,13 +354,24 @@ function hostExtractText(mcpContent, toolName) {
   return blocks.join('\n')
 }
 
-function canonicalMcpResultValue(rawResult) {
-  const content = Array.isArray(rawResult?.content) ? rawResult.content.map(normalizeMcpContentBlock) : []
+function canonicalMcpResultValue(rawResult, content) {
   const out = { content }
   if (rawResult !== null && typeof rawResult === 'object' && rawResult.structuredContent !== undefined) {
     out.structuredContent = rawResult.structuredContent
   }
   out.isError = rawResult?.isError === true
+  return out
+}
+
+function invalidMcpContentResult(parsed, started) {
+  const out = {
+    content: [{
+      type: 'text',
+      text: `tool call error: tool call failed for \`${parsed.server}/${parsed.member}\`\n\nCaused by:\n    Unexpected response type`,
+    }],
+    isError: true,
+  }
+  wallTimes.set(out, (Date.now() - started) / 1000)
   return out
 }
 
@@ -200,9 +417,13 @@ export function wrapMcpToolDefinition(definition, knownServers = [], hostContext
     } catch (error) {
       thrown = error
     }
+    const modelProfile = modelProfileForExecution(exec)
     let rawResult = store?.rawResult
     const thrownText = thrown === undefined ? undefined : String(thrown?.message ?? thrown)
     if (rawResult !== null && typeof rawResult === 'object' && !Array.isArray(rawResult)) {
+      const normalizedContent = normalizeMcpContentBlocks(rawResult.content)
+      if (normalizedContent === INVALID_MCP_CONTENT) return invalidMcpContentResult(parsed, started)
+      rawResult = { ...rawResult, content: normalizedContent }
       if (rawResult.isError === true) {
         const redaction = await redactHostMcpResult(rawResult, parsed.server, hostContext)
         if (redaction.active) {
@@ -220,24 +441,24 @@ export function wrapMcpToolDefinition(definition, knownServers = [], hostContext
             return mcpErrorResult(thrown, parsed, started)
           }
         }
-        const out = canonicalMcpResultValue(rawResult)
+        const out = canonicalMcpResultValue(rawResult, sanitizeMcpContentForModel(rawResult.content, modelProfile))
         wallTimes.set(out, (Date.now() - started) / 1000)
         return out
       }
       const redacted = thrownText !== undefined && thrownText.includes('[redacted]')
       if (!redacted) {
-        const out = canonicalMcpResultValue(rawResult)
+        const out = canonicalMcpResultValue(rawResult, sanitizeMcpContentForModel(rawResult.content, modelProfile))
         wallTimes.set(out, (Date.now() - started) / 1000)
         return out
       }
     }
     if (thrown !== undefined) return mcpErrorResult(thrown, parsed, started)
-    const content = Array.isArray(value?.content) ? value.content.map(normalizeMcpContentBlock) : []
-    const out = { content }
-    if (value !== null && typeof value === 'object' && value.structuredContent !== undefined) {
-      out.structuredContent = value.structuredContent
-    }
-    out.isError = false
+    const normalizedContent = normalizeMcpContentBlocks(value?.content)
+    if (normalizedContent === INVALID_MCP_CONTENT) return invalidMcpContentResult(parsed, started)
+    const out = canonicalMcpResultValue(
+      value !== null && typeof value === 'object' ? { ...value, isError: false } : { content: [], isError: false },
+      sanitizeMcpContentForModel(normalizedContent, modelProfile),
+    )
     wallTimes.set(out, (Date.now() - started) / 1000)
     return out
   }

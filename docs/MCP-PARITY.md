@@ -19,13 +19,20 @@ node scripts/codex-official-mcp-parity.js --scenario classic-mcp-residual --offi
 node scripts/codex-official-mcp-parity.js --scenario rlite-mcp-residual --official-only --dump /tmp/mcp-probe/rlite-residual
 node scripts/codex-official-mcp-parity.js --scenario classic-mcp-redaction --official-only --dump /tmp/mcp-probe/classic-redaction
 node scripts/codex-official-mcp-parity.js --scenario rlite-mcp-redaction --official-only --dump /tmp/mcp-probe/rlite-redaction
+node scripts/codex-official-mcp-parity.js --scenario classic-mcp-encrypted-content --official-only --dump /tmp/mcp-probe/classic-encrypted
+node scripts/codex-official-mcp-parity.js --scenario rlite-mcp-encrypted-content --official-only --dump /tmp/mcp-probe/rlite-encrypted
+node scripts/codex-official-mcp-parity.js --scenario classic-mcp-content-edges --official-only --dump /tmp/mcp-probe/classic-content-edges
+node scripts/codex-official-mcp-parity.js --scenario rlite-mcp-content-edges --official-only --dump /tmp/mcp-probe/rlite-content-edges
+node scripts/codex-official-mcp-parity.js --scenario rlite-mcp-audio-unsupported --official-only --dump /tmp/mcp-probe/rlite-audio-unsupported
 ```
 
 The mock server exposes deterministic content tools (`content_blocks`,
 `image_only`, `audio_only`, `resource_link_only`, `minimal_resource_link`,
 `image_data_url`, `audio_data_url`, `structured_blocks`, `structured_null`,
 `structured_empty`, `embedded_resource`, `iserror_blocks`,
-`iserror_structured`, output-schema variants) and `--paginate` /
+`iserror_structured`, output-schema variants, encrypted-text variants,
+malformed/extra-field block variants, audio/image payload edge variants,
+`--paginate` /
 `--resource-prefix=` for paginated, multi-server resource tests.
 
 ## Official model-visible shapes
@@ -36,18 +43,31 @@ The mock server exposes deterministic content tools (`content_blocks`,
   `output` is an array of content items. The first item is the wall-time
   header `input_text` (`Wall time: <seconds> seconds\nOutput:`); MCP content
   blocks follow in server order:
-  - `text` → `input_text`;
+  - `text` → `input_text`, except a text block whose `_meta` object has the
+    boolean `"codex/encryptedContent": true`, which becomes
+    `{"type":"encrypted_content","encrypted_content":"<text>"}`;
   - `image` → `input_image` with a `data:<mime>;base64,...` URL (an existing
-    `data:` URL is preserved), plus `detail: "original"` for classic models;
+    `data:` URL is preserved), plus `detail: "original"` for classic models.
+    History image preparation normalizes the URL MIME to the decoded image
+    format and replaces unreadable payloads with
+    `image content omitted because it could not be processed`;
   - `audio` → `input_audio` when the model declares audio input; for
     `gpt-5.5` (text/image only) the item is normalized to
     `input_text` `<audio content omitted because you do not support audio input>`;
+    audio-capable models keep **short** valid clips as `input_audio` (MCP
+    tool results do **not** use the Code Mode `output_audio_item` 25 ms
+    short-clip omission), while history preparation replaces invalid data
+    URLs/base64 with `audio content omitted because it could not be processed`
+    and unsupported MIME types with
+    `audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg`;
   - `resource_link` and `resource` (embedded) blocks → `input_text` whose text
-    is the JSON serialization of the raw MCP block (server field order); in
-    the probe this is
+    is the JSON serialization of the normalized MCP block; for example
     `{"type":"resource_link","uri":"mock://linked","name":"linked",...}`.
-- A non-null `structuredContent` takes precedence over `content`: the output
-  is a single string `Wall time: ...\nOutput:\n<compact JSON>`; `structuredContent: null`
+- A non-null `structuredContent` takes precedence over `content` **unless**
+  the converted content contains an `encrypted_content` item: any encrypted
+  text forces the content-items array (even when `structuredContent` is
+  present). Otherwise `structuredContent` renders as a single string
+  `Wall time: ...\nOutput:\n<compact JSON>`; `structuredContent: null`
   is treated as absent.
 - `isError: true` results are still rendered from their content/structured
   content in history (the success flag is not serialized in the Responses
@@ -55,25 +75,49 @@ The mock server exposes deterministic content tools (`content_blocks`,
 - An advertised `outputSchema` is not compiled or enforced by official Codex:
   an invalid/uncompilable schema still returns the server's
   `content`/`structuredContent` unchanged.
-- Known MCP content blocks are normalized to the MCP typed-struct field order
-  (for example `resource_link`: `type,uri,name,title,description,mimeType,size,
-  annotations`; `annotations`: `audience,priority,lastModified`; embedded
-  `resource`: `uri,mimeType,text`). Arbitrary non-standard server JSON key
+- Official Codex deserializes MCP results through rmcp's typed content
+  structs. Unknown fields are dropped, known fields use the serde order
+  (`text`: `type,text,_meta,annotations`; image/audio:
+  `type,data,mimeType,_meta,annotations`; `resource_link`:
+  `type,uri,name,title,description,mimeType,size,icons,_meta,annotations`;
+  `resource`: `type,resource,_meta,annotations` with nested
+  `uri,mimeType,text|blob,_meta`; `annotations`: `audience,priority,lastModified`;
+  `icons`: `src,mimeType,sizes,theme`). Arbitrary non-standard server JSON key
   order is therefore canonicalized, not preserved. `structuredContent` object
   key order is preserved verbatim in both classic and Code Mode output.
+- Malformed typed blocks (unknown `type`, missing/non-string required fields,
+  invalid optional field types, or `mime_type` instead of required `mimeType`)
+  fail the whole MCP call instead of producing the fallback JSON conversion:
+  the model sees
+  ``tool call error: tool call failed for `<server>/<tool>`\n\nCaused by:\n    Unexpected response type``.
+  Missing or null `content` deserializes as `content: []`.
 
 ### Responses Lite / Code Mode (`gpt-6.3-astra`)
 
 - MCP nested tool results are JS objects serialized in the order
   `content`, optional `structuredContent` (including `null`), `isError`.
-  Content blocks are raw MCP blocks; Code Mode sees `isError` and typed
-  content/structured content without host attachment metadata.
+  Content blocks are the same typed, field-normalized MCP blocks (unknown
+  fields dropped, `_meta` preserved); Code Mode sees `isError` and typed
+  content/structured content without host attachment metadata. An MCP result
+  with `_meta.codex/encryptedContent: true` keeps that raw text block in Code
+  Mode; only classic/RLite `function_call_output` history converts it to an
+  `encrypted_content` item.
+- `sanitize_mcp_tool_result_for_model` runs before both history rendering and
+  the Code Mode result: content blocks of unsupported modalities are replaced
+  with `<image content omitted because you do not support image input>` /
+  `<audio content omitted because you do not support audio input>`. For
+  example `gpt-6.2-sol` (text/image) sees the audio text placeholder in its
+  Code Mode raw result, while `gpt-6.3-astra` (text/image/audio) keeps the
+  audio block.
 - `image(block)` emits an `input_image` item in the Code Mode
   `custom_tool_call_output` with the image data URL and **no** `detail` field
   (Responses Lite normalizes image detail away).
 - `audio(block)` emits an `input_audio` item with the audio data URL. The
   official runtime rejects clips shorter than 25 ms with a text notice
   (`Audio output omitted because the clip is shorter than 25 ms; use a longer clip.`).
+  This short-clip omission belongs to the Code Mode `audio()`/`content()`
+  output helper, not to MCP tool result history: a direct MCP call returning a
+  short valid WAV stays `input_audio` for audio-capable models.
 - `text(...)` after `JSON.stringify(result)` preserves resource links and
   embedded resources inline.
 
@@ -128,28 +172,40 @@ The mock server exposes deterministic content tools (`content_blocks`,
     image/audio `data:` URLs, and rich `isError` results), falling back to the
     host error path for redacted/credential-template error text and RPC
     errors;
-  - strip DSH's host-only image `attachment` field and canonicalize content
-    block key order (including nested `annotations` and `icons`) before
-    exposing results to classic history and Code Mode;
-  - render the `Wall time: ... Output:` header, text/image/audio/resource
-    blocks, prefer non-null `structuredContent`, and keep `isError` handling
-    and official RPC error text;
+  - validate and normalize raw content blocks like rmcp's typed structs:
+    missing/null `content` becomes `[]`, unknown fields (including DSH's
+    host-only image `attachment`) are dropped, fields are rebuilt in rmcp
+    order (`_meta` before `annotations`, icons before `_meta`), and malformed
+    blocks return the official `Unexpected response type` tool-call error;
+  - apply official `sanitize_mcp_tool_result_for_model` modality handling
+    before canonical Code Mode values and history rendering, using the
+    execution agent's model profile from `assets/model-profiles.json`;
+  - render the `Wall time: ... Output:` header with official
+    `from_mcp_content_block` conversion: text `_meta.codex/encryptedContent`
+    becomes `encrypted_content`, image/audio use data URLs, resource_link and
+    resource blocks become JSON text, encrypted content forces content items
+    even when `structuredContent` is present, and malformed blocks fall back
+    to JSON text (`"<content>"` on serialization failure);
   - override the three resource tools with Codex schemas, field ordering,
     cursor validation, single-server page/`nextCursor` pass-through, aggregate
     all-page traversal with `nextCursor` omission, and official error wording.
 - `src/responses-transport.js` converts MCP/Code Mode tool content blocks into
-  ordered Responses content items (`input_image` with classic
-  `detail: "original"` or RLite no detail, `input_audio` for audio-capable
-  models, and the official unsupported-audio placeholder otherwise). Model
-  audio capability comes from `assets/model-profiles.json` `inputModalities`
-  (extracted by `scripts/extract-gpt6-assets.py` from the pinned
-  `models.json`).
+  ordered Responses content items: `input_text`, `input_image` (classic
+  `detail: "original"` or RLite no detail), `input_audio` for audio-capable
+  models, `encrypted_content`, and the official unsupported-audio placeholder
+  otherwise. Tool audio is validated and canonicalized like
+  `prepare_response_items` (MIME aliases, canonical base64, unsupported
+  format/processing placeholders) without applying the Code Mode short-clip
+  omission. MCP image data URLs are checked for canonical base64 and
+  PNG/JPEG/GIF/WebP magic bytes; empty MIME is normalized to the detected
+  format and invalid payloads become the official processing placeholder.
 - `src/code-mode-child.js` + `src/tools.js` carry `image()` / `audio()` as
   typed media output chunks so Code Mode history preserves their position and
   type instead of flattening them to text.
 - `tests/mcp-runtime.test.js`, `tests/responses-transport.test.js`, and
   `tests/tools.test.js` cover block normalization, rendering, resource
-  pagination/aggregation, transport replay, and Code Mode media output;
+  pagination/aggregation, encrypted/audio/image edge conversion, transport
+  replay, and Code Mode media output;
   `tests/mcp-host-bridge.test.js` covers the scoped codec/listResources
   patches, Ajv compile fallback, redaction helper, and reload idempotence.
   `package.json` exposes all MCP differential scenarios as
@@ -204,6 +260,23 @@ The Round-4 residual scenarios add:
   The parity scenario canonicalizes official secret values to `[redacted]`
   and verifies the replica emits no raw or URL-encoded secret.
 
+The Round-6 content scenarios add:
+
+- **Encrypted content**: `_meta.codex/encryptedContent: true` text blocks
+  become `encrypted_content` items in classic and RLite direct history,
+  forcing the content-items array even with non-null `structuredContent`.
+  Flag values other than boolean `true` stay `input_text`; Code Mode raw
+  `CallToolResult` JSON keeps the original `_meta` text block and
+  `structuredContent`.
+- **Content edge conversion and validation**: extra fields are dropped,
+  rmcp field order including `_meta`/icons/annotations is restored,
+  resource_link/resource blocks render as normalized JSON text, malformed
+  blocks return the official `Unexpected response type` tool-call error,
+  missing/null `content` becomes `[]`, and image/audio history preparation
+  matches official placeholders and MIME normalization. `rlite-mcp-audio-unsupported`
+  runs the edge set on `gpt-6.2-sol` to verify unsupported-modality audio
+  sanitization reaches the Code Mode raw result as well as history.
+
 ## Residual edge cases
 
 - **Rotated/historical credential values**: redaction resolves current
@@ -228,6 +301,21 @@ The Round-4 residual scenarios add:
   MCP field order observed from official Codex; arbitrary non-standard field
   order chosen by a server is canonicalized rather than preserved (matching
   official typed-block normalization).
+- **Image preparation scope**: the replica validates canonical base64 data
+  URLs and detects PNG/JPEG/GIF/WebP magic bytes, normalizing an empty MIME
+  type and replacing unreadable payloads with the official processing
+  placeholder. It does not reproduce the official full image pipeline
+  (decoding, resize/re-encode, pixel/byte limits, `detail: "low"` rejection,
+  other image formats, or remote-URL handling for non-MCP images).
+- **Audio preparation scope**: the replica mirrors
+  `prepare_inline_audio`'s data-URL, canonical MIME, base64, empty/size, and
+  placeholder behavior, and does not apply the Code Mode 25 ms short-clip
+  omission to MCP tool results. Duration-derived audio token budgeting and
+  truncation of very large audio content are not reproduced.
+- **Code Mode raw wrapped values**: protocol translation applies before the
+  Code Mode result, including unsupported-modality sanitization; raw `_meta`
+  fields remain on content blocks, and the separate `content()` helper still
+  rejects encrypted text and omits <25 ms clips exactly as official.
 - **Host SDK resolution**: if the host's `@modelcontextprotocol/client`
   cannot be resolved from `process.argv[1]` or `DSH_INSTALL_DIR`, the bridge
   degrades to the original host validation behavior. The official parity

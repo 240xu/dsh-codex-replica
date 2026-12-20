@@ -2962,6 +2962,133 @@ test('RLite MCP content replay preserves image without detail and audio data URL
   ])
 })
 
+test('MCP encrypted text replay emits encrypted_content alongside header and other items', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  for (const [model, imageItem] of [
+    ['gpt-5.5', { type: 'input_image', image_url: `data:image/png;base64,${png}`, detail: 'original' }],
+    ['gpt-6.3-astra', { type: 'input_image', image_url: `data:image/png;base64,${png}` }],
+  ]) {
+    const body = buildResponsesRequest({
+      model,
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_mcp_enc', name: 'mcp__mock__encrypted_text', arguments: '{}' }],
+        },
+        {
+          role: 'tool',
+          source: { kind: 'tool', callId: 'call_mcp_enc' },
+          toolCallId: 'call_mcp_enc',
+          content: [
+            { type: 'text', text: 'Wall time: 0.0020 seconds\nOutput:' },
+            { type: 'text', text: 'PLAIN-FIRST' },
+            { type: 'encrypted_content', encrypted_content: 'ENC-ONE' },
+            { type: 'image', dataUrl: `data:image/png;base64,${png}` },
+            { type: 'text', text: 'PLAIN-LAST' },
+          ],
+        },
+      ],
+      tools: [],
+    }, { freeformApplyPatch: true })
+    const output = body.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_mcp_enc')
+    assert.deepEqual(output.output, [
+      { type: 'input_text', text: 'Wall time: 0.0020 seconds\nOutput:' },
+      { type: 'input_text', text: 'PLAIN-FIRST' },
+      { type: 'encrypted_content', encrypted_content: 'ENC-ONE' },
+      imageItem,
+      { type: 'input_text', text: 'PLAIN-LAST' },
+    ])
+  }
+})
+
+test('tool audio replay validates and canonicalizes audio URLs without short-clip omission', () => {
+  const data = Buffer.alloc(80)
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0)
+  header.writeUInt32LE(36 + data.length, 4)
+  header.write('WAVE', 8)
+  header.write('fmt ', 12)
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(1, 22)
+  header.writeUInt32LE(8000, 24)
+  header.writeUInt32LE(8000, 28)
+  header.writeUInt16LE(1, 32)
+  header.writeUInt8(8, 34)
+  header.writeUInt8(0, 35)
+  header.write('data', 36)
+  header.writeUInt32LE(data.length, 40)
+  const shortWav = Buffer.concat([header, data]).toString('base64')
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_mcp_audio', name: 'mcp__mock__audio_short', arguments: '{}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_mcp_audio' },
+        toolCallId: 'call_mcp_audio',
+        content: [
+          { type: 'text', text: 'Wall time: 0.0020 seconds\nOutput:' },
+          { type: 'audio', audioUrl: `data:audio/x-wav;base64,${shortWav}` },
+          { type: 'audio', audioUrl: 'data:audio/wav;base64,not-base64!!!' },
+          { type: 'audio', audioUrl: 'data:audio/aac;base64,AAAA' },
+          { type: 'audio', audioUrl: 'not-a-data-url' },
+        ],
+      },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true })
+  const output = body.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_mcp_audio')
+  assert.deepEqual(output.output, [
+    { type: 'input_text', text: 'Wall time: 0.0020 seconds\nOutput:' },
+    { type: 'input_audio', audio_url: `data:audio/wav;base64,${shortWav}` },
+    { type: 'input_text', text: 'audio content omitted because it could not be processed' },
+    { type: 'input_text', text: 'audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg' },
+    { type: 'input_text', text: 'audio content omitted because it could not be processed' },
+  ])
+})
+
+test('tool image replay validates payloads and normalizes empty MIME to the detected format', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_mcp_image', name: 'mcp__mock__image_payload_edges', arguments: '{}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_mcp_image' },
+        toolCallId: 'call_mcp_image',
+        content: [
+          { type: 'text', text: 'Wall time: 0.0020 seconds\nOutput:' },
+          { type: 'image', dataUrl: `data:;base64,${png}` },
+          { type: 'image', dataUrl: 'data:image/png;base64,not-base64!!!' },
+          { type: 'image', dataUrl: 'data:image/png;base64,AQID' },
+        ],
+      },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true })
+  const output = body.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_mcp_image')
+  assert.deepEqual(output.output, [
+    { type: 'input_text', text: 'Wall time: 0.0020 seconds\nOutput:' },
+    { type: 'input_image', image_url: `data:image/png;base64,${png}`, detail: 'original' },
+    { type: 'input_text', text: 'image content omitted because it could not be processed' },
+    { type: 'input_text', text: 'image content omitted because it could not be processed' },
+  ])
+})
+
 test('MCP structuredContent output stays a single header-prefixed text item', () => {
   const body = buildResponsesRequest({
     model: 'gpt-5.5',

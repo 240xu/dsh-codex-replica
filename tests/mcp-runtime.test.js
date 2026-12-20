@@ -127,12 +127,217 @@ test('wrapped MCP render serializes malformed media blocks as JSON text', async 
     isError: false,
   }))
   const wrapped = wrapMcpToolDefinition(definition)
-  const value = await wrapped.execute({}, {})
-  const blocks = wrapped.output.render({}, value)
+  const blocks = wrapped.output.render({}, {
+    content: [
+      { type: 'image', mimeType: 'image/png' },
+      { type: 'audio', mimeType: 'audio/wav' },
+    ],
+    isError: false,
+  })
   assert.deepEqual(blocks.slice(1), [
     { type: 'text', text: JSON.stringify({ type: 'image', mimeType: 'image/png' }) },
     { type: 'text', text: JSON.stringify({ type: 'audio', mimeType: 'audio/wav' }) },
   ])
+})
+
+test('wrapped MCP render follows from_mcp_content_block media aliases and defaults', async () => {
+  const definition = deferredTool(async () => ({ content: [], isError: false }))
+  const wrapped = wrapMcpToolDefinition(definition)
+  const blocks = wrapped.output.render({}, {
+    content: [
+      { type: 'image', data: TINY_PNG },
+      { type: 'image', data: TINY_PNG, mime_type: 'image/png' },
+      { type: 'audio', data: TINY_WAV, mimeType: 'audio/wav' },
+    ],
+    isError: false,
+  })
+  assert.deepEqual(blocks.slice(1), [
+    { type: 'image', dataUrl: `data:application/octet-stream;base64,${TINY_PNG}` },
+    { type: 'image', dataUrl: `data:image/png;base64,${TINY_PNG}` },
+    { type: 'audio', audioUrl: `data:audio/wav;base64,${TINY_WAV}` },
+  ])
+})
+
+test('wrapped MCP values normalize typed content blocks, drop unknown fields, and keep rmcp field order', async () => {
+  const definition = deferredTool(async () => ({
+    content: [
+      {
+        type: 'text',
+        text: 'TEXT',
+        extra: 'DROP',
+        annotations: { priority: 0.5, audience: ['user'], extraAnn: 'DROP' },
+        _meta: { keep: 1 },
+      },
+      {
+        type: 'image',
+        data: TINY_PNG,
+        mimeType: 'image/png',
+        extra: 'DROP',
+        attachment: { attachmentId: 'sha256:host' },
+        annotations: { priority: 0.5, audience: ['user'] },
+        _meta: { keep: 2 },
+      },
+      {
+        type: 'resource_link',
+        uri: 'mock://linked',
+        name: 'linked',
+        title: 'T',
+        description: 'D',
+        mimeType: 'text/plain',
+        size: 42,
+        extra: 'DROP',
+        annotations: { priority: 0.5, audience: ['user'] },
+        icons: [{ sizes: ['48x48'], src: 'mock://icon', mimeType: 'image/png', theme: 'light', extra: 'DROP' }],
+        _meta: { keep: 3 },
+      },
+      {
+        type: 'resource',
+        resource: {
+          uri: 'mock://embedded',
+          mimeType: 'text/plain',
+          text: 'X',
+          _meta: { keep: 4 },
+          extra: 'DROP',
+        },
+        annotations: { priority: 0.5, audience: ['user'] },
+        _meta: { keep: 5 },
+        extra: 'DROP',
+      },
+    ],
+    isError: false,
+  }))
+  const wrapped = wrapMcpToolDefinition(definition)
+  const value = await wrapped.execute({}, {})
+  assert.deepEqual(value.content.map((block) => JSON.stringify(block)), [
+    '{"type":"text","text":"TEXT","_meta":{"keep":1},"annotations":{"audience":["user"],"priority":0.5}}',
+    `{"type":"image","data":"${TINY_PNG}","mimeType":"image/png","_meta":{"keep":2},"annotations":{"audience":["user"],"priority":0.5}}`,
+    '{"type":"resource_link","uri":"mock://linked","name":"linked","title":"T","description":"D","mimeType":"text/plain","size":42,"icons":[{"src":"mock://icon","mimeType":"image/png","sizes":["48x48"],"theme":"light"}],"_meta":{"keep":3},"annotations":{"audience":["user"],"priority":0.5}}',
+    '{"type":"resource","resource":{"uri":"mock://embedded","mimeType":"text/plain","text":"X","_meta":{"keep":4}},"_meta":{"keep":5},"annotations":{"audience":["user"],"priority":0.5}}',
+  ])
+})
+
+test('wrapped MCP render emits encrypted_content items and prefers them over structuredContent', async () => {
+  const definition = deferredTool(async () => ({
+    content: [
+      { type: 'text', text: 'PLAIN-FIRST' },
+      { type: 'text', text: 'ENC-ONE', _meta: { 'codex/encryptedContent': true } },
+      { type: 'text', text: 'FLAG-FALSE', _meta: { 'codex/encryptedContent': false } },
+      { type: 'text', text: 'FLAG-STRING', _meta: { 'codex/encryptedContent': 'true' } },
+      { type: 'image', data: TINY_PNG, mimeType: 'image/png' },
+      { type: 'resource_link', uri: 'mock://linked', name: 'linked' },
+    ],
+    structuredContent: { ignored: true },
+    isError: false,
+  }))
+  const wrapped = wrapMcpToolDefinition(definition)
+  const value = await wrapped.execute({}, {})
+  assert.deepEqual(value.structuredContent, { ignored: true })
+  const blocks = wrapped.output.render({}, value)
+  assert.match(blocks[0].text, /^Wall time: [0-9.]+ seconds\nOutput:$/)
+  assert.deepEqual(blocks.slice(1), [
+    { type: 'text', text: 'PLAIN-FIRST' },
+    { type: 'encrypted_content', encrypted_content: 'ENC-ONE' },
+    { type: 'text', text: 'FLAG-FALSE' },
+    { type: 'text', text: 'FLAG-STRING' },
+    { type: 'image', dataUrl: `data:image/png;base64,${TINY_PNG}` },
+    { type: 'text', text: JSON.stringify({ type: 'resource_link', uri: 'mock://linked', name: 'linked' }) },
+  ])
+})
+
+test('wrapped MCP execute rejects malformed typed content blocks with official tool-call error', async () => {
+  const invalidContents = [
+    [{ type: 'text' }],
+    [{ type: 'text', text: 123 }],
+    [{ type: 'mystery', foo: 1 }],
+    [{ type: 'image', data: TINY_PNG }],
+    [{ type: 'image', data: TINY_PNG, mime_type: 'image/png' }],
+    [{ type: 'audio', data: TINY_WAV }],
+    [{ type: 'resource_link', uri: 'mock://missing-name' }],
+    [{ type: 'resource', resource: { uri: 'mock://missing-content' } }],
+  ]
+  for (const content of invalidContents) {
+    const wrapped = wrapMcpToolDefinition(deferredTool(async () => ({ content, isError: false })))
+    const value = await wrapped.execute({}, {})
+    assert.deepEqual(value, {
+      content: [{
+        type: 'text',
+        text: 'tool call error: tool call failed for `mock/content_blocks`\n\nCaused by:\n    Unexpected response type',
+      }],
+      isError: true,
+    })
+    const blocks = wrapped.output.render({}, value)
+    assert.match(blocks[0].text, /^Wall time: [0-9.]+ seconds\nOutput:$/)
+    assert.deepEqual(blocks.slice(1), value.content)
+  }
+})
+
+test('wrapped MCP execute sanitizes unsupported audio for classic models but keeps it for audio models', async () => {
+  const definition = deferredTool(async () => ({
+    content: [
+      { type: 'text', text: 'TEXT' },
+      { type: 'audio', data: TINY_WAV, mimeType: 'audio/wav' },
+      { type: 'image', data: TINY_PNG, mimeType: 'image/png' },
+    ],
+    isError: false,
+  }))
+  const wrapped = wrapMcpToolDefinition(definition)
+  const classic = await wrapped.execute({}, { agent: { session: { header: { config: { model: 'gpt-5.5' } } } } })
+  assert.deepEqual(classic.content, [
+    { type: 'text', text: 'TEXT' },
+    { type: 'text', text: '<audio content omitted because you do not support audio input>' },
+    { type: 'image', data: TINY_PNG, mimeType: 'image/png' },
+  ])
+  const astra = await wrapped.execute({}, { agent: { session: { header: { config: { model: 'gpt-6.3-astra' } } } } })
+  assert.deepEqual(astra.content, [
+    { type: 'text', text: 'TEXT' },
+    { type: 'audio', data: TINY_WAV, mimeType: 'audio/wav' },
+    { type: 'image', data: TINY_PNG, mimeType: 'image/png' },
+  ])
+  const unknown = await wrapped.execute({}, { agent: { session: { header: { config: { model: 'deepseek-v4.1-flash' } } } } })
+  assert.deepEqual(unknown.content, [
+    { type: 'text', text: 'TEXT' },
+    { type: 'text', text: '<audio content omitted because you do not support audio input>' },
+    { type: 'image', data: TINY_PNG, mimeType: 'image/png' },
+  ])
+})
+
+test('wrapped MCP treats missing content as empty and validates optional typed fields', async () => {
+  for (const result of [{ isError: false }, { content: null, isError: false }]) {
+    const wrapped = wrapMcpToolDefinition(deferredTool(async () => result))
+    assert.deepEqual(await wrapped.execute({}, {}), { content: [], isError: false })
+  }
+  const valid = await wrapMcpToolDefinition(deferredTool(async () => ({
+    content: [
+      { type: 'text', text: 'A', annotations: { audience: ['user'], extra: 1 }, _meta: null },
+      { type: 'resource_link', uri: 'mock://x', name: 'x', size: 42, icons: [{ src: 'mock://i' }] },
+      { type: 'resource', resource: { uri: 'mock://x', text: 'X' } },
+      { type: 'resource', resource: { uri: 'mock://x', mimeType: 'text/plain', text: 'T', blob: 'WA==' } },
+    ],
+    isError: false,
+  }))).execute({}, {})
+  assert.deepEqual(valid.content, [
+    { type: 'text', text: 'A', annotations: { audience: ['user'] } },
+    { type: 'resource_link', uri: 'mock://x', name: 'x', size: 42, icons: [{ src: 'mock://i' }] },
+    { type: 'resource', resource: { uri: 'mock://x', text: 'X' } },
+    { type: 'resource', resource: { uri: 'mock://x', mimeType: 'text/plain', text: 'T' } },
+  ])
+  for (const content of [
+    [{ type: 'text', text: 'A', annotations: { priority: 'high' } }],
+    [{ type: 'text', text: 'A', annotations: { audience: ['system'] } }],
+    [{ type: 'text', text: 'A', _meta: 'x' }],
+    [{ type: 'resource_link', uri: 'mock://x', name: 'x', icons: [{ src: 123 }] }],
+    [{ type: 'resource_link', uri: 'mock://x', name: 'x', size: 42.5 }],
+    [{ type: 'resource_link', uri: 'mock://x', name: 'x', size: -1 }],
+  ]) {
+    const wrapped = wrapMcpToolDefinition(deferredTool(async () => ({ content, isError: false })))
+    assert.deepEqual(await wrapped.execute({}, {}), {
+      content: [{
+        type: 'text',
+        text: 'tool call error: tool call failed for `mock/content_blocks`\n\nCaused by:\n    Unexpected response type',
+      }],
+      isError: true,
+    })
+  }
 })
 
 function resourceService(servers) {

@@ -835,6 +835,124 @@ function rliteMcpRedactionScenario() {
   return mcpRedactionScenario('gpt-6.3-astra')
 }
 
+const MCP_CONTENT_EDGE_TOOLS = [
+  'content_extra_fields',
+  'invalid_content_blocks',
+  'image_no_mime',
+  'image_mime_alias',
+  'image_payload_edges',
+  'audio_no_mime',
+  'audio_short',
+  'audio_only',
+  'audio_bad_base64',
+  'audio_unsupported_mime',
+  'resource_link_invalid',
+  'resource_invalid',
+]
+
+function mcpEncryptedContentScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.prompt = 'Exercise encrypted MCP content blocks and report the results.'
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      'text("encrypted_text=" + JSON.stringify(await tools.mcp__mock__encrypted_text({})))',
+      'text("encrypted_structured=" + JSON.stringify(await tools.mcp__mock__encrypted_structured({})))',
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_mcp_encrypted', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_encrypted', name: 'exec', input: source }] },
+        { output: [{ id: 'fc_rlite_encrypted_text', type: 'function_call', status: 'completed', call_id: 'call_rlite_encrypted_text', namespace: 'mcp__mock', name: 'encrypted_text', arguments: '{}' }] },
+        { output: [{ id: 'fc_rlite_encrypted_structured', type: 'function_call', status: 'completed', call_id: 'call_rlite_encrypted_structured', namespace: 'mcp__mock', name: 'encrypted_structured', arguments: '{}' }] },
+        okResponse('MCP-RLITE-ENCRYPTED-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const call = (id, callId, name) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, namespace: 'mcp__mock', name, arguments: '{}',
+  })
+  scenario.fixture = {
+    maxRequests: 8,
+    responses: [
+      { output: [call('fc_encrypted_text', 'call_encrypted_text', 'encrypted_text')] },
+      { output: [call('fc_encrypted_structured', 'call_encrypted_structured', 'encrypted_structured')] },
+      okResponse('MCP-ENCRYPTED-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpEncryptedContentScenario() {
+  return mcpEncryptedContentScenario('gpt-5.5')
+}
+
+function rliteMcpEncryptedContentScenario() {
+  return mcpEncryptedContentScenario('gpt-6.3-astra')
+}
+
+function mcpContentEdgesScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.prompt = 'Exercise MCP content edge cases and audio behavior.'
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      ...MCP_CONTENT_EDGE_TOOLS.map((name) => `text(${JSON.stringify(`${name}=`)} + JSON.stringify(await tools.mcp__mock__${name}({})))`),
+      '',
+    ].join('\n')
+    const directTools = [
+      'content_extra_fields',
+      'image_payload_edges',
+      'audio_short',
+      'audio_only',
+      'audio_bad_base64',
+      'audio_unsupported_mime',
+    ]
+    scenario.fixture = {
+      maxRequests: 12,
+      responses: [
+        { output: [{ id: 'ctc_mcp_content_edges', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_content_edges', name: 'exec', input: source }] },
+        ...directTools.map((name) => ({
+          output: [{
+            id: `fc_direct_${name}`,
+            type: 'function_call',
+            status: 'completed',
+            call_id: `call_rlite_direct_${name}`,
+            namespace: 'mcp__mock',
+            name,
+            arguments: '{}',
+          }],
+        })),
+        okResponse('MCP-RLITE-CONTENT-EDGES-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const call = (id, callId, name) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, namespace: 'mcp__mock', name, arguments: '{}',
+  })
+  scenario.fixture = {
+    maxRequests: 16,
+    responses: [
+      ...MCP_CONTENT_EDGE_TOOLS.map((name) => ({ output: [call(`fc_ce_${name}`, `call_ce_${name}`, name)] })),
+      okResponse('MCP-CONTENT-EDGES-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpContentEdgesScenario() {
+  return mcpContentEdgesScenario('gpt-5.5')
+}
+
+function rliteMcpContentEdgesScenario() {
+  return mcpContentEdgesScenario('gpt-6.3-astra')
+}
+
+function rliteMcpAudioUnsupportedScenario() {
+  return mcpContentEdgesScenario('gpt-6.2-sol')
+}
+
 function resourcePaginationScenario(model) {
   const scenario = mcpFlowBase(model)
   scenario.mcpServers = [{ name: 'mock', command: process.execPath, args: [mockMcpParityServer, '--paginate'] }]
@@ -1265,6 +1383,16 @@ const scenarios = args.scenario === 'mcp-baseline'
                                     ? [classicMcpRedactionScenario()]
                                     : args.scenario === 'rlite-mcp-redaction'
                                       ? [rliteMcpRedactionScenario()]
+                                      : args.scenario === 'classic-mcp-encrypted-content'
+                                        ? [classicMcpEncryptedContentScenario()]
+                                        : args.scenario === 'rlite-mcp-encrypted-content'
+                                          ? [rliteMcpEncryptedContentScenario()]
+                                          : args.scenario === 'classic-mcp-content-edges'
+                                            ? [classicMcpContentEdgesScenario()]
+                                            : args.scenario === 'rlite-mcp-content-edges'
+                                              ? [rliteMcpContentEdgesScenario()]
+                                              : args.scenario === 'rlite-mcp-audio-unsupported'
+                                                ? [rliteMcpAudioUnsupportedScenario()]
             : args.scenario === 'classic-mcp-no-instructions'
               ? [classicMcpNoInstructionsScenario()]
               : args.scenario === 'rlite-mcp-no-instructions'
