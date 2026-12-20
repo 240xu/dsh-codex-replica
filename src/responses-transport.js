@@ -1216,20 +1216,25 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     let spawnItem
     if (forkSnapshot.toolItem !== undefined && forkSnapshot.toolItem !== null) {
-      spawnItem = JSON.parse(JSON.stringify(forkSnapshot.toolItem))
-      spawnItem.type = 'function_call'
-      spawnItem.status = 'completed'
-      if (spawnItem.namespace === undefined) spawnItem.namespace = 'collaboration'
-      if (spawnItem.name === undefined) spawnItem.name = 'spawn_agent'
+      const raw = forkSnapshot.toolItem
+      spawnItem = {
+        type: 'function_call',
+        status: 'completed',
+        id: typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : stableId('fc', `fork:${forkSnapshot.callId ?? ''}`),
+        name: typeof raw.name === 'string' && raw.name.length > 0 ? raw.name : 'spawn_agent',
+        namespace: typeof raw.namespace === 'string' && raw.namespace.length > 0 ? raw.namespace : 'collaboration',
+        arguments: typeof raw.arguments === 'string' ? raw.arguments : JSON.stringify(raw.arguments ?? {}),
+        call_id: typeof raw.call_id === 'string' ? raw.call_id : (forkSnapshot.callId ?? ''),
+      }
     } else {
       spawnItem = {
         type: 'function_call',
+        status: 'completed',
         id: stableId('fc', `fork:${forkSnapshot.callId ?? ''}`),
-        call_id: forkSnapshot.callId ?? '',
         name: 'spawn_agent',
         namespace: 'collaboration',
         arguments: JSON.stringify({ task_name: forkSnapshot.taskName, message: forkSnapshot.message }),
-        status: 'completed',
+        call_id: forkSnapshot.callId ?? '',
       }
     }
     input.push(spawnItem)
