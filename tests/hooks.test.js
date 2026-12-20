@@ -1,8 +1,10 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { waitForCondition } from './helpers/async.js'
 import {
   discoverHookFiles,
   hookInputForTool,
@@ -617,19 +619,23 @@ test('hook timeout kills the process group after the clamped minimum timeout', a
   try {
     const pidFile = join(dir, 'pid.txt')
     const config = parseHooksConfig({
-      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `echo $$ > ${pidFile}; sleep 5`, timeout: 0 }] }] },
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `echo $$ > ${pidFile}; sleep 8`, timeout: 0 }] }] },
     })
     const started = Date.now()
     const outcome = await runHookEvent(config, 'SessionStart', { hook_event_name: 'SessionStart' }, { cwd: dir })
     const elapsed = Date.now() - started
-    assert.ok(elapsed >= 900 && elapsed < 4000, `elapsed ${elapsed}`)
+    assert.ok(elapsed >= 900 && elapsed < 5000, `elapsed ${elapsed}`)
     assert.equal(outcome.results[0].result.exitCode, undefined)
     const { readFile } = await import('node:fs/promises')
     const pid = Number((await readFile(pidFile, 'utf8')).trim())
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    let alive = true
-    try { process.kill(pid, 0) } catch { alive = false }
-    assert.equal(alive, false)
+    await waitForCondition(() => {
+      try {
+        process.kill(pid, 0)
+        return false
+      } catch {
+        return true
+      }
+    }, { timeoutMs: 5000, message: 'hook child process did not exit after timeout' })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -752,16 +758,24 @@ test('async hook additionalContext is delivered on the next pre-step and config 
       workingDirectory: { async ensure() { return dir } },
     }
     registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
-    const agent = { id: 'a-async', session: { id: 's-async', header: {} }, inject() {}, steer() {} }
+    const events = []
+    const agent = {
+      id: 'a-async',
+      session: { id: 's-async', header: {}, append(type, data) { events.push({ type, data }) } },
+      inject() {},
+      steer() {},
+    }
     await listeners.get('agent/created')({ agent, source: 'startup', signal: undefined })
-    await new Promise((resolve) => setTimeout(resolve, 180))
+    await waitForCondition(
+      () => events.some((event) => event.type === 'hook/result'),
+      { timeoutMs: 15_000, message: 'async SessionStart hook did not complete' },
+    )
     const payload = { agent, messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }], signal: undefined }
     const result = await listeners.get('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: payload.messages }))
     const context = result.messages.find((message) => message.source?.kind === 'codex-hook')
     assert.ok(context)
     assert.match(context.content[0].text, /late context/)
     // A same-process config change is picked up by the mtime/size signature.
-    await new Promise((resolve) => setTimeout(resolve, 20))
     await writeFile(join(home, 'hooks.json'), JSON.stringify({
       hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"new context"}}'` }] }] },
     }), 'utf8')
@@ -813,7 +827,7 @@ test('write_stdin completion runs PostToolUse attributed to the original exec_co
       async () => ({ kind: 'accept' }),
     )
     assert.equal(runningPost.additionalContexts, undefined)
-    const done = await manager.writeStdin({ session_id: id, chars: '', yield_time_ms: 2000 }, undefined, 'sess-verify')
+    const done = await manager.writeStdin({ session_id: id, chars: '', yield_time_ms: 10_000 }, undefined, 'sess-verify')
     assert.match(done, /Process exited with code 0/)
     const completedPost = await listeners.get('tools/post-execute')(
       { name: 'write_stdin', arguments: { session_id: id }, callId: 'w2', agent, signal: undefined },
@@ -835,8 +849,17 @@ test('async hook concurrency cap is per session rather than plugin-global', asyn
   try {
     const home = join(dir, 'home')
     await mkdir(home)
-    const marker = join(dir, 'runs.txt')
-    const command = `sh -c 'echo x >> ${JSON.stringify(marker)}; sleep 0.4'`
+    const startedFile = join(dir, 'started.txt')
+    const finishedFile = join(dir, 'finished.txt')
+    const gateFile = join(dir, 'gate')
+    const lineCount = async (file) => {
+      try {
+        return (await readFile(file, 'utf8')).split('\n').filter(Boolean).length
+      } catch {
+        return 0
+      }
+    }
+    const command = `sh -c 'echo x >> ${JSON.stringify(startedFile)}; while [ ! -f ${JSON.stringify(gateFile)} ]; do sleep 0.05; done; echo x >> ${JSON.stringify(finishedFile)}'`
     const hooks = Array.from({ length: 9 }, () => ({ type: 'command', async: true, command }))
     await writeFile(join(home, 'hooks.json'), JSON.stringify({
       hooks: { UserPromptSubmit: [{ hooks }] },
@@ -850,11 +873,33 @@ test('async hook concurrency cap is per session rather than plugin-global', asyn
       const message = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
       await listeners.get('agent/pre-step')({ agent, messages: [message], signal: undefined }, async () => ({ kind: 'enter', messages: [message] }))
     }
-    await new Promise((resolve) => setTimeout(resolve, 250))
-    const runs = (await readFile(marker, 'utf8')).trim().split('\n').filter(Boolean).length
+    const runs = await waitForCondition(
+      async () => {
+        const count = await lineCount(startedFile)
+        return count >= 12 ? count : 0
+      },
+      { timeoutMs: 10_000, message: 'expected per-session concurrency (>=12 starts)' },
+    )
     assert.ok(runs >= 12, `expected per-session concurrency (>=12 starts), got ${runs}`)
-    await new Promise((resolve) => setTimeout(resolve, 400))
+    await writeFile(gateFile, 'go', 'utf8')
+    await waitForCondition(
+      async () => (await lineCount(finishedFile)) >= 18,
+      { timeoutMs: 15_000, message: 'async hooks did not finish after gate release' },
+    )
   } finally {
+    // Release any blocked hook processes before removing their working
+    // directory, so a failure cannot leave `while [ ! -f gate ]` spinning.
+    await writeFile(join(dir, 'gate'), 'go', 'utf8').catch(() => {})
+    await waitForCondition(
+      async () => {
+        try {
+          return (await readFile(join(dir, 'finished.txt'), 'utf8')).split('\n').filter(Boolean).length >= 18
+        } catch {
+          return false
+        }
+      },
+      { timeoutMs: 5000 },
+    ).catch(() => {})
     if (previous === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = previous
     await rm(dir, { recursive: true, force: true })

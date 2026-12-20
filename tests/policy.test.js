@@ -1,3 +1,4 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
@@ -21,7 +22,9 @@ test('permissionTextFor renders Codex sandbox and approval templates per mode', 
   assert.match(workspace, /`sandbox_mode` is `workspace-write`/)
   assert.match(workspace, /Network access is restricted\.\n# Escalation Requests/)
   const workspaceWithRoots = permissionTextFor({ mode: 'workspace-write', approval: 'ask', workspaceRoot: '/work' })
-  const roots = [...new Set([tmpdir(), '/work'])].sort()
+  // permissionTextFor always advertises /tmp plus the platform tmpdir and
+  // workspace roots. Keep the expectation independent of TMPDIR placement.
+  const roots = [...new Set(['/tmp', tmpdir(), '/work'])].sort()
   assert.ok(workspaceWithRoots.endsWith(`\n The writable roots are ${roots.map((root) => `\`${root}\``).join(', ')}.`))
   const readOnly = permissionTextFor({ mode: 'read-only', approval: 'never' })
   assert.match(readOnly, /`sandbox_mode` is `read-only`/)

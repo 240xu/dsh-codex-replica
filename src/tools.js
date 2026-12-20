@@ -148,7 +148,11 @@ function codeModeOutput() {
       const header = text.slice(0, index + marker.length)
       const body = text.slice(index + marker.length)
       const blocks = [{ type: 'text', text: header }]
-      if (body.length > 0) blocks.push({ type: 'text', text: body })
+      if (body.length > 0) {
+        for (const chunk of body.split('\u0000')) {
+          if (chunk.length > 0) blocks.push({ type: 'text', text: chunk })
+        }
+      }
       return blocks
     },
   }
@@ -443,10 +447,15 @@ function truncateCodeModeOutput(body, maxOutputTokens) {
 }
 
 function formatCodeModeResult({ ok = true, error, output, wallTimeMs, maxOutputTokens, status: explicitStatus }) {
-  const body = truncateCodeModeOutput(output, maxOutputTokens)
+  const chunks = Array.isArray(output)
+    ? output.filter((chunk) => typeof chunk === 'string' && chunk.length > 0)
+    : (typeof output === 'string' && output.length > 0 ? [output] : [])
+  const joined = chunks.join('\n')
+  const body = truncateCodeModeOutput(joined, maxOutputTokens)
+  const bodyBlocks = body === joined && chunks.length > 0 ? chunks.join('\u0000') : body
   const wallTime = (Math.round((Math.max(0, wallTimeMs) / 1000) * 10) / 10).toFixed(1)
   const status = explicitStatus ?? (ok ? 'Script completed' : 'Script failed')
-  let text = `${status}\nWall time ${wallTime} seconds\nOutput:\n${body}`
+  let text = `${status}\nWall time ${wallTime} seconds\nOutput:\n${bodyBlocks}`
   if (explicitStatus === undefined && !ok && error !== undefined) {
     const errorText = truncateCodeModeOutput(String(error), maxOutputTokens)
     text += `${body.length > 0 ? '\n' : ''}Script error:\n${errorText}`
@@ -1070,18 +1079,50 @@ export function registerTools(ctx, config = {}) {
       return { input }
     }
     const nestedBlockedTools = new Set([
+      'exec', 'wait',
       'spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent',
       'send_message', 'followup_task', 'interrupt_agent', 'list_agents',
+      'list_agent_models', 'sleep', 'tool_search', 'web_search',
+      'request_user_input_async', 'send_message_to_user_async',
     ])
+    const nestedToolNameMap = new Map([
+      ['create_goal', 'goals__create_goal'],
+      ['get_goal', 'goals__get_goal'],
+      ['update_goal', 'goals__update_goal'],
+      ['request_user_input', 'message_user__request_user_input'],
+    ])
+    const nestedToolDshName = new Map([...nestedToolNameMap].map(([dshName, codeModeName]) => [codeModeName, dshName]))
+    const nestedMcpResourceTools = [
+      { name: 'list_mcp_resources', description: 'List MCP resources from connected servers.' },
+      { name: 'list_mcp_resource_templates', description: 'List MCP resource templates from connected servers.' },
+      { name: 'read_mcp_resource', description: 'Read one MCP resource from a connected server.' },
+    ]
+    const nestedRegisteredNames = (exec) => {
+      try {
+        const found = exec?.agent !== undefined ? ctx.tools.getAll?.(exec.agent) : ctx.tools.getAll?.()
+        if (Array.isArray(found)) return new Set(found.map((tool) => tool?.name).filter((name) => typeof name === 'string'))
+      } catch {
+        // Fall through to the unscoped listing.
+      }
+      try {
+        const all = ctx.tools.getAll?.()
+        if (Array.isArray(all)) return new Set(all.map((tool) => tool?.name).filter((name) => typeof name === 'string'))
+      } catch {
+        // Unknown registry.
+      }
+      return undefined
+    }
     const collectNestedTools = (exec) => {
       const seen = new Set()
       const list = []
       const add = (name, description) => {
-        if (typeof name !== 'string' || name.length === 0 || seen.has(name)) return
-        if (name === 'exec' || name === 'wait') return
+        if (typeof name !== 'string' || name.length === 0) return
         if (nestedBlockedTools.has(name)) return
-        seen.add(name)
-        list.push({ name, description: String(description ?? '') })
+        if (config.includeDshSkills === false && (name === 'skills__list' || name === 'skills__read')) return
+        const exposedName = nestedToolNameMap.get(name) ?? name
+        if (seen.has(exposedName)) return
+        seen.add(exposedName)
+        list.push({ name: exposedName, description: String(description ?? '') })
       }
       let tools = []
       let listed = false
@@ -1116,7 +1157,13 @@ export function registerTools(ctx, config = {}) {
         add('view_image', 'View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.')
       }
       add('clock__curr_time', 'Return the current time in UTC.')
-      list.sort((left, right) => left.name.localeCompare(right.name))
+      // Official Codex always registers the built-in MCP resource tools even
+      // when no MCP servers are configured; their list calls return empty
+      // collections and are visible inside Code Mode.
+      for (const fallback of nestedMcpResourceTools) {
+        if (!seen.has(fallback.name)) add(fallback.name, fallback.description)
+      }
+      list.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
       return list
     }
     const nestedImageValue = async (exec, args, result, signal) => {
@@ -1143,6 +1190,20 @@ export function registerTools(ctx, config = {}) {
       if (name === 'clock__curr_time') {
         return { current_time: `${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC` }
       }
+      const dshName = nestedToolDshName.get(name) ?? name
+      const registeredNames = nestedRegisteredNames(exec)
+      if (nestedMcpResourceTools.some((tool) => tool.name === dshName)
+        && registeredNames !== undefined && !registeredNames.has(dshName)) {
+        if (dshName === 'list_mcp_resources') return '{"resources":[]}'
+        if (dshName === 'list_mcp_resource_templates') return '{"resourceTemplates":[]}'
+        const missing = []
+        if (typeof args?.server !== 'string' || args.server.length === 0) missing.push('server')
+        if (typeof args?.uri !== 'string' || args.uri.length === 0) missing.push('uri')
+        if (missing.length > 0) {
+          throw new Error(`failed to parse function arguments: missing field \`${missing[0]}\``)
+        }
+        throw new Error('MCP resource not found')
+      }
       const cwd = await resolveCwd(ctx, exec)
       const sessionKey = sessionKeyOf(exec)
       if (typeof ctx.tools?.execute === 'function') {
@@ -1150,7 +1211,7 @@ export function registerTools(ctx, config = {}) {
           calls: [{
             type: 'tool-call',
             id: callId,
-            name,
+            name: dshName,
             arguments: JSON.stringify(args ?? {}),
           }],
           signal,
@@ -1159,20 +1220,20 @@ export function registerTools(ctx, config = {}) {
         const result = batch?.results?.[0]?.result
         if (result === undefined) throw new Error(`${name} did not return a result`)
         if (result.isError === true) {
-          const message = contentText(result.content) || result.error?.message || `${name} failed`
+          const message = contentText(result.content) || result.error?.message || `${dshName} failed`
           throw new Error(message)
         }
         let value = result.value
         if (value === undefined) value = contentText(result.content)
-        if (name === 'exec_command' || name === 'write_stdin') {
+        if (dshName === 'exec_command' || dshName === 'write_stdin') {
           if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value
           return parseExecResult(typeof value === 'string' ? value : contentText(result.content))
         }
-        if (name === 'view_image') return await nestedImageValue(exec, args, result, signal)
+        if (dshName === 'view_image') return await nestedImageValue(exec, args, result, signal)
         return value
       }
       // Explicit legacy fallback for compositions/tests without ctx.tools.execute.
-      if (name === 'exec_command') {
+      if (dshName === 'exec_command') {
         const inputArgs = args ?? {}
         const workdir = inputArgs.workdir ? resolve(cwd, inputArgs.workdir) : cwd
         let policy = resolveToolPolicy(ctx, exec, cwd)
@@ -1190,21 +1251,21 @@ export function registerTools(ctx, config = {}) {
         })
         return parseExecResult(text)
       }
-      if (name === 'write_stdin') {
+      if (dshName === 'write_stdin') {
         const text = await execSessions.writeStdin(args ?? {}, signal, sessionKey)
         return parseExecResult(text)
       }
-      if (name === 'apply_patch') {
+      if (dshName === 'apply_patch') {
         const policy = resolveToolPolicy(ctx, exec, cwd)
         const started = Date.now()
         const content = await applyCodexPatch(String(args?.input ?? ''), cwd, { policy })
         return formatApplyPatchExecOutput(content, Date.now() - started)
       }
-      if (name === 'view_image') {
+      if (dshName === 'view_image') {
         const loaded = await readViewImageFile(ctx, exec, String(args?.path ?? ''), cwd, { saveAttachment: false })
         return { image_url: `data:${loaded.mediaType};base64,${loaded.data.toString('base64')}` }
       }
-      throw new Error(`${name} is unavailable without ctx.tools.execute in this composition`)
+      throw new Error(`${dshName} is unavailable without ctx.tools.execute in this composition`)
     }
     const codeModeAbortError = (exec) => {
       const reason = exec?.signal?.reason
@@ -1274,10 +1335,7 @@ export function registerTools(ctx, config = {}) {
         callCounter: 0,
         nestedController: new AbortController(),
         dispose: undefined,
-        consumeOutput: () => {
-          const chunks = cell.output.splice(0)
-          return chunks.join('\n')
-        },
+        consumeOutput: () => cell.output.splice(0),
       }
       const notifyWaiters = () => {
         for (const waiter of [...cell.waiters]) waiter()

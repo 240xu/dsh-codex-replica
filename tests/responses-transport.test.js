@@ -1,3 +1,4 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -634,6 +635,11 @@ test('compaction request has Codex auto compaction metadata, no tools, and windo
   }, { __state: state })
   assert.deepEqual(compaction.tools, [])
   assert.equal(compaction.parallel_tool_calls, false)
+  // Codex's compaction prompt is appended without a response-item id.
+  assert.equal(compaction.input[1].role, 'user')
+  assert.match(compaction.input[1].content[0].text, /^You are performing a CONTEXT CHECKPOINT COMPACTION\./)
+  assert.equal('id' in compaction.input[1], false)
+  assert.equal(typeof compaction.input[0].id, 'string')
   const compMeta = JSON.parse(compaction.client_metadata['x-codex-turn-metadata'])
   assert.equal(compMeta.request_kind, 'compaction')
   assert.deepEqual(compMeta.compaction, {
@@ -710,9 +716,11 @@ test('manual compaction metadata comes from the durable compaction/start marker'
     phase: 'standalone_turn',
     strategy: 'memento',
   })
-  // Manual standalone compaction keeps the session's current turn id.
+  // Manual standalone compaction keeps the session's current turn id and
+  // omits turn_trigger (Codex's standalone compact turn has none).
   assert.equal(manualMeta.turn_id, 'turn-1')
   assert.equal(manualMeta.root_turn_id, 'turn-1')
+  assert.equal('turn_trigger' in manualMeta, false)
 })
 
 test('turn id is stable across tool follow-ups and changes on the next user turn', () => {
@@ -2172,7 +2180,10 @@ test('Responses Lite role/mode blocks follow profile version, review/subagent an
   }, baseConfig)
   assert.equal(roleOf(review), undefined)
   assert.equal(modeOf(review), undefined)
-  assert.deepEqual(namespacedNames(toolsOf(review)), restricted)
+  assert.deepEqual(namespacedNames(toolsOf(review)), [
+    ['functions', ['exec', 'wait']],
+    ['clock', ['sleep']],
+  ])
   const reviewDeveloper = review.input.find((item) => item.role === 'developer'
     && item.content?.some((part) => part.text?.startsWith('<permissions instructions>')))
   const reviewToolsContext = reviewDeveloper.content.find((part) => part.text?.startsWith('<tools>'))?.text
@@ -2469,4 +2480,20 @@ test('Code Mode notify outputs replay as extra custom_tool_call_output items', a
   assert.equal(outputs[1].name, 'exec')
   assert.equal(outputs[1].call_id, 'call_notify')
   assert.equal(outputs[1].output, 'NOTIFY-1')
+})
+
+test('review requests force Codex approval-policy-never permissions instructions', () => {
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written.',
+    messages: [
+      { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'Review the current code changes' }] },
+    ],
+    tools: [],
+  }, { __policy: { mode: 'read-only', approval: 'ask', workspaceRoot: '/work' } })
+  const developer = body.input.find((item) => item.role === 'developer'
+    && item.content?.some((part) => part.text?.startsWith('<permissions instructions>')))
+  const permissions = developer.content.find((part) => part.text?.startsWith('<permissions instructions>'))?.text
+  assert.match(permissions, /Approval policy is currently never\. Do not provide the `sandbox_permissions` for any reason/)
+  assert.doesNotMatch(permissions, /# Escalation Requests/)
 })

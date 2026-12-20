@@ -1,3 +1,4 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
@@ -332,21 +333,16 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
       },
       async get(name) { return definitions[name] },
     }
-    const { makeToolsHarness } = await import('./helpers/skills-harness.js').catch(() => ({}))
-    const harness = makeToolsHarness
-      ? makeToolsHarness({ skills })
-      : await (async () => {
-          const { registerTools } = await import('../src/tools.js')
-          const tools = new Map()
-          const services = { skills, workingDirectory: { async ensure() { return dir } } }
-          const ctx = {
-            tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
-            get(name) { return services[name] },
-            workingDirectory: services.workingDirectory,
-          }
-          const dispose = registerTools(ctx, {})
-          return { tools, dispose }
-        })()
+    const { registerTools } = await import('../src/tools.js')
+    const tools = new Map()
+    const services = { skills, workingDirectory: { async ensure() { return dir } } }
+    const ctx = {
+      tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+      get(name) { return services[name] },
+      workingDirectory: services.workingDirectory,
+    }
+    const dispose = registerTools(ctx, {})
+    const harness = { tools, dispose }
     const agent = { id: 'skills-agent', session: { id: 'skills-session' } }
     assert.ok(harness.tools.has('skills__list'))
     assert.ok(harness.tools.has('skills__read'))

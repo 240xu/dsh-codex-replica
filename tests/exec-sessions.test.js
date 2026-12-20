@@ -1,6 +1,8 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ExecSessionManager, commandSessionsSnapshot } from '../src/exec-sessions.js'
+import { waitForCondition } from './helpers/async.js'
 
 test('exec_command formats a finished command like Codex', async () => {
   const manager = new ExecSessionManager()
@@ -66,7 +68,7 @@ test('exec_command uses six-hex chunk ids and decodes UTF-8 across chunk boundar
     const plain = await manager.execCommand({ cmd: 'printf hi' }, '/tmp')
     assert.match(plain, /^Chunk ID: [0-9a-f]{6}\n/)
     const script = 'node -e "process.stdout.write(Buffer.from([0xe4,0xbd])); setTimeout(() => process.stdout.write(Buffer.from([0xa0])), 20)"'
-    const result = await manager.execCommand({ cmd: script, login: false, yield_time_ms: 500 }, '/tmp')
+    const result = await manager.execCommand({ cmd: script, login: false, yield_time_ms: 10_000 }, '/tmp')
     assert.match(result, /Output:\n你\n?$/)
     assert.equal(result.includes('\uFFFD'), false)
   } finally {
@@ -126,8 +128,11 @@ test('write_stdin rejects another session and marks the session in use while wai
     const wrong = await manager.writeStdin({ session_id: id, chars: 'x\n', yield_time_ms: 100 }, undefined, 'sess-other')
     assert.equal(wrong, `write_stdin failed: Unknown process id ${id}`)
     const pending = manager.writeStdin({ session_id: id, chars: 'hello\n', yield_time_ms: 250 }, undefined, 'sess-owner')
-    await new Promise((resolve) => setTimeout(resolve, 50))
-    assert.equal(commandSessionsSnapshot('sess-owner').find((entry) => entry.sessionId === id)?.inUse, true)
+    const inUse = await waitForCondition(
+      () => commandSessionsSnapshot('sess-owner').find((entry) => entry.sessionId === id && entry.inUse === true),
+      { timeoutMs: 5000, message: 'write_stdin did not mark its session in use' },
+    )
+    assert.equal(inUse.inUse, true)
     const finished = await pending
     assert.match(finished, /Process running with session ID|Process exited/)
     const snapshot = commandSessionsSnapshot('sess-owner')
@@ -146,7 +151,7 @@ test('exec_command collects delayed close output before reporting the exit', asy
   const manager = new ExecSessionManager()
   try {
     const result = await manager.execCommand(
-      { cmd: 'node -e "setTimeout(() => console.log(\'late\'), 40)"', login: false, yield_time_ms: 500 },
+      { cmd: 'node -e "setTimeout(() => console.log(\'late\'), 40)"', login: false, yield_time_ms: 10_000 },
       '/tmp',
     )
     assert.match(result, /Process exited with code 0/)
@@ -164,7 +169,7 @@ test('exec_command and write_stdin share a running session', async () => {
   )
   assert.match(started, /Process running with session ID (\d+)/)
   const id = Number(/session ID (\d+)/.exec(started)[1])
-  const finished = await manager.writeStdin({ session_id: id, chars: 'hello\n', yield_time_ms: 500 })
+  const finished = await manager.writeStdin({ session_id: id, chars: 'hello\n', yield_time_ms: 10_000 })
   assert.match(finished, /Process exited with code 0/)
   assert.match(finished, /got:hello/)
   manager.dispose()
@@ -206,12 +211,12 @@ test('tty exec_command accepts input and Ctrl+C exits with code 1', async (t) =>
   )
   assert.match(started, /Process running with session ID (\d+)/)
   const id = Number(/session ID (\d+)/.exec(started)[1])
-  const finished = await manager.writeStdin({ session_id: id, chars: 'hello\n', yield_time_ms: 500 })
+  const finished = await manager.writeStdin({ session_id: id, chars: 'hello\n', yield_time_ms: 10_000 })
   assert.match(finished, /Process exited with code 0/)
   assert.match(finished, /hello\r\nGOT:hello\r\n/)
   const sleeper = await manager.execCommand({ cmd: 'sleep 30', tty: true, yield_time_ms: 300 }, '/tmp')
   const sleeperId = Number(/session ID (\d+)/.exec(sleeper)[1])
-  const interrupted = await manager.writeStdin({ session_id: sleeperId, chars: '\u0003', yield_time_ms: 500 })
+  const interrupted = await manager.writeStdin({ session_id: sleeperId, chars: '\u0003', yield_time_ms: 10_000 })
   assert.match(interrupted, /Process exited with code 1/)
   assert.match(interrupted, /\^C/)
   manager.dispose()
@@ -245,11 +250,20 @@ test('concurrent write_stdin calls are serialized and inUse stays true while one
   try {
     const started = await manager.execCommand({ cmd: 'cat', tty: true, yield_time_ms: 150 }, '/tmp')
     const id = Number(/session ID (\d+)/.exec(started)[1])
+    let firstResolved = false
     const first = manager.writeStdin({ session_id: id, chars: 'a\n', yield_time_ms: 250 })
-    const second = manager.writeStdin({ session_id: id, chars: 'b\n', yield_time_ms: 900 })
-    await new Promise((resolve) => setTimeout(resolve, 550))
-    const snapshot = commandSessionsSnapshot()
-    const current = snapshot.find((entry) => entry.sessionId === id)
+      .then((value) => {
+        firstResolved = true
+        return value
+      })
+    const second = manager.writeStdin({ session_id: id, chars: 'b\n', yield_time_ms: 2000 })
+    const current = await waitForCondition(
+      () => {
+        if (!firstResolved) return false
+        return commandSessionsSnapshot().find((entry) => entry.sessionId === id && entry.inUse === true)
+      },
+      { timeoutMs: 10_000, message: 'second write_stdin did not acquire the session while waiting' },
+    )
     assert.equal(current?.inUse, true)
     const firstText = await first
     const secondText = await second
@@ -327,8 +341,10 @@ test('exec_command removes abort listeners after close, error and abort', async 
     )
     assert.match(started, /Process running with session ID/)
     assert.equal(yieldedSignal.listeners.size, 1)
-    await new Promise((resolve) => setTimeout(resolve, 400))
-    assert.equal(yieldedSignal.listeners.size, 0)
+    await waitForCondition(
+      () => yieldedSignal.listeners.size === 0,
+      { timeoutMs: 5000, message: 'exec_command did not remove its abort listener after exit' },
+    )
     assert.equal(yieldedSignal.added, yieldedSignal.removed)
 
     const abortedSignal = makeFakeSignal()
@@ -336,8 +352,10 @@ test('exec_command removes abort listeners after close, error and abort', async 
     setTimeout(() => abortedSignal.abort(), 50)
     const aborted = await pending
     assert.match(aborted, /^Wall time: \d+\.\d seconds\naborted by user$/)
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    assert.equal(abortedSignal.listeners.size, 0)
+    await waitForCondition(
+      () => abortedSignal.listeners.size === 0,
+      { timeoutMs: 5000, message: 'exec_command did not remove its abort listener after abort' },
+    )
     assert.equal(abortedSignal.added, abortedSignal.removed)
   } finally {
     manager.dispose()

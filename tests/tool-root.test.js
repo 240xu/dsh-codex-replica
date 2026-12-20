@@ -1,3 +1,4 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createFilteredToolRoot, CODEX_STATIC_TOOLS } from '../src/tool-root.js'

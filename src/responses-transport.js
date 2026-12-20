@@ -117,6 +117,8 @@ const REVIEW_BLOCKED_TOOLS = new Set([
   'create_goal',
   'update_goal',
   'request_user_input',
+  'request_user_input_async',
+  'send_message_to_user_async',
 ])
 
 const SUBAGENT_BLOCKED_TOOLS = new Set([
@@ -194,7 +196,9 @@ function filterRliteAdditionalTools(additionalTools, options, isReview, isSubage
   const filtered = []
   for (const namespace of additionalTools ?? []) {
     const tools = (namespace.tools ?? []).filter((tool) =>
-      available.has(tool.name) && !(restricted && RLITE_BLOCKED_TOOLS.has(tool.name)))
+      available.has(tool.name)
+      && !(restricted && RLITE_BLOCKED_TOOLS.has(tool.name))
+      && !(isReview && REVIEW_BLOCKED_TOOLS.has(tool.name)))
     if (tools.length === 0) continue
     filtered.push({ ...namespace, tools })
   }
@@ -995,11 +999,17 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         content: [{ type: 'input_text', text: base }],
       })
     }
-    const permissions = parts.length > 1
+    let permissions = parts.length > 1
       ? parts.slice(1).join('\n\n')
       : typeof config.__permissionText === 'string' && config.__permissionText.trim().length > 0
         ? config.__permissionText
         : undefined
+    if (isReview && config.__policy !== undefined) {
+      // Codex's review sub-agent forces approval_policy=never, which replaces
+      // the escalation instructions with the "Approval policy is currently
+      // never..." template.
+      permissions = permissionTextFor({ ...config.__policy, approval: 'never' })
+    }
     if (permissions !== undefined) {
       const content = []
       const skills = typeof config.skillsInstructions === 'string'
@@ -1222,14 +1232,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           continue
         }
       }
+      const originalText = textOfContent(message.content)
       const rewritten = codexCompactionText(message, options.purpose)
-      const content = rewritten === textOfContent(message.content)
+      const content = rewritten === originalText
         ? convertUserContent(message.content, resolveImage, resolveImagePath)
         : [{ type: 'input_text', text: rewritten }]
       if (content.length > 0) {
+        const compactionPrompt = isCompaction && originalText.includes(DSH_COMPACT_INSTRUCTION)
         const item = {
           type: 'message',
-          id: stableId('msg', `${message.id ?? ''}:${textOfContent(message.content)}`),
+          ...(compactionPrompt ? {} : { id: stableId('msg', `${message.id ?? ''}:${originalText}`) }),
           role: 'user',
           content,
         }
@@ -1789,7 +1801,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     const windowNumber = sessionState.windowNumber
     const installationId = resolveInstallationId(config)
     const cwd = config.__cwd || config.cwd || process.cwd()
-    const workspaces = collectWorkspaceMetadata(cwd, !isCompaction)
+    const workspaces = collectWorkspaceMetadata(cwd, true)
     // Codex's review runs as a review sub-agent: the parent session keeps
     // its session_id, while the review thread has its own thread_id/window
     // and records parent ids.
@@ -1850,7 +1862,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     } else {
       metadata.root_turn_id = sessionState.rootTurnId
       metadata.thread_source = 'user'
-      metadata.turn_trigger = sessionState.turnTrigger ?? 'exec'
+      const compactionPhase = isCompaction ? sessionState.compactionMetadata?.phase : undefined
+      if (compactionPhase !== 'standalone_turn') {
+        metadata.turn_trigger = sessionState.turnTrigger ?? 'exec'
+      }
       if (sessionState.parentTurnId !== undefined) {
         metadata.parent_turn_id = sessionState.parentTurnId
       }

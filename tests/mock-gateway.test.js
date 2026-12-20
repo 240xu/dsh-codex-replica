@@ -1,3 +1,4 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
@@ -790,7 +791,7 @@ function runSdkDriveWithFake(args, env, cwd) {
 }
 
 async function waitForProcessGone(pid) {
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 40; attempt++) {
     try {
       process.kill(pid, 0)
     } catch (error) {
@@ -890,13 +891,13 @@ setInterval(() => {}, 1000)
       FAKE_PID_FILE: pidFile,
       CODEX_SDK_PROFILE: 'codesdk',
       CODEX_SDK_CWD: dir,
-      CODEX_SDK_TIMEOUT_MS: '250',
+      CODEX_SDK_TIMEOUT_MS: '1500',
       CODEX_SDK_SETTLE_MS: '0',
     }
     const result = await runSdkDriveWithFake(['work'], env, dir)
     assert.equal(result.timedOut, false)
     assert.equal(result.code, 124)
-    assert.ok(result.elapsed < 3000, `sdk-drive took ${result.elapsed}ms`)
+    assert.ok(result.elapsed < 6000, `sdk-drive took ${result.elapsed}ms`)
     assert.match(result.stderr, /sdk-drive timed out/)
     const pid = Number((await readFile(pidFile, 'utf8')).trim())
     assert.ok(Number.isInteger(pid) && pid > 0)

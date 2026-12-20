@@ -277,7 +277,24 @@ export function apply(ctx, config = {}) {
       if (preStop !== undefined) throw new Error(preStop)
       const carryover = currentCarryover(agent)
       let result
-      const meter = engine.ctx?.tokenMeter ?? ctx.get?.('tokenMeter') ?? ctx.tokenMeter
+      const resolveService = (serviceName) => {
+        try {
+          const fromGet = ctx.get?.(serviceName)
+          if (fromGet !== undefined) return fromGet
+        } catch {
+          // Fall through to direct property access.
+        }
+        for (const candidate of [engine.ctx, ctx]) {
+          try {
+            const value = candidate?.[serviceName]
+            if (value !== undefined) return value
+          } catch {
+            // Property access can throw on contexts without the service injected.
+          }
+        }
+        return undefined
+      }
+      const meter = resolveService('tokenMeter')
       const canCustom = typeof engine.summarize === 'function'
         && meter !== undefined
         && typeof agent?.runMaintenance === 'function'
@@ -382,7 +399,7 @@ export function apply(ctx, config = {}) {
               }
               if (closed) {
                 try {
-                  const sessions = engine.ctx?.sessions ?? ctx.get?.('sessions')
+                  const sessions = resolveService('sessions')
                   if (typeof sessions?.flush === 'function') await sessions.flush(session)
                 } catch (error) {
                   flushFailure = error

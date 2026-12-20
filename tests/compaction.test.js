@@ -1,3 +1,4 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, readFile, access, rm } from 'node:fs/promises'
@@ -314,6 +315,87 @@ test('manual compactNow uses the Codex full prefix and replaces the whole non-sy
     const { getCompactionCarryover, clearCompactionCarryover } = await import('../src/compaction-state.js')
     assert.deepEqual(getCompactionCarryover('sess-manual'), [{ text: 'old' }])
     clearCompactionCarryover('sess-manual')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('manual compact resolves tokenMeter/sessions through ctx.get when direct service access throws', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-compact-inject-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({ hooks: {} }), 'utf8')
+    process.env.CODEX_HOME = home
+    let nextSeq = 0
+    const events = []
+    const eventBySeq = new Map()
+    const append = (type, data, options = {}) => {
+      const event = { seq: nextSeq++, type, data, ...(options.surfaceOp === undefined ? {} : { surfaceOp: options.surfaceOp }), ...(options.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: options.sourceEventSeqs }) }
+      events.push(event)
+      eventBySeq.set(event.seq, event)
+      return event
+    }
+    append('system/message', { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } })
+    append('user/message', { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'old' }] })
+    append('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'reply' }] } })
+    const session = {
+      id: 'sess-inject',
+      surface: { nodes: [0, 1, 2] },
+      eventAt: (seq) => eventBySeq.get(seq),
+      snapshotEvents: () => events,
+      requestHeader: () => undefined,
+      deriveEventMessage: (event) => ({ role: event.type === 'system/message' ? 'system' : event.type === 'assistant/message' ? 'assistant' : 'user', content: event.data?.message?.content ?? event.data?.content ?? [] }),
+      append,
+    }
+    const meter = {
+      measure: () => ({ nodes: [{ seq: 0, tokens: 1, heuristicTokens: 1 }, { seq: 1, tokens: 5, heuristicTokens: 5 }, { seq: 2, tokens: 5, heuristicTokens: 5 }] }),
+      estimateMessage: () => 1,
+    }
+    let flushed = 0
+    const sessions = { async flush() { flushed += 1 } }
+    const forbidden = new Proxy({}, { get() { throw new Error('cannot get property without inject') } })
+    const engine = {
+      ctx: forbidden,
+      async compactIfNeeded() { return null },
+      async compactRegion() { throw new Error('not used') },
+      async compactNow() { throw new Error('original compactNow should not run') },
+      async summarize() {
+        return { summary: [{ type: 'text', text: 'SUM' }], rawOutput: 'raw', llmStreamCall: true, provider: 'codex-replica', model: 'm', maxTokens: 100 }
+      },
+    }
+    const agent = {
+      id: 'sess-inject',
+      options: { model: 'm' },
+      session: { ...session, header: { id: 'sess-inject', cwd: dir } },
+      async runMaintenance(task) { return task(new AbortController().signal) },
+    }
+    const { apply } = await import('../src/compaction-entry.js')
+    const baseCtx = {
+      compaction: engine,
+      on() {},
+      effect() {},
+      get(name) {
+        if (name === 'compaction') return engine
+        if (name === 'tokenMeter') return meter
+        if (name === 'sessions') return sessions
+        return undefined
+      },
+    }
+    const ctx = new Proxy(baseCtx, {
+      get(target, prop) {
+        if (prop === 'tokenMeter' || prop === 'sessions') throw new Error(`cannot get property "${String(prop)}" without inject`)
+        return target[prop]
+      },
+    })
+    apply(ctx, {})
+    const result = await engine.compactNow(agent, new AbortController().signal, 'cmd-inject')
+    assert.deepEqual(result.shadowedSeqs, [1, 2])
+    assert.equal(flushed, 1)
+    assert.equal(events.some((event) => event.type === 'compaction/end' && event.data.error === undefined), true)
   } finally {
     if (previous === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = previous

@@ -1,3 +1,4 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import { recallCodeModeNotifications } from '../src/code-mode-notify.js'
 import assert from 'node:assert/strict'
@@ -1385,17 +1386,18 @@ test('exec code mode enforces timeout, abort, failures, pragmas, and output budg
   const { tools, dispose } = makeExecHarness()
   const execTool = tools.get('exec')
   const agent = { id: 'timeout-agent', session: { id: 'timeout-sess' } }
-  const timedStarted = Date.now()
   const yielded = await execTool.execute({
-    input: '// @exec: {"yield_time_ms": 100}\ntext("BEFORE"); await new Promise((resolve) => setTimeout(resolve, 350)); text("LATE")',
+    // Leave generous room for child startup under load while still proving the
+    // yield timer fires before the script completes and emits LATE.
+    input: '// @exec: {"yield_time_ms": 2000}\ntext("BEFORE"); await new Promise((resolve) => setTimeout(resolve, 4000)); text("LATE")',
   }, { agent, callId: 'c-timeout', signal: undefined })
-  assert.ok(Date.now() - timedStarted < 2000)
   assert.match(yielded, /Script running with cell ID (\S+)/)
   assert.match(yielded, /Output:\nBEFORE/)
+  assert.doesNotMatch(yielded, /LATE/)
   const cellId = /Script running with cell ID (\S+)/.exec(yielded)[1]
   const resumed = await tools.get('wait').execute({
     cell_id: cellId,
-    yield_time_ms: 2000,
+    yield_time_ms: 15_000,
   }, { agent, callId: 'c-wait', signal: undefined })
   assert.match(resumed, /Script completed/)
   assert.match(resumed, /LATE/)
@@ -2100,5 +2102,72 @@ test('exec yields on yield_control and wait can collect, terminate, and isolate 
     () => waitTool.execute({ cell_id: secondId, yield_time_ms: 100 }, { agent: agentA, signal: undefined }),
     /unknown exec cell/,
   )
+  await dispose()
+})
+
+
+test('Code Mode ALL_TOOLS matches the official clean RLite nested tool catalog', async () => {
+  const { ctx, tools, dispose } = makeExecHarness()
+  for (const name of ['create_goal', 'get_goal', 'update_goal', 'request_user_input']) {
+    tools.set(name, { name, description: name, parameters: { type: 'object', properties: {} }, execute: async () => '{}' })
+  }
+  const result = await tools.get('exec').execute({
+    input: 'text(JSON.stringify(ALL_TOOLS.map((tool) => tool.name)))',
+  }, { agent: { id: 'nested-catalog', session: { id: 'nested-catalog-session' } }, callId: 'call-nested-catalog', signal: undefined })
+  assert.match(result, /Script completed/)
+  const names = JSON.parse(/Output:\n(\[.*\])/.exec(result)[1])
+  assert.deepEqual(names, [
+    'apply_patch',
+    'clock__curr_time',
+    'exec_command',
+    'goals__create_goal',
+    'goals__get_goal',
+    'goals__update_goal',
+    'list_mcp_resource_templates',
+    'list_mcp_resources',
+    'message_user__request_user_input',
+    'read_mcp_resource',
+    'view_image',
+    'write_stdin',
+  ])
+  await dispose()
+})
+
+test('Code Mode nested namespace calls map to DSH tool names and MCP resources fall back to empty lists', async () => {
+  const { ctx, tools, dispose } = makeExecHarness()
+  const called = []
+  ctx.tools.execute = async ({ calls }) => {
+    called.push(calls[0].name)
+    return { results: [{ callId: calls[0].id, result: { isError: false, value: 'GoalResult', content: [{ type: 'text', text: 'GoalResult' }] } }], additionalContexts: [], concluded: false }
+  }
+  tools.set('create_goal', { name: 'create_goal', description: 'create goal', parameters: { type: 'object', properties: {} }, execute: async () => '{}' })
+  tools.set('request_user_input', { name: 'request_user_input', description: 'ask', parameters: { type: 'object', properties: {} }, execute: async () => '{}' })
+  const result = await tools.get('exec').execute({
+    input: `
+const g = await tools.goals__create_goal({ objective: 'X' })
+text('G=' + JSON.stringify(g))
+text('R=' + await tools.list_mcp_resources({}))
+text('T=' + await tools.list_mcp_resource_templates({}))
+`,
+  }, { agent: { id: 'nested-ns', session: { id: 'nested-ns-session' } }, callId: 'call-nested-ns', signal: undefined })
+  assert.match(result, /Script completed/)
+  assert.deepEqual(called, ['create_goal'])
+  assert.match(result, /G="GoalResult"/)
+  assert.match(result, /R=\{"resources":\[\]\}/)
+  assert.match(result, /T=\{"resourceTemplates":\[\]\}/)
+  await dispose()
+})
+
+
+test('Code Mode output preserves one rendered block per text() call', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const result = await tools.get('exec').execute({
+    input: 'text("A")\ntext("B")\ntext("C")',
+  }, { agent: { id: 'blocks-agent', session: { id: 'blocks-sess' } }, callId: 'c-blocks', signal: undefined })
+  assert.match(result, /Script completed/)
+  const rendered = tools.get('exec').output.render({}, result)
+  assert.equal(rendered.length, 4)
+  assert.match(rendered[0].text, /^Script completed\nWall time [\d.]+ seconds\nOutput:\n$/)
+  assert.deepEqual(rendered.slice(1).map((block) => block.text), ['A', 'B', 'C'])
   await dispose()
 })

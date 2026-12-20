@@ -1,3 +1,4 @@
+import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { MAX_BRIDGE_BINDINGS, normalizeBinding, normalizeBindings } from '../src/bridge-config.js'
