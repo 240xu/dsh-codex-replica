@@ -2558,6 +2558,28 @@ test('Code Mode replaces a leading digit in nested tool identifiers like officia
   await dispose()
 })
 
+test('Code Mode ALL_TOOLS entries and tools globals are mutable like official', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const result = await tools.get('exec').execute({
+    input: [
+      'const entry = ALL_TOOLS[0]',
+      'entry.name = "changed"',
+      'ALL_TOOLS.push({ name: "extra", description: "x" })',
+      'text(entry.name)',
+      'text(String(ALL_TOOLS.length))',
+      'tools.apply_patch = null',
+      'text(String(typeof tools.apply_patch))',
+    ].join('; '),
+  }, {
+    agent: { id: 'mutable-agent', session: { id: 'mutable-session' } },
+    callId: 'c-mutable',
+    signal: undefined,
+  })
+  assert.match(result, /Script completed/)
+  assert.match(result, /Output:\nchanged\0\d+\0object/)
+  await dispose()
+})
+
 test('Code Mode image() and audio() render typed media blocks in output order', async () => {
   const { tools, dispose } = makeExecHarness()
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='

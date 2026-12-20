@@ -132,26 +132,24 @@ const BOOTSTRAP_SOURCE = String.raw`
       Object.defineProperty(tools, identifier, {
         value: wrapper,
         enumerable: true,
-        writable: false,
-        configurable: false,
+        writable: true,
+        configurable: true,
       });
     }
     if (identifier !== name) {
       Object.defineProperty(tools, name, {
         value: wrapper,
         enumerable: false,
-        writable: false,
-        configurable: false,
+        writable: true,
+        configurable: true,
       });
     }
     if (typeof spec.signature === 'string') {
-      allTools.push(Object.freeze({ name: identifier, description, signature: spec.signature }));
+      allTools.push({ name: identifier, description, signature: spec.signature });
     } else {
-      allTools.push(Object.freeze({ name: identifier, description }));
+      allTools.push({ name: identifier, description });
     }
   }
-  Object.freeze(allTools);
-  Object.freeze(tools);
 
   function formatValue(value) {
     if (value === undefined) return 'undefined';
