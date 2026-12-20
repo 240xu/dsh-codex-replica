@@ -6,8 +6,9 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 ## Scope and invariants
 
 - Goal: make the codex preset's agent-loop environment match `openai/codex`
-  `rust-v0.179.0` (`gpt-5.5` profile) except HTTP headers/auth/OAuth/subscription
-  integration, which are intentionally untouched.
+  `rust-v0.179.0` (`gpt-5.5` profile). Codex functional HTTP request headers
+  are aligned (see `docs/PARITY.md`); auth/OAuth/subscription account
+  integration remains intentionally untouched.
 - The default model route is the Codex-shaped Responses transport. Legacy Chat
   Completions forwarding remains only as an explicit opt-in.
 - Do not modify `/opt/dsh-0300rc` or the user profile. Remaining host-only
@@ -22,8 +23,11 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 - `npm run test:parity` — differential mock-gateway verification against the
   official Codex 0.179.0 CLI (`scripts/codex-official-parity.js`): baseline
   gpt-5.5 + gpt-6.3-astra requests and scripted classic/RLite tool chains
-  match after canonicalizing only nondeterministic IDs, timestamps, and runtime
-  Chunk ID/Wall time / session/cell ID values; scenarios now cover baselines,
+  match in both body and functional HTTP headers after canonicalizing only
+  nondeterministic IDs, timestamps, and runtime Chunk ID/Wall time / session/cell
+  ID values (transport-layer host/content-length framing is consistency-checked
+  and accept-language/connection/sec-fetch-mode are explicitly exempted);
+  scenarios now cover baselines,
   tool chains, follow-up turns, error paths, view_image, skills roots, and
   Code Mode yield/notify.
 - `scripts/codex-official-parity.js` also preserves original view_image bytes

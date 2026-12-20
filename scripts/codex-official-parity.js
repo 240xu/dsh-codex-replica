@@ -2,9 +2,12 @@
 // Differential mock-gateway parity check: runs the official Codex CLI
 // (rust-v0.179.0) and the DSH Codex Replica against the same deterministic
 // Responses fixture in the same filesystem/home/environment, then compares
-// the captured model-visible request bodies with only nondeterministic
-// identifiers, timestamps, and environment-specific fixture differences
-// canonicalized. Every other key and string is compared verbatim.
+// the captured model-visible request bodies and functional HTTP headers with
+// only nondeterministic identifiers, timestamps, and environment-specific
+// fixture differences canonicalized. Every other key and string is compared
+// verbatim. Transport-layer framing headers (host/content-length) are checked
+// for consistency, and the known DSH fetch-layer extras (accept-language,
+// connection, sec-fetch-mode) are explicitly exempted.
 
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
@@ -520,29 +523,42 @@ function placeholderFor(value, placeholders) {
   return placeholders.get(value)
 }
 
-function canonicalize(body, options = {}) {
-  const placeholders = new Map()
+const HEADER_TRANSPORT_EXEMPT = new Set(['accept-language', 'connection', 'sec-fetch-mode'])
+const HEADER_FRAMING = new Set(['host', 'content-length'])
+const HEADER_ID_FIELDS = new Set([
+  'session-id',
+  'thread-id',
+  'x-client-request-id',
+  'x-codex-window-id',
+  'x-codex-parent-thread-id',
+])
+
+function canonicalizeTurnMetadata(meta, placeholders, options = {}) {
+  for (const key of ['session_id', 'thread_id', 'turn_id', 'window_id', 'context_window_id', 'root_turn_id', 'parent_thread_id', 'parent_turn_id']) {
+    if (typeof meta[key] === 'string') meta[key] = placeholderFor(meta[key], placeholders)
+  }
+  if (meta.turn_started_at_unix_ms !== undefined) meta.turn_started_at_unix_ms = '<ms>'
+  if (options.normalizeColdResume === true && meta.history_initialization === 'cold_resume') {
+    meta.history_initialization = 'new'
+  }
+  return meta
+}
+
+function canonicalize(body, options = {}, placeholders = new Map()) {
   const clone = JSON.parse(JSON.stringify(body))
   // IDs are opaque, but their references must correlate. installation_id is
   // shared through the same CODEX_HOME and therefore compared verbatim.
   if (typeof clone.prompt_cache_key === 'string') clone.prompt_cache_key = placeholderFor(clone.prompt_cache_key, placeholders)
   const cm = clone.client_metadata
   if (cm && typeof cm === 'object') {
-    for (const key of ['session_id', 'thread_id', 'x-codex-window-id', 'root_turn_id', 'turn_id']) {
+    for (const key of ['session_id', 'thread_id', 'x-codex-window-id', 'root_turn_id', 'turn_id', 'x-codex-parent-thread-id', 'parent_turn_id']) {
       if (typeof cm[key] === 'string') cm[key] = placeholderFor(cm[key], placeholders)
     }
     const metaText = cm['x-codex-turn-metadata']
     if (typeof metaText === 'string') {
       try {
         const meta = JSON.parse(metaText)
-        for (const key of ['session_id', 'thread_id', 'turn_id', 'window_id', 'context_window_id', 'root_turn_id']) {
-          if (typeof meta[key] === 'string') meta[key] = placeholderFor(meta[key], placeholders)
-        }
-        if (meta.turn_started_at_unix_ms !== undefined) meta.turn_started_at_unix_ms = '<ms>'
-        if (options.normalizeColdResume === true && meta.history_initialization === 'cold_resume') {
-          meta.history_initialization = 'new'
-        }
-        cm['x-codex-turn-metadata'] = meta
+        cm['x-codex-turn-metadata'] = canonicalizeTurnMetadata(meta, placeholders, options)
       } catch { /* leave malformed for diff */ }
     }
   }
@@ -576,6 +592,108 @@ function canonicalize(body, options = {}) {
     }
   }
   return clone
+}
+
+function lowerCaseHeaders(headers) {
+  const out = {}
+  if (headers === undefined || headers === null || typeof headers !== 'object') return out
+  for (const [rawName, rawValue] of Object.entries(headers)) {
+    const name = rawName.toLowerCase()
+    const value = Array.isArray(rawValue) ? rawValue.join(', ') : String(rawValue ?? '')
+    out[name] = out[name] === undefined ? value : `${out[name]}, ${value}`
+  }
+  return out
+}
+
+function canonicalizeHeaderValues(headers, placeholders, options = {}) {
+  const lower = lowerCaseHeaders(headers)
+  const out = {}
+  for (const [name, rawValue] of Object.entries(lower)) {
+    if (HEADER_TRANSPORT_EXEMPT.has(name) || HEADER_FRAMING.has(name)) continue
+    let value = rawValue
+    if (HEADER_ID_FIELDS.has(name)) {
+      value = placeholderFor(value, placeholders)
+    } else if (name === 'x-codex-turn-metadata') {
+      try {
+        const meta = JSON.parse(value)
+        if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+          value = canonicalizeTurnMetadata(meta, placeholders, options)
+        }
+      } catch { /* leave malformed for diff */ }
+    }
+    out[name] = value
+  }
+  return out
+}
+
+function validateHeaderFraming(headers, body, label) {
+  const lower = lowerCaseHeaders(headers)
+  const errors = []
+  if (lower.host === undefined || lower.host.length === 0) errors.push(`${label}: missing host header`)
+  const expectedLength = Buffer.byteLength(JSON.stringify(body))
+  if (lower['content-length'] === undefined) {
+    errors.push(`${label}: missing content-length header`)
+  } else if (Number(lower['content-length']) !== expectedLength) {
+    errors.push(`${label}: content-length ${lower['content-length']} does not match serialized body byte length ${expectedLength}`)
+  }
+  return errors
+}
+
+function validateHeaderRelations(headers, body, label) {
+  const lower = lowerCaseHeaders(headers)
+  const cm = body?.client_metadata
+  const errors = []
+  if (cm && typeof cm === 'object') {
+    const expectedHeaders = [
+      ['originator', cm.originator],
+      ['session-id', cm.session_id],
+      ['thread-id', cm.thread_id],
+      ['x-client-request-id', cm.thread_id],
+      ['x-codex-window-id', cm['x-codex-window-id']],
+      ['x-codex-turn-metadata', cm['x-codex-turn-metadata']],
+      ['x-codex-parent-thread-id', cm['x-codex-parent-thread-id']],
+      ['x-openai-subagent', cm['x-openai-subagent']],
+    ]
+    for (const [name, expected] of expectedHeaders) {
+      if (expected === undefined) continue
+      if (lower[name] !== String(expected)) {
+        const actualText = lower[name] === undefined ? '<missing>' : JSON.stringify(String(lower[name]).slice(0, 200))
+        const expectedText = JSON.stringify(String(expected).slice(0, 200))
+        errors.push(`${label}: header ${name} does not match body client_metadata (${actualText} != ${expectedText})`)
+      }
+    }
+    for (const name of ['x-codex-parent-thread-id', 'x-openai-subagent']) {
+      if (lower[name] !== undefined && cm[name] === undefined) {
+        errors.push(`${label}: header ${name} is present without a matching body client_metadata field`)
+      }
+    }
+    if (lower['x-codex-installation-id'] !== undefined
+      && cm['x-codex-installation-id'] !== undefined
+      && lower['x-codex-installation-id'] !== cm['x-codex-installation-id']) {
+      errors.push(`${label}: header x-codex-installation-id does not match body client_metadata`)
+    }
+  }
+  return errors
+}
+
+function formatDiffValue(path, value) {
+  if (path.startsWith('headers.')) {
+    if (path === 'headers.authorization' || path.startsWith('headers.authorization.')) {
+      return value === undefined ? '<missing>' : '[REDACTED]'
+    }
+    return value === undefined ? '<missing>' : JSON.stringify(value)
+  }
+  return JSON.stringify(value)
+}
+
+function redactHeadersForDump(headers) {
+  const sensitive = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key'])
+  const out = {}
+  if (headers === undefined || headers === null || typeof headers !== 'object') return out
+  for (const [name, value] of Object.entries(headers)) {
+    out[name] = sensitive.has(name.toLowerCase()) ? '[REDACTED]' : value
+  }
+  return out
 }
 
 function diffValues(a, b, path, out) {
@@ -651,7 +769,9 @@ async function runScenario(scenario, { keep, dump } = {}) {
       })
       activeChild = undefined
     }
-    const officialBodies = gateway.requests.map((record) => record.body)
+    const officialRequests = gateway.requests.map((record) => ({ headers: record.headers, body: record.body }))
+    const officialBodies = officialRequests.map((record) => record.body)
+    const officialHeaders = officialRequests.map((record) => record.headers)
     if (officialBodies.length === 0) fail('official CLI produced no captured request')
     await gateway.close()
     gateway = undefined
@@ -697,15 +817,18 @@ async function runScenario(scenario, { keep, dump } = {}) {
       onSpawn: (child) => { activeChild = child },
     })
     activeChild = undefined
-    const dshBodies = gateway.requests.map((record) => record.body)
+    const dshRequests = gateway.requests.map((record) => ({ headers: record.headers, body: record.body }))
+    const dshBodies = dshRequests.map((record) => record.body)
+    const dshHeaders = dshRequests.map((record) => record.headers)
     if (dshBodies.length === 0) fail('DSH replica produced no captured request')
     await gateway.close()
     gateway = undefined
 
     if (dump) {
-      for (const [name, bodies] of [['official', officialBodies], ['dsh', dshBodies]]) {
-        for (let i = 0; i < bodies.length; i += 1) {
-          await writeFile(`${dump}.${name}.${i + 1}.json`, `${JSON.stringify(bodies[i], null, 2)}\n`)
+      for (const [name, requests] of [['official', officialRequests], ['dsh', dshRequests]]) {
+        for (let i = 0; i < requests.length; i += 1) {
+          await writeFile(`${dump}.${name}.${i + 1}.json`, `${JSON.stringify(requests[i].body, null, 2)}\n`)
+          await writeFile(`${dump}.${name}.${i + 1}.headers.json`, `${JSON.stringify(redactHeadersForDump(requests[i].headers), null, 2)}\n`)
         }
       }
     }
@@ -716,18 +839,35 @@ async function runScenario(scenario, { keep, dump } = {}) {
     let totalDiffs = 0
     for (let index = 0; index < officialBodies.length; index += 1) {
       const canonicalOptions = { normalizeColdResume: followup !== undefined }
-      const canonicalOfficial = canonicalize(officialBodies[index], canonicalOptions)
-      const canonicalDsh = canonicalize(dshBodies[index], canonicalOptions)
+      const officialPlaceholders = new Map()
+      const dshPlaceholders = new Map()
+      const canonicalOfficial = canonicalize(officialBodies[index], canonicalOptions, officialPlaceholders)
+      const canonicalDsh = canonicalize(dshBodies[index], canonicalOptions, dshPlaceholders)
+      const canonicalOfficialHeaders = canonicalizeHeaderValues(officialHeaders[index], officialPlaceholders, canonicalOptions)
+      const canonicalDshHeaders = canonicalizeHeaderValues(dshHeaders[index], dshPlaceholders, canonicalOptions)
+      const headerContractErrors = [
+        ...validateHeaderFraming(officialHeaders[index], officialBodies[index], 'official'),
+        ...validateHeaderFraming(dshHeaders[index], dshBodies[index], 'dsh'),
+        ...validateHeaderRelations(officialHeaders[index], officialBodies[index], 'official'),
+        ...validateHeaderRelations(dshHeaders[index], dshBodies[index], 'dsh'),
+      ]
       const diffs = []
       diffValues(canonicalOfficial, canonicalDsh, '', diffs)
-      if (diffs.length > 0) {
-        totalDiffs += diffs.length
-        const lines = [`request ${index + 1}/${officialBodies.length} differences (${diffs.length}):`, ...diffs.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`)]
+      diffValues(canonicalOfficialHeaders, canonicalDshHeaders, 'headers', diffs)
+      if (diffs.length > 0 || headerContractErrors.length > 0) {
+        totalDiffs += diffs.length + headerContractErrors.length
+        const lines = []
+        if (headerContractErrors.length > 0) {
+          lines.push(`request ${index + 1}/${officialBodies.length} header contract errors (${headerContractErrors.length}):`, ...headerContractErrors.map((error) => `- ${error}`))
+        }
+        if (diffs.length > 0) {
+          lines.push(`request ${index + 1}/${officialBodies.length} differences (${diffs.length}):`, ...diffs.slice(0, 40).map((d) => `- ${d.path}: ${formatDiffValue(d.path, d.golden)} != ${formatDiffValue(d.path, d.actual)}`))
+        }
         if (diffs.length > 40) lines.push(`... ${diffs.length - 40} more`)
         fail(`parity mismatch for ${model}\n${lines.join('\n')}`)
       }
     }
-    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), exact after ID/time canonicalization${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''})\n`)
+    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
   } finally {
     if (activeChild !== undefined && activeChild.exitCode === null) {
       try { activeChild.kill('SIGKILL') } catch { /* ignore */ }

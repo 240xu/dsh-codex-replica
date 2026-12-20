@@ -463,3 +463,76 @@ test('subscriptionHeaders rejects CR/LF and control characters in values while a
   assert.equal(headers['User-Agent'], 'agent/1.0 (test)')
   assert.equal(headers['session-id'], 'sess-ok')
 })
+
+test('subscriptionHeaders emits Codex functional headers from body metadata and trusted URL rules', () => {
+  const auth = { access: 'token-1', accountId: 'acct_1' }
+  const sessionId = 'sess-meta'
+  const turnId = '11111111-1111-4111-8111-111111111111'
+  const metadata = {
+    installation_id: 'inst-1',
+    session_id: sessionId,
+    thread_id: sessionId,
+    turn_id: turnId,
+    window_id: `${sessionId}:0`,
+  }
+  const body = {
+    model: 'gpt-5.5',
+    client_metadata: {
+      originator: 'codex_exec',
+      'x-codex-installation-id': 'inst-1',
+      turn_id: turnId,
+      'x-codex-turn-metadata': JSON.stringify(metadata),
+      session_id: sessionId,
+      'x-codex-window-id': `${sessionId}:0`,
+      thread_id: sessionId,
+      root_turn_id: turnId,
+    },
+  }
+  const config = { baseURL: 'https://chatgpt.com/backend-api' }
+  const url = 'https://chatgpt.com/backend-api/codex/responses'
+  const headers = subscriptionHeaders(auth, { sessionId, model: 'gpt-5.5' }, config, { body, url })
+  assert.equal(headers.originator, 'codex_exec')
+  assert.equal(headers['session-id'], sessionId)
+  assert.equal(headers['thread-id'], sessionId)
+  assert.equal(headers['x-client-request-id'], sessionId)
+  assert.equal(headers['x-codex-window-id'], `${sessionId}:0`)
+  assert.equal(headers['x-codex-turn-metadata'], body.client_metadata['x-codex-turn-metadata'])
+  assert.equal(headers['x-codex-beta-features'], 'remote_compaction_v2')
+  assert.equal(headers['x-codex-exclude'], 'tools,usage.attribution')
+  assert.equal(headers['x-codex-exclude-stream-fields'], 'delta.sequence_number,reasoning.added.encrypted_content')
+  assert.equal(headers['x-codex-installation-id'], 'inst-1')
+  assert.equal(headers['Accept-Encoding'], 'zstd,gzip')
+  assert.equal(headers['x-openai-internal-codex-responses-lite'], undefined)
+  assert.match(headers['User-Agent'], /^codex_exec\/0\.179\.0 \(/)
+
+  const untrusted = subscriptionHeaders(auth, { sessionId, model: 'gpt-5.5' }, config, {
+    body,
+    url: 'https://example.test/v1/responses',
+  })
+  assert.equal(untrusted['x-codex-installation-id'], undefined)
+
+  const rliteBody = { ...body, model: 'gpt-6.3-astra' }
+  const rlite = subscriptionHeaders(auth, { sessionId, model: 'gpt-6.3-astra' }, config, { body: rliteBody, url })
+  assert.equal(rlite['x-openai-internal-codex-responses-lite'], 'true')
+
+  const reviewBody = {
+    client_metadata: {
+      originator: 'codex_exec',
+      session_id: 'parent-thread',
+      thread_id: 'review-thread',
+      'x-codex-window-id': 'review-thread:0',
+      'x-codex-turn-metadata': JSON.stringify({ session_id: 'parent-thread', thread_id: 'review-thread', window_id: 'review-thread:0' }),
+      'x-codex-parent-thread-id': 'parent-thread',
+      'x-openai-subagent': 'review',
+    },
+  }
+  const review = subscriptionHeaders(auth, { sessionId: 'review-thread', model: 'gpt-5.5' }, config, {
+    body: reviewBody,
+    url,
+  })
+  assert.equal(review['session-id'], 'parent-thread')
+  assert.equal(review['thread-id'], 'review-thread')
+  assert.equal(review['x-client-request-id'], 'review-thread')
+  assert.equal(review['x-codex-parent-thread-id'], 'parent-thread')
+  assert.equal(review['x-openai-subagent'], 'review')
+})

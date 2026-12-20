@@ -15,6 +15,7 @@ import { Readable, pipeline } from 'node:stream'
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib'
 import tls from 'node:tls'
 import { requiresResponsesLite } from './model-profiles.js'
+import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING } from './codex-headers.js'
 
 export const SUBSCRIPTION_PROVIDER = 'openai-codex'
 export const SUBSCRIPTION_VAULT_KEY = 'codex-subscription/accounts'
@@ -557,29 +558,37 @@ export function subscriptionEndpoint(config = {}) {
   return `${raw}/codex/responses`
 }
 
-export function subscriptionHeaders(auth, options = {}, config = {}) {
+export function subscriptionHeaders(auth, options = {}, config = {}, context = {}) {
+  const body = context?.body
+  const cm = body?.client_metadata
+  const originator = typeof cm?.originator === 'string' && cm.originator.length > 0
+    ? cm.originator
+    : (config.originator || 'codex_exec')
   const headers = {
     Authorization: `Bearer ${auth.access}`,
     'chatgpt-account-id': auth.accountId,
     'OpenAI-Beta': 'responses=experimental',
     accept: 'text/event-stream',
     'content-type': 'application/json',
-    originator: config.originator || 'codex_cli_rs',
-    'User-Agent': config.userAgent || 'codex_cli_rs/0.179.0 (deepseek-harness-codex-replica)',
+    'User-Agent': config.userAgent || codexUserAgent({ originator }),
+    'Accept-Encoding': CODEX_ACCEPT_ENCODING,
   }
-  if (options.sessionId !== undefined) {
-    headers['session-id'] = String(options.sessionId)
-    headers['x-client-request-id'] = String(options.sessionId)
-  }
-  if (auth.fedramp === true) headers['x-openai-fedramp'] = 'true'
   const auxiliary = options.purpose === 'session-title'
     || options.purpose === 'auto-review'
     || options.purpose === 'timeline-report'
-  const responsesLite = config.responsesLite === true
-    || (config.responsesLite !== false && requiresResponsesLite(options.model))
-  if (!auxiliary && responsesLite) {
-    headers['x-openai-internal-codex-responses-lite'] = 'true'
-  }
+  const responsesLite = typeof context?.responsesLite === 'boolean'
+    ? context.responsesLite
+    : !auxiliary
+      && (config.responsesLite === true
+        || (config.responsesLite !== false && requiresResponsesLite(options.model)))
+  Object.assign(headers, buildCodexResponseHeaders({
+    body,
+    options,
+    config,
+    url: context?.url ?? subscriptionEndpoint(config),
+    responsesLite,
+  }))
+  if (auth.fedramp === true) headers['x-openai-fedramp'] = 'true'
   validateHeaderEntries(headers)
   return headers
 }

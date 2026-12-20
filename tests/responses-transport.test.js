@@ -1827,6 +1827,93 @@ test('API-key RLite header respects auxiliary purposes and responsesLite overrid
   }
 })
 
+test('API-key requests emit Codex functional headers correlated with body metadata', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init })
+    return sseResponse([
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+    ])
+  }
+  const ctx = { get() { return undefined } }
+  const run = async (options, config = {}) => {
+    for await (const _ of streamResponses(ctx, options, config)) { /* drain */ }
+    const call = calls.at(-1)
+    return { call, body: JSON.parse(call.init.body), headers: call.init.headers }
+  }
+  const userMessage = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }]
+  try {
+    const classic = await run({ model: 'gpt-5.5', sessionId: 'sess-hdr', messages: userMessage }, {
+      baseURL: 'http://127.0.0.1:9/v1',
+    })
+    const cm = classic.body.client_metadata
+    assert.equal(classic.headers.Authorization, 'Bearer test-key')
+    assert.equal(classic.headers['Content-Type'], 'application/json')
+    assert.equal(classic.headers.Accept, 'text/event-stream')
+    assert.equal(classic.headers['Accept-Encoding'], 'zstd,gzip')
+    assert.match(classic.headers['User-Agent'], /^codex_exec\/0\.179\.0 \(/)
+    assert.equal(classic.headers.originator, cm.originator)
+    assert.equal(classic.headers['session-id'], cm.session_id)
+    assert.equal(classic.headers['thread-id'], cm.thread_id)
+    assert.equal(classic.headers['x-client-request-id'], cm.thread_id)
+    assert.equal(classic.headers['x-codex-window-id'], cm['x-codex-window-id'])
+    assert.equal(classic.headers['x-codex-turn-metadata'], cm['x-codex-turn-metadata'])
+    assert.equal(classic.headers['x-codex-beta-features'], 'remote_compaction_v2')
+    assert.equal(classic.headers['x-codex-exclude'], 'tools,usage.attribution')
+    assert.equal(classic.headers['x-codex-exclude-stream-fields'], 'delta.sequence_number,reasoning.added.encrypted_content')
+    assert.equal(classic.headers['x-openai-internal-codex-responses-lite'], undefined)
+    // Localhost mock gateways are not trusted OpenAI destinations.
+    assert.equal(classic.headers['x-codex-installation-id'], undefined)
+
+    const rlite = await run({ model: 'gpt-6.3-astra', sessionId: 'sess-rlite', messages: userMessage }, {
+      baseURL: 'http://127.0.0.1:9/v1',
+    })
+    assert.equal(rlite.headers['x-openai-internal-codex-responses-lite'], 'true')
+
+    const trusted = await run({ model: 'gpt-5.5', sessionId: 'sess-trusted', messages: userMessage }, {
+      baseURL: 'https://api.openai.com/v1',
+    })
+    assert.equal(trusted.headers['x-codex-installation-id'], trusted.body.client_metadata['x-codex-installation-id'])
+
+    const aux = await run({
+      model: 'gpt-6.3-astra',
+      purpose: 'session-title',
+      sessionId: 'sess-aux',
+      messages: [{ role: 'user', source: { kind: 'dsh-session-title-llm' }, content: [{ type: 'text', text: 'title' }] }],
+    }, { responsesLite: true, baseURL: 'http://127.0.0.1:9/v1' })
+    assert.equal(aux.headers['x-openai-internal-codex-responses-lite'], undefined)
+    assert.equal(aux.headers['x-codex-turn-metadata'], undefined)
+    assert.equal(aux.headers['x-codex-window-id'], undefined)
+    assert.equal(aux.headers['session-id'], 'sess-aux')
+
+    const review = await run({
+      model: 'gpt-5.5',
+      sessionId: 'sess-review',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'change' }] },
+        { role: 'user', source: { kind: 'codex-review' }, id: 'r1', content: [{ type: 'text', text: 'review' }] },
+      ],
+    }, { baseURL: 'http://127.0.0.1:9/v1' })
+    const reviewMeta = review.body.client_metadata
+    assert.equal(review.headers['session-id'], reviewMeta.session_id)
+    assert.equal(review.headers['thread-id'], reviewMeta.thread_id)
+    assert.equal(review.headers['x-client-request-id'], reviewMeta.thread_id)
+    assert.equal(review.headers['x-codex-parent-thread-id'], reviewMeta['x-codex-parent-thread-id'])
+    assert.equal(review.headers['x-openai-subagent'], 'review')
+    assert.notEqual(review.headers['session-id'], review.headers['thread-id'])
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
 test('review and subagent tool_search_output only exposes allowed tool definitions', () => {
   const tools = [
     { name: 'tool_search', description: 'search', parameters: { type: 'object', properties: {} } },

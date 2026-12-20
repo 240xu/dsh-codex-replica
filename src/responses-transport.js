@@ -36,6 +36,7 @@ import {
   parseMcpToolName,
 } from './mcp-tools.js'
 import { proxyFetch, resolveSubscriptionAuth, resolveSubscriptionProxy, subscriptionEndpoint, subscriptionHeaders } from './subscription-auth.js'
+import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING } from './codex-headers.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
 // loadable (HMR can re-import this file before exec-sessions is evicted).
@@ -2308,6 +2309,10 @@ export async function* streamResponses(ctx, options, config = {}) {
   let requestUrl
   let requestHeaders
   let fetchImpl = fetch
+  const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
+  const responsesLite = !auxiliary
+    && (config.responsesLite === true
+      || (config.responsesLite !== false && requiresResponsesLite(options.model)))
   if (subscription) {
     let proxy
     try {
@@ -2318,19 +2323,19 @@ export async function* streamResponses(ctx, options, config = {}) {
       return
     }
     requestUrl = subscriptionEndpoint(config)
-    requestHeaders = subscriptionHeaders(subscriptionAuth, options, config)
+    requestHeaders = subscriptionHeaders(subscriptionAuth, options, config, { body, url: requestUrl, responsesLite })
     fetchImpl = config.__fetch ?? ((url, init) => proxyFetch(url, init, proxy))
   } else {
     requestUrl = `${baseURL}/responses`
-    const responsesLite = !isAuxiliaryRequestPurpose(options.purpose)
-      && (config.responsesLite === true
-        || (config.responsesLite !== false && requiresResponsesLite(options.model)))
+    const originator = body.client_metadata?.originator
+      || (typeof config.originator === 'string' && config.originator.length > 0 ? config.originator : 'codex_exec')
     requestHeaders = {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
-      'User-Agent': 'deepseek-harness-codex-replica',
-      ...(responsesLite ? { 'x-openai-internal-codex-responses-lite': 'true' } : {}),
+      'User-Agent': config.userAgent || codexUserAgent({ originator }),
+      'Accept-Encoding': CODEX_ACCEPT_ENCODING,
+      ...buildCodexResponseHeaders({ body, options, config, url: requestUrl, responsesLite }),
     }
   }
   let response

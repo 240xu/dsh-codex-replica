@@ -40,9 +40,13 @@ serialization.
 - SSE parsing into DSH chunks and reasoning replay envelopes (including
   `response.completed.response.output` fallback);
 - subscription authentication headers (`Authorization`, `chatgpt-account-id`,
-  `OpenAI-Beta: responses=experimental`, `session-id`, `x-client-request-id`,
-  and the RLite header for RLite models) and the ChatGPT backend endpoint
-  `https://chatgpt.com/backend-api/codex/responses`.
+  `OpenAI-Beta: responses=experimental`) plus the Codex functional headers
+  (`originator`, `session-id`, `thread-id`, `x-client-request-id`,
+  `x-codex-beta-features`, `x-codex-exclude`, `x-codex-exclude-stream-fields`,
+  `x-codex-turn-metadata`, `x-codex-window-id`, the RLite header for RLite
+  models, the derived `User-Agent`, and `Accept-Encoding: zstd,gzip`; the
+  trusted-OpenAI `x-codex-installation-id` rule applies) and the ChatGPT
+  backend endpoint `https://chatgpt.com/backend-api/codex/responses`.
 
 The subscription routes HTTP through a small HTTPS CONNECT/TLS/HTTP1.1 client in
 `src/subscription-auth.js` (`proxyFetch`), with chunked transfer encoding and
@@ -88,7 +92,9 @@ without registering preset tools at host scope.
 ## Verification
 
 - `tests/subscription-auth.test.js`: vault read, refresh persistence and
-  rotation, legacy reference fallback, account-id extraction, fail-closed proxy.
+  rotation, legacy reference fallback, account-id extraction, fail-closed proxy,
+  and Codex functional header generation (including metadata correlation and
+  trusted-URL installation-id rules).
 - `tests/subscription-transport.test.js`: subscription headers/endpoint
   (including RLite header), classic and RLite body shaping through
   `streamResponses`, `response.done` SSE completion, and model mirroring under

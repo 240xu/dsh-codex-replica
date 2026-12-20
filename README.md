@@ -106,10 +106,15 @@ checkout, isolate `CODEX_HOME`, and run without external network access.
 `scripts/codex-official-parity.js` is a differential mock-gateway check: it
 runs the official Codex 0.179.0 CLI and the DSH Codex Replica against the same
 scripted Responses fixture in the same workspace/HOME/`CODEX_HOME`, then
-compares the captured request bodies field by field. Only nondeterministic IDs,
-timestamps, and timing fields (Chunk ID / Wall time) are canonicalized; all
-model-visible instructions, tools, context blocks, history, metadata, and
-outputs are compared verbatim. Set `CODEX_OFFICIAL_BIN` to an official binary,
-or provide the pinned `codex-0.179.0-linux-x64.tgz` tarball; baseline single-turn
-and scripted `exec_command`/`apply_patch`/`tool_search` + RLite Code Mode
-scenarios are covered.
+compares the captured request bodies and functional HTTP headers field by
+field. Only nondeterministic IDs, timestamps, and timing fields (Chunk ID /
+Wall time) are canonicalized; all model-visible instructions, tools, context
+blocks, history, metadata, outputs, and Codex functional headers are compared
+verbatim. Header IDs are normalized through the same placeholder table as
+`client_metadata` and cross-checked against it. Transport framing
+(`host`/`content-length`) is verified for consistency, while the known DSH
+fetch-layer extras (`accept-language`, `connection`, `sec-fetch-mode`) are
+explicitly exempted. Set `CODEX_OFFICIAL_BIN` to an official binary, or provide
+the pinned `codex-0.179.0-linux-x64.tgz` tarball; baseline single-turn and
+scripted `exec_command`/`apply_patch`/`tool_search` + RLite Code Mode scenarios
+are covered.

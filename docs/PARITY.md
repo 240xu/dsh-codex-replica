@@ -171,6 +171,44 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
   `false` opt-out for non-Codex-compatible backends; the Codex-native shape is
   the default.
 
+### HTTP request headers
+
+`src/codex-headers.js` builds the Codex 0.179.0 Responses header contract for
+both the API-key and ChatGPT-subscription routes:
+
+- static negotiation headers: `x-codex-beta-features: remote_compaction_v2`,
+  `x-codex-exclude: tools,usage.attribution`,
+  `x-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content`;
+- metadata correlation headers: `originator`, `session-id`, `thread-id`,
+  `x-client-request-id` (the thread id), `x-codex-window-id`, and
+  `x-codex-turn-metadata` are taken from the request body's `client_metadata`
+  so their values and ID relationships match the official client. Review and
+  sub-agent requests also carry `x-codex-parent-thread-id` and
+  `x-openai-subagent` from the same metadata (verified against an official
+  `codex exec review` capture);
+- `x-openai-internal-codex-responses-lite: true` is emitted only for RLite
+  turns (classic and auxiliary requests omit it), matching the official
+  `use_responses_lite` condition;
+- `x-codex-installation-id` is emitted only for trusted OpenAI HTTPS
+  destinations (`api.openai.com`, `chatgpt.com`, staging/gov hosts), matching
+  Codex's `add_responses_installation_id` trust check; local/custom gateways do
+  not receive it;
+- `User-Agent` follows Codex's shape
+  `<originator>/0.179.0 (<os name> <os version>; <arch>) <TERM> (<originator>; 0.179.0)`
+  (overridable with `config.userAgent`), and `Accept-Encoding` is `zstd,gzip`
+  (`CODEX_ACCEPT_ENCODING`), matching the captured official requests.
+
+Residual transport-layer differences are intentional and explicitly whitelisted
+in `scripts/codex-official-parity.js`: the API-key route uses the DSH host's
+global `fetch` (Node/undici), which injects `accept-language: *`,
+`connection: keep-alive`, and `sec-fetch-mode: cors`; `host` differs by mock
+port, and `content-length` is derived from the actual serialized body (checked
+for consistency rather than compared across differing opaque ID lengths).
+`user-agent` and `accept-encoding` are bundle-controlled and are compared
+exactly. The subscription route uses the bundle's HTTP/1.1 `proxyFetch`
+(`Connection: close`) and now sends the same functional headers and
+`Accept-Encoding: zstd,gzip`.
+
 ### DSH MCP, skills and plugin-tool integration
 
 The preset installs a dynamic filtered `ToolRegistry` root through DSH's
@@ -750,9 +788,14 @@ provider.
    runs the official Codex 0.179.0 CLI and the Codex Replica against identical
    deterministic Responses fixtures in the same workspace/HOME/`CODEX_HOME`
    (including the official-installed system skills and shared `installation_id`),
-   then compares full request bodies. Only nondeterministic IDs, timestamps,
-   and runtime `Chunk ID`/`Wall time` values are canonicalized; all remaining
-   strings and structure are compared verbatim. Covered scenarios include
+   then compares full request bodies and functional HTTP headers. Only
+   nondeterministic IDs, timestamps, and runtime `Chunk ID`/`Wall time` values
+   are canonicalized; all remaining strings, structure, and functional headers
+   are compared verbatim. Header IDs are canonicalized with the same placeholder
+   table as `client_metadata` and validated against it; transport framing
+   (`host`/`content-length`) is consistency-checked, and the known DSH
+   fetch-layer extras (`accept-language`, `connection`, `sec-fetch-mode`) are
+   exempted. Covered scenarios include
    gpt-5.5 and gpt-6.3-astra baselines and scripted classic/RLite tool chains
    (`exec_command`, reasoning replay, custom `apply_patch`, native
    `tool_search`, RLite `exec` nested tools, `list_agent_models`, `sleep`,
@@ -830,6 +873,8 @@ provider.
 - `src/model-profiles.js`, `assets/model-profiles.json` — official Codex model
   profiles; `assets/gpt-6/provenance.json` records extracted prompt assets
 - `src/responses-transport.js` — classical + RLite Responses transport
+- `src/codex-headers.js` — Codex functional HTTP request headers, metadata
+  correlation, and derived User-Agent
 - `src/provider.js`, `src/provider-entry.js` — provider routes and bridge rows
 - `src/subscription-auth.js` — WSL043 vault/OAuth/proxy bridge
 - `src/bridge-config.js`, `src/bridge-settings.js`, `client.js` — binding table
