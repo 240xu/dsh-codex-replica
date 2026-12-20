@@ -1,0 +1,248 @@
+import './helpers/isolated-env.js'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createMcpResourceToolOverrides, wrapMcpToolDefinition } from '../src/mcp-runtime.js'
+
+const TINY_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+const TINY_WAV = 'UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eoCGjJGTk5GNh4B6dHBtbW9zeX+Fi5CTk5KOiIF8dXBtbW5yd36Eio+Tk5KPiYN9dnFubG5xdn2DiY+Sk5OPioR+d3JubW1wdXyBiI6Sk5OQi4V/eXNvbW1wdHqAh42Rk5ORjIaAenRvbW1vc3mAhoyQk5ORjYeBe3VwbW1ucnh/hIuQk5OSjomCfHZxbW1ucXd9g4qPkpSSj4qDfXdxbm1tcXZ8gomOkpOTkIuEf3hybm1tcHV7gYeNkZOTkIyGgHlzb21tb3R6gIaMkZOTkY2HgHp0cG1tb3N5f4WLkJOTko6IgXx1cG1tbnJ3foSKj5OTko+Jg312cW5sbnF2fYOJj5KTk4+KhH53cm5tbXB1fIGIjpKTk5CLhX95c29tbXB0eoCHjZGTk5GMhoB6dG9tbW9zeYCGjJCTk5GNh4F7dXBtbW5yeH+Ei5CTk5KOiYJ8dnFtbW5xd32Dio+SlJKPioN9d3FubW1xdnyCiY6Sk5OQi4R/eHJubW1wdXuBh42Rk5OQjIaAeXNvbW1vdHqAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eg=='
+
+const RESOURCE_LINK = {
+  name: 'linked',
+  title: 'Linked Resource',
+  uri: 'mock://linked',
+  description: 'A linked resource',
+  mimeType: 'text/plain',
+  size: 42,
+  annotations: { audience: ['user'], priority: 0.5 },
+  type: 'resource_link',
+}
+const CANONICAL_RESOURCE_LINK = {
+  type: 'resource_link',
+  uri: 'mock://linked',
+  name: 'linked',
+  title: 'Linked Resource',
+  description: 'A linked resource',
+  mimeType: 'text/plain',
+  size: 42,
+  annotations: { audience: ['user'], priority: 0.5 },
+}
+
+function deferredTool(execute) {
+  return {
+    name: 'mcp__mock__content_blocks',
+    description: 'Return content blocks',
+    parameters: { type: 'object', properties: {} },
+    execute,
+  }
+}
+
+test('wrapped MCP values strip host attachment metadata and restore canonical content-block key order', async () => {
+  const definition = deferredTool(async () => ({
+    content: [
+      { type: 'text', text: 'BLOCK-ONE' },
+      { type: 'image', data: TINY_PNG, mimeType: 'image/png', attachment: { attachmentId: 'sha256:host' } },
+      { type: 'audio', data: TINY_WAV, mimeType: 'audio/wav' },
+      RESOURCE_LINK,
+      { type: 'resource', resource: { mimeType: 'text/plain', text: 'EMBEDDED-TEXT', uri: 'mock://embedded' } },
+    ],
+    isError: false,
+  }))
+  const wrapped = wrapMcpToolDefinition(definition)
+  const value = await wrapped.execute({}, {})
+  assert.equal(value.isError, false)
+  assert.deepEqual(value.content, [
+    { type: 'text', text: 'BLOCK-ONE' },
+    { type: 'image', data: TINY_PNG, mimeType: 'image/png' },
+    { type: 'audio', data: TINY_WAV, mimeType: 'audio/wav' },
+    CANONICAL_RESOURCE_LINK,
+    { type: 'resource', resource: { uri: 'mock://embedded', mimeType: 'text/plain', text: 'EMBEDDED-TEXT' } },
+  ])
+  assert.deepEqual(Object.keys(value), ['content', 'isError'])
+  assert.equal(JSON.stringify(value.content[3]), JSON.stringify(CANONICAL_RESOURCE_LINK))
+})
+
+test('wrapped MCP render emits header, image/audio data URLs, and canonical JSON for resource blocks', async () => {
+  const definition = deferredTool(async () => ({
+    content: [
+      { type: 'text', text: 'BLOCK-ONE' },
+      { type: 'image', data: TINY_PNG, mimeType: 'image/png', attachment: { attachmentId: 'sha256:host' } },
+      { type: 'audio', data: TINY_WAV, mimeType: 'audio/wav' },
+      RESOURCE_LINK,
+    ],
+    isError: false,
+  }))
+  const wrapped = wrapMcpToolDefinition(definition)
+  const value = await wrapped.execute({}, {})
+  const blocks = wrapped.output.render({}, value)
+  assert.match(blocks[0].text, /^Wall time: [0-9.]+ seconds\nOutput:$/)
+  assert.deepEqual(blocks.slice(1), [
+    { type: 'text', text: 'BLOCK-ONE' },
+    { type: 'image', dataUrl: `data:image/png;base64,${TINY_PNG}` },
+    { type: 'audio', audioUrl: `data:audio/wav;base64,${TINY_WAV}` },
+    { type: 'text', text: JSON.stringify(CANONICAL_RESOURCE_LINK) },
+  ])
+})
+
+test('wrapped MCP render prefers non-null structuredContent as a single JSON text block', async () => {
+  const definition = deferredTool(async () => ({
+    content: [{ type: 'text', text: 'IGNORED' }, { type: 'image', data: TINY_PNG, mimeType: 'image/png' }],
+    structuredContent: { value: 'STRUCTURED', nested: { n: 1 } },
+    isError: false,
+  }))
+  const wrapped = wrapMcpToolDefinition(definition)
+  const value = await wrapped.execute({}, {})
+  assert.deepEqual(value.structuredContent, { value: 'STRUCTURED', nested: { n: 1 } })
+  const blocks = wrapped.output.render({}, value)
+  assert.equal(blocks.length, 1)
+  assert.match(blocks[0].text, /^Wall time: [0-9.]+ seconds\nOutput:\n\{"value":"STRUCTURED","nested":\{"n":1\}\}$/)
+})
+
+test('wrapped MCP render treats null structuredContent as absent and preserves data URLs', async () => {
+  const definition = deferredTool(async () => ({
+    content: [
+      { type: 'text', text: 'NULL-STRUCTURED' },
+      { type: 'image', data: `data:image/png;base64,${TINY_PNG}`, mimeType: 'image/png' },
+      { type: 'audio', data: `data:audio/wav;base64,${TINY_WAV}`, mimeType: 'audio/wav' },
+    ],
+    structuredContent: null,
+    isError: false,
+  }))
+  const wrapped = wrapMcpToolDefinition(definition)
+  const value = await wrapped.execute({}, {})
+  assert.equal(value.structuredContent, null)
+  const blocks = wrapped.output.render({}, value)
+  assert.deepEqual(blocks.slice(1), [
+    { type: 'text', text: 'NULL-STRUCTURED' },
+    { type: 'image', dataUrl: `data:image/png;base64,${TINY_PNG}` },
+    { type: 'audio', audioUrl: `data:audio/wav;base64,${TINY_WAV}` },
+  ])
+})
+
+test('wrapped MCP render serializes malformed media blocks as JSON text', async () => {
+  const definition = deferredTool(async () => ({
+    content: [
+      { type: 'image', mimeType: 'image/png' },
+      { type: 'audio', mimeType: 'audio/wav' },
+    ],
+    isError: false,
+  }))
+  const wrapped = wrapMcpToolDefinition(definition)
+  const value = await wrapped.execute({}, {})
+  const blocks = wrapped.output.render({}, value)
+  assert.deepEqual(blocks.slice(1), [
+    { type: 'text', text: JSON.stringify({ type: 'image', mimeType: 'image/png' }) },
+    { type: 'text', text: JSON.stringify({ type: 'audio', mimeType: 'audio/wav' }) },
+  ])
+})
+
+function resourceService(servers) {
+  const layers = {
+    merge(_agent, select) {
+      return select({ servers })
+    },
+  }
+  return { layers }
+}
+
+test('list_mcp_resources rejects cursor without server and trims optional strings', async () => {
+  const requests = []
+  const provider = {
+    async request(request) {
+      requests.push(request)
+      return { resources: [] }
+    },
+  }
+  const service = resourceService(new Map([['mock', provider]]))
+  const overrides = createMcpResourceToolOverrides(service)
+  const list = overrides.get('list_mcp_resources')
+  await assert.rejects(
+    () => list.execute({ cursor: 'res-page-2' }, {}),
+    /^Error: cursor can only be used when a server is specified$/,
+  )
+  assert.equal(requests.length, 0)
+  const result = await list.execute({ server: '  mock  ', cursor: '   ' }, {})
+  assert.equal(result, JSON.stringify({ server: 'mock', resources: [] }))
+  assert.deepEqual(requests, [{ method: 'resources/list' }])
+})
+
+test('aggregate resource listing follows nextCursor for every server, sorts by server, and omits nextCursor', async () => {
+  const calls = []
+  const server = (name) => ({
+    async request(request) {
+      calls.push([name, request])
+      if (request.method === 'resources/list') {
+        if (request.cursor === undefined) {
+          return { resources: [{ uri: `${name}://one`, name: `${name}-one` }], nextCursor: 'p2' }
+        }
+        if (request.cursor === 'p2') {
+          return { resources: [{ uri: `${name}://two`, name: `${name}-two` }] }
+        }
+      }
+      if (request.method === 'resources/templates/list') {
+        return { resourceTemplates: [{ uriTemplate: `${name}://item/{id}`, name: `${name}-item` }] }
+      }
+      throw new Error('unexpected request')
+    },
+  })
+  const service = resourceService(new Map([['beta', server('beta')], ['alpha', server('alpha')]]))
+  const overrides = createMcpResourceToolOverrides(service)
+  const list = overrides.get('list_mcp_resources')
+  const templates = overrides.get('list_mcp_resource_templates')
+  const resourcesJson = await list.execute({}, {})
+  assert.equal(resourcesJson, JSON.stringify({
+    resources: [
+      { server: 'alpha', uri: 'alpha://one', name: 'alpha-one' },
+      { server: 'alpha', uri: 'alpha://two', name: 'alpha-two' },
+      { server: 'beta', uri: 'beta://one', name: 'beta-one' },
+      { server: 'beta', uri: 'beta://two', name: 'beta-two' },
+    ],
+  }))
+  const templatesJson = await templates.execute({}, {})
+  assert.equal(templatesJson, JSON.stringify({
+    resourceTemplates: [
+      { server: 'alpha', uriTemplate: 'alpha://item/{id}', name: 'alpha-item' },
+      { server: 'beta', uriTemplate: 'beta://item/{id}', name: 'beta-item' },
+    ],
+  }))
+  assert.deepEqual(calls.filter(([name]) => name === 'alpha'), [
+    ['alpha', { method: 'resources/list' }],
+    ['alpha', { method: 'resources/list', cursor: 'p2' }],
+    ['alpha', { method: 'resources/templates/list' }],
+  ])
+})
+
+test('single-server resource listing forwards cursor and translates JSON-RPC errors to official wording', async () => {
+  const requests = []
+  const provider = {
+    async request(request) {
+      requests.push(request)
+      if (request.cursor === 'bad') {
+        throw new Error('MCP resources/list failed: JSON-RPC error -32602: invalid cursor: bad')
+      }
+      if (request.cursor === 'res-page-2') {
+        return { resources: [{ uri: 'mock://page2', name: 'page2' }] }
+      }
+      return { resources: [{ uri: 'mock://page1', name: 'page1' }], nextCursor: 'res-page-2' }
+    },
+  }
+  const service = resourceService(new Map([['mock', provider]]))
+  const overrides = createMcpResourceToolOverrides(service)
+  const list = overrides.get('list_mcp_resources')
+  assert.equal(
+    await list.execute({ server: 'mock' }, {}),
+    JSON.stringify({ server: 'mock', resources: [{ server: 'mock', uri: 'mock://page1', name: 'page1' }], nextCursor: 'res-page-2' }),
+  )
+  assert.equal(
+    await list.execute({ server: 'mock', cursor: 'res-page-2' }, {}),
+    JSON.stringify({ server: 'mock', resources: [{ server: 'mock', uri: 'mock://page2', name: 'page2' }] }),
+  )
+  await assert.rejects(
+    () => list.execute({ server: 'mock', cursor: 'bad' }, {}),
+    /^Error: resources\/list failed: resources\/list failed for `mock`: Mcp error: -32602: invalid cursor: bad$/,
+  )
+  assert.deepEqual(requests, [
+    { method: 'resources/list' },
+    { method: 'resources/list', cursor: 'res-page-2' },
+    { method: 'resources/list', cursor: 'bad' },
+  ])
+})

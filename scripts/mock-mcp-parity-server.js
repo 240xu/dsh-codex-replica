@@ -4,11 +4,33 @@ import { createInterface } from 'node:readline'
 
 const SUPPORTED = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05', '2024-10-07'])
 const noInstructions = process.argv.includes('--no-instructions')
+const paginate = process.argv.includes('--paginate')
+const prefixArg = process.argv.find((arg) => arg.startsWith('--resource-prefix='))
+const resourcePrefix = prefixArg === undefined ? 'mock' : prefixArg.slice('--resource-prefix='.length)
 const instructions = noInstructions
   ? ''
   : process.env.MCP_PARITY_INSTRUCTIONS !== undefined
     ? process.env.MCP_PARITY_INSTRUCTIONS
     : 'Mock MCP server for parity tests.\nSecond line should be summarized to the first line.'
+
+// 1x1 transparent PNG and a 100 ms 8 kHz mono 8-bit PCM WAV (deterministic).
+const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+const TINY_WAV_BASE64 = 'UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eoCGjJGTk5GNh4B6dHBtbW9zeX+Fi5CTk5KOiIF8dXBtbW5yd36Eio+Tk5KPiYN9dnFubG5xdn2DiY+Sk5OPioR+d3JubW1wdXyBiI6Sk5OQi4V/eXNvbW1wdHqAh42Rk5ORjIaAenRvbW1vc3mAhoyQk5ORjYeBe3VwbW1ucnh/hIuQk5OSjomCfHZxbW1ucXd9g4qPkpSSj4qDfXdxbm1tcXZ8gomOkpOTkIuEf3hybm1tcHV7gYeNkZOTkIyGgHlzb21tb3R6gIaMkZOTkY2HgHp0cG1tb3N5f4WLkJOTko6IgXx1cG1tbnJ3foSKj5OTko+Jg312cW5sbnF2fYOJj5KTk4+KhH53cm5tbXB1fIGIjpKTk5CLhX95c29tbXB0eoCHjZGTk5GMhoB6dG9tbW9zeYCGjJCTk5GNh4F7dXBtbW5yeH+Ei5CTk5KOiYJ8dnFtbW5xd32Dio+SlJKPioN9d3FubW1xdnyCiY6Sk5OQi4R/eHJubW1wdXuBh42Rk5OQjIaAeXNvbW1vdHqAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eg=='
+const RESOURCE_LINK = {
+  type: 'resource_link',
+  uri: 'mock://linked',
+  name: 'linked',
+  title: 'Linked Resource',
+  description: 'A linked resource',
+  mimeType: 'text/plain',
+  size: 42,
+  annotations: { audience: ['user'], priority: 0.5 },
+}
+const MINIMAL_RESOURCE_LINK = {
+  type: 'resource_link',
+  uri: 'mock://minimal-linked',
+  name: 'minimal',
+}
 
 const richSchema = {
   $schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -129,6 +151,106 @@ const TOOLS = [
     },
   },
   {
+    name: 'output_schema_invalid',
+    description: 'Declare an output schema and return mismatched structured content',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: {
+      type: 'object',
+      properties: { value: { type: 'string' } },
+      required: ['value'],
+    },
+  },
+  {
+    name: 'output_schema_null',
+    description: 'Declare an output schema and return null structured content',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    outputSchema: {
+      type: 'object',
+      properties: { value: { type: 'string' } },
+      required: ['value'],
+    },
+  },
+  {
+    name: 'content_blocks',
+    description: 'Return text, image, audio, and resource_link content blocks',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'image_only',
+    description: 'Return a single image content block',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'audio_only',
+    description: 'Return a single audio content block',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'resource_link_only',
+    description: 'Return a single resource_link content block',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'minimal_resource_link',
+    description: 'Return a minimal resource_link content block',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'image_data_url',
+    description: 'Return an image block whose data field is already a data URL',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'audio_data_url',
+    description: 'Return an audio block whose data field is already a data URL',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'structured_blocks',
+    description: 'Return structured content alongside text, image, and resource_link blocks',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'structured_null',
+    description: 'Return null structured content alongside text',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'structured_empty',
+    description: 'Return empty object structured content alongside text',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'iserror_blocks',
+    description: 'Return isError true with text, image, and resource_link blocks',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'iserror_structured',
+    description: 'Return isError true with structured content',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'embedded_resource',
+    description: 'Return an embedded resource content block',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
     name: 'rpc_error',
     description: 'Fail with a JSON-RPC error',
     annotations: { readOnlyHint: true },
@@ -180,6 +302,22 @@ const RESOURCES = [
 const RESOURCE_TEMPLATES = [
   { uriTemplate: 'mock://item/{id}', name: 'item', description: 'Item by id', mimeType: 'text/plain' },
 ]
+const PAGINATED_RESOURCES = {
+  first: [
+    { uri: `${resourcePrefix}://page1`, name: `${resourcePrefix}-page1`, description: 'First page resource', mimeType: 'text/plain' },
+  ],
+  second: [
+    { uri: `${resourcePrefix}://page2`, name: `${resourcePrefix}-page2`, description: 'Second page resource', mimeType: 'text/plain' },
+  ],
+}
+const PAGINATED_TEMPLATES = {
+  first: [
+    { uriTemplate: `${resourcePrefix}://item/{id}`, name: `${resourcePrefix}-item`, description: 'Item template', mimeType: 'text/plain' },
+  ],
+  second: [
+    { uriTemplate: `${resourcePrefix}://thing/{id}`, name: `${resourcePrefix}-thing`, description: 'Thing template', mimeType: 'text/plain' },
+  ],
+}
 
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`)
@@ -259,6 +397,128 @@ function handleRequest(message) {
       reply({ content: [{ type: 'text', text: 'MISSING-STRUCTURED' }], isError: false })
       return
     }
+    if (name === 'output_schema_invalid') {
+      reply({
+        content: [{ type: 'text', text: 'INVALID-STRUCTURED-TEXT' }],
+        structuredContent: { value: 123 },
+        isError: false,
+      })
+      return
+    }
+    if (name === 'output_schema_null') {
+      reply({
+        content: [{ type: 'text', text: 'NULL-SCHEMA-TEXT' }],
+        structuredContent: null,
+        isError: false,
+      })
+      return
+    }
+    if (name === 'content_blocks') {
+      reply({
+        content: [
+          { type: 'text', text: 'BLOCK-ONE' },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png' },
+          { type: 'text', text: 'BLOCK-TWO' },
+          { type: 'audio', data: TINY_WAV_BASE64, mimeType: 'audio/wav' },
+          RESOURCE_LINK,
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'image_only') {
+      reply({
+        content: [{ type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png' }],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'audio_only') {
+      reply({
+        content: [{ type: 'audio', data: TINY_WAV_BASE64, mimeType: 'audio/wav' }],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'resource_link_only') {
+      reply({ content: [RESOURCE_LINK], isError: false })
+      return
+    }
+    if (name === 'minimal_resource_link') {
+      reply({ content: [MINIMAL_RESOURCE_LINK], isError: false })
+      return
+    }
+    if (name === 'image_data_url') {
+      reply({
+        content: [{ type: 'image', data: `data:image/png;base64,${TINY_PNG_BASE64}`, mimeType: 'image/png' }],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'audio_data_url') {
+      reply({
+        content: [{ type: 'audio', data: `data:audio/wav;base64,${TINY_WAV_BASE64}`, mimeType: 'audio/wav' }],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'structured_blocks') {
+      reply({
+        content: [
+          { type: 'text', text: 'STRUCTURED-BLOCKS-TEXT' },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png' },
+          RESOURCE_LINK,
+        ],
+        structuredContent: { value: 'STRUCTURED-BLOCKS', nested: { n: 1 } },
+        isError: false,
+      })
+      return
+    }
+    if (name === 'structured_null') {
+      reply({
+        content: [{ type: 'text', text: 'NULL-STRUCTURED-TEXT' }],
+        structuredContent: null,
+        isError: false,
+      })
+      return
+    }
+    if (name === 'structured_empty') {
+      reply({
+        content: [{ type: 'text', text: 'EMPTY-STRUCTURED-TEXT' }],
+        structuredContent: {},
+        isError: false,
+      })
+      return
+    }
+    if (name === 'iserror_blocks') {
+      reply({
+        content: [
+          { type: 'text', text: 'ISERROR-TEXT' },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png' },
+          RESOURCE_LINK,
+        ],
+        isError: true,
+      })
+      return
+    }
+    if (name === 'iserror_structured') {
+      reply({
+        content: [{ type: 'text', text: 'ISERROR-STRUCTURED-TEXT' }],
+        structuredContent: { value: 'ISERROR-STRUCTURED' },
+        isError: true,
+      })
+      return
+    }
+    if (name === 'embedded_resource') {
+      reply({
+        content: [{
+          type: 'resource',
+          resource: { uri: 'mock://embedded', mimeType: 'text/plain', text: 'EMBEDDED-TEXT' },
+        }],
+        isError: false,
+      })
+      return
+    }
     if (name === 'rpc_error') {
       fail(-32000, 'MCP-RPC-BOOM')
       return
@@ -274,10 +534,48 @@ function handleRequest(message) {
     fail(-32602, `unknown tool: ${String(name)}`)
     return
   }
-  if (method === 'resources/list') { reply({ resources: RESOURCES }); return }
-  if (method === 'resources/templates/list') { reply({ resourceTemplates: RESOURCE_TEMPLATES }); return }
+  if (method === 'resources/list') {
+    if (!paginate) { reply({ resources: RESOURCES }); return }
+    const cursor = params?.cursor
+    if (cursor === undefined || cursor === null) {
+      reply({ resources: PAGINATED_RESOURCES.first, nextCursor: 'res-page-2' })
+      return
+    }
+    if (cursor === 'res-page-2') {
+      reply({ resources: PAGINATED_RESOURCES.second })
+      return
+    }
+    fail(-32602, `invalid cursor: ${String(cursor)}`)
+    return
+  }
+  if (method === 'resources/templates/list') {
+    if (!paginate) { reply({ resourceTemplates: RESOURCE_TEMPLATES }); return }
+    const cursor = params?.cursor
+    if (cursor === undefined || cursor === null) {
+      reply({ resourceTemplates: PAGINATED_TEMPLATES.first, nextCursor: 'tpl-page-2' })
+      return
+    }
+    if (cursor === 'tpl-page-2') {
+      reply({ resourceTemplates: PAGINATED_TEMPLATES.second })
+      return
+    }
+    fail(-32602, `invalid cursor: ${String(cursor)}`)
+    return
+  }
   if (method === 'resources/read') {
     const uri = params?.uri
+    if (paginate) {
+      const page = /^(.+):\/\/page([12])$/.exec(String(uri))
+      if (page !== null && page[1] === resourcePrefix) {
+        reply({ contents: [{ uri, mimeType: 'text/plain', text: `PAGE${page[2]}:${resourcePrefix}` }] })
+        return
+      }
+      const item = new RegExp(`^${resourcePrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}://(item|thing)/(.+)$`).exec(String(uri))
+      if (item !== null) {
+        reply({ contents: [{ uri, mimeType: 'text/plain', text: `${item[1].toUpperCase()}:${resourcePrefix}:${item[2]}` }] })
+        return
+      }
+    }
     if (uri === 'mock://greeting') {
       reply({ contents: [{ uri, mimeType: 'text/plain', text: 'MOCK-RESOURCE' }] })
       return

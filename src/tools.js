@@ -178,12 +178,38 @@ function codeModeOutput() {
       const blocks = [{ type: 'text', text: header }]
       if (body.length > 0) {
         for (const chunk of body.split('\u0000')) {
-          if (chunk.length > 0) blocks.push({ type: 'text', text: chunk })
+          if (chunk.length === 0) continue
+          const media = decodeCodeModeMedia(chunk)
+          if (media !== undefined) blocks.push(media)
+          else blocks.push({ type: 'text', text: chunk })
         }
       }
       return blocks
     },
   }
+}
+
+const CODE_MODE_MEDIA_PREFIX = '\u0001codex-media:'
+
+function encodeCodeModeMedia(kind, url) {
+  return `${CODE_MODE_MEDIA_PREFIX}${JSON.stringify({ kind, url })}`
+}
+
+function decodeCodeModeMedia(chunk) {
+  if (typeof chunk !== 'string' || !chunk.startsWith(CODE_MODE_MEDIA_PREFIX)) return undefined
+  let parsed
+  try {
+    parsed = JSON.parse(chunk.slice(CODE_MODE_MEDIA_PREFIX.length))
+  } catch {
+    return undefined
+  }
+  if (parsed?.kind === 'image' && typeof parsed.url === 'string' && parsed.url.length > 0) {
+    return { type: 'image', dataUrl: parsed.url }
+  }
+  if (parsed?.kind === 'audio' && typeof parsed.url === 'string' && parsed.url.length > 0) {
+    return { type: 'audio', audioUrl: parsed.url }
+  }
+  return undefined
 }
 
 async function resolveCwd(ctx, exec) {
@@ -1460,7 +1486,10 @@ export function registerTools(ctx, config = {}) {
           return { content: result.content ?? [], isError: false }
         }
         if (result.isError === true) {
-          const message = contentText(result.content) || result.error?.message || `${dshName} failed`
+          const rawMessage = result.error?.message || contentText(result.content) || `${dshName} failed`
+          const message = String(rawMessage).startsWith('Error: ')
+            ? String(rawMessage).slice('Error: '.length)
+            : String(rawMessage)
           throw new Error(message)
         }
         let value = result.value
@@ -1701,6 +1730,13 @@ export function registerTools(ctx, config = {}) {
         if (message.type === 'output') {
           if (typeof message.text === 'string') {
             cell.output.push(message.text)
+            notifyWaiters()
+          }
+          return
+        }
+        if (message.type === 'media') {
+          if ((message.kind === 'image' || message.kind === 'audio') && typeof message.url === 'string' && message.url.length > 0) {
+            cell.output.push(encodeCodeModeMedia(message.kind, message.url))
             notifyWaiters()
           }
           return

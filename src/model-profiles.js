@@ -10,6 +10,7 @@ export const MODEL_PROFILES = Object.freeze(profiled.models)
 
 export const CLASSIC_MODEL_PROFILE = Object.freeze({
   useResponsesLite: false,
+  inputModalities: ['text', 'image'],
   toolMode: null,
   multiAgentVersion: null,
   includeSkillsUsageInstructions: true,

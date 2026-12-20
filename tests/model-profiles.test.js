@@ -19,6 +19,7 @@ test('official model profiles distinguish classic gpt-5.5 from gpt-6 Responses L
   assert.deepEqual(gpt6.supportedReasoningEfforts[0], { effort: 'low', description: 'Fast responses with lighter reasoning' })
   assert.equal(gpt6.defaultReasoningSummary, 'none')
   assert.equal(requiresResponsesLite('gpt-6.3-astra'), true)
+  assert.deepEqual(gpt6.inputModalities, ['text', 'image', 'audio'])
   assert.equal(requiresResponsesLite('gpt-5.6-luna'), true)
 
   const gpt55 = getModelProfile('gpt-5.5')
@@ -29,6 +30,7 @@ test('official model profiles distinguish classic gpt-5.5 from gpt-6 Responses L
   assert.equal(gpt55.description, 'Legacy coding model.')
   assert.equal(gpt55.showInPicker, true)
   assert.equal(requiresResponsesLite('gpt-5.5'), false)
+  assert.deepEqual(gpt55.inputModalities, ['text', 'image'])
 
   assert.equal(getModelProfile('unknown-model'), null)
   assert.equal(profileFor('unknown-model').useResponsesLite, false)

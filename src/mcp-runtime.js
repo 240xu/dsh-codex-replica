@@ -22,6 +22,50 @@ function wallTimeOf(value) {
   return 0
 }
 
+const BLOCK_FIELD_ORDER = Object.freeze({
+  text: ['type', 'text', 'annotations', '_meta'],
+  image: ['type', 'data', 'mimeType', 'annotations', '_meta'],
+  audio: ['type', 'data', 'mimeType', 'annotations', '_meta'],
+  resource_link: ['type', 'uri', 'name', 'title', 'description', 'mimeType', 'size', 'annotations', 'icons', '_meta'],
+  resource: ['type', 'resource', 'annotations', '_meta'],
+})
+
+const RESOURCE_FIELD_ORDER = ['uri', 'mimeType', 'text', 'blob', '_meta']
+
+function reorderFields(value, order) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
+  const ordered = {}
+  for (const key of order) {
+    if (Object.hasOwn(value, key)) ordered[key] = value[key]
+  }
+  for (const key of Object.keys(value)) {
+    if (!Object.hasOwn(ordered, key)) ordered[key] = value[key]
+  }
+  return ordered
+}
+
+// DSH's MCP client validates result blocks into its own schema and annotates
+// admitted images with a host `attachment` reference. Official Codex keeps the
+// server's raw MCP content blocks, so strip the host-only field and restore
+// the standard MCP field order before exposing the value to the model or Code
+// Mode.
+function normalizeMcpContentBlock(block) {
+  if (block === null || typeof block !== 'object' || Array.isArray(block)) return block
+  const copy = { ...block }
+  delete copy.attachment
+  const order = BLOCK_FIELD_ORDER[copy.type]
+  if (copy.type === 'resource' && copy.resource !== null && typeof copy.resource === 'object' && !Array.isArray(copy.resource)) {
+    copy.resource = reorderFields(copy.resource, RESOURCE_FIELD_ORDER)
+  }
+  return order === undefined ? copy : reorderFields(copy, order)
+}
+
+function mcpMediaDataUrl(block) {
+  if (typeof block?.data !== 'string' || typeof block?.mimeType !== 'string') return undefined
+  if (block.data.startsWith('data:')) return block.data
+  return `data:${block.mimeType};base64,${block.data}`
+}
+
 function renderMcpToolValue(value) {
   const header = `Wall time: ${wallTimeOf(value).toFixed(4)} seconds\nOutput:`
   if (value !== null && typeof value === 'object'
@@ -36,11 +80,9 @@ function renderMcpToolValue(value) {
     } else if (block?.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
       // Preserve image data as a data URL content item; the transport turns
       // it into an input_image item when possible.
-      const data = block.data.startsWith('data:') ? block.data : `data:${block.mimeType};base64,${block.data}`
-      blocks.push({ type: 'image', dataUrl: data })
+      blocks.push({ type: 'image', dataUrl: mcpMediaDataUrl(block) })
     } else if (block?.type === 'audio' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
-      const data = block.data.startsWith('data:') ? block.data : `data:${block.mimeType};base64,${block.data}`
-      blocks.push({ type: 'text', text: data })
+      blocks.push({ type: 'audio', audioUrl: mcpMediaDataUrl(block) })
     } else if (block !== undefined) {
       blocks.push({ type: 'text', text: JSON.stringify(block) })
     }
@@ -63,7 +105,7 @@ export function wrapMcpToolDefinition(definition, knownServers = []) {
     const started = Date.now()
     try {
       const value = await original.execute(args, exec)
-      const content = Array.isArray(value?.content) ? value.content : []
+      const content = Array.isArray(value?.content) ? value.content.map(normalizeMcpContentBlock) : []
       const out = { content }
       if (value !== null && typeof value === 'object' && value.structuredContent !== undefined) {
         out.structuredContent = value.structuredContent
@@ -136,20 +178,43 @@ function resourceListMethod(name) {
   return name === 'list_mcp_resource_templates' ? 'resources/templates/list' : 'resources/list'
 }
 
+function normalizeOptionalString(value) {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function translateResourceError(error, method, server) {
+  const message = String(error?.message ?? error)
+  const match = /^MCP (resources\/list|resources\/templates\/list|resources\/read) failed: JSON-RPC error (-?\d+): ([\s\S]*)$/.exec(message)
+  if (match === null) return error
+  const operation = match[1]
+  if (method !== undefined && operation !== method) return error
+  return new Error(`${operation} failed: ${operation} failed for \`${server}\`: Mcp error: ${match[2]}: ${match[3]}`)
+}
+
 async function executeResourceTool(name, args, exec, service) {
   const servers = resourceServers(service, exec)
-  const requestedServer = typeof args?.server === 'string' && args.server.length > 0 ? args.server : undefined
+  const requestedServer = normalizeOptionalString(args?.server)
   if (name === 'read_mcp_resource') {
     if (requestedServer === undefined) throw new Error('invalid arguments: server is required')
     const provider = servers.get(requestedServer)
     if (provider === undefined) throw new Error(`unknown MCP server '${requestedServer}' for the selected environment`)
-    const uri = typeof args?.uri === 'string' ? args.uri : ''
-    const result = await provider.request({ method: 'resources/read', uri }, exec)
+    const uri = normalizeOptionalString(args?.uri) ?? ''
+    let result
+    try {
+      result = await provider.request({ method: 'resources/read', uri }, exec)
+    } catch (error) {
+      throw translateResourceError(error, 'resources/read', requestedServer)
+    }
     return JSON.stringify({ server: requestedServer, uri, ...result })
   }
   const key = resourceListKey(name)
   const method = resourceListMethod(name)
-  const cursor = typeof args?.cursor === 'string' && args.cursor.length > 0 ? args.cursor : undefined
+  const cursor = normalizeOptionalString(args?.cursor)
+  if (requestedServer === undefined && cursor !== undefined) {
+    throw new Error('cursor can only be used when a server is specified')
+  }
   const itemOrder = name === 'list_mcp_resource_templates'
     ? ['uriTemplate', 'name', 'title', 'description', 'mimeType', 'annotations', '_meta']
     : ['uri', 'name', 'title', 'description', 'mimeType', 'size', 'annotations', '_meta']
@@ -165,34 +230,40 @@ async function executeResourceTool(name, args, exec, service) {
     }
     return ordered
   }
-  const fetchServer = async (server, provider) => {
-    const request = { method, ...(cursor === undefined ? {} : { cursor }) }
-    const result = await provider.request(request, exec)
+  const fetchServerPage = async (server, provider, pageCursor) => {
+    const request = { method, ...(pageCursor === undefined ? {} : { cursor: pageCursor }) }
+    let result
+    try {
+      result = await provider.request(request, exec)
+    } catch (error) {
+      throw translateResourceError(error, method, server)
+    }
     const list = Array.isArray(result?.[key]) ? result[key].map((item) => orderItem(server, item)) : []
     return { list, nextCursor: result?.nextCursor }
   }
   if (requestedServer !== undefined) {
     const provider = servers.get(requestedServer)
     if (provider === undefined) throw new Error(`unknown MCP server '${requestedServer}' for the selected environment`)
-    const { list, nextCursor } = await fetchServer(requestedServer, provider)
+    const { list, nextCursor } = await fetchServerPage(requestedServer, provider, cursor)
     return JSON.stringify({
       server: requestedServer,
       [key]: list,
-      ...(nextCursor === undefined ? {} : { nextCursor }),
+      ...(nextCursor === undefined || nextCursor === null ? {} : { nextCursor }),
     })
   }
   const names = [...servers.keys()].sort()
   const list = []
-  let nextCursor
   for (const server of names) {
-    const result = await fetchServer(server, servers.get(server))
-    list.push(...result.list)
-    if (result.nextCursor !== undefined) nextCursor = result.nextCursor
+    const provider = servers.get(server)
+    let pageCursor
+    for (let page = 0; page < 1000; page += 1) {
+      const result = await fetchServerPage(server, provider, pageCursor)
+      list.push(...result.list)
+      if (typeof result.nextCursor !== 'string' || result.nextCursor.length === 0) break
+      pageCursor = result.nextCursor
+    }
   }
-  return JSON.stringify({
-    [key]: list,
-    ...(nextCursor === undefined ? {} : { nextCursor }),
-  })
+  return JSON.stringify({ [key]: list })
 }
 
 export function createMcpResourceToolOverrides(service) {

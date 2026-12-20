@@ -2361,6 +2361,25 @@ test('Code Mode notify validates non-empty text and stringifies undefined/null l
   await dispose()
 })
 
+test('Code Mode image() and audio() render typed media blocks in output order', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const wav = 'UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eoCGjJGTk5GNh4B6dHBtbW9zeX+Fi5CTk5KOiIF8dXBtbW5yd36Eio+Tk5KPiYN9dnFubG5xdn2DiY+Sk5OPioR+d3JubW1wdXyBiI6Sk5OQi4V/eXNvbW1wdHqAh42Rk5ORjIaAenRvbW1vc3mAhoyQk5ORjYeBe3VwbW1ucnh/hIuQk5OSjomCfHZxbW1ucXd9g4qPkpSSj4qDfXdxbm1tcXZ8gomOkpOTkIuEf3hybm1tcHV7gYeNkZOTkIyGgHlzb21tb3R6gIaMkZOTkY2HgHp0cG1tb3N5f4WLkJOTko6IgXx1cG1tbnJ3foSKj5OTko+Jg312cW5sbnF2fYOJj5KTk4+KhH53cm5tbXB1fIGIjpKTk5CLhX95c29tbXB0eoCHjZGTk5GMhoB6dG9tbW9zeYCGjJCTk5GNh4F7dXBtbW5yeH+Ei5CTk5KOiYJ8dnFtbW5xd32Dio+SlJKPioN9d3FubW1xdnyCiY6Sk5OQi4R/eHJubW1wdXuBh42Rk5OQjIaAeXNvbW1vdHqAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eg=='
+  const result = await tools.get('exec').execute({
+    input: `text("BEFORE")\nimage({ type: "image", data: ${JSON.stringify(png)}, mimeType: "image/png" })\naudio({ type: "audio", data: ${JSON.stringify(wav)}, mimeType: "audio/wav" })\ntext("AFTER")`,
+  }, { agent: { id: 'media-agent', session: { id: 'media-sess' } }, callId: 'c-media', signal: undefined })
+  assert.match(result, /Script completed/)
+  const rendered = tools.get('exec').output.render({}, result)
+  assert.equal(rendered.length, 5)
+  assert.match(rendered[0].text, /^Script completed\nWall time [\d.]+ seconds\nOutput:\n$/)
+  assert.deepEqual(rendered.slice(1), [
+    { type: 'text', text: 'BEFORE' },
+    { type: 'image', dataUrl: `data:image/png;base64,${png}` },
+    { type: 'audio', audioUrl: `data:audio/wav;base64,${wav}` },
+    { type: 'text', text: 'AFTER' },
+  ])
+})
+
 test('Code Mode cells are keyed by session so equal cell ids do not collide', async () => {
   const { tools, dispose } = makeExecHarness()
   const execTool = tools.get('exec')

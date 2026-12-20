@@ -73,6 +73,7 @@ function parseArgs(argv) {
     else if (arg === '--prompt') out.prompt = argv[++i]
     else if (arg === '--keep') out.keep = true
     else if (arg === '--dump') out.dump = argv[++i]
+    else if (arg === '--official-only') out.officialOnly = true
     else fail(`unknown argument ${arg}`)
   }
   return out
@@ -494,6 +495,366 @@ function mcpFlowBase(model) {
   }
 }
 
+const HOST_LIMIT_TEXT = Object.freeze({
+  missing: 'Tool "output_schema_missing" returned an invalid MCP result: the tool has an output schema but returned no structured content',
+  invalid: 'Tool "output_schema_invalid" returned an invalid MCP result: structured content does not match the output schema: data/value must be string',
+  iserrorBlocks: 'ISERROR-TEXT\n[image unavailable: image/png; this result was not admitted to durable model context; raw image data remains available to programmatic callers]\nResource link: linked (mock://linked)',
+})
+
+function hostHeader(text) {
+  return text === 'Wall time: <seconds> seconds\nOutput:'
+}
+
+function hostSdkRecordError(text, tool) {
+  return typeof text === 'string'
+    && text.startsWith(`MCP tool "${tool}" failed: INVALID_RESULT: Invalid result for tools/call: [`)
+    && text.includes('"expected": "record"')
+    && text.includes('received null')
+    && text.trimEnd().endsWith(']')
+}
+
+function hostSdkBase64Error(text, tool) {
+  return typeof text === 'string'
+    && text.startsWith(`MCP tool "${tool}" failed: INVALID_RESULT: Invalid result for tools/call: [`)
+    && text.includes('"Invalid Base64 string"')
+    && text.trimEnd().endsWith(']')
+}
+
+function isTextItem(item, text) {
+  return item?.type === 'input_text' && item?.text === text
+}
+
+function isImageItem(item, png, detail) {
+  return item?.type === 'input_image'
+    && item?.image_url === `data:image/png;base64,${png}`
+    && item?.detail === detail
+}
+
+const HOST_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+const HOST_RESOURCE_LINK = JSON.stringify({
+  type: 'resource_link',
+  uri: 'mock://linked',
+  name: 'linked',
+  title: 'Linked Resource',
+  description: 'A linked resource',
+  mimeType: 'text/plain',
+  size: 42,
+  annotations: { audience: ['user'], priority: 0.5 },
+})
+
+function hostLimitForClassicCall(callId, officialOutput, dshOutput) {
+  const list = (value) => Array.isArray(value) && value.length >= 2 && hostHeader(value[0].text) ? value : undefined
+  const officialList = list(officialOutput)
+  const dshList = list(dshOutput)
+  if (callId === 'call_hl_missing') {
+    if (officialList && isTextItem(officialList[1], 'MISSING-STRUCTURED')
+      && dshList && dshList.length === 2 && isTextItem(dshList[1], HOST_LIMIT_TEXT.missing)) {
+      return 'output_schema_missing: DSH host rejects missing structuredContent before the plugin sees the result (official passes content through)'
+    }
+  }
+  if (callId === 'call_hl_invalid') {
+    if (officialOutput === 'Wall time: <seconds> seconds\nOutput:\n{"value":123}'
+      && dshList && dshList.length === 2 && isTextItem(dshList[1], HOST_LIMIT_TEXT.invalid)) {
+      return 'output_schema_invalid: DSH host validates structuredContent against outputSchema (official passes mismatched value through)'
+    }
+  }
+  if (callId === 'call_hl_schema_null') {
+    if (officialList && isTextItem(officialList[1], 'NULL-SCHEMA-TEXT')
+      && dshList && dshList.length === 2 && hostSdkRecordError(dshList[1].text, 'output_schema_null')) {
+      return 'output_schema_null: DSH host rejects null structuredContent as invalid before the plugin sees it'
+    }
+  }
+  if (callId === 'call_hl_struct_null') {
+    if (officialList && isTextItem(officialList[1], 'NULL-STRUCTURED-TEXT')
+      && dshList && dshList.length === 2 && hostSdkRecordError(dshList[1].text, 'structured_null')) {
+      return 'structuredContent null: DSH host result schema rejects null structuredContent before the plugin sees it'
+    }
+  }
+  if (callId === 'call_hl_image_url') {
+    if (officialList && officialList.length === 2 && isImageItem(officialList[1], HOST_PNG, 'original')
+      && dshList && dshList.length === 2 && hostSdkBase64Error(dshList[1].text, 'image_data_url')) {
+      return 'image data URL: DSH host MCP SDK rejects data: URLs as non-base64 before the plugin sees the result'
+    }
+  }
+  if (callId === 'call_hl_audio_url') {
+    if (officialList && officialList.length === 2
+      && isTextItem(officialList[1], '<audio content omitted because you do not support audio input>')
+      && dshList && dshList.length === 2 && hostSdkBase64Error(dshList[1].text, 'audio_data_url')) {
+      return 'audio data URL: DSH host MCP SDK rejects data: URLs as non-base64 before the plugin sees the result'
+    }
+  }
+  if (callId === 'call_hl_iserror_blocks') {
+    if (officialList && officialList.length === 4
+      && isTextItem(officialList[1], 'ISERROR-TEXT')
+      && isImageItem(officialList[2], HOST_PNG, 'original')
+      && isTextItem(officialList[3], HOST_RESOURCE_LINK)
+      && dshList && dshList.length === 2 && isTextItem(dshList[1], HOST_LIMIT_TEXT.iserrorBlocks)) {
+      return 'isError rich content: DSH host throws McpToolError with flattened diagnostic text, losing image/resource_link blocks'
+    }
+  }
+  if (callId === 'call_hl_iserror_struct') {
+    if (officialOutput === 'Wall time: <seconds> seconds\nOutput:\n{"value":"ISERROR-STRUCTURED"}'
+      && dshList && dshList.length === 2 && isTextItem(dshList[1], 'ISERROR-STRUCTURED-TEXT')) {
+      return 'isError structuredContent: DSH host throws McpToolError with text only, losing structuredContent'
+    }
+  }
+  return undefined
+}
+
+function classicOutputHostLimitations(diff, context) {
+  const match = /^input\[(\d+)\]\.output(?:$|\.|\[)/.exec(diff.path)
+  if (match === null) return undefined
+  const index = Number(match[1])
+  const officialItem = context.official.input[index]
+  const dshItem = context.dsh.input[index]
+  const callId = officialItem?.call_id ?? dshItem?.call_id
+  if (typeof callId !== 'string') return undefined
+  return hostLimitForClassicCall(callId, officialItem?.output, dshItem?.output)
+}
+
+function classicMissingStructuredLimitations(diff) {
+  if (/\.output\[1\]\.text$/.test(diff.path)
+    && diff.golden === 'MISSING-STRUCTURED'
+    && diff.actual === HOST_LIMIT_TEXT.missing) {
+    return 'output_schema_missing: DSH host rejects missing structuredContent before the plugin sees the result (official passes content through)'
+  }
+  return undefined
+}
+
+function parseRliteChunk(text) {
+  if (typeof text !== 'string') return undefined
+  const separator = text.indexOf('=')
+  if (separator <= 0) return undefined
+  try {
+    let value = JSON.parse(text.slice(separator + 1))
+    if (typeof value === 'string' && (value.startsWith('{') || value.startsWith('['))) {
+      try { value = JSON.parse(value) } catch { /* keep the string */ }
+    }
+    return { label: text.slice(0, separator), value }
+  } catch {
+    return undefined
+  }
+}
+
+function hostErrorValue(actual, tool, matcher) {
+  return actual?.isError === true
+    && !Object.hasOwn(actual, 'structuredContent')
+    && Array.isArray(actual.content)
+    && actual.content.length === 1
+    && actual.content[0]?.type === 'text'
+    && matcher(actual.content[0].text, tool)
+}
+
+function hostLimitForRliteLabel(label, golden, actual) {
+  const reasonByLabel = {
+    missing: 'output_schema_missing: DSH host rejects missing structuredContent before the plugin sees the result (official passes content through)',
+    invalid: 'output_schema_invalid: DSH host validates structuredContent against outputSchema (official passes mismatched value through)',
+    schemaNull: 'output_schema_null: DSH host rejects null structuredContent as invalid before the plugin sees it',
+    structuredNull: 'structuredContent null: DSH host result schema rejects null structuredContent before the plugin sees it',
+    imageDataUrl: 'image data URL: DSH host MCP SDK rejects data: URLs as non-base64 before the plugin sees the result',
+    audioDataUrl: 'audio data URL: DSH host MCP SDK rejects data: URLs as non-base64 before the plugin sees the result',
+    iserrorBlocks: 'isError rich content: DSH host throws McpToolError with flattened diagnostic text, losing image/resource_link blocks',
+    iserrorStructured: 'isError structuredContent: DSH host throws McpToolError with text only, losing structuredContent',
+  }
+  const reason = reasonByLabel[label]
+  if (reason === undefined) return undefined
+  if (label === 'missing') {
+    return golden?.isError === false && golden.content?.[0]?.text === 'MISSING-STRUCTURED'
+      && hostErrorValue(actual, 'output_schema_missing', (text) => text === HOST_LIMIT_TEXT.missing)
+      ? reason : undefined
+  }
+  if (label === 'invalid') {
+    return golden?.isError === false && golden.structuredContent?.value === 123
+      && hostErrorValue(actual, 'output_schema_invalid', (text) => text === HOST_LIMIT_TEXT.invalid)
+      ? reason : undefined
+  }
+  if (label === 'schemaNull') {
+    return golden?.isError === false && golden.content?.[0]?.text === 'NULL-SCHEMA-TEXT'
+      && hostErrorValue(actual, 'output_schema_null', (text, tool) => hostSdkRecordError(text, tool))
+      ? reason : undefined
+  }
+  if (label === 'structuredNull') {
+    return golden?.isError === false && golden.content?.[0]?.text === 'NULL-STRUCTURED-TEXT'
+      && hostErrorValue(actual, 'structured_null', (text, tool) => hostSdkRecordError(text, tool))
+      ? reason : undefined
+  }
+  if (label === 'imageDataUrl') {
+    return golden?.isError === false && golden.content?.[0]?.type === 'image'
+      && golden.content[0].data === `data:image/png;base64,${HOST_PNG}`
+      && hostErrorValue(actual, 'image_data_url', (text, tool) => hostSdkBase64Error(text, tool))
+      ? reason : undefined
+  }
+  if (label === 'audioDataUrl') {
+    return golden?.isError === false && golden.content?.[0]?.type === 'audio'
+      && golden.content[0].data?.startsWith('data:audio/wav;base64,')
+      && hostErrorValue(actual, 'audio_data_url', (text, tool) => hostSdkBase64Error(text, tool))
+      ? reason : undefined
+  }
+  if (label === 'iserrorBlocks') {
+    return golden?.isError === true && golden.content?.length === 3
+      && golden.content[0]?.text === 'ISERROR-TEXT'
+      && golden.content[1]?.type === 'image'
+      && golden.content[2]?.type === 'resource_link'
+      && hostErrorValue(actual, 'iserror_blocks', (text) => text === HOST_LIMIT_TEXT.iserrorBlocks)
+      ? reason : undefined
+  }
+  if (label === 'iserrorStructured') {
+    return golden?.isError === true && golden.structuredContent?.value === 'ISERROR-STRUCTURED'
+      && hostErrorValue(actual, 'iserror_structured', (text) => text === 'ISERROR-STRUCTURED-TEXT')
+      ? reason : undefined
+  }
+  return undefined
+}
+
+function rliteChunkHostLimitations(diff) {
+  const match = /^input\[\d+\]\.output\[(\d+)\]\.text$/.exec(diff.path)
+  if (match === null) return undefined
+  const golden = parseRliteChunk(diff.golden)
+  const actual = parseRliteChunk(diff.actual)
+  if (golden === undefined || actual === undefined || golden.label !== actual.label) return undefined
+  return hostLimitForRliteLabel(golden.label, golden.value, actual.value)
+}
+
+function rliteCombinedErrorsHostLimitations(diff) {
+  if (typeof diff.golden !== 'string' || typeof diff.actual !== 'string') return undefined
+  let golden
+  let actual
+  try {
+    golden = JSON.parse(diff.golden)
+    actual = JSON.parse(diff.actual)
+  } catch {
+    return undefined
+  }
+  const expected = JSON.parse(JSON.stringify(golden))
+  expected.missing = { content: [{ type: 'text', text: HOST_LIMIT_TEXT.missing }], isError: true }
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) return undefined
+  return 'output_schema_missing: DSH host rejects missing structuredContent before the plugin sees the result (official passes content through)'
+}
+
+function resourcePaginationHostLimitations(diff, context) {
+  const classic = classicOutputHostLimitations(diff, context)
+  if (classic !== undefined) return classic
+  const match = /^input\[(\d+)\]\.output(?:$|\.|\[)/.exec(diff.path)
+  if (match === null) return undefined
+  const index = Number(match[1])
+  const officialItem = context.official.input[index]
+  const dshItem = context.dsh.input[index]
+  const callId = officialItem?.call_id ?? dshItem?.call_id
+  if (callId === 'call_rp1') {
+    const expectedOfficial = JSON.stringify({
+      server: 'mock',
+      resources: [{ server: 'mock', uri: 'mock://page1', name: 'mock-page1', description: 'First page resource', mimeType: 'text/plain' }],
+      nextCursor: 'res-page-2',
+    })
+    const expectedDsh = JSON.stringify({
+      server: 'mock',
+      resources: [
+        { server: 'mock', uri: 'mock://page1', name: 'mock-page1', description: 'First page resource', mimeType: 'text/plain' },
+        { server: 'mock', uri: 'mock://page2', name: 'mock-page2', description: 'Second page resource', mimeType: 'text/plain' },
+      ],
+    })
+    if (officialItem?.output === expectedOfficial && dshItem?.output === expectedDsh) {
+      return 'single-server nextCursor: DSH host MCP SDK auto-aggregates no-cursor resources/list, so the first page and its nextCursor are not exposed'
+    }
+  }
+  if (callId === 'call_rt1') {
+    const expectedOfficial = JSON.stringify({
+      server: 'mock',
+      resourceTemplates: [{ server: 'mock', uriTemplate: 'mock://item/{id}', name: 'mock-item', description: 'Item template', mimeType: 'text/plain' }],
+      nextCursor: 'tpl-page-2',
+    })
+    const expectedDsh = JSON.stringify({
+      server: 'mock',
+      resourceTemplates: [
+        { server: 'mock', uriTemplate: 'mock://item/{id}', name: 'mock-item', description: 'Item template', mimeType: 'text/plain' },
+        { server: 'mock', uriTemplate: 'mock://thing/{id}', name: 'mock-thing', description: 'Thing template', mimeType: 'text/plain' },
+      ],
+    })
+    if (officialItem?.output === expectedOfficial && dshItem?.output === expectedDsh) {
+      return 'single-server nextCursor: DSH host MCP SDK auto-aggregates no-cursor resources/templates/list, so the first page and its nextCursor are not exposed'
+    }
+  }
+  return undefined
+}
+
+function rliteResourcePaginationHostLimitations(diff) {
+  const match = /^input\[\d+\]\.output\[(\d+)\]\.text$/.exec(diff.path)
+  if (match === null) return undefined
+  const golden = parseRliteChunk(diff.golden)
+  const actual = parseRliteChunk(diff.actual)
+  if (golden === undefined || actual === undefined || golden.label !== actual.label) return undefined
+  if (golden.label === 'page1') {
+    const expectedActual = {
+      server: 'mock',
+      resources: [
+        { server: 'mock', uri: 'mock://page1', name: 'mock-page1', description: 'First page resource', mimeType: 'text/plain' },
+        { server: 'mock', uri: 'mock://page2', name: 'mock-page2', description: 'Second page resource', mimeType: 'text/plain' },
+      ],
+    }
+    if (golden.value?.nextCursor === 'res-page-2' && JSON.stringify(actual.value) === JSON.stringify(expectedActual)) {
+      return 'single-server nextCursor: DSH host MCP SDK auto-aggregates no-cursor resources/list, so the first page and its nextCursor are not exposed'
+    }
+  }
+  if (golden.label === 'templates1') {
+    const expectedActual = {
+      server: 'mock',
+      resourceTemplates: [
+        { server: 'mock', uriTemplate: 'mock://item/{id}', name: 'mock-item', description: 'Item template', mimeType: 'text/plain' },
+        { server: 'mock', uriTemplate: 'mock://thing/{id}', name: 'mock-thing', description: 'Thing template', mimeType: 'text/plain' },
+      ],
+    }
+    if (golden.value?.nextCursor === 'tpl-page-2' && JSON.stringify(actual.value) === JSON.stringify(expectedActual)) {
+      return 'single-server nextCursor: DSH host MCP SDK auto-aggregates no-cursor resources/templates/list, so the first page and its nextCursor are not exposed'
+    }
+  }
+  return undefined
+}
+
+function multiResourceHostLimitations(diff, context) {
+  const match = /^input\[(\d+)\]\.output(?:$|\.|\[)/.exec(diff.path)
+  if (match === null) return undefined
+  const index = Number(match[1])
+  const officialItem = context.official.input[index]
+  const dshItem = context.dsh.input[index]
+  if (officialItem?.call_id === 'call_mr_alpha') {
+    const expectedOfficial = JSON.stringify({
+      server: 'alpha',
+      resources: [{ server: 'alpha', uri: 'alpha://page1', name: 'alpha-page1', description: 'First page resource', mimeType: 'text/plain' }],
+      nextCursor: 'res-page-2',
+    })
+    const expectedDsh = JSON.stringify({
+      server: 'alpha',
+      resources: [
+        { server: 'alpha', uri: 'alpha://page1', name: 'alpha-page1', description: 'First page resource', mimeType: 'text/plain' },
+        { server: 'alpha', uri: 'alpha://page2', name: 'alpha-page2', description: 'Second page resource', mimeType: 'text/plain' },
+      ],
+    })
+    if (officialItem?.output === expectedOfficial && dshItem?.output === expectedDsh) {
+      return 'single-server nextCursor: DSH host MCP SDK auto-aggregates no-cursor resources/list, so the first page and its nextCursor are not exposed'
+    }
+  }
+  return undefined
+}
+
+function rliteMultiResourceHostLimitations(diff) {
+  const match = /^input\[\d+\]\.output\[(\d+)\]\.text$/.exec(diff.path)
+  if (match === null) return undefined
+  const golden = parseRliteChunk(diff.golden)
+  const actual = parseRliteChunk(diff.actual)
+  if (golden === undefined || actual === undefined || golden.label !== 'alpha') return undefined
+  const expectedActual = {
+    server: 'alpha',
+    resources: [
+      { server: 'alpha', uri: 'alpha://page1', name: 'alpha-page1', description: 'First page resource', mimeType: 'text/plain' },
+      { server: 'alpha', uri: 'alpha://page2', name: 'alpha-page2', description: 'Second page resource', mimeType: 'text/plain' },
+    ],
+  }
+  if (golden.value?.nextCursor === 'res-page-2' && JSON.stringify(actual.value) === JSON.stringify(expectedActual)) {
+    return 'single-server nextCursor: DSH host MCP SDK auto-aggregates no-cursor resources/list, so the first page and its nextCursor are not exposed'
+  }
+  return undefined
+}
+
 function classicMcpFlowScenario() {
   const scenario = mcpFlowBase('gpt-5.5')
   scenario.fixture = {
@@ -586,6 +947,7 @@ function rliteMcpErrorsScenario() {
       okResponse('MCP-RLITE-ERRORS-DONE'),
     ],
   }
+  scenario.hostLimitations = rliteCombinedErrorsHostLimitations
   return scenario
 }
 
@@ -619,7 +981,233 @@ function classicMcpErrorsScenario() {
       okResponse('MCP-ERRORS-DONE'),
     ],
   }
+  scenario.hostLimitations = classicMissingStructuredLimitations
   return scenario
+}
+
+function mcpContentScenario(model) {
+  const scenario = mcpFlowBase(model)
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      'const blocks = await tools.mcp__mock__content_blocks({})',
+      'text(JSON.stringify(blocks))',
+      'const img = await tools.mcp__mock__image_only({})',
+      'image(img.content[0])',
+      'const aud = await tools.mcp__mock__audio_only({})',
+      'audio(aud.content[0])',
+      'const link = await tools.mcp__mock__resource_link_only({})',
+      'text(JSON.stringify(link))',
+      'const minimal = await tools.mcp__mock__minimal_resource_link({})',
+      'text(JSON.stringify(minimal))',
+      'const structuredBlocks = await tools.mcp__mock__structured_blocks({})',
+      'text(JSON.stringify(structuredBlocks))',
+      'const structuredEmpty = await tools.mcp__mock__structured_empty({})',
+      'text(JSON.stringify(structuredEmpty))',
+      'const embedded = await tools.mcp__mock__embedded_resource({})',
+      'text(JSON.stringify(embedded))',
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 8,
+      responses: [
+        { output: [
+          { id: 'ctc_mcp_content', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_content', name: 'exec', input: source },
+        ] },
+        okResponse('MCP-RLITE-CONTENT-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const call = (id, callId, name, args = {}) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, namespace: 'mcp__mock', name, arguments: JSON.stringify(args),
+  })
+  scenario.fixture = {
+    maxRequests: 24,
+    responses: [
+      { output: [call('fc_blocks', 'call_blocks', 'content_blocks')] },
+      { output: [call('fc_image_only', 'call_image_only', 'image_only')] },
+      { output: [call('fc_audio_only', 'call_audio_only', 'audio_only')] },
+      { output: [call('fc_link_only', 'call_link_only', 'resource_link_only')] },
+      { output: [call('fc_min_link', 'call_min_link', 'minimal_resource_link')] },
+      { output: [call('fc_struct_blocks', 'call_struct_blocks', 'structured_blocks')] },
+      { output: [call('fc_struct_empty', 'call_struct_empty', 'structured_empty')] },
+      { output: [call('fc_embedded', 'call_embedded', 'embedded_resource')] },
+      okResponse('MCP-CONTENT-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpContentScenario() {
+  return mcpContentScenario('gpt-5.5')
+}
+
+function rliteMcpContentScenario() {
+  return mcpContentScenario('gpt-6.3-astra')
+}
+
+function mcpHostLimitsScenario(model) {
+  const scenario = mcpFlowBase(model)
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      'const results = {}',
+      'results.missing = await tools.mcp__mock__output_schema_missing({})',
+      'results.invalid = await tools.mcp__mock__output_schema_invalid({})',
+      'results.schemaNull = await tools.mcp__mock__output_schema_null({})',
+      'results.structuredNull = await tools.mcp__mock__structured_null({})',
+      'results.imageDataUrl = await tools.mcp__mock__image_data_url({})',
+      'results.audioDataUrl = await tools.mcp__mock__audio_data_url({})',
+      'results.iserrorBlocks = await tools.mcp__mock__iserror_blocks({})',
+      'results.iserrorStructured = await tools.mcp__mock__iserror_structured({})',
+      'for (const [key, value] of Object.entries(results)) text(key + "=" + JSON.stringify(value))',
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_host_limits', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_host_limits', name: 'exec', input: source }] },
+        okResponse('MCP-RLITE-HOST-LIMITS-DONE'),
+      ],
+    }
+    scenario.hostLimitations = rliteChunkHostLimitations
+    return scenario
+  }
+  const call = (id, callId, name) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, namespace: 'mcp__mock', name, arguments: '{}',
+  })
+  scenario.fixture = {
+    maxRequests: 16,
+    responses: [
+      { output: [call('fc_hl_missing', 'call_hl_missing', 'output_schema_missing')] },
+      { output: [call('fc_hl_invalid', 'call_hl_invalid', 'output_schema_invalid')] },
+      { output: [call('fc_hl_schema_null', 'call_hl_schema_null', 'output_schema_null')] },
+      { output: [call('fc_hl_struct_null', 'call_hl_struct_null', 'structured_null')] },
+      { output: [call('fc_hl_image_url', 'call_hl_image_url', 'image_data_url')] },
+      { output: [call('fc_hl_audio_url', 'call_hl_audio_url', 'audio_data_url')] },
+      { output: [call('fc_hl_iserror_blocks', 'call_hl_iserror_blocks', 'iserror_blocks')] },
+      { output: [call('fc_hl_iserror_struct', 'call_hl_iserror_struct', 'iserror_structured')] },
+      okResponse('MCP-HOST-LIMITS-DONE'),
+    ],
+  }
+  scenario.hostLimitations = classicOutputHostLimitations
+  return scenario
+}
+
+function classicMcpHostLimitsScenario() {
+  return mcpHostLimitsScenario('gpt-5.5')
+}
+
+function rliteMcpHostLimitsScenario() {
+  return mcpHostLimitsScenario('gpt-6.3-astra')
+}
+
+function resourcePaginationScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.mcpServers = [{ name: 'mock', command: process.execPath, args: [mockMcpParityServer, '--paginate'] }]
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      'text("page1=" + JSON.stringify(await tools.list_mcp_resources({ server: "mock" })))',
+      'text("page2=" + JSON.stringify(await tools.list_mcp_resources({ server: "mock", cursor: "res-page-2" })))',
+      'text("templates1=" + JSON.stringify(await tools.list_mcp_resource_templates({ server: "mock" })))',
+      'text("templates2=" + JSON.stringify(await tools.list_mcp_resource_templates({ server: "mock", cursor: "tpl-page-2" })))',
+      'try { text("badCursor=" + JSON.stringify(await tools.list_mcp_resources({ cursor: "res-page-2" }))) } catch (e) { text("badCursorErr=" + String((e && e.message) || e)) }',
+      'text("all=" + JSON.stringify(await tools.list_mcp_resources({})))',
+      'text("allTemplates=" + JSON.stringify(await tools.list_mcp_resource_templates({})))',
+      'try { text("invalid=" + JSON.stringify(await tools.list_mcp_resources({ server: "mock", cursor: "bad" }))) } catch (e) { text("invalidErr=" + String((e && e.message) || e)) }',
+      'text("read=" + JSON.stringify(await tools.read_mcp_resource({ server: "mock", uri: "mock://page2" })))',
+      'try { text("unknown=" + JSON.stringify(await tools.read_mcp_resource({ server: "unknown", uri: "mock://page2" }))) } catch (e) { text("unknownErr=" + String((e && e.message) || e)) }',
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_mcp_resources', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_resources', name: 'exec', input: source }] },
+        okResponse('MCP-RLITE-RESOURCES-DONE'),
+      ],
+    }
+    scenario.hostLimitations = rliteResourcePaginationHostLimitations
+    return scenario
+  }
+  const call = (id, callId, name, args) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, name, arguments: JSON.stringify(args),
+  })
+  scenario.fixture = {
+    maxRequests: 16,
+    responses: [
+      { output: [call('fc_rp1', 'call_rp1', 'list_mcp_resources', { server: 'mock' })] },
+      { output: [call('fc_rp2', 'call_rp2', 'list_mcp_resources', { server: 'mock', cursor: 'res-page-2' })] },
+      { output: [call('fc_rt1', 'call_rt1', 'list_mcp_resource_templates', { server: 'mock' })] },
+      { output: [call('fc_rt2', 'call_rt2', 'list_mcp_resource_templates', { server: 'mock', cursor: 'tpl-page-2' })] },
+      { output: [call('fc_rp_badcursor', 'call_rp_badcursor', 'list_mcp_resources', { cursor: 'res-page-2' })] },
+      { output: [call('fc_rp_all', 'call_rp_all', 'list_mcp_resources', {})] },
+      { output: [call('fc_rt_all', 'call_rt_all', 'list_mcp_resource_templates', {})] },
+      { output: [call('fc_rp_invalid', 'call_rp_invalid', 'list_mcp_resources', { server: 'mock', cursor: 'bad' })] },
+      { output: [call('fc_read_page2', 'call_read_page2', 'read_mcp_resource', { server: 'mock', uri: 'mock://page2' })] },
+      { output: [call('fc_read_unknown', 'call_read_unknown', 'read_mcp_resource', { server: 'unknown', uri: 'mock://page2' })] },
+      okResponse('MCP-RESOURCE-PAGINATION-DONE'),
+    ],
+  }
+  scenario.hostLimitations = resourcePaginationHostLimitations
+  return scenario
+}
+
+function classicMcpResourcePaginationScenario() {
+  return resourcePaginationScenario('gpt-5.5')
+}
+
+function rliteMcpResourcePaginationScenario() {
+  return resourcePaginationScenario('gpt-6.3-astra')
+}
+
+function multiResourceScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.mcpServers = [
+    { name: 'alpha', command: process.execPath, args: [mockMcpParityServer, '--paginate', '--resource-prefix=alpha'] },
+    { name: 'beta', command: process.execPath, args: [mockMcpParityServer, '--paginate', '--resource-prefix=beta'] },
+  ]
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      'text("resources=" + JSON.stringify(await tools.list_mcp_resources({})))',
+      'text("templates=" + JSON.stringify(await tools.list_mcp_resource_templates({})))',
+      'text("alpha=" + JSON.stringify(await tools.list_mcp_resources({ server: "alpha" })))',
+      'text("betaPage2=" + JSON.stringify(await tools.list_mcp_resources({ server: "beta", cursor: "res-page-2" })))',
+      'text("readBeta=" + JSON.stringify(await tools.read_mcp_resource({ server: "beta", uri: "beta://page1" })))',
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_multi_resources', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_multi_resources', name: 'exec', input: source }] },
+        okResponse('MCP-RLITE-MULTI-RESOURCES-DONE'),
+      ],
+    }
+    scenario.hostLimitations = rliteMultiResourceHostLimitations
+    return scenario
+  }
+  const call = (id, callId, name, args) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, name, arguments: JSON.stringify(args),
+  })
+  scenario.fixture = {
+    maxRequests: 12,
+    responses: [
+      { output: [call('fc_mr_all', 'call_mr_all', 'list_mcp_resources', {})] },
+      { output: [call('fc_mt_all', 'call_mt_all', 'list_mcp_resource_templates', {})] },
+      { output: [call('fc_mr_alpha', 'call_mr_alpha', 'list_mcp_resources', { server: 'alpha' })] },
+      { output: [call('fc_mr_beta2', 'call_mr_beta2', 'list_mcp_resources', { server: 'beta', cursor: 'res-page-2' })] },
+      { output: [call('fc_mr_read_beta', 'call_mr_read_beta', 'read_mcp_resource', { server: 'beta', uri: 'beta://page1' })] },
+      okResponse('MCP-MULTI-RESOURCES-DONE'),
+    ],
+  }
+  scenario.hostLimitations = multiResourceHostLimitations
+  return scenario
+}
+
+function classicMcpMultiResourceScenario() {
+  return multiResourceScenario('gpt-5.5')
+}
+
+function rliteMcpMultiResourceScenario() {
+  return multiResourceScenario('gpt-6.3-astra')
 }
 
 function mcpNoInstructionsScenario(model) {
@@ -744,7 +1332,7 @@ function diffValues(a, b, path, out) {
   for (const key of keys) diffValues(a[key], b[key], path ? `${path}.${key}` : key, out)
 }
 
-async function runScenario(scenario, { keep, dump } = {}) {
+async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
   const { model, effort, prompt, followup, fixture, files, workspaceTextFiles, codexHomeFiles, mcpServers, sandbox = 'read-only' } = scenario
   const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
   let activeChild
@@ -805,6 +1393,15 @@ async function runScenario(scenario, { keep, dump } = {}) {
     if (officialBodies.length === 0) fail('official CLI produced no captured request')
     await gateway.close()
     gateway = undefined
+    if (officialOnly) {
+      if (dump) {
+        for (let i = 0; i < officialBodies.length; i += 1) {
+          await writeFile(`${dump}.official.${i + 1}.json`, `${JSON.stringify(officialBodies[i], null, 2)}\n`)
+        }
+      }
+      process.stdout.write(`codex-official-parity-official ${model}: captured ${officialBodies.length} request(s)\n`)
+      return
+    }
     await rm(workspace, { recursive: true, force: true })
     await mkdir(workspace, { recursive: true })
     await prepareWorkspaceFiles(workspace, files)
@@ -847,7 +1444,8 @@ async function runScenario(scenario, { keep, dump } = {}) {
     if (officialBodies.length !== dshBodies.length) {
       fail(`parity request count mismatch for ${model}: official=${officialBodies.length}, dsh=${dshBodies.length}`)
     }
-    let totalDiffs = 0
+    let totalHostLimitations = 0
+    const hostLimitationReasons = new Set()
     for (let index = 0; index < officialBodies.length; index += 1) {
       const canonicalOptions = { normalizeColdResume: followup !== undefined }
       const canonicalOfficial = canonicalize(officialBodies[index], canonicalOptions)
@@ -855,13 +1453,31 @@ async function runScenario(scenario, { keep, dump } = {}) {
       const diffs = []
       diffValues(canonicalOfficial, canonicalDsh, '', diffs)
       if (diffs.length > 0) {
-        totalDiffs += diffs.length
-        const lines = [`request ${index + 1}/${officialBodies.length} differences (${diffs.length}):`, ...diffs.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`)]
-        if (diffs.length > 40) lines.push(`... ${diffs.length - 40} more`)
+        const unexpected = []
+        for (const diff of diffs) {
+          const reason = typeof scenario.hostLimitations === 'function'
+            ? scenario.hostLimitations(
+              { ...diff, request: index + 1 },
+              { request: index + 1, official: canonicalOfficial, dsh: canonicalDsh },
+            )
+            : undefined
+          if (typeof reason === 'string' && reason.length > 0) {
+            totalHostLimitations += 1
+            hostLimitationReasons.add(reason)
+          } else {
+            unexpected.push(diff)
+          }
+        }
+        if (unexpected.length === 0) continue
+        const lines = [`request ${index + 1}/${officialBodies.length} differences (${unexpected.length}):`, ...unexpected.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`)]
+        if (unexpected.length > 40) lines.push(`... ${unexpected.length - 40} more`)
         fail(`parity mismatch for ${model}\n${lines.join('\n')}`)
       }
     }
-    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), exact after ID/time canonicalization${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''})\n`)
+    const limitationNote = totalHostLimitations > 0
+      ? `; ${totalHostLimitations} documented host limitation diff(s): ${[...hostLimitationReasons].join(' | ')}`
+      : ''
+    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), exact after ID/time canonicalization${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''}${limitationNote})\n`)
   } finally {
     if (activeChild !== undefined && activeChild.exitCode === null) {
       try { activeChild.kill('SIGKILL') } catch { /* ignore */ }
@@ -891,8 +1507,24 @@ const scenarios = args.scenario === 'mcp-baseline'
         ? [rliteMcpErrorsScenario()]
         : args.scenario === 'classic-mcp-resources'
           ? [classicMcpResourcesScenario()]
-          : args.scenario === 'classic-mcp-errors'
+        : args.scenario === 'classic-mcp-errors'
             ? [classicMcpErrorsScenario()]
+            : args.scenario === 'classic-mcp-content'
+              ? [classicMcpContentScenario()]
+              : args.scenario === 'rlite-mcp-content'
+                ? [rliteMcpContentScenario()]
+                : args.scenario === 'classic-mcp-resource-pagination'
+                  ? [classicMcpResourcePaginationScenario()]
+                  : args.scenario === 'rlite-mcp-resource-pagination'
+                    ? [rliteMcpResourcePaginationScenario()]
+                : args.scenario === 'classic-mcp-multi-resources'
+                      ? [classicMcpMultiResourceScenario()]
+                      : args.scenario === 'rlite-mcp-multi-resources'
+                        ? [rliteMcpMultiResourceScenario()]
+                        : args.scenario === 'classic-mcp-host-limits'
+                          ? [classicMcpHostLimitsScenario()]
+                          : args.scenario === 'rlite-mcp-host-limits'
+                            ? [rliteMcpHostLimitsScenario()]
             : args.scenario === 'classic-mcp-no-instructions'
               ? [classicMcpNoInstructionsScenario()]
               : args.scenario === 'rlite-mcp-no-instructions'
@@ -926,4 +1558,4 @@ const scenarios = args.scenario === 'mcp-baseline'
       : args.model
         ? [{ ...baselineScenario(args.model), effort: args.effort, prompt: args.prompt ?? 'Reply with exactly OK.' }]
         : [baselineScenario('gpt-5.5'), baselineScenario('gpt-6.3-astra')]
-for (const scenario of scenarios) await runScenario(withOverrides(scenario), { keep: args.keep, dump: args.dump })
+for (const scenario of scenarios) await runScenario(withOverrides(scenario), { keep: args.keep, dump: args.dump, officialOnly: args.officialOnly })

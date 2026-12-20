@@ -4,6 +4,11 @@
   "models": {
     "gpt-6.3-astra": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image",
+        "audio"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -77,6 +82,10 @@
     },
     "gpt-6.2-sol": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -145,6 +154,10 @@
     },
     "gpt-6.2-astra": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -213,6 +226,10 @@
     },
     "gpt-6-astra": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -281,6 +298,10 @@
     },
     "gpt-6.1-sol": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -349,6 +370,10 @@
     },
     "gpt-6.1-terra": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -417,6 +442,10 @@
     },
     "gpt-6-sol": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -485,6 +514,10 @@
     },
     "gpt-6-luna": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -548,6 +581,10 @@
     },
     "gpt-5.6-sol": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -616,6 +653,10 @@
     },
     "gpt-5.6-terra": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -684,6 +725,10 @@
     },
     "gpt-5.6-luna": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v1",
       "includeSkillsUsageInstructions": false,
@@ -747,6 +792,10 @@
     },
     "gpt-daybreak-blue-latest": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -809,6 +858,10 @@
     },
     "gpt-daybreak-red-latest": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
       "includeSkillsUsageInstructions": false,
@@ -871,6 +924,10 @@
     },
     "gpt-5.5": {
       "useResponsesLite": false,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": null,
       "multiAgentVersion": null,
       "includeSkillsUsageInstructions": true,
@@ -929,6 +986,10 @@
     },
     "codex-auto-review": {
       "useResponsesLite": true,
+      "inputModalities": [
+        "text",
+        "image"
+      ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v1",
       "includeSkillsUsageInstructions": false,

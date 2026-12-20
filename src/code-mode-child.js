@@ -50,6 +50,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   const ipcCall = globalThis.__dshIpcCall;
   const setToolResultHandlerHost = globalThis.__dshSetToolResultHandler;
   const sendOutputHost = globalThis.__dshSendOutput;
+  const sendMediaHost = globalThis.__dshSendMedia;
   const sendStoreHost = globalThis.__dshSendStore;
   const sendNotifyHost = globalThis.__dshSendNotify;
   const sendYieldHost = globalThis.__dshSendYield;
@@ -60,6 +61,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   delete globalThis.__dshIpcCall;
   delete globalThis.__dshSetToolResultHandler;
   delete globalThis.__dshSendOutput;
+  delete globalThis.__dshSendMedia;
   delete globalThis.__dshSendStore;
   delete globalThis.__dshSendNotify;
   delete globalThis.__dshSendYield;
@@ -190,14 +192,14 @@ const BOOTSTRAP_SOURCE = String.raw`
   function appendImage(value) {
     if (value === undefined || value === null) return;
     const url = mediaUrl(value, 'image_url');
-    if (url !== undefined) sendOutputHost(url);
+    if (url !== undefined) sendMediaHost('image', url);
     else appendOutput(value);
   }
 
   function appendAudio(value) {
     if (value === undefined || value === null) return;
     const url = mediaUrl(value, 'audio_url');
-    if (url !== undefined) sendOutputHost(url);
+    if (url !== undefined) sendMediaHost('audio', url);
     else appendOutput(value);
   }
 
@@ -384,6 +386,10 @@ function handleStart(message) {
   context.__dshSendOutput = (text) => {
     if (finished || typeof text !== 'string') return
     sendMessage({ type: 'output', text })
+  }
+  context.__dshSendMedia = (kind, url) => {
+    if (finished || (kind !== 'image' && kind !== 'audio') || typeof url !== 'string' || url.length === 0) return
+    sendMessage({ type: 'media', kind, url })
   }
   context.__dshSendStore = (key, json) => {
     if (finished || typeof key !== 'string' || typeof json !== 'string') return

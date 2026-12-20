@@ -2715,6 +2715,102 @@ test('RLite custom exec output preserves Code Mode content items and omits histo
 })
 
 
+test('classic MCP image, audio, and resource_link blocks replay as ordered content items', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const wav = 'UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eoCGjJGTk5GNh4B6dHBtbW9zeX+Fi5CTk5KOiIF8dXBtbW5yd36Eio+Tk5KPiYN9dnFubG5xdn2DiY+Sk5OPioR+d3JubW1wdXyBiI6Sk5OQi4V/eXNvbW1wdHqAh42Rk5ORjIaAenRvbW1vc3mAhoyQk5ORjYeBe3VwbW1ucnh/hIuQk5OSjomCfHZxbW1ucXd9g4qPkpSSj4qDfXdxbm1tcXZ8gomOkpOTkIuEf3hybm1tcHV7gYeNkZOTkIyGgHlzb21tb3R6gIaMkZOTkY2HgHp0cG1tb3N5f4WLkJOTko6IgXx1cG1tbnJ3foSKj5OTko+Jg312cW5sbnF2fYOJj5KTk4+KhH53cm5tbXB1fIGIjpKTk5CLhX95c29tbXB0eoCHjZGTk5GMhoB6dG9tbW9zeYCGjJCTk5GNh4F7dXBtbW5yeH+Ei5CTk5KOiYJ8dnFtbW5xd32Dio+SlJKPioN9d3FubW1xdnyCiY6Sk5OQi4R/eHJubW1wdXuBh42Rk5OQjIaAeXNvbW1vdHqAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eg=='
+  const link = JSON.stringify({ type: 'resource_link', uri: 'mock://linked', name: 'linked' })
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_mcp_blocks', name: 'mcp__mock__content_blocks', arguments: '{}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_mcp_blocks' },
+        toolCallId: 'call_mcp_blocks',
+        content: [
+          { type: 'text', text: 'Wall time: 0.0020 seconds\nOutput:' },
+          { type: 'text', text: 'BLOCK-ONE' },
+          { type: 'image', dataUrl: `data:image/png;base64,${png}` },
+          { type: 'text', text: 'BLOCK-TWO' },
+          { type: 'audio', audioUrl: `data:audio/wav;base64,${wav}` },
+          { type: 'text', text: link },
+        ],
+      },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true })
+  const output = body.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_mcp_blocks')
+  assert.deepEqual(output.output, [
+    { type: 'input_text', text: 'Wall time: 0.0020 seconds\nOutput:' },
+    { type: 'input_text', text: 'BLOCK-ONE' },
+    { type: 'input_image', image_url: `data:image/png;base64,${png}`, detail: 'original' },
+    { type: 'input_text', text: 'BLOCK-TWO' },
+    { type: 'input_text', text: '<audio content omitted because you do not support audio input>' },
+    { type: 'input_text', text: link },
+  ])
+})
+
+test('RLite MCP content replay preserves image without detail and audio data URL for audio-capable models', () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const wav = 'UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eoCGjJGTk5GNh4B6dHBtbW9zeX+Fi5CTk5KOiIF8dXBtbW5yd36Eio+Tk5KPiYN9dnFubG5xdn2DiY+Sk5OPioR+d3JubW1wdXyBiI6Sk5OQi4V/eXNvbW1wdHqAh42Rk5ORjIaAenRvbW1vc3mAhoyQk5ORjYeBe3VwbW1ucnh/hIuQk5OSjomCfHZxbW1ucXd9g4qPkpSSj4qDfXdxbm1tcXZ8gomOkpOTkIuEf3hybm1tcHV7gYeNkZOTkIyGgHlzb21tb3R6gIaMkZOTkY2HgHp0cG1tb3N5f4WLkJOTko6IgXx1cG1tbnJ3foSKj5OTko+Jg312cW5sbnF2fYOJj5KTk4+KhH53cm5tbXB1fIGIjpKTk5CLhX95c29tbXB0eoCHjZGTk5GMhoB6dG9tbW9zeYCGjJCTk5GNh4F7dXBtbW5yeH+Ei5CTk5KOiYJ8dnFtbW5xd32Dio+SlJKPioN9d3FubW1xdnyCiY6Sk5OQi4R/eHJubW1wdXuBh42Rk5OQjIaAeXNvbW1vdHqAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eg=='
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_exec_media', name: 'exec', arguments: '{"input":"image(...); audio(...)"}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_exec_media' },
+        toolCallId: 'call_exec_media',
+        content: [
+          { type: 'text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+          { type: 'image', dataUrl: `data:image/png;base64,${png}` },
+          { type: 'audio', audioUrl: `data:audio/wav;base64,${wav}` },
+        ],
+      },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true })
+  const output = body.input.find((item) => item.type === 'custom_tool_call_output' && item.call_id === 'call_exec_media')
+  assert.deepEqual(output.output, [
+    { type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+    { type: 'input_image', image_url: `data:image/png;base64,${png}` },
+    { type: 'input_audio', audio_url: `data:audio/wav;base64,${wav}` },
+  ])
+})
+
+test('MCP structuredContent output stays a single header-prefixed text item', () => {
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_mcp_struct', name: 'mcp__mock__structured', arguments: '{}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_mcp_struct' },
+        toolCallId: 'call_mcp_struct',
+        content: [{ type: 'text', text: 'Wall time: 0.0020 seconds\nOutput:\n{"ok":true,"count":2}' }],
+      },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true })
+  const output = body.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_mcp_struct')
+  assert.equal(output.output, 'Wall time: 0.0020 seconds\nOutput:\n{"ok":true,"count":2}')
+})
+
 test('Code Mode notify outputs replay as extra custom_tool_call_output items', async () => {
   const { rememberCodeModeNotification } = await import('../src/code-mode-notify.js')
   rememberCodeModeNotification('sess-notify-history', 'call_notify', 'NOTIFY-1')

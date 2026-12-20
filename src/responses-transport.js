@@ -1064,6 +1064,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const rlite = useResponsesLite ? loadGpt6Assets(effectiveModel) : undefined
   // Codex normalizes original-detail images away for Responses Lite models.
   const imageDetail = rlite === undefined ? 'original' : undefined
+  const supportsAudio = Array.isArray(modelProfile?.inputModalities)
+    && modelProfile.inputModalities.includes('audio')
   const dshSkills = config.includeDshSkills === false ? [] : dshSkillsFromMessages(options.messages)
   const pathlessSkills = dshSkills.some((skill) => skill.filePath === undefined)
   const skillsToolsVisible = pathlessSkills && config.skillsInstructions !== false
@@ -1716,7 +1718,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const callId = String(message.toolCallId)
       const name = callNames.get(callId)
       const content = Array.isArray(message.content) ? message.content : []
-      const hasImage = content.some((block) => block?.type === 'image')
+      const hasMedia = content.some((block) => block?.type === 'image' || block?.type === 'audio')
       const rawText = textOfContent(message.content)
       let normalizedText = message.isError === true && rawText.startsWith('Error: ')
         ? rawText.slice('Error: '.length)
@@ -1731,7 +1733,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const text = truncateHistoryOutput(normalizedText)
       let output = text
       let mcpOutputHandled = false
-      if (!hasImage && name !== undefined && isMcpToolName(name)) {
+      if (!hasMedia && name !== undefined && isMcpToolName(name)) {
         const textBlocks = content.filter((block) => (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') && typeof block.text === 'string')
         const first = textBlocks[0]?.text
         if (textBlocks.length === 1 && typeof first === 'string' && /^Wall time: [0-9.]+ seconds\nOutput:\n/.test(first)) {
@@ -1742,7 +1744,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           mcpOutputHandled = true
         }
       }
-      if (hasImage) {
+      if (hasMedia) {
         const items = []
         for (const block of content) {
           if (block?.type === 'image') {
@@ -1750,10 +1752,19 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               items.push({ type: 'input_text', text: offloadedImagePlaceholder(block.attachment) })
               continue
             }
-            const resolved = resolveImage?.(block.attachment)
+            const resolved = typeof block.dataUrl === 'string' && block.dataUrl.length > 0
+              ? block.dataUrl
+              : resolveImage?.(block.attachment)
             if (resolved !== undefined) {
               items.push(inputImageItem(resolved, imageDetail))
             }
+          } else if (block?.type === 'audio') {
+            const audioUrl = typeof block.audioUrl === 'string' && block.audioUrl.length > 0
+              ? block.audioUrl
+              : (typeof block.url === 'string' && block.url.length > 0 ? block.url : undefined)
+            if (audioUrl === undefined) continue
+            if (supportsAudio) items.push({ type: 'input_audio', audio_url: audioUrl })
+            else items.push({ type: 'input_text', text: '<audio content omitted because you do not support audio input>' })
           } else if (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') {
             const value = truncateHistoryOutput(block.text ?? '')
             if (value.length > 0) items.push({ type: 'input_text', text: value })

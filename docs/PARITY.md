@@ -240,6 +240,11 @@ execution:
 - **MCP resources**: `list_mcp_resources`/`list_mcp_resource_templates`/
   `read_mcp_resource` remain ordinary function tools; on RLite they are
   appended to the `functions` namespace when available.
+  Model-visible MCP content-block, pagination, multi-server aggregation, and
+  `outputSchema`/`structuredContent` behavior is documented in
+  [`MCP-PARITY.md`](MCP-PARITY.md), with differential scenarios runnable via
+  `npm run test:parity:mcp`; that document also lists the DSH host validation
+  limits that remain outside plugin control.
 - **Skills**: the preset mounts `@deepseek-ai/dsh-skill-filesystem` (default
   roots plus the bundled dsh-agent-preset skills) and `src/context.js`
   snapshots `ctx.skills` on each pre-step. A durable `codex-skills` user-role
