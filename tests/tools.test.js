@@ -1423,10 +1423,12 @@ text('LAST')
 
   const invalid = await run(agentA, `store('bad', () => {})`, 'call-store-4')
   assert.match(invalid, /Script failed/)
-  assert.match(invalid, /Script error:\nError: store value must be JSON-serializable/)
+  assert.match(invalid, /Script error:\nUnable to store "bad"\. Only plain serializable objects can be stored\./)
   const oversized = await run(agentA, `store('big', 'x'.repeat(70000))`, 'call-store-5')
-  assert.match(oversized, /Script failed/)
-  assert.match(oversized, /store value exceeds maximum size/)
+  assert.match(oversized, /Script completed/)
+  const coerced = await run(agentA, `store(123, 'v'); text(String(load(123))); text(String(load('123'))); text(String(load('absent')))`, 'call-store-coerce')
+  assert.match(coerced, /Script completed/)
+  assert.match(coerced, /Output:\nv\0v\0undefined/)
 
   const ordered = await run(agentA, `
 notify('NOTIFY-1')

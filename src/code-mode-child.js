@@ -12,9 +12,6 @@ import vm from 'node:vm'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-const MAX_STORE_CHARS = 64 * 1024
-const MAX_STORE_ENTRIES = 1000
-const MAX_STORE_TOTAL_CHARS = 4 * 1024 * 1024
 const MAX_TIMER_DELAY_MS = 2_147_483_647
 
 let watchdogProcess
@@ -220,37 +217,35 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
 
   const storeMap = new Map(JSON.parse(storeJson));
-  function storeValue(key, value) {
-    if (typeof key !== 'string' || key.length === 0) {
-      throw new Error('store key must be a non-empty string');
+  function coerceStoreKey(rawKey, helperName) {
+    if (typeof rawKey === 'symbol') throw helperName + ' key must be a string';
+    try {
+      return String(rawKey);
+    } catch {
+      throw helperName + ' key must be a string';
+    }
+  }
+  function storeValue(rawKey, value) {
+    const key = coerceStoreKey(rawKey, 'store');
+    if (value === undefined) {
+      throw 'Unable to store ' + JSON.stringify(key) + '. Only plain serializable objects can be stored.';
     }
     let json;
     try {
       json = JSON.stringify(value);
-    } catch {
-      throw new Error('store value must be JSON-serializable');
+    } catch (error) {
+      throw error !== null && typeof error === 'object' && typeof error.stack === 'string' && error.stack.length > 0
+        ? error.stack
+        : String(error);
     }
     if (typeof json !== 'string') {
-      throw new Error('store value must be JSON-serializable');
-    }
-    if (json.length > ${MAX_STORE_CHARS}) {
-      throw new Error('store value exceeds maximum size');
-    }
-    if (!storeMap.has(key) && storeMap.size >= ${MAX_STORE_ENTRIES}) {
-      throw new Error('store exceeds maximum entry count');
-    }
-    let totalChars = json.length;
-    for (const [existingKey, existingJson] of storeMap) {
-      if (existingKey !== key) totalChars += existingJson.length;
-    }
-    if (totalChars > ${MAX_STORE_TOTAL_CHARS}) {
-      throw new Error('store exceeds maximum total size');
+      throw 'Unable to store ' + JSON.stringify(key) + '. Only plain serializable objects can be stored.';
     }
     storeMap.set(key, json);
     sendStoreHost(key, json);
   }
-  function loadValue(key) {
-    if (typeof key !== 'string') return undefined;
+  function loadValue(rawKey) {
+    const key = coerceStoreKey(rawKey, 'load');
     const json = storeMap.get(key);
     if (json === undefined) return undefined;
     return JSON.parse(json);

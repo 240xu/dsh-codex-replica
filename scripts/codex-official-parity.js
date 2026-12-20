@@ -990,6 +990,40 @@ function rliteErrorScenario() {
   }
 }
 
+function rliteStoreScenario() {
+  const source = 'store(123, "v"); text(String(load(123))); text(String(load("123"))); text(String(load("missing")))\n'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Store values with non-string keys and load missing keys.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_store', type: 'custom_tool_call', status: 'completed', call_id: 'call_store', name: 'exec', input: source }] },
+        okResponse('STORE-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteStoreErrorScenario() {
+  const source = 'store("k", undefined); text("AFTER")\n'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Reject an unserializable stored value.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_store_error', type: 'custom_tool_call', status: 'completed', call_id: 'call_store_error', name: 'exec', input: source }] },
+        okResponse('STORE-ERROR-DONE'),
+      ],
+    },
+  }
+}
+
 function toolSearchScenario() {
   const queries = ['spawn_agent', 'goal budget token', 'user question ask', 'message', 'web search']
   const responses = queries.map((query, index) => ({
@@ -3571,6 +3605,10 @@ const scenarios = args.scenario === 'tools'
     ? [rliteNotifyWaitScenario()]
   : args.scenario === 'rlite-error'
     ? [rliteErrorScenario()]
+  : args.scenario === 'rlite-store'
+    ? [rliteStoreScenario()]
+  : args.scenario === 'rlite-store-error'
+    ? [rliteStoreErrorScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'
