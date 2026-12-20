@@ -6,6 +6,7 @@
 // process and falls back to session ids after a resume.
 
 const paths = new Map()
+const explicitlyResumed = new Set()
 
 export function rememberSubagentPath(id, info) {
   if (id === undefined || id === null) return
@@ -47,6 +48,18 @@ export function clearSubagentPathsForRoot(rootId) {
   }
 }
 
+export function rememberExplicitResume(id) {
+  if (id === undefined || id === null) return
+  const key = String(id)
+  if (key.length > 0) explicitlyResumed.add(key)
+}
+
+export function isExplicitlyResumed(id) {
+  if (id === undefined || id === null) return false
+  return explicitlyResumed.has(String(id))
+}
+
 export function resetSubagentPaths() {
   paths.clear()
+  explicitlyResumed.clear()
 }

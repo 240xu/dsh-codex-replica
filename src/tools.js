@@ -29,8 +29,10 @@ import { fileURLToPath } from 'node:url'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, setGoalTokenBudget } from './goal-state.js'
 import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
 import { formatAgentModelOverrides, parentModelFromAgent } from './agent-models.js'
-import { rememberSubagentPath } from './subagent-paths.js'
-import { aliasChildFork, captureChildForkSnapshot } from './fork-history.js'
+import { lookupSubagentPath, rememberExplicitResume, rememberSubagentPath } from './subagent-paths.js'
+import { aliasChildFork, captureChildForkSnapshot, lookupResponseToolItem } from './fork-history.js'
+import { encodeV2Deliveries, isPlaintextToolCall } from './multiagent-v2-messages.js'
+import { profileFor } from './model-profiles.js'
 import { registerSkillsTools } from './skills-tools.js'
 
 const MAX_IMAGE_BYTES = 79 * 1024 * 1024
@@ -44,7 +46,31 @@ const MAX_STORE_ENTRIES = 1000
 const MAX_STORE_TOTAL_CHARS = 4 * 1024 * 1024
 const ASYNC_QUESTION_TIMEOUT_MS = 10 * 60 * 1000
 const TASK_NAME_PATTERN = /^[a-z0-9_]+$/
-const TASK_NAME_MAX_LENGTH = 64
+
+function validateAgentName(agentName) {
+  if (agentName.length === 0) throw new Error('agent_name must not be empty')
+  if (agentName === 'root') throw new Error('agent_name `root` is reserved')
+  if (agentName === '.' || agentName === '..') throw new Error(`agent_name \`${agentName}\` is reserved`)
+  if (agentName.includes('/')) throw new Error('agent_name must not contain `/`')
+  if (!TASK_NAME_PATTERN.test(agentName)) {
+    throw new Error('agent_name must use only lowercase letters, digits, and underscores')
+  }
+}
+
+function assertAllowedArgs(args, allowed) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return
+  for (const key of Object.keys(args)) {
+    if (!allowed.has(key)) throw new Error(`unknown field \`${key}\``)
+  }
+}
+
+const V2_SPAWN_ARGS = new Set([
+  'message', 'task_name', 'agent_type', 'model', 'reasoning_effort',
+  'service_tier', 'environment_ids', 'fork_turns', 'fork_context',
+])
+const V2_MESSAGE_ARGS = new Set(['target', 'message'])
+const V2_TARGET_ARGS = new Set(['target'])
+const V2_LIST_ARGS = new Set(['path_prefix'])
 
 function audioMimeForPath(path) {
   const extension = extname(path).toLowerCase()
@@ -252,11 +278,16 @@ function senderAgentName(agent) {
   return header?.parentSession === undefined ? 'lead' : String(agent?.session?.id ?? agent?.id ?? '')
 }
 
-function createSubagentInputMessage(sender, content) {
+function createSubagentInputMessage(sender, content, source = {}) {
   return {
     id: randomUUID(),
     role: 'user',
-    source: { kind: 'agent-message', form: 'relay', senderSessionId: String(sender?.session?.id ?? sender?.id ?? '') },
+    source: {
+      kind: 'agent-message',
+      form: 'relay',
+      senderSessionId: String(sender?.session?.id ?? sender?.id ?? ''),
+      ...source,
+    },
     content: [
       { type: 'text', text: `Agent ${senderAgentName(sender)} sent a message: ` },
       ...(Array.isArray(content) ? content : []),
@@ -274,7 +305,7 @@ function foldContinuableDescriptor(events) {
 }
 
 function presetFromSnapshot(snapshot) {
-  let preset = snapshot?.session?.header?.agentPreset
+  let preset = snapshot?.session?.header?.agentPreset ?? snapshot?.session?.agentPreset
   for (const event of snapshot?.events ?? []) {
     if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') {
       preset = event.data.agentPreset
@@ -663,7 +694,26 @@ export function registerTools(ctx, config = {}) {
   const enableUpdatePlan = config.enableUpdatePlan === true
   /** @type {Map<string, { activation?: any, handle?: any, name?: string, parentId?: string, rootId?: string, taskName?: string, taskPath?: string, settled?: any }>} */
   const multiAgents = new Map()
+  /** @type {Map<string, Array<{ payload: string, format: 'plaintext' | 'encrypted' }>>} */
+  const pendingDeliveries = new Map()
   const subagents = () => ctx.get('subagents')
+  const callMessageFormat = (exec) => {
+    const sessionId = exec?.agent?.session?.id ?? exec?.agent?.id
+    return isPlaintextToolCall(lookupResponseToolItem(sessionId, exec?.callId))
+      ? 'plaintext'
+      : 'encrypted'
+  }
+  const queueLiveMessage = (liveTarget, message) => {
+    if (liveTarget !== undefined && typeof liveTarget.send === 'function') {
+      liveTarget.send(message, 'next-step', false)
+      return true
+    }
+    if (liveTarget !== undefined && typeof liveTarget.inbox?.append === 'function') {
+      liveTarget.inbox.append('next-step', message)
+      return true
+    }
+    return false
+  }
   /** @type {Map<string, Map<string, string>>} session-scoped Code Mode store */
   const codeModeStores = new Map()
   const codeModeCells = new Map()
@@ -721,9 +771,10 @@ export function registerTools(ctx, config = {}) {
     return { rootId, rootAgent }
   }
 
-  const findTrackedTarget = (rootId, requested) => {
+  const findTrackedTarget = (rootId, requested, options = {}) => {
     for (const [id, entry] of multiAgents) {
       if (entry.rootId !== rootId) continue
+      if (options.onlyWithoutTaskPath === true && entry.taskPath !== undefined) continue
       if (id === requested) return id
       if (entry.name === requested) return id
       if (entry.taskName !== undefined && requested === entry.taskName) return id
@@ -731,6 +782,30 @@ export function registerTools(ctx, config = {}) {
       if (entry.taskName !== undefined && requested === `/${entry.taskName}`) return id
     }
     return undefined
+  }
+
+  const trackedTargetByTaskPath = (rootId, taskPath) => {
+    for (const [id, entry] of multiAgents) {
+      if (entry.rootId === rootId && entry.taskPath === taskPath) return id
+    }
+    return undefined
+  }
+
+  const callerPathFor = async (manager, agent, callerId, rootInfo) => {
+    const entry = multiAgents.get(callerId)
+    if (entry !== undefined && entry.rootId === rootInfo.rootId && typeof entry.taskPath === 'string') {
+      return entry.taskPath
+    }
+    if (callerId === rootInfo.rootId) return '/root'
+    try {
+      const names = manager?.namesOf?.(agent)
+      if (typeof names?.self === 'string' && names.self.length > 0 && names.self !== 'lead') {
+        return `/root/${names.self}`
+      }
+    } catch {
+      // Fall back to root-relative resolution.
+    }
+    return '/root'
   }
 
   const targetInTree = async (manager, caller, targetId, rootInfo, signal, options = {}) => {
@@ -760,20 +835,51 @@ export function registerTools(ctx, config = {}) {
     if (requested.length === 0) throw new Error(`${toolName} requires a target`)
     const callerId = agentIdOf(exec.agent)
     const rootInfo = options.rootInfo ?? await resolveRootInfo(exec.agent, manager)
-    const trackedAlias = findTrackedTarget(rootInfo.rootId, requested)
     let targetId
-    if (trackedAlias !== undefined) {
-      targetId = trackedAlias
+    if (requested === '/root' || requested === rootInfo.rootId) {
+      targetId = rootInfo.rootId
+    } else if (requested.startsWith('/')) {
+      const trackedPath = trackedTargetByTaskPath(rootInfo.rootId, requested)
+      if (trackedPath !== undefined) {
+        targetId = trackedPath
+      } else if (typeof manager?.resolveName === 'function') {
+        const relative = requested.startsWith('/root/')
+          ? requested.slice('/root/'.length)
+          : requested.slice(1)
+        targetId = String(await manager.resolveName(exec.agent, relative, exec.signal))
+      } else {
+        targetId = requested
+      }
     } else if (multiAgents.has(requested)) {
       const entry = multiAgents.get(requested)
       if (entry.rootId !== rootInfo.rootId) {
         throw new Error(`agent "${requested}" is not a member of this subagent tree`)
       }
       targetId = requested
-    } else if (typeof manager?.resolveName === 'function') {
-      targetId = String(await manager.resolveName(exec.agent, requested, exec.signal))
     } else {
-      targetId = requested
+      const callerPath = await callerPathFor(manager, exec.agent, callerId, rootInfo)
+      const canonicalPath = `${callerPath}/${requested}`
+      const trackedPath = trackedTargetByTaskPath(rootInfo.rootId, canonicalPath)
+      const trackedAlias = trackedPath === undefined && callerPath === '/root'
+        ? findTrackedTarget(rootInfo.rootId, requested)
+        : (trackedPath === undefined
+          ? findTrackedTarget(rootInfo.rootId, requested, { onlyWithoutTaskPath: true })
+          : undefined)
+      if (trackedPath !== undefined) {
+        targetId = trackedPath
+      } else if (trackedAlias !== undefined) {
+        targetId = trackedAlias
+      } else if (typeof manager?.resolveName === 'function') {
+        const relativeFromRoot = canonicalPath.startsWith('/root/')
+          ? canonicalPath.slice('/root/'.length)
+          : canonicalPath
+        targetId = String(await manager.resolveName(exec.agent, relativeFromRoot, exec.signal))
+      } else {
+        targetId = requested
+      }
+    }
+    if (options.rootError !== undefined && targetId === rootInfo.rootId) {
+      throw new Error(options.rootError)
     }
     if (options.rejectRoot === true && targetId === rootInfo.rootId) {
       throw new Error("Follow-up tasks can't target the root agent")
@@ -839,7 +945,10 @@ export function registerTools(ctx, config = {}) {
       }
     }
     if (!trackedChild) {
-      for (const id of ids) multiAgents.delete(id)
+      for (const id of ids) {
+        multiAgents.delete(id)
+        pendingDeliveries.delete(id)
+      }
     }
     for (const id of ids) {
       codeModeStores.delete(id)
@@ -859,6 +968,7 @@ export function registerTools(ctx, config = {}) {
         const rootId = entry.rootId === undefined ? '' : String(entry.rootId)
         if (ids.has(parentId) || ids.has(rootId)) {
           multiAgents.delete(childId)
+          pendingDeliveries.delete(childId)
           codeModeStores.delete(childId)
         }
       }
@@ -2052,41 +2162,48 @@ export function registerTools(ctx, config = {}) {
         if (manager === undefined) throw new Error('spawn_agent requires the subagents service')
         if (exec.agent === undefined) throw new Error('spawn_agent requires a calling agent')
         const spawnCwd = await resolveCwd(ctx, exec)
-        const rliteSpawn = args.fork_turns !== undefined || args.task_name !== undefined
+        const parentProfile = profileFor(parentModelFromAgent(exec.agent))
+        const rliteSpawn = parentProfile?.multiAgentVersion === 'v2'
+          || args.fork_turns !== undefined
+          || args.task_name !== undefined
         let content
         let labelText
         let provider
         let taskName
         let canonicalTaskPath
+        let spawnMessageFormat = 'encrypted'
         if (rliteSpawn) {
+          assertAllowedArgs(args, V2_SPAWN_ARGS)
           if (args.fork_context !== undefined) {
             throw new Error('fork_context is not supported in MultiAgentV2; use fork_turns instead')
-          }
-          if (args.items !== undefined) {
-            throw new Error('unknown field `items`')
           }
           if (args.task_name === undefined) throw new Error('missing field `task_name`')
           if (typeof args.task_name !== 'string') {
             throw new Error('agent_name must use only lowercase letters, digits, and underscores')
           }
           taskName = args.task_name
-          if (taskName.length === 0 || taskName.length > TASK_NAME_MAX_LENGTH || !TASK_NAME_PATTERN.test(taskName)) {
-            throw new Error('agent_name must use only lowercase letters, digits, and underscores')
-          }
-          if (args.fork_turns === undefined) {
+          validateAgentName(taskName)
+          if (args.fork_turns === undefined || args.fork_turns === null) {
             provider = 'fork'
           } else {
             if (typeof args.fork_turns !== 'string') throw new Error('fork_turns must be `none` or `all`')
             const forkTurns = args.fork_turns.trim()
             const lowerForkTurns = forkTurns.toLowerCase()
-            if (lowerForkTurns === 'none') provider = 'spawn'
-            else if (lowerForkTurns === 'all' || /^[1-9][0-9]*$/.test(forkTurns)) provider = 'fork'
+            if (forkTurns.length === 0 || lowerForkTurns === 'all') provider = 'fork'
+            else if (lowerForkTurns === 'none') provider = 'spawn'
+            else if (/^\+?0*[1-9][0-9]*$/.test(forkTurns)) provider = 'fork'
             else throw new Error('fork_turns must be `none` or `all`')
           }
           if (args.message === undefined) throw new Error('missing field `message`')
           if (typeof args.message !== 'string') throw new Error('missing field `message`')
           if (args.message.trim().length === 0) throw new Error("Empty message can't be sent to an agent")
-          content = [{ type: 'text', text: args.message }]
+          spawnMessageFormat = callMessageFormat(exec)
+          content = rliteSpawn && provider === 'spawn' && spawnMessageFormat === 'plaintext'
+            ? [{
+              type: 'text',
+              text: encodeV2Deliveries([{ kind: 'NEW_TASK', payload: args.message, plaintext: true }]),
+            }]
+            : [{ type: 'text', text: args.message }]
           labelText = taskName
         } else {
           content = await collabInputContent(ctx, args, 'spawn_agent', {
@@ -2153,6 +2270,7 @@ export function registerTools(ctx, config = {}) {
               message: args.message,
               authorPath: callerTaskPath,
               fork: true,
+              messageFormat: spawnMessageFormat,
             })
           }
         }
@@ -2517,6 +2635,7 @@ export function registerTools(ctx, config = {}) {
           if (owned.handle !== undefined) await owned.handle.dispose()
           else await owned.activation.dispose()
           multiAgents.delete(id)
+          pendingDeliveries.delete(id)
         }
         if (entry === undefined && child !== undefined) {
           manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent })
@@ -2561,7 +2680,8 @@ export function registerTools(ctx, config = {}) {
             if (query?.readSession !== undefined) {
               try {
                 const candidate = await query.readSession(id, exec.signal)
-                if (await headerChainReachesRoot(ctx, candidate?.session?.header, id, rootInfo.rootId)) {
+                const candidateHeader = candidate?.session?.header ?? candidate?.session
+                if (await headerChainReachesRoot(ctx, candidateHeader, id, rootInfo.rootId)) {
                   authorized = true
                   snapshot = candidate
                 }
@@ -2582,7 +2702,7 @@ export function registerTools(ctx, config = {}) {
         const query = ctx.get('sessionQuery')
         if (agents?.resume !== undefined && query?.readSession !== undefined) {
           const log = snapshot ?? await query.readSession(id)
-          const header = log?.session?.header ?? {}
+          const header = log?.session?.header ?? log?.session ?? {}
           if (id !== rootInfo.rootId && !(await headerChainReachesRoot(ctx, header, id, rootInfo.rootId))) {
             throw new Error(`agent "${id}" is not a member of this subagent tree`)
           }
@@ -2619,10 +2739,48 @@ export function registerTools(ctx, config = {}) {
             rootId: rootInfo.rootId,
             settled: undefined,
           })
-          const restored = handle.agent
-          return JSON.stringify({
-            status: restored?.status === 'running' ? 'running' : { completed: finalAssistantText(restored) },
-          })
+          rememberExplicitResume(id)
+          const resumedAgent = handle.agent
+          const onResumedEvent = (session, event) => {
+            if (session?.id !== undefined && String(session.id) !== id) return
+            if (event?.type !== 'turn/end') return
+            if (event.data?.reason?.kind !== 'completed') return
+            const closing = finalAssistantText(resumedAgent)
+            const childName = lookupSubagentPath(id)?.name ?? id
+            const summary = `Background subagent ${childName} finished and will do no further work unless you send it more.`
+            const message = {
+              id: randomUUID(),
+              role: 'user',
+              source: {
+                kind: 'subagent-settled',
+                form: 'notice',
+                summary,
+                stopReason: 'completed',
+                senderSessionId: id,
+                explicitResume: true,
+              },
+              content: [
+                { type: 'text', text: summary },
+                ...(closing.length > 0
+                  ? [{ type: 'text', text: 'Its closing message:' }, { type: 'text', text: closing }]
+                  : [{ type: 'text', text: 'It left no closing message.' }]),
+              ],
+            }
+            const parent = exec.agent
+            if (parent.status !== 'idle' && typeof parent.steer === 'function') parent.steer(message)
+            else if (typeof parent.followup === 'function') parent.followup(message)
+            else if (typeof parent.steer === 'function') parent.steer(message)
+            else if (typeof parent.inject === 'function') parent.inject(message)
+          }
+          try {
+            if (typeof resumedAgent?.ctx?.on === 'function') resumedAgent.ctx.on('session/event', onResumedEvent)
+            else if (typeof ctx.on === 'function') ctx.on('session/event', onResumedEvent)
+          } catch {
+            // Best-effort completion notification for an explicitly resumed agent.
+          }
+          // Codex registers a freshly resumed closed thread in PendingInit
+          // until its next turn starts; do not expose its previous final text.
+          return JSON.stringify({ status: 'pending_init' })
         }
         // Fallback for compositions without public agents.resume/sessionQuery.
         await manager.sendMessage(exec.agent, id, [], { signal: exec.signal })
@@ -2653,8 +2811,7 @@ export function registerTools(ctx, config = {}) {
         if (args === null || typeof args !== 'object' || Array.isArray(args)) {
           throw new Error(`${toolName} requires an object argument`)
         }
-        if (args.items !== undefined) throw new Error('unknown field `items`')
-        if (args.interrupt !== undefined) throw new Error('unknown field `interrupt`')
+        assertAllowedArgs(args, V2_MESSAGE_ARGS)
         if (args.target === undefined) throw new Error('missing field `target`')
         if (args.message === undefined) throw new Error('missing field `message`')
         if (typeof args.message !== 'string' || args.message.trim().length === 0) {
@@ -2669,34 +2826,68 @@ export function registerTools(ctx, config = {}) {
         const liveTarget = (ownedEntry !== undefined && ownedEntry.rootId === rootInfo.rootId
           ? ownedEntry.handle?.agent
           : undefined) ?? ctx.get('agents')?.get?.(targetId)
-        const message = createSubagentInputMessage(exec.agent, content)
+        const format = callMessageFormat(exec)
         if (mode === 'followup') {
-          if (liveTarget !== undefined && typeof liveTarget.followup === 'function') {
-            liveTarget.followup(message)
-            return ''
+          const canDeliverLive = liveTarget !== undefined
+            && (typeof liveTarget.followup === 'function' || typeof liveTarget.steer === 'function')
+          if (canDeliverLive) {
+            const pending = pendingDeliveries.get(targetId) ?? []
+            for (const delivery of pending) {
+              const pendingMessage = createSubagentInputMessage(
+                exec.agent,
+                [{ type: 'text', text: delivery.payload }],
+                { v2MessageFormat: delivery.format, v2MessageType: 'MESSAGE' },
+              )
+              queueLiveMessage(liveTarget, pendingMessage)
+            }
+            pendingDeliveries.delete(targetId)
+            const message = createSubagentInputMessage(exec.agent, content, {
+              v2MessageFormat: format,
+              v2MessageType: 'NEW_TASK',
+            })
+            if (typeof liveTarget.followup === 'function') {
+              liveTarget.followup(message)
+              return ''
+            }
+            if (typeof liveTarget.steer === 'function') {
+              liveTarget.steer(message)
+              return ''
+            }
           }
-          if (liveTarget !== undefined && typeof liveTarget.steer === 'function') {
-            liveTarget.steer(message)
-            return ''
+          if (typeof manager.sendMessage !== 'function') {
+            throw new Error('followup_task requires the subagents service')
           }
-          await manager.sendMessage(exec.agent, targetId, content, { signal: exec.signal })
+          const pending = pendingDeliveries.get(targetId) ?? []
+          const deliveries = [
+            ...pending.map((delivery) => ({
+              kind: 'MESSAGE',
+              payload: delivery.payload,
+              plaintext: delivery.format === 'plaintext',
+            })),
+            { kind: 'NEW_TASK', payload: args.message, plaintext: format === 'plaintext' },
+          ]
+          await manager.sendMessage(
+            exec.agent,
+            targetId,
+            [{ type: 'text', text: encodeV2Deliveries(deliveries) }],
+            { signal: exec.signal },
+          )
+          pendingDeliveries.delete(targetId)
           return ''
         }
         // send_message is queue-only and must not trigger a new turn.
-        if (liveTarget !== undefined && typeof liveTarget.send === 'function') {
-          liveTarget.send(message, 'next-step', false)
-          return ''
+        if (liveTarget !== undefined) {
+          const message = createSubagentInputMessage(exec.agent, content, {
+            v2MessageFormat: format,
+            v2MessageType: 'MESSAGE',
+          })
+          if (queueLiveMessage(liveTarget, message)) {
+            return ''
+          }
         }
-        if (liveTarget !== undefined && typeof liveTarget.inbox?.append === 'function') {
-          liveTarget.inbox.append('next-step', message)
-          return ''
-        }
-        if (typeof manager.sendMessage !== 'function') {
-          throw new Error('send_message requires a live agent with queue-only delivery or subagents.sendMessage')
-        }
-        // DSH exposes no queue-only cold delivery: manager.sendMessage resumes
-        // the target and may wake an idle turn. Documented degradation.
-        await manager.sendMessage(exec.agent, targetId, content, { signal: exec.signal })
+        const pending = pendingDeliveries.get(targetId) ?? []
+        pending.push({ payload: args.message, format })
+        pendingDeliveries.set(targetId, pending)
         return ''
       }
       const followupSpec = collabSpec('followup_task')
@@ -2731,8 +2922,15 @@ export function registerTools(ctx, config = {}) {
           const manager = subagents()
           if (manager === undefined) throw new Error('interrupt_agent requires the subagents service')
           if (exec.agent === undefined) throw new Error('interrupt_agent requires a calling agent')
+          if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+            throw new Error('interrupt_agent requires an object argument')
+          }
+          assertAllowedArgs(args, V2_TARGET_ARGS)
+          if (args.target === undefined) throw new Error('missing field `target`')
           const { targetId, rootInfo } = await resolveAuthorizedTarget(manager, exec, args.target, {
             toolName: 'interrupt_agent',
+            rootError: 'root is not a spawned agent',
+            selfMessage: 'an agent cannot interrupt itself; return your result and let the parent interrupt you if needed',
           })
           const previous = previousStatus(targetId, rootInfo)
           if (typeof manager.interrupt !== 'function') {
@@ -2753,6 +2951,10 @@ export function registerTools(ctx, config = {}) {
           const manager = subagents()
           if (manager === undefined) throw new Error('list_agents requires the subagents service')
           if (exec.agent === undefined) throw new Error('list_agents requires a calling agent')
+          if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+            throw new Error('list_agents requires an object argument')
+          }
+          assertAllowedArgs(args, V2_LIST_ARGS)
           const rootInfo = await resolveRootInfo(exec.agent, manager)
           const callerId = agentIdOf(exec.agent)
           const rows = new Map()
@@ -2760,7 +2962,7 @@ export function registerTools(ctx, config = {}) {
             if (typeof name !== 'string' || name.length === 0) return
             const key = id !== undefined && id.length > 0 ? String(id) : name
             if (rows.has(key)) return
-            rows.set(key, { agent_name: name, agent_status: status })
+            rows.set(key, { id: String(key), agent_name: name, agent_status: status })
           }
           const rootAgent = rootInfo.rootAgent ?? (callerId === rootInfo.rootId ? exec.agent : undefined)
           let rootStatus = 'not_found'
@@ -2790,13 +2992,10 @@ export function registerTools(ctx, config = {}) {
                 if (id.length === 0 || id === rootInfo.rootId || rows.has(id)) continue
                 if (entry.mode !== undefined && entry.mode !== 'continuable') continue
                 const live = ctx.get('agents')?.get?.(id)
-                if (live === undefined && entry.activity === undefined) continue
-                let status
-                if (live !== undefined) {
-                  status = live.status === 'running' ? 'running' : { completed: finalAssistantText(live) }
-                } else {
-                  status = entry.activity === 'running' ? 'running' : 'inactive'
-                }
+                // Codex lists only live agents; an unloaded catalog row is
+                // omitted (and DSH has no official `inactive` status).
+                if (live === undefined) continue
+                const status = live.status === 'running' ? 'running' : { completed: finalAssistantText(live) }
                 const name = entry.path !== undefined ? `/root/${entry.path}` : `/root/${id}`
                 add(id, name, status)
               }
@@ -2824,7 +3023,16 @@ export function registerTools(ctx, config = {}) {
               : (callerPath === '/root' ? `/root/${rawPrefix}` : `${callerPath}/${rawPrefix}`)
             agents = agents.filter((agent) => agent.agent_name === prefix || agent.agent_name.startsWith(`${prefix}/`))
           }
-          return JSON.stringify({ agents })
+          agents.sort((left, right) => {
+            if (left.agent_name !== right.agent_name) return left.agent_name < right.agent_name ? -1 : 1
+            return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+          })
+          return JSON.stringify({
+            agents: agents.map(({ agent_name: agentName, agent_status: agentStatus }) => ({
+              agent_name: agentName,
+              agent_status: agentStatus,
+            })),
+          })
         },
       })
     }

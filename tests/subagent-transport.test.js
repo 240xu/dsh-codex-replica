@@ -2,8 +2,9 @@ import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { buildResponsesRequest } from '../src/responses-transport.js'
-import { rememberSubagentPath, resetSubagentPaths } from '../src/subagent-paths.js'
+import { rememberExplicitResume, rememberSubagentPath, resetSubagentPaths } from '../src/subagent-paths.js'
 import { captureChildForkSnapshot, rememberRequestInput, rememberResponseToolItems, resetForkHistoryForTests } from '../src/fork-history.js'
+import { encodeV2Deliveries, parseV2Deliveries } from '../src/multiagent-v2-messages.js'
 
 function request(model, messages, sessionId = 'root-session') {
   return buildResponsesRequest({
@@ -187,4 +188,146 @@ test('V2 fork children synthesize parent history, NEW_TASK agent_message, and wa
   assert.equal(meta.history_initialization, 'warm_fork')
   assert.equal(meta.context_window_id, 'ctx-parent')
   resetForkHistoryForTests()
+})
+
+test('V2 plaintext tool calls render NEW_TASK and MESSAGE payloads as single input_text content', () => {
+  resetSubagentPaths()
+  resetForkHistoryForTests()
+  rememberRequestInput('parent-1', [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>\n  <cwd>/w</cwd>\n</environment_context>' }] },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'spawn child' }] },
+  ])
+  rememberResponseToolItems('parent-1', [{
+    type: 'function_call', id: 'fc_spawn_pt', call_id: 'call_spawn_pt', name: 'spawn_agent',
+    namespace: 'collaboration', arguments: '{"task_name":"worker","message":"Reply CHILD"}',
+    encrypted_function_args: [], status: 'completed',
+  }])
+  captureChildForkSnapshot({
+    childId: 'child-pt', parentSessionId: 'parent-1', callId: 'call_spawn_pt',
+    taskName: 'worker', taskPath: '/root/worker', message: 'Reply CHILD', authorPath: '/root', fork: true,
+  })
+  rememberSubagentPath('child-pt', { taskPath: '/root/worker', rootId: 'parent-1', name: 'worker' })
+  rememberSubagentPath('parent-1', { taskPath: '/root', rootId: 'parent-1', name: 'root' })
+  const rliteTools = [
+    'exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'list_agent_models',
+    'sleep', 'followup_task', 'interrupt_agent', 'list_agents', 'send_message', 'spawn_agent', 'wait_agent',
+  ].map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: 'child-pt',
+    messages: [
+      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: '<environment_context>child</environment_context>' }] },
+      {
+        role: 'user',
+        source: { kind: 'agent-message', senderSessionId: 'parent-1', form: 'relay' },
+        content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: 'Reply CHILD' }],
+      },
+    ],
+    tools: rliteTools,
+  }, {
+    skillsInstructions: false,
+    toolsContext: true,
+    __sessionHeader: { id: 'child-pt', parentSession: 'parent-1', origin: 'subagent', delegationDepth: 1 },
+  })
+  const newTask = body.input.find((item) => item.type === 'agent_message')
+  assert.equal(newTask.content.length, 1)
+  assert.equal(
+    newTask.content[0].text,
+    'Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nReply CHILD',
+  )
+  resetForkHistoryForTests()
+})
+
+test('V2 envelope deliveries expand to MESSAGE and NEW_TASK agent_message items with formats', () => {
+  resetSubagentPaths()
+  rememberSubagentPath('root-session', { taskPath: '/root', rootId: 'root-session', name: 'root' })
+  rememberSubagentPath('child-session', { taskPath: '/root/worker', rootId: 'root-session', name: 'worker' })
+  const envelope = encodeV2Deliveries([
+    { kind: 'MESSAGE', payload: 'QUEUED-MSG', plaintext: true },
+    { kind: 'NEW_TASK', payload: 'FOLLOW-UP', plaintext: false },
+  ])
+  assert.deepEqual(parseV2Deliveries(envelope), [
+    { kind: 'MESSAGE', payload: 'QUEUED-MSG', plaintext: true },
+    { kind: 'NEW_TASK', payload: 'FOLLOW-UP', plaintext: false },
+  ])
+  assert.equal(parseV2Deliveries('not-an-envelope'), undefined)
+  const body = request('gpt-6.3-astra', [{
+    role: 'user',
+    source: { kind: 'agent-message', senderSessionId: 'root-session', form: 'relay' },
+    content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: envelope }],
+  }], 'child-session')
+  const messages = body.input.filter((item) => item.type === 'agent_message')
+  assert.equal(messages.length, 2)
+  assert.equal(messages[0].author, '/root')
+  assert.equal(messages[0].recipient, '/root/worker')
+  assert.equal(
+    messages[0].content[0].text,
+    'Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\nQUEUED-MSG',
+  )
+  assert.equal(messages[1].content[0].text, 'Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n')
+  assert.equal(messages[1].content[1].type, 'encrypted_content')
+  assert.equal(messages[1].content[1].encrypted_content, 'FOLLOW-UP')
+})
+
+test('V2 tool-aborted outputs, turn_aborted marker, and aborted settlement notices', () => {
+  resetSubagentPaths()
+  rememberSubagentPath('root-session', { taskPath: '/root', rootId: 'root-session', name: 'root' })
+  rememberSubagentPath('child-session', { taskPath: '/root/worker', rootId: 'root-session', name: 'worker' })
+  const body = request('gpt-6.3-astra', [
+    {
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: 'call_sleep', name: 'sleep', arguments: '{"duration_ms":30000}' }],
+    },
+    {
+      role: 'tool',
+      toolCallId: 'call_sleep',
+      isError: true,
+      content: [{ type: 'text', text: 'Error: tool call aborted' }],
+    },
+    {
+      role: 'user',
+      source: { kind: 'agent-message', senderSessionId: 'root-session', form: 'relay', v2MessageFormat: 'encrypted', v2MessageType: 'NEW_TASK' },
+      content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: 'AFTER' }],
+    },
+    {
+      role: 'user',
+      source: { kind: 'subagent-settled', senderSessionId: 'child-session', stopReason: 'aborted' },
+      content: [
+        { type: 'text', text: 'Background subagent worker was stopped before it finished.' },
+        { type: 'text', text: 'Its closing message:' },
+        { type: 'text', text: 'ABORTED' },
+      ],
+    },
+  ], 'child-session')
+  const abortedOutput = body.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_sleep')
+  assert.equal(abortedOutput.output, 'aborted by user after 0.0s')
+  const markerIndex = body.input.findIndex((item) =>
+    item.role === 'developer' && String(item.content?.[0]?.text).startsWith('<turn_aborted>'))
+  assert.ok(markerIndex > 0)
+  assert.equal(
+    body.input[markerIndex].content[0].text,
+    '<turn_aborted>\nThe previous turn was interrupted on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed.\n</turn_aborted>',
+  )
+  const followup = body.input.find((item) => item.type === 'agent_message')
+  assert.ok(markerIndex < body.input.indexOf(followup))
+  assert.equal(followup.content[1].encrypted_content, 'AFTER')
+  assert.equal(body.input.some((item) => item.type === 'agent_message' && String(item.content?.[0]?.text).includes('FINAL_ANSWER')), false)
+})
+
+test('V2 explicit resume keeps cold_resume history initialization', () => {
+  resetSubagentPaths()
+  rememberExplicitResume('child-resume')
+  const state = { sessions: new Map([['child-resume', { historyInitialization: 'cold_resume' }]]) }
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: 'child-resume',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools: [],
+  }, {
+    __state: state,
+    __sessionHeader: { id: 'child-resume', parentSession: 'root-session', origin: 'subagent', delegationDepth: 1 },
+  })
+  const meta = JSON.parse(body.client_metadata['x-codex-turn-metadata'])
+  assert.equal(meta.history_initialization, 'cold_resume')
+  resetSubagentPaths()
 })

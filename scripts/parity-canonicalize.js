@@ -218,6 +218,7 @@ function normalizeRuntimeText(value, sessionMap, placeholders) {
     .replace(/Chunk ID: [0-9a-f]+/g, 'Chunk ID: <chunk>')
     .replace(/Wall time: [0-9.]+ seconds/g, 'Wall time: <seconds> seconds')
     .replace(/Wall time [0-9.]+ seconds/g, 'Wall time <seconds> seconds')
+    .replace(/aborted by user after [0-9.]+s/g, 'aborted by user after <seconds>s')
     .replace(/CODEX_THREAD_ID=([^\s|"\\]+)/g, (_match, id) => `CODEX_THREAD_ID=${placeholders.get(id) ?? id}`)
     .replace(/CODEX_SESSION_ID=([^\s|"\\]+)/g, (_match, id) => `CODEX_SESSION_ID=${placeholders.get(id) ?? id}`)
     .replace(/Process running with session ID (\d+)/g, (_match, id) => {

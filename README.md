@@ -156,8 +156,10 @@ view_image/user images, custom/repo/system skills plus skills discovery and
 ancestor roots (including `--scenario system-skills`, which resets `CODEX_HOME`
 to a clean state for DSH so it must install the official bundled system skills
 itself), Code Mode yield/notify, classic `list_agent_models`,
-multi-agent flows, auto/manual compaction, and a deterministic multi-query
-`tool_search` chain. The exec-environment scenarios (`tty`, `tty-env`,
+multi-agent flows (V1 lifecycle/resume; V2 list, queue-only send_message +
+followup_task MESSAGE/NEW_TASK, plaintext vs encrypted agent_message,
+fork_turns none, interrupt/follow-up, and two-child ordering/path_prefix),
+auto/manual compaction, and a deterministic multi-query `tool_search` chain. The exec-environment scenarios (`tty`, `tty-env`,
 `tty-parallel`) cover unified-exec PTY sessions, environment probes, and
 parallel sessions, including dynamic numeric session-ID/placeholder
 normalization and `{{match.N}}` fixture matching. The hooks scenarios

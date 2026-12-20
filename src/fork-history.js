@@ -6,6 +6,8 @@
 // each non-auxiliary request input and the latest response tool items; spawn_agent
 // captures the pair at delegation time for the child session.
 
+import { isPlaintextToolCall } from './multiagent-v2-messages.js'
+
 const MAX_ENTRIES = 64
 const requestInputs = new Map()
 const responseToolItems = new Map()
@@ -48,6 +50,13 @@ export function rememberResponseToolItems(sessionId, items) {
   trimMap(responseToolItems)
 }
 
+export function lookupResponseToolItem(sessionId, callId) {
+  if (sessionId === undefined || sessionId === null) return undefined
+  if (callId === undefined || callId === null) return undefined
+  const byCallId = responseToolItems.get(String(sessionId))
+  return byCallId?.get(String(callId))
+}
+
 export function captureChildForkSnapshot({
   childId,
   parentSessionId,
@@ -57,6 +66,7 @@ export function captureChildForkSnapshot({
   message,
   authorPath,
   fork,
+  messageFormat,
 }) {
   if (childId === undefined || childId === null) return
   const key = String(childId)
@@ -65,6 +75,9 @@ export function captureChildForkSnapshot({
   const parentInput = parentKey === undefined ? undefined : requestInputs.get(parentKey)
   const toolItems = parentKey === undefined ? undefined : responseToolItems.get(parentKey)
   const toolItem = toolItems?.get(String(callId ?? ''))
+  const format = messageFormat === 'plaintext' || messageFormat === 'encrypted'
+    ? messageFormat
+    : (isPlaintextToolCall(toolItem) ? 'plaintext' : 'encrypted')
   childForks.delete(key)
   childForks.set(key, {
     parentSessionId: parentKey,
@@ -74,6 +87,7 @@ export function captureChildForkSnapshot({
     message,
     authorPath,
     fork: fork === true,
+    messageFormat: format,
     parentInput: cloneJson(parentInput),
     toolItem: cloneJson(toolItem),
   })

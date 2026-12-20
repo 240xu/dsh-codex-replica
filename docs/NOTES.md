@@ -253,14 +253,13 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       (`yield_time_ms` / `yield_control()` return `Script running with cell
       ID ...`, and `wait` returns new output, completion, or termination),
       `notify()` emits a separate `custom_tool_call_output` item and cell IDs
-      use the official numeric per-session format; `send_message` to a cold target may fall
-      back to a wake-capable DSH send; `send_message_to_user_async` uses
-      `userQuestions.askTimed` as the available UI channel; async tool result
-      shapes may differ from official V2 in edge cases; Codex `agent_type`
-      roles, `service_tier`, and `environment_ids` are not implemented; the
-      Code Mode child is not a separate OS sandbox; and `enableExecTool: true`
-      is required (production preset sets it) for RLite `exec`/async tools to
-      exist.
+      use the official numeric per-session format; `send_message_to_user_async`
+      uses `userQuestions.askTimed` as the available UI channel; async tool
+      result shapes may differ from official V2 in edge cases; Codex
+      `agent_type` roles, `service_tier`, and `environment_ids` are not
+      implemented; the Code Mode child is not a separate OS sandbox; and
+      `enableExecTool: true` is required (production preset sets it) for
+      RLite `exec`/async tools to exist.
 
 15. [x] **DSH MCP / skills / plugin tools and V2 subagent parity** —
     implemented bundle-only with unit tests and the dedicated DSH mock E2E:
@@ -272,8 +271,17 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       `skills__read` adapter (`src/skills-tools.js`) for pathless skills;
     - V2 recursive spawn (`maxDepth` omitted), numeric/case-insensitive
       `fork_turns`, official `list_agent_models` output, canonical V2
-      `FINAL_ANSWER`/`MESSAGE` path formatting (`src/subagent-paths.js`), and
-      V2 `wait_agent` timeout clamp/wake fixes.
+      `FINAL_ANSWER`/`MESSAGE`/`NEW_TASK` path formatting
+      (`src/subagent-paths.js`), and V2 `wait_agent` timeout clamp/wake fixes;
+    - V2 multi-agent model-visible protocol parity: plaintext vs encrypted
+      `agent_message` payloads (`encrypted_function_args: []`), queue-only
+      `send_message` pending delivery and combined `followup_task`
+      MESSAGE+NEW_TASK envelopes, `/root` + relative target resolution,
+      `interrupt_agent` root/self errors and interrupted-turn suppression,
+      aborted tool output + developer `<turn_aborted>` marker, sorted live
+      `list_agents`/`path_prefix`, non-fork child tool pruning, explicit
+      classic `resume_agent` `pending_init`/cold-resume/completion-notice
+      behavior, and order-independent unordered parity matching.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

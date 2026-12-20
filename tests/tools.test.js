@@ -3,6 +3,8 @@ import test from 'node:test'
 import { recallCodeModeNotifications } from '../src/code-mode-notify.js'
 import assert from 'node:assert/strict'
 import { registerTools } from '../src/tools.js'
+import { rememberResponseToolItems, resetForkHistoryForTests } from '../src/fork-history.js'
+import { parseV2Deliveries } from '../src/multiagent-v2-messages.js'
 
 function makeContext({ web = true, subagents = true } = {}) {
   const tools = []
@@ -1101,9 +1103,11 @@ test('resume_agent plan A restores through public agents.resume without syntheti
   const interrupts = []
   let disposed = 0
   let resumedLive = false
+  let resumedEventHandler
+  const parentSteers = []
   const childHeader = { id: 'cold-child', parentSession: 'parent-session', agentPreset: 'codex', origin: 'subagent', delegationDepth: 1 }
   const snapshot = {
-    session: { header: childHeader },
+    session: childHeader,
     events: [{ type: 'subagent/descriptor', data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'task' } }],
   }
   const resumedAgent = {
@@ -1115,6 +1119,12 @@ test('resume_agent plan A restores through public agents.resume without syntheti
       id: 'cold-child',
       header: childHeader,
       snapshotEvents: () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'RESTORED' }] } } }],
+    },
+    ctx: {
+      on(event, handler) {
+        if (event === 'session/event') resumedEventHandler = handler
+        return () => {}
+      },
     },
   }
   const ctx = {
@@ -1159,9 +1169,14 @@ test('resume_agent plan A restores through public agents.resume without syntheti
     effect() {},
   }
   registerTools(ctx, {})
-  const parent = { id: 'parent', session: { id: 'parent-session', header: { id: 'parent-session' } } }
+  const parent = {
+    id: 'parent',
+    status: 'running',
+    session: { id: 'parent-session', header: { id: 'parent-session' } },
+    steer(message) { parentSteers.push(message) },
+  }
   const resumed = JSON.parse(await tools.get('resume_agent').execute({ id: 'cold-child' }, { agent: parent, signal: undefined }))
-  assert.deepEqual(resumed, { status: { completed: 'RESTORED' } })
+  assert.deepEqual(resumed, { status: 'pending_init' })
   assert.deepEqual(mounted, ['codex'])
   assert.equal(contexts[0].name, 'subagent:delegation')
   assert.match(contexts[0].text, /delegated subagent/)
@@ -1175,6 +1190,13 @@ test('resume_agent plan A restores through public agents.resume without syntheti
   await tools.get('send_input').execute({ target: 'cold-child', message: 'now', interrupt: true }, { agent: parent, signal: undefined })
   assert.equal(steers.length, 1)
   assert.deepEqual(interrupts, [['cold-child', 'ancestor']])
+  assert.equal(typeof resumedEventHandler, 'function')
+  resumedEventHandler({ id: 'cold-child' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  assert.equal(parentSteers.length, 1)
+  assert.equal(parentSteers[0].source.kind, 'subagent-settled')
+  assert.equal(parentSteers[0].source.explicitResume, true)
+  assert.equal(parentSteers[0].source.senderSessionId, 'cold-child')
+  assert.ok(parentSteers[0].content.some((block) => block.text === 'RESTORED'))
   const waited = JSON.parse(await tools.get('wait_agent').execute({ targets: ['cold-child'], timeout_ms: 1000 }, { agent: parent, signal: undefined }))
   assert.deepEqual(waited, { status: { 'cold-child': { completed: 'RESTORED' } }, timed_out: false })
   const closed = JSON.parse(await tools.get('close_agent').execute({ target: 'cold-child' }, { agent: parent, signal: undefined }))
@@ -1677,6 +1699,15 @@ test('spawn_agent RLite validates task_name/fork_turns, maps DSH names, and retu
   await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'worker', fork_context: true }, { agent: parent, signal: undefined }), /fork_context is not supported/)
   await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'my_task' }, { agent: parent, signal: undefined }), /already used/)
   await assert.rejects(() => spawn.execute({ items: [{ type: 'text', text: 'x' }], task_name: 'worker' }, { agent: parent, signal: undefined }), /unknown field `items`/)
+  await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'root' }, { agent: parent, signal: undefined }), /agent_name `root` is reserved/)
+  await assert.rejects(() => spawn.execute({ message: 'x', task_name: '' }, { agent: parent, signal: undefined }), /agent_name must not be empty/)
+  await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'worker', extra: true }, { agent: parent, signal: undefined }), /unknown field `extra`/)
+  const emptyFork = JSON.parse(await spawn.execute({ message: 'x', task_name: 'empty_fork', fork_turns: '   ' }, { agent: parent, signal: undefined }))
+  assert.equal(emptyFork.task_name, '/root/empty_fork')
+  assert.equal(h.managerCalls.filter(([name]) => name === 'startActivation').at(-1)[1].provider, 'fork')
+  const leadingZeroTurns = JSON.parse(await spawn.execute({ message: 'x', task_name: 'leading_zero', fork_turns: '01' }, { agent: parent, signal: undefined }))
+  assert.equal(leadingZeroTurns.task_name, '/root/leading_zero')
+  assert.equal(h.managerCalls.filter(([name]) => name === 'startActivation').at(-1)[1].provider, 'fork')
   await h.dispose()
 })
 
@@ -1733,7 +1764,7 @@ test('list_agents lists only the caller root tree in RLite shape and filters pat
   await h.tools.get('spawn_agent').execute({ message: 'a2', task_name: 'researcher' }, { agent: parentA, signal: undefined })
   await h.tools.get('spawn_agent').execute({ message: 'b1', task_name: 'worker_two' }, { agent: parentB, signal: undefined })
   const listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parentA, signal: undefined }))
-  assert.deepEqual(listed.agents.map((agent) => agent.agent_name), ['/root', '/root/worker_one', '/root/researcher'])
+  assert.deepEqual(listed.agents.map((agent) => agent.agent_name), ['/root', '/root/researcher', '/root/worker_one'])
   for (const agent of listed.agents) {
     assert.equal(typeof agent.agent_name, 'string')
     assert.ok(Object.hasOwn(agent, 'agent_status'))
@@ -1742,7 +1773,7 @@ test('list_agents lists only the caller root tree in RLite shape and filters pat
   const filtered = JSON.parse(await h.tools.get('list_agents').execute({ path_prefix: 'worker_one' }, { agent: parentA, signal: undefined }))
   assert.deepEqual(filtered.agents.map((agent) => agent.agent_name), ['/root/worker_one'])
   const rootPrefix = JSON.parse(await h.tools.get('list_agents').execute({ path_prefix: '/root' }, { agent: parentA, signal: undefined }))
-  assert.deepEqual(rootPrefix.agents.map((agent) => agent.agent_name), ['/root', '/root/worker_one', '/root/researcher'])
+  assert.deepEqual(rootPrefix.agents.map((agent) => agent.agent_name), ['/root', '/root/researcher', '/root/worker_one'])
   const absolute = JSON.parse(await h.tools.get('list_agents').execute({ path_prefix: '/root/researcher' }, { agent: parentA, signal: undefined }))
   assert.deepEqual(absolute.agents.map((agent) => agent.agent_name), ['/root/researcher'])
 
@@ -1751,6 +1782,103 @@ test('list_agents lists only the caller root tree in RLite shape and filters pat
   await h.tools.get('spawn_agent').execute({ message: 'nested', task_name: 'worker' }, { agent: childResearcher, signal: undefined })
   const nestedFiltered = JSON.parse(await h.tools.get('list_agents').execute({ path_prefix: 'worker' }, { agent: childResearcher, signal: undefined }))
   assert.deepEqual(nestedFiltered.agents.map((agent) => agent.agent_name), ['/root/researcher/worker'])
+  await h.dispose()
+})
+
+test('V2 send_message queues for settled targets and followup_task flushes MESSAGE and NEW_TASK', async () => {
+  const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  const parent = { id: 'p', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  await h.tools.get('spawn_agent').execute({ message: 'work', task_name: 'worker' }, { agent: parent, signal: undefined })
+  h.activations.get('child-1').resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'CHILD-OK' }] })
+  h.emit('subagent/end', { id: 'child-1', parentSessionId: 'root-session', stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'CHILD-OK' }] })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(await h.tools.get('send_message').execute({ target: 'worker', message: 'QUEUED-MSG' }, { agent: parent, callId: 'c-send', signal: undefined }), '')
+  assert.equal(h.managerCalls.some(([name]) => name === 'sendMessage'), false, 'queue-only send must not wake a settled target')
+  assert.equal(await h.tools.get('followup_task').execute({ target: '/root/worker', message: 'FOLLOW-UP' }, { agent: parent, callId: 'c-follow', signal: undefined }), '')
+  const sendCall = h.managerCalls.find(([name]) => name === 'sendMessage')
+  assert.ok(sendCall)
+  assert.equal(sendCall[1], 'child-1')
+  const deliveries = parseV2Deliveries(sendCall[2][0].text)
+  assert.deepEqual(deliveries, [
+    { kind: 'MESSAGE', payload: 'QUEUED-MSG', plaintext: false },
+    { kind: 'NEW_TASK', payload: 'FOLLOW-UP', plaintext: false },
+  ])
+  await h.dispose()
+})
+
+test('V2 message tools resolve root and relative task targets with official formats', async () => {
+  resetForkHistoryForTests()
+  const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  const parent = { id: 'root-agent', status: 'running', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  h.liveAgents.set('root-session', parent)
+  await h.tools.get('spawn_agent').execute({ message: 'work', task_name: 'worker' }, { agent: parent, signal: undefined })
+  const child = { id: 'child-1', session: { id: 'child-1', header: { id: 'child-1', parentSession: 'root-session' } } }
+  h.headers.set('child-1', { id: 'child-1', parentSession: 'root-session' })
+  const sentToRoot = []
+  parent.send = (...args) => sentToRoot.push(args)
+  rememberResponseToolItems('child-1', [{
+    type: 'function_call', id: 'fc_child_send', call_id: 'call-child-send', name: 'send_message',
+    namespace: 'collaboration', arguments: '{"target":"/root","message":"REPORT"}', encrypted_function_args: [],
+  }])
+  assert.equal(await h.tools.get('send_message').execute(
+    { target: '/root', message: 'REPORT' },
+    { agent: child, callId: 'call-child-send', signal: undefined },
+  ), '')
+  assert.equal(sentToRoot.length, 1)
+  assert.equal(sentToRoot[0][1], 'next-step')
+  assert.equal(sentToRoot[0][2], false)
+  assert.equal(sentToRoot[0][0].source.v2MessageType, 'MESSAGE')
+  assert.equal(sentToRoot[0][0].source.v2MessageFormat, 'plaintext')
+  assert.equal(sentToRoot[0][0].content[1].text, 'REPORT')
+  await assert.rejects(
+    () => h.tools.get('send_message').execute(
+      { target: 'worker', message: 'relative-from-child' },
+      { agent: child, signal: undefined },
+    ),
+    /was not found|not a member/,
+  )
+  resetForkHistoryForTests()
+  await h.dispose()
+})
+
+test('V2 interrupt_agent rejects root and self targets with official messages', async () => {
+  const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  const parent = { id: 'root-agent', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  await h.tools.get('spawn_agent').execute({ message: 'work', task_name: 'worker' }, { agent: parent, signal: undefined })
+  await assert.rejects(
+    () => h.tools.get('interrupt_agent').execute({ target: '/root' }, { agent: parent, signal: undefined }),
+    /root is not a spawned agent/,
+  )
+  const child = { id: 'child-1', session: { id: 'child-1', header: { id: 'child-1', parentSession: 'root-session' } } }
+  h.headers.set('child-1', { id: 'child-1', parentSession: 'root-session' })
+  await assert.rejects(
+    () => h.tools.get('interrupt_agent').execute({ target: 'child-1' }, { agent: child, signal: undefined }),
+    /an agent cannot interrupt itself; return your result and let the parent interrupt you if needed/,
+  )
+  await h.dispose()
+})
+
+test('V2 list_agents sorts by canonical path and omits inactive catalog rows', async () => {
+  const h = makeMultiAgentHarness({
+    config: { enableExecTool: true },
+    manager: {
+      async listDescendants() {
+        return [
+          { kind: 'child', id: 'inactive-child', mode: 'continuable', path: 'inactive', activity: 'inactive' },
+        ]
+      },
+    },
+  })
+  const parent = { id: 'root-agent', status: 'running', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  h.liveAgents.set('root-session', parent)
+  await h.tools.get('spawn_agent').execute({ message: 'z', task_name: 'zeta' }, { agent: parent, signal: undefined })
+  await h.tools.get('spawn_agent').execute({ message: 'a', task_name: 'alpha' }, { agent: parent, signal: undefined })
+  const listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parent, signal: undefined }))
+  assert.deepEqual(listed.agents.map((agent) => agent.agent_name), ['/root', '/root/alpha', '/root/zeta'])
   await h.dispose()
 })
 

@@ -442,12 +442,18 @@ provider.
      `ctx.sessionQuery.readSession` to validate the continuable descriptor and
      restore the `agentPresets.mount` composition and subagent delegation
      context, without injecting a synthetic `sendMessage([])` wake message.
+     The real `SessionLogSnapshot` shape (`{session: SessionHeader, events}`)
+     is accepted alongside the historical nested-header fixture. A freshly
+     resumed closed thread returns `{"status":"pending_init"}` like official
+     Codex, preserves `history_initialization: "cold_resume"` for its next
+     request, and synthesizes one parent `subagent-settled` notice
+     (`explicitResume: true`) per completed resumed turn; normal DSH internal
+     cold restores still map to `"new"` and keep V1's first-notice dedupe.
      The returned `AgentHandle` is tracked in the plugin map: `wait_agent` and
      `send_input` use the live Agent, and `close_agent` recursively disposes
      tracked handles/descendants. Caveats: these handles are not in DSH
-     SubagentRuntime's resident/capacity/catalog bookkeeping and the plugin does
-     not synthesize parent `subagent-settled` notices for resumed-handle turns;
-     when `sessionQuery`/`agents.resume` are absent the old `sendMessage([])`
+     SubagentRuntime's resident/capacity/catalog bookkeeping; when
+     `sessionQuery`/`agents.resume` are absent the old `sendMessage([])`
      fallback is used. The public SubagentRuntime surface is listed in
      dsh-subagent/lib/types/index.d.ts:106-324 and contains no restore-only or
      dispose-by-id method (private `restoreTarget` at
@@ -485,7 +491,8 @@ provider.
    `{"status": {<id>: {"completed": "<final text>"}}, "timed_out": false}`
    (or `not_found`/`timed_out: true`), `close_agent` returns
    `{"previous_status": {"completed": "..."}}`, and `resume_agent` returns
-   `{"status": {"completed": "..."}}` for a restored finished child.
+   `{"status":"pending_init"}` for a freshly restored closed child (or the
+   live status for an active agent).
    `resume_agent` cold-resumes a closed child through the bundle Plan A
    `ctx.agents.resume`/`sessionQuery` path (see item 1), and
    `list_agent_models` renders the official picker-visible model overrides
@@ -501,7 +508,35 @@ provider.
    instead emits `Message Type: FINAL_ANSWER` assistant completions with
    canonical `/root/...` task/sender paths, allows recursive V2 spawning,
    clamps low `wait_agent` timeouts (with Codex's clamp note), and ignores
-   already-completed children when starting a wait. A child's initial
+   already-completed children when starting a wait. The V2 model-visible
+   protocol is aligned with the official `collaboration` surface (only
+   `spawn_agent`, `send_message`, `followup_task`, `wait_agent`,
+   `interrupt_agent`, `list_agents`; V2 has no `resume_agent`/`close_agent`):
+   - `agent_message` MESSAGE/NEW_TASK/FINAL_ANSWER items use canonical
+     `/root/...` paths; tool calls with explicit empty
+     `encrypted_function_args: []` render plaintext single-`input_text`
+     payloads while default/encrypted calls use the header + `encrypted_content`
+     split (including non-fork spawn initial tasks via an internal delivery
+     envelope).
+   - `send_message` is queue-only: a live target receives a no-wake
+     `next-step` message, a settled/disposed target is held in a bundle
+     pending queue without waking it, and `followup_task` flushes queued
+     MESSAGE deliveries before the trigger NEW_TASK (one DSH
+     `subagents.sendMessage` envelope for restored targets, or source-tagged
+     live messages).
+   - Target resolution follows `AgentPath`: `/root` and canonical
+     `/root/...` paths work from children, relative names resolve from the
+     caller's path, and `interrupt_agent` reports official root/self errors and
+     `previous_status`. Interrupted turns emit no V2 FINAL_ANSWER; aborted tool
+     outputs use Codex's `aborted by user after <secs>s` (or `exec_command`'s
+     `Wall time ...\naborted by user`) text and the next request carries the
+     neutral developer `<turn_aborted>` marker.
+   - `list_agents` returns only live agents sorted by canonical path (root
+     first), supports relative/absolute `path_prefix`, and keeps
+     `interrupted` resident children; non-fork V2 children omit
+     `request_user_input_async`/`send_message_to_user_async` from
+     `additional_tools` (fork children keep the inherited list plus the
+     incremental removal notice). A child's initial
    `agent-message` envelope is unwrapped to the raw task as a `user` item and
    DSH's appended result-delivery guidance is removed (verified in the child
    capture: `<environment_context>` then the raw task `Reply with exactly
@@ -885,7 +920,10 @@ provider.
    tokens, and multi-agent opaque JSON fields are canonicalized; omitted counts,
    cell IDs, and all other strings/structures are compared verbatim. Multi-agent
    scenarios retain prefix-only opaque item-ID normalization for concurrent
-   child/notification requests. The warm follow-up and auto-compaction scenarios
+   child/notification requests; unordered request matching uses per-request
+   placeholder probes before shared-state canonicalization in the matched
+   official order, so scheduler-dependent parent/child arrival order cannot
+   shift placeholder numbering. The warm follow-up and auto-compaction scenarios
    explicitly assert official `history_initialization: "cold_resume"` and map it
    to DSH warm `"new"`; the separate `cold-resume` scenario resumes DSH in a new
    process and requires `"cold_resume"` on both sides. Covered scenarios include
@@ -897,7 +935,12 @@ provider.
    `--scenario system-skills` (recreates a clean `CODEX_HOME` for DSH, keeping
    only `installation_id`, so DSH must install the bundled system skills itself
    before rendering `<skills_instructions>`), Code Mode
-   yield_control cells, `notify`, multi-agent lifecycle/notification flows,
+   yield_control cells, `notify`, multi-agent lifecycle/notification flows
+   (including V2 `list_agents`, queue-only `send_message`/`followup_task`
+   MESSAGE/NEW_TASK flows, encrypted vs plaintext `encrypted_function_args`,
+   `fork_turns: "none"` child tool pruning, `interrupt_agent` + post-interrupt
+   follow-up with aborted-tool/`<turn_aborted>` history, two-child ordering and
+   `path_prefix`, and classic `resume_agent` restoration),
    `--scenario review` (`codex exec review --uncommitted/--base main/--commit
    <sha> [--title]/custom` vs the matching `/codex-review` invocation in
    deterministic git workspaces, plus `reviewModel` override scenarios with

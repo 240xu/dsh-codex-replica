@@ -20,7 +20,8 @@ import { buildSkillsCatalog, PACKAGE_GUIDANCE } from './skills-discovery.js'
 import { reviewRubricText } from './modes.js'
 import { adjustReviewEffort, resolveReviewModel } from './review.js'
 import { getCompactionCarryover } from './compaction-state.js'
-import { findSubagentPathByName, lookupSubagentPath } from './subagent-paths.js'
+import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
+import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { presetConfigOverrides } from './preset-config.js'
 import { recallImageOriginal } from './image-originals.js'
 import { recallCodeModeGoalObjective, recallCodeModeNotificationRecordsForHistory } from './code-mode-notify.js'
@@ -58,6 +59,8 @@ let pinnedInstructions
 
 const UPDATE_PLAN_CHECKLIST_LINE =
   '- If you create a checklist or task list, you update item statuses incrementally as each item is completed rather than marking every item done only at the end.'
+
+const TURN_ABORTED_DEVELOPER_TEXT = '<turn_aborted>\nThe previous turn was interrupted on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed.\n</turn_aborted>'
 
 function normalizeBasePrompt(base, updatePlanEnabled = false) {
   if (pinnedInstructions === undefined) {
@@ -250,6 +253,15 @@ const RLITE_BLOCKED_TOOLS = new Set([
   'wait_agent',
 ])
 
+// A non-forked V2 child cannot ask the user or send async user messages;
+// Codex omits these two entries from the child's fresh additional_tools list.
+// Full-history fork children inherit the parent's additional_tools item and
+// instead receive the incremental "tools are no longer available" notice.
+const V2_NON_FORK_CHILD_BLOCKED_TOOLS = new Set([
+  'request_user_input_async',
+  'send_message_to_user_async',
+])
+
 function wrapMultiAgentTag(text, tag) {
   const value = String(text ?? '')
   if (value.includes(`<${tag}>`) || value.includes(`</${tag}>`)) return value
@@ -301,7 +313,7 @@ function mergeNamespaceEntries(baseEntries, tools, config = {}, includeMcp = tru
       : `- ${namespace}`))
 }
 
-function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent, v2 = false) {
+function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent, v2 = false, forkChild = false) {
   const available = new Set((options.tools ?? [])
     .map((tool) => tool?.name)
     .filter((name) => typeof name === 'string'))
@@ -313,6 +325,7 @@ function filterRliteAdditionalTools(additionalTools, options, isReview, isSubage
     const tools = (namespace.tools ?? []).filter((tool) =>
       available.has(tool.name)
       && !(restricted && RLITE_BLOCKED_TOOLS.has(tool.name))
+      && !(isSubagent && v2 && !forkChild && V2_NON_FORK_CHILD_BLOCKED_TOOLS.has(tool.name))
       && !(isReview && REVIEW_BLOCKED_TOOLS.has(tool.name)))
     if (tools.length === 0) continue
     filtered.push(canonicalizeToolSpec({ ...namespace, type: namespace.type ?? 'namespace', tools }))
@@ -735,6 +748,30 @@ function resolveV2SenderPath(senderSessionId, senderName) {
   return senderSessionId
 }
 
+function v2AgentMessageItem({ kind, format = 'encrypted', payload, author, recipient, seed }) {
+  const header = `Message Type: ${kind}\nTask name: ${recipient}\nSender: ${author}\nPayload:\n`
+  const id = stableId('amsg', seed ?? `${kind}:${payload}`)
+  if (format === 'plaintext') {
+    return {
+      type: 'agent_message',
+      id,
+      author,
+      recipient,
+      content: [{ type: 'input_text', text: `${header}${payload}` }],
+    }
+  }
+  return {
+    type: 'agent_message',
+    id,
+    author,
+    recipient,
+    content: [
+      { type: 'input_text', text: header },
+      { type: 'encrypted_content', encrypted_content: payload },
+    ],
+  }
+}
+
 function floorUtf8Boundary(buffer, index) {
   let cursor = Math.min(index, buffer.length)
   while (cursor > 0 && cursor < buffer.length && (buffer[cursor] & 0xc0) === 0x80) cursor -= 1
@@ -1033,6 +1070,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const input = []
   const leadingSystem = []
   let sawRealUserItem = false
+  let pendingAbortedTurnMarker = false
   // DSH subagent sessions carry origin "subagent" (or a delegation depth);
   // presence of parentSession alone is not a classification signal (side/rewind
   // and historical user forks may also carry it).
@@ -1309,16 +1347,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     const taskText = typeof payload === 'string' && payload.length > 0
       ? payload
       : String(forkSnapshot.message ?? '')
-    input.push({
-      type: 'agent_message',
-      id: stableId('amsg', `${spawnItem.call_id}:${taskText}`),
+    input.push(v2AgentMessageItem({
+      kind: 'NEW_TASK',
+      format: forkSnapshot.messageFormat === 'plaintext' ? 'plaintext' : 'encrypted',
+      payload: taskText,
       author,
       recipient,
-      content: [
-        { type: 'input_text', text: `Message Type: NEW_TASK\nTask name: ${recipient}\nSender: ${author}\nPayload:\n` },
-        { type: 'encrypted_content', encrypted_content: taskText },
-      ],
-    })
+      seed: `${spawnItem.call_id}:${taskText}`,
+    }))
   }
 
   for (; index < (options.messages?.length ?? 0); index++) {
@@ -1326,6 +1362,15 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     if (pendingCompaction !== undefined
       && !(message.role === 'user' && message.source?.kind === 'codex-context')) {
       flushPendingCompaction()
+    }
+    if (pendingAbortedTurnMarker && message.role !== 'tool') {
+      input.push({
+        type: 'message',
+        id: stableId('msg', TURN_ABORTED_DEVELOPER_TEXT),
+        role: 'developer',
+        content: [{ type: 'input_text', text: TURN_ABORTED_DEVELOPER_TEXT }],
+      })
+      pendingAbortedTurnMarker = false
     }
     if (forkSnapshot !== undefined && !forkRendered) {
       if (message.source?.kind === 'agent-message') {
@@ -1411,7 +1456,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
       if (message.source?.kind === 'subagent-settled') {
         const v2 = modelProfile?.multiAgentVersion === 'v2'
-        if (!v2 && typeof message.source.senderSessionId === 'string') {
+        // Codex MultiAgentV2 has no completion notification for an interrupted
+        // turn: the interrupted agent remains resident with status `interrupted`
+        // and sends no FINAL_ANSWER to its parent.
+        if (v2 && message.source.stopReason === 'aborted') continue
+        if (!v2 && typeof message.source.senderSessionId === 'string' && message.source.explicitResume !== true) {
           // Codex's V1 completion watcher injects one <subagent_notification>
           // when the child first reaches a final status; later turns started by
           // send_input update wait_agent/close_agent results without a second
@@ -1462,33 +1511,40 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         if (parsed !== undefined) {
           const v2 = modelProfile?.multiAgentVersion === 'v2'
           if (v2) {
-            if (sawRealUserItem) {
-              const recipient = lookupSubagentPath(options.sessionId)?.taskPath ?? '/root'
-              const sender = resolveV2SenderPath(parsed.senderSessionId, parsed.sender)
-              const text = `Message Type: MESSAGE\nTask name: ${recipient}\nSender: ${sender}\nPayload:\n${parsed.payload}`
-              input.push({
-                type: 'agent_message',
-                id: stableId('amsg', text),
-                author: sender,
-                recipient,
-                content: [{ type: 'input_text', text }],
-              })
+            const recipient = lookupSubagentPath(options.sessionId)?.taskPath ?? '/root'
+            const sender = resolveV2SenderPath(parsed.senderSessionId, parsed.sender)
+            const envelope = parseV2Deliveries(parsed.payload)
+            if (envelope !== undefined) {
+              for (const [deliveryIndex, delivery] of envelope.entries()) {
+                input.push(v2AgentMessageItem({
+                  kind: delivery.kind,
+                  format: delivery.plaintext ? 'plaintext' : 'encrypted',
+                  payload: delivery.payload,
+                  author: sender,
+                  recipient,
+                  seed: `${delivery.kind}:${delivery.payload}:${deliveryIndex}`,
+                }))
+              }
+              sawRealUserItem = true
               continue
             }
-            const parentPath = parsed.sender?.startsWith('/') ? parsed.sender : '/root'
-            const recipient = lookupSubagentPath(options.sessionId)?.taskPath ?? '/root'
-            const text = `Message Type: NEW_TASK\nTask name: ${recipient}\nSender: ${parentPath}\nPayload:\n`
-            sawRealUserItem = true
-            input.push({
-              type: 'agent_message',
-              id: stableId('amsg', `${text}${parsed.payload}`),
-              author: parentPath,
+            const explicitKind = message.source?.v2MessageType
+            const kind = explicitKind === 'NEW_TASK' || explicitKind === 'MESSAGE'
+              ? explicitKind
+              : (sawRealUserItem ? 'MESSAGE' : 'NEW_TASK')
+            const explicitFormat = message.source?.v2MessageFormat
+            const format = explicitFormat === 'plaintext' || explicitFormat === 'encrypted'
+              ? explicitFormat
+              : (message.source?.form === 'relay' ? 'encrypted' : 'plaintext')
+            input.push(v2AgentMessageItem({
+              kind,
+              format,
+              payload: parsed.payload,
+              author: sender,
               recipient,
-              content: [
-                { type: 'input_text', text },
-                { type: 'encrypted_content', encrypted_content: parsed.payload },
-              ],
-            })
+              seed: kind === 'MESSAGE' ? undefined : `${kind}:${recipient}:${sender}:${parsed.payload}`,
+            }))
+            sawRealUserItem = true
             continue
           }
           if (isSubagent || !sawRealUserItem) {
@@ -1662,9 +1718,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const content = Array.isArray(message.content) ? message.content : []
       const hasImage = content.some((block) => block?.type === 'image')
       const rawText = textOfContent(message.content)
-      const normalizedText = message.isError === true && rawText.startsWith('Error: ')
+      let normalizedText = message.isError === true && rawText.startsWith('Error: ')
         ? rawText.slice('Error: '.length)
         : rawText
+      if (modelProfile?.multiAgentVersion === 'v2'
+        && (normalizedText === 'tool call aborted' || normalizedText === 'tool call aborted before dispatch')) {
+        normalizedText = name === 'exec_command'
+          ? 'Wall time: 0.0 seconds\naborted by user'
+          : 'aborted by user after 0.0s'
+        pendingAbortedTurnMarker = true
+      }
       const text = truncateHistoryOutput(normalizedText)
       let output = text
       let mcpOutputHandled = false
@@ -1787,6 +1850,15 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
   }
 
+  if (pendingAbortedTurnMarker) {
+    input.push({
+      type: 'message',
+      id: stableId('msg', TURN_ABORTED_DEVELOPER_TEXT),
+      role: 'developer',
+      content: [{ type: 'input_text', text: TURN_ABORTED_DEVELOPER_TEXT }],
+    })
+    pendingAbortedTurnMarker = false
+  }
   if (forkSnapshot !== undefined && !forkRendered) {
     appendForkHistory(String(forkSnapshot.message ?? ''))
     forkRendered = true
@@ -1812,7 +1884,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   if (rlite !== undefined && !isCompaction) {
     const v2Surface = modelProfile?.multiAgentVersion === 'v2'
-    let additionalTools = filterRliteAdditionalTools(rlite.additionalTools, options, isReview, isSubagent, v2Surface)
+    let additionalTools = filterRliteAdditionalTools(
+      rlite.additionalTools,
+      options,
+      isReview,
+      isSubagent,
+      v2Surface,
+      forkSnapshot !== undefined,
+    )
     const availableTools = new Map((options.tools ?? []).map((tool) => [tool?.name, tool]))
     if (skillsToolsVisible) {
       const members = [['skills__list', 'list'], ['skills__read', 'read']]
@@ -2210,7 +2289,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       // a fresh continuation, so do not leak DSH's internal cold_resume.
       history_initialization: forkChild
         ? 'warm_fork'
-        : (isSubagent && sessionState.historyInitialization === 'cold_resume'
+        : (isSubagent && sessionState.historyInitialization === 'cold_resume' && !isExplicitlyResumed(sessionId)
           ? 'new'
           : (sessionState.historyInitialization ?? 'new')),
     }

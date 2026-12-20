@@ -2430,10 +2430,15 @@ test('Responses Lite role/mode blocks follow profile version, review/subagent an
   assert.equal(roleOf(subagent).content[0].text.startsWith('<multi_agent_role>You are an agent in a team'), true)
   assert.equal(roleOf(subagent).content[0].text.endsWith('</multi_agent_role>'), true)
   assert.equal(modeOf(subagent).content[0].text.startsWith('<multi_agent_mode>Any earlier instruction'), true)
-  // MultiAgentV2 children keep delegation and model-list tools; only user
-  // interaction tools are removed from the inherited catalog (see the
-  // incremental tools update message emitted with the fork history).
-  assert.deepEqual(namespacedNames(toolsOf(subagent)), namespacedNames(toolsOf(root)))
+  // A fresh (non-fork) MultiAgentV2 child keeps delegation and model-list
+  // tools but cannot use the user-interaction tools; a full-history fork
+  // inherits its parent's additional_tools item and receives the incremental
+  // removal notice in history instead.
+  assert.deepEqual(namespacedNames(toolsOf(subagent)), [
+    ['functions', ['exec', 'wait', 'list_agent_models']],
+    ['clock', ['sleep']],
+    ['collaboration', ['followup_task', 'interrupt_agent', 'list_agents', 'send_message', 'spawn_agent', 'wait_agent']],
+  ])
 
   const review = buildResponsesRequest({
     ...base,

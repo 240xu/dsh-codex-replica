@@ -1157,6 +1157,680 @@ function classicMultiAgentLifecycleScenario() {
   }
 }
 
+function rliteMultiAgentMessagesScenario() {
+  const spawnId = '/root/worker'
+  const childMeta = '"agent_name":"/root/worker"'
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child, wait for it, message it, send a follow-up, wait, list agents, and report.',
+    fixture: {
+      maxRequests: 30,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: ['"thread_source":"subagent"', 'SECOND-OK'] },
+          output: okResponse('SECOND-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: ['"thread_source":"subagent"', 'QUEUED-MSG'], notContains: 'SECOND-OK' },
+          output: okResponse('WOKEN-BY-SEND').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_1'], notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_msg_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_1'], notContains: 'call_send_1' },
+          output: [{
+            id: 'fc_send_msg_1', type: 'function_call', status: 'completed', call_id: 'call_send_1',
+            namespace: 'collaboration', name: 'send_message',
+            arguments: JSON.stringify({ target: 'worker', message: 'QUEUED-MSG' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_send_1'], notContains: 'call_follow_1' },
+          output: [{
+            id: 'fc_follow_msg_1', type: 'function_call', status: 'completed', call_id: 'call_follow_1',
+            namespace: 'collaboration', name: 'followup_task',
+            arguments: JSON.stringify({ target: spawnId, message: 'Reply with exactly SECOND-OK. Do not call any tools.' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_follow_1'], notContains: 'call_wait_2' },
+          output: [{
+            id: 'fc_wait_msg_2', type: 'function_call', status: 'completed', call_id: 'call_wait_2',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_2'], notContains: 'call_list_2' },
+          output: [{
+            id: 'fc_list_msg_2', type: 'function_call', status: 'completed', call_id: 'call_list_2',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_list_2'] },
+          output: okResponse('PARENT-DONE-2').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_msg_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Reply with exactly CHILD-OK. Do not call any tools.' }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentInterruptScenario() {
+  const childMeta = '"agent_name":"/root/worker"'
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child, wait for its start message, interrupt it, list agents, and report.',
+    fixture: {
+      maxRequests: 24,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: ['"thread_source":"subagent"', 'call_child_sleep_1'] },
+          output: okResponse('CHILD-AFTER-SLEEP').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: [
+            {
+              id: 'fc_child_send_1', type: 'function_call', status: 'completed', call_id: 'call_child_send_1',
+              namespace: 'collaboration', name: 'send_message',
+              arguments: JSON.stringify({ target: '/root', message: 'CHILD-STARTED' }),
+            },
+            {
+              id: 'fc_child_sleep_1', type: 'function_call', status: 'completed', call_id: 'call_child_sleep_1',
+              namespace: 'clock', name: 'sleep',
+              arguments: JSON.stringify({ duration_ms: 30000 }),
+            },
+          ],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_1'], notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_int_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_1'], notContains: 'call_interrupt_1' },
+          output: [{
+            id: 'fc_interrupt_int_1', type: 'function_call', status: 'completed', call_id: 'call_interrupt_1',
+            namespace: 'collaboration', name: 'interrupt_agent',
+            arguments: JSON.stringify({ target: 'worker' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_interrupt_1'], notContains: 'call_list_int_1' },
+          output: [{
+            id: 'fc_list_int_1', type: 'function_call', status: 'completed', call_id: 'call_list_int_1',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_list_int_1'] },
+          output: okResponse('PARENT-DONE-INT').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_int_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Wait for interrupt.' }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentForkNoneScenario() {
+  const childMeta = '"agent_name":"/root/worker"'
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child without inherited history, wait for it, and report.',
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_1'], notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_forknone_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_forknone_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Reply with exactly CHILD-OK. Do not call any tools.', fork_turns: 'none' }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentForkNonePlaintextScenario() {
+  const childMeta = '"agent_name":"/root/worker"'
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child without inherited history, wait for it, and report.',
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_1'], notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_forknone_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_forknone_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Reply with exactly CHILD-OK. Do not call any tools.', fork_turns: 'none' }),
+            encrypted_function_args: [],
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentMessagesPlaintextScenario() {
+  const spawnId = '/root/worker'
+  const childMeta = '"agent_name":"/root/worker"'
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child, wait for it, message it with plaintext args, send a plaintext follow-up, wait, list agents, and report.',
+    fixture: {
+      maxRequests: 30,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: ['"thread_source":"subagent"', 'SECOND-OK'] },
+          output: okResponse('SECOND-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: ['"thread_source":"subagent"', 'QUEUED-MSG'], notContains: 'SECOND-OK' },
+          output: okResponse('WOKEN-BY-SEND').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_1'], notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_msg_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_1'], notContains: 'call_send_1' },
+          output: [{
+            id: 'fc_send_msg_1', type: 'function_call', status: 'completed', call_id: 'call_send_1',
+            namespace: 'collaboration', name: 'send_message',
+            arguments: JSON.stringify({ target: 'worker', message: 'QUEUED-MSG' }),
+            encrypted_function_args: [],
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_send_1'], notContains: 'call_follow_1' },
+          output: [{
+            id: 'fc_follow_msg_1', type: 'function_call', status: 'completed', call_id: 'call_follow_1',
+            namespace: 'collaboration', name: 'followup_task',
+            arguments: JSON.stringify({ target: spawnId, message: 'Reply with exactly SECOND-OK. Do not call any tools.' }),
+            encrypted_function_args: [],
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_follow_1'], notContains: 'call_wait_2' },
+          output: [{
+            id: 'fc_wait_msg_2', type: 'function_call', status: 'completed', call_id: 'call_wait_2',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_2'], notContains: 'call_list_2' },
+          output: [{
+            id: 'fc_list_msg_2', type: 'function_call', status: 'completed', call_id: 'call_list_2',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_list_2'] },
+          output: okResponse('PARENT-DONE-2').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_msg_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Reply with exactly CHILD-OK. Do not call any tools.' }),
+            encrypted_function_args: [],
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentInterruptFollowupScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  const subagent = '"thread_source":"subagent"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child, wait for its start message, interrupt it, list agents, follow up, wait, list agents, and report.',
+    fixture: {
+      maxRequests: 32,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: [subagent, 'AFTER-INTERRUPT'] },
+          output: okResponse('AFTER-INTERRUPT').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: subagent },
+          output: [
+            {
+              id: 'fc_child_send_1', type: 'function_call', status: 'completed', call_id: 'call_child_send_1',
+              namespace: 'collaboration', name: 'send_message',
+              arguments: JSON.stringify({ target: '/root', message: 'CHILD-STARTED' }),
+            },
+            {
+              id: 'fc_child_sleep_1', type: 'function_call', status: 'completed', call_id: 'call_child_sleep_1',
+              namespace: 'clock', name: 'sleep',
+              arguments: JSON.stringify({ duration_ms: 30000 }),
+            },
+          ],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_1'], notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_if_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_1'], notContains: 'call_interrupt_1' },
+          output: [{
+            id: 'fc_interrupt_if_1', type: 'function_call', status: 'completed', call_id: 'call_interrupt_1',
+            namespace: 'collaboration', name: 'interrupt_agent',
+            arguments: JSON.stringify({ target: 'worker' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_interrupt_1'], notContains: 'call_list_1' },
+          output: [{
+            id: 'fc_list_if_1', type: 'function_call', status: 'completed', call_id: 'call_list_1',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_list_1'], notContains: 'call_follow_1' },
+          output: [{
+            id: 'fc_follow_if_1', type: 'function_call', status: 'completed', call_id: 'call_follow_1',
+            namespace: 'collaboration', name: 'followup_task',
+            arguments: JSON.stringify({ target: '/root/worker', message: 'Reply with exactly AFTER-INTERRUPT. Do not call any tools.' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_follow_1'], notContains: 'call_wait_2' },
+          output: [{
+            id: 'fc_wait_if_2', type: 'function_call', status: 'completed', call_id: 'call_wait_2',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_2'], notContains: 'call_list_2' },
+          output: [{
+            id: 'fc_list_if_2', type: 'function_call', status: 'completed', call_id: 'call_list_2',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_list_2'] },
+          output: okResponse('PARENT-DONE-IF').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_if_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Wait for interrupt.' }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentChildrenScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  const subagent = '"thread_source":"subagent"'
+  const zetaMeta = '"agent_name":"/root/zeta"'
+  const alphaMeta = '"agent_name":"/root/alpha"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn two children, wait for each to start, list them, interrupt both, list again with a path filter, and report.',
+    fixture: {
+      maxRequests: 40,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: [subagent, zetaMeta] },
+          output: [
+            {
+              id: 'fc_zeta_send_1', type: 'function_call', status: 'completed', call_id: 'call_zeta_send_1',
+              namespace: 'collaboration', name: 'send_message',
+              arguments: JSON.stringify({ target: '/root', message: 'ZETA-READY' }),
+            },
+            {
+              id: 'fc_zeta_sleep_1', type: 'function_call', status: 'completed', call_id: 'call_zeta_sleep_1',
+              namespace: 'clock', name: 'sleep',
+              arguments: JSON.stringify({ duration_ms: 30000 }),
+            },
+          ],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [subagent, alphaMeta] },
+          output: [
+            {
+              id: 'fc_alpha_send_1', type: 'function_call', status: 'completed', call_id: 'call_alpha_send_1',
+              namespace: 'collaboration', name: 'send_message',
+              arguments: JSON.stringify({ target: '/root', message: 'ALPHA-READY' }),
+            },
+            {
+              id: 'fc_alpha_sleep_1', type: 'function_call', status: 'completed', call_id: 'call_alpha_sleep_1',
+              namespace: 'clock', name: 'sleep',
+              arguments: JSON.stringify({ duration_ms: 30000 }),
+            },
+          ],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_z_1'], notContains: 'call_wait_z_1' },
+          output: [{
+            id: 'fc_wait_z_1', type: 'function_call', status: 'completed', call_id: 'call_wait_z_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_z_1'], notContains: 'call_spawn_a_1' },
+          output: [{
+            id: 'fc_spawn_a_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_a_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'alpha', message: 'Wait for interrupt.' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_a_1'], notContains: 'call_wait_a_2' },
+          output: [{
+            id: 'fc_wait_a_2', type: 'function_call', status: 'completed', call_id: 'call_wait_a_2',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_a_2'], notContains: 'call_list_1' },
+          output: [{
+            id: 'fc_list_1', type: 'function_call', status: 'completed', call_id: 'call_list_1',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_list_1'], notContains: 'call_int_z_1' },
+          output: [{
+            id: 'fc_int_z_1', type: 'function_call', status: 'completed', call_id: 'call_int_z_1',
+            namespace: 'collaboration', name: 'interrupt_agent',
+            arguments: JSON.stringify({ target: 'zeta' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_int_z_1'], notContains: 'call_int_a_1' },
+          output: [{
+            id: 'fc_int_a_1', type: 'function_call', status: 'completed', call_id: 'call_int_a_1',
+            namespace: 'collaboration', name: 'interrupt_agent',
+            arguments: JSON.stringify({ target: '/root/alpha' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_int_a_1'], notContains: 'call_list_2' },
+          output: [{
+            id: 'fc_list_2', type: 'function_call', status: 'completed', call_id: 'call_list_2',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_list_2'], notContains: 'call_list_3' },
+          output: [{
+            id: 'fc_list_3', type: 'function_call', status: 'completed', call_id: 'call_list_3',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: JSON.stringify({ path_prefix: 'alpha' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_list_3'] },
+          output: okResponse('PARENT-DONE-CHILDREN').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_z_1' },
+          output: [{
+            id: 'fc_spawn_z_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_z_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'zeta', message: 'Wait for interrupt.' }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentListScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child to reply CHILD-OK, wait for it, list agents, and report the result.',
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_spawn_1', notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_list_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_wait_1', notContains: 'call_list_1' },
+          output: [{
+            id: 'fc_list_1', type: 'function_call', status: 'completed', call_id: 'call_list_1',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_list_1' },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_list_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Reply with exactly CHILD-OK. Do not call any tools.' }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function classicMultiAgentResumeScenario() {
+  const spawnId = '{{call_output:call_spawn_1:agent_id}}'
+  const subagent = '"thread_source":"subagent"'
+  return {
+    model: 'gpt-5.5',
+    unorderedRequests: true,
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child, wait for it, close it, resume it, send it a second task, wait again, and report the result.',
+    fixture: {
+      maxRequests: 28,
+      responses: [
+        {
+          when: { model: 'gpt-5.5', contains: [subagent, 'SECOND-OK'] },
+          output: okResponse('SECOND-OK').output,
+        },
+        {
+          when: { model: 'gpt-5.5', contains: subagent },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-5.5', notContains: 'tool_search_call' },
+          output: [{
+            id: 'tsc_resume_1', type: 'tool_search_call', status: 'completed', call_id: 'call_search_1',
+            execution: 'client', arguments: { query: 'spawn_agent' },
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'tool_search_call', notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_resume_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'multi_agent_v1', name: 'spawn_agent',
+            arguments: JSON.stringify({ message: 'Reply with exactly CHILD-OK. Do not call any tools.' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_spawn_1', notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_resume_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'multi_agent_v1', name: 'wait_agent',
+            arguments: JSON.stringify({ targets: [spawnId], timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_wait_1', notContains: 'call_close_1' },
+          output: [{
+            id: 'fc_close_resume_1', type: 'function_call', status: 'completed', call_id: 'call_close_1',
+            namespace: 'multi_agent_v1', name: 'close_agent',
+            arguments: JSON.stringify({ target: spawnId }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_close_1', notContains: 'call_resume_1' },
+          output: [{
+            id: 'fc_resume_1', type: 'function_call', status: 'completed', call_id: 'call_resume_1',
+            namespace: 'multi_agent_v1', name: 'resume_agent',
+            arguments: JSON.stringify({ id: spawnId }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_resume_1', notContains: 'call_send_1' },
+          output: [{
+            id: 'fc_send_resume_1', type: 'function_call', status: 'completed', call_id: 'call_send_1',
+            namespace: 'multi_agent_v1', name: 'send_input',
+            arguments: JSON.stringify({ target: spawnId, message: 'Reply with exactly SECOND-OK. Do not call any tools.' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_send_1', notContains: 'call_wait_2' },
+          output: [{
+            id: 'fc_wait_resume_2', type: 'function_call', status: 'completed', call_id: 'call_wait_2',
+            namespace: 'multi_agent_v1', name: 'wait_agent',
+            arguments: JSON.stringify({ targets: [spawnId], timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-5.5', contains: 'call_wait_2' },
+          output: okResponse('PARENT-DONE-RESUME').output,
+        },
+      ],
+    },
+  }
+}
+
 function rliteMultiAgentScenario() {
   return {
     model: 'gpt-6.3-astra',
@@ -2654,10 +3328,75 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       opaqueItemIds: scenario.unorderedRequests === true || scenario.opaqueItemIds === true,
       historyInitialization: historyMapperFor(requestIndex, side),
     })
-    const canonicalOfficialBodies = officialBodies.map((body, index) => canonicalize(body, canonicalOptionsFor(index, 'official'), officialState))
-    const canonicalDshBodies = dshBodies.map((body, index) => canonicalize(body, canonicalOptionsFor(index, 'dsh'), dshState))
-    const canonicalOfficialHeaders = officialHeaders.map((headers, index) => canonicalizeHeaderValues(headers, officialState.placeholders, canonicalOptionsFor(index, 'official')))
-    const canonicalDshHeaders = dshHeaders.map((headers, index) => canonicalizeHeaderValues(headers, dshState.placeholders, canonicalOptionsFor(index, 'dsh')))
+    let matchedDshIndices
+    const canonicalOfficialBodies = []
+    const canonicalDshBodies = []
+    const canonicalOfficialHeaders = []
+    const canonicalDshHeaders = []
+    if (scenario.unorderedRequests === true) {
+      // Parent and child requests are concurrent, so their arrival order at
+      // the gateway is scheduler-dependent. Match each official request to an
+      // unused DSH request with an independent placeholder state per request
+      // (so arrival order cannot shift shared placeholder numbering), then
+      // canonicalize both sides in the matched official order with shared
+      // state to preserve cross-request identity correlation.
+      const probeOfficial = officialBodies.map((body) => canonicalize(
+        body,
+        { side: 'official', opaqueItemIds: true },
+        createCanonicalState(),
+      ))
+      const probeDsh = dshBodies.map((body) => canonicalize(
+        body,
+        { side: 'dsh', opaqueItemIds: true },
+        createCanonicalState(),
+      ))
+      const used = new Set()
+      matchedDshIndices = []
+      for (let index = 0; index < probeOfficial.length; index += 1) {
+        let matched = -1
+        for (let candidate = 0; candidate < probeDsh.length; candidate += 1) {
+          if (used.has(candidate)) continue
+          const probe = []
+          diffValues(probeOfficial[index], probeDsh[candidate], '', probe)
+          if (probe.length === 0) { matched = candidate; break }
+        }
+        if (matched === -1) {
+          let best = { candidate: -1, diffs: undefined }
+          for (let candidate = 0; candidate < probeDsh.length; candidate += 1) {
+            if (used.has(candidate)) continue
+            const probe = []
+            diffValues(probeOfficial[index], probeDsh[candidate], '', probe)
+            if (best.diffs === undefined || probe.length < best.diffs.length) best = { candidate, diffs: probe }
+          }
+          if (best.candidate === -1) {
+            best = {
+              candidate: Math.max(0, Math.min(index, probeDsh.length - 1)),
+              diffs: [{ path: '<request>', golden: 'official request', actual: '<no unused DSH request>' }],
+            }
+          }
+          totalDiffs += best.diffs.length
+          const lines = [`request ${index + 1}/${officialBodies.length} unmatched (${best.diffs.length} differences against DSH request ${best.candidate + 1}):`, ...best.diffs.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`)]
+          if (best.diffs.length > 40) lines.push(`... ${best.diffs.length - 40} more`)
+          fail(`parity mismatch for ${model}\n${lines.join('\n')}`)
+        }
+        matchedDshIndices.push(matched)
+        used.add(matched)
+      }
+      for (let index = 0; index < officialBodies.length; index += 1) {
+        const dshIndex = matchedDshIndices[index]
+        canonicalOfficialBodies[index] = canonicalize(officialBodies[index], canonicalOptionsFor(index, 'official'), officialState)
+        canonicalDshBodies[dshIndex] = canonicalize(dshBodies[dshIndex], canonicalOptionsFor(dshIndex, 'dsh'), dshState)
+        canonicalOfficialHeaders[index] = canonicalizeHeaderValues(officialHeaders[index], officialState.placeholders, canonicalOptionsFor(index, 'official'))
+        canonicalDshHeaders[dshIndex] = canonicalizeHeaderValues(dshHeaders[dshIndex], dshState.placeholders, canonicalOptionsFor(dshIndex, 'dsh'))
+      }
+    } else {
+      for (let index = 0; index < officialBodies.length; index += 1) {
+        canonicalOfficialBodies[index] = canonicalize(officialBodies[index], canonicalOptionsFor(index, 'official'), officialState)
+        canonicalDshBodies[index] = canonicalize(dshBodies[index], canonicalOptionsFor(index, 'dsh'), dshState)
+        canonicalOfficialHeaders[index] = canonicalizeHeaderValues(officialHeaders[index], officialState.placeholders, canonicalOptionsFor(index, 'official'))
+        canonicalDshHeaders[index] = canonicalizeHeaderValues(dshHeaders[index], dshState.placeholders, canonicalOptionsFor(index, 'dsh'))
+      }
+    }
     const orderDiffsFor = (officialIndex, dshIndex) => {
       if (!strictKeyOrder) return []
       const orderDiffs = []
@@ -2698,44 +3437,27 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     }
     if (scenario.unorderedRequests === true) {
       // Parent and child requests are issued concurrently; their arrival order
-      // at the gateway is scheduler-dependent on both CLIs. Match every
-      // official request to an unused DSH request verbatim instead of assuming
-      // identical arrival order, while still failing on any body/header difference.
-      const used = new Set()
-      for (let index = 0; index < canonicalOfficialBodies.length; index += 1) {
-        let matched = -1
-        for (let candidate = 0; candidate < canonicalDshBodies.length; candidate += 1) {
-          if (used.has(candidate)) continue
-          const probe = []
-          diffValues(canonicalOfficialBodies[index], canonicalDshBodies[candidate], '', probe)
-          if (probe.length === 0) { matched = candidate; break }
-        }
-        if (matched !== -1) {
-          used.add(matched)
-          const { contractErrors, orderDiffs } = comparePair(index, matched)
-          if (contractErrors.length > 0 || orderDiffs.length > 0) {
-            const lines = []
-            if (contractErrors.length > 0) lines.push(...contractErrors.map((error) => `- ${error}`))
-            if (orderDiffs.length > 0) lines.push(...orderDiffs.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`))
-            fail(`parity header/order contract errors for ${model}\n${lines.join('\n')}`)
+      // at the gateway is scheduler-dependent on both CLIs. Requests were
+      // already matched by body above; compare each official request against
+      // its matched DSH request with shared-state canonicalization.
+      for (let index = 0; index < officialBodies.length; index += 1) {
+        const matched = matchedDshIndices[index]
+        const { diffs, contractErrors, orderDiffs } = comparePair(index, matched)
+        if (diffs.length > 0 || contractErrors.length > 0 || orderDiffs.length > 0) {
+          totalDiffs += diffs.length + contractErrors.length + orderDiffs.length
+          const lines = []
+          if (contractErrors.length > 0) {
+            lines.push(`request ${index + 1}/${officialBodies.length} header contract errors (${contractErrors.length}):`, ...contractErrors.map((error) => `- ${error}`))
           }
-          continue
+          if (orderDiffs.length > 0) {
+            lines.push(`request ${index + 1}/${officialBodies.length} key-order/serialization differences (${orderDiffs.length}):`, ...orderDiffs.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`))
+          }
+          if (diffs.length > 0) {
+            lines.push(`request ${index + 1}/${officialBodies.length} differences (${diffs.length}):`, ...diffs.slice(0, 40).map((d) => `- ${d.path}: ${formatDiffValue(d.path, d.golden)} != ${formatDiffValue(d.path, d.actual)}`))
+          }
+          if (diffs.length > 40) lines.push(`... ${diffs.length - 40} more`)
+          fail(`parity mismatch for ${model}\n${lines.join('\n')}`)
         }
-        let best = { candidate: -1, diffs: undefined }
-        for (let candidate = 0; candidate < canonicalDshBodies.length; candidate += 1) {
-          if (used.has(candidate)) continue
-          const probe = []
-          diffValues(canonicalOfficialBodies[index], canonicalDshBodies[candidate], '', probe)
-          if (best.diffs === undefined || probe.length < best.diffs.length) best = { candidate, diffs: probe }
-        }
-        if (best.candidate === -1) {
-          best = { candidate: index, diffs: [] }
-          diffValues(canonicalOfficialBodies[index], canonicalDshBodies[index], '', best.diffs)
-        }
-        totalDiffs += best.diffs.length
-        const lines = [`request ${index + 1}/${officialBodies.length} unmatched (${best.diffs.length} differences against DSH request ${best.candidate + 1}):`, ...best.diffs.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`)]
-        if (best.diffs.length > 40) lines.push(`... ${best.diffs.length - 40} more`)
-        fail(`parity mismatch for ${model}\n${lines.join('\n')}`)
       }
     } else {
       for (let index = 0; index < canonicalOfficialBodies.length; index += 1) {
@@ -2855,8 +3577,39 @@ const scenarios = args.scenario === 'tools'
     ? [classicMultiAgentLifecycleScenario()]
   : args.scenario === 'rlite-multiagent'
     ? [rliteMultiAgentScenario()]
+  : args.scenario === 'rlite-multiagent-list'
+    ? [rliteMultiAgentListScenario()]
+  : args.scenario === 'rlite-multiagent-messages'
+    ? [rliteMultiAgentMessagesScenario()]
+  : args.scenario === 'rlite-multiagent-messages-plaintext'
+    ? [rliteMultiAgentMessagesPlaintextScenario()]
+  : args.scenario === 'rlite-multiagent-fork-none'
+    ? [rliteMultiAgentForkNoneScenario()]
+  : args.scenario === 'rlite-multiagent-interrupt'
+    ? [rliteMultiAgentInterruptScenario()]
+  : args.scenario === 'rlite-multiagent-interrupt-followup'
+    ? [rliteMultiAgentInterruptFollowupScenario()]
+  : args.scenario === 'rlite-multiagent-children'
+    ? [rliteMultiAgentChildrenScenario()]
+  : args.scenario === 'classic-multiagent-resume'
+    ? [classicMultiAgentResumeScenario()]
+  : args.scenario === 'rlite-multiagent-fork-none-plaintext'
+    ? [rliteMultiAgentForkNonePlaintextScenario()]
   : args.scenario === 'multiagent'
-    ? [classicMultiAgentScenario(), classicMultiAgentLifecycleScenario(), rliteMultiAgentScenario()]
+    ? [
+      classicMultiAgentScenario(),
+      classicMultiAgentLifecycleScenario(),
+      classicMultiAgentResumeScenario(),
+      rliteMultiAgentScenario(),
+      rliteMultiAgentListScenario(),
+      rliteMultiAgentMessagesScenario(),
+      rliteMultiAgentMessagesPlaintextScenario(),
+      rliteMultiAgentForkNoneScenario(),
+      rliteMultiAgentForkNonePlaintextScenario(),
+      rliteMultiAgentInterruptScenario(),
+      rliteMultiAgentInterruptFollowupScenario(),
+      rliteMultiAgentChildrenScenario(),
+    ]
   : args.scenario === 'tty'
     ? [ttyScenario()]
   : args.scenario === 'tty-env'
