@@ -20,6 +20,7 @@ import {
   resourceCodeModeDescription,
 } from './mcp-tools.js'
 import { applyCodexPatch, formatApplyPatchExecOutput } from './apply-patch.js'
+import { formatOsErrorDetail } from './os-error.js'
 import { rememberImageOriginal } from './image-originals.js'
 import { rememberCodeModeGoalObjective, rememberCodeModeNotification } from './code-mode-notify.js'
 import { readFileSync } from 'node:fs'
@@ -128,14 +129,6 @@ function stringDescription(description) {
   return { type: 'string', description }
 }
 
-function osErrorDetail(error) {
-  if (error?.code === 'ENOENT') return 'No such file or directory (os error 2)'
-  if (error?.code === 'EACCES' || error?.code === 'EPERM') return 'Permission denied (os error 13)'
-  if (error?.code === 'EISDIR') return 'Is a directory (os error 21)'
-  if (error?.code === 'ENOTDIR') return 'Not a directory (os error 20)'
-  return error?.message ?? String(error)
-}
-
 function textOutput() {
   return {
     schema: { type: 'string' },
@@ -203,9 +196,9 @@ async function readViewImageFile(ctx, exec, requestedPath, cwd, options = {}) {
   try {
     info = await stat(target)
   } catch (error) {
-    throw new Error(`unable to locate image at \`${rawPath}\`: ${osErrorDetail(error)}`)
+    throw new Error(`unable to locate image at \`${target}\`: ${formatOsErrorDetail(error)}`)
   }
-  if (!info.isFile()) throw new Error(`image path \`${rawPath}\` is not a file`)
+  if (!info.isFile()) throw new Error(`image path \`${target}\` is not a file`)
   if (info.size > MAX_IMAGE_BYTES) {
     throw new Error('unable to process image: invalid or unsupported image data')
   }
@@ -213,7 +206,7 @@ async function readViewImageFile(ctx, exec, requestedPath, cwd, options = {}) {
   try {
     data = await readFile(target)
   } catch (error) {
-    throw new Error(`unable to read image at \`${rawPath}\`: ${osErrorDetail(error)}`)
+    throw new Error(`unable to read image at \`${target}\`: ${formatOsErrorDetail(error)}`)
   }
   if (data.length > MAX_IMAGE_BYTES) {
     throw new Error('unable to process image: invalid or unsupported image data')
@@ -674,6 +667,7 @@ export function registerTools(ctx, config = {}) {
   /** @type {Map<string, Map<string, string>>} session-scoped Code Mode store */
   const codeModeStores = new Map()
   const codeModeCells = new Map()
+  const pendingCodeModeCells = new Map()
   const codeModeCellCounters = new Map()
   let codeModeWaitCell
   const pendingAsyncAsks = new Set()
@@ -779,6 +773,7 @@ export function registerTools(ctx, config = {}) {
   }
 
   const sessionKeyOf = (exec) => String(exec?.agent?.session?.id ?? exec?.agent?.id ?? 'default')
+  const codeModeCellKey = (sessionKey, cellId) => `${String(sessionKey)}\u0000${String(cellId)}`
   const storeMapFor = (sessionKey, create = true) => {
     let map = codeModeStores.get(sessionKey)
     if (map === undefined && create) {
@@ -835,10 +830,12 @@ export function registerTools(ctx, config = {}) {
       codeModeStores.delete(id)
       codeModeCellCounters.delete(id)
     }
-    for (const [cellId, cell] of [...codeModeCells]) {
-      if (ids.has(String(cell.sessionKey)) || (cell.agentId !== undefined && ids.has(String(cell.agentId)))) {
-        codeModeCells.delete(cellId)
-        try { cell.dispose?.() } catch { /* ignore */ }
+    for (const cells of [pendingCodeModeCells, codeModeCells]) {
+      for (const [cellKey, cell] of [...cells]) {
+        if (ids.has(String(cell.sessionKey)) || (cell.agentId !== undefined && ids.has(String(cell.agentId)))) {
+          cells.delete(cellKey)
+          try { cell.dispose?.() } catch { /* ignore */ }
+        }
       }
     }
     if (!trackedChild) {
@@ -1400,8 +1397,19 @@ export function registerTools(ctx, config = {}) {
       error.name = 'AbortError'
       return error
     }
-    const waitForCellWake = (cell, timeoutMs) => new Promise((resolve) => {
-      if (cell.disposed || cell.terminal !== undefined || cell.yieldPending) {
+    const codeModeWaitAbortError = (signal) => {
+      const reason = signal?.reason
+      if (reason instanceof Error && reason.name === 'AbortError') return reason
+      const message = reason instanceof Error
+        ? reason.message
+        : (reason === undefined ? 'wait aborted' : String(reason))
+      const error = new Error(message.length > 0 ? message : 'wait aborted')
+      error.name = 'AbortError'
+      if (reason !== undefined) error.cause = reason
+      return error
+    }
+    const waitForCellWake = (cell, timeoutMs, signal) => new Promise((resolve) => {
+      if (cell.disposed || cell.terminal !== undefined || cell.yieldPending || signal?.aborted) {
         resolve()
         return
       }
@@ -1412,10 +1420,12 @@ export function registerTools(ctx, config = {}) {
         done = true
         if (timer !== undefined) clearTimeout(timer)
         cell.waiters.delete(wake)
+        try { signal?.removeEventListener?.('abort', wake) } catch { /* ignore */ }
         resolve()
       }
       cell.waiters.add(wake)
       if (timeoutMs !== undefined) timer = setTimeout(wake, Math.max(0, timeoutMs))
+      try { signal?.addEventListener?.('abort', wake, { once: true }) } catch { /* ignore */ }
     })
     const waitForCellCondition = async (cell, condition, timeoutMs, signal) => {
       const started = Date.now()
@@ -1462,6 +1472,10 @@ export function registerTools(ctx, config = {}) {
         dispose: undefined,
         consumeOutput: () => cell.output.splice(0),
       }
+      const cellKey = codeModeCellKey(sessionKey, cell.id)
+      cell.key = cellKey
+      pendingCodeModeCells.set(cellKey, cell)
+      codeModeCells.delete(cellKey)
       const notifyWaiters = () => {
         for (const waiter of [...cell.waiters]) waiter()
       }
@@ -1497,6 +1511,8 @@ export function registerTools(ctx, config = {}) {
       cell.dispose = () => {
         if (cell.disposed) return
         cell.disposed = true
+        pendingCodeModeCells.delete(cellKey)
+        codeModeCells.delete(cellKey)
         try { cell.nestedController.abort(new Error('exec cell disposed')) } catch { /* ignore */ }
         releaseChild()
         notifyWaiters()
@@ -1639,8 +1655,14 @@ export function registerTools(ctx, config = {}) {
           throw error
         }
         cell.yieldPending = false
+        if (cell.disposed) {
+          const error = new Error('exec runtime disposed before yielding')
+          error.name = 'AbortError'
+          throw error
+        }
         cell.registered = true
-        codeModeCells.set(cell.id, cell)
+        pendingCodeModeCells.delete(cell.key)
+        codeModeCells.set(cell.key, cell)
         return formatCodeModeResult({
           status: `Script running with cell ID ${cell.id}`,
           output: cell.consumeOutput(),
@@ -1648,7 +1670,8 @@ export function registerTools(ctx, config = {}) {
           maxOutputTokens,
         })
       } catch (error) {
-        codeModeCells.delete(cell.id)
+        pendingCodeModeCells.delete(cell.key)
+        codeModeCells.delete(cell.key)
         cell.dispose()
         throw error
       }
@@ -1656,8 +1679,10 @@ export function registerTools(ctx, config = {}) {
     codeModeWaitCell = async (args, exec) => {
       const cellId = args?.cell_id
       if (typeof cellId !== 'string' || cellId.length === 0) throw new Error('wait requires a cell_id')
-      const cell = codeModeCells.get(cellId)
-      if (cell === undefined || cell.disposed || cell.sessionKey !== sessionKeyOf(exec)) {
+      const sessionKey = sessionKeyOf(exec)
+      const cellKey = codeModeCellKey(sessionKey, cellId)
+      const cell = codeModeCells.get(cellKey)
+      if (cell === undefined || cell.disposed || cell.sessionKey !== sessionKey) {
         throw new Error(`wait: unknown exec cell ${cellId}`)
       }
       const yieldRaw = args?.yield_time_ms === undefined ? 10_000 : Number(args.yield_time_ms)
@@ -1671,7 +1696,7 @@ export function registerTools(ctx, config = {}) {
         if (cell.terminal === undefined) cell.terminal = { terminated: true }
         const terminal = cell.terminal
         const output = cell.consumeOutput()
-        codeModeCells.delete(cellId)
+        codeModeCells.delete(cellKey)
         cell.dispose()
         return formatCodeModeResult({
           ok: terminal.terminated === true ? true : terminal.ok !== false,
@@ -1683,10 +1708,11 @@ export function registerTools(ctx, config = {}) {
         })
       }
       for (;;) {
+        if (exec?.signal?.aborted) throw codeModeWaitAbortError(exec.signal)
         if (cell.terminal !== undefined) {
           const terminal = cell.terminal
           const output = cell.consumeOutput()
-          codeModeCells.delete(cellId)
+          codeModeCells.delete(cellKey)
           cell.dispose()
           return formatCodeModeResult({
             ok: terminal.terminated !== true && terminal.ok !== false,
@@ -1704,8 +1730,9 @@ export function registerTools(ctx, config = {}) {
         if (cell.disposed) throw new Error(`wait: unknown exec cell ${cellId}`)
         const remaining = yieldWaitMs - (Date.now() - started)
         if (remaining <= 0) break
-        await waitForCellWake(cell, remaining)
+        await waitForCellWake(cell, remaining, exec?.signal)
       }
+      if (exec?.signal?.aborted) throw codeModeWaitAbortError(exec.signal)
       if (cell.disposed) throw new Error(`wait: unknown exec cell ${cellId}`)
       const output = cell.consumeOutput()
       return formatCodeModeResult({
@@ -1716,10 +1743,12 @@ export function registerTools(ctx, config = {}) {
       })
     }
     disposers.push(() => {
-      for (const cell of [...codeModeCells.values()]) {
-        try { cell.dispose() } catch { /* ignore */ }
+      for (const cells of [pendingCodeModeCells, codeModeCells]) {
+        for (const cell of [...cells.values()]) {
+          try { cell.dispose() } catch { /* ignore */ }
+        }
+        cells.clear()
       }
-      codeModeCells.clear()
     })
     const execSpec = rliteToolSpec('exec')
     ctx.tools.register({

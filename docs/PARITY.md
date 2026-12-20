@@ -784,6 +784,29 @@ provider.
    `SANDBOX_UNAVAILABLE` when it is not, rather than running unconfined. The
    `sandbox_permissions` argument can request an escalation through DSH's
    approval seam.
+   Protected metadata paths (`.git`, `.agents`, `.codex`, `.aws`) are
+   enforced by the bundle tool layer for `apply_patch` with canonical path
+   checks covering add/update/move/delete, symlinks and dangling symlinks,
+   relative paths, case variants, and parent-is-file edges; the rendered
+   Codex permission profile lists them read-only. Residual host limitation:
+   DSH's `ctx.sandbox.confine` service accepts only the mode, workspace root,
+   and additional writable roots, and its Linux bwrap backend bind-mounts the
+   whole workspace writable, so `exec_command` can still write those metadata
+   paths under `workspace-write`. Closing that gap requires a DSH
+   sandbox-provider/host change, not a bundle patch. `resolvePolicy` forwards
+   `networkAccess` (`enabled`/`restricted`) when supplied and
+   `permissionTextFor` renders the matching Codex template; DSH's current
+   sandbox policy exposes no network field and its bwrap profile leaves
+   network unconfined, so "Network access is restricted" text is advisory
+   until the host enforces network confinement.
+   Code Mode cells are keyed by `(sessionKey, cellId)` and registered as
+   pending at creation, so `wait`/terminate/dispose/agent disposal isolate
+   sessions with equal numeric cell ids and terminate in-flight children
+   before they can yield or register. `wait` wakes on calling-signal abort
+   with an `AbortError`. A detached grandchild watchdog kills the Code Mode
+   child if the DSH parent dies while the script is spinning in a synchronous
+   loop; no wall-clock timeout is added (cell lifetime follows Codex's
+   explicit wait/terminate/dispose model).
 7. **Differential mock-gateway verification**: `scripts/codex-official-parity.js`
    runs the official Codex 0.179.0 CLI and the Codex Replica against identical
    deterministic Responses fixtures in the same workspace/HOME/`CODEX_HOME`
@@ -866,6 +889,8 @@ provider.
 - `src/hooks.js` — Codex `hooks.json` command-hook bridge
 - `src/tools.js` — Codex tool definitions, Code Mode `exec`, RLite aliases
 - `src/code-mode-child.js` — isolated child-process runtime for Code Mode JS
+- `src/code-mode-watchdog.js` — parent-death watchdog for Code Mode children
+- `src/os-error.js` — shared Linux errno formatter for model-visible tool errors
 - `src/exec-sessions.js` — exec_command / write_stdin session manager
 - `src/apply-patch.js` — Codex-style patch application
 - `src/goal-state.js` — goal token/budget state

@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile, mkdir, symlink, access } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile, mkdir, symlink, access, chmod, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applyCodexPatch, formatApplyPatchExecOutput } from '../src/apply-patch.js'
@@ -97,7 +97,7 @@ test('apply_patch reports Codex errors for empty patches, missing files and dupl
     await mkdir(join(dir, 'folder'))
     await assert.rejects(
       () => applyCodexPatch('*** Begin Patch\n*** Delete File: folder\n*** End Patch\n', dir),
-      /apply_patch verification failed: Failed to delete file folder: path is a directory/,
+      /apply_patch verification failed: Failed to read .*folder: path `.*folder` is not a file/,
     )
     await applyCodexPatch('*** Begin Patch\n*** Update File: a.txt\n@@\n-alpha\n+alpha2\n*** End Patch\n', dir)
     assert.match(await readFile(join(dir, 'a.txt'), 'utf8'), /alpha2/)
@@ -219,4 +219,122 @@ test('apply_patch success output uses Codex exec-style header and trailing newli
     formatApplyPatchExecOutput('Success. Updated the following files:\nA hello.txt\n', 0),
     'Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nA hello.txt\n',
   )
+})
+
+
+test('apply_patch matches Codex file read errors for delete/update edge cases', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-errors-'))
+  try {
+    await writeFile(join(dir, 'a.txt'), 'alpha\n', 'utf8')
+    await mkdir(join(dir, 'folder'))
+    await writeFile(join(dir, 'secret.txt'), 'secret\n', 'utf8')
+    await chmod(join(dir, 'secret.txt'), 0)
+    const missing = join(dir, 'missing.txt')
+    const folder = join(dir, 'folder')
+    const parentFileChild = join(dir, 'a.txt', 'child')
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Delete File: missing.txt\n*** End Patch\n', dir),
+      { message: `apply_patch verification failed: Failed to read ${missing}: No such file or directory (os error 2)` },
+    )
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Delete File: folder\n*** End Patch\n', dir),
+      { message: `apply_patch verification failed: Failed to read ${folder}: path \`${folder}\` is not a file` },
+    )
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: folder\n@@\n-a\n+b\n*** End Patch\n', dir),
+      { message: `apply_patch verification failed: Failed to read file to update ${folder}: path \`${folder}\` is not a file` },
+    )
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: a.txt/child\n@@\n-a\n+b\n*** End Patch\n', dir),
+      { message: `apply_patch verification failed: Failed to read file to update ${parentFileChild}: Not a directory (os error 20)` },
+    )
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Delete File: a.txt/child\n*** End Patch\n', dir),
+      { message: `apply_patch verification failed: Failed to read ${parentFileChild}: Not a directory (os error 20)` },
+    )
+    if (process.getuid?.() !== 0) {
+      const secret = join(dir, 'secret.txt')
+      await assert.rejects(
+        () => applyCodexPatch('*** Begin Patch\n*** Update File: secret.txt\n@@\n-secret\n+changed\n*** End Patch\n', dir),
+        { message: `apply_patch verification failed: Failed to read file to update ${secret}: Permission denied (os error 13)` },
+      )
+      await assert.rejects(
+        () => applyCodexPatch('*** Begin Patch\n*** Delete File: secret.txt\n*** End Patch\n', dir),
+        { message: `apply_patch verification failed: Failed to read ${secret}: Permission denied (os error 13)` },
+      )
+    }
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Add File: folder\n+x\n*** End Patch\n', dir),
+      { message: `Failed to write file ${folder}` },
+    )
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: a.txt\n*** Move to: folder\n@@\n-alpha\n+beta\n*** End Patch\n', dir),
+      { message: `Failed to write file ${folder}` },
+    )
+    assert.equal(await readFile(join(dir, 'a.txt'), 'utf8'), 'alpha\n')
+  } finally {
+    await chmod(join(dir, 'secret.txt'), 0o600).catch(() => {})
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch rejects protected metadata writes, moves and deletes canonically', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-meta-'))
+  try {
+    await mkdir(join(dir, '.git', 'hooks'), { recursive: true })
+    await mkdir(join(dir, '.agents'), { recursive: true })
+    await mkdir(join(dir, '.codex'), { recursive: true })
+    await mkdir(join(dir, '.aws'), { recursive: true })
+    await mkdir(join(dir, '.GIT', 'hooks'), { recursive: true })
+    await writeFile(join(dir, '.git', 'config'), '[core]\n', 'utf8')
+    await writeFile(join(dir, 'a.txt'), 'alpha\n', 'utf8')
+    await symlink('.git', join(dir, '.linkgit'))
+    await symlink('.git/newfile', join(dir, '.dangling'))
+    const policy = { mode: 'workspace-write', workspaceRoot: dir, approval: 'never' }
+    const denied = /apply_patch verification failed: .*sandbox: file access denied under workspace-write mode/
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Add File: .git/hooks/evil.sh\n+#!/bin/sh\n+echo pwned\n*** End Patch\n', dir, { policy }),
+      denied,
+    )
+    await assert.rejects(() => stat(join(dir, '.git', 'hooks', 'evil.sh')))
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: .git/config\n@@\n-[core]\n+[core] changed\n*** End Patch\n', dir, { policy }),
+      denied,
+    )
+    assert.equal(await readFile(join(dir, '.git', 'config'), 'utf8'), '[core]\n')
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Delete File: .git/config\n*** End Patch\n', dir, { policy }),
+      denied,
+    )
+    await assert.equal(await readFile(join(dir, '.git', 'config'), 'utf8'), '[core]\n')
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: a.txt\n*** Move to: .git/moved.txt\n@@\n-alpha\n+beta\n*** End Patch\n', dir, { policy }),
+      denied,
+    )
+    assert.equal(await readFile(join(dir, 'a.txt'), 'utf8'), 'alpha\n')
+    await assert.rejects(() => stat(join(dir, '.git', 'moved.txt')))
+    await assert.rejects(
+      () => applyCodexPatch('*** Begin Patch\n*** Update File: .git/config\n*** Move to: moved.txt\n@@\n-[core]\n+[core] changed\n*** End Patch\n', dir, { policy }),
+      denied,
+    )
+    assert.equal(await readFile(join(dir, '.git', 'config'), 'utf8'), '[core]\n')
+    for (const [path, content] of [
+      ['.agents/x', 'x'],
+      ['.codex/config.toml', 'x'],
+      ['.aws/credentials', 'x'],
+      ['.GIT/hooks/evil.sh', 'x'],
+      ['.linkgit/evil.sh', 'x'],
+      ['.dangling', 'x'],
+    ]) {
+      await assert.rejects(
+        () => applyCodexPatch(`*** Begin Patch\n*** Add File: ${path}\n+${content}\n*** End Patch\n`, dir, { policy }),
+        denied,
+        path,
+      )
+    }
+    await applyCodexPatch('*** Begin Patch\n*** Add File: ok.txt\n+ok\n*** End Patch\n', dir, { policy })
+    assert.equal(await readFile(join(dir, 'ok.txt'), 'utf8'), 'ok\n')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

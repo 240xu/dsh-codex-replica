@@ -12,7 +12,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { collaborationModeMessage, resolveMode, reviewRequestMessage } from './modes.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
-import { environmentPermissionParts, resolvePolicy } from './policy.js'
+import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
 
 const PROJECT_DOC_MAX_BYTES = 32_768
@@ -126,7 +126,10 @@ export function buildAgentsInstructions(cwd) {
 
 export function environmentContextParts(cwd, policy) {
   const shell = basename(process.env.SHELL || 'bash')
-  const filesystem = `<filesystem><workspace_roots><root>${xmlEscape(cwd)}</root></workspace_roots>`
+  const roots = normalizedWorkspaceRoots(policy, cwd)
+  const renderedRoots = roots.length > 0 ? roots : [cwd]
+  const workspaceRoots = renderedRoots.map((root) => `<root>${xmlEscape(root)}</root>`).join('')
+  const filesystem = `<filesystem><workspace_roots>${workspaceRoots}</workspace_roots>`
     + `${environmentPermissionParts(policy, cwd)}</filesystem>`
   return {
     cwd: xmlEscape(cwd),

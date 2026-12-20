@@ -44,6 +44,35 @@ test('environment context reflects a confined sandbox policy', async () => {
   assert.match(parts.filesystem, /<entry access="read"><path>\/tmp\/example\/\.git<\/path><\/entry>/)
 })
 
+test('environment context workspace_roots includes additional writable roots', async () => {
+  const { environmentContextParts } = await import('../src/context.js')
+  const { realpath } = await import('node:fs/promises')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-roots-'))
+  const extra = await mkdtemp(join(tmpdir(), 'codex-ctx-extra-'))
+  try {
+    const physicalDir = await realpath(dir)
+    const physicalExtra = await realpath(extra)
+    const parts = environmentContextParts(dir, {
+      mode: 'workspace-write',
+      workspaceRoot: dir,
+      additionalWritableRoots: [extra],
+    })
+    assert.ok(parts.filesystem.includes(
+      `<workspace_roots><root>${physicalDir}</root><root>${physicalExtra}</root></workspace_roots>`,
+    ))
+    const metadataOrder = [
+      `<entry access="read"><path>${physicalDir}/.git</path></entry>`,
+      `<entry access="read"><path>${physicalExtra}/.git</path></entry>`,
+      `<entry access="read"><path>${physicalDir}/.agents</path></entry>`,
+      `<entry access="read"><path>${physicalExtra}/.agents</path></entry>`,
+    ].join('')
+    assert.ok(parts.filesystem.includes(metadataOrder))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+    await rm(extra, { recursive: true, force: true })
+  }
+})
+
 test('registerContext reinjects Codex context when AGENTS.md changes', async () => {
   const { registerContext } = await import('../src/context.js')
   const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-'))

@@ -5,10 +5,10 @@
 // and path checks; this module renders the Codex text from the pinned
 // upstream templates and enforces the resolved policy before tool effects.
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { lstat, readlink, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const TEMPLATE_ROOT = fileURLToPath(new URL('../assets/gpt-5.5/permissions/', import.meta.url))
@@ -54,6 +54,11 @@ export function resolvePolicy(ctx, session, cwd) {
   } catch {
     approval = undefined
   }
+  const networkAccess = resolved?.networkAccess === 'enabled'
+    || resolved?.networkAccess === 'restricted'
+    || resolved?.networkAccess === 'disabled'
+    ? resolved.networkAccess
+    : undefined
   return {
     mode,
     workspaceRoot,
@@ -61,6 +66,7 @@ export function resolvePolicy(ctx, session, cwd) {
       ? { additionalWritableRoots: resolved.additionalWritableRoots }
       : {}),
     ...(typeof resolved?.sessionId === 'string' ? { sessionId: resolved.sessionId } : {}),
+    ...(networkAccess !== undefined ? { networkAccess } : {}),
     approval: approval === 'never' ? 'never' : 'ask',
   }
 }
@@ -69,11 +75,63 @@ export function resolveToolPolicy(ctx, exec, cwd) {
   return resolvePolicy(ctx, exec?.agent?.session, cwd)
 }
 
+function normalizeNetworkAccess(value) {
+  if (value === 'enabled') return 'enabled'
+  if (value === 'restricted' || value === 'disabled') return 'restricted'
+  return undefined
+}
+
 function networkAccessFor(policy, mode) {
-  if (policy?.networkAccess === 'enabled' || policy?.networkAccess === 'disabled') {
-    return policy.networkAccess === 'enabled' ? 'enabled' : 'restricted'
+  return normalizeNetworkAccess(policy?.networkAccess)
+    ?? (mode === 'danger-full-access' ? 'enabled' : 'restricted')
+}
+
+function normalizedRoot(value, options = {}) {
+  if (typeof value !== 'string' || value.length === 0 || !isAbsolute(value)) return undefined
+  const absolute = resolve(value)
+  try {
+    return realpathSync(absolute)
+  } catch {
+    return options.existingOnly === true ? undefined : absolute
   }
-  return mode === 'danger-full-access' ? 'enabled' : 'restricted'
+}
+
+function normalizeRootList(values, options = {}) {
+  const roots = []
+  const seen = new Set()
+  for (const value of values) {
+    const root = normalizedRoot(value, options)
+    if (root === undefined || seen.has(root)) continue
+    seen.add(root)
+    roots.push(root)
+  }
+  return roots
+}
+
+function workspaceRootValues(policy, fallbackCwd) {
+  const values = []
+  const workspaceRoot = typeof policy?.workspaceRoot === 'string' && policy.workspaceRoot.length > 0
+    ? policy.workspaceRoot
+    : (typeof fallbackCwd === 'string' && fallbackCwd.length > 0 ? fallbackCwd : undefined)
+  if (workspaceRoot !== undefined) values.push(workspaceRoot)
+  if (Array.isArray(policy?.additionalWritableRoots)) {
+    for (const root of policy.additionalWritableRoots) values.push(root)
+  }
+  return values
+}
+
+export function normalizedWorkspaceRoots(policy, fallbackCwd) {
+  return normalizeRootList(workspaceRootValues(policy, fallbackCwd))
+}
+
+function normalizedWritableRoots(policy, fallbackCwd, options = {}) {
+  const values = workspaceRootValues(policy, fallbackCwd)
+  if (options.includeTemp !== false) {
+    values.push('/tmp')
+    const temp = tmpdir()
+    if (typeof temp === 'string' && temp.length > 0) values.push(temp)
+  }
+  return normalizeRootList(values, { existingOnly: options.existingOnly === true })
 }
 
 export function permissionTextFor(policy) {
@@ -85,22 +143,12 @@ export function permissionTextFor(policy) {
     .trimEnd()
   let approvalFile
   if (approval === 'ask') approvalFile = 'approval_policy/on_request.md'
-  else if (mode === 'danger-full-access') approvalFile = 'approval_policy/never_full_access.md'
+  else if (mode === 'danger-full-access' && network === 'enabled') approvalFile = 'approval_policy/never_full_access.md'
   else approvalFile = 'approval_policy/never.md'
   const approvalText = template(approvalFile).trimEnd()
   let text = `${sandbox}\n${approvalText}`
   if (mode === 'workspace-write') {
-    const roots = new Set()
-    if (typeof policy?.workspaceRoot === 'string' && policy.workspaceRoot.length > 0) roots.add(policy.workspaceRoot)
-    if (Array.isArray(policy?.additionalWritableRoots)) {
-      for (const root of policy.additionalWritableRoots) {
-        if (typeof root === 'string' && root.length > 0) roots.add(root)
-      }
-    }
-    roots.add('/tmp')
-    const temp = tmpdir()
-    if (typeof temp === 'string' && temp.length > 0) roots.add(temp)
-    const sorted = [...roots].sort()
+    const sorted = normalizedWritableRoots(policy, undefined, { includeTemp: true }).sort()
     const list = sorted.map((root) => `\`${root}\``).join(', ')
     text += sorted.length === 1
       ? `\n The writable root is ${list}.`
@@ -119,6 +167,9 @@ function escapeXml(value) {
 }
 
 const PROTECTED_METADATA_PATHS = ['.git', '.agents', '.codex', '.aws']
+// Tool-layer writes (apply_patch) are checked against these paths below.
+// exec_command confinement is delegated to DSH's sandbox service, whose
+// policy has no protected-metadata carveout yet; see docs/PARITY.md.
 
 /**
  * Render the Codex filesystem permission profile for the effective DSH
@@ -134,23 +185,14 @@ export function environmentPermissionParts(policy, cwd) {
   }
   const entries = ['<entry access="read"><special>:root</special></entry>']
   if (mode === 'workspace-write') {
-    const workspaceRoot = typeof policy?.workspaceRoot === 'string' && policy.workspaceRoot.length > 0
-      ? policy.workspaceRoot
-      : (typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined)
-    const writableRoots = []
-    if (workspaceRoot !== undefined) writableRoots.push(workspaceRoot)
-    if (Array.isArray(policy?.additionalWritableRoots)) {
-      for (const root of policy.additionalWritableRoots) {
-        if (typeof root === 'string' && root.length > 0 && !writableRoots.includes(root)) writableRoots.push(root)
-      }
-    }
-    for (const root of writableRoots) {
+    const workspaceRoots = normalizedWorkspaceRoots(policy, cwd)
+    for (const root of workspaceRoots) {
       entries.push(`<entry access="write"><path>${escapeXml(root)}</path></entry>`)
     }
     entries.push('<entry access="write"><special>:slash_tmp</special></entry>')
     entries.push('<entry access="write"><special>:tmpdir</special></entry>')
-    for (const root of writableRoots) {
-      for (const name of PROTECTED_METADATA_PATHS) {
+    for (const name of PROTECTED_METADATA_PATHS) {
+      for (const root of workspaceRoots) {
         entries.push(`<entry access="read"><path>${escapeXml(join(root, name))}</path></entry>`)
       }
     }
@@ -200,22 +242,12 @@ async function canonicalPathForComparison(path, depth = 0) {
   }
 }
 
-async function writableRoots(policy) {
-  const roots = []
-  const add = async (root) => {
-    if (typeof root !== 'string' || !isAbsolute(root)) return
-    try {
-      const physical = await realpath(root)
-      if (!roots.includes(physical)) roots.push(physical)
-    } catch {
-      // Non-existent fallback roots grant nothing.
-    }
-  }
-  await add(policy?.workspaceRoot)
-  for (const root of policy?.additionalWritableRoots ?? []) await add(root)
-  await add('/tmp')
-  await add(tmpdir())
-  return roots
+function isInsideCaseInsensitive(root, target) {
+  const left = root.toLowerCase()
+  const right = target.toLowerCase()
+  if (right === left) return true
+  const prefix = left.endsWith(sep) ? left : `${left}${sep}`
+  return right.startsWith(prefix)
 }
 
 export async function assertPathAllowed(policy, target, options = {}) {
@@ -229,10 +261,31 @@ export async function assertPathAllowed(policy, target, options = {}) {
     return error
   }
   if (mode === 'read-only') throw denied()
-  const canonical = await canonicalPathForComparison(target)
-  const roots = await writableRoots(policy)
-  if (roots.some((root) => isInside(root, canonical))) return
-  throw denied()
+  const requested = typeof target === 'string' ? target : String(target ?? '')
+  const base = typeof policy?.workspaceRoot === 'string' && policy.workspaceRoot.length > 0
+    ? policy.workspaceRoot
+    : process.cwd()
+  const absoluteTarget = isAbsolute(requested) ? requested : resolve(base, requested)
+  let canonical
+  try {
+    canonical = await canonicalPathForComparison(absoluteTarget)
+  } catch {
+    throw denied()
+  }
+  const roots = normalizedWritableRoots(policy, undefined, { includeTemp: true, existingOnly: true })
+  if (!roots.some((root) => isInside(root, canonical))) throw denied()
+  for (const root of normalizedWorkspaceRoots(policy, undefined)) {
+    for (const name of PROTECTED_METADATA_PATHS) {
+      const candidate = join(root, name)
+      let protectedPath
+      try {
+        protectedPath = await canonicalPathForComparison(candidate)
+      } catch {
+        protectedPath = candidate
+      }
+      if (isInsideCaseInsensitive(protectedPath, canonical)) throw denied()
+    }
+  }
 }
 
 export async function requestToolEscalation(ctx, exec, policy, options = {}) {

@@ -11,7 +11,7 @@
 
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
@@ -274,6 +274,17 @@ async function prepareTextFiles(root, files) {
   }
 }
 
+async function prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes }) {
+  await prepareWorkspaceFiles(workspace, files)
+  await prepareTextFiles(workspace, workspaceTextFiles)
+  for (const relativePath of directories ?? []) {
+    await mkdir(join(workspace, relativePath), { recursive: true })
+  }
+  for (const [relativePath, mode] of Object.entries(modes ?? {})) {
+    await chmod(join(workspace, relativePath), mode)
+  }
+}
+
 function okResponse(text = 'OK') {
   return {
     output: [{
@@ -423,18 +434,58 @@ function userImageScenario() {
 }
 
 function edgeCaseScenario() {
+  const patchCall = (callId, body) => ({
+    output: [{
+      id: `ctc_${callId}`,
+      type: 'custom_tool_call',
+      status: 'completed',
+      call_id: callId,
+      name: 'apply_patch',
+      input: `*** Begin Patch\n${body}\n*** End Patch\n`,
+    }],
+  })
+  const viewCall = (callId, path) => ({
+    output: [{
+      id: `fc_${callId}`,
+      type: 'function_call',
+      status: 'completed',
+      call_id: callId,
+      name: 'view_image',
+      arguments: JSON.stringify({ path }),
+    }],
+  })
   return {
     model: 'gpt-5.5',
     effort: 'medium',
     sandbox: 'workspace-write',
     prompt: 'Exercise the requested tools and report the outcome.',
+    directories: ['folder'],
+    workspaceTextFiles: {
+      'edge-file.txt': 'alpha\n',
+      'secret.txt': 'secret\n',
+      'secret-image.png': 'not-an-image\n',
+    },
+    modes: {
+      'secret.txt': 0,
+      'secret-image.png': 0,
+    },
     fixture: {
-      maxRequests: 16,
+      maxRequests: 32,
       responses: [
         { output: [{ id: 'fc_pty', type: 'function_call', status: 'completed', call_id: 'call_pty', name: 'exec_command', arguments: JSON.stringify({ cmd: "printf 'PTY-OK'", tty: true, yield_time_ms: 1000 }) }] },
         { output: [{ id: 'fc_unknown', type: 'function_call', status: 'completed', call_id: 'call_unknown', name: 'write_stdin', arguments: JSON.stringify({ session_id: 999999, chars: '', yield_time_ms: 100 }) }] },
-        { output: [{ id: 'ctc_badpatch', type: 'custom_tool_call', status: 'completed', call_id: 'call_badpatch', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: missing-here.txt\n@@\n-nope\n+yes\n*** End Patch\n' }] },
-        { output: [{ id: 'fc_missing_image', type: 'function_call', status: 'completed', call_id: 'call_missing_image', name: 'view_image', arguments: JSON.stringify({ path: '/nonexistent/codex-parity-image.png' }) }] },
+        patchCall('call_badpatch', '*** Update File: missing-here.txt\n@@\n-nope\n+yes'),
+        patchCall('call_delete_missing', '*** Delete File: missing-delete.txt'),
+        patchCall('call_delete_dir', '*** Delete File: folder'),
+        patchCall('call_update_dir', '*** Update File: folder\n@@\n-a\n+b'),
+        patchCall('call_update_enotdir', '*** Update File: edge-file.txt/child\n@@\n-a\n+b'),
+        patchCall('call_delete_enotdir', '*** Delete File: edge-file.txt/child'),
+        patchCall('call_update_eacces', '*** Update File: secret.txt\n@@\n-secret\n+changed'),
+        patchCall('call_delete_eacces', '*** Delete File: secret.txt'),
+        viewCall('call_missing_image', '/nonexistent/codex-parity-image.png'),
+        viewCall('call_missing_relative_image', 'missing-relative.png'),
+        viewCall('call_dir_image', 'folder'),
+        viewCall('call_eacces_image', 'secret-image.png'),
         { output: [{ id: 'fc_sleep', type: 'function_call', status: 'completed', call_id: 'call_sleep_session', name: 'exec_command', arguments: JSON.stringify({ cmd: 'sleep 5', tty: true, yield_time_ms: 100 }) }] },
         okResponse('ALL-DONE'),
       ],
@@ -1020,7 +1071,7 @@ function normalizeMetadataRawToken(token, normalizeColdResume) {
 }
 
 async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {}) {
-  const { model, effort, prompt, followup, fixture, files, images, workspaceTextFiles, codexHomeFiles, sandbox = 'read-only' } = scenario
+  const { model, effort, prompt, followup, fixture, files, images, workspaceTextFiles, codexHomeFiles, directories, modes, sandbox = 'read-only' } = scenario
   const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
   let activeChild
   let gateway
@@ -1031,8 +1082,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const dshHome = join(workRoot, 'dsh-home')
     const workspace = join(workRoot, 'workspace')
     await Promise.all([mkdir(home, { recursive: true }), mkdir(codexHome, { recursive: true }), mkdir(dshHome, { recursive: true }), mkdir(workspace, { recursive: true })])
-    await prepareWorkspaceFiles(workspace, files)
-    await prepareTextFiles(workspace, workspaceTextFiles)
+    await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes })
     await prepareTextFiles(codexHome, codexHomeFiles)
 
     // 1. Official Codex CLI against the mock gateway. This also installs the
@@ -1085,8 +1135,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     gateway = undefined
     await rm(workspace, { recursive: true, force: true })
     await mkdir(workspace, { recursive: true })
-    await prepareWorkspaceFiles(workspace, files)
-    await prepareTextFiles(workspace, workspaceTextFiles)
+    await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes })
 
     // 2. DSH Codex Replica against an identical gateway/fixture/environment.
     const profile = join(dshHome, 'profiles', 'codesdk')

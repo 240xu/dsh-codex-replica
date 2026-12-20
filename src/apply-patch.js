@@ -5,6 +5,7 @@
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { applyHunks, parsePatch } from '../vendor/dsh-fs-patch.js'
+import { formatOsErrorDetail } from './os-error.js'
 import { assertPathAllowed } from './policy.js'
 
 function splitWithEndings(text) {
@@ -126,17 +127,34 @@ function resolvedPath(cwd, path) {
   return resolve(cwd, path)
 }
 
-async function readText(path) {
+function verificationError(message) {
+  return new Error(`apply_patch verification failed: ${message}`)
+}
+
+async function readSourceBytes(source, update) {
+  const prefix = update ? `Failed to read file to update ${source}` : `Failed to read ${source}`
+  let info
   try {
-    const bytes = await readFile(path)
-    try {
-      return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
-    } catch {
-      return { invalid: true }
-    }
+    info = await stat(source)
   } catch (error) {
-    if (error && (error.code === 'ENOENT' || error.code === 'EISDIR')) return undefined
-    throw error
+    throw verificationError(`${prefix}: ${formatOsErrorDetail(error)}`)
+  }
+  if (!info.isFile()) {
+    throw verificationError(`${prefix}: path \`${source}\` is not a file`)
+  }
+  try {
+    return await readFile(source)
+  } catch (error) {
+    throw verificationError(`${prefix}: ${formatOsErrorDetail(error)}`)
+  }
+}
+
+async function readText(source) {
+  const bytes = await readSourceBytes(source, true)
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    throw verificationError(`Failed to read file to update ${source}: invalid UTF-8`)
   }
 }
 
@@ -180,18 +198,7 @@ export async function applyCodexPatch(input, cwd, options = {}) {
       planned.push({ op, source, destination: undefined, content: op.content })
     } else if (op.kind === 'delete') {
       await checkAllowed(source)
-      let info
-      try {
-        info = await stat(source)
-      } catch (error) {
-        if (error?.code === 'ENOENT') {
-          throw new Error(`apply_patch verification failed: Failed to delete file ${source}: No such file or directory (os error 2)`)
-        }
-        throw error
-      }
-      if (info.isDirectory()) {
-        throw new Error(`apply_patch verification failed: Failed to delete file ${op.path}: path is a directory`)
-      }
+      await readSourceBytes(source, false)
       plannedContents.delete(source)
       planned.push({ op, source, destination: undefined, delete: true })
     } else if (op.kind === 'update') {
@@ -204,28 +211,15 @@ export async function applyCodexPatch(input, cwd, options = {}) {
         await checkAllowed(destination)
       }
       const original = plannedContents.has(source)
-        ? { text: plannedContents.get(source) }
+        ? plannedContents.get(source)
         : await readText(source)
-      if (original === undefined) {
-        let detail = 'No such file or directory (os error 2)'
-        try {
-          const info = await stat(source)
-          if (info.isDirectory()) detail = 'Is a directory (os error 21)'
-        } catch {
-          // Keep the ENOENT detail when the file is absent.
-        }
-        throw new Error(`apply_patch verification failed: Failed to read file to update ${source}: ${detail}`)
-      }
-      if (original.invalid === true) {
-        throw new Error(`apply_patch verification failed: Failed to read file to update ${source}: invalid UTF-8`)
-      }
-      const result = applyHunks(normalizeLineEndings(original.text), op.hunks)
+      const result = applyHunks(normalizeLineEndings(original), op.hunks)
       if (!result.ok) {
         const failure = result.failure
         const expected = Array.isArray(failure?.pattern) ? failure.pattern.join('\n') : ''
         throw new Error(`apply_patch verification failed: Failed to find expected lines in ${op.path}:\n${expected}`)
       }
-      const content = restoreMixedLineEndings(original.text, result.after)
+      const content = restoreMixedLineEndings(original, result.after)
       plannedContents.set(source, content)
       if (destination !== undefined) {
         plannedContents.delete(source)
@@ -246,25 +240,45 @@ export async function applyCodexPatch(input, cwd, options = {}) {
   for (const item of planned) {
     const { op, source, destination, content, delete: isDelete } = item
     if (isDelete) {
-      await rm(source)
+      try {
+        await rm(source)
+      } catch {
+        throw new Error(`Failed to delete file ${source}`)
+      }
       completed.push({ kind: 'delete', path: op.path, line: op.lineNumber })
       continue
     }
     if (op.kind === 'add') {
-      await mkdir(dirname(source), { recursive: true })
-      await writeFile(source, content, 'utf8')
+      try {
+        await mkdir(dirname(source), { recursive: true })
+        await writeFile(source, content, 'utf8')
+      } catch {
+        throw new Error(`Failed to write file ${source}`)
+      }
       completed.push({ kind: 'add', path: op.path, line: op.lineNumber })
       continue
     }
     if (op.kind === 'update') {
-      await mkdir(dirname(source), { recursive: true })
       if (destination !== undefined) {
-        await mkdir(dirname(destination), { recursive: true })
-        await writeFile(destination, content, 'utf8')
-        await rm(source)
+        try {
+          await mkdir(dirname(destination), { recursive: true })
+          await writeFile(destination, content, 'utf8')
+        } catch {
+          throw new Error(`Failed to write file ${destination}`)
+        }
+        try {
+          await rm(source)
+        } catch {
+          throw new Error(`Failed to delete file ${source}`)
+        }
         completed.push({ kind: 'update', path: op.moveTo, line: op.lineNumber })
       } else {
-        await writeFile(source, content, 'utf8')
+        try {
+          await mkdir(dirname(source), { recursive: true })
+          await writeFile(source, content, 'utf8')
+        } catch {
+          throw new Error(`Failed to write file ${source}`)
+        }
         completed.push({ kind: 'update', path: op.path, line: op.lineNumber })
       }
     }

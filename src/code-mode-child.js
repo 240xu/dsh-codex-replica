@@ -9,11 +9,40 @@
 // reach child-realm Function/Object prototypes.
 
 import vm from 'node:vm'
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 
 const MAX_STORE_CHARS = 64 * 1024
 const MAX_STORE_ENTRIES = 1000
 const MAX_STORE_TOTAL_CHARS = 4 * 1024 * 1024
 const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+let watchdogProcess
+let watchdogPipe
+
+// A detached watchdog monitors the DSH parent process from outside the V8
+// isolate. When the parent dies, the watchdog kills this child even while the
+// script is blocked in a synchronous loop.
+function startParentWatchdog() {
+  if (process.platform === 'win32') return
+  const parentPid = Number(process.ppid)
+  if (!Number.isInteger(parentPid) || parentPid <= 0) return
+  try {
+    const watchdogPath = fileURLToPath(new URL('./code-mode-watchdog.js', import.meta.url))
+    const child = spawn(process.execPath, [watchdogPath, String(parentPid), String(process.pid)], {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+      detached: true,
+      windowsHide: true,
+    })
+    child.on('error', () => {})
+    child.unref()
+    watchdogProcess = child
+    watchdogPipe = child.stdio?.[3]
+    if (typeof watchdogPipe?.unref === 'function') watchdogPipe.unref()
+  } catch {
+    // Best effort; the parent still kills this child on normal disposal.
+  }
+}
 
 const BOOTSTRAP_SOURCE = String.raw`
 (() => {
@@ -451,4 +480,5 @@ process.on('message', (message) => {
   }
 })
 
+startParentWatchdog()
 sendMessage({ type: 'ready' })

@@ -33,6 +33,7 @@ function makeContext({ web = true, subagents = true } = {}) {
 
 function makeExecHarness(options = {}) {
   const tools = new Map()
+  const listeners = new Map()
   const services = {
     sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
     workingDirectory: { async ensure() { return options.cwd ?? process.cwd() } },
@@ -45,10 +46,19 @@ function makeExecHarness(options = {}) {
     },
     get(name) { return services[name] },
     workingDirectory: { async ensure() { return options.cwd ?? process.cwd() } },
+    on(event, listener) {
+      const set = listeners.get(event) ?? new Set()
+      set.add(listener)
+      listeners.set(event, set)
+      return () => set.delete(listener)
+    },
     ...(options.ctx ?? {}),
   }
   const dispose = registerTools(ctx, { enableExecTool: true, ...(options.config ?? {}) })
-  return { ctx, tools, dispose }
+  const emit = (event, payload) => {
+    for (const listener of listeners.get(event) ?? []) listener(payload)
+  }
+  return { ctx, tools, dispose, emit, listeners }
 }
 
 function makeMultiAgentHarness(options = {}) {
@@ -684,10 +694,11 @@ test('request_user_input passes wait callId, validates options, and maps root/ca
 
 test('view_image validates file type, size and reports Codex errors', async () => {
   const tools = new Map()
-  const { mkdtemp, writeFile, mkdir, rm } = await import('node:fs/promises')
+  const { mkdtemp, writeFile, mkdir, rm, chmod } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
   const dir = await mkdtemp(join(tmpdir(), 'codex-view-image-'))
+  const secret = join(dir, 'secret.png')
   const saved = []
   const ctx = {
     tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
@@ -707,14 +718,42 @@ test('view_image validates file type, size and reports Codex errors', async () =
     await writeFile(join(dir, 'not-image.txt'), 'hello')
     await writeFile(join(dir, 'fake.png'), 'this is not a png')
     await mkdir(join(dir, 'folder'))
+    await writeFile(secret, png)
+    await chmod(secret, 0)
     const result = await view.execute({ path: 'image.bin' }, { agent: { id: 'a' }, signal: undefined })
     assert.equal(result.attachmentId, 'sha256:v')
     assert.equal(saved[0].mediaType, 'image/png')
-    await assert.rejects(() => view.execute({ path: 'missing.png' }, { agent: { id: 'a' } }), /unable to locate image at `missing\.png`/)
-    await assert.rejects(() => view.execute({ path: 'folder' }, { agent: { id: 'a' } }), /image path `folder` is not a file/)
-    await assert.rejects(() => view.execute({ path: 'not-image.txt' }, { agent: { id: 'a' } }), /unable to process image: invalid or unsupported image data/)
-    await assert.rejects(() => view.execute({ path: 'fake.png' }, { agent: { id: 'a' } }), /unable to process image: invalid or unsupported image data/)
+    const missing = join(dir, 'missing.png')
+    const folderPath = join(dir, 'folder')
+    await assert.rejects(
+      () => view.execute({ path: 'missing.png' }, { agent: { id: 'a' } }),
+      { message: `unable to locate image at \`${missing}\`: No such file or directory (os error 2)` },
+    )
+    await assert.rejects(
+      () => view.execute({ path: 'folder' }, { agent: { id: 'a' } }),
+      { message: `image path \`${folderPath}\` is not a file` },
+    )
+    await assert.rejects(
+      () => view.execute({ path: 'not-image.txt' }, { agent: { id: 'a' } }),
+      { message: 'unable to process image: invalid or unsupported image data' },
+    )
+    await assert.rejects(
+      () => view.execute({ path: 'fake.png' }, { agent: { id: 'a' } }),
+      { message: 'unable to process image: invalid or unsupported image data' },
+    )
+    const parentFileChild = join(dir, 'image.bin', 'child.png')
+    await assert.rejects(
+      () => view.execute({ path: 'image.bin/child.png' }, { agent: { id: 'a' } }),
+      { message: `unable to locate image at \`${parentFileChild}\`: Not a directory (os error 20)` },
+    )
+    if (process.getuid?.() !== 0) {
+      await assert.rejects(
+        () => view.execute({ path: 'secret.png' }, { agent: { id: 'a' } }),
+        { message: `unable to read image at \`${secret}\`: Permission denied (os error 13)` },
+      )
+    }
   } finally {
+    await chmod(secret, 0o600).catch(() => {})
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -2177,4 +2216,266 @@ test('Code Mode output preserves one rendered block per text() call', async () =
   assert.match(rendered[0].text, /^Script completed\nWall time [\d.]+ seconds\nOutput:\n$/)
   assert.deepEqual(rendered.slice(1).map((block) => block.text), ['A', 'B', 'C'])
   await dispose()
+})
+
+test('Code Mode cells are keyed by session so equal cell ids do not collide', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const execTool = tools.get('exec')
+  const waitTool = tools.get('wait')
+  const agentA = { id: 'cell-key-a', session: { id: 'cell-key-sess-a' } }
+  const agentB = { id: 'cell-key-b', session: { id: 'cell-key-sess-b' } }
+  try {
+    const firstA = await execTool.execute({
+      input: 'text("A"); yield_control(); await new Promise((resolve) => setTimeout(resolve, 150)); text("A-DONE")',
+    }, { agent: agentA, callId: 'cell-key-exec-a', signal: undefined })
+    const firstB = await execTool.execute({
+      input: 'text("B"); yield_control(); await new Promise((resolve) => setTimeout(resolve, 350)); text("B-DONE")',
+    }, { agent: agentB, callId: 'cell-key-exec-b', signal: undefined })
+    assert.match(firstA, /Script running with cell ID 1/)
+    assert.match(firstB, /Script running with cell ID 1/)
+    assert.match(firstA, /Output:\nA/)
+    assert.match(firstB, /Output:\nB/)
+
+    let completedA = ''
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      completedA = await waitTool.execute({ cell_id: '1', yield_time_ms: 300 }, {
+        agent: agentA,
+        callId: `cell-key-wait-a-${attempt}`,
+        signal: undefined,
+      })
+      if (completedA.startsWith('Script completed')) break
+    }
+    assert.match(completedA, /Script completed/)
+    assert.match(completedA, /A-DONE/)
+    assert.doesNotMatch(completedA, /B-DONE/)
+
+    let completedB = ''
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      completedB = await waitTool.execute({ cell_id: '1', yield_time_ms: 300 }, {
+        agent: agentB,
+        callId: `cell-key-wait-b-${attempt}`,
+        signal: undefined,
+      })
+      if (completedB.startsWith('Script completed')) break
+    }
+    assert.match(completedB, /Script completed/)
+    assert.match(completedB, /B-DONE/)
+    assert.doesNotMatch(completedB, /A-DONE/)
+
+    const secondA = await execTool.execute({
+      input: '// @exec: {"yield_time_ms": 100}\ntext("A2"); yield_control(); await new Promise((resolve) => setTimeout(resolve, 60000))',
+    }, { agent: agentA, callId: 'cell-key-exec-a2', signal: undefined })
+    const secondB = await execTool.execute({
+      input: '// @exec: {"yield_time_ms": 100}\ntext("B2"); yield_control(); await new Promise((resolve) => setTimeout(resolve, 60000))',
+    }, { agent: agentB, callId: 'cell-key-exec-b2', signal: undefined })
+    assert.match(secondA, /Script running with cell ID 2/)
+    assert.match(secondB, /Script running with cell ID 2/)
+
+    const terminatedA = await waitTool.execute({ cell_id: '2', terminate: true }, {
+      agent: agentA,
+      callId: 'cell-key-terminate-a',
+      signal: undefined,
+    })
+    assert.match(terminatedA, /Script terminated/)
+
+    const waitB = await waitTool.execute({ cell_id: '2', yield_time_ms: 100 }, {
+      agent: agentB,
+      callId: 'cell-key-wait-b',
+      signal: undefined,
+    })
+    assert.match(waitB, /Script running with cell ID 2/)
+    const terminatedB = await waitTool.execute({ cell_id: '2', terminate: true }, {
+      agent: agentB,
+      callId: 'cell-key-terminate-b',
+      signal: undefined,
+    })
+    assert.match(terminatedB, /Script terminated/)
+  } finally {
+    await dispose()
+  }
+})
+
+test('dispose and agent disposal terminate in-flight Code Mode cells before they yield', async () => {
+  const { readFileSync } = await import('node:fs')
+  const children = () => {
+    try {
+      const raw = readFileSync(`/proc/${process.pid}/task/${process.pid}/children`, 'utf8').trim()
+      return raw ? raw.split(/\s+/).map(Number) : []
+    } catch {
+      return []
+    }
+  }
+  const waitForChildren = async (predicate, timeoutMs = 3000) => {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const pids = children()
+      if (predicate(pids)) return pids
+      if (Date.now() >= deadline) return pids
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  }
+  const script = '// @exec: {"yield_time_ms": 1500}\nawait new Promise((resolve) => setTimeout(resolve, 60000)); text("DONE")'
+
+  const first = makeExecHarness()
+  const firstAgent = { id: 'inflight-dispose-a', session: { id: 'inflight-dispose-sess-a' } }
+  try {
+    const started = first.tools.get('exec').execute({ input: script }, {
+      agent: firstAgent,
+      callId: 'inflight-dispose',
+      signal: undefined,
+    })
+    const spawned = await waitForChildren((pids) => pids.length > 0)
+    assert.ok(spawned.length > 0, 'expected an in-flight Code Mode child process')
+    await first.dispose()
+    await assert.rejects(
+      () => started,
+      (error) => error?.name === 'AbortError' && /disposed before yielding/.test(error.message),
+    )
+    const remaining = await waitForChildren((pids) => pids.length === 0)
+    assert.deepEqual(remaining, [])
+    await assert.rejects(
+      () => first.tools.get('wait').execute({ cell_id: '1' }, { agent: firstAgent, callId: 'w', signal: undefined }),
+      /unknown exec cell/,
+    )
+  } finally {
+    await first.dispose().catch(() => {})
+    for (const pid of children()) {
+      try { process.kill(pid, 'SIGKILL') } catch { /* ignore */ }
+    }
+  }
+
+  const second = makeExecHarness()
+  const secondAgent = { id: 'inflight-agent-dispose-a', session: { id: 'inflight-agent-dispose-sess-a' } }
+  try {
+    const started = second.tools.get('exec').execute({ input: script }, {
+      agent: secondAgent,
+      callId: 'inflight-agent-dispose',
+      signal: undefined,
+    })
+    const spawned = await waitForChildren((pids) => pids.length > 0)
+    assert.ok(spawned.length > 0, 'expected an in-flight Code Mode child process')
+    second.emit('agent/disposed', { agent: secondAgent })
+    await assert.rejects(
+      () => started,
+      (error) => error?.name === 'AbortError' && /disposed before yielding/.test(error.message),
+    )
+    const remaining = await waitForChildren((pids) => pids.length === 0)
+    assert.deepEqual(remaining, [])
+  } finally {
+    await second.dispose().catch(() => {})
+    for (const pid of children()) {
+      try { process.kill(pid, 'SIGKILL') } catch { /* ignore */ }
+    }
+  }
+})
+
+test('wait responds to calling signal abort with AbortError and keeps the cell alive', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const agent = { id: 'wait-abort-agent', session: { id: 'wait-abort-sess' } }
+  try {
+    const yielded = await tools.get('exec').execute({
+      input: '// @exec: {"yield_time_ms": 50}\nawait new Promise((resolve) => setTimeout(resolve, 60000)); text("DONE")',
+    }, { agent, callId: 'wait-abort-exec', signal: undefined })
+    const cellId = /Script running with cell ID (\S+)/.exec(yielded)?.[1]
+    assert.ok(cellId)
+    const controller = new AbortController()
+    const started = Date.now()
+    const waiting = tools.get('wait').execute({ cell_id: cellId, yield_time_ms: 2000 }, {
+      agent,
+      callId: 'wait-abort-call',
+      signal: controller.signal,
+    })
+    setTimeout(() => controller.abort(new Error('abort-wait-test')), 50)
+    await assert.rejects(
+      () => waiting,
+      (error) => {
+        assert.equal(error?.name, 'AbortError')
+        assert.match(error.message, /abort-wait-test/)
+        return true
+      },
+    )
+    assert.ok(Date.now() - started < 1000, 'wait must wake as soon as the signal aborts')
+    const terminated = await tools.get('wait').execute({ cell_id: cellId, terminate: true }, {
+      agent,
+      callId: 'wait-abort-terminate',
+      signal: undefined,
+    })
+    assert.match(terminated, /Script terminated/)
+  } finally {
+    await dispose()
+  }
+})
+
+test('Code Mode watchdog cleans up an orphaned synchronous loop when its parent dies', async () => {
+  const { spawn } = await import('node:child_process')
+  const { readFileSync } = await import('node:fs')
+  const toolsUrl = new URL('../src/tools.js', import.meta.url).href
+  const driverSource = `
+import { readFileSync } from 'node:fs'
+const { registerTools } = await import(${JSON.stringify(toolsUrl)})
+const tools = new Map()
+const ctx = {
+  tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+  get(name) { if (name === 'sandboxPolicy') return { resolve: () => ({ mode: 'danger-full-access' }) }; return undefined },
+  workingDirectory: { async ensure() { return process.cwd() } },
+}
+registerTools(ctx, { enableExecTool: true })
+const out = await tools.get('exec').execute(
+  { input: '// @exec: {"yield_time_ms": 100}\\nwhile (true) {}' },
+  { agent: { id: 'orphan-agent', session: { id: 'orphan-session' } }, callId: 'orphan-call', signal: undefined },
+)
+const children = readFileSync(\`/proc/\${process.pid}/task/\${process.pid}/children\`, 'utf8').trim().split(/\\s+/).filter(Boolean)
+console.log(JSON.stringify({ firstLine: out.split('\\n')[0], children }))
+setInterval(() => {}, 1000)
+`
+  const driver = spawn(process.execPath, ['--input-type=module', '-e', driverSource], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env },
+  })
+  let stdout = ''
+  let stderr = ''
+  driver.stdout.setEncoding('utf8')
+  driver.stderr.setEncoding('utf8')
+  driver.stdout.on('data', (chunk) => { stdout += chunk })
+  driver.stderr.on('data', (chunk) => { stderr += chunk })
+  let childPid
+  try {
+    const deadline = Date.now() + 15000
+    let parsed
+    while (Date.now() < deadline) {
+      const line = stdout.split('\n').find((entry) => entry.startsWith('{'))
+      if (line !== undefined) {
+        try { parsed = JSON.parse(line); break } catch { /* wait for full line */ }
+      }
+      if (driver.exitCode !== null) break
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.ok(parsed, `orphan driver produced no report: ${stdout}\n${stderr}`)
+    assert.match(parsed.firstLine, /Script running with cell ID/)
+    assert.equal(parsed.children.length, 1, `expected only the cell child as a direct child, got ${JSON.stringify(parsed.children)}`)
+    childPid = Number(parsed.children[0])
+    assert.ok(Number.isInteger(childPid) && childPid > 0)
+    driver.kill('SIGKILL')
+    await new Promise((resolve) => driver.once('close', resolve))
+    let alive = true
+    const killDeadline = Date.now() + 4000
+    while (Date.now() < killDeadline) {
+      try {
+        process.kill(childPid, 0)
+        alive = true
+      } catch (error) {
+        if (error?.code === 'ESRCH') {
+          alive = false
+          break
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    assert.equal(alive, false, 'code-mode child survived its parent being SIGKILLed')
+  } finally {
+    try { driver.kill('SIGKILL') } catch { /* ignore */ }
+    if (childPid !== undefined) {
+      try { process.kill(childPid, 'SIGKILL') } catch { /* ignore */ }
+    }
+  }
 })
