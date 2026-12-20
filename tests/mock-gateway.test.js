@@ -548,6 +548,41 @@ test('when predicates match title model hasTools and when:null preserves sequent
   }
 })
 
+test('mock gateway resolves toolOutputRegex captures into fixture templates', async () => {
+  const gateway = await startMockGateway({
+    fixture: {
+      responses: [
+        {
+          when: { toolOutputRegex: 'Process running with session ID (\\d+)' },
+          output: [{
+            id: 'fc_dynamic',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_dynamic',
+            name: 'write_stdin',
+            arguments: '{"session_id":{{match.1}},"chars":"hello\\n","yield_time_ms":500}',
+          }],
+        },
+      ],
+    },
+  })
+  try {
+    const response = await postJson(gateway, {
+      model: 'gpt-5.5',
+      stream: false,
+      input: [
+        { type: 'function_call', call_id: 'call_exec', name: 'exec_command', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_exec', output: 'Chunk ID: abcdef\nWall time: 0.3000 seconds\nProcess running with session ID 12345\nOriginal token count: 0\nOutput:\n' },
+      ],
+    })
+    assert.equal(response.status, 200)
+    const json = await response.json()
+    assert.equal(json.output[0].arguments, '{"session_id":12345,"chars":"hello\\n","yield_time_ms":500}')
+  } finally {
+    await gateway.close()
+  }
+})
+
 test('mock gateway validates fixture structure predicates and option types', async () => {
   const invalidFixtures = [
     null,

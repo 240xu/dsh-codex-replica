@@ -3,6 +3,35 @@
 // from the parent process are never inherited by tool or hook children.
 
 const SENSITIVE = /KEY|PASSWORD|SECRET|TOKEN/i
+// Codex replica pinned version injected as CODEX_VERSION.
+const CODEX_VERSION = '0.179.0'
+
+// Codex's unified_exec UNIFIED_EXEC_ENV defaults (v0.179.0). These are
+// inserted after the inherited environment so host values never leak through.
+export const UNIFIED_EXEC_ENV = Object.freeze({
+  NO_COLOR: '1',
+  TERM: 'dumb',
+  LANG: 'C.UTF-8',
+  LC_CTYPE: 'C.UTF-8',
+  LC_ALL: 'C.UTF-8',
+  COLORTERM: '',
+  PAGER: 'cat',
+  GIT_PAGER: 'cat',
+  GH_PAGER: 'cat',
+  CODEX_CI: '1',
+})
+
+// Runtime-owned unified exec variables must be recomputed per invocation or
+// removed when absent, never inherited from a parent Codex/DSH process.
+const RUNTIME_OWNED_KEYS = Object.freeze([
+  'CODEX_THREAD_ID',
+  'CODEX_SESSION_ID',
+  'CODEX_TOOL_CALL_ID',
+  'CODEX_VERSION',
+  'CODEX_PERMISSION_PROFILE',
+  'CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS',
+  'CODEX_SANDBOX_NETWORK_DISABLED',
+])
 
 export function scrubbedChildEnv(extra = {}) {
   const env = {}
@@ -10,5 +39,51 @@ export function scrubbedChildEnv(extra = {}) {
     if (SENSITIVE.test(key) || key.toUpperCase().startsWith('DSH_')) continue
     env[key] = value
   }
+  return env
+}
+
+/**
+ * Build the child environment for unified exec commands, mirroring Codex
+ * v0.179.0's exec_env + UNIFIED_EXEC_ENV behavior while retaining DSH's
+ * credential scrubbing.
+ *
+ * DSH has no separate thread id; callers map CODEX_THREAD_ID to the session
+ * id unless an explicit threadId is supplied. A named active permission
+ * profile may be supplied via `permissionProfile` (string or `{ id }`), but
+ * the managed sandbox presets used here have no official named profile, so
+ * the variable is unset by default.
+ */
+export function unifiedExecChildEnv({
+  sessionId,
+  threadId = sessionId,
+  toolCallId,
+  permissionProfile,
+  networkDisabled = false,
+  extra = {},
+} = {}) {
+  const env = scrubbedChildEnv(extra)
+  for (const key of RUNTIME_OWNED_KEYS) delete env[key]
+  Object.assign(env, UNIFIED_EXEC_ENV)
+
+  if (sessionId !== undefined && sessionId !== null && String(sessionId).length > 0) {
+    env.CODEX_SESSION_ID = String(sessionId)
+  }
+  if (threadId !== undefined && threadId !== null && String(threadId).length > 0) {
+    env.CODEX_THREAD_ID = String(threadId)
+  }
+  if (toolCallId !== undefined && toolCallId !== null) {
+    const id = String(toolCallId)
+    if (id.length > 0 && !id.includes('\0')) env.CODEX_TOOL_CALL_ID = id
+  }
+  env.CODEX_VERSION = CODEX_VERSION
+  env.CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS = '1'
+
+  const profileId = typeof permissionProfile === 'string'
+    ? permissionProfile
+    : permissionProfile?.id
+  if (typeof profileId === 'string' && profileId.length > 0) {
+    env.CODEX_PERMISSION_PROFILE = profileId
+  }
+  if (networkDisabled === true) env.CODEX_SANDBOX_NETWORK_DISABLED = '1'
   return env
 }

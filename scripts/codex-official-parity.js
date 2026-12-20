@@ -93,6 +93,16 @@ function buildBaseEnv({ home, codexHome, dshHome, modal }) {
   env.DSH_HOME = dshHome
   env.TZ = 'Asia/Shanghai'
   env.SHELL = '/bin/bash'
+  // Pin unified-exec env defaults that are otherwise restored from the host
+  // environment by official Codex's v1 shell snapshot (for example a valid
+  // LANG=en_US.UTF-8 overrides UNIFIED_EXEC_ENV's LANG=C.UTF-8, while DSH has
+  // no shell snapshot). Keeping both sides pinned removes host locale variance.
+  env.LANG = 'C.UTF-8'
+  env.LC_ALL = 'C.UTF-8'
+  env.LC_CTYPE = 'C.UTF-8'
+  env.TERM = 'dumb'
+  env.NO_COLOR = '1'
+  env.COLORTERM = ''
   env.NO_PROXY = '127.0.0.1,localhost,::1'
   env.no_proxy = env.NO_PROXY
   env.MOCK_API_KEY = 'mock-key'
@@ -879,6 +889,147 @@ function rliteMultiAgentScenario() {
   }
 }
 
+function ttyScenario() {
+  const writeStdin = (step, extra) => ({
+    when: { toolOutputRegex: 'Process running with session ID (\\d+)' },
+    output: [{
+      id: `fc_tty_${step}`,
+      type: 'function_call',
+      status: 'completed',
+      call_id: `call_tty_${step}`,
+      name: 'write_stdin',
+      arguments: `{"session_id":{{match.1}},${extra}}`,
+    }],
+  })
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Run tty test.',
+    fixture: {
+      maxRequests: 16,
+      responses: [
+        {
+          output: [{
+            id: 'fc_tty_1',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_tty_1',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: 'read x; echo GOT:$x', tty: true, yield_time_ms: 300 }),
+          }],
+        },
+        writeStdin(2, '"chars":"hello\\n","yield_time_ms":500'),
+        {
+          output: [{
+            id: 'fc_tty_3',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_tty_3',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: 'cat', tty: false, yield_time_ms: 300 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_tty_4',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_tty_4',
+            name: 'write_stdin',
+            arguments: JSON.stringify({ session_id: 0, chars: 'abc\n', yield_time_ms: 300 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_tty_5',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_tty_5',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: 'sleep 30', tty: true, yield_time_ms: 300 }),
+          }],
+        },
+        writeStdin(6, '"chars":"","yield_time_ms":500'),
+        writeStdin(7, '"chars":"\\u0003","yield_time_ms":500'),
+        {
+          output: [{
+            id: 'fc_tty_8',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_tty_8',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: "printf 'A'; sleep 1.5; printf 'B'", tty: true, yield_time_ms: 300 }),
+          }],
+        },
+        writeStdin(9, '"chars":"","yield_time_ms":500'),
+        okResponse('TTY-DONE'),
+      ],
+    },
+  }
+}
+
+function ttyEnvScenario() {
+  const probe = "printf 'TERM=%s|LANG=%s|LC_ALL=%s|LC_CTYPE=%s|COLORTERM=%s|NO_COLOR=%s|PAGER=%s|GIT_PAGER=%s|GH_PAGER=%s|CODEX_CI=%s|CODEX_THREAD_ID=%s|CODEX_SESSION_ID=%s|CODEX_TOOL_CALL_ID=%s|CODEX_VERSION=%s|CODEX_PERMISSION_PROFILE=%s|CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS=%s|CODEX_SANDBOX_NETWORK_DISABLED=%s' \"$TERM\" \"$LANG\" \"$LC_ALL\" \"$LC_CTYPE\" \"$COLORTERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$GH_PAGER\" \"$CODEX_CI\" \"$CODEX_THREAD_ID\" \"$CODEX_SESSION_ID\" \"$CODEX_TOOL_CALL_ID\" \"$CODEX_VERSION\" \"$CODEX_PERMISSION_PROFILE\" \"$CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS\" \"$CODEX_SANDBOX_NETWORK_DISABLED\""
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Probe the unified exec environment.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'fc_env',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_env',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: probe, tty: true, yield_time_ms: 300 }),
+          }],
+        },
+        okResponse('ENV-OK'),
+      ],
+    },
+  }
+}
+
+function ttyParallelScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Start two PTY sessions in parallel and report.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [
+            {
+              id: 'fc_par_a',
+              type: 'function_call',
+              status: 'completed',
+              call_id: 'call_par_a',
+              name: 'exec_command',
+              arguments: JSON.stringify({ cmd: "printf 'A'; sleep 0.5", tty: true, yield_time_ms: 300 }),
+            },
+            {
+              id: 'fc_par_b',
+              type: 'function_call',
+              status: 'completed',
+              call_id: 'call_par_b',
+              name: 'exec_command',
+              arguments: JSON.stringify({ cmd: "printf 'B'; sleep 0.5", tty: true, yield_time_ms: 300 }),
+            },
+          ],
+        },
+        okResponse('PAR-DONE'),
+      ],
+    },
+  }
+}
+
 function baselineScenario(model) {
   return {
     model,
@@ -1064,6 +1215,8 @@ function normalizeMultiAgentOutput(output, state) {
 function canonicalize(body, options = {}, state = undefined) {
   if (state === undefined || !(state.placeholders instanceof Map)) state = { placeholders: new Map() }
   const placeholders = state.placeholders
+  if (!(state.sessions instanceof Map)) state.sessions = new Map()
+  const sessionMap = state.sessions
   const clone = JSON.parse(JSON.stringify(body))
   // IDs are opaque, but their references must correlate across requests in a
   // run (multi-agent parent/child/tool-result traffic shares thread ids).
@@ -1086,13 +1239,54 @@ function canonicalize(body, options = {}, state = undefined) {
     /^(msg|at|fc|fco|ctc|ctco|tsc|tso|amsg)_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
     (match, prefix) => `${prefix}_<id>`,
   )
-  const normalizeRuntimeText = (value) => value
-    .replace(/Chunk ID: [0-9a-f]+/g, 'Chunk ID: <chunk>')
-    .replace(/Wall time: [0-9.]+ seconds/g, 'Wall time: <seconds> seconds')
-    .replace(/Wall time [0-9.]+ seconds/g, 'Wall time <seconds> seconds')
-    .replace(/Process running with session ID \d+/g, 'Process running with session ID <session>')
-    .replace(/<command_sessions>([\s\S]*?)<\/command_sessions>/g, (_match, body) =>
-      `<command_sessions>${body.replace(/\b\d+\b/g, '<session>')}</command_sessions>`)
+  const registerSessions = (texts) => {
+    for (const text of texts) {
+      if (typeof text !== 'string') continue
+      for (const match of text.matchAll(/Process running with session ID (\d+)/g)) {
+        const id = Number(match[1])
+        if (!sessionMap.has(id)) sessionMap.set(id, `<session:${sessionMap.size + 1}>`)
+      }
+    }
+  }
+  const sessionToken = (digits) => {
+    const id = Number(digits)
+    return sessionMap.has(id) ? sessionMap.get(id) : digits
+  }
+  const normalizeRuntimeText = (value) => {
+    const normalized = value
+      .replace(/Chunk ID: [0-9a-f]+/g, 'Chunk ID: <chunk>')
+      .replace(/Wall time: [0-9.]+ seconds/g, 'Wall time: <seconds> seconds')
+      .replace(/Wall time [0-9.]+ seconds/g, 'Wall time <seconds> seconds')
+      .replace(/CODEX_THREAD_ID=([^\s|"\\]+)/g, (_match, id) => `CODEX_THREAD_ID=${placeholders.get(id) ?? id}`)
+      .replace(/CODEX_SESSION_ID=([^\s|"\\]+)/g, (_match, id) => `CODEX_SESSION_ID=${placeholders.get(id) ?? id}`)
+      .replace(/Process running with session ID (\d+)/g, (_match, id) => `Process running with session ID ${sessionToken(id)}`)
+      .replace(/<command_sessions>([\s\S]*?)<\/command_sessions>/g, (_match, body) => {
+        const normalized = body.replace(/\b\d+\b/g, (digits) => sessionToken(digits))
+        // Numeric session ordering is nondeterministic across runs because the
+        // official IDs are random. Verify numeric ascending order in
+        // assertRuntimeFormats and compare the sets in canonical creation order.
+        const sortedSegments = normalized.split(' | ').map((segment) => {
+          for (const prefix of ['running ', 'exited; poll to collect ']) {
+            if (!segment.startsWith(prefix)) continue
+            const tokens = segment.slice(prefix.length).split(' ').filter(Boolean)
+            tokens.sort()
+            return `${prefix}${tokens.join(' ')}`
+          }
+          return segment
+        })
+        return `<command_sessions>${sortedSegments.join(' | ')}</command_sessions>`
+      })
+      .replace(/write_stdin failed: Unknown process id (\d+)/g, (match, id) => (
+        sessionMap.has(Number(id)) ? `write_stdin failed: Unknown process id ${sessionToken(id)}` : match
+      ))
+    // Official session/thread ids are 36-char UUIDs while DSH uses its own
+    // session-id shape, so a probe that prints them can legitimately report a
+    // different raw token count. Only relax the count when those ids appear.
+    if (/CODEX_(?:THREAD|SESSION)_ID=/.test(value)) {
+      return normalized.replace(/Original token count: \d+/g, 'Original token count: <tokens>')
+    }
+    return normalized
+  }
   const normalizeContent = (content) => {
     if (!Array.isArray(content)) return
     for (const part of content) {
@@ -1100,6 +1294,20 @@ function canonicalize(body, options = {}, state = undefined) {
     }
   }
   if (Array.isArray(clone.input)) {
+    registerSessions(clone.input.flatMap((item) => {
+      if (item && typeof item.output === 'string') return [item.output]
+      if (item && Array.isArray(item.output)) {
+        return item.output
+          .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+          .filter((text) => text.length > 0)
+      }
+      if (item && Array.isArray(item.content)) {
+        return item.content
+          .map((part) => (part && typeof part.text === 'string' ? part.text : ''))
+          .filter((text) => text.length > 0)
+      }
+      return []
+    }))
     const callNames = new Map()
     for (const item of clone.input) {
       if (item && typeof item.id === 'string') item.id = normalizeGeneratedId(item.id)
@@ -1127,6 +1335,18 @@ function canonicalize(body, options = {}, state = undefined) {
         }
       }
       if (item && item.content !== undefined) normalizeContent(item.content)
+      if (item && typeof item.arguments === 'string') {
+        try {
+          const parsed = JSON.parse(item.arguments)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            && typeof parsed.session_id === 'number' && sessionMap.has(parsed.session_id)) {
+            parsed.session_id = sessionMap.get(parsed.session_id)
+            item.arguments = JSON.stringify(parsed)
+          }
+        } catch {
+          // Leave malformed or non-JSON arguments for the diff.
+        }
+      }
       if (item && item.role === 'user' && Array.isArray(item.content)) {
         for (const part of item.content) {
           if (part && typeof part.text === 'string' && part.text.includes('<subagent_notification>')) {
@@ -1303,6 +1523,84 @@ function normalizeMetadataRawToken(token, normalizeColdResume) {
     )
   }
   return normalized
+}
+
+function assertRuntimeFormats(bodies, label) {
+  for (let requestIndex = 0; requestIndex < bodies.length; requestIndex += 1) {
+    const body = bodies[requestIndex]
+    const runningIds = []
+    const input = Array.isArray(body?.input) ? body.input : []
+    for (const item of input) {
+      const texts = []
+      if (item && typeof item.output === 'string') texts.push(item.output)
+      if (item && Array.isArray(item.output)) {
+        for (const part of item.output) {
+          if (part && typeof part.text === 'string') texts.push(part.text)
+        }
+      }
+      if (item && Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part && typeof part.text === 'string') texts.push(part.text)
+        }
+      }
+      for (const text of texts) {
+        for (const match of text.matchAll(/Chunk ID: ([^\n]+)/g)) {
+          if (!/^[0-9a-f]{6}$/.test(match[1])) {
+            fail(`${label} request ${requestIndex + 1}: bad Chunk ID format ${JSON.stringify(match[1])}`)
+          }
+        }
+        if (text.includes('Chunk ID: ')) {
+          for (const match of text.matchAll(/Wall time: ([0-9.]+) seconds/g)) {
+            if (!/^\d+\.\d{4}$/.test(match[1])) {
+              fail(`${label} request ${requestIndex + 1}: bad exec Wall time format ${JSON.stringify(match[1])}`)
+            }
+          }
+        }
+        for (const match of text.matchAll(/Original token count: (\d+)/g)) {
+          if (!/^\d+$/.test(match[1])) {
+            fail(`${label} request ${requestIndex + 1}: bad token count ${JSON.stringify(match[1])}`)
+          }
+        }
+        for (const match of text.matchAll(/Process running with session ID (\d+)/g)) {
+          const id = Number(match[1])
+          if (!Number.isInteger(id) || id < 1000 || id > 99999 || String(id) !== match[1]) {
+            fail(`${label} request ${requestIndex + 1}: bad session ID format ${JSON.stringify(match[1])}`)
+          }
+          runningIds.push(id)
+        }
+        for (const match of text.matchAll(/<command_sessions>([\s\S]*?)<\/command_sessions>/g)) {
+          for (const segment of match[1].split(' | ')) {
+            const prefix = segment.startsWith('running ')
+              ? 'running '
+              : segment.startsWith('exited; poll to collect ')
+                ? 'exited; poll to collect '
+                : undefined
+            if (prefix === undefined) continue
+            const ids = (segment.slice(prefix.length).match(/\b\d+\b/g) ?? []).map(Number)
+            for (let i = 1; i < ids.length; i += 1) {
+              if (ids[i] <= ids[i - 1]) {
+                fail(`${label} request ${requestIndex + 1}: command_sessions not sorted numerically: ${match[0]}`)
+              }
+            }
+          }
+        }
+      }
+      if (item?.type === 'function_call' && item.name === 'write_stdin') {
+        let parsed
+        try {
+          parsed = JSON.parse(item.arguments)
+        } catch {
+          fail(`${label} request ${requestIndex + 1}: non-JSON write_stdin arguments ${JSON.stringify(item.arguments)}`)
+        }
+        if (typeof parsed.session_id !== 'number' || !Number.isInteger(parsed.session_id)) {
+          fail(`${label} request ${requestIndex + 1}: write_stdin session_id is not an integer: ${JSON.stringify(parsed.session_id)}`)
+        }
+        if (parsed.session_id !== 0 && !runningIds.includes(parsed.session_id)) {
+          fail(`${label} request ${requestIndex + 1}: write_stdin targets ${parsed.session_id} without a prior running output (${runningIds.join(',')})`)
+        }
+      }
+    }
+  }
 }
 
 async function runOfficialManualCompaction({ officialBin, workspace, env, providerConfig, model, prompt, followup, timeoutMs, onSpawn }) {
@@ -1632,6 +1930,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     if (officialBodies.length !== dshBodies.length) {
       fail(`parity request count mismatch for ${displayName}: official=${officialBodies.length}, dsh=${dshBodies.length}`)
     }
+    assertRuntimeFormats(officialBodies, 'official')
+    assertRuntimeFormats(dshBodies, 'dsh')
     let totalDiffs = 0
     const officialState = { placeholders: new Map() }
     const dshState = { placeholders: new Map() }
@@ -1799,6 +2099,12 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMultiAgentScenario()]
   : args.scenario === 'multiagent'
     ? [classicMultiAgentScenario(), classicMultiAgentLifecycleScenario(), rliteMultiAgentScenario()]
+  : args.scenario === 'tty'
+    ? [ttyScenario()]
+  : args.scenario === 'tty-env'
+    ? [ttyEnvScenario()]
+  : args.scenario === 'tty-parallel'
+    ? [ttyParallelScenario()]
   : args.scenario === 'classic-tools'
     ? [classicToolScenario()]
     : args.scenario === 'rlite-tools'

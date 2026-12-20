@@ -51,7 +51,7 @@ import { pathToFileURL } from 'node:url'
 
 const TITLE_MARKER = 'Create a concise title for an AI coding-assistant session'
 
-const WHEN_KEYS = new Set(['title', 'model', 'hasTools', 'contains', 'notContains'])
+const WHEN_KEYS = new Set(['title', 'model', 'hasTools', 'contains', 'notContains', 'toolOutputRegex'])
 const FIXTURE_KEYS = new Set(['maxRequests', 'responses', 'done'])
 const ENTRY_KEYS = new Set(['when', 'output', 'sse', 'status', 'error', 'done', 'usage'])
 const SENSITIVE_HEADERS = new Set([
@@ -90,6 +90,20 @@ function validateNeedles(value, path) {
   throw new Error(`invalid fixture: ${path} must be a string or an array of strings`)
 }
 
+function validateRegexNeedles(value, path) {
+  if (typeof value === 'string') {
+    try { new RegExp(value, 'g') } catch (error) {
+      throw new Error(`invalid fixture: ${path} is not a valid regular expression: ${error.message}`)
+    }
+    return
+  }
+  if (Array.isArray(value) && value.every((needle) => typeof needle === 'string')) {
+    value.forEach((source, index) => validateRegexNeedles(source, `${path}[${index}]`))
+    return
+  }
+  throw new Error(`invalid fixture: ${path} must be a string or an array of strings`)
+}
+
 function validateWhen(when, path) {
   if (when === undefined || when === null) return
   if (!isPlainObject(when)) throw new Error(`invalid fixture: ${path}.when must be an object or null`)
@@ -107,6 +121,7 @@ function validateWhen(when, path) {
   }
   if (Object.hasOwn(when, 'contains')) validateNeedles(when.contains, `${path}.when.contains`)
   if (Object.hasOwn(when, 'notContains')) validateNeedles(when.notContains, `${path}.when.notContains`)
+  if (Object.hasOwn(when, 'toolOutputRegex')) validateRegexNeedles(when.toolOutputRegex, `${path}.when.toolOutputRegex`)
 }
 
 function validateOutputItem(item, path) {
@@ -229,17 +244,54 @@ function matchesNeedles(body, needles, requireMatch) {
   return true
 }
 
+function latestToolOutputText(body) {
+  const input = Array.isArray(body?.input) ? body.input : []
+  for (let index = input.length - 1; index >= 0; index -= 1) {
+    const item = input[index]
+    if (item?.type !== 'function_call_output' && item?.type !== 'custom_tool_call_output') continue
+    if (typeof item.output === 'string') return item.output
+    if (Array.isArray(item.output)) {
+      return item.output
+        .map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : ''))
+        .join('')
+    }
+    return ''
+  }
+  return undefined
+}
+
+function matchesToolOutputRegex(body, needles) {
+  const text = latestToolOutputText(body)
+  if (text === undefined) return { matched: false }
+  const list = Array.isArray(needles) ? needles : [needles]
+  let captures
+  for (const source of list) {
+    const regex = new RegExp(source, 'g')
+    let lastMatch
+    for (const match of text.matchAll(regex)) lastMatch = match
+    if (lastMatch === undefined) return { matched: false }
+    captures = lastMatch
+  }
+  return { matched: true, captures }
+}
+
 function matchesWhen(when, body) {
-  if (!isPlainObject(when)) return false
-  if (when.title !== undefined && isTitleRequestBody(body) !== when.title) return false
-  if (when.model !== undefined && body?.model !== when.model) return false
+  if (!isPlainObject(when)) return { matched: false }
+  if (when.title !== undefined && isTitleRequestBody(body) !== when.title) return { matched: false }
+  if (when.model !== undefined && body?.model !== when.model) return { matched: false }
   if (when.hasTools !== undefined) {
     const hasTools = Array.isArray(body?.tools) && body.tools.length > 0
-    if (hasTools !== when.hasTools) return false
+    if (hasTools !== when.hasTools) return { matched: false }
   }
-  if (when.contains !== undefined && !matchesNeedles(body, when.contains, true)) return false
-  if (when.notContains !== undefined && !matchesNeedles(body, when.notContains, false)) return false
-  return true
+  if (when.contains !== undefined && !matchesNeedles(body, when.contains, true)) return { matched: false }
+  if (when.notContains !== undefined && !matchesNeedles(body, when.notContains, false)) return { matched: false }
+  let captures
+  if (when.toolOutputRegex !== undefined) {
+    const result = matchesToolOutputRegex(body, when.toolOutputRegex)
+    if (!result.matched) return { matched: false }
+    captures = result.captures
+  }
+  return { matched: true, captures }
 }
 
 function defaultUsage() {
@@ -305,18 +357,27 @@ function fixtureCallOutputValue(body, callId, path) {
   return JSON.stringify(value)
 }
 
-function resolveFixtureValue(value, body) {
+function resolveFixtureValue(value, body, captures) {
   if (typeof value === 'string') {
     return value.replace(/\{\{([^{}]+)\}\}/g, (_match, expression) => {
-      const match = /^call_output:([^:]+):(.+)$/.exec(expression.trim())
+      const trimmed = expression.trim()
+      const matchCapture = /^match\.(\d+)$/.exec(trimmed)
+      if (matchCapture !== null) {
+        const index = Number(matchCapture[1])
+        if (!Array.isArray(captures) || index < 0 || index >= captures.length || captures[index] === undefined) {
+          throw new Error(`fixture placeholder {{${expression}}} references missing capture group`)
+        }
+        return captures[index]
+      }
+      const match = /^call_output:([^:]+):(.+)$/.exec(trimmed)
       if (match === null) throw new Error(`invalid fixture placeholder {{${expression}}}`)
       return fixtureCallOutputValue(body, match[1], match[2])
     })
   }
-  if (Array.isArray(value)) return value.map((item) => resolveFixtureValue(item, body))
+  if (Array.isArray(value)) return value.map((item) => resolveFixtureValue(item, body, captures))
   if (isPlainObject(value)) {
     const resolved = {}
-    for (const [key, entry] of Object.entries(value)) resolved[key] = resolveFixtureValue(entry, body)
+    for (const [key, entry] of Object.entries(value)) resolved[key] = resolveFixtureValue(entry, body, captures)
     return resolved
   }
   return value
@@ -591,9 +652,12 @@ export async function startMockGateway(options = {}) {
     for (let index = 0; index < entries.length; index++) {
       if (state.consumed.has(index)) continue
       const when = entries[index]?.when
-      if (when !== undefined && when !== null && matchesWhen(when, body)) {
-        state.consumed.add(index)
-        return entries[index]
+      if (when !== undefined && when !== null) {
+        const result = matchesWhen(when, body)
+        if (result.matched) {
+          state.consumed.add(index)
+          return { entry: entries[index], captures: result.captures }
+        }
       }
     }
     while (state.sequentialCursor < entries.length) {
@@ -602,7 +666,7 @@ export async function startMockGateway(options = {}) {
       const when = entries[index]?.when
       if (when === undefined || when === null) {
         state.consumed.add(index)
-        return entries[index]
+        return { entry: entries[index], captures: undefined }
       }
     }
     return undefined
@@ -647,7 +711,17 @@ export async function startMockGateway(options = {}) {
     state.requestCount += 1
     state.acceptedRequests += 1
     writeCapture(captureFile, record, detailed)
-    const entry = nextEntry(body)
+    const selected = nextEntry(body)
+    const rawEntry = selected?.entry
+    const captures = selected?.captures
+    const entry = rawEntry === undefined
+      ? undefined
+      : {
+          ...rawEntry,
+          ...(Object.hasOwn(rawEntry, 'output')
+            ? { output: resolveFixtureValue(rawEntry.output, body, captures) }
+            : {}),
+        }
     const model = typeof body?.model === 'string' && body.model.length > 0 ? body.model : 'gpt-5.5'
     const id = `resp_mock_${state.requestCount}`
     if (fixture !== undefined && entry === undefined) {
@@ -685,7 +759,7 @@ export async function startMockGateway(options = {}) {
     }
     const output = entry?.output === undefined
       ? defaultOutput('OK')
-      : resolveFixtureValue(entry.output, body)
+      : entry.output
     if (body.stream !== true) {
       respondJson(res, 200, responseObject(model, output, id, entry?.usage === undefined ? {} : { usage: entry.usage }))
       return

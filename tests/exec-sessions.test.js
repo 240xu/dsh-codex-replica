@@ -34,6 +34,155 @@ test('exec_command child processes do not inherit credentials or DSH_ variables'
   }
 })
 
+test('exec_command injects Codex unified exec env and per-call metadata', async () => {
+  const previous = {
+    TERM: process.env.TERM,
+    LANG: process.env.LANG,
+    NO_COLOR: process.env.NO_COLOR,
+    CODEX_THREAD_ID: process.env.CODEX_THREAD_ID,
+    CODEX_SESSION_ID: process.env.CODEX_SESSION_ID,
+    CODEX_TOOL_CALL_ID: process.env.CODEX_TOOL_CALL_ID,
+    CODEX_PERMISSION_PROFILE: process.env.CODEX_PERMISSION_PROFILE,
+    CODEX_SANDBOX_NETWORK_DISABLED: process.env.CODEX_SANDBOX_NETWORK_DISABLED,
+  }
+  Object.assign(process.env, {
+    TERM: 'xterm-256color',
+    LANG: 'en_US.UTF-8',
+    NO_COLOR: '0',
+    CODEX_THREAD_ID: 'stale-thread',
+    CODEX_SESSION_ID: 'stale-session',
+    CODEX_TOOL_CALL_ID: 'stale-call',
+    CODEX_PERMISSION_PROFILE: 'stale-profile',
+    CODEX_SANDBOX_NETWORK_DISABLED: '1',
+  })
+  const manager = new ExecSessionManager()
+  try {
+    const script = 'node -e "console.log(JSON.stringify({term:process.env.TERM,lang:process.env.LANG,lcAll:process.env.LC_ALL,lcCtype:process.env.LC_CTYPE,colorterm:process.env.COLORTERM,noColor:process.env.NO_COLOR,pager:process.env.PAGER,gitPager:process.env.GIT_PAGER,ghPager:process.env.GH_PAGER,ci:process.env.CODEX_CI,thread:process.env.CODEX_THREAD_ID,session:process.env.CODEX_SESSION_ID,call:process.env.CODEX_TOOL_CALL_ID,version:process.env.CODEX_VERSION,profile:process.env.CODEX_PERMISSION_PROFILE??null,applyPatch:process.env.CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS,network:process.env.CODEX_SANDBOX_NETWORK_DISABLED??null}))"'
+    const result = await manager.execCommand({ cmd: script, login: false }, '/tmp', undefined, 'sess-env', {
+      policy: { mode: 'danger-full-access' },
+      origin: { callId: 'call-env-1', toolName: 'exec_command' },
+    })
+    const output = result.slice(result.indexOf('Output:\n') + 'Output:\n'.length).trim()
+    assert.deepEqual(JSON.parse(output), {
+      term: 'dumb',
+      lang: 'C.UTF-8',
+      lcAll: 'C.UTF-8',
+      lcCtype: 'C.UTF-8',
+      colorterm: '',
+      noColor: '1',
+      pager: 'cat',
+      gitPager: 'cat',
+      ghPager: 'cat',
+      ci: '1',
+      thread: 'sess-env',
+      session: 'sess-env',
+      call: 'call-env-1',
+      version: '0.179.0',
+      profile: null,
+      applyPatch: '1',
+      network: null,
+    })
+  } finally {
+    manager.dispose()
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+})
+
+test('confined workspace-write exec_command sets CODEX_SANDBOX_NETWORK_DISABLED', async () => {
+  const manager = new ExecSessionManager()
+  const sandbox = {
+    async confine(argv) {
+      return { argv }
+    },
+  }
+  try {
+    const result = await manager.execCommand(
+      { cmd: 'node -e "console.log(process.env.CODEX_SANDBOX_NETWORK_DISABLED??null)"', login: false },
+      '/tmp',
+      undefined,
+      'sess-net',
+      { policy: { mode: 'workspace-write', workspaceRoot: '/tmp' }, sandbox },
+    )
+    assert.match(result, /Output:\n1/)
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('tty exec_command uses TERM=dumb instead of overriding it with xterm', async (t) => {
+  const { execFileSync } = await import('node:child_process')
+  try { execFileSync('sh', ['-c', 'command -v script'], { stdio: 'ignore' }) } catch { t.skip('script utility unavailable'); return }
+  const manager = new ExecSessionManager()
+  try {
+    const result = await manager.execCommand(
+      { cmd: 'printf "%s|%s|%s" "$TERM" "$CODEX_CI" "$CODEX_THREAD_ID"', tty: true, login: false, yield_time_ms: 10_000 },
+      '/tmp',
+      undefined,
+      'sess-tty-env',
+      { policy: { mode: 'danger-full-access' }, origin: { callId: 'call-tty-env' } },
+    )
+    assert.match(result, /Process exited with code 0/)
+    assert.match(result, /dumb\|1\|sess-tty-env/)
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('exec session ids are random in the Codex range and avoid retained sessions', async () => {
+  const calls = []
+  const values = [4242, 5000, 1000]
+  const manager = new ExecSessionManager({
+    randomInt(min, max) {
+      calls.push([min, max])
+      return values.shift()
+    },
+  })
+  try {
+    manager.sessions.set(4242, { id: 4242, sessionId: 'existing', exited: false, inUse: false })
+    const first = await manager.execCommand(
+      { cmd: 'sleep 5', tty: false, yield_time_ms: 100 },
+      '/tmp',
+      undefined,
+      'sess-random',
+    )
+    assert.match(first, /Process running with session ID 5000/)
+    assert.equal(manager.sessions.get(4242).sessionId, 'existing')
+    const second = await manager.execCommand(
+      { cmd: 'sleep 5', tty: false, yield_time_ms: 100 },
+      '/tmp',
+      undefined,
+      'sess-random',
+    )
+    assert.match(second, /Process running with session ID 1000/)
+    assert.deepEqual(calls, [[1000, 100000], [1000, 100000], [1000, 100000]])
+    assert.deepEqual(
+      commandSessionsSnapshot('sess-random').map((entry) => entry.sessionId),
+      [1000, 5000],
+    )
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('production exec session ids are unique integers in 1000..99999', async () => {
+  const manager = new ExecSessionManager()
+  try {
+    const first = await manager.execCommand({ cmd: 'sleep 5', tty: false, yield_time_ms: 100 }, '/tmp')
+    const second = await manager.execCommand({ cmd: 'sleep 5', tty: false, yield_time_ms: 100 }, '/tmp')
+    const ids = [first, second].map((text) => Number(/Process running with session ID (\d+)/.exec(text)[1]))
+    for (const id of ids) {
+      assert.ok(Number.isInteger(id))
+      assert.ok(id >= 1000 && id <= 99999, `session id ${id} out of range`)
+    }
+    assert.notEqual(ids[0], ids[1])
+  } finally {
+    manager.dispose()
+  }
+})
+
 test('confined exec_command fails closed without a sandbox and uses confined argv when present', async () => {
   const manager = new ExecSessionManager()
   try {

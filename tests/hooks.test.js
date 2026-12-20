@@ -820,7 +820,7 @@ test('write_stdin completion runs PostToolUse attributed to the original exec_co
       dir, undefined, 'sess-verify', { origin },
     )
     const id = Number(/session ID (\d+)/.exec(started)[1])
-    assert.ok(id >= 1000)
+    assert.ok(id >= 1000 && id <= 99999)
     const runningPost = await listeners.get('tools/post-execute')(
       { name: 'write_stdin', arguments: { session_id: id }, callId: 'w1', agent, signal: undefined },
       { isError: false, content: [{ type: 'text', text: 'running' }] },

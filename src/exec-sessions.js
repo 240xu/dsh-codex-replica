@@ -9,9 +9,9 @@
 // pipe_stdin` (pipe_stdin is false for unified exec).
 
 import { spawn } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomInt } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
-import { scrubbedChildEnv } from './env.js'
+import { unifiedExecChildEnv } from './env.js'
 
 const DEFAULT_EXEC_YIELD_MS = 10_000
 const MIN_EXEC_YIELD_MS = 250
@@ -26,6 +26,10 @@ const MODEL_TRUNCATION_TOKENS = 10_000
 const INTERRUPT = '\u0003'
 const MAX_OUTPUT_BYTES = 1024 * 1024
 const MAX_SESSIONS = 64
+// Codex allocates production process ids randomly in 1000..=99999 and retries
+// on collision with a retained process.
+const MIN_PROCESS_ID = 1000
+const MAX_PROCESS_ID = 99_999
 // Managers are shared across agent sessions, so cap each session's share to
 // keep one conversation from exhausting capacity or evicting another's.
 const MAX_SESSIONS_PER_SESSION = 16
@@ -49,6 +53,13 @@ function signalExitCode(signal, tty) {
   if (tty) return 1
   const number = SIGNAL_NUMBERS[signal]
   return number === undefined ? 1 : 128 + number
+}
+
+function networkDisabledForPolicy(policy) {
+  if (policy === undefined || policy === null) return false
+  if (policy.networkAccess === 'enabled') return false
+  if (policy.networkAccess === 'disabled') return true
+  return typeof policy.mode === 'string' && policy.mode !== 'danger-full-access'
 }
 
 function clampNumber(value, fallback, min, max) {
@@ -205,7 +216,7 @@ export function commandSessionsSnapshot(sessionId) {
 }
 
 export class ExecSessionManager {
-  constructor() {
+  constructor(options = {}) {
     /** @type {Map<number, any>} */
     this.sessions = new Map()
     this.locks = new Map()
@@ -213,15 +224,29 @@ export class ExecSessionManager {
     this.completedOrigins = new Map()
     this.pendingByOwner = new Map()
     this.pendingSpawns = 0
-    this.nextId = 1000
+    this._randomInt = typeof options.randomInt === 'function' ? options.randomInt : randomInt
     execSessionManagers.add(this)
+  }
+
+  _allocateProcessId() {
+    for (;;) {
+      const id = this._randomInt(MIN_PROCESS_ID, MAX_PROCESS_ID + 1)
+      if (!this.sessions.has(id)) return id
+    }
   }
 
   async _spawn(command, options, cwd, signal, tty, sessionId, policy) {
     const shell = options.shell || process.env.SHELL || '/bin/bash'
     const login = options.login !== false
     const shellArg = login ? '-lc' : '-c'
-    const env = scrubbedChildEnv(options.env ?? {})
+    const env = unifiedExecChildEnv({
+      sessionId,
+      threadId: options.threadId ?? sessionId,
+      toolCallId: options.toolCallId ?? options.origin?.callId,
+      permissionProfile: options.permissionProfile ?? policy?.activePermissionProfile?.id,
+      networkDisabled: networkDisabledForPolicy(policy),
+      extra: options.env ?? {},
+    })
     let argv = [shell, shellArg, command]
     if (policy !== undefined && policy.mode !== 'danger-full-access') {
       const sandbox = options.sandbox
@@ -251,7 +276,6 @@ export class ExecSessionManager {
       // PTY and propagates its exit code. The inner shell invocation is
       // quoted for script's /bin/sh wrapper.
       const inner = argv.map((part) => shellQuote(part)).join(' ')
-      if (env.TERM === undefined) env.TERM = 'xterm-256color'
       child = spawn('script', ['-qefc', inner, '/dev/null'], {
         cwd,
         env,
@@ -457,6 +481,11 @@ export class ExecSessionManager {
           shell: args.shell,
           login: args.login,
           sandbox: options.sandbox,
+          origin: options.origin,
+          permissionProfile: options.permissionProfile,
+          threadId: options.threadId,
+          toolCallId: options.toolCallId,
+          env: options.env,
         }, cwd, signal, tty, sessionId, options.policy)
       } catch (error) {
         if (error?.code === 'SANDBOX_UNAVAILABLE') throw error
@@ -482,7 +511,7 @@ export class ExecSessionManager {
           output: text,
         })
       }
-      const id = this.nextId++
+      const id = this._allocateProcessId()
       session.id = id
       this.sessions.set(id, session)
       return formatExecOutput({
