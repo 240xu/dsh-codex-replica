@@ -74,6 +74,9 @@ function parseArgs(argv) {
     else if (arg === '--prompt') out.prompt = argv[++i]
     else if (arg === '--keep') out.keep = true
     else if (arg === '--dump') out.dump = argv[++i]
+    else if (arg === '--raw-dump') out.rawDump = argv[++i]
+    else if (arg === '--strict-key-order') out.strictKeyOrder = true
+    else if (arg === '--no-strict-key-order') out.strictKeyOrder = false
     else fail(`unknown argument ${arg}`)
   }
   return out
@@ -969,7 +972,54 @@ function diffValues(a, b, path, out) {
   for (const key of keys) diffValues(a[key], b[key], path ? `${path}.${key}` : key, out)
 }
 
-async function runScenario(scenario, { keep, dump } = {}) {
+function diffKeyOrder(a, b, path, out) {
+  if (a === b) return
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b)) return
+    const n = Math.max(a.length, b.length)
+    for (let i = 0; i < n; i += 1) {
+      if (a[i] !== undefined && b[i] !== undefined) diffKeyOrder(a[i], b[i], `${path}[${i}]`, out)
+    }
+    return
+  }
+  const aKeys = Object.keys(a)
+  const bKeys = Object.keys(b)
+  // Official Codex serializes client_metadata from a Rust HashMap, so its
+  // top-level key order changes on every request; all other object orders are
+  // stable serde struct/BTreeMap order.
+  const skip = path === 'client_metadata'
+  if (!skip && (aKeys.length !== bKeys.length || aKeys.some((key, index) => key !== bKeys[index]))) {
+    out.push({ path: path || '<root>', golden: aKeys, actual: bKeys })
+  }
+  for (const key of new Set([...aKeys, ...bKeys])) {
+    if (Object.hasOwn(a, key) && Object.hasOwn(b, key)) {
+      diffKeyOrder(a[key], b[key], path ? `${path}.${key}` : key, out)
+    }
+  }
+}
+
+function rawMetadataToken(rawBody) {
+  const match = /"x-codex-turn-metadata":("(?:[^"\\]|\\.)*")/.exec(rawBody)
+  return match?.[1]
+}
+
+function normalizeMetadataRawToken(token, normalizeColdResume) {
+  if (typeof token !== 'string') return token
+  let normalized = token
+    .replace(/codex-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
+    .replace(/turn_started_at_unix_ms\\":\d+/g, 'turn_started_at_unix_ms\\":<ms>')
+  if (normalizeColdResume) {
+    normalized = normalized.replace(
+      /history_initialization\\":\\"(?:cold_resume|new)\\"/g,
+      'history_initialization\\":\\"new\\"',
+    )
+  }
+  return normalized
+}
+
+async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {}) {
   const { model, effort, prompt, followup, fixture, files, images, workspaceTextFiles, codexHomeFiles, sandbox = 'read-only' } = scenario
   const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
   let activeChild
@@ -987,9 +1037,10 @@ async function runScenario(scenario, { keep, dump } = {}) {
 
     // 1. Official Codex CLI against the mock gateway. This also installs the
     // official system skills and installation_id into the shared CODEX_HOME.
-    gateway = await startMockGateway({ fixture })
+    gateway = await startMockGateway({ fixture, includeRaw: rawDump !== undefined || strictKeyOrder === true })
     const officialEnv = buildBaseEnv({ home, codexHome, dshHome: join(workRoot, 'official-dsh-home'), modal: undefined })
     const providerConfig = [
+      '-c', 'features.plugins=false',
       '-c', 'model_provider="mock"',
       '-c', 'model_providers.mock.name="Mock"',
       '-c', `model_providers.mock.base_url="${gateway.url}/v1"`,
@@ -1008,7 +1059,7 @@ async function runScenario(scenario, { keep, dump } = {}) {
     await runCommand(officialBin, officialArgs, {
       cwd: workspace,
       env: officialEnv,
-      timeoutMs: 60000,
+      timeoutMs: 120000,
       onSpawn: (child) => { activeChild = child },
     })
     activeChild = undefined
@@ -1020,14 +1071,15 @@ async function runScenario(scenario, { keep, dump } = {}) {
       ], {
         cwd: workspace,
         env: officialEnv,
-        timeoutMs: 60000,
+        timeoutMs: 120000,
         onSpawn: (child) => { activeChild = child },
       })
       activeChild = undefined
     }
-    const officialRequests = gateway.requests.map((record) => ({ headers: record.headers, body: record.body }))
+    const officialRequests = gateway.requests.map((record) => ({ headers: record.headers, body: record.body, rawBody: record.rawBody }))
     const officialBodies = officialRequests.map((record) => record.body)
     const officialHeaders = officialRequests.map((record) => record.headers)
+    const officialRawBodies = officialRequests.map((record) => record.rawBody)
     if (officialBodies.length === 0) fail('official CLI produced no captured request')
     await gateway.close()
     gateway = undefined
@@ -1039,7 +1091,7 @@ async function runScenario(scenario, { keep, dump } = {}) {
     // 2. DSH Codex Replica against an identical gateway/fixture/environment.
     const profile = join(dshHome, 'profiles', 'codesdk')
     await prepareProfile(profile)
-    gateway = await startMockGateway({ fixture })
+    gateway = await startMockGateway({ fixture, includeRaw: rawDump !== undefined || strictKeyOrder === true })
     await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({ gatewayUrl: gateway.url, model, effort: effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium') }))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
@@ -1073,12 +1125,23 @@ async function runScenario(scenario, { keep, dump } = {}) {
       onSpawn: (child) => { activeChild = child },
     })
     activeChild = undefined
-    const dshRequests = gateway.requests.map((record) => ({ headers: record.headers, body: record.body }))
+    const dshRequests = gateway.requests.map((record) => ({ headers: record.headers, body: record.body, rawBody: record.rawBody }))
     const dshBodies = dshRequests.map((record) => record.body)
     const dshHeaders = dshRequests.map((record) => record.headers)
+    const dshRawBodies = dshRequests.map((record) => record.rawBody)
     if (dshBodies.length === 0) fail('DSH replica produced no captured request')
     await gateway.close()
     gateway = undefined
+
+    if (rawDump) {
+      await mkdir(rawDump, { recursive: true })
+      for (const [name, raws] of [['official', officialRawBodies], ['dsh', dshRawBodies]]) {
+        for (let i = 0; i < raws.length; i += 1) {
+          if (typeof raws[i] !== 'string') fail('raw request body was not captured')
+          await writeFile(join(rawDump, `${model}.${name}.${i + 1}.raw.json`), raws[i])
+        }
+      }
+    }
 
     if (dump) {
       for (const [name, requests] of [['official', officialRequests], ['dsh', dshRequests]]) {
@@ -1100,6 +1163,31 @@ async function runScenario(scenario, { keep, dump } = {}) {
     const canonicalDshBodies = dshBodies.map((body) => canonicalize(body, canonicalOptions, dshState))
     const canonicalOfficialHeaders = officialHeaders.map((headers) => canonicalizeHeaderValues(headers, officialState.placeholders, canonicalOptions))
     const canonicalDshHeaders = dshHeaders.map((headers) => canonicalizeHeaderValues(headers, dshState.placeholders, canonicalOptions))
+    const orderDiffsFor = (officialIndex, dshIndex) => {
+      if (!strictKeyOrder) return []
+      const orderDiffs = []
+      diffKeyOrder(canonicalOfficialBodies[officialIndex], canonicalDshBodies[dshIndex], '', orderDiffs)
+      const officialToken = rawMetadataToken(officialRawBodies[officialIndex] ?? '')
+      const dshToken = rawMetadataToken(dshRawBodies[dshIndex] ?? '')
+      if (officialToken === undefined || dshToken === undefined) {
+        orderDiffs.push({
+          path: 'client_metadata.x-codex-turn-metadata (raw)',
+          golden: officialToken,
+          actual: dshToken,
+        })
+      } else {
+        const expectedToken = normalizeMetadataRawToken(officialToken, followup !== undefined)
+        const actualToken = normalizeMetadataRawToken(dshToken, followup !== undefined)
+        if (expectedToken !== actualToken) {
+          orderDiffs.push({
+            path: 'client_metadata.x-codex-turn-metadata (raw)',
+            golden: expectedToken,
+            actual: actualToken,
+          })
+        }
+      }
+      return orderDiffs
+    }
     const comparePair = (officialIndex, dshIndex) => {
       const diffs = []
       diffValues(canonicalOfficialBodies[officialIndex], canonicalDshBodies[dshIndex], '', diffs)
@@ -1110,7 +1198,8 @@ async function runScenario(scenario, { keep, dump } = {}) {
         ...validateHeaderRelations(officialHeaders[officialIndex], officialBodies[officialIndex], 'official'),
         ...validateHeaderRelations(dshHeaders[dshIndex], dshBodies[dshIndex], 'dsh'),
       ]
-      return { diffs, contractErrors }
+      const orderDiffs = orderDiffsFor(officialIndex, dshIndex)
+      return { diffs, contractErrors, orderDiffs }
     }
     if (scenario.unorderedRequests === true) {
       // Parent and child requests are issued concurrently; their arrival order
@@ -1128,9 +1217,12 @@ async function runScenario(scenario, { keep, dump } = {}) {
         }
         if (matched !== -1) {
           used.add(matched)
-          const { contractErrors } = comparePair(index, matched)
-          if (contractErrors.length > 0) {
-            fail(`parity header contract errors for ${model}\n${contractErrors.map((error) => `- ${error}`).join('\n')}`)
+          const { contractErrors, orderDiffs } = comparePair(index, matched)
+          if (contractErrors.length > 0 || orderDiffs.length > 0) {
+            const lines = []
+            if (contractErrors.length > 0) lines.push(...contractErrors.map((error) => `- ${error}`))
+            if (orderDiffs.length > 0) lines.push(...orderDiffs.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`))
+            fail(`parity header/order contract errors for ${model}\n${lines.join('\n')}`)
           }
           continue
         }
@@ -1152,12 +1244,15 @@ async function runScenario(scenario, { keep, dump } = {}) {
       }
     } else {
       for (let index = 0; index < canonicalOfficialBodies.length; index += 1) {
-        const { diffs, contractErrors } = comparePair(index, index)
-        if (diffs.length > 0 || contractErrors.length > 0) {
-          totalDiffs += diffs.length + contractErrors.length
+        const { diffs, contractErrors, orderDiffs } = comparePair(index, index)
+        if (diffs.length > 0 || contractErrors.length > 0 || orderDiffs.length > 0) {
+          totalDiffs += diffs.length + contractErrors.length + orderDiffs.length
           const lines = []
           if (contractErrors.length > 0) {
             lines.push(`request ${index + 1}/${officialBodies.length} header contract errors (${contractErrors.length}):`, ...contractErrors.map((error) => `- ${error}`))
+          }
+          if (orderDiffs.length > 0) {
+            lines.push(`request ${index + 1}/${officialBodies.length} key-order/serialization differences (${orderDiffs.length}):`, ...orderDiffs.slice(0, 40).map((d) => `- ${d.path}: ${JSON.stringify(d.golden)} != ${JSON.stringify(d.actual)}`))
           }
           if (diffs.length > 0) {
             lines.push(`request ${index + 1}/${officialBodies.length} differences (${diffs.length}):`, ...diffs.slice(0, 40).map((d) => `- ${d.path}: ${formatDiffValue(d.path, d.golden)} != ${formatDiffValue(d.path, d.actual)}`))
@@ -1167,7 +1262,7 @@ async function runScenario(scenario, { keep, dump } = {}) {
         }
       }
     }
-    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${scenario.unorderedRequests === true ? '; concurrent request arrival order aligned by body' : ''}${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
+    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${scenario.unorderedRequests === true ? '; concurrent request arrival order aligned by body' : ''}${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''}${strictKeyOrder ? '; key order and turn-metadata serialization exact (client_metadata map order excepted)' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
   } finally {
     if (activeChild !== undefined && activeChild.exitCode === null) {
       try { activeChild.kill('SIGKILL') } catch { /* ignore */ }
@@ -1222,4 +1317,4 @@ const scenarios = args.scenario === 'tools'
       : args.model
         ? [{ ...baselineScenario(args.model), effort: args.effort, prompt: args.prompt ?? 'Reply with exactly OK.' }]
         : [baselineScenario('gpt-5.5'), baselineScenario('gpt-6.3-astra')]
-for (const scenario of scenarios) await runScenario(withOverrides(scenario), { keep: args.keep, dump: args.dump })
+for (const scenario of scenarios) await runScenario(withOverrides(scenario), { keep: args.keep, dump: args.dump, rawDump: args.rawDump, strictKeyOrder: args.strictKeyOrder !== false })

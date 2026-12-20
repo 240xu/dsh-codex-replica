@@ -543,6 +543,9 @@ export async function startMockGateway(options = {}) {
   if (options.detailed !== undefined && typeof options.detailed !== 'boolean') {
     throw new Error('mock gateway option detailed must be a boolean')
   }
+  if (options.includeRaw !== undefined && typeof options.includeRaw !== 'boolean') {
+    throw new Error('mock gateway option includeRaw must be a boolean')
+  }
   if (options.sseDone !== undefined && typeof options.sseDone !== 'boolean') {
     throw new Error('mock gateway option sseDone must be a boolean')
   }
@@ -568,6 +571,7 @@ export async function startMockGateway(options = {}) {
   const maxRequests = options.maxRequests ?? fixture?.maxRequests ?? 0
   const captureFile = options.captureFile
   const detailed = options.detailed === true
+  const includeRaw = options.includeRaw === true
   const host = options.host ?? '127.0.0.1'
   const port = options.port ?? 0
   const defaultSseDone = options.sseDone ?? fixture?.done ?? true
@@ -624,6 +628,7 @@ export async function startMockGateway(options = {}) {
       path: req.url ?? '/',
       headers: req.headers,
       body,
+      ...(includeRaw ? { rawBody: raw } : {}),
       accepted: true,
     }
     if (maxRequests > 0 && state.requestCount >= maxRequests) {

@@ -107,6 +107,97 @@ const RLITE_TOOL_NAMESPACES = new Map([
   ['wait_agent', 'collaboration'],
 ])
 
+// Codex serializes turn metadata through its ASCII-only JSON formatter
+// (`to_ascii_json_string`), escaping every non-ASCII UTF-16 code unit as
+// lowercase `\uXXXX`. JSON.stringify already produces the same escape style
+// for ASCII control characters; only non-ASCII characters need rewriting.
+export function toAsciiJsonString(value) {
+  return JSON.stringify(value).replace(/[\u0080-\uffff]/g, (char) =>
+    `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
+// Codex's `JsonSchema` struct serializes fields in declaration order, stores
+// `properties`/`$defs`/`definitions` in BTreeMaps (lexicographic UTF-8 key
+// order), and recursively uses the same representation for child schemas.
+const JSON_SCHEMA_KEY_ORDER = Object.freeze([
+  '$ref', 'type', 'description', 'encrypted', 'enum', 'items', 'minItems',
+  'properties', 'required', 'additionalProperties', 'anyOf', 'oneOf', 'allOf',
+  '$defs', 'definitions',
+])
+const JSON_SCHEMA_SORTED_MAPS = new Set(['properties', '$defs', 'definitions'])
+const JSON_SCHEMA_CHILD_KEYS = new Set(['items', 'anyOf', 'oneOf', 'allOf', 'additionalProperties'])
+
+function compareSchemaMapKey(left, right) {
+  return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))
+}
+
+function orderKnownObjectKeys(value, order) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
+  const ordered = {}
+  for (const key of order) {
+    if (Object.hasOwn(value, key)) ordered[key] = value[key]
+  }
+  for (const key of Object.keys(value)) {
+    if (!Object.hasOwn(ordered, key)) ordered[key] = value[key]
+  }
+  return ordered
+}
+
+export function canonicalizeJsonSchema(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeJsonSchema)
+  if (value === null || typeof value !== 'object') return value
+  const ordered = orderKnownObjectKeys(value, JSON_SCHEMA_KEY_ORDER)
+  for (const key of Object.keys(ordered)) {
+    const child = ordered[key]
+    if (JSON_SCHEMA_SORTED_MAPS.has(key) && child !== null && typeof child === 'object' && !Array.isArray(child)) {
+      const sorted = {}
+      for (const name of Object.keys(child).sort(compareSchemaMapKey)) {
+        sorted[name] = canonicalizeJsonSchema(child[name])
+      }
+      ordered[key] = sorted
+    } else if (JSON_SCHEMA_CHILD_KEYS.has(key)) {
+      ordered[key] = canonicalizeJsonSchema(child)
+    }
+  }
+  return ordered
+}
+
+function canonicalizeToolFormat(format) {
+  return orderKnownObjectKeys(format, ['type', 'syntax', 'definition'])
+}
+
+export function canonicalizeToolSpec(tool) {
+  if (tool === null || typeof tool !== 'object' || Array.isArray(tool)) return tool
+  if (tool.type === 'namespace') {
+    return {
+      type: 'namespace',
+      name: tool.name,
+      description: tool.description,
+      tools: Array.isArray(tool.tools) ? tool.tools.map(canonicalizeToolSpec) : tool.tools,
+    }
+  }
+  if (tool.type === 'custom') {
+    return {
+      type: 'custom',
+      name: tool.name,
+      description: tool.description,
+      ...(tool.defer_loading === undefined ? {} : { defer_loading: tool.defer_loading }),
+      format: canonicalizeToolFormat(tool.format),
+    }
+  }
+  if (tool.type === 'function') {
+    return {
+      type: 'function',
+      name: tool.name,
+      description: tool.description,
+      strict: tool.strict === true,
+      ...(tool.defer_loading === undefined ? {} : { defer_loading: tool.defer_loading }),
+      parameters: canonicalizeJsonSchema(tool.parameters),
+    }
+  }
+  return tool
+}
+
 const CODEX_NAMESPACES = new Map([
   ['request_user_input', { name: 'message_user', description: 'Ask the user questions.' }],
   ['spawn_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
@@ -222,7 +313,7 @@ function filterRliteAdditionalTools(additionalTools, options, isReview, isSubage
       && !(restricted && RLITE_BLOCKED_TOOLS.has(tool.name))
       && !(isReview && REVIEW_BLOCKED_TOOLS.has(tool.name)))
     if (tools.length === 0) continue
-    filtered.push({ ...namespace, tools })
+    filtered.push(canonicalizeToolSpec({ ...namespace, type: namespace.type ?? 'namespace', tools }))
   }
   return filtered
 }
@@ -286,7 +377,7 @@ function toolSearchOutputPayload(matchedNames, toolDefs, config = {}) {
           description: mcpNamespaceDescription(mcp.namespace, instructions[mcp.server]),
         }
         : undefined)
-    const entry = {
+    const entry = canonicalizeToolSpec({
       type: 'function',
       name: mcp !== undefined ? mcp.member : name,
       description: definition.description,
@@ -295,7 +386,7 @@ function toolSearchOutputPayload(matchedNames, toolDefs, config = {}) {
       parameters: mcp !== undefined
         ? normalizeMcpSchema(definition.parameters)
         : definition.parameters,
-    }
+    })
     if (namespace === undefined) {
       ordered.push(entry)
       continue
@@ -313,7 +404,7 @@ function toolSearchOutputPayload(matchedNames, toolDefs, config = {}) {
     }
     group.tools.push(entry)
   }
-  return ordered
+  return ordered.map(canonicalizeToolSpec)
 }
 
 function dshSkillsFromMessages(messages) {
@@ -557,7 +648,11 @@ function collectWorkspaceMetadataUncached(cwd, includeChanges) {
       if (name.length === 0) continue
       remotes[name] = sanitizeGitUrl(line.slice(space + 1))
     }
-    if (Object.keys(remotes).length > 0) workspace.associated_remote_urls = remotes
+    if (Object.keys(remotes).length > 0) {
+      const sortedRemotes = {}
+      for (const name of Object.keys(remotes).sort(compareSchemaMapKey)) sortedRemotes[name] = remotes[name]
+      workspace.associated_remote_urls = sortedRemotes
+    }
   }
   const head = gitOutput(['rev-parse', 'HEAD'], root)
   if (head !== undefined && head.length > 0) workspace.latest_git_commit_hash = head
@@ -888,7 +983,7 @@ function convertToolSchema(tool, config) {
       type: 'tool_search',
       execution: 'client',
       description: tool.description,
-      parameters: tool.parameters,
+      parameters: canonicalizeJsonSchema(tool.parameters),
     }
   }
   if (tool.name === 'apply_patch' && config.freeformApplyPatch === true) {
@@ -916,8 +1011,8 @@ function convertToolSchema(tool, config) {
     type: 'function',
     name: tool.name,
     description: tool.description,
-    parameters,
     strict: false,
+    parameters: canonicalizeJsonSchema(parameters),
   }
 }
 
@@ -981,10 +1076,10 @@ function buildAuxiliaryResponsesRequest(options) {
       if (text.length > 0) {
         input.push({
           type: 'message',
+          status: 'completed',
           id: stableId('msg', text),
           role: 'assistant',
           content: [{ type: 'output_text', text, annotations: [] }],
-          status: 'completed',
         })
       }
     }
@@ -1447,10 +1542,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           const text = `Message Type: MESSAGE\nTask name: ${parsed.senderSessionId}\nSender: ${parsed.senderSessionId}\nPayload:\n${parsed.payload}`
           input.push({
             type: 'message',
+            status: 'completed',
             id: stableId('msg', text),
             role: 'assistant',
             content: [{ type: 'output_text', text, annotations: [] }],
-            status: 'completed',
           })
           continue
         }
@@ -1524,10 +1619,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           if (messageIndex !== -1) usedMessageItems.add(messageIndex)
           input.push({
             type: 'message',
-            role: 'assistant',
-            content: [{ type: 'output_text', text: block.text, annotations: [] }],
             status: 'completed',
             id: messageIndex !== -1 ? replayMessageItems[messageIndex].id : stableId('msg', block.text),
+            role: 'assistant',
+            content: [{ type: 'output_text', text: block.text, annotations: [] }],
           })
         } else if (block.type === 'tool-call') {
           const callId = String(block.id)
@@ -1547,10 +1642,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             input.push({
               type: 'custom_tool_call',
               id: replayToolId ?? stableId('ctc', `${callId}:${rawInput}`),
+              status: 'completed',
               call_id: callId,
               name,
               input: rawInput,
-              status: 'completed',
             })
           } else if (name === 'tool_search' && config.toolSearchCall === true) {
             let searchArgs = {}
@@ -1580,12 +1675,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             const itemName = mapped?.name ?? name
             input.push({
               type: 'function_call',
+              status: 'completed',
               id: replayToolId ?? stableId('fc', callId),
-              call_id: callId,
               name: itemName,
               ...(namespace !== undefined ? { namespace } : {}),
               arguments: args,
-              status: 'completed',
+              call_id: callId,
             })
           }
         }
@@ -1746,6 +1841,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         }))
       if (members.length > 0 && !additionalTools.some((namespace) => namespace.name === 'skills')) {
         additionalTools = [...additionalTools, {
+          type: 'namespace',
           name: 'skills',
           description: 'Tools in the skills namespace.',
           tools: members,
@@ -1777,13 +1873,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     if (directTools.length > 0) {
       const functionsIndex = additionalTools.findIndex((namespace) => namespace.name === 'functions')
       if (functionsIndex === -1) {
-        additionalTools = [...additionalTools, { name: 'functions', description: '', tools: directTools }]
+        additionalTools = [...additionalTools, { type: 'namespace', name: 'functions', description: '', tools: directTools }]
       } else {
         additionalTools = additionalTools.map((namespace, index) => index === functionsIndex
           ? { ...namespace, tools: [...namespace.tools, ...directTools] }
           : namespace)
       }
     }
+    additionalTools = additionalTools.map(canonicalizeToolSpec)
     if (additionalTools.length > 0) {
       input.unshift({
         type: 'additional_tools',
@@ -1794,22 +1891,22 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
   }
 
-  const body = {
+  const requestFields = {
     model: options.model,
-    input,
     stream: true,
-    store: false,
+    input,
     tool_choice: 'auto',
     parallel_tool_calls: rlite === undefined,
-    include: ['reasoning.encrypted_content'],
     reasoning: rlite === undefined ? { effort } : { effort, context: 'all_turns' },
+    store: false,
+    include: ['reasoning.encrypted_content'],
     text: { verbosity: rlite === undefined ? 'low' : (modelProfile?.defaultVerbosity ?? 'low') },
   }
   if (isCompaction) {
     // Codex's local compaction request sends no tools and disables parallel
     // tool calls.
-    body.tools = []
-    body.parallel_tool_calls = false
+    requestFields.tools = []
+    requestFields.parallel_tool_calls = false
   } else if (rlite === undefined) {
     let ordered = reorderTools(options.tools ?? []).filter((tool) => !RLITE_ONLY_TOOLS.has(tool.name))
     if (mcpToolMode(config) !== 'off') {
@@ -1899,29 +1996,32 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           type: 'function',
           name: flatNamespace !== undefined ? flatNamespace.name : tool.name,
           description: tool.description,
-          parameters: flatNamespace?.namespace.startsWith('mcp__')
+          parameters: canonicalizeJsonSchema(flatNamespace?.namespace.startsWith('mcp__')
             ? normalizeMcpSchema(tool.parameters)
-            : tool.parameters,
+            : tool.parameters),
           strict: false,
+          parameters: canonicalizeJsonSchema(tool.parameters),
         })
       }
-      if (grouped.length > 0 || (options.tools?.length ?? 0) > 0) body.tools = grouped
+      if (grouped.length > 0 || (options.tools?.length ?? 0) > 0) {
+        requestFields.tools = grouped.map(canonicalizeToolSpec)
+      }
     } else if (ordered.length > 0 || (options.tools?.length ?? 0) > 0) {
-      body.tools = ordered.map((tool) => convertToolSchema(tool, config))
+      requestFields.tools = ordered.map((tool) => canonicalizeToolSpec(convertToolSchema(tool, config)))
     }
   }
   // Codex's default request does not carry max_output_tokens unless the
   // deployment configured an output cap; DSH materializes its adapter
   // default, so omit it unless explicitly requested by the transport config.
   if (config.sendMaxOutputTokens === true && options.maxTokens !== undefined) {
-    body.max_output_tokens = options.maxTokens
+    requestFields.max_output_tokens = options.maxTokens
   }
-  if (options.temperature !== undefined) body.temperature = options.temperature
+  if (options.temperature !== undefined) requestFields.temperature = options.temperature
   const parentSessionId = typeof sessionHeader?.parentSession === 'string'
     ? sessionHeader.parentSession
     : undefined
   const cacheSessionId = isSubagent ? parentSessionId : options.sessionId
-  if (cacheSessionId !== undefined) body.prompt_cache_key = String(cacheSessionId)
+  if (cacheSessionId !== undefined) requestFields.prompt_cache_key = String(cacheSessionId)
   if (options.sessionId !== undefined && config.commandSessions !== false) {
     const sessionId = String(options.sessionId)
     const sessionState = ensureSessionState(config, sessionId)
@@ -2129,14 +2229,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       metadata.thread_source = 'subagent'
       metadata.turn_trigger = 'exec'
     } else {
+      if (sessionState.parentTurnId !== undefined) {
+        metadata.parent_turn_id = sessionState.parentTurnId
+      }
       metadata.root_turn_id = sessionState.rootTurnId
       metadata.thread_source = 'user'
       const compactionPhase = isCompaction ? sessionState.compactionMetadata?.phase : undefined
       if (compactionPhase !== 'standalone_turn') {
         metadata.turn_trigger = sessionState.turnTrigger ?? 'exec'
-      }
-      if (sessionState.parentTurnId !== undefined) {
-        metadata.parent_turn_id = sessionState.parentTurnId
       }
     }
     const policyMode = config.__policy?.mode ?? 'danger-full-access'
@@ -2149,12 +2249,19 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     metadata.turn_started_at_unix_ms = sessionState.turnStartedAt ?? Date.now()
     metadata.analytics_enabled = true
     if (isCompaction) {
-      metadata.compaction = sessionState.compactionMetadata ?? {
+      const compaction = sessionState.compactionMetadata ?? {
         trigger: 'auto',
         reason: 'context_limit',
         implementation: 'responses',
         phase: 'pre_turn',
         strategy: 'memento',
+      }
+      metadata.compaction = {
+        trigger: compaction.trigger,
+        reason: compaction.reason,
+        implementation: compaction.implementation,
+        phase: compaction.phase,
+        strategy: compaction.strategy,
       }
     } else {
       metadata.model = options.model
@@ -2162,30 +2269,46 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     const metadataSessionId = isSubagent ? parentThreadId : sessionId
     const metadataThreadId = isSubagent ? sessionId : reviewThreadId
-    body.client_metadata = {
+    requestFields.client_metadata = {
       originator: config.originator || 'codex_exec',
       'x-codex-installation-id': installationId,
       turn_id: turnId,
-      'x-codex-turn-metadata': JSON.stringify(metadata),
+      'x-codex-turn-metadata': toAsciiJsonString(metadata),
       session_id: metadataSessionId,
       'x-codex-window-id': `${metadataThreadId}:${reviewWindowNumber}`,
       thread_id: metadataThreadId,
       root_turn_id: metadata.root_turn_id,
     }
     if (isReview) {
-      body.client_metadata['x-codex-parent-thread-id'] = sessionId
-      body.client_metadata['x-openai-subagent'] = 'review'
-      body.client_metadata.parent_turn_id = parentTurnId
+      requestFields.client_metadata['x-codex-parent-thread-id'] = sessionId
+      requestFields.client_metadata['x-openai-subagent'] = 'review'
+      requestFields.client_metadata.parent_turn_id = parentTurnId
     } else if (isSubagent) {
-      body.client_metadata['x-codex-parent-thread-id'] = parentThreadId
-      body.client_metadata['x-openai-subagent'] = 'collab_spawn'
-      body.client_metadata.parent_turn_id = parentTurn
+      requestFields.client_metadata['x-codex-parent-thread-id'] = parentThreadId
+      requestFields.client_metadata['x-openai-subagent'] = 'collab_spawn'
+      requestFields.client_metadata.parent_turn_id = parentTurn
     } else if (sessionState.parentTurnId !== undefined) {
-      body.client_metadata.parent_turn_id = sessionState.parentTurnId
+      requestFields.client_metadata.parent_turn_id = sessionState.parentTurnId
     }
   }
-  if (options.sessionId !== undefined) rememberRequestInput(options.sessionId, body.input)
-  return body
+  const responseBody = {
+    model: requestFields.model,
+    stream: requestFields.stream,
+    input: requestFields.input,
+    ...(requestFields.tools !== undefined ? { tools: requestFields.tools } : {}),
+    tool_choice: requestFields.tool_choice,
+    parallel_tool_calls: requestFields.parallel_tool_calls,
+    reasoning: requestFields.reasoning,
+    store: requestFields.store,
+    include: requestFields.include,
+    ...(requestFields.prompt_cache_key !== undefined ? { prompt_cache_key: requestFields.prompt_cache_key } : {}),
+    text: requestFields.text,
+    ...(requestFields.client_metadata !== undefined ? { client_metadata: requestFields.client_metadata } : {}),
+    ...(requestFields.max_output_tokens !== undefined ? { max_output_tokens: requestFields.max_output_tokens } : {}),
+    ...(requestFields.temperature !== undefined ? { temperature: requestFields.temperature } : {}),
+  }
+  if (options.sessionId !== undefined) rememberRequestInput(options.sessionId, responseBody.input)
+  return responseBody
 }
 
 function mapUsage(usage) {

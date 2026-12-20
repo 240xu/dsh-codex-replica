@@ -71,6 +71,118 @@ test('Responses request mirrors Codex developer/context/tool shapes', () => {
   assert.equal(body.tools[0].type, 'function')
 })
 
+test('request body, tool schemas and replayed items follow Codex key serialization order', () => {
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    system: 'BASE PROMPT',
+    sessionId: 'sess-order',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'do it' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_1', name: 'exec_command', arguments: '{"cmd":"ls"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: 'ok' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_2', name: 'apply_patch', arguments: JSON.stringify({ input: '*** Begin Patch\n*** End Patch' }) }],
+      },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'done' }] },
+    ],
+    tools: [
+      { name: 'write_stdin', description: 'write', parameters: { type: 'object', properties: {} } },
+      {
+        name: 'exec_command',
+        description: 'exec',
+        parameters: {
+          type: 'object',
+          properties: {
+            zeta: { type: 'string', description: 'last' },
+            alpha: { type: 'enum', description: 'first', enum: ['a', 'b'] },
+            nested: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  b: { type: 'number' },
+                  a: { type: 'string', description: 'a' },
+                },
+                required: ['a'],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ['alpha'],
+          additionalProperties: false,
+        },
+      },
+    ],
+  }, { freeformApplyPatch: true })
+  assert.deepEqual(Object.keys(body), [
+    'model', 'stream', 'input', 'tools', 'tool_choice', 'parallel_tool_calls', 'reasoning',
+    'store', 'include', 'prompt_cache_key', 'text', 'client_metadata',
+  ])
+  const execTool = body.tools.find((tool) => tool.name === 'exec_command')
+  assert.deepEqual(Object.keys(execTool), ['type', 'name', 'description', 'strict', 'parameters'])
+  assert.deepEqual(Object.keys(execTool.parameters), ['type', 'properties', 'required', 'additionalProperties'])
+  assert.deepEqual(Object.keys(execTool.parameters.properties), ['alpha', 'nested', 'zeta'])
+  assert.deepEqual(Object.keys(execTool.parameters.properties.alpha), ['type', 'description', 'enum'])
+  assert.deepEqual(
+    Object.keys(execTool.parameters.properties.nested.items),
+    ['type', 'properties', 'required', 'additionalProperties'],
+  )
+  assert.deepEqual(Object.keys(execTool.parameters.properties.nested.items.properties), ['a', 'b'])
+  assert.deepEqual(Object.keys(execTool.parameters.properties.nested.items.properties.a), ['type', 'description'])
+  const functionCall = body.input.find((item) => item.type === 'function_call')
+  assert.deepEqual(Object.keys(functionCall), ['type', 'status', 'id', 'name', 'arguments', 'call_id'])
+  const customCall = body.input.find((item) => item.type === 'custom_tool_call')
+  assert.deepEqual(Object.keys(customCall), ['type', 'id', 'status', 'call_id', 'name', 'input'])
+  const assistant = body.input.filter((item) => item.type === 'message' && item.role === 'assistant').at(-1)
+  assert.deepEqual(Object.keys(assistant), ['type', 'status', 'id', 'role', 'content'])
+
+  const rlite = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: 'sess-order-rlite',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+  }, {})
+  assert.deepEqual(Object.keys(rlite), [
+    'model', 'stream', 'input', 'tool_choice', 'parallel_tool_calls', 'reasoning',
+    'store', 'include', 'prompt_cache_key', 'text', 'client_metadata',
+  ])
+})
+
+test('goal turn metadata follows Codex field order and ASCII-only JSON escaping', () => {
+  const state = { sessions: new Map() }
+  const config = { __state: state, cwd: '/tmp' }
+  buildResponsesRequest({
+    model: 'm',
+    sessionId: 'sess-meta-order',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'start goal' }] }],
+  }, config)
+  const goal = buildResponsesRequest({
+    model: 'm-東京🚀',
+    sessionId: 'sess-meta-order',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'start goal' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'working' }] },
+      { role: 'user', source: { kind: 'goal', goalId: 'g1', revision: 1, round: 1 }, id: 'goal-1', content: [{ type: 'text', text: '<goal_round>continue</goal_round>' }] },
+    ],
+  }, config)
+  const rawMetadata = goal.client_metadata['x-codex-turn-metadata']
+  assert.deepEqual(Object.keys(JSON.parse(rawMetadata)), [
+    'installation_id', 'session_id', 'thread_id', 'agent_name', 'turn_id', 'window_id',
+    'window_number', 'context_window_id', 'request_kind', 'history_initialization',
+    'parent_turn_id', 'root_turn_id', 'thread_source', 'turn_trigger', 'sandbox',
+    'sandbox_mode', 'auto_review_enabled', 'node_repl_auto_review_required',
+    'node_repl_disabled', 'turn_started_at_unix_ms', 'analytics_enabled', 'model',
+    'reasoning_effort',
+  ])
+  assert.equal(rawMetadata.includes('m-東京🚀'), false)
+  assert.equal(rawMetadata.includes('"model":"m-\\u6771\\u4eac\\ud83d\\ude80"'), true)
+})
+
 test('permissions instructions are appended as the second developer message from dynamic policy text', () => {
   const body = buildResponsesRequest({
     model: 'deepseek-v4.1-flash',
