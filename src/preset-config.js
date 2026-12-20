@@ -5,6 +5,7 @@
 // source of truth.
 
 import { snapshotMcpServerInstructions } from './mcp-state.js'
+import { codeModeAllToolsSchemaEnabled } from './all-tools.js'
 
 let presetTransportConfig = {}
 
@@ -14,6 +15,9 @@ export function setPresetTransportConfig(config = {}) {
   if (config.extraTools !== undefined) next.extraTools = Array.isArray(config.extraTools) ? [...config.extraTools] : []
   if (config.includeDshSkills !== undefined) next.includeDshSkills = config.includeDshSkills !== false
   if (config.updatePlanEnabled !== undefined) next.updatePlanEnabled = config.updatePlanEnabled === true
+  if (config.codeModeAllToolsSchema !== undefined || config.features?.code_mode_all_tools_schema !== undefined) {
+    next.codeModeAllToolsSchema = codeModeAllToolsSchemaEnabled(config)
+  }
   const reviewModel = config.reviewModel ?? config.review_model
   if (typeof reviewModel === 'string') next.reviewModel = reviewModel.trim()
   presetTransportConfig = next
@@ -31,7 +35,7 @@ export function resetPresetTransportConfig() {
 export function presetConfigOverrides(config = {}) {
   const preset = getPresetTransportConfig()
   const overrides = {}
-  for (const key of ['mcpTools', 'extraTools', 'includeDshSkills', 'updatePlanEnabled', 'reviewModel']) {
+  for (const key of ['mcpTools', 'extraTools', 'includeDshSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel']) {
     if (preset[key] !== undefined) overrides[key] = preset[key]
   }
   const instructions = snapshotMcpServerInstructions()

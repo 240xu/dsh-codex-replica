@@ -15,10 +15,18 @@ import { getMcpServerInstructions } from './mcp-state.js'
 import {
   isMcpResourceToolName,
   isMcpToolName,
-  mcpCodeModeDescription,
+  mcpCodeModeMetadata,
   parseMcpToolName,
-  resourceCodeModeDescription,
+  resourceCodeModeMetadata,
 } from './mcp-tools.js'
+import {
+  OFFICIAL_NESTED_TOOL_METADATA,
+  codeModeToolEntry,
+  codeModeAllToolsSchemaEnabled,
+  normalizeCodeModeIdentifier,
+  parseNamespaceDeclarationSuffix,
+  renderCodeModeSignature,
+} from './all-tools.js'
 import { applyCodexPatch, formatApplyPatchExecOutput } from './apply-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
 import { rememberImageOriginal } from './image-originals.js'
@@ -1322,6 +1330,14 @@ export function registerTools(ctx, config = {}) {
       ['update_goal', 'Tools in the goals namespace.\n\nexec tool declaration:\n```ts\ndeclare const tools: { goals__update_goal(args: {\n  // Required. `paused` requires an explicit user request. Set to `complete` only when the objective is achieved and no required work remains. Set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. After a previously blocked goal is resumed, the resumed run starts a fresh blocked audit.\n  status: "complete" | "blocked" | "paused";\n}): Promise<unknown>; };\n```'],
       ['request_user_input', 'Ask the user questions.\n\nexec tool declaration:\n```ts\ndeclare const tools: { message_user__request_user_input(args: {\n  // Questions to show the user. Prefer 1 and do not exceed 3\n  questions: Array<{\n  // Short header label shown in the UI (12 or fewer chars).\n  header: string;\n  // Stable identifier for mapping answers (snake_case).\n  id: string;\n  // Provide 2-3 mutually exclusive choices. Put the recommended option first and suffix its label with "(Recommended)". Do not include an "Other" option in this list; the client will add a free-form "Other" option automatically.\n  options: Array<{\n  // One short sentence explaining impact/tradeoff if selected.\n  description: string;\n  // User-facing label (1-5 words).\n  label: string;\n}>;\n  // Single-sentence prompt shown to the user.\n  question: string;\n}>;\n}): Promise<unknown>; };\n```'],
     ])
+    const nestedToolSuffixMetadata = new Map()
+    for (const [dshName, suffix] of nestedToolDescriptionSuffixes) {
+      const metadata = parseNamespaceDeclarationSuffix(suffix)
+      if (metadata !== undefined) nestedToolSuffixMetadata.set(dshName, metadata)
+    }
+    const nestedCatalogFormat = codeModeAllToolsSchemaEnabled(config)
+      ? 'structured'
+      : 'legacy'
     const nestedRegisteredNames = (exec) => {
       try {
         const found = exec?.agent !== undefined ? ctx.tools.getAll?.(exec.agent) : ctx.tools.getAll?.()
@@ -1351,19 +1367,51 @@ export function registerTools(ctx, config = {}) {
     const collectNestedTools = (exec) => {
       const seen = new Set()
       const list = []
-      const add = (name, description) => {
+      const add = (name, description, tool) => {
         if (typeof name !== 'string' || name.length === 0) return
         if (nestedBlockedTools.has(name)) return
         if (config.includeDshSkills === false && (name === 'skills__list' || name === 'skills__read')) return
         const exposedName = nestedToolNameMap.get(name) ?? name
-        if (seen.has(exposedName)) return
-        seen.add(exposedName)
+        const seenName = normalizeCodeModeIdentifier(exposedName)
+        if (seen.has(seenName)) return
+        seen.add(seenName)
         const rawDescription = String(description ?? '')
-        const suffix = nestedToolDescriptionSuffixes.get(name)
-        const exposedDescription = suffix !== undefined && rawDescription.length > 0
-          ? `${rawDescription.trimEnd()}\n\n${suffix}`
-          : rawDescription
-        list.push({ name: exposedName, description: exposedDescription })
+        let metadata
+        const official = OFFICIAL_NESTED_TOOL_METADATA[name]
+        if (official !== undefined) {
+          metadata = official
+        } else if (nestedToolSuffixMetadata.has(name)) {
+          metadata = { description: rawDescription, ...nestedToolSuffixMetadata.get(name) }
+        } else if (isMcpResourceToolName(name)) {
+          metadata = resourceCodeModeMetadata(name) ?? { description: rawDescription }
+        } else if (isMcpToolName(name)) {
+          const parsed = parseMcpToolName(name)
+          metadata = mcpCodeModeMetadata({
+            name,
+            description: rawDescription,
+            server: parsed?.server,
+            instructions: getMcpServerInstructions(parsed?.server),
+            inputSchema: tool?.parameters,
+            outputSchema: mcpOutputSchemaOf(tool),
+          })
+        } else {
+          const namespaceDescription = name.startsWith('skills__')
+            ? 'Tools in the skills namespace.'
+            : name.startsWith('goals__')
+              ? 'Tools in the goals namespace.'
+              : name.startsWith('message_user__')
+                ? 'Ask the user questions.'
+                : ''
+          metadata = {
+            description: rawDescription,
+            namespaceDescription,
+            signature: renderCodeModeSignature(exposedName, {
+              inputSchema: tool?.parameters,
+              outputSchema: tool?.output?.schema,
+            }),
+          }
+        }
+        list.push(codeModeToolEntry({ name: exposedName, metadata, catalogFormat: nestedCatalogFormat }))
       }
       let tools = []
       let listed = false
@@ -1389,22 +1437,7 @@ export function registerTools(ctx, config = {}) {
       }
       for (const tool of tools) {
         if (tool === null || typeof tool !== 'object') continue
-        const toolName = String(tool.name ?? '')
-        let description = tool.description ?? ''
-        if (isMcpResourceToolName(toolName)) {
-          description = resourceCodeModeDescription(toolName) ?? description
-        } else if (isMcpToolName(toolName)) {
-          const parsed = parseMcpToolName(toolName)
-          description = mcpCodeModeDescription({
-            name: toolName,
-            description,
-            server: parsed?.server,
-            instructions: getMcpServerInstructions(parsed?.server),
-            inputSchema: tool.parameters,
-            outputSchema: mcpOutputSchemaOf(tool),
-          })
-        }
-        add(toolName, description)
+        add(String(tool.name ?? ''), tool.description ?? '', tool)
       }
       if (!listed) {
         add('exec_command', 'Runs a command in a PTY, returning output or a session ID for ongoing interaction.')
@@ -1417,9 +1450,7 @@ export function registerTools(ctx, config = {}) {
       // when no MCP servers are configured; their list calls return empty
       // collections and are visible inside Code Mode.
       for (const fallback of nestedMcpResourceTools) {
-        if (!seen.has(fallback.name)) {
-          add(fallback.name, resourceCodeModeDescription(fallback.name) ?? fallback.description)
-        }
+        add(fallback.name, fallback.description)
       }
       list.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
       return list

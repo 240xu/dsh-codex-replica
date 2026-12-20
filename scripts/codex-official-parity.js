@@ -1024,6 +1024,22 @@ function rliteStoreErrorScenario() {
   }
 }
 
+function rliteAllToolsScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Print ALL_TOOLS from code mode and report.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_alltools', type: 'custom_tool_call', status: 'completed', call_id: 'call_alltools', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS))\n' }] },
+        okResponse('ALLTOOLS-DONE'),
+      ],
+    },
+  }
+}
+
 function toolSearchScenario() {
   const queries = ['spawn_agent', 'goal budget token', 'user question ask', 'message', 'web search']
   const responses = queries.map((query, index) => ({
@@ -3609,6 +3625,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteStoreScenario()]
   : args.scenario === 'rlite-store-error'
     ? [rliteStoreErrorScenario()]
+  : args.scenario === 'rlite-alltools'
+    ? [rliteAllToolsScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'

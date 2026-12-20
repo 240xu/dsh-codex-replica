@@ -258,6 +258,24 @@ execution:
   authority, pagination, bounded resource reads, path traversal rejection) and
   exposes them as the `skills` namespace. File-backed skills are read via
   `exec_command` like Codex; pathless skills are loaded via `skills.read`.
+- **Code Mode ALL_TOOLS**: `exec` exposes the official rust-v0.179.0 nested
+  tool metadata. Legacy catalog entries are `{ name, description }` with the
+  base description, optional namespace description, and the
+  `exec tool declaration` TypeScript signature appended; built-in declarations
+  are parsed from `assets/gpt-6.3-astra/additional_tools.json`, goals and
+  message_user retain their official declarations, MCP tools include server
+  instructions and normalized identifiers, and skills tools use the `skills`
+  namespace with generated declarations. Unknown dynamic tools fall back to
+  their own description/schema (`unknown` when absent). Setting
+  `codeModeAllToolsSchema: true` (or `features.code_mode_all_tools_schema`)
+  selects the official structured catalog (`{ name, description, signature }`
+  with declarations removed from descriptions and the two matching `exec`
+  prompt lines switched); it defaults to legacy because the upstream feature is
+  under-development with a `null` model override. Official `gpt-6.3-astra`
+  `ALL_TOOLS` is identical across `low`/`medium`/`high`/`xhigh`/`max` and
+  `gpt-6.1-sol`; classic `gpt-5.5` has no Code Mode `exec`. The
+  `--scenario rlite-alltools` differential fixture prints full
+  `JSON.stringify(ALL_TOOLS)` for strict body/header/key-order comparison.
 - **Plugin tools**: `extraTools` is an explicit allowlist for DSH plugin tool
   names; it does not auto-expose other host tools. DSH plugins can still supply
   skills through `ctx.skills` or services consumed by Codex tools. Because the
@@ -941,7 +959,8 @@ provider.
    `--scenario system-skills` (recreates a clean `CODEX_HOME` for DSH, keeping
    only `installation_id`, so DSH must install the bundled system skills itself
    before rendering `<skills_instructions>`), Code Mode
-   yield_control cells, `notify`, multi-agent lifecycle/notification flows
+   yield_control cells, `notify`, `--scenario rlite-alltools` (full
+   `JSON.stringify(ALL_TOOLS)` metadata), multi-agent lifecycle/notification flows
    (including V2 `list_agents`, queue-only `send_message`/`followup_task`
    MESSAGE/NEW_TASK flows, encrypted vs plaintext `encrypted_function_args`,
    `fork_turns: "none"` child tool pruning, `interrupt_agent` + post-interrupt

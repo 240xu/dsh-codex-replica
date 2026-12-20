@@ -106,14 +106,15 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
 
   function normalizeToolIdentifier(name) {
-    const characters = Array.from(String(name));
     let normalized = '';
-    for (let index = 0; index < characters.length; index += 1) {
-      const character = characters[index];
-      const valid = index === 0
-        ? /^[A-Za-z_$]$/.test(character)
-        : /^[A-Za-z0-9_$]$/.test(character);
-      normalized += valid ? character : '_';
+    for (const ch of String(name)) {
+      const code = ch.codePointAt(0);
+      const asciiAlpha = (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+      const asciiDigit = code >= 48 && code <= 57;
+      const valid = normalized.length === 0
+        ? (ch === '_' || ch === '$' || asciiAlpha)
+        : (ch === '_' || ch === '$' || asciiAlpha || asciiDigit);
+      normalized += valid ? ch : '_';
     }
     return normalized.length === 0 ? '_' : normalized;
   }
@@ -143,7 +144,11 @@ const BOOTSTRAP_SOURCE = String.raw`
         configurable: false,
       });
     }
-    allTools.push(Object.freeze({ name: identifier, description }));
+    if (typeof spec.signature === 'string') {
+      allTools.push(Object.freeze({ name: identifier, description, signature: spec.signature }));
+    } else {
+      allTools.push(Object.freeze({ name: identifier, description }));
+    }
   }
   Object.freeze(allTools);
   Object.freeze(tools);

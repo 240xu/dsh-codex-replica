@@ -2310,6 +2310,128 @@ test('Code Mode ALL_TOOLS matches the official clean RLite nested tool catalog',
   await dispose()
 })
 
+test('Code Mode ALL_TOOLS matches official GPT-6.3 descriptions and exec declarations', async () => {
+  const { readFileSync } = await import('node:fs')
+  const expected = JSON.parse(readFileSync(
+    new URL('./fixtures/official-gpt-6.3-all-tools.json', import.meta.url),
+    'utf8',
+  ))
+  const { tools, dispose } = makeExecHarness({ services: { goals: {} } })
+  try {
+    const result = await tools.get('exec').execute({
+      input: 'text(JSON.stringify(ALL_TOOLS))',
+    }, {
+      agent: { id: 'alltools-official', session: { id: 'alltools-official-session' } },
+      callId: 'call-alltools-official',
+      signal: undefined,
+    })
+    assert.match(result, /Script completed/)
+    const parsed = JSON.parse(/Output:\n(\[.*\])/.exec(result)[1])
+    assert.deepEqual(parsed, expected)
+  } finally {
+    await dispose()
+  }
+})
+
+test('Code Mode ALL_TOOLS structured catalog exposes signatures without inline declarations', async () => {
+  const { readFileSync } = await import('node:fs')
+  const expected = JSON.parse(readFileSync(
+    new URL('./fixtures/official-gpt-6.3-all-tools-structured.json', import.meta.url),
+    'utf8',
+  ))
+  const { tools, dispose } = makeExecHarness({
+    services: { goals: {} },
+    config: { codeModeAllToolsSchema: true },
+  })
+  try {
+    const result = await tools.get('exec').execute({
+      input: 'text(JSON.stringify(ALL_TOOLS))',
+    }, {
+      agent: { id: 'alltools-structured', session: { id: 'alltools-structured-session' } },
+      callId: 'call-alltools-structured',
+      signal: undefined,
+    })
+    assert.match(result, /Script completed/)
+    const parsed = JSON.parse(/Output:\n(\[.*\])/.exec(result)[1])
+    assert.deepEqual(parsed, expected)
+    assert.deepEqual(Object.keys(parsed[0]), ['name', 'description', 'signature'])
+    assert.equal(parsed.some((entry) => entry.description.includes('exec tool declaration')), false)
+  } finally {
+    await dispose()
+  }
+})
+
+test('Code Mode ALL_TOOLS generates MCP, skills, and unknown tool declarations', async () => {
+  const { setMcpServerInstructions, resetMcpServerInstructions } = await import('../src/mcp-state.js')
+  setMcpServerInstructions('open-design', 'Design server instructions.')
+  const { tools, dispose } = makeExecHarness({ services: { skills: {} } })
+  try {
+    tools.set('mcp__open-design__get_file', {
+      name: 'mcp__open-design__get_file',
+      description: 'Read a design file',
+      parameters: {
+        type: 'object',
+        properties: { file_id: { type: 'string', description: 'The file id.' } },
+        required: ['file_id'],
+        additionalProperties: false,
+      },
+      execute: async () => 'x',
+    })
+    tools.set('plugin_tool', {
+      name: 'plugin_tool',
+      description: 'Plugin fallback.',
+      parameters: {
+        type: 'object',
+        properties: {
+          b: { type: 'string', description: 'B field.' },
+          a: { type: 'number' },
+        },
+        required: ['a'],
+        additionalProperties: false,
+      },
+      execute: async () => 'x',
+    })
+    tools.set('plugin_tool_no_schema', {
+      name: 'plugin_tool_no_schema',
+      description: 'No schema fallback.',
+      execute: async () => 'x',
+    })
+    const result = await tools.get('exec').execute({
+      input: 'text(JSON.stringify(ALL_TOOLS))',
+    }, {
+      agent: { id: 'alltools-generated', session: { id: 'alltools-generated-session' } },
+      callId: 'call-alltools-generated',
+      signal: undefined,
+    })
+    assert.match(result, /Script completed/)
+    const entries = new Map(JSON.parse(/Output:\n(\[.*\])/.exec(result)[1]).map((entry) => [entry.name, entry.description]))
+
+    assert.equal(entries.get('mcp__open_design__get_file'),
+      'Read a design file\n\nDesign server instructions.\n\n'
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { mcp__open_design__get_file(args: {\n'
+      + '  // The file id.\n  file_id: string;\n}): Promise<CallToolResult>; };\n```')
+
+    assert.equal(entries.get('skills__list'),
+      'List skills, optionally filtered by plugin name or authority. Returns each skill\'s authority, package, and main_resource. Pass the package to skills.read, and pass next_cursor back as cursor to continue.\n\n'
+      + 'Tools in the skills namespace.\n\n'
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { skills__list(args: { authority?: { kind: "host"; }; cursor?: string; plugin?: string; }): Promise<string>; };\n```')
+    assert.equal(entries.get('skills__read'),
+      'Read one page from a skill. Pass its provided package directly; root aliases are resolved automatically. Omit resource to read SKILL.md; to read another file, use the same package and pass the file\'s relative path as resource. For local skills, skill_root is the skill\'s absolute directory and can be used to locate bundled scripts. Pass next_cursor back as cursor to continue the same snapshot while it is cached; omit cursor to read again.\n\n'
+      + 'Tools in the skills namespace.\n\n'
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { skills__read(args: { cursor?: string; package: string; resource?: string; }): Promise<string>; };\n```')
+
+    assert.equal(entries.get('plugin_tool'),
+      'Plugin fallback.\n\n'
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { plugin_tool(args: {\n  a: number;\n  // B field.\n  b?: string;\n}): Promise<unknown>; };\n```')
+    assert.equal(entries.get('plugin_tool_no_schema'),
+      'No schema fallback.\n\n'
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { plugin_tool_no_schema(args: unknown): Promise<unknown>; };\n```')
+  } finally {
+    await dispose()
+    resetMcpServerInstructions()
+  }
+})
+
 test('Code Mode nested namespace calls map to DSH tool names and MCP resources fall back to empty lists', async () => {
   const { ctx, tools, dispose } = makeExecHarness()
   const called = []

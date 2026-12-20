@@ -45,6 +45,7 @@ export function apply(ctx, config = {}) {
     extraTools: config.extraTools,
     includeDshSkills: config.includeDshSkills,
     updatePlanEnabled: config.enableUpdatePlan === true,
+    codeModeAllToolsSchema: config.codeModeAllToolsSchema ?? config.features?.code_mode_all_tools_schema,
     reviewModel: config.reviewModel ?? config.review_model,
   })
   const state = {

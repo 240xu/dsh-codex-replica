@@ -19,6 +19,7 @@ import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsCatalog, PACKAGE_GUIDANCE } from './skills-discovery.js'
 import { reviewRubricText } from './modes.js'
 import { adjustReviewEffort, resolveReviewModel } from './review.js'
+import { applyStructuredExecDescription, codeModeAllToolsSchemaEnabled } from './all-tools.js'
 import { getCompactionCarryover } from './compaction-state.js'
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
@@ -1903,6 +1904,17 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       v2Surface,
       forkSnapshot !== undefined,
     )
+    if (codeModeAllToolsSchemaEnabled(config)) {
+      additionalTools = additionalTools.map((namespace) => {
+        if (namespace.name !== 'functions') return namespace
+        return {
+          ...namespace,
+          tools: (namespace.tools ?? []).map((tool) => (tool.name === 'exec'
+            ? { ...tool, description: applyStructuredExecDescription(tool.description) }
+            : tool)),
+        }
+      })
+    }
     const availableTools = new Map((options.tools ?? []).map((tool) => [tool?.name, tool]))
     if (skillsToolsVisible) {
       const members = [['skills__list', 'list'], ['skills__read', 'read']]

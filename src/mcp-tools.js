@@ -5,6 +5,7 @@
 // and Code Mode nested-tool catalog.
 
 import { getMcpServerInstructions } from './mcp-state.js'
+import { composeCodeModeDescription, normalizeCodeModeIdentifier } from './all-tools.js'
 
 const MCP_PREFIX = 'mcp__'
 const MCP_LOADER_SUFFIX = '__load_tools'
@@ -402,7 +403,7 @@ export function tsTypeForSchema(inputSchema) {
   return variants.join(' | ')
 }
 
-export function execToolDeclaration(name, inputSchema, { outputSchema, resourceTool = false } = {}) {
+export function execToolSignature(name, inputSchema, { outputSchema, resourceTool = false } = {}) {
   const normalized = normalizeMcpSchema(inputSchema ?? { type: 'object', properties: {} })
   const argsType = isObjectSchema(normalized) || Object.keys(normalized).length === 0
     ? (Object.keys(normalized).length === 0 ? '{}' : tsTypeForSchema(normalized))
@@ -412,22 +413,40 @@ export function execToolDeclaration(name, inputSchema, { outputSchema, resourceT
     : outputSchema === undefined
       ? 'Promise<CallToolResult>'
       : `Promise<CallToolResult<${tsTypeForSchema(outputSchema)}>>`
-  return `exec tool declaration:\n\`\`\`ts\ndeclare const tools: { ${name}(args: ${argsType}): ${returnType}; };\n\`\`\``
+  return `${normalizeCodeModeIdentifier(name)}(args: ${argsType}): ${returnType};`
 }
 
-export function mcpCodeModeDescription({ name, description, server, instructions, inputSchema, outputSchema }) {
-  const parts = []
-  if (typeof description === 'string' && description.length > 0) parts.push(description)
-  const namespaceText = typeof instructions === 'string' ? instructions.trim() : ''
-  if (namespaceText.length > 0) parts.push(namespaceText)
-  parts.push(execToolDeclaration(name, inputSchema, { outputSchema }))
-  return parts.join('\n\n')
+export function execToolDeclaration(name, inputSchema, options = {}) {
+  return `exec tool declaration:\n\`\`\`ts\ndeclare const tools: { ${execToolSignature(name, inputSchema, options)} };\n\`\`\``
+}
+
+export function mcpCodeModeMetadata({ name, description, server, instructions, inputSchema, outputSchema }) {
+  void server
+  return {
+    description: typeof description === 'string' ? description : String(description ?? ''),
+    namespaceDescription: typeof instructions === 'string' ? instructions : '',
+    signature: execToolSignature(name, inputSchema, { outputSchema }),
+  }
+}
+
+export function mcpCodeModeDescription(params) {
+  return composeCodeModeDescription(mcpCodeModeMetadata(params), 'legacy')
+}
+
+export function resourceCodeModeMetadata(name) {
+  const definition = mcpResourceToolDefinition(name)
+  if (definition === undefined) return undefined
+  return {
+    description: definition.description,
+    namespaceDescription: '',
+    signature: execToolSignature(name, definition.parameters, { resourceTool: true }),
+  }
 }
 
 export function resourceCodeModeDescription(name) {
-  const definition = mcpResourceToolDefinition(name)
-  if (definition === undefined) return undefined
-  return `${definition.description}\n\n${execToolDeclaration(name, definition.parameters, { resourceTool: true })}`
+  const metadata = resourceCodeModeMetadata(name)
+  if (metadata === undefined) return undefined
+  return composeCodeModeDescription(metadata, 'legacy')
 }
 
 export function officialMcpRpcErrorText(server, rawName, code, message) {
