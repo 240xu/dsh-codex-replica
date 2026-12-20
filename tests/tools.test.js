@@ -2363,6 +2363,25 @@ test('Code Mode notify validates non-empty text and stringifies undefined/null l
   await dispose()
 })
 
+test('Code Mode replaces a leading digit in nested tool identifiers like official', async () => {
+  const { tools, dispose } = makeExecHarness()
+  tools.set('123tool', {
+    name: '123tool',
+    description: 'Digit-prefixed tool',
+    execute: async () => 'ok',
+  })
+  const result = await tools.get('exec').execute({
+    input: 'text(typeof tools._23tool); text(typeof tools._123tool); text(ALL_TOOLS.some((tool) => tool.name === "_23tool"))',
+  }, {
+    agent: { id: 'ident-agent', session: { id: 'ident-session' } },
+    callId: 'c-ident',
+    signal: undefined,
+  })
+  assert.match(result, /Script completed/)
+  assert.match(result, /Output:\nfunction\0undefined\0true/)
+  await dispose()
+})
+
 test('Code Mode image() and audio() render typed media blocks in output order', async () => {
   const { tools, dispose } = makeExecHarness()
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='

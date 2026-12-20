@@ -106,9 +106,16 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
 
   function normalizeToolIdentifier(name) {
-    let normalized = String(name).replace(/[^A-Za-z0-9_$]/g, '_');
-    if (/^[0-9]/.test(normalized)) normalized = '_' + normalized;
-    return normalized;
+    const characters = Array.from(String(name));
+    let normalized = '';
+    for (let index = 0; index < characters.length; index += 1) {
+      const character = characters[index];
+      const valid = index === 0
+        ? /^[A-Za-z_$]$/.test(character)
+        : /^[A-Za-z0-9_$]$/.test(character);
+      normalized += valid ? character : '_';
+    }
+    return normalized.length === 0 ? '_' : normalized;
   }
   const specs = JSON.parse(toolsJson);
   const tools = Object.create(null);
