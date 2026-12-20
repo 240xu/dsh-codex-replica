@@ -1032,10 +1032,14 @@ provider.
      `turn/start` -> `task_started`/`turn_context`/`thread_settings_applied`,
      `user/message`/`assistant/message`/`tool/result` -> official
      `response_item` message/reasoning/function_call/custom_tool_call and
-     function/custom_tool_call_output entries, `assistant/message` usage ->
+     function/custom_tool_call_output entries, DSH relay
+     `agent-message` user prompts unwrapped to the Codex payload, native
+     `tool_search_call`/`tool_search_output` entries, `assistant/message` usage ->
      `token_usage_record`/`token_count`, `turn/end` -> `task_complete`) plus
      the just-completed response output at `PostModelRequest` time (because DSH
-     appends `assistant/message` only after the stream generator returns). This
+     appends `assistant/message` only after the stream generator returns).
+     Completed response IDs are retained per turn in completion order so later
+     `token_usage_record` rows carry the official `response_id`. This
      reproduces official snapshot timing: `UserPromptSubmit` lacks the user
      prompt, `PreModelRequest` includes it, `PostToolUse` lacks the current
      tool output, `Stop` lacks `task_complete`, and `SessionEnd` includes it;
@@ -1044,9 +1048,11 @@ provider.
      exec_command + apply_patch + reasoning + final message. Residuals: the
      shadow is schema/conversation-equivalent, not byte-identical (official
      `world_state`, item-completed metadata passthrough, developer/skills
-     message, compaction records, and some token metadata are omitted or
+     message, compaction `compacted` records, and some token metadata are omitted or
      simplified; `base_instructions.text` is empty until a system/message event
-     exists; `token_usage_record.response_id` may be null; the host-private path
+     exists; `tool_search_output.tools` is simplified to `[]` because DSH's
+     tool result text lacks Codex namespace tool specs; response-id matching is
+     by completion order and can drift after retries/resume; the host-private path
      prefix differs; official rollout files persist while the shadow is cleaned
      up; `SubagentStart`'s child shadow starts with only `session_meta` until
      child events exist; standalone manual-compaction shadow history uses the
@@ -1057,8 +1063,9 @@ provider.
      same UUID when opening or switching a turn (including pre-turn compaction)
      so `PreModelRequest`/`PostModelRequest`, tool hooks, `Stop`, `Interrupt`,
      and transcript `turn_context.turn_id` agree within a turn and remain
-     stable across resume. `SubagentStart` uses the parent turn UUID and
-     `SubagentStop` the child turn UUID; `SessionStart`/`SessionEnd` omit
+     stable across resume. `SubagentStart` uses the child's first-turn UUID
+     (matching the child rollout's `turn_context`) and `SubagentStop` the child
+     turn UUID; `SessionStart`/`SessionEnd` omit
      `turn_id` on both sides. Residuals: the value differs from official's
      time-ordered UUIDv7; standalone manual compaction's `PreCompact`/
      `PostCompact` hooks use the current DSH turn UUID while the compaction
@@ -1088,25 +1095,79 @@ provider.
      (validated against official `app-server` `hooks/list` current hashes).
      `loadHooksConfig` reads `$CODEX_HOME/config.toml` `[hooks.state."<key>"]`
      (nested table or `[hooks.state]` inline table) `enabled` and
-     `trusted_hash`; malformed entries are ignored, `enabled:false` disables
+     `trusted_hash`/`trusted_content_hash`; malformed entries are ignored, `enabled:false` disables
      even under bypass trust, and config.toml changes invalidate the
      registerHooks cache. Legacy DSH `file:` keys and the previous DSH JSON
      identity hash are still accepted via `hookStates`/`hook.key`/
      `hook.legacyHash`. `hooks-trust-config` runs both sides with
      `hooksBypassTrust: false` and a trusted `config.toml` entry, verifying the
      trusted hook injects context while an untrusted sibling does not.
-     Residuals: only `$CODEX_HOME/config.toml` user state is read (no TOML
-     hook-event declarations, managed/plugin hook layers, or official
-     config-layer origin tracking); legacy `hookStates` is merged field-wise
-     like a higher-precedence session layer.
+     Discovery now models Codex's readable config layers and origins:
+     - TOML hook declarations (`[[hooks.<Event>]]` / `[[hooks.<Event>.hooks]]`
+       and inline arrays/tables) from the system config (`/etc/codex/config.toml`,
+       managed), user `$CODEX_HOME/config.toml`, project `.codex/config.toml`
+       (only with `hooksTrustProject`), and legacy
+       `/etc/codex/managed_config.toml` (managed), alongside each layer's
+       `hooks.json` (JSON hooks processed before TOML hooks within a layer,
+       matching official order). Managed hooks from
+       `/etc/codex/requirements.toml` (`[hooks] managed_dir` + flattened event
+       tables) are prepended, always enabled/trusted even when user state says
+       `enabled:false`, and `allow_managed_hooks_only` skips user/project/plugin
+       layers while keeping managed system/requirements layers.
+     - Enabled Codex plugin hook bundles from `$CODEX_HOME/plugins/cache` +
+       `[plugins."<id>"] enabled=true`: file or inline manifest `hooks`,
+       official plugin keys `<plugin_id>:<source_relative_path>:<event>:<group>:<handler>`,
+       plugin `declaration_hash/content_hash` (`currentHash`), official bundle
+       fingerprint (`codex-plugin-bundle-v1`, ignoring `__pycache__`/`.venv`/
+       `*.pyc`/`*.egg-info`, verified byte-for-byte against official
+       `hooks/list`), `trusted_content_hash`/legacy `.hook-trust` baseline
+       migration, and `PLUGIN_ROOT`/`CLAUDE_PLUGIN_ROOT`/`PLUGIN_DATA`/
+       `CLAUDE_PLUGIN_DATA` hook env.
+     - `discoverHooks()` exposes per-handler origin metadata (`hook.hookSource`,
+       `hook.isManaged`, `hook.origin.{layer,source,sourcePath,pluginId}`,
+       `hook.trustStatus`, `hook.enabled`, `hook.allowed`, `hook.displayOrder`)
+       and source layers for inspection. `hooks-toml-config` verifies TOML
+       declarations + trusted-hash execution without bypass; `hooks-plugin-layer`
+       verifies plugin discovery/env/context; `hooks-subagent` verifies
+       SubagentStart/SubagentStop parent/child shadow transcripts.
+     Residuals: only bundle-readable local layers are read (no cloud-managed
+     enterprise requirements bundles, MDM/macOS managed preferences, packaged
+     defaults, session-flag TOML hook declarations, profile-specific user
+     config layers, or hooks disabled-reason/config-origin fingerprints);
+     requirements layer composition conflicts are simplified; the TOML reader
+     supports the hook subset (no multiline/triple-quoted strings); plugin
+     cache resolution picks the last sorted cached version and does not model
+     DSH/Codex installed-marketplace metadata, bundled allowlisted cleanup hooks,
+     app-connector hook special cases, or execution-time cancellation-bounded
+     content fingerprints; user `config.toml` + `hookStates` remain the only
+     state layers (matching official user/session-flag state filtering); legacy
+     `file:` keys/old DSH hashes remain accepted.
    - `PreModelRequest`/`PostModelRequest` MCP `structuredContent.
      extra_codex_rollout_budget_units` is validated and summed per official
      rules (billable only for completed or failed-with-usage Post hooks;
      successful hooks only; invalid non-object/non-number/negative/NaN values
-     reported; overflow detected) and exposed as `outcome.hookCharge`; DSH has
-     no rollout-budget host account, so usage accounting/tool-dispatch gating
-     remains unimplemented. `background_compaction` model-request hooks are
-     still never emitted because DSH has no background consolidation request.
+     reported; overflow detected) and exposed as `outcome.hookCharge`.
+     `Feature::RolloutBudget` is `under development` with default false (official
+     `codex features list`; config validation requires `limit_tokens` xor
+     `limit_budget` plus `reminder_at_remaining_tokens`), and its host account
+     is stateful across root/child threads: it records provider
+     `codex_rollout_budget_units` + hook units weighted from provider usage
+     (`core/src/agent/control/budget.rs`, `core/src/session/rollout_budget.rs`),
+     injects the developer `<rollout_budget>You have N weighted tokens left in
+     the shared session token budget.</rollout_budget>` reminder
+     (`core/src/context/rollout_budget.rs`), checks before sampling
+     (`hook_runtime/sampling.rs`), turn admission (`session/turn_input.rs`),
+     tool start (`rollout budget exhausted`) and compaction/guardian accounting.
+     DSH has no shared host rollout-budget account, provider
+     `codex_rollout_budget_units` usage plumbing, reminder injection, turn
+     admission, or tool-dispatch gate; bundle hooks can only validate/surface
+     hook charges, so this is documented as host-only (would require host
+     runtime support, not a hooks bridge feature). Likewise
+     `Feature::AsyncCompaction` is `under development` with default false;
+     official background compaction (`SamplingKind::BackgroundCompaction` in
+     `compact_remote_v2.rs`/`session/async_compaction.rs`) is not emitted by
+     DSH's synchronous compaction pipeline and is retained as a host-only
+     residual rather than synthesizing a fake model request.
    History tool-output pruning is aligned with Codex's live-history policy:
    gpt-5.5's `truncation_policy` is 10,000 tokens
    (models-manager/models.json), Codex multiplies it by the 1.2 serialization
@@ -1312,7 +1373,8 @@ provider.
    `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,
    `hooks-model-request`, `hooks-permission-allow`,
    `hooks-permission-deny`, `hooks-mcp-tool`, `hooks-transcript`,
-   `hooks-env-exact`, `hooks-trust-config`) covering
+   `hooks-env-exact`, `hooks-trust-config`, `hooks-toml-config`,
+   `hooks-plugin-layer`, `hooks-subagent`) covering
    model-visible hook additional context, deny, `updatedInput` rewrites
    (`exec_command` and `view_image`), post-tool blocking, Stop continuation,
    config compatibility, hook cwd/environment probes, Pre/PostModelRequest
@@ -1322,7 +1384,10 @@ provider.
    hook handlers (placeholder expansion, mock MCP server call log, model-visible
    context and block output), shadow rollout transcript semantics/timing/turn
    IDs/0600 privacy, official-mode hook environment replay, and
-   `config.toml` `[hooks.state]` trusted-hash execution. Hook scenarios pass
+   `config.toml` `[hooks.state]` trusted-hash execution, TOML hook
+   declarations with trusted-hash execution, Codex plugin hook bundles with
+   official hashes/plugin env, and SubagentStart/SubagentStop parent/child
+   shadow transcripts. Hook scenarios pass
    official `--dangerously-bypass-hook-trust` for trusted fixtures and wire the
    replica preset's `hooksBypassTrust`/`hookStates` (setting
    `hooksBypassTrust: false` for `hooks-untrusted`), and also validate captured
@@ -1336,12 +1401,26 @@ provider.
    `turn_context` agreement, and transcript privacy; `hooks-trust-config` runs
    without bypass trust and validates `config.toml` `[hooks.state]` trusted
    hash injection and untrusted-sibling skip on both sides;
+   `hooks-toml-config` declares hooks in `config.toml` (TOML) and validates
+   trusted-hash execution on both sides without bypass; `hooks-plugin-layer`
+   enables a Codex plugin cache bundle (`[plugins."sample@test"] enabled=true`)
+   and validates `PLUGIN_ROOT`/`CLAUDE_PLUGIN_ROOT`/`PLUGIN_DATA`/
+   `CLAUDE_PLUGIN_DATA` env, model-visible context, and plugin log on both
+   sides; `hooks-subagent` runs a classic multi-agent spawn and validates
+   SubagentStart child turn UUID/transcript, SubagentStop parent/child rollout
+   paths (`transcript_path` parent, `agent_transcript_path` child), 0600
+   shadow privacy, filtered parent/child response items (opaque IDs/nicknames
+   normalized), and `CHILD-OK` child transcript parity;
    `hooks-model-request` validates the Pre/Post JSONL payloads, ID relationships,
    token usage, and observer-output isolation; `hooks-permission-*` validate
    the PermissionRequest payload and exact model-visible allow/deny results;
    `hooks-mcp-tool` validates the mock MCP server's expanded arguments log and
-   model-visible output. Interrupt and the remaining official-only residuals
-   are unit-tested and documented above.
+   model-visible output. Interrupt has no clean non-interactive parity seam
+   (official parity drives one-shot `codex exec`, while DSH drives a separate
+   SDK client process whose termination does not expose a deterministic
+   turn-interrupt API), so Interrupt remains unit-tested; the remaining
+   official-only residuals (host rollout budget, async background compaction)
+   are documented above.
    Compaction scenarios intentionally use a non-git
    workspace because official compaction `workspaces` metadata is published
    asynchronously and can be absent, hash-only, or complete; review and
@@ -1443,4 +1522,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 558 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 567 passing)

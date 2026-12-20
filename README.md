@@ -34,7 +34,12 @@ It supplies:
   `mcp_tool` handlers, official-shaped shadow rollout JSONL transcripts
   (`transcript_path`/`agent_transcript_path`), per-turn UUID `turn_id` shared
   with model requests, session-snapshot hook environments (scrubbed by default,
-  `hooksEnvMode: "official"` for exact replay), and official trust key/hash &
+  `hooksEnvMode: "official"` for exact replay), TOML hook declarations and
+  config-layer discovery (system/user/project/legacy-managed config plus
+  `/etc/codex/requirements.toml` managed hooks and `allow_managed_hooks_only`),
+  enabled Codex plugin hook bundles (official declaration/content hashes,
+  `.hook-trust` baseline migration, `trusted_content_hash`, and
+  `PLUGIN_ROOT`/`PLUGIN_DATA` env), and official trust key/hash &
   `$CODEX_HOME/config.toml` `[hooks.state]` reading (plus
   `hooksBypassTrust`/`hookStates`, with project hooks behind
   `hooksTrustProject`);
@@ -193,13 +198,16 @@ normalization and `{{match.N}}` fixture matching. The hooks scenarios
 `hooks-postblock`, `hooks-stop`, `hooks-untrusted`, `hooks-config-compat`,
 `hooks-rewrite-image`, `hooks-env`, `hooks-model-request`,
 `hooks-permission-allow`, `hooks-permission-deny`, `hooks-mcp-tool`,
-`hooks-transcript`, `hooks-env-exact`, `hooks-trust-config`) cover hook
+`hooks-transcript`, `hooks-env-exact`, `hooks-trust-config`,
+`hooks-toml-config`, `hooks-plugin-layer`, `hooks-subagent`) cover hook
 additional context, deny, `updatedInput` rewrites, post-tool blocking, Stop
 continuations, config compatibility, image rewrites, hook cwd/environment
 probes, model request observer payloads, PermissionRequest approval
 allow/deny, `mcp_tool` execution with placeholder expansion, shadow rollout
 transcript semantics/timing/turn IDs, official-mode hook environments, and
-`config.toml` `[hooks.state]` trust. They pair the
+`config.toml` `[hooks.state]` trust, TOML hook declarations with trusted-hash
+execution, Codex plugin hook bundles with plugin env, and parent/child
+SubagentStart/SubagentStop shadow rollout transcripts. They pair the
 official `--dangerously-bypass-hook-trust` flag with the replica preset's
 `hooksBypassTrust` (and `hookStates`), so `hooks-untrusted` verifies that both
 sides skip untrusted hooks; captured hook logs are validated and written by

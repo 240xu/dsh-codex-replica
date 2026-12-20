@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { waitForCondition } from './helpers/async.js'
 import {
   discoverHookFiles,
+  discoverHooks,
   hookInputForTool,
   hookMatcherMatches,
   hookToolName,
@@ -18,8 +19,14 @@ import {
   runHookEvent,
   runModelRequestHook,
   modelRequestHookCharge,
+  parseOfficialHookStatesToml,
 } from '../src/hooks.js'
 import { ensureShadowTranscript, hookTurnUuid } from '../src/hook-rollout.js'
+import {
+  legacyPluginTrustPath,
+  parseHooksTomlDocument,
+  pluginContentHash,
+} from '../src/hook-config.js'
 import { hookChildEnv } from '../src/env.js'
 
 test('Codex hook matcher supports exact alternation and regex', () => {
@@ -1383,7 +1390,7 @@ test('SubagentStart continue:false stays non-blocking and SubagentStart/Stop use
     assert.equal(startPayload.agent_type, 'default')
     assert.equal(startPayload.cwd, dir)
     assert.equal(startPayload.permission_mode, 'default')
-    assert.equal(startPayload.turn_id, hookTurnUuid('root-session', 2))
+    assert.equal(startPayload.turn_id, hookTurnUuid('child-session', 1))
     assert.match(startPayload.transcript_path, /outputs[/\\]child-session[/\\]sessions[/\\]\d{4}[/\\]\d{2}[/\\]\d{2}[/\\]rollout-.*-child-session\.jsonl$/)
     assert.equal(existsSync(startPayload.transcript_path), true)
     const startRollout = (await readFile(startPayload.transcript_path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
@@ -2928,6 +2935,545 @@ test('PostModelRequest MCP hook budget units follow official validation rules', 
   } finally {
     if (previous === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('TOML hook declarations, config layers, and origin metadata match official Codex', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-toml-layers-'))
+  try {
+    const home = join(dir, 'home')
+    const workspace = join(dir, 'workspace')
+    const projectFolder = join(workspace, '.codex')
+    await mkdir(home, { recursive: true })
+    await mkdir(join(workspace, '.git'), { recursive: true })
+    await mkdir(projectFolder, { recursive: true })
+    const isolate = {
+      codexHome: home,
+      systemConfigPath: join(dir, 'no-system.toml'),
+      requirementsPath: join(dir, 'no-requirements.toml'),
+      legacyManagedConfigPath: join(dir, 'no-legacy.toml'),
+    }
+    const userToml = [
+      '[[hooks.SessionStart]]',
+      'matcher = "startup"',
+      '[[hooks.SessionStart.hooks]]',
+      'type = "command"',
+      `command = ${JSON.stringify(`printf '{}'`)}`,
+      'timeout = 5',
+      'statusMessage = "st"',
+      'onFailure = "block"',
+      'includeWorkspaceRoots = true',
+      'additionalContextLimit = 100',
+      '',
+      '[[hooks.PreToolUse]]',
+      '[[hooks.PreToolUse.hooks]]',
+      'type = "mcp_tool"',
+      'server = "srv"',
+      'tool = "hook"',
+      'input = { output = "x" }',
+      'timeout = 7',
+      'statusMessage = "st2"',
+      'onFailure = "block"',
+      'includeWorkspaceRoots = true',
+      'additionalContextLimit = 0',
+      '',
+    ].join('\n')
+    const userConfigPath = join(home, 'config.toml')
+    await writeFile(userConfigPath, userToml, 'utf8')
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `printf '{}'` }] }] },
+    }), 'utf8')
+    const projectTomlPath = join(projectFolder, 'config.toml')
+    await writeFile(projectTomlPath, [
+      '[[hooks.UserPromptSubmit]]',
+      '[[hooks.UserPromptSubmit.hooks]]',
+      'type = "command"',
+      `command = ${JSON.stringify(`printf '{}'`)}`,
+      '',
+    ].join('\n'), 'utf8')
+    const parsedToml = parseHooksTomlDocument(userToml)
+    assert.equal(parsedToml.hookEventsValid, true)
+    assert.equal(parsedToml.hookEvents.SessionStart[0].matcher, 'startup')
+    assert.deepEqual(parsedToml.hookEvents.PreToolUse[0].hooks[0].input, { output: 'x' })
+
+    const discovered = discoverHooks(workspace, { ...isolate, bypassHookTrust: true })
+    assert.equal(discovered.sources.some((source) => source.kind === 'toml' && source.layerId === 'user'), true)
+    assert.equal(discovered.sources.some((source) => source.kind === 'json' && source.layerId === 'user'), true)
+    const byEvent = (event) => discovered.hooks.find((entry) => entry.eventName === event && entry.layerId === 'user')
+    const pre = byEvent('PreToolUse')
+    const sessionStart = byEvent('SessionStart')
+    const sessionEnd = byEvent('SessionEnd')
+    assert.equal(pre.hook.officialKey, `${userConfigPath}:pre_tool_use:0:0`)
+    assert.equal(pre.hook.hash, 'sha256:8bab8e8e806085fb72fb85ecac2acba7c3b16960538c94a04f9b7eb9ac61bf68')
+    assert.equal(sessionStart.hook.officialKey, `${userConfigPath}:session_start:0:0`)
+    assert.equal(sessionStart.hook.hash, 'sha256:0e0da279c3ddc42a153ab9a5659f82b2fecdb7c7b58c4b198be49b559dcc8579')
+    assert.equal(sessionEnd.hook.officialKey, `${join(home, 'hooks.json')}:session_end:0:0`)
+    assert.equal(pre.hook.hookSource, 'user')
+    assert.equal(pre.hook.isManaged, false)
+    assert.deepEqual(pre.hook.origin, {
+      layer: 'user',
+      source: 'user',
+      sourcePath: userConfigPath,
+      isManaged: false,
+    })
+    // hooks.json is processed before TOML within one config layer.
+    assert.equal(sessionEnd.hook.displayOrder, 0)
+    assert.equal(pre.hook.displayOrder, 1)
+    assert.equal(sessionStart.hook.displayOrder, 2)
+    assert.equal(pre.hook.trustStatus, 'untrusted')
+
+    // Project TOML hooks load only with explicit project trust.
+    const untrustedProject = loadHooksConfig(workspace, { ...isolate, bypassHookTrust: true })
+    assert.equal(untrustedProject.UserPromptSubmit, undefined)
+    const trustedProject = loadHooksConfig(workspace, { ...isolate, bypassHookTrust: true, trustProject: true })
+    assert.equal(trustedProject.UserPromptSubmit[0].hooks[0].command, `printf '{}'`)
+    const projectDiscovered = discoverHooks(workspace, { ...isolate, bypassHookTrust: true, trustProject: true })
+    const projectEntry = projectDiscovered.hooks.find((entry) => entry.eventName === 'UserPromptSubmit')
+    assert.equal(projectEntry.hook.officialKey, `${projectTomlPath}:user_prompt_submit:0:0`)
+    assert.equal(projectEntry.hook.hookSource, 'project')
+    assert.equal(projectEntry.hook.origin.layer, 'project')
+    assert.equal(projectEntry.hook.isManaged, false)
+
+    // TOML hooks are gated by config.toml [hooks.state] like official Codex.
+    const stateToml = [
+      `[hooks.state.${JSON.stringify(sessionStart.hook.officialKey)}]`,
+      `trusted_hash = ${JSON.stringify(sessionStart.hook.hash)}`,
+      '',
+      `[hooks.state.${JSON.stringify(pre.hook.officialKey)}]`,
+      'enabled = false',
+      `trusted_hash = ${JSON.stringify(pre.hook.hash)}`,
+      'trusted_content_hash = "sha256:content"',
+      '',
+    ].join('\n')
+    await writeFile(userConfigPath, `${userToml}\n${stateToml}`, 'utf8')
+    const trusted = loadHooksConfig(workspace, { ...isolate, bypassHookTrust: false })
+    assert.equal(trusted.SessionStart?.[0]?.hooks?.[0]?.command, `printf '{}'`)
+    assert.equal(trusted.PreToolUse, undefined)
+    assert.equal(trusted.SessionEnd, undefined)
+    const parsedStates = parseOfficialHookStatesToml(stateToml)
+    assert.equal(parsedStates[pre.hook.officialKey].enabled, false)
+    assert.equal(parsedStates[pre.hook.officialKey].trustedContentHash, 'sha256:content')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('managed requirements, system, and legacy managed hook layers follow official trust semantics', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-managed-layers-'))
+  try {
+    const home = join(dir, 'home')
+    const workspace = join(dir, 'workspace')
+    const managedDir = join(dir, 'managed-hooks')
+    const systemDir = join(dir, 'system')
+    const systemConfigPath = join(systemDir, 'config.toml')
+    const requirementsPath = join(dir, 'requirements.toml')
+    const legacyManagedConfigPath = join(dir, 'legacy-managed.toml')
+    await mkdir(home, { recursive: true })
+    await mkdir(workspace, { recursive: true })
+    await mkdir(managedDir, { recursive: true })
+    await mkdir(systemDir, { recursive: true })
+    const pluginRoot = join(home, 'plugins', 'cache', 'test', 'sample', 'local')
+    await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+    await mkdir(join(pluginRoot, 'hooks'), { recursive: true })
+    await writeFile(join(pluginRoot, '.codex-plugin', 'plugin.json'), JSON.stringify({
+      name: 'sample',
+      hooks: './hooks/hooks.json',
+    }), 'utf8')
+    await writeFile(join(pluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `printf '{}'` }] }] },
+    }), 'utf8')
+    const managedCommand = `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"MANAGED-CTX"}}'`
+    const managedKey = `${managedDir}:session_start:0:0`
+    await writeFile(join(home, 'config.toml'), [
+      '[plugins."sample@test"]',
+      'enabled = true',
+      '',
+      `[hooks.state.${JSON.stringify(managedKey)}]`,
+      'enabled = false',
+      '',
+    ].join('\n'), 'utf8')
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `printf '{}'` }] }] },
+    }), 'utf8')
+    await writeFile(systemConfigPath, [
+      '[[hooks.SessionEnd]]',
+      '[[hooks.SessionEnd.hooks]]',
+      'type = "command"',
+      `command = ${JSON.stringify(`printf '{}'`)}`,
+      '',
+    ].join('\n'), 'utf8')
+    await writeFile(requirementsPath, [
+      'allow_managed_hooks_only = true',
+      '[hooks]',
+      `managed_dir = ${JSON.stringify(managedDir)}`,
+      '[[hooks.SessionStart]]',
+      '[[hooks.SessionStart.hooks]]',
+      'type = "command"',
+      `command = ${JSON.stringify(managedCommand)}`,
+      '',
+    ].join('\n'), 'utf8')
+    const isolate = {
+      codexHome: home,
+      systemConfigPath,
+      requirementsPath,
+      legacyManagedConfigPath,
+    }
+    const discovered = discoverHooks(workspace, { ...isolate, bypassHookTrust: false })
+    assert.equal(discovered.allowManagedHooksOnly, true)
+    const managed = discovered.hooks.find((entry) => entry.hook.officialKey === managedKey)
+    assert.equal(managed.hook.hookSource, 'system')
+    assert.equal(managed.hook.isManaged, true)
+    assert.equal(managed.hook.origin.layer, 'managed-requirements')
+    assert.equal(managed.hook.origin.source, 'system')
+    assert.equal(managed.hook.trustStatus, 'managed')
+    assert.equal(managed.hook.state.enabled, false)
+    // Managed hooks cannot be disabled by user hook state and bypass trust.
+    assert.equal(managed.enabled, true)
+    assert.equal(managed.allowed, true)
+    const system = discovered.hooks.find((entry) => entry.hook.officialKey === `${systemConfigPath}:session_end:0:0`)
+    assert.equal(system.hook.hookSource, 'system')
+    assert.equal(system.hook.isManaged, true)
+    assert.equal(system.hook.origin.layer, 'system')
+    assert.equal(system.hook.trustStatus, 'managed')
+    assert.equal(system.allowed, true)
+    // allow_managed_hooks_only skips user/project/plugin layers.
+    assert.equal(discovered.hooks.some((entry) => entry.layerId === 'user'), false)
+    assert.equal(discovered.hooks.some((entry) => entry.layerId === 'plugin'), false)
+    const unrestricted = discoverHooks(workspace, {
+      ...isolate,
+      requirementsPath: join(dir, 'missing-requirements.toml'),
+      bypassHookTrust: true,
+    })
+    assert.equal(unrestricted.hooks.some((entry) => entry.layerId === 'plugin'), true)
+    const config = loadHooksConfig(workspace, { ...isolate, bypassHookTrust: false })
+    assert.equal(config.SessionStart?.[0]?.hooks?.[0]?.command, managedCommand)
+    assert.equal(config.SessionEnd?.[0]?.hooks?.[0]?.command, `printf '{}'`)
+    assert.equal(config.SessionStart?.length, 1)
+
+    // Legacy managed_config.toml is a managed config layer.
+    await writeFile(legacyManagedConfigPath, [
+      '[[hooks.SessionStart]]',
+      '[[hooks.SessionStart.hooks]]',
+      'type = "command"',
+      `command = ${JSON.stringify(`printf '{}'`)}`,
+      '',
+    ].join('\n'), 'utf8')
+    const legacyDiscovered = discoverHooks(workspace, {
+      ...isolate,
+      requirementsPath: join(dir, 'missing-requirements.toml'),
+      bypassHookTrust: false,
+    })
+    const legacy = legacyDiscovered.hooks.find((entry) => entry.layerId === 'legacy-managed')
+    assert.equal(legacy.hook.hookSource, 'legacy_managed_config_file')
+    assert.equal(legacy.hook.isManaged, true)
+    assert.equal(legacy.hook.trustStatus, 'managed')
+    assert.equal(legacy.allowed, true)
+    assert.equal(legacy.hook.officialKey, `${legacyManagedConfigPath}:session_start:0:0`)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('plugin hook layer matches official keys, hashes, content trust, and plugin env', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-plugin-layer-'))
+  try {
+    const home = join(dir, 'home')
+    const workspace = join(dir, 'workspace')
+    const log = join(dir, 'plugin-log.json')
+    const pluginRoot = join(home, 'plugins', 'cache', 'test', 'sample', 'local')
+    await mkdir(home, { recursive: true })
+    await mkdir(workspace, { recursive: true })
+    await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+    await mkdir(join(pluginRoot, 'hooks'), { recursive: true })
+    const script = `import { writeFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+JSON.parse(readFileSync(0, 'utf8'))
+writeFileSync(logPath, JSON.stringify({
+  pluginRoot: process.env.PLUGIN_ROOT ?? null,
+  claudeRoot: process.env.CLAUDE_PLUGIN_ROOT ?? null,
+  pluginData: process.env.PLUGIN_DATA ?? null,
+  claudeData: process.env.CLAUDE_PLUGIN_DATA ?? null,
+  mockKey: process.env.MOCK_API_KEY ?? null,
+}))
+process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'PLUGIN-UNIT-CTX' } }))
+`
+    const command = `"${process.execPath}" "\${PLUGIN_ROOT}/hooks/hook.mjs" "${log}"`
+    await writeFile(join(pluginRoot, 'hooks', 'hook.mjs'), script, 'utf8')
+    await writeFile(join(pluginRoot, 'hooks', 'hooks.json'), JSON.stringify({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command }] }] },
+    }), 'utf8')
+    await writeFile(join(pluginRoot, '.codex-plugin', 'plugin.json'), JSON.stringify({
+      name: 'sample',
+      hooks: './hooks/hooks.json',
+    }), 'utf8')
+    const userConfigPath = join(home, 'config.toml')
+    const isolate = {
+      codexHome: home,
+      systemConfigPath: join(dir, 'no-system.toml'),
+      requirementsPath: join(dir, 'no-requirements.toml'),
+      legacyManagedConfigPath: join(dir, 'no-legacy.toml'),
+    }
+    await writeFile(userConfigPath, '[plugins."sample@test"]\nenabled = true\n', 'utf8')
+    const discovered = discoverHooks(workspace, { ...isolate, bypassHookTrust: true })
+    const plugin = discovered.hooks.find((entry) => entry.layerId === 'plugin')
+    assert.equal(plugin.hook.officialKey, 'sample@test:hooks/hooks.json:session_start:0:0')
+    assert.equal(plugin.hook.sourcePath, join(pluginRoot, 'hooks', 'hooks.json'))
+    assert.equal(plugin.hook.hookSource, 'plugin')
+    assert.equal(plugin.hook.isManaged, false)
+    assert.equal(plugin.hook.origin.layer, 'plugin')
+    assert.equal(plugin.hook.origin.pluginId, 'sample@test')
+    assert.equal(plugin.hook.pluginId, 'sample@test')
+    assert.equal(plugin.hook.pluginRoot, pluginRoot)
+    assert.equal(plugin.hook.pluginDataRoot, join(home, 'plugins', 'data', 'sample-test'))
+    assert.equal(plugin.hook.env.PLUGIN_ROOT, pluginRoot)
+    assert.equal(plugin.hook.env.CLAUDE_PLUGIN_DATA, join(home, 'plugins', 'data', 'sample-test'))
+    const contentHash = pluginContentHash(pluginRoot)
+    assert.equal(plugin.hook.contentHash, contentHash)
+    assert.equal(plugin.hook.currentHash, `${plugin.hook.hash}/${contentHash}`)
+    assert.equal(plugin.hook.trustStatus, 'untrusted')
+
+    const config = loadHooksConfig(workspace, { ...isolate, bypassHookTrust: true })
+    const outcome = await runHookEvent(config, 'SessionStart', { hook_event_name: 'SessionStart' }, {
+      cwd: workspace,
+      hookOutputDir: join(dir, 'outputs'),
+      envSnapshot: { PATH: process.env.PATH ?? '/usr/bin', MOCK_API_KEY: 'mock-key' },
+      envMode: 'scrubbed',
+    })
+    assert.equal(outcome.additionalContexts.includes('PLUGIN-UNIT-CTX'), true)
+    const pluginEnv = JSON.parse(await readFile(log, 'utf8'))
+    assert.deepEqual(pluginEnv, {
+      pluginRoot,
+      claudeRoot: pluginRoot,
+      pluginData: join(home, 'plugins', 'data', 'sample-test'),
+      claudeData: join(home, 'plugins', 'data', 'sample-test'),
+      mockKey: null,
+    })
+
+    const pluginKey = 'sample@test:hooks/hooks.json:session_start:0:0'
+    // Legacy declaration-only approval migrates a content baseline on first load.
+    await writeFile(userConfigPath, [
+      '[plugins."sample@test"]',
+      'enabled = true',
+      '',
+      `[hooks.state.${JSON.stringify(pluginKey)}]`,
+      `trusted_hash = ${JSON.stringify(plugin.hook.hash)}`,
+      '',
+    ].join('\n'), 'utf8')
+    const baselinePath = legacyPluginTrustPath(userConfigPath, 'sample@test')
+    assert.equal(existsSync(baselinePath), false)
+    const legacyTrusted = loadHooksConfig(workspace, { ...isolate, bypassHookTrust: false })
+    const expandedCommand = command.replaceAll('${PLUGIN_ROOT}', pluginRoot)
+    assert.equal(legacyTrusted.SessionStart?.[0]?.hooks?.[0]?.command, expandedCommand)
+    assert.equal(await readFile(baselinePath, 'utf8'), contentHash)
+    // Content changes invalidate legacy trust until a modern trusted_content_hash matches.
+    await writeFile(join(pluginRoot, 'hooks', 'hook.mjs'), `${script}\n// modified\n`, 'utf8')
+    const modifiedHash = pluginContentHash(pluginRoot)
+    assert.notEqual(modifiedHash, contentHash)
+    assert.deepEqual(loadHooksConfig(workspace, { ...isolate, bypassHookTrust: false }), {})
+    const modifiedDiscovery = discoverHooks(workspace, { ...isolate, bypassHookTrust: false })
+    assert.equal(modifiedDiscovery.hooks.find((entry) => entry.layerId === 'plugin').hook.trustStatus, 'modified')
+    await writeFile(userConfigPath, [
+      '[plugins."sample@test"]',
+      'enabled = true',
+      '',
+      `[hooks.state.${JSON.stringify(pluginKey)}]`,
+      `trusted_hash = ${JSON.stringify(plugin.hook.hash)}`,
+      `trusted_content_hash = ${JSON.stringify(modifiedHash)}`,
+      '',
+    ].join('\n'), 'utf8')
+    assert.equal(loadHooksConfig(workspace, { ...isolate, bypassHookTrust: false }).SessionStart?.[0]?.hooks?.[0]?.command, expandedCommand)
+    await writeFile(join(pluginRoot, 'hooks', 'hook.mjs'), `${script}\n// modified again\n`, 'utf8')
+    assert.deepEqual(loadHooksConfig(workspace, { ...isolate, bypassHookTrust: false }), {})
+    // enabled=false disables a plugin hook even under bypass trust.
+    await writeFile(userConfigPath, [
+      '[plugins."sample@test"]',
+      'enabled = true',
+      '',
+      `[hooks.state.${JSON.stringify(pluginKey)}]`,
+      'enabled = false',
+      '',
+    ].join('\n'), 'utf8')
+    assert.deepEqual(loadHooksConfig(workspace, { ...isolate, bypassHookTrust: true }), {})
+
+    // Inline manifest hooks use the official plugin.json#hooks[0] key source.
+    const inlineRoot = join(home, 'plugins', 'cache', 'test', 'inline', 'local')
+    await mkdir(join(inlineRoot, '.codex-plugin'), { recursive: true })
+    await writeFile(join(inlineRoot, '.codex-plugin', 'plugin.json'), JSON.stringify({
+      name: 'inline',
+      hooks: { hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `printf '{}'` }] }] } },
+    }), 'utf8')
+    await writeFile(userConfigPath, [
+      '[plugins."sample@test"]',
+      'enabled = true',
+      '',
+      '[plugins."inline@test"]',
+      'enabled = true',
+      '',
+    ].join('\n'), 'utf8')
+    const inlineDiscovery = discoverHooks(workspace, { ...isolate, bypassHookTrust: true })
+    const inline = inlineDiscovery.hooks.find((entry) => entry.hook.pluginId === 'inline@test')
+    assert.equal(inline.hook.officialKey, 'inline@test:plugin.json#hooks[0]:session_start:0:0')
+    assert.equal(inline.hook.sourcePath, join(inlineRoot, '.codex-plugin', 'plugin.json'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('shadow transcript unwraps agent messages, maps tool_search items, and retains response IDs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-shadow-align-'))
+  try {
+    const guidance = 'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.'
+    const t0 = Date.now() - 5000
+    const events = [
+      { seq: 0, time: t0, type: 'turn/start', data: { turn: 1 } },
+      {
+        seq: 1,
+        time: t0 + 10,
+        type: 'user/message',
+        data: {
+          id: 'u-agent',
+          role: 'user',
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' },
+          content: [
+            { type: 'text', text: 'Agent lead sent a message: ' },
+            { type: 'text', text: 'Do the delegated task' },
+            { type: 'text', text: guidance },
+          ],
+        },
+      },
+    ]
+    const session = {
+      id: 'sess-align',
+      header: { id: 'sess-align', cwd: dir },
+      requestContext: () => ({ model: 'gpt-5.5', provider: 'mock' }),
+      snapshotEvents: () => events,
+    }
+    const outputs = join(dir, 'outputs')
+    const shadowPath = ensureShadowTranscript(session, {
+      hookOutputDir: outputs,
+      cwd: dir,
+      model: 'gpt-5.5',
+      responseId: 'resp-1',
+      pendingResponseItems: [{
+        type: 'tool_search_call',
+        id: 'tsc_1',
+        call_id: 'call_ts_1',
+        status: 'completed',
+        execution: 'client',
+        arguments: { query: 'spawn_agent' },
+      }],
+    })
+    let entries = (await readFile(shadowPath, 'utf8'))
+      .trim().split('\n').map((line) => JSON.parse(line))
+    let items = entries.filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
+    assert.equal(items.find((item) => item.type === 'message' && item.role === 'user').content[0].text, 'Do the delegated task')
+    assert.equal(JSON.stringify(entries).includes('Agent lead sent a message'), false)
+    assert.equal(JSON.stringify(entries).includes('Your final answer is delivered automatically'), false)
+    assert.equal(items.filter((item) => item.type === 'tool_search_call').length, 1)
+    assert.deepEqual(items.find((item) => item.type === 'tool_search_call').arguments, { query: 'spawn_agent' })
+
+    events.push({
+      seq: 2,
+      time: t0 + 20,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'a1',
+          content: [{ type: 'tool-call', id: 'call_ts_1', name: 'tool_search', arguments: '{"query":"spawn_agent"}' }],
+        },
+        usage: { inputTokens: 5, cacheReadTokens: 0, outputTokens: 1, reasoningTokens: 0, totalTokens: 6 },
+      },
+    })
+    events.push({
+      seq: 3,
+      time: t0 + 30,
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { id: 't1', role: 'tool', toolCallId: 'call_ts_1', content: [{ type: 'text', text: 'Available deferred tools: spawn_agent' }] } },
+    })
+    ensureShadowTranscript(session, { hookOutputDir: outputs, cwd: dir, model: 'gpt-5.5' })
+    entries = (await readFile(shadowPath, 'utf8'))
+      .trim().split('\n').map((line) => JSON.parse(line))
+    items = entries.filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
+    assert.equal(items.filter((item) => item.type === 'function_call' && item.name === 'tool_search').length, 0)
+    assert.equal(items.filter((item) => item.type === 'tool_search_call').length, 1)
+    assert.equal(items.filter((item) => item.type === 'tool_search_output').length, 1)
+    assert.equal(items.find((item) => item.type === 'tool_search_output').call_id, 'call_ts_1')
+    assert.equal(entries.find((entry) => entry.type === 'token_usage_record').payload.response_id, 'resp-1')
+
+    ensureShadowTranscript(session, {
+      hookOutputDir: outputs,
+      cwd: dir,
+      model: 'gpt-5.5',
+      responseId: 'resp-2',
+      pendingResponseItems: [{
+        type: 'message',
+        id: 'msg_2',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'ALIGN-DONE', annotations: [] }],
+      }],
+    })
+    events.push({
+      seq: 4,
+      time: t0 + 40,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { id: 'a2', content: [{ type: 'text', text: 'ALIGN-DONE' }] },
+        usage: { inputTokens: 7, cacheReadTokens: 0, outputTokens: 2, reasoningTokens: 0, totalTokens: 9 },
+      },
+    })
+    events.push({ seq: 5, time: t0 + 50, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+    ensureShadowTranscript(session, { hookOutputDir: outputs, cwd: dir, model: 'gpt-5.5' })
+    entries = (await readFile(shadowPath, 'utf8'))
+      .trim().split('\n').map((line) => JSON.parse(line))
+    assert.deepEqual(
+      entries.filter((entry) => entry.type === 'token_usage_record').map((entry) => entry.payload.response_id),
+      ['resp-1', 'resp-2'],
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('plugin content fingerprint and declaration hash match official Codex hooks/list', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-plugin-hash-'))
+  try {
+    const home = join(dir, 'home')
+    const workspace = join(dir, 'workspace')
+    const pluginRoot = join(home, 'plugins', 'cache', 'test', 'hashprobe', 'local')
+    await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+    await mkdir(join(pluginRoot, 'hooks'), { recursive: true })
+    await mkdir(join(pluginRoot, '__pycache__'), { recursive: true })
+    await mkdir(join(pluginRoot, '.venv'), { recursive: true })
+    await mkdir(join(pluginRoot, 'pkg.egg-info'), { recursive: true })
+    await mkdir(workspace, { recursive: true })
+    await writeFile(join(pluginRoot, '.codex-plugin', 'plugin.json'), '{"name":"hashprobe","hooks":"./hooks/hooks.json"}', 'utf8')
+    await writeFile(join(pluginRoot, 'hooks', 'hooks.json'), '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"printf \'{}\'"}]}]}}', 'utf8')
+    await writeFile(join(pluginRoot, 'extra.txt'), 'hello\n', 'utf8')
+    await writeFile(join(pluginRoot, '__pycache__', 'ignored.pyc'), 'ignored', 'utf8')
+    await writeFile(join(pluginRoot, '.venv', 'ignored.txt'), 'ignored', 'utf8')
+    await writeFile(join(pluginRoot, 'pkg.egg-info', 'ignored'), 'ignored', 'utf8')
+    await writeFile(join(pluginRoot, 'x.pyc'), 'ignored', 'utf8')
+    await writeFile(join(home, 'config.toml'), '[plugins."hashprobe@test"]\nenabled = true\n', 'utf8')
+    const expectedContent = 'sha256:f841fe8b5c478176bd3f4d62cd6056e05f78d007f01f522690d07d3c4bbf5f94'
+    const expectedDeclaration = 'sha256:dfd3f9107106bc8e43ce4329ab64c7f73241ec4cca1e65c965211a4753a00d7f'
+    assert.equal(pluginContentHash(pluginRoot), expectedContent)
+    const discovered = discoverHooks(workspace, {
+      codexHome: home,
+      bypassHookTrust: true,
+      systemConfigPath: join(dir, 'no-system.toml'),
+      requirementsPath: join(dir, 'no-requirements.toml'),
+      legacyManagedConfigPath: join(dir, 'no-legacy.toml'),
+    })
+    const plugin = discovered.hooks.find((entry) => entry.layerId === 'plugin').hook
+    assert.equal(plugin.hash, expectedDeclaration)
+    assert.equal(plugin.currentHash, `${expectedDeclaration}/${expectedContent}`)
+  } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })

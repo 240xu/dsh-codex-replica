@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path'
 
 const DEFAULT_HOOK_OUTPUT_DIR = join(tmpdir(), 'hook_outputs')
 const MAX_SHADOW_STATES = 500
+const RESULT_DELIVERY_GUIDANCE = 'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.'
 const turnIdOverrides = new Map()
 const shadowStates = new Map()
 
@@ -213,6 +214,41 @@ function isApplyPatch(name) {
   return name === 'apply_patch' || name === 'functions.apply_patch'
 }
 
+function isToolSearch(name) {
+  return name === 'tool_search' || name === 'functions.tool_search' || name === 'tool_search_call'
+}
+
+function parsedToolSearchArguments(argumentsText) {
+  try {
+    const parsed = JSON.parse(String(argumentsText ?? ''))
+    if (parsed !== null && typeof parsed === 'object') return parsed
+  } catch {
+    // Fall through to an empty object; Codex tool_search arguments are JSON.
+  }
+  return {}
+}
+
+/**
+ * DSH delivers inter-agent messages with an `Agent <name> sent a message:`
+ * prefix and trailing delivery guidance. Codex rollouts record the user
+ * payload itself; unwrap the DSH envelope for the shadow transcript.
+ */
+function unwrapAgentMessageContent(message) {
+  const source = message?.source
+  if (source?.kind !== 'agent-message' && source?.form !== 'relay') return message?.content
+  const blocks = contentBlocks(message?.content)
+  const texts = blocks
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+  if (texts.length === 0) return message?.content
+  const prefix = /^Agent (\S+) sent a message: ?/.exec(texts[0])
+  if (prefix === null) return message?.content
+  const rest = [texts[0].slice(prefix[0].length), ...texts.slice(1)]
+    .filter((text) => text.length > 0)
+  while (rest.length > 0 && rest[rest.length - 1].trim() === RESULT_DELIVERY_GUIDANCE) rest.pop()
+  return rest.length > 0 ? rest.join('\n') : [{ type: 'text', text: '' }]
+}
+
 function mapAssistantBlock(block, baseId, index) {
   if (block?.type === 'reasoning') {
     return {
@@ -225,6 +261,16 @@ function mapAssistantBlock(block, baseId, index) {
   if (block?.type === 'tool-call') {
     const callId = String(block.id ?? `${baseId}_call_${index}`)
     const name = String(block.name ?? '')
+    if (isToolSearch(name)) {
+      return {
+        type: 'tool_search_call',
+        status: 'completed',
+        id: callId,
+        call_id: callId,
+        execution: 'client',
+        arguments: parsedToolSearchArguments(block.arguments),
+      }
+    }
     if (isApplyPatch(name)) {
       return {
         type: 'custom_tool_call',
@@ -283,6 +329,15 @@ function mapPendingResponseItem(item) {
         name: item.name,
         input: item.input ?? '',
         call_id: item.call_id,
+      }
+    case 'tool_search_call':
+      return {
+        type: 'tool_search_call',
+        status: item.status ?? 'completed',
+        ...(typeof item.id === 'string' ? { id: item.id } : {}),
+        ...(typeof item.call_id === 'string' ? { call_id: item.call_id } : {}),
+        execution: item.execution ?? 'client',
+        arguments: item.arguments ?? {},
       }
     default:
       return undefined
@@ -376,6 +431,7 @@ function buildRolloutEntries(session, options = {}) {
   const callKinds = new Map()
   const emittedCalls = new Set()
   const turnUsage = new Map()
+  const responseUsageIndex = new Map()
   const threadUsage = {
     input_tokens: 0,
     cached_input_tokens: 0,
@@ -391,7 +447,13 @@ function buildRolloutEntries(session, options = {}) {
     const callId = mapped.call_id
     if (typeof callId === 'string' && emittedCalls.has(callId)) return
     if (typeof callId === 'string') emittedCalls.add(callId)
-    if (block?.type === 'tool-call') callKinds.set(String(block.id ?? ''), block.name === 'apply_patch' ? 'apply_patch' : String(block.name ?? ''))
+    if (block?.type === 'tool-call') {
+      const kind = isApplyPatch(block.name)
+        ? 'apply_patch'
+        : isToolSearch(block.name) ? 'tool_search' : String(block.name ?? '')
+      callKinds.set(String(block.id ?? ''), kind)
+      if (isToolSearch(block.name)) callKinds.set(String(mapped.call_id ?? ''), 'tool_search')
+    }
     push(timestampMs, 'response_item', mapped)
   }
 
@@ -426,8 +488,9 @@ function buildRolloutEntries(session, options = {}) {
     }
     if (event?.type === 'user/message') {
       const message = event?.data ?? {}
-      const texts = textParts(message.content)
-      const images = contentBlocks(message.content)
+      const normalizedContent = unwrapAgentMessageContent(message)
+      const texts = textParts(normalizedContent)
+      const images = contentBlocks(normalizedContent)
         .filter((block) => block?.type === 'image')
         .map(() => ({ type: 'input_image', image_url: '' }))
       if (texts.length === 0 && images.length === 0) continue
@@ -478,6 +541,14 @@ function buildRolloutEntries(session, options = {}) {
       if (usage !== undefined) {
         const turn = Number(event?.data?.turn) || currentTurn
         const turnId = hookTurnIdForSession(sessionId, turn)
+        const responseIds = options.responseIdsByTurn?.get(turn)
+        const usageIndex = responseUsageIndex.get(turn) ?? 0
+        responseUsageIndex.set(turn, usageIndex + 1)
+        const responseId = options.responseId
+          ?? (Array.isArray(responseIds)
+            ? (responseIds[usageIndex] ?? responseIds.at(-1))
+            : undefined)
+          ?? null
         const turnTotal = turnUsage.get(turn) ?? {
           input_tokens: 0,
           cached_input_tokens: 0,
@@ -494,7 +565,7 @@ function buildRolloutEntries(session, options = {}) {
           turn_id: turnId,
           session_id: sessionId,
           root_turn_id: turnId,
-          response_id: options.responseId ?? null,
+          response_id: responseId,
           model,
           usage,
           turn_token_usage: { ...turnTotal },
@@ -531,6 +602,17 @@ function buildRolloutEntries(session, options = {}) {
       const callId = String(message.toolCallId ?? '')
       const output = textParts(message.content).join('\n')
       const kind = callKinds.get(callId)
+      if (kind === 'tool_search') {
+        push(timestampMs, 'response_item', {
+          type: 'tool_search_output',
+          id: `out_${event.seq ?? eventIndex}`,
+          call_id: callId,
+          status: 'completed',
+          execution: 'client',
+          tools: [],
+        })
+        continue
+      }
       push(timestampMs, 'response_item', {
         type: kind === 'apply_patch' ? 'custom_tool_call_output' : 'function_call_output',
         id: `out_${event.seq ?? eventIndex}`,
@@ -611,7 +693,7 @@ export function ensureShadowTranscript(session, options = {}) {
     } catch {
       // use now
     }
-    state = { path: rolloutPath(root, sessionId, createdAt), createdAt }
+    state = { path: rolloutPath(root, sessionId, createdAt), createdAt, responseIdsByTurn: new Map() }
     shadowStates.set(key, state)
     while (shadowStates.size > MAX_SHADOW_STATES) {
       const oldest = shadowStates.keys().next().value
@@ -619,7 +701,19 @@ export function ensureShadowTranscript(session, options = {}) {
       shadowStates.delete(oldest)
     }
   }
-  const entries = buildRolloutEntries(session, options)
+  if (typeof options.responseId === 'string' && options.responseId.length > 0) {
+    const turn = currentTurnNumber(session)
+    let list = state.responseIdsByTurn.get(turn)
+    if (list === undefined) {
+      list = []
+      state.responseIdsByTurn.set(turn, list)
+    }
+    if (list.at(-1) !== options.responseId) list.push(options.responseId)
+  }
+  const entries = buildRolloutEntries(session, {
+    ...options,
+    responseIdsByTurn: state.responseIdsByTurn,
+  })
   const content = `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`
   try {
     mkdirSync(dirname(state.path), { recursive: true, mode: 0o700 })

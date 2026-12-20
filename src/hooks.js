@@ -12,10 +12,17 @@ import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { hookChildEnv } from './env.js'
+import {
+  discoverPluginHookSources,
+  legacyPluginTrustPath,
+  migrateLegacyPluginTrust,
+  parseHooksTomlDocument,
+  pluginContentHash,
+} from './hook-config.js'
 import { takeCompletedExecOrigin } from './exec-sessions.js'
 import { resolvePolicy } from './policy.js'
 import {
@@ -494,6 +501,9 @@ function parseTomlAssignment(rawLine, state) {
     } else if (key === 'trusted_hash') {
       if (typeof scalar.value !== 'string') return false
       state.trustedHash = scalar.value
+    } else if (key === 'trusted_content_hash') {
+      if (typeof scalar.value !== 'string') return false
+      state.trustedContentHash = scalar.value
     }
     return true
   }
@@ -580,9 +590,9 @@ function officialConfigTomlPath() {
   return join(home, 'config.toml')
 }
 
-function readOfficialHookStates() {
+function readOfficialHookStates(options = {}) {
   try {
-    const path = officialConfigTomlPath()
+    const path = join(codexHomeForOptions(options), 'config.toml')
     if (!existsSync(path)) return {}
     return parseOfficialHookStatesToml(readFileSync(path, 'utf8'))
   } catch {
@@ -597,6 +607,8 @@ function normalizeHookState(state) {
   if (typeof state.enabled === 'boolean') normalized.enabled = state.enabled
   const trustedHash = state.trustedHash ?? state.trusted_hash
   if (typeof trustedHash === 'string') normalized.trustedHash = trustedHash
+  const trustedContentHash = state.trustedContentHash ?? state.trusted_content_hash
+  if (typeof trustedContentHash === 'string') normalized.trustedContentHash = trustedContentHash
   return normalized
 }
 
@@ -609,71 +621,399 @@ function resolveHookState(configStates, optionStates, hook) {
       const normalized = normalizeHookState(source[key])
       if (normalized.enabled !== undefined) state.enabled = normalized.enabled
       if (normalized.trustedHash !== undefined) state.trustedHash = normalized.trustedHash
+      if (normalized.trustedContentHash !== undefined) state.trustedContentHash = normalized.trustedContentHash
     }
   }
   return state
 }
 
 export function loadHooksConfig(cwd, options = {}) {
+  const discovered = discoverHooks(cwd, {
+    ...options,
+    migrateLegacyTrust: options.migrateLegacyTrust !== false,
+  })
   const merged = {}
-  let displayOrder = 0
+  const groups = new Map()
+  for (const entry of discovered.hooks) {
+    if (!entry.allowed) continue
+    const event = entry.eventName
+    const groupKey = `${event}\0${entry.layerId}\0${entry.sourcePath}\0${entry.groupIndex}`
+    let group = groups.get(groupKey)
+    if (group === undefined) {
+      group = { ...(entry.groupMatcher === undefined ? {} : { matcher: entry.groupMatcher }), hooks: [] }
+      groups.set(groupKey, group)
+      merged[event] = [...(merged[event] ?? []), group]
+    }
+    group.hooks.push(entry.hook)
+  }
+  return merged
+}
+
+function codexHomeForOptions(options = {}) {
+  return options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), '.codex')
+}
+
+function hookConfigDiscoveryOptions(options = {}) {
+  const out = {}
+  for (const key of [
+    'trustProject', 'bypassHookTrust', 'hookStates', 'codexHome', 'systemConfigPath',
+    'requirementsPath', 'legacyManagedConfigPath', 'allowManagedHooksOnly',
+    'pluginCacheDir', 'pluginDataRoots',
+  ]) {
+    if (options[key] !== undefined) out[key] = options[key]
+  }
+  return out
+}
+
+function readTextFileIfPresent(path) {
+  try {
+    if (!existsSync(path) || !statSync(path).isFile()) return undefined
+    return readFileSync(path, 'utf8')
+  } catch {
+    return undefined
+  }
+}
+
+function hookEventsHaveHandlers(events) {
+  if (events === null || typeof events !== 'object' || Array.isArray(events)) return false
+  for (const event of SUPPORTED_EVENTS) {
+    if (Array.isArray(events[event]) && events[event].length > 0) return true
+  }
+  return false
+}
+
+function readHookLayerDocument(path, cachedText) {
+  const text = cachedText ?? readTextFileIfPresent(path)
+  if (text === undefined) return { exists: false, text: undefined, doc: undefined }
+  let doc
+  try {
+    doc = parseHooksTomlDocument(text)
+  } catch {
+    doc = { hookEvents: null, hookEventsValid: false, plugins: {}, allowManagedHooksOnly: false }
+  }
+  return { exists: true, text, doc }
+}
+
+function hookLayerSources(cwd, options = {}) {
+  const home = codexHomeForOptions(options)
+  const userConfigPath = join(home, 'config.toml')
+  const userLayer = readHookLayerDocument(userConfigPath)
+  const projectRoot = findProjectRoot(cwd)
+  const trustProject = options.trustProject === true
+    || process.env.CODEX_REPLICA_TRUST_PROJECT_HOOKS === '1'
+  const projectFolder = join(projectRoot, '.codex')
+  const systemConfigPath = options.systemConfigPath ?? '/etc/codex/config.toml'
+  const legacyManagedConfigPath = options.legacyManagedConfigPath ?? '/etc/codex/managed_config.toml'
+  const requirementsPath = options.requirementsPath ?? '/etc/codex/requirements.toml'
+  const sources = []
+  const warnings = []
+  let allowManagedHooksOnly = options.allowManagedHooksOnly === true
+
+  const requirementsLayer = readHookLayerDocument(requirementsPath)
+  const legacyManagedLayer = readHookLayerDocument(legacyManagedConfigPath)
+  if (legacyManagedLayer.doc?.allowManagedHooksOnly === true) allowManagedHooksOnly = true
+  if (requirementsLayer.exists) {
+    const doc = requirementsLayer.doc
+    if (doc?.allowManagedHooksOnly === true) allowManagedHooksOnly = true
+    if (doc?.hookEventsValid !== false && hookEventsHaveHandlers(doc?.hookEvents)) {
+      const managedDir = typeof doc.managedDir === 'string' && isAbsolute(doc.managedDir)
+        ? doc.managedDir
+        : requirementsPath
+      sources.push({
+        kind: 'managed',
+        layerId: 'managed-requirements',
+        sourcePath: managedDir,
+        keySource: managedDir,
+        hookEvents: doc.hookEvents,
+        hookSource: 'system',
+        isManaged: true,
+        origin: 'requirements',
+      })
+    }
+  }
+
+  const layerSpecs = [
+    {
+      id: 'system',
+      configPath: systemConfigPath,
+      folder: dirname(systemConfigPath),
+      hookSource: 'system',
+      isManaged: true,
+      origin: 'config-system',
+      cachedText: readHookLayerDocument(systemConfigPath).text,
+    },
+    {
+      id: 'user',
+      configPath: userConfigPath,
+      folder: home,
+      hookSource: 'user',
+      isManaged: false,
+      origin: 'config-user',
+      cachedText: userLayer.text,
+    },
+  ]
+  if (trustProject) {
+    layerSpecs.push({
+      id: 'project',
+      configPath: join(projectFolder, 'config.toml'),
+      folder: projectFolder,
+      hookSource: 'project',
+      isManaged: false,
+      origin: 'config-project',
+    })
+  }
+  layerSpecs.push({
+    id: 'legacy-managed',
+    configPath: legacyManagedConfigPath,
+    folder: dirname(legacyManagedConfigPath),
+    hookSource: 'legacy_managed_config_file',
+    isManaged: true,
+    origin: 'config-legacy-managed',
+    cachedText: legacyManagedLayer.text,
+  })
+
+  const visitedJsonFolders = new Set()
+  for (const spec of layerSpecs) {
+    if (allowManagedHooksOnly && !spec.isManaged) continue
+    const layer = readHookLayerDocument(spec.configPath, spec.cachedText)
+    const jsonPath = join(spec.folder, 'hooks.json')
+    const hasJson = existsSync(jsonPath)
+    if (!layer.exists && !hasJson && spec.id !== 'user') continue
+    if (!visitedJsonFolders.has(spec.folder) && hasJson) {
+      visitedJsonFolders.add(spec.folder)
+      sources.push({
+        kind: 'json',
+        layerId: spec.id,
+        sourcePath: jsonPath,
+        keySource: jsonPath,
+        hookSource: spec.hookSource,
+        isManaged: spec.isManaged,
+        origin: spec.origin,
+      })
+    }
+    if (layer.doc?.hookEventsValid !== false && hookEventsHaveHandlers(layer.doc?.hookEvents)) {
+      sources.push({
+        kind: 'toml',
+        layerId: spec.id,
+        sourcePath: spec.configPath,
+        keySource: spec.configPath,
+        hookEvents: layer.doc.hookEvents,
+        hookSource: spec.hookSource,
+        isManaged: spec.isManaged,
+        origin: spec.origin,
+      })
+    }
+  }
+
+  if (!allowManagedHooksOnly) {
+    const plugins = userLayer.doc?.plugins ?? {}
+    for (const plugin of discoverPluginHookSources(home, plugins, options)) {
+      sources.push({
+        kind: 'plugin',
+        layerId: 'plugin',
+        sourcePath: plugin.sourcePath,
+        keySource: `${plugin.pluginId}:${plugin.sourceRelativePath}`,
+        hookEvents: plugin.hooks,
+        hookSource: 'plugin',
+        isManaged: false,
+        origin: 'plugin',
+        pluginId: plugin.pluginId,
+        pluginRoot: plugin.pluginRoot,
+        pluginDataRoot: plugin.pluginDataRoot,
+        env: plugin.env,
+      })
+    }
+  }
+  return {
+    home,
+    userConfigPath,
+    userLayer,
+    sources,
+    warnings,
+    allowManagedHooksOnly,
+  }
+}
+
+function legacyTrustBaseline(path) {
+  try {
+    return readFileSync(path, 'utf8')
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Discover all configured hook handlers with Codex-compatible source/layer
+ * metadata, enabled/trust status, and origin tracking. Disabled/untrusted
+ * handlers are returned for inspection; loadHooksConfig only keeps `allowed`.
+ */
+export function discoverHooks(cwd, options = {}) {
+  const layers = hookLayerSources(cwd, options)
   const bypassHookTrust = options.bypassHookTrust !== false
     || process.env.CODEX_REPLICA_BYPASS_HOOK_TRUST === '1'
   const hookStates = options.hookStates !== null && typeof options.hookStates === 'object'
     ? options.hookStates
     : {}
-  const officialStates = readOfficialHookStates()
-  for (const file of discoverHookFiles(cwd, options)) {
+  const officialStates = readOfficialHookStates(options)
+  const entries = []
+  let displayOrder = 0
+  for (const source of layers.sources) {
+    let parsed
     try {
-      const parsed = parseHooksConfig(JSON.parse(readFileSync(file, 'utf8')))
-      for (const event of SUPPORTED_EVENTS) {
-        const groups = parsed[event]
-        if (groups === undefined) continue
-        const acceptedGroups = []
-        for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
-          const group = groups[groupIndex]
-          const acceptedHooks = []
-          for (let handlerIndex = 0; handlerIndex < group.hooks.length; handlerIndex += 1) {
-            const hook = group.hooks[handlerIndex]
-            // Codex discovery rejects onFailure:block on these lifecycle
-            // events and on async handlers (recording a load warning and
-            // skipping the handler).
-            if (hook.onFailure === 'block'
-              && (hook.async === true
-                || event === 'SessionEnd'
-                || event === 'PreModelRequest'
-                || event === 'PostModelRequest')) {
-              continue
-            }
-            hook.eventName = event
-            hook.sourcePath = file
-            hook.displayOrder = displayOrder
-            hook.runId = `${EVENT_RUN_ID_LABELS[event]}:${displayOrder}:${file}`
-            hook.key = `file:${file}:${EVENT_KEY_LABELS[event]}:${groupIndex}:${handlerIndex}`
-            hook.officialKey = `${file}:${EVENT_KEY_LABELS[event]}:${groupIndex}:${handlerIndex}`
-            hook.hash = hookContentHash(event, group.matcher, hook)
-            hook.legacyHash = legacyHookContentHash(event, group.matcher, hook)
-            displayOrder += 1
-            const state = resolveHookState(officialStates, hookStates, hook)
-            if (state.enabled === false) continue
-            if (!bypassHookTrust) {
-              const trustedHash = state.trustedHash
-              if (typeof trustedHash !== 'string'
-                || (trustedHash !== hook.hash && trustedHash !== hook.legacyHash)) continue
-            }
-            acceptedHooks.push(hook)
-          }
-          if (acceptedHooks.length > 0) acceptedGroups.push({ ...group, hooks: acceptedHooks })
-        }
-        if (acceptedGroups.length > 0) {
-          merged[event] = [...(merged[event] ?? []), ...acceptedGroups]
-        }
+      if (source.kind === 'json') {
+        parsed = parseHooksConfig(JSON.parse(readFileSync(source.sourcePath, 'utf8')))
+      } else {
+        parsed = parseHooksConfig({ hooks: source.hookEvents })
       }
     } catch {
-      // Codex records a warning and continues when a hooks file is invalid.
+      layers.warnings.push(`failed to load hooks config ${source.sourcePath}`)
+      continue
+    }
+    for (const event of SUPPORTED_EVENTS) {
+      const groups = parsed[event]
+      if (groups === undefined) continue
+      for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+        const group = groups[groupIndex]
+        for (let handlerIndex = 0; handlerIndex < group.hooks.length; handlerIndex += 1) {
+          const hook = group.hooks[handlerIndex]
+          // Codex discovery rejects onFailure:block on these lifecycle events
+          // and on async handlers (recording a load warning and skipping it).
+          if (hook.onFailure === 'block'
+            && (hook.async === true
+              || event === 'SessionEnd'
+              || event === 'PreModelRequest'
+              || event === 'PostModelRequest')) {
+            continue
+          }
+          hook.eventName = event
+          hook.sourcePath = source.sourcePath
+          hook.keySource = source.keySource
+          hook.hookSource = source.hookSource
+          hook.isManaged = source.isManaged === true
+          hook.origin = {
+            layer: source.layerId,
+            source: source.hookSource,
+            sourcePath: source.sourcePath,
+            isManaged: hook.isManaged,
+            ...(source.pluginId === undefined ? {} : { pluginId: source.pluginId }),
+          }
+          hook.displayOrder = displayOrder
+          hook.runId = `${EVENT_RUN_ID_LABELS[event]}:${displayOrder}:${source.sourcePath}`
+          hook.key = `file:${source.sourcePath}:${EVENT_KEY_LABELS[event]}:${groupIndex}:${handlerIndex}`
+          hook.officialKey = `${source.keySource}:${EVENT_KEY_LABELS[event]}:${groupIndex}:${handlerIndex}`
+          hook.hash = hookContentHash(event, group.matcher, hook)
+          hook.legacyHash = legacyHookContentHash(event, group.matcher, hook)
+          if (source.pluginId !== undefined) {
+            hook.pluginId = source.pluginId
+            hook.pluginRoot = source.pluginRoot
+            hook.pluginDataRoot = source.pluginDataRoot
+            hook.env = source.env
+            // Official discovery expands plugin env placeholders in command
+            // strings after computing the declaration hash.
+            if (typeof hook.command === 'string') {
+              let expanded = hook.command
+              for (const [key, value] of Object.entries(source.env ?? {})) {
+                expanded = expanded.replaceAll(`\${${key}}`, String(value))
+              }
+              hook.command = expanded
+            }
+          }
+          displayOrder += 1
+          const state = resolveHookState(officialStates, hookStates, hook)
+          hook.state = state
+          const enabled = hook.isManaged || state.enabled !== false
+          let trustStatus
+          let contentHash
+          if (hook.isManaged) {
+            trustStatus = 'managed'
+          } else if (source.pluginId !== undefined) {
+            try {
+              contentHash = pluginContentHash(source.pluginRoot)
+            } catch {
+              contentHash = undefined
+            }
+            const declarationTrusted = typeof state.trustedHash === 'string'
+              && (state.trustedHash === hook.hash || state.trustedHash === hook.legacyHash)
+            if (!declarationTrusted) {
+              trustStatus = state.trustedHash === undefined ? 'untrusted' : 'modified'
+            } else if (contentHash === undefined) {
+              trustStatus = 'untrusted'
+            } else if (typeof state.trustedContentHash === 'string') {
+              trustStatus = state.trustedContentHash === contentHash ? 'trusted' : 'modified'
+              if (trustStatus === 'trusted') {
+                try {
+                  const legacyPath = legacyPluginTrustPath(layers.userConfigPath, source.pluginId)
+                  if (!existsSync(legacyPath) && options.migrateLegacyTrust === true) {
+                    migrateLegacyPluginTrust(legacyPath, contentHash)
+                  }
+                } catch {
+                  // Baseline migration is best effort for modern approvals.
+                }
+              }
+            } else {
+              const legacyPath = legacyPluginTrustPath(layers.userConfigPath, source.pluginId)
+              let baseline = legacyTrustBaseline(legacyPath)
+              if (baseline === undefined && options.migrateLegacyTrust === true) {
+                try {
+                  baseline = migrateLegacyPluginTrust(legacyPath, contentHash)
+                } catch {
+                  baseline = undefined
+                }
+              }
+              trustStatus = baseline === contentHash ? 'trusted' : (baseline === undefined ? 'untrusted' : 'modified')
+            }
+          } else {
+            const trustedHash = state.trustedHash
+            if (typeof trustedHash === 'string'
+              && (trustedHash === hook.hash || trustedHash === hook.legacyHash)) {
+              trustStatus = 'trusted'
+            } else {
+              trustStatus = trustedHash === undefined ? 'untrusted' : 'modified'
+            }
+          }
+          const allowed = enabled
+            && (hook.isManaged || bypassHookTrust || trustStatus === 'trusted')
+          hook.enabled = enabled
+          hook.trustStatus = trustStatus
+          hook.allowed = allowed
+          if (contentHash !== undefined) {
+            hook.contentHash = contentHash
+            hook.currentHash = `${hook.hash}/${contentHash}`
+          } else {
+            hook.currentHash = hook.hash
+          }
+          entries.push({
+            hook,
+            eventName: event,
+            groupIndex,
+            groupMatcher: group.matcher,
+            layerId: source.layerId,
+            sourcePath: source.sourcePath,
+            enabled,
+            trustStatus,
+            allowed,
+          })
+        }
+      }
     }
   }
-  return merged
+  return {
+    hooks: entries,
+    sources: layers.sources.map((source) => ({
+      kind: source.kind,
+      layerId: source.layerId,
+      sourcePath: source.sourcePath,
+      keySource: source.keySource,
+      hookSource: source.hookSource,
+      origin: source.origin,
+      isManaged: source.isManaged,
+      ...(source.pluginId === undefined ? {} : { pluginId: source.pluginId }),
+    })),
+    warnings: layers.warnings,
+    allowManagedHooksOnly: layers.allowManagedHooksOnly,
+    userConfigPath: layers.userConfigPath,
+    codexHome: layers.home,
+  }
 }
 
 export function matchingHookGroups(config, event, matcherInput) {
@@ -1064,7 +1404,7 @@ function runHookProcess(hook, payload, cwd, signal, event, envOptions = {}) {
       child = spawn(hook.command, {
         shell: true,
         cwd,
-        env: hookChildEnv({ snapshot: envSnapshot, mode: envMode }),
+        env: hookChildEnv({ snapshot: envSnapshot, mode: envMode, extra: hook.env }),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: true,
         windowsHide: true,
@@ -1953,7 +2293,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     rootId = String(parent)
   }
   const payload = {
-    ...hookBase(parentAgent, 'SubagentStart', currentModelFor(parentAgent, model), cwd, currentTurnNumber(parentAgent), {
+    ...hookBase(parentAgent, 'SubagentStart', currentModelFor(parentAgent, model), cwd, undefined, {
       permissionMode: hookPermissionMode(ctx, parentAgent, cwd),
       transcriptPath: await resolveTranscriptPath(ctx, childId, {
         hookOutputDir: options.hookOutputDir,
@@ -1962,6 +2302,9 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
       }),
     }),
     session_id: rootId,
+    // Codex's SubagentStart runs in the child turn context, so turn_id is the
+    // child's first-turn UUID (matching its transcript turn_context).
+    turn_id: hookTurnIdForSession(String(childId), 1),
     agent_id: String(childId),
     agent_type: 'default',
   }
@@ -2200,24 +2543,27 @@ export function registerHooks(ctx, options = {}) {
   let cachedSignature
   const configSignature = (cwd) => {
     try {
-      const files = discoverHookFiles(cwd, { trustProject: options.trustProject === true })
-      const hookFiles = files.map((file) => {
-        try {
-          const stats = statSync(file)
-          return `${file}:${stats.mtimeMs}:${stats.size}`
-        } catch {
-          return `${file}:missing`
-        }
+      const discovery = hookConfigDiscoveryOptions(options)
+      const discovered = discoverHooks(cwd, { ...discovery, migrateLegacyTrust: false })
+      return JSON.stringify({
+        allowManagedHooksOnly: discovered.allowManagedHooksOnly,
+        sources: discovered.sources.map((source) => ({
+          kind: source.kind,
+          layerId: source.layerId,
+          sourcePath: source.sourcePath,
+          keySource: source.keySource,
+          hookSource: source.hookSource,
+          isManaged: source.isManaged,
+        })),
+        hooks: discovered.hooks.map((entry) => ({
+          officialKey: entry.hook.officialKey,
+          hash: entry.hook.hash,
+          contentHash: entry.hook.contentHash ?? null,
+          enabled: entry.enabled,
+          trustStatus: entry.trustStatus,
+          allowed: entry.allowed,
+        })),
       })
-      const configToml = officialConfigTomlPath()
-      let configTomlSignature
-      try {
-        const stats = statSync(configToml)
-        configTomlSignature = `${configToml}:${stats.mtimeMs}:${stats.size}`
-      } catch {
-        configTomlSignature = `${configToml}:missing`
-      }
-      return [...hookFiles, configTomlSignature].join('|')
     } catch {
       return 'error'
     }
@@ -2229,6 +2575,7 @@ export function registerHooks(ctx, options = {}) {
         trustProject: options.trustProject === true,
         bypassHookTrust: options.bypassHookTrust,
         hookStates: options.hookStates,
+        ...hookConfigDiscoveryOptions(options),
       })
       cachedCwd = cwd
       cachedSignature = signature

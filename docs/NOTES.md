@@ -48,13 +48,16 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,
   `hooks-model-request`, `hooks-permission-allow`, `hooks-permission-deny`,
   `hooks-mcp-tool`, `hooks-transcript`, `hooks-env-exact`,
-  `hooks-trust-config`) covering
+  `hooks-trust-config`, `hooks-toml-config`, `hooks-plugin-layer`,
+  `hooks-subagent`) covering
   model-visible hook context/deny/`updatedInput`/post-block/Stop-continuation
   behavior, config compatibility, hook cwd/environment logs, Pre/PostModelRequest
   observer payloads, PermissionRequest allow/deny, `mcp_tool` handlers with
   placeholder expansion, shadow rollout transcript semantics/timing/turn IDs,
   official-mode hook environment replay, and `config.toml` `[hooks.state]`
-  trusted-hash execution. Hook scenarios
+  trusted-hash execution, TOML hook declarations, Codex plugin hook bundles
+  with plugin env, and SubagentStart/SubagentStop parent/child shadow
+  transcripts. Hook scenarios
   pass official `--dangerously-bypass-hook-trust` for trusted fixtures and wire
   the replica preset's `hooksBypassTrust`/`hookStates`; `hooks-untrusted` sets
   `hooksBypassTrust: false` so both sides skip untrusted hooks. Captured
@@ -123,7 +126,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      `<hook_prompt>` continuation when blocked (external subagents still use
      observe-only `subagent/end`);
    - regression tests added for both paths; hooks suite initially 38/38
-     passing (current suite 51/51; see item 17).
+     passing (current suite 56/56; see item 18).
 2. [x] **PreCompact/PostCompact + compaction selection/carryover**:
    - [x] PreCompact/PostCompact hooks via a bundle plugin loaded inside the
      preset's isolated `compaction` group (`src/compaction-entry.js`): wraps the
@@ -391,7 +394,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     - new parity scenarios `hooks-model-request`, `hooks-permission-allow`,
       `hooks-permission-deny`, and `hooks-mcp-tool` plus `hooks-config-compat`
       now expecting the executed PreModelRequest observer; hooks unit suite is
-      was 47/47 passing at that step (current suite 51/51; see item 17). Residuals (Interrupt timing/cancel harness,
+      was 47/47 passing at that step (current suite 56/56; see item 18). Residuals (Interrupt timing/cancel harness,
       background_compaction, rollout budget pricing, hidden MCP servers,
       non-exec approval error text, legacy forwarding transport) are documented
       in `docs/PARITY.md`.
@@ -419,9 +422,49 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       invalid/overflow rules; host rollout-budget accounting remains a DSH
       residual, as does `background_compaction`;
     - new parity scenarios `hooks-transcript`, `hooks-env-exact`, and
-      `hooks-trust-config`; hooks unit suite is now 51/51 passing. Existing 13
+      `hooks-trust-config`; hooks unit suite was 51/51 passing at that step. Existing 13
       hooks scenarios remain covered and strict headers/key-order/body checks
       are unchanged.
+
+18. [x] **Round 5 hook layer/transcript residual convergence** — implemented
+    bundle-only with official CLI/source probes, unit tests, and parity:
+    - TOML hook declarations and readable config-layer discovery: system
+      `/etc/codex/config.toml` (managed), user `$CODEX_HOME/config.toml`,
+      project `.codex/config.toml` (under `hooksTrustProject`), legacy
+      `/etc/codex/managed_config.toml` (managed), managed
+      `/etc/codex/requirements.toml` `[hooks] managed_dir` + events with
+      `allow_managed_hooks_only`, JSON hooks processed before TOML hooks per
+      layer, official display order/key source, and per-handler origin metadata
+      (`discoverHooks`: `hookSource`, `isManaged`, `origin`, `trustStatus`,
+      `enabled`, `allowed`);
+    - enabled Codex plugin hook bundles from `$CODEX_HOME/plugins/cache`
+      (`[plugins."<id>"] enabled=true`, file/inline manifest hooks), official
+      plugin key/declaration hash/content fingerprint (verified byte-for-byte
+      against official `app-server hooks/list`: deterministic fixture
+      `sha256:f841fe...`/`sha256:dfd3f9...` and probe fixtures), legacy
+      `.hook-trust` baseline migration, `trusted_content_hash`, plugin
+      `PLUGIN_ROOT`/`CLAUDE_PLUGIN_ROOT`/`PLUGIN_DATA`/`CLAUDE_PLUGIN_DATA`
+      env and `${PLUGIN_ROOT}` command expansion;
+    - shadow transcript alignment: DSH relay `agent-message` prompts unwrapped
+      to Codex payload, native `tool_search_call`/`tool_search_output` items
+      mapped (tools array simplified to `[]`), completed response IDs retained
+      per turn for `token_usage_record.response_id`, and `SubagentStart`
+      `turn_id` fixed to the child's first-turn UUID matching its transcript
+      `turn_context`;
+    - new parity scenarios `hooks-toml-config`, `hooks-plugin-layer`, and
+      `hooks-subagent` (SubagentStart/Stop parent/child shadow transcript
+      parity with 0600 privacy, turn-id/transcript agreement, filtered
+      response items, and `CHILD-OK`); hooks unit suite now 56/56, full unit
+      suite 551/551 passing; the existing 16 hooks scenarios remain covered
+      (19 total in `--scenario hooks`);
+    - investigated host-only residuals: `Feature::RolloutBudget` and
+      `Feature::AsyncCompaction` are both `under development`/default false;
+      rollout budget requires shared host accounting of provider
+      `codex_rollout_budget_units` + weighted hook units, developer
+      `<rollout_budget>` reminders, turn admission, tool-start denial, and
+      compaction/guardian gating (not expressible as a hooks bridge feature),
+      and DSH's synchronous compaction pipeline does not emit background
+      consolidation requests; both documented in `docs/PARITY.md`.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

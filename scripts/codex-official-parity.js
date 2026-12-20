@@ -927,6 +927,183 @@ function verifyHooksTrustConfigCaptures({ officialBodies, dshBodies, label, fail
   }
 }
 
+function verifyHooksTomlConfigCaptures({ officialBodies, dshBodies, label, fail }) {
+  for (const [side, bodies] of [['official', officialBodies], ['dsh', dshBodies]]) {
+    if (!Array.isArray(bodies) || bodies.length === 0) fail(`${label} ${side}: no captured requests`)
+    if (!JSON.stringify(bodies).includes('TOML-CONFIG-CTX')) {
+      fail(`${label} ${side}: config.toml TOML hook declaration did not inject context`)
+    }
+  }
+}
+
+function verifyHooksPluginLayerCaptures({ official, dsh, fail, label, officialBodies, dshBodies }) {
+  const projectedSides = {}
+  for (const [side, captures, bodies] of [
+    ['official', official, officialBodies],
+    ['dsh', dsh, dshBodies],
+  ]) {
+    const sideLabel = `${label} ${side}`
+    const entries = parseCaptureJsonl(captures, 'plugin-layer-log.jsonl', sideLabel)
+    if (entries.length !== 1) fail(`${sideLabel}: expected 1 plugin hook call, got ${entries.length}`)
+    const entry = entries[0]
+    if (entry.event !== 'SessionStart') fail(`${sideLabel}: plugin hook event mismatch: ${entry.event}`)
+    if (entry.pluginRoot !== entry.claudeRoot) fail(`${sideLabel}: PLUGIN_ROOT/CLAUDE_PLUGIN_ROOT mismatch`)
+    if (entry.pluginData !== entry.claudeData) fail(`${sideLabel}: PLUGIN_DATA/CLAUDE_PLUGIN_DATA mismatch`)
+    if (!String(entry.pluginRoot).endsWith('/plugins/cache/test/sample/local')) {
+      fail(`${sideLabel}: PLUGIN_ROOT does not point at the plugin cache root: ${entry.pluginRoot}`)
+    }
+    if (!String(entry.pluginData).endsWith('/plugins/data/sample-test')) {
+      fail(`${sideLabel}: PLUGIN_DATA does not point at the isolated plugin data root: ${entry.pluginData}`)
+    }
+    if (side === 'official' && !UUID_RE.test(String(entry.sessionId))) {
+      fail(`${sideLabel}: plugin hook session_id is not a UUID`)
+    }
+    if (typeof entry.sessionId !== 'string' || entry.sessionId.length === 0) {
+      fail(`${sideLabel}: plugin hook session_id is missing`)
+    }
+    if (!JSON.stringify(bodies).includes('PLUGIN-LAYER-CTX')) {
+      fail(`${sideLabel}: plugin hook additionalContext did not reach the model request`)
+    }
+    projectedSides[side] = {
+      event: entry.event,
+      rootSuffix: '/plugins/cache/test/sample/local',
+      dataSuffix: '/plugins/data/sample-test',
+      cwdName: String(entry.cwd ?? '').split('/').at(-1),
+    }
+  }
+  if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
+    fail(`${label}: plugin hook env projection mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
+  }
+}
+
+function summarizeSubagentTranscript(path) {
+  if (typeof path !== 'string' || path.length === 0) return null
+  let text
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch {
+    return { exists: false }
+  }
+  const lines = text.split('\n').filter((line) => line.length > 0).map((line) => JSON.parse(line))
+  const meta = lines.find((line) => line.type === 'session_meta')?.payload
+  const responseItems = []
+  for (const line of lines) {
+    if (line.type !== 'response_item') continue
+    const item = line.payload ?? {}
+    if (item.type === 'message') {
+      const textContent = (item.content ?? [])
+        .filter((part) => part?.type === 'input_text' || part?.type === 'output_text')
+        .map((part) => part.text)
+        .join('\n')
+      if (item.role !== 'user' && item.role !== 'assistant') continue
+      if (textContent.startsWith('<environment_context>') || textContent.startsWith('<skills_instructions>') || textContent.startsWith('<permissions')) continue
+      responseItems.push({ type: 'message', role: item.role, text: textContent })
+    } else if (item.type === 'reasoning') {
+      responseItems.push({ type: 'reasoning', summary: (item.summary ?? []).map((part) => part?.text ?? '') })
+    } else if (item.type === 'function_call') {
+      responseItems.push({ type: 'function_call', name: item.name, call_id: item.call_id, arguments: item.arguments })
+    } else if (item.type === 'custom_tool_call') {
+      responseItems.push({ type: 'custom_tool_call', name: item.name, call_id: item.call_id, input: item.input })
+    } else if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
+      responseItems.push({ type: item.type, call_id: item.call_id, output: String(item.output ?? '').replace(/Wall time: [0-9.]+ seconds/g, 'Wall time: <time>') })
+    } else if (item.type === 'tool_search_call') {
+      responseItems.push({ type: 'tool_search_call', call_id: item.call_id, arguments: item.arguments })
+    } else if (item.type === 'tool_search_output') {
+      responseItems.push({ type: 'tool_search_output', call_id: item.call_id })
+    }
+  }
+  const turnContexts = lines.filter((line) => line.type === 'turn_context').map((line) => line.payload?.turn_id ?? null)
+  return {
+    exists: true,
+    rollout: /\/sessions\/\d{4}\/\d{2}\/\d{2}\/rollout-.*\.jsonl$/.test(path),
+    metaId: meta?.id ?? null,
+    source: meta?.source ?? null,
+    threadSource: meta?.thread_source ?? null,
+    turnContexts,
+    responseItems,
+    hasTaskComplete: lines.some((line) => line.type === 'event_msg' && line.payload?.type === 'task_complete'),
+  }
+}
+
+function verifyHooksSubagentCaptures({ official, dsh, fail, label }) {
+  const normalizeOpaque = (value) => String(value ?? '')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
+    .replace(/"(nickname|agent_id|agent_name)":"[^"]*"/g, '"$1":"<opaque>"')
+  const normalizeParentItems = (items) => items.map((item) => {
+    if (item.type === 'function_call') {
+      return { ...item, arguments: normalizeOpaque(item.arguments) }
+    }
+    if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
+      return { ...item, output: normalizeOpaque(item.output) }
+    }
+    return item
+  })
+  const sides = {}
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    const sideLabel = `${label} ${side}`
+    const entries = parseCaptureJsonl(captures, 'subagent-log.jsonl', sideLabel)
+    if (entries.length !== 2) fail(`${sideLabel}: expected SubagentStart+SubagentStop, got ${JSON.stringify(entries.map((entry) => entry.event))}`)
+    if (entries[0].event !== 'SubagentStart' || entries[1].event !== 'SubagentStop') {
+      fail(`${sideLabel}: unexpected subagent hook order: ${JSON.stringify(entries.map((entry) => entry.event))}`)
+    }
+    const start = entries[0]
+    const stop = entries[1]
+    if (side === 'official' && (!UUID_RE.test(String(start.session_id)) || !UUID_RE.test(String(stop.session_id)))) {
+      fail(`${sideLabel}: subagent hook session_id is not a UUID`)
+    }
+    if (typeof start.session_id !== 'string' || start.session_id.length === 0
+      || typeof start.agent_id !== 'string' || start.agent_id.length === 0) {
+      fail(`${sideLabel}: subagent hook session_id/agent_id missing`)
+    }
+    if (start.session_id !== stop.session_id) fail(`${sideLabel}: SubagentStart/Stop session_id differ`)
+    if (start.agent_id !== stop.agent_id) fail(`${sideLabel}: SubagentStart/Stop agent_id differ`)
+    if (!UUID_RE.test(String(start.turn_id)) || !UUID_RE.test(String(stop.turn_id))) {
+      fail(`${sideLabel}: subagent hook turn_id is not a UUID`)
+    }
+    if (!start.transcript || start.transcript.exists !== true || start.transcript.rollout !== true) {
+      fail(`${sideLabel}: SubagentStart transcript_path is not a readable rollout: ${JSON.stringify(start.transcript)}`)
+    }
+    if (!stop.transcript || stop.transcript.exists !== true || stop.transcript.rollout !== true) {
+      fail(`${sideLabel}: SubagentStop transcript_path is not a readable rollout: ${JSON.stringify(stop.transcript)}`)
+    }
+    if (!stop.agent_transcript || stop.agent_transcript.exists !== true || stop.agent_transcript.rollout !== true) {
+      fail(`${sideLabel}: SubagentStop agent_transcript_path is not a readable rollout: ${JSON.stringify(stop.agent_transcript)}`)
+    }
+    if (side === 'dsh' && (start.transcript_private !== true || stop.transcript_private !== true || stop.agent_transcript_private !== true)) {
+      fail(`${sideLabel}: subagent shadow transcripts are not mode 0600`)
+    }
+    const childTranscript = stop.agent_transcript
+    const childHasReply = childTranscript.responseItems.some((item) => item.type === 'message' && item.role === 'assistant' && item.text === 'CHILD-OK')
+    if (!childHasReply) fail(`${sideLabel}: child transcript lacks CHILD-OK assistant message: ${JSON.stringify(childTranscript.responseItems)}`)
+    if (childTranscript.metaId !== start.agent_id && childTranscript.metaId !== stop.agent_id) {
+      fail(`${sideLabel}: child rollout session_meta id does not match agent_id: ${childTranscript.metaId} vs ${start.agent_id}`)
+    }
+    if (!childTranscript.turnContexts.includes(stop.turn_id)) {
+      fail(`${sideLabel}: SubagentStop turn_id does not match child transcript turn_context: ${stop.turn_id} vs ${JSON.stringify(childTranscript.turnContexts)}`)
+    }
+    if (!start.transcript.turnContexts.includes(start.turn_id)) {
+      fail(`${sideLabel}: SubagentStart turn_id does not match its transcript turn_context: ${start.turn_id} vs ${JSON.stringify(start.transcript.turnContexts)}`)
+    }
+    sides[side] = {
+      startSessionKind: 'root',
+      startAgentKind: 'child',
+      startTranscriptResponseItems: start.transcript.responseItems,
+      stopTranscriptResponseItems: stop.transcript.responseItems,
+      childTranscriptResponseItems: childTranscript.responseItems,
+      stopLastAssistantMessage: stop.last_assistant_message,
+    }
+  }
+  const comparable = (side) => ({
+    startTranscriptResponseItems: normalizeParentItems(side.startTranscriptResponseItems),
+    stopTranscriptResponseItems: normalizeParentItems(side.stopTranscriptResponseItems),
+    childTranscriptResponseItems: side.childTranscriptResponseItems,
+    stopLastAssistantMessage: side.stopLastAssistantMessage,
+  })
+  if (JSON.stringify(comparable(sides.official)) !== JSON.stringify(comparable(sides.dsh))) {
+    fail(`${label}: subagent transcript mismatch\n- official: ${JSON.stringify(comparable(sides.official))}\n- dsh: ${JSON.stringify(comparable(sides.dsh))}`)
+  }
+}
+
 async function prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home }) {
   await prepareWorkspaceFiles(workspace, files)
   await prepareTextFiles(workspace, workspaceTextFiles)
@@ -3913,6 +4090,155 @@ function hooksTrustConfigScenario() {
   }
 }
 
+function hooksTomlConfigScenario() {
+  const command = `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"TOML-CONFIG-CTX"}}'`
+  const hash = officialCommandHookHash('session_start', command)
+  const configToml = [
+    '[[hooks.SessionStart]]',
+    '[[hooks.SessionStart.hooks]]',
+    'type = "command"',
+    `command = ${JSON.stringify(command)}`,
+    '',
+    `[hooks.state.${JSON.stringify('{{CODEX_HOME}}/config.toml:session_start:0:0')}]`,
+    `trusted_hash = ${JSON.stringify(hash)}`,
+    '',
+  ].join('\n')
+  return {
+    name: 'hooks-toml-config',
+    verifyCaptures: verifyHooksTomlConfigCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    bypassHookTrust: false,
+    prompt: 'Reply with exactly TOML-OK.',
+    codexHomeFiles: { 'config.toml': configToml },
+    fixture: { maxRequests: 4, responses: [okResponse('TOML-OK')] },
+  }
+}
+
+function hooksPluginLayerScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify({
+  event: payload.hook_event_name,
+  pluginRoot: process.env.PLUGIN_ROOT ?? null,
+  claudeRoot: process.env.CLAUDE_PLUGIN_ROOT ?? null,
+  pluginData: process.env.PLUGIN_DATA ?? null,
+  claudeData: process.env.CLAUDE_PLUGIN_DATA ?? null,
+  cwd: process.cwd(),
+  sessionId: payload.session_id,
+}) + String.fromCharCode(10))
+process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'PLUGIN-LAYER-CTX' } }))
+`
+  const command = `"{{NODE}}" "\${PLUGIN_ROOT}/hooks/plugin-hook.mjs" "{{WORKSPACE}}/plugin-layer-log.jsonl"`
+  const pluginManifest = JSON.stringify({ name: 'sample', hooks: './hooks/hooks.json' }, null, 2)
+  const pluginHooks = JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command }] }] } }, null, 2)
+  return {
+    name: 'hooks-plugin-layer',
+    verifyCaptures: verifyHooksPluginLayerCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    bypassHookTrust: true,
+    officialConfigArgs: ['-c', 'features.plugins=true'],
+    captureFiles: ['plugin-layer-log.jsonl'],
+    prompt: 'Reply with exactly PLUGIN-OK.',
+    codexHomeFiles: {
+      'config.toml': '[plugins."sample@test"]\nenabled = true\n',
+      'plugins/cache/test/sample/local/.codex-plugin/plugin.json': pluginManifest,
+      'plugins/cache/test/sample/local/hooks/hooks.json': pluginHooks,
+      'plugins/cache/test/sample/local/hooks/plugin-hook.mjs': script,
+    },
+    fixture: { maxRequests: 4, responses: [okResponse('PLUGIN-OK')] },
+  }
+}
+
+function hooksSubagentScenario() {
+  const script = `import { appendFileSync, readFileSync, statSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+const summarize = (path) => {
+  if (typeof path !== 'string' || path.length === 0) return null
+  let text
+  try { text = readFileSync(path, 'utf8') } catch { return { exists: false } }
+  const lines = text.split('\\n').filter((line) => line.length > 0).map((line) => JSON.parse(line))
+  const meta = lines.find((line) => line.type === 'session_meta')?.payload
+  const responseItems = []
+  for (const line of lines) {
+    if (line.type !== 'response_item') continue
+    const item = line.payload ?? {}
+    if (item.type === 'message') {
+      const content = (item.content ?? []).filter((part) => part?.type === 'input_text' || part?.type === 'output_text').map((part) => part.text).join('\\n')
+      if (item.role !== 'user' && item.role !== 'assistant') continue
+      if (content.startsWith('<environment_context>') || content.startsWith('<skills_instructions>') || content.startsWith('<permissions')) continue
+      responseItems.push({ type: 'message', role: item.role, text: content })
+    } else if (item.type === 'reasoning') {
+      responseItems.push({ type: 'reasoning', summary: (item.summary ?? []).map((part) => part?.text ?? '') })
+    } else if (item.type === 'function_call') {
+      responseItems.push({ type: 'function_call', name: item.name, call_id: item.call_id, arguments: item.arguments })
+    } else if (item.type === 'custom_tool_call') {
+      responseItems.push({ type: 'custom_tool_call', name: item.name, call_id: item.call_id, input: item.input })
+    } else if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
+      responseItems.push({ type: item.type, call_id: item.call_id, output: String(item.output ?? '').replace(/Wall time: [0-9.]+ seconds/g, 'Wall time: <time>') })
+    } else if (item.type === 'tool_search_call') {
+      responseItems.push({ type: 'tool_search_call', call_id: item.call_id, arguments: item.arguments })
+    } else if (item.type === 'tool_search_output') {
+      responseItems.push({ type: 'tool_search_output', call_id: item.call_id })
+    }
+  }
+  let privateMode = null
+  try { privateMode = (statSync(path).mode & 0o777) === 0o600 } catch {}
+  return {
+    exists: true,
+    rollout: /\\/sessions\\/[0-9]{4}\\/[0-9]{2}\\/[0-9]{2}\\/rollout-.*\\.jsonl$/.test(path),
+    privateMode,
+    metaId: meta?.id ?? null,
+    source: meta?.source ?? null,
+    threadSource: meta?.thread_source ?? null,
+    turnContexts: lines.filter((line) => line.type === 'turn_context').map((line) => line.payload?.turn_id ?? null),
+    responseItems,
+    hasTaskComplete: lines.some((line) => line.type === 'event_msg' && line.payload?.type === 'task_complete'),
+  }
+}
+appendFileSync(logPath, JSON.stringify({
+  event: payload.hook_event_name,
+  session_id: payload.session_id,
+  turn_id: payload.turn_id,
+  agent_id: payload.agent_id,
+  agent_type: payload.agent_type,
+  cwd: payload.cwd,
+  permission_mode: payload.permission_mode,
+  stop_hook_active: payload.stop_hook_active,
+  last_assistant_message: payload.last_assistant_message ?? null,
+  transcript_private: (() => { try { return (statSync(payload.transcript_path).mode & 0o777) === 0o600 } catch { return null } })(),
+  agent_transcript_private: (() => { try { return (statSync(payload.agent_transcript_path).mode & 0o777) === 0o600 } catch { return null } })(),
+  transcript: summarize(payload.transcript_path),
+  agent_transcript: summarize(payload.agent_transcript_path),
+}) + String.fromCharCode(10))
+process.stdout.write('{}')
+`
+  const command = hooksCommand('hooks/subagent-hook.mjs', 'subagent-log.jsonl')
+  const hooks = {
+    hooks: {
+      SubagentStart: [{ hooks: [{ type: 'command', command }] }],
+      SubagentStop: [{ hooks: [{ type: 'command', command }] }],
+    },
+  }
+  const base = classicMultiAgentScenario()
+  return {
+    ...base,
+    name: 'hooks-subagent',
+    verifyCaptures: verifyHooksSubagentCaptures,
+    bypassHookTrust: true,
+    captureFiles: ['subagent-log.jsonl'],
+    codexHomeFiles: {
+      'hooks/subagent-hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+  }
+}
+
 function baselineScenario(model) {
   return {
     model,
@@ -5624,6 +5950,9 @@ function hooksScenarios() {
     hooksTranscriptScenario(),
     hooksEnvExactScenario(),
     hooksTrustConfigScenario(),
+    hooksTomlConfigScenario(),
+    hooksPluginLayerScenario(),
+    hooksSubagentScenario(),
   ]
 }
 const scenarios = args.scenario === 'tools'
@@ -5857,6 +6186,12 @@ const scenarios = args.scenario === 'tools'
     ? [hooksEnvExactScenario()]
   : args.scenario === 'hooks-trust-config'
     ? [hooksTrustConfigScenario()]
+  : args.scenario === 'hooks-toml-config'
+    ? [hooksTomlConfigScenario()]
+  : args.scenario === 'hooks-plugin-layer'
+    ? [hooksPluginLayerScenario()]
+  : args.scenario === 'hooks-subagent'
+    ? [hooksSubagentScenario()]
   : args.scenario === 'classic-tools'
     ? [classicToolScenario()]
     : args.scenario === 'rlite-tools'
