@@ -170,41 +170,104 @@ const BOOTSTRAP_SOURCE = String.raw`
 
   function notifyOutput(value) {
     const text = formatValue(value);
-    if (text.trim().length === 0) throw new TypeError('notify expects non-empty text');
+    if (text.trim().length === 0) throw 'notify expects non-empty text';
     sendNotifyHost(text);
   }
 
-  function mediaUrl(value, directKey, mimePrefix) {
-    if (typeof value === 'string') return value;
-    if (value === null || typeof value !== 'object') return undefined;
-    if (typeof value[directKey] === 'string') return value[directKey];
-    const type = value.type;
-    if ((type === 'image' || type === 'audio') && typeof value.data === 'string') {
-      const mime = typeof value.mimeType === 'string' && value.mimeType.length > 0
-        ? value.mimeType
-        : (type === 'image' ? 'image/png' : 'audio/wav');
-      return 'data:' + mime + ';base64,' + value.data;
+  const IMAGE_HELPER_EXPECTS_MESSAGE = 'image expects a non-empty image URL string, an object with image_url and optional detail, or a raw MCP image block';
+  const AUDIO_HELPER_EXPECTS_MESSAGE = 'audio expects a non-empty audio URL string, an object with audio_url, or a raw MCP audio block';
+  const REMOTE_IMAGE_URL_ERROR = 'Tool call failed: remote image URLs are not supported in tool outputs. Pass a base64 data URI instead';
+  const INVALID_IMAGE_URL_ERROR = 'Tool call failed: invalid image output. Pass a base64 data URI instead';
+  const INVALID_AUDIO_URL_ERROR = 'Tool call failed: invalid audio output. Pass a base64 data URI instead';
+  const VALID_IMAGE_DETAILS = new Set(['auto', 'low', 'high', 'original']);
+
+  function parseOutputDetail(value) {
+    if (value === null || value === undefined) return undefined;
+    if (typeof value !== 'string') throw 'image detail must be a string when provided';
+    return value;
+  }
+
+  function mcpMediaUrl(block, expectedType, expectsMessage) {
+    if (block.type !== expectedType) {
+      throw expectedType + ' only accepts MCP ' + expectedType + ' blocks, got "' + String(block.type) + '"';
     }
-    if (typeof value.url === 'string') return value.url;
-    if (type === 'image' || type === 'audio') {
-      const url = typeof value.image_url === 'string' ? value.image_url : value.audio_url;
-      if (typeof url === 'string') return url;
+    if (typeof block.data !== 'string' || block.data.length === 0) {
+      throw expectedType + ' expected MCP ' + expectedType + ' data';
     }
-    return undefined;
+    let mimeType;
+    if (block.mimeType !== undefined) mimeType = block.mimeType;
+    else if (block.mime_type !== undefined) mimeType = block.mime_type;
+    if (typeof mimeType !== 'string' || mimeType.length === 0) mimeType = undefined;
+    return /^data:/i.test(block.data)
+      ? block.data
+      : 'data:' + (mimeType || 'application/octet-stream') + ';base64,' + block.data;
+  }
+
+  function normalizeOutputImageUrl(url) {
+    if (typeof url !== 'string' || url.length === 0) throw IMAGE_HELPER_EXPECTS_MESSAGE;
+    const colon = url.indexOf(':');
+    if (colon < 0) throw INVALID_IMAGE_URL_ERROR;
+    const scheme = url.slice(0, colon).toLowerCase();
+    if (scheme === 'http' || scheme === 'https') throw REMOTE_IMAGE_URL_ERROR;
+    if (scheme !== 'data') throw INVALID_IMAGE_URL_ERROR;
+    return url;
+  }
+
+  function normalizeOutputImage(value, detailOverrideProvided, detailOverride) {
+    let explicitDetail;
+    if (detailOverrideProvided) explicitDetail = parseOutputDetail(detailOverride);
+    let imageUrl;
+    if (typeof value === 'string') {
+      imageUrl = value;
+    } else if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      if (value.image_url !== undefined) {
+        if (typeof value.image_url !== 'string') throw IMAGE_HELPER_EXPECTS_MESSAGE;
+        const objectDetail = parseOutputDetail(value.detail);
+        if (explicitDetail === undefined) explicitDetail = objectDetail;
+        imageUrl = value.image_url;
+      } else {
+        if (typeof value.type !== 'string') throw IMAGE_HELPER_EXPECTS_MESSAGE;
+        imageUrl = mcpMediaUrl(value, 'image', IMAGE_HELPER_EXPECTS_MESSAGE);
+      }
+    } else {
+      throw IMAGE_HELPER_EXPECTS_MESSAGE;
+    }
+    normalizeOutputImageUrl(imageUrl);
+    if (explicitDetail !== undefined && !VALID_IMAGE_DETAILS.has(explicitDetail.toLowerCase())) {
+      throw 'image detail must be one of: auto, low, high, original';
+    }
+    return imageUrl;
+  }
+
+  function normalizeOutputAudio(value) {
+    let audioUrl;
+    if (typeof value === 'string') {
+      audioUrl = value;
+    } else if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      if (value.audio_url !== undefined) {
+        if (typeof value.audio_url !== 'string') throw AUDIO_HELPER_EXPECTS_MESSAGE;
+        audioUrl = value.audio_url;
+      } else {
+        if (typeof value.type !== 'string') throw AUDIO_HELPER_EXPECTS_MESSAGE;
+        audioUrl = mcpMediaUrl(value, 'audio', AUDIO_HELPER_EXPECTS_MESSAGE);
+      }
+    } else {
+      throw AUDIO_HELPER_EXPECTS_MESSAGE;
+    }
+    if (audioUrl.length === 0) throw AUDIO_HELPER_EXPECTS_MESSAGE;
+    const colon = audioUrl.indexOf(':');
+    if (colon < 0 || audioUrl.slice(0, colon).toLowerCase() !== 'data') throw INVALID_AUDIO_URL_ERROR;
+    return audioUrl;
   }
 
   function appendImage(value) {
-    if (value === undefined || value === null) return;
-    const url = mediaUrl(value, 'image_url');
-    if (url !== undefined) sendMediaHost('image', url);
-    else appendOutput(value);
+    const url = normalizeOutputImage(value, arguments.length > 1, arguments[1]);
+    sendMediaHost('image', url);
   }
 
   function appendAudio(value) {
-    if (value === undefined || value === null) return;
-    const url = mediaUrl(value, 'audio_url');
-    if (url !== undefined) sendMediaHost('audio', url);
-    else appendOutput(value);
+    const url = normalizeOutputAudio(value);
+    sendMediaHost('audio', url);
   }
 
   function emitContentBlock(block) {
@@ -302,19 +365,19 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
 
   function appendGeneratedImage(value) {
-    if (value === undefined || value === null) return;
-    const url = mediaUrl(value, 'image_url');
-    if (url === undefined) {
-      appendOutput(value);
-      return;
+    if (value === null || typeof value !== 'object') {
+      throw 'generatedImage expects an image generation result object';
     }
-    if (/^https?:\/\//i.test(url)) {
-      throw new Error('generatedImage requires a data URL');
+    let outputHint;
+    if (value.output_hint !== undefined) {
+      if (typeof value.output_hint !== 'string') {
+        throw 'generatedImage output_hint must be a string when provided';
+      }
+      outputHint = value.output_hint;
     }
-    sendOutputHost(url);
-    if (value !== null && typeof value === 'object' && typeof value.output_hint === 'string') {
-      sendOutputHost('Output hint: ' + value.output_hint);
-    }
+    const url = normalizeOutputImage(value, false, undefined);
+    sendMediaHost('image', url);
+    if (outputHint !== undefined) sendOutputHost(outputHint);
   }
 
   const storeMap = new Map(JSON.parse(storeJson));

@@ -2689,7 +2689,7 @@ test('Code Mode notify validates non-empty text and stringifies undefined/null l
   const agent = { id: 'notify-semantics-agent', session: { id: 'notify-semantics-session' } }
   const empty = await execTool.execute({ input: 'notify("   "); text("AFTER")' }, { agent, callId: 'c-notify-empty', signal: undefined })
   assert.match(empty, /Script failed/)
-  assert.match(empty, /TypeError: notify expects non-empty text/)
+  assert.match(empty, /Script error:\nnotify expects non-empty text/)
   assert.doesNotMatch(empty, /AFTER/)
   const omitted = await execTool.execute({ input: 'notify(); notify(null); notify(0); notify(false); notify(NaN); notify(Infinity); notify(1n); text("TAIL")' }, { agent, callId: 'c-notify-values', signal: undefined })
   assert.match(omitted, /Script completed/)
@@ -2853,6 +2853,31 @@ test('Code Mode timer errors match official raw and callback failure semantics',
   })
   assert.match(clearError, /Script failed/)
   assert.match(clearError, /Script error:\nclearTimeout expects a numeric timeout id/)
+  await dispose()
+})
+
+test('Code Mode media helpers match official validation errors', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const run = (input, callId) => tools.get('exec').execute({ input }, {
+    agent: { id: 'media-error-agent', session: { id: 'media-error-session' } },
+    callId,
+    signal: undefined,
+  })
+  const remoteImage = await run('image("https://example.com/a.png"); text("AFTER")', 'c-media-remote')
+  assert.match(remoteImage, /Script failed/)
+  assert.match(remoteImage, /Script error:\nTool call failed: remote image URLs are not supported in tool outputs\. Pass a base64 data URI instead/)
+  const invalidAudio = await run('audio("https://example.com/a.wav"); text("AFTER")', 'c-media-audio')
+  assert.match(invalidAudio, /Script error:\nTool call failed: invalid audio output\. Pass a base64 data URI instead/)
+  const badDetail = await run('image("data:image/png;base64,AAAA", "bogus")', 'c-media-detail')
+  assert.match(badDetail, /Script error:\nimage detail must be one of: auto, low, high, original/)
+  const nonStringDetail = await run('image("data:image/png;base64,AAAA", 123)', 'c-media-detail-type')
+  assert.match(nonStringDetail, /Script error:\nimage detail must be a string when provided/)
+  const generatedPrimitive = await run('generatedImage("data:image/png;base64,AAAA")', 'c-media-gen')
+  assert.match(generatedPrimitive, /Script error:\ngeneratedImage expects an image generation result object/)
+  const generatedHint = await run('generatedImage({ image_url: "data:image/png;base64,AAAA", output_hint: 123 })', 'c-media-hint')
+  assert.match(generatedHint, /Script error:\ngeneratedImage output_hint must be a string when provided/)
+  const missingImage = await run('image({ type: "text", text: "x" })', 'c-media-mcp')
+  assert.match(missingImage, /Script error:\nimage only accepts MCP image blocks, got "text"/)
   await dispose()
 })
 

@@ -1838,6 +1838,26 @@ function rliteTimerErrorsScenario() {
   }
 }
 
+function rliteMediaHelperErrorsScenario() {
+  const responses = [
+    ['ctc_mh_1', 'call_mh_1', 'image("https://example.com/a.png"); text("AFTER")\n'],
+    ['ctc_mh_2', 'call_mh_2', 'audio("https://example.com/a.wav"); text("AFTER")\n'],
+    ['ctc_mh_3', 'call_mh_3', 'image("data:image/png;base64,AAAA", "bogus")\n'],
+    ['ctc_mh_4', 'call_mh_4', 'generatedImage({ image_url: "data:image/png;base64,AAAA", output_hint: 123 })\n'],
+    ['ctc_mh_5', 'call_mh_5', 'image({ type: "text", text: "x" })\n'],
+  ].map(([id, callId, input]) => ({
+    output: [{ id, type: 'custom_tool_call', status: 'completed', call_id: callId, name: 'exec', input }],
+  }))
+  responses.push(okResponse('MEDIA-ERROR-DONE'))
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Exercise media helper validation errors.',
+    fixture: { maxRequests: 12, responses },
+  }
+}
+
 function toolSearchScenario() {
   const queries = ['spawn_agent', 'goal budget token', 'user question ask', 'message', 'web search']
   const responses = queries.map((query, index) => ({
@@ -5495,6 +5515,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteSettledHelpersScenario()]
   : args.scenario === 'rlite-timer-errors'
     ? [rliteTimerErrorsScenario()]
+  : args.scenario === 'rlite-media-helper-errors'
+    ? [rliteMediaHelperErrorsScenario()]
   : args.scenario === 'rlite-alltools-skills'
     ? [rliteAllToolsSkillsScenario()]
   : args.scenario === 'classic-multiagent'
