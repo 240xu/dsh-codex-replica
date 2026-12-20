@@ -1,0 +1,123 @@
+// Preset-scoped tool root for the Codex replica.
+//
+// DSH's native registry root can only admit a static `allow` list. Codex mode
+// needs a dynamic predicate instead: its fixed tool set plus MCP tools and
+// explicitly opted-in plugin tools, while staying isolated from DSH-native
+// tools such as subagent, plugin_manager, or team tasks. This wrapper uses the
+// documented root contract: ToolRuntime passes its scope-resolved registrations
+// through include(), and lookups delegate to that view before filtering.
+
+import { isMcpToolName, isMcpLoaderName } from './mcp-tools.js'
+
+export const CODEX_STATIC_TOOLS = Object.freeze([
+  'exec_command',
+  'exec',
+  'wait',
+  'request_user_input_async',
+  'send_message_to_user_async',
+  'sleep',
+  'followup_task',
+  'interrupt_agent',
+  'list_agents',
+  'send_message',
+  'write_stdin',
+  'apply_patch',
+  'update_plan',
+  'view_image',
+  'list_agent_models',
+  'tool_search',
+  'spawn_agent',
+  'send_input',
+  'wait_agent',
+  'close_agent',
+  'resume_agent',
+  'request_user_input',
+  'get_goal',
+  'create_goal',
+  'update_goal',
+  'web_search',
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
+  'skills__list',
+  'skills__read',
+])
+
+export function createFilteredToolRoot(options = {}) {
+  const allowed = new Set([
+    ...CODEX_STATIC_TOOLS,
+    ...(Array.isArray(options.allowedTools) ? options.allowedTools : []),
+    ...(Array.isArray(options.extraTools) ? options.extraTools : []),
+  ])
+  const mcpEnabled = options.mcpTools !== 'off' && options.mcpTools !== false
+  const mcpResourceTools = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'])
+  const own = new Map()
+  let included
+  const admits = (name) => {
+    if (typeof name !== 'string' || name.length === 0) return false
+    if (mcpResourceTools.has(name)) return mcpEnabled
+    if (allowed.has(name)) return true
+    return mcpEnabled && isMcpToolName(name)
+  }
+  return {
+    register(definition) {
+      if (definition === null || typeof definition !== 'object' || typeof definition.name !== 'string') {
+        throw new TypeError('tool definition requires a string name')
+      }
+      own.set(definition.name, definition)
+      return () => {
+        if (own.get(definition.name) === definition) own.delete(definition.name)
+      }
+    },
+    include(registry) {
+      if (registry === null || typeof registry !== 'object' || typeof registry.getAll !== 'function' || typeof registry.get !== 'function') {
+        throw new TypeError('included tool registry must expose get() and getAll()')
+      }
+      included = registry
+      return () => {
+        if (included === registry) included = undefined
+      }
+    },
+    get(name, scope) {
+      if (!admits(name)) return undefined
+      const local = own.get(name)
+      if (local !== undefined) return local
+      return included?.get?.(name, scope)
+    },
+    getAll(scope) {
+      const result = []
+      const seen = new Set()
+      for (const tool of own.values()) {
+        if (!admits(tool?.name) || seen.has(tool.name)) continue
+        seen.add(tool.name)
+        result.push(tool)
+      }
+      const registered = included?.getAll?.(scope)
+      if (Array.isArray(registered)) {
+        for (const tool of registered) {
+          const name = tool?.name
+          if (!admits(name) || seen.has(name)) continue
+          seen.add(name)
+          result.push(tool)
+        }
+      }
+      return result
+    },
+    // Exposed for diagnostics/tests; not part of the ToolRegistry contract.
+    isAdmitted(name) {
+      return admits(name)
+    },
+  }
+}
+
+export function installFilteredToolRoot(ctx, options = {}) {
+  const root = createFilteredToolRoot(options)
+  const dispose = ctx.tools.setRoot(root)
+  return () => {
+    try {
+      if (typeof dispose === 'function') dispose()
+    } catch {
+      // Disposal is best effort during unload.
+    }
+  }
+}

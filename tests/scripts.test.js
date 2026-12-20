@@ -149,6 +149,40 @@ test('codex-monitor treats codex-replica canonical sessions as awaiting transpor
   }
 })
 
+test('codex-monitor allows dynamic MCP/skills catalog tools and codex-skills sources on custom transport', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-monitor-'))
+  try {
+    const instructions = await readFile(join(root, 'assets/gpt-5.5/instructions.md'), 'utf8')
+    const toolNames = [
+      'apply_patch', 'close_agent', 'create_goal', 'exec_command', 'get_goal',
+      'list_agent_models', 'request_user_input', 'resume_agent', 'send_input',
+      'spawn_agent', 'tool_search', 'update_goal', 'view_image', 'wait_agent',
+      'web_search', 'write_stdin',
+      'mcp__mock__echo', 'list_mcp_resources', 'skills__list', 'skills__read',
+    ]
+    const sessionPath = join(dir, 'session.jsonl')
+    const events = [
+      { type: 'session', id: 'session-monitor-dynamic', agentPreset: 'codex', cwd: '/tmp/work' },
+      { type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: instructions }] } } },
+      { type: 'user/message', data: { source: { kind: 'codex-context' }, role: 'user', content: [{ type: 'text', text: '<environment_context><cwd>/tmp/work</cwd></environment_context>' }] } },
+      { type: 'user/message', data: { source: { kind: 'codex-skills' }, role: 'user', content: [{ type: 'text', text: '<codex_skills_catalog>\n- mock: (file: /tmp/mock/SKILL.md)\n</codex_skills_catalog>' }] } },
+      { type: 'user/message', data: { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'go' }] } },
+      { type: 'request/header', data: { header: { config: { provider: 'codex-replica', model: 'gpt-5.5' }, tools: toolNames.map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } })) } } },
+    ]
+    await writeFile(sessionPath, `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8')
+    const result = runPython('codex-monitor.py', ['--session', sessionPath, '--json', '--strict'])
+    assert.equal(result.status, 0)
+    const report = JSON.parse(result.output)
+    assert.equal(report.summary.nonCompliant, 0)
+    assert.equal(report.summary.warningCodes.includes('transport-capture'), true)
+    assert.equal(report.summary.warningCodes.includes('host-injection'), false)
+    assert.equal(report.summary.failingCodes.includes('tools-catalog'), false)
+    assert.deepEqual(report.sessions[0].tools.dynamicCatalog, ['list_mcp_resources', 'mcp__mock__echo', 'skills__list', 'skills__read'])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('codex-monitor accepts the codex-replica-subscription transport route as custom', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-monitor-'))
   try {

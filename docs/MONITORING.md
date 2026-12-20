@@ -25,15 +25,21 @@ log-scan selection.
   present.
 - **Message sources**: rejects DSH host injections (`runtime-context`,
   repeat-tool reminders, timeline/subagent-identity context) leaking into user
-  messages. When the selected provider is a `codex-replica` transport route,
-  session-log host sources are a warn because `filterCodexMessages` removes
-  them before dispatch; exact confirmation still needs a transport capture.
+  messages. `codex-skills` (the durable DSH skills catalog consumed by the
+  transport) is an allowed source. When the selected provider is a
+  `codex-replica` transport route, session-log host sources are a warn because
+  `filterCodexMessages` removes them before dispatch; exact confirmation still
+  needs a transport capture.
 - **Codex tool catalog/layout**: checks the 16-tool classic catalog names, or
   the 25-tool catalog (classic + `exec`/RLite-only aliases) for official
-  Responses Lite models; when the provider is not a `codex-replica` route, it
-  also checks the top-level golden 7-tool layout in order, deferred namespace
-  tools not exposed upfront, `apply_patch` custom freeform grammar, native
-  `tool_search`, and hosted `web_search`.
+  Responses Lite models. On `codex-replica` routes, dynamic tools registered by
+  DSH integration (`mcp__*`, `list_mcp_resources`, `list_mcp_resource_templates`,
+  `read_mcp_resource`, `skills__list`, `skills__read`) are reported separately
+  as `tools.dynamicCatalog` instead of failing the catalog check; when the
+  provider is not a `codex-replica` route, the monitor also checks the top-level
+  golden 7-tool layout in order, deferred namespace tools not exposed upfront,
+  `apply_patch` custom freeform grammar, native `tool_search`, and hosted
+  `web_search`.
 - **Provider route**: marks `openai-codex` (pi-ai serialization) as not using
   the bundle's exact Codex Responses transport; for `codex-replica` and
   `codex-replica-subscription` sessions it records that exact outgoing layout
@@ -107,4 +113,7 @@ cat ~/.dsh/state/codex-replica/monitor-report.json
   session log carries the DSH canonical request; exact outgoing body conformance
   requires a transport capture (the audit marks this as `transport-capture`
   warning). The session header still shows the 16 classic or 25 total DSH
-  tools; the RLite outbound body replaces them with `additional_tools`.
+  tools plus any registered dynamic MCP/skills/opted-in tools; the RLite
+  outbound body replaces them with `additional_tools` and Code Mode nested
+  tools (MCP namespace declarations remain deferred and are not listed in
+  `additional_tools`).

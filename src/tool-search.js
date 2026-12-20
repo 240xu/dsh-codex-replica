@@ -73,6 +73,7 @@ export const CUSTOM_TOOL_SEARCH_TEXTS = Object.freeze({
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
+import { isMcpToolName, mcpToolSearchText } from './mcp-tools.js'
 
 const require = createRequire(import.meta.url)
 const snowballStemmer = require('../vendor/snowball-stemmers.cjs').newStemmer('english')
@@ -351,18 +352,28 @@ export function bm25SearchTexts(texts, query) {
 export function searchDeferredTools(tools, query, limit = 8) {
   const lower = String(query ?? '').trim().toLowerCase()
   if (lower.length === 0) return []
-  const registered = new Map((Array.isArray(tools) ? tools : []).map((tool) => [tool.name, tool]))
+  const list = Array.isArray(tools) ? tools : []
+  const registered = new Map(list.map((tool) => [tool?.name, tool]))
   const names = DEFERRED_TOOL_ORDER.filter((name) => registered.has(name))
-  if (names.length === 0) return []
-  const texts = names.map((name) => CUSTOM_TOOL_SEARCH_TEXTS[name] ?? toolSearchText(registered.get(name)))
+  const mcpNames = []
+  for (const tool of list) {
+    const name = tool?.name
+    if (typeof name !== 'string' || !isMcpToolName(name)) continue
+    if (!registered.has(name) || mcpNames.includes(name)) continue
+    mcpNames.push(name)
+  }
+  const deferred = [...names, ...mcpNames]
+  if (deferred.length === 0) return []
+  const texts = deferred.map((name) => CUSTOM_TOOL_SEARCH_TEXTS[name]
+    ?? (isMcpToolName(name) ? mcpToolSearchText(registered.get(name)) : toolSearchText(registered.get(name))))
   const matches = bm25SearchTexts(texts, lower)
   const ranked = matches.length > 0
-    ? matches.map((entry) => names[entry.index])
+    ? matches.map((entry) => deferred[entry.index])
     : (() => {
         // Fallback for queries whose tokens all stem/stopword away: preserve
         // substring matching on deferred tool names like Codex's names list.
         const scored = []
-        for (const name of names) {
+        for (const name of deferred) {
           const nameLower = name.toLowerCase()
           let score = 0
           if (nameLower === lower) score += 100

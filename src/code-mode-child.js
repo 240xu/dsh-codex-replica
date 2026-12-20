@@ -73,22 +73,38 @@ const BOOTSTRAP_SOURCE = String.raw`
     });
   }
 
+  function normalizeToolIdentifier(name) {
+    let normalized = String(name).replace(/[^A-Za-z0-9_$]/g, '_');
+    if (/^[0-9]/.test(normalized)) normalized = '_' + normalized;
+    return normalized;
+  }
   const specs = JSON.parse(toolsJson);
   const tools = Object.create(null);
   const allTools = [];
   for (const spec of specs) {
     const name = String(spec.name);
+    const identifier = normalizeToolIdentifier(name);
     const description = String(spec.description ?? '');
     const wrapper = async function(input) {
       return await requestTool(name, input);
     };
-    Object.defineProperty(tools, name, {
-      value: wrapper,
-      enumerable: true,
-      writable: false,
-      configurable: false,
-    });
-    allTools.push(Object.freeze({ name, description }));
+    if (!Object.prototype.hasOwnProperty.call(tools, identifier)) {
+      Object.defineProperty(tools, identifier, {
+        value: wrapper,
+        enumerable: true,
+        writable: false,
+        configurable: false,
+      });
+    }
+    if (identifier !== name) {
+      Object.defineProperty(tools, name, {
+        value: wrapper,
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      });
+    }
+    allTools.push(Object.freeze({ name: identifier, description }));
   }
   Object.freeze(allTools);
   Object.freeze(tools);

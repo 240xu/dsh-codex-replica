@@ -5,6 +5,8 @@ import { registerContext } from './src/context.js'
 import { registerTools } from './src/tools.js'
 import { registerModeCommands, resolveMode } from './src/modes.js'
 import { registerHooks } from './src/hooks.js'
+import { installFilteredToolRoot } from './src/tool-root.js'
+import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 
 export const name = 'dsh-codex-replica'
 export const inject = ['tools', 'workingDirectory']
@@ -35,16 +37,33 @@ export function apply(ctx, config = {}) {
     snapshots: new Map(),
     goalObjectives: new Map(),
   }
+  // Codex mode needs a dynamic tool predicate (fixed Codex tools plus MCP
+  // tools and opted-in plugin tools). Install the preset root before
+  // registering tools; DSH passes the scope-resolved registrations through
+  // include() and our root filters lookups without hiding MCP tools.
+  if (typeof ctx.tools?.setRoot === 'function') {
+    const disposeRoot = installFilteredToolRoot(ctx, {
+      extraTools: config.extraTools,
+      mcpTools: config.mcpTools,
+    })
+    ctx.effect(() => disposeRoot, 'codex-replica tool root')
+  }
   const disposeTools = registerTools(ctx, {
     ...config,
     modeOf: (agent) => resolveMode(agent, state),
   })
   ctx.effect(() => disposeTools, 'codex-replica tools')
-  registerContext(ctx, state, { updatePlanEnabled: config.enableUpdatePlan === true })
+  registerContext(ctx, state, {
+    updatePlanEnabled: config.enableUpdatePlan === true,
+    includeDshSkills: config.includeDshSkills !== false,
+  })
   if (typeof ctx.on === 'function') {
     ctx.on('agent/disposed', ({ agent }) => {
       const id = agent?.id ?? agent?.session?.id
-      if (id !== undefined) resetAgentState(state, id)
+      if (id !== undefined) {
+        resetAgentState(state, id)
+        clearSubagentPathsForRoot(id)
+      }
     })
   }
   if (config.hooks !== false) registerHooks(ctx, { model: config.hookModel, trustProject: config.hooksTrustProject === true })

@@ -63,10 +63,11 @@ const CODEX_VISIBLE_SOURCE_KINDS = new Set([
   'tool-goal',
 ])
 
-export function filterCodexMessages(messages) {
+export function filterCodexMessages(messages, options = {}) {
   if (!Array.isArray(messages)) return messages
   return messages.filter((message) => {
     const kind = message?.source?.kind
+    if (options.keepCodexSkills === true && kind === 'codex-skills') return true
     return CODEX_VISIBLE_SOURCE_KINDS.has(kind)
   })
 }

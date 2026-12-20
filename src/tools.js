@@ -17,6 +17,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, setGoalTokenBudget } from './goal-state.js'
 import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
+import { formatAgentModelOverrides, parentModelFromAgent } from './agent-models.js'
+import { rememberSubagentPath } from './subagent-paths.js'
+import { registerSkillsTools } from './skills-tools.js'
 
 const MAX_IMAGE_BYTES = 79 * 1024 * 1024
 const MAX_AUDIO_BYTES = 50 * 1024 * 1024
@@ -953,10 +956,8 @@ export function registerTools(ctx, config = {}) {
     parameters: objectSchema({}, []),
     isConcurrencySafe: () => true,
     output: textOutput(),
-    async execute() {
-      // Match Codex when no picker-visible multi-agent model overrides are
-      // configured for this thread/profile.
-      return 'No picker-visible model overrides are currently loaded.'
+    async execute(_args, exec) {
+      return formatAgentModelOverrides(parentModelFromAgent(exec?.agent))
     },
   })
 
@@ -1028,12 +1029,17 @@ export function registerTools(ctx, config = {}) {
       if (isObject || Array.isArray(input)) return input
       return { input }
     }
+    const nestedBlockedTools = new Set([
+      'spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent',
+      'send_message', 'followup_task', 'interrupt_agent', 'list_agents',
+    ])
     const collectNestedTools = (exec) => {
       const seen = new Set()
       const list = []
       const add = (name, description) => {
         if (typeof name !== 'string' || name.length === 0 || seen.has(name)) return
         if (name === 'exec' || name === 'wait') return
+        if (nestedBlockedTools.has(name)) return
         seen.add(name)
         list.push({ name, description: String(description ?? '') })
       }
@@ -1654,8 +1660,9 @@ export function registerTools(ctx, config = {}) {
           } else {
             if (typeof args.fork_turns !== 'string') throw new Error('fork_turns must be `none` or `all`')
             const forkTurns = args.fork_turns.trim()
-            if (forkTurns === 'none') provider = 'spawn'
-            else if (forkTurns === 'all') provider = 'fork'
+            const lowerForkTurns = forkTurns.toLowerCase()
+            if (lowerForkTurns === 'none') provider = 'spawn'
+            else if (lowerForkTurns === 'all' || /^[1-9][0-9]*$/.test(forkTurns)) provider = 'fork'
             else throw new Error('fork_turns must be `none` or `all`')
           }
           if (args.message === undefined) throw new Error('missing field `message`')
@@ -1677,12 +1684,26 @@ export function registerTools(ctx, config = {}) {
         }
         const rootInfo = await resolveRootInfo(exec.agent, manager)
         const callerId = agentIdOf(exec.agent)
+        const callerSessionId = exec.agent?.session?.id
+        const callerEntry = multiAgents.get(callerId)
+        const callerTaskPath = callerEntry !== undefined && callerEntry.rootId === rootInfo.rootId && callerEntry.taskPath !== undefined
+          ? callerEntry.taskPath
+          : '/root'
+        const callerPathInfo = {
+          taskName: callerEntry?.taskName,
+          taskPath: callerTaskPath,
+          parentPath: callerEntry?.parentPath,
+          rootId: rootInfo.rootId,
+          name: callerEntry?.name ?? 'root',
+        }
+        rememberSubagentPath(callerId, callerPathInfo)
+        if (callerSessionId !== undefined && callerSessionId !== callerId) {
+          rememberSubagentPath(callerSessionId, callerPathInfo)
+        }
         let dshAgentName
         if (rliteSpawn) {
-          const parentEntry = multiAgents.get(callerId)
-          const parentTaskPath = parentEntry !== undefined && parentEntry.rootId === rootInfo.rootId && parentEntry.taskPath !== undefined
-            ? parentEntry.taskPath
-            : '/root'
+          const parentEntry = callerEntry
+          const parentTaskPath = callerTaskPath
           canonicalTaskPath = `${parentTaskPath}/${taskName}`
           for (const [existingId, existing] of multiAgents) {
             if (existing.rootId === rootInfo.rootId && existing.taskPath === canonicalTaskPath) {
@@ -1715,7 +1736,10 @@ export function registerTools(ctx, config = {}) {
           ...(provider === 'spawn' ? { agentPreset: 'codex' } : {}),
           signal: exec.signal,
           delivery: 'parent',
-          maxDepth: 1,
+          // Codex MultiAgentV2 children may spawn their own children; DSH
+          // enforces concurrency via its own subagent capacity limits. Classic
+          // V1 keeps agent_max_depth=1 so a child cannot spawn further agents.
+          ...(rliteSpawn ? {} : { maxDepth: 1 }),
           ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
         })
         const entry = {
@@ -1726,6 +1750,23 @@ export function registerTools(ctx, config = {}) {
           ...(rliteSpawn ? { taskName, taskPath: canonicalTaskPath } : {}),
         }
         multiAgents.set(String(activation.childId), entry)
+        const childPathInfo = {
+          taskName: rliteSpawn ? taskName : undefined,
+          taskPath: rliteSpawn ? canonicalTaskPath : undefined,
+          parentPath: callerTaskPath,
+          rootId: rootInfo.rootId,
+          name: activation.name,
+        }
+        for (const childKey of [
+          reservedChildId,
+          activation.childId,
+          activation.sessionId,
+          activation.childSessionId,
+          activation.handle?.agent?.id,
+          activation.handle?.agent?.session?.id,
+        ]) {
+          rememberSubagentPath(childKey, childPathInfo)
+        }
         activation.result.then(
           (value) => { entry.settled = agentStatusForResult(value) },
           (error) => { entry.settled = { errored: String(error?.message ?? error) } },
@@ -1832,8 +1873,24 @@ export function registerTools(ctx, config = {}) {
         if (args.targets === undefined) {
           // RLite / MultiAgentV2 wait: only an optional timeout_ms; waits for
           // new input or for a child in the caller's tree to finish.
-          const timeoutMs = args.timeout_ms === undefined ? 30_000 : Number(args.timeout_ms)
-          if (timeoutMs > 3_600_000) throw new Error('timeout_ms must be at most 3600000')
+          const requestedTimeoutMs = args.timeout_ms === undefined ? undefined : Number(args.timeout_ms)
+          const minWaitTimeoutMs = Number.isFinite(config.minWaitTimeoutMs) ? Math.max(0, Number(config.minWaitTimeoutMs)) : 10_000
+          const maxWaitTimeoutMs = Number.isFinite(config.maxWaitTimeoutMs) ? Number(config.maxWaitTimeoutMs) : 3_600_000
+          const defaultWaitTimeoutMs = Number.isFinite(config.defaultWaitTimeoutMs) ? Number(config.defaultWaitTimeoutMs) : 30_000
+          if (requestedTimeoutMs !== undefined && requestedTimeoutMs > maxWaitTimeoutMs) {
+            throw new Error(`timeout_ms must be at most ${maxWaitTimeoutMs}`)
+          }
+          const timeoutMs = requestedTimeoutMs === undefined
+            ? defaultWaitTimeoutMs
+            : Math.max(minWaitTimeoutMs, requestedTimeoutMs)
+          const clampNote = requestedTimeoutMs !== undefined && requestedTimeoutMs < timeoutMs
+            ? `\n\nRequested timeout of ${requestedTimeoutMs}ms was clamped to the minimum of ${timeoutMs}ms.`
+            : ''
+          const initialFinal = new Set()
+          for (const [id, entry] of rootEntries()) {
+            if (entryIsFinal(entry)) initialFinal.add(id)
+          }
+          const hasNewSettlement = () => rootEntries().some(([id, entry]) => !initialFinal.has(id) && entryIsFinal(entry))
           const outcome = await new Promise((resolveWait) => {
             let settled = false
             let timer
@@ -1872,7 +1929,7 @@ export function registerTools(ctx, config = {}) {
             const deadline = Date.now() + timeoutMs
             const poll = () => {
               if (settled) return
-              if (inboxHasPendingInput() || rootEntries().some(([, entry]) => entryIsFinal(entry))) {
+              if (inboxHasPendingInput() || hasNewSettlement()) {
                 finish('completed')
                 return
               }
@@ -1885,9 +1942,15 @@ export function registerTools(ctx, config = {}) {
             }
             poll()
           })
-          if (outcome === 'completed') return JSON.stringify({ message: 'Wait completed.', timed_out: false })
-          if (outcome === 'aborted') return JSON.stringify({ message: 'Wait interrupted by new input.', timed_out: false })
-          return JSON.stringify({ message: 'Wait timed out.', timed_out: true })
+          const baseMessage = outcome === 'completed'
+            ? 'Wait completed.'
+            : outcome === 'aborted'
+              ? 'Wait interrupted by new input.'
+              : 'Wait timed out.'
+          return JSON.stringify({
+            message: `${baseMessage}${clampNote}`,
+            timed_out: outcome === 'timed_out',
+          })
         }
         if (!Array.isArray(args.targets)) throw new Error('wait_agent targets must be an array')
         const ids = args.targets.map(String)
@@ -2308,8 +2371,12 @@ export function registerTools(ctx, config = {}) {
     ctx.inject(['subagents'], (subCtx) => {
       registerMultiAgentTools(subCtx)
     })
-  } else if (subagents() !== undefined) {
-    registerMultiAgentTools(ctx)
+    ctx.inject(['skills'], (subCtx) => {
+      registerSkillsTools(subCtx)
+    })
+  } else {
+    if (subagents() !== undefined) registerMultiAgentTools(ctx)
+    if (ctx.get?.('skills') !== undefined) registerSkillsTools(ctx)
   }
 
   const modeOf = (agent) => {

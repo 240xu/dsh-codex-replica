@@ -1528,7 +1528,7 @@ test('wait_agent RLite accepts {} and waits for child completion or times out cl
   const waited = JSON.parse(await waiting)
   assert.deepEqual(waited, { message: 'Wait completed.', timed_out: false })
 
-  const h2 = makeMultiAgentHarness()
+  const h2 = makeMultiAgentHarness({ config: { minWaitTimeoutMs: 10 } })
   h2.headers.set('root-session', { id: 'root-session' })
   const timedStarted = Date.now()
   const timed = JSON.parse(await h2.tools.get('wait_agent').execute({ timeout_ms: 30 }, { agent: parent, signal: undefined }))
@@ -1613,7 +1613,10 @@ test('spawn_agent RLite validates task_name/fork_turns, maps DSH names, and retu
   assert.match(secondSpec.name, /^[a-z][a-z0-9-]{0,31}$/)
   await assert.rejects(() => spawn.execute({ message: 'x', fork_turns: 'all' }, { agent: parent, signal: undefined }), /missing field `task_name`/)
   await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'BadName' }, { agent: parent, signal: undefined }), /agent_name must use only lowercase letters, digits, and underscores/)
-  await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'worker', fork_turns: '2' }, { agent: parent, signal: undefined }), /fork_turns must be/)
+  const numericTurns = JSON.parse(await spawn.execute({ message: 'x', task_name: 'legacy_count', fork_turns: '2' }, { agent: parent, signal: undefined }))
+  assert.equal(numericTurns.task_name, '/root/legacy_count')
+  assert.equal(h.managerCalls.filter(([name]) => name === 'startActivation').at(-1)[1].provider, 'fork')
+  await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'worker', fork_turns: 'abc' }, { agent: parent, signal: undefined }), /fork_turns must be/)
   await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'worker', fork_context: true }, { agent: parent, signal: undefined }), /fork_context is not supported/)
   await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'my_task' }, { agent: parent, signal: undefined }), /already used/)
   await assert.rejects(() => spawn.execute({ items: [{ type: 'text', text: 'x' }], task_name: 'worker' }, { agent: parent, signal: undefined }), /unknown field `items`/)
@@ -1874,4 +1877,144 @@ test('multiAgents and Code Mode store state are cleaned when an agent is dispose
   assert.match(after, /Script completed/)
   assert.match(after, /Output:\nundefined/)
   await h.dispose()
+})
+
+test('exec nested tools include MCP tools and exclude collaboration namespace tools', async () => {
+  const calls = []
+  const { ctx, tools, dispose } = makeExecHarness()
+  tools.set('mcp__open-design__get_file', { name: 'mcp__open-design__get_file', description: 'Read a design file', parameters: { type: 'object', properties: {} }, execute: async () => 'x' })
+  tools.set('list_mcp_resources', { name: 'list_mcp_resources', description: 'List MCP resources', parameters: { type: 'object', properties: {} }, execute: async () => 'x' })
+  tools.set('spawn_agent', { name: 'spawn_agent', description: 'spawn', parameters: { type: 'object', properties: {} }, execute: async () => 'x' })
+  tools.set('send_message', { name: 'send_message', description: 'message', parameters: { type: 'object', properties: {} }, execute: async () => 'x' })
+  tools.set('followup_task', { name: 'followup_task', description: 'followup', parameters: { type: 'object', properties: {} }, execute: async () => 'x' })
+  ctx.tools.execute = async ({ calls: batch, signal, agent }) => {
+    const call = batch[0]
+    calls.push({ call, signal, agent })
+    return {
+      results: [{
+        callId: call.id,
+        result: { isError: false, value: { content: [{ type: 'text', text: 'DESIGN' }] }, content: [{ type: 'text', text: 'DESIGN' }] },
+      }],
+      additionalContexts: [],
+      concluded: false,
+    }
+  }
+  const agent = { id: 'mcp-exec', session: { id: 'mcp-exec-sess' } }
+  const result = await tools.get('exec').execute({
+    input: `
+text('HAS_MCP=' + ALL_TOOLS.some((tool) => tool.name === 'mcp__open_design__get_file'))
+text('HAS_RESOURCE=' + ALL_TOOLS.some((tool) => tool.name === 'list_mcp_resources'))
+text('HAS_COLLAB=' + ALL_TOOLS.some((tool) => ['spawn_agent', 'send_message', 'followup_task'].includes(tool.name)))
+text('COLLAB_TYPE=' + typeof tools.spawn_agent)
+const r = await tools.mcp__open_design__get_file({ file_id: 'f1' })
+text('CALL=' + JSON.stringify(r))
+`,
+  }, { agent, callId: 'outer-mcp', signal: undefined })
+  assert.match(result, /Script completed/)
+  assert.match(result, /HAS_MCP=true/)
+  assert.match(result, /HAS_RESOURCE=true/)
+  assert.match(result, /HAS_COLLAB=false/)
+  assert.match(result, /COLLAB_TYPE=undefined/)
+  assert.match(result, /CALL=.*DESIGN/)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].call.name, 'mcp__open-design__get_file')
+  await dispose()
+})
+
+test('list_agent_models returns official picker-visible model overrides for the parent backend', async () => {
+  const { tools, dispose } = makeMultiAgentHarness()
+  const listModels = tools.get('list_agent_models')
+  const result = await listModels.execute({}, {
+    agent: { id: 'models-a', session: { id: 'models-s', header: { config: { model: 'gpt-5.5' } } } },
+  })
+  const lines = result.split('\n')
+  assert.equal(lines[0], 'Available model overrides (optional; inherited parent model is preferred):')
+  assert.equal(lines.length, 13)
+  assert.ok(result.includes('- `gpt-6.3-astra`: Our most capable and intuitive model. Reasoning efforts: low (default), medium, high, xhigh, max, ultra, persistent. Service tiers: priority.'))
+  assert.ok(result.includes('- `gpt-5.6-luna`: Legacy fast model for simpler tasks. Reasoning efforts: low, medium (default), high, xhigh, max. Service tiers: priority.'))
+  assert.equal(result.includes('gpt-daybreak-blue-latest'), false)
+  assert.equal(result.includes('codex-auto-review'), false)
+  const v2 = await listModels.execute({}, {
+    agent: { id: 'models-b', session: { id: 'models-s2', header: { config: { model: 'gpt-6.3-astra' } } } },
+  })
+  assert.equal(v2.split('\n').length, 13)
+  assert.ok(v2.includes('- `gpt-6.3-astra`:'))
+  await dispose()
+})
+
+test('spawn_agent allows recursive V2 children and accepts numeric/case-insensitive fork_turns', async () => {
+  const { tools, managerCalls, activations, dispose } = makeMultiAgentHarness()
+  const rootAgent = { id: 'v2-root', session: { id: 'v2-root-sess', header: { id: 'v2-root-sess' } } }
+  const spawn = tools.get('spawn_agent')
+  const result = JSON.parse(await spawn.execute(
+    { task_name: 'worker', message: 'do work', fork_turns: '3' },
+    { agent: rootAgent, callId: 'spawn-v2', signal: undefined },
+  ))
+  assert.deepEqual(result, { task_name: '/root/worker', nickname: 'worker' })
+  const spec = managerCalls.find((entry) => entry[0] === 'startActivation')[1]
+  assert.equal(spec.maxDepth, undefined)
+  assert.equal(spec.provider, 'fork')
+  assert.equal(spec.name, 'worker')
+  const { lookupSubagentPath } = await import('../src/subagent-paths.js')
+  assert.equal(lookupSubagentPath('child-1')?.taskPath, '/root/worker')
+  assert.equal(lookupSubagentPath('v2-root-sess')?.taskPath, '/root')
+
+  const none = JSON.parse(await spawn.execute(
+    { task_name: 'other', message: 'second', fork_turns: 'NONE' },
+    { agent: rootAgent, callId: 'spawn-v2-2', signal: undefined },
+  ))
+  assert.equal(none.task_name, '/root/other')
+  const specNone = managerCalls.filter((entry) => entry[0] === 'startActivation')[1][1]
+  assert.equal(specNone.provider, 'spawn')
+  assert.equal(specNone.maxDepth, undefined)
+  await assert.rejects(
+    () => spawn.execute({ task_name: 'bad', message: 'x', fork_turns: 'abc' }, { agent: rootAgent, callId: 'spawn-bad', signal: undefined }),
+    /fork_turns must be `none` or `all`/,
+  )
+
+  const classic = makeMultiAgentHarness()
+  await classic.tools.get('spawn_agent').execute(
+    { message: 'classic child' },
+    { agent: { id: 'v1-root', session: { id: 'v1-root-sess', header: { id: 'v1-root-sess' } } }, callId: 'spawn-v1', signal: undefined },
+  )
+  const classicSpec = classic.managerCalls.find((entry) => entry[0] === 'startActivation')[1]
+  assert.equal(classicSpec.maxDepth, 1)
+  await classic.dispose()
+  await dispose()
+  activations.clear()
+})
+
+test('V2 wait_agent clamps low timeouts, reports clamp note, and ignores already-completed children', async () => {
+  const { tools, activations, dispose } = makeMultiAgentHarness()
+  const rootAgent = { id: 'wait-root', session: { id: 'wait-root-sess', header: { id: 'wait-root-sess' } }, inbox: { nextStep: ['pending'] } }
+  const wait = tools.get('wait_agent')
+  const clamped = JSON.parse(await wait.execute({ timeout_ms: 100 }, { agent: rootAgent, callId: 'wait-clamp', signal: undefined }))
+  assert.equal(clamped.timed_out, false)
+  assert.equal(clamped.message, 'Wait completed.\n\nRequested timeout of 100ms was clamped to the minimum of 10000ms.')
+  await assert.rejects(
+    () => wait.execute({ timeout_ms: 3_600_001 }, { agent: rootAgent, callId: 'wait-max', signal: undefined }),
+    /timeout_ms must be at most 3600000/,
+  )
+
+  const cleanRoot = { id: 'wait-root-2', session: { id: 'wait-root-sess-2', header: { id: 'wait-root-sess-2' } }, inbox: { nextStep: [], nextTurn: [] } }
+  await tools.get('spawn_agent').execute(
+    { task_name: 'child', message: 'work' },
+    { agent: cleanRoot, callId: 'spawn-wait', signal: undefined },
+  )
+  const firstWait = wait.execute({ timeout_ms: 10_000 }, { agent: cleanRoot, callId: 'wait-1', signal: undefined })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  activations.get('child-1').resolve({ output: [{ type: 'text', text: 'DONE' }], stopReason: 'completed' })
+  const first = JSON.parse(await firstWait)
+  assert.equal(first.timed_out, false)
+  assert.equal(first.message, 'Wait completed.')
+
+  const controller = new AbortController()
+  const started = Date.now()
+  const secondWait = wait.execute({ timeout_ms: 10_000 }, { agent: cleanRoot, callId: 'wait-2', signal: controller.signal })
+  setTimeout(() => controller.abort(), 40)
+  const second = JSON.parse(await secondWait)
+  assert.ok(Date.now() - started < 1000, 'second wait must not return immediately for an already-completed child')
+  assert.equal(second.timed_out, false)
+  assert.equal(second.message, 'Wait interrupted by new input.')
+  await dispose()
 })

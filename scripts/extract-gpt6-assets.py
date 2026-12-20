@@ -40,6 +40,12 @@ MODEL_FIELDS = [
     "nodeReplDisabled",
     "supportsReasoningEffortUpdates",
     "supportedReasoningLevels",
+    "supportedReasoningEfforts",
+    "displayName",
+    "description",
+    "showInPicker",
+    "defaultServiceTier",
+    "serviceTiers",
 ]
 
 
@@ -73,6 +79,27 @@ def profile_for(model: dict) -> dict:
         "supportedReasoningLevels": [
             entry.get("effort") for entry in (model.get("supported_reasoning_levels") or [])
             if isinstance(entry, dict)
+        ],
+        "supportedReasoningEfforts": [
+            {
+                "effort": entry.get("effort"),
+                "description": entry.get("description"),
+            }
+            for entry in (model.get("supported_reasoning_levels") or [])
+            if isinstance(entry, dict)
+        ],
+        "displayName": model.get("display_name"),
+        "description": model.get("description"),
+        "showInPicker": model.get("visibility") == "list",
+        "defaultServiceTier": model.get("default_service_tier"),
+        "serviceTiers": [
+            {
+                "id": tier.get("id"),
+                "name": tier.get("name"),
+                "description": tier.get("description"),
+            }
+            for tier in (model.get("service_tiers") or [])
+            if isinstance(tier, dict)
         ],
     }
 

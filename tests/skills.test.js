@@ -1,0 +1,413 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { buildResponsesRequest, buildSkillsInstructions } from '../src/responses-transport.js'
+import { applyCodexTransportDefaults } from '../src/responses-transport.js'
+
+const PERMISSIONS = 'Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.'
+
+async function withCodexHome(fn) {
+  const root = await mkdtemp(join(tmpdir(), 'codex-skills-test-'))
+  try {
+    await mkdir(join(root, 'skills', '.system', 'builtin'), { recursive: true })
+    await writeFile(join(root, 'skills', '.system', 'builtin', 'SKILL.md'), '---\nname: builtin\ndescription: Built in\n---\n', 'utf8')
+    await fn(root)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+test('DSH skills merge into Codex skills instructions with roots and package entries', async () => {
+  await withCodexHome(async (root) => {
+    const instructions = buildSkillsInstructions(root, true, [
+      { name: 'demo', description: 'Demo skill', filePath: '/opt/skills/demo/SKILL.md' },
+      { name: 'builtin', description: 'Duplicate builtin', filePath: '/opt/skills/dupe/SKILL.md' },
+      { name: 'runtime', description: 'Runtime skill' },
+    ])
+    assert.match(instructions, /- `r0` = `.*skills\/\.system`/)
+    assert.match(instructions, /- `r1` = `\/opt\/skills\/demo`/)
+    assert.match(instructions, /- builtin: \(file: r0\/builtin\/SKILL\.md\)/)
+    assert.match(instructions, /- demo: \(file: r1\/SKILL\.md\)/)
+    assert.match(instructions, /- runtime: \(package: runtime\)/)
+    assert.equal(instructions.match(/- builtin:/g)?.length, 1)
+    assert.match(instructions, /skills\.read/)
+    assert.match(instructions, /skills\.list/)
+    const noPackages = buildSkillsInstructions(root, false, [
+      { name: 'demo', description: 'Demo skill', filePath: '/opt/skills/demo/SKILL.md' },
+    ])
+    assert.doesNotMatch(noPackages, /skills\.read/)
+    assert.doesNotMatch(noPackages, /How to use skills/)
+  })
+})
+
+test('codex-skills catalog messages are merged and not replayed as user input', async () => {
+  await withCodexHome(async (root) => {
+    const body = buildResponsesRequest({
+      model: 'm',
+      system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+      messages: [
+        { role: 'user', source: { kind: 'codex-skills', entries: [
+          { name: 'demo', description: 'Demo skill', filePath: '/opt/skills/demo/SKILL.md' },
+          { name: 'runtime', description: 'Runtime skill' },
+        ] }, id: 'skills-1', content: [{ type: 'text', text: 'CATALOG-MARKER' }] },
+        { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'do it' }] },
+      ],
+      tools: [],
+    }, {
+      skillsInstructions: true,
+      codexHome: root,
+      __permissionText: PERMISSIONS,
+      toolsContext: false,
+    })
+    const skillsText = body.input[1].content[0].text
+    assert.match(skillsText, /- builtin: \(file: r0\/builtin\/SKILL\.md\)/)
+    assert.match(skillsText, /- demo: \(file: r1\/SKILL\.md\)/)
+    assert.match(skillsText, /- runtime: \(package: runtime\)/)
+    assert.equal(body.input.some((item) => JSON.stringify(item).includes('CATALOG-MARKER')), false)
+    assert.equal(body.input.filter((item) => item.role === 'user').length, 1)
+  })
+})
+
+test('classic and RLite expose the skills namespace only when pathless DSH skills exist', async () => {
+  await withCodexHome(async (root) => {
+    const tools = [
+      { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+      { name: 'tool_search', description: 'search', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+      { name: 'skills__list', description: 'List skills', parameters: { type: 'object', properties: {} } },
+      { name: 'skills__read', description: 'Read skill', parameters: { type: 'object', properties: { package: { type: 'string' } }, required: ['package'] } },
+    ]
+    const withEntry = (entries) => [
+      { role: 'user', source: { kind: 'codex-skills', entries }, id: 'skills-1', content: [{ type: 'text', text: 'catalog' }] },
+      { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] },
+    ]
+    const config = {
+      ...applyCodexTransportDefaults({}),
+      skillsInstructions: true,
+      codexHome: root,
+      __permissionText: PERMISSIONS,
+      toolsContext: false,
+    }
+    const fileOnly = buildResponsesRequest({
+      model: 'm', system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+      messages: withEntry([{ name: 'demo', description: 'Demo', filePath: '/opt/skills/demo/SKILL.md' }]),
+      tools,
+    }, config)
+    assert.equal(fileOnly.tools.some((tool) => tool.name === 'skills__list' || tool.name === 'skills__read'), false)
+    assert.equal(fileOnly.tools.some((tool) => tool.name === 'skills'), false)
+
+    const withPathless = buildResponsesRequest({
+      model: 'm', system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+      messages: withEntry([{ name: 'runtime', description: 'Runtime' }]),
+      tools,
+    }, config)
+    const skillsNamespace = withPathless.tools.find((tool) => tool.name === 'skills')
+    assert.equal(skillsNamespace.type, 'namespace')
+    assert.deepEqual(skillsNamespace.tools.map((tool) => tool.name), ['list', 'read'])
+
+    const rliteFileOnly = buildResponsesRequest({
+      model: 'gpt-6.3-astra', system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+      messages: withEntry([{ name: 'demo', description: 'Demo', filePath: '/opt/skills/demo/SKILL.md' }]),
+      tools: [{ name: 'exec', description: 'exec', parameters: { type: 'object', properties: {} } }, ...tools.slice(2)],
+    }, config)
+    const rliteAdditionalFileOnly = rliteFileOnly.input.find((item) => item.type === 'additional_tools')
+    const rliteNamespacesFileOnly = rliteAdditionalFileOnly.tools.map((namespace) => namespace.name)
+    assert.equal(rliteNamespacesFileOnly.includes('skills'), false)
+
+    const rlitePathless = buildResponsesRequest({
+      model: 'gpt-6.3-astra', system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+      messages: withEntry([{ name: 'runtime', description: 'Runtime' }]),
+      tools: [{ name: 'exec', description: 'exec', parameters: { type: 'object', properties: {} } }, ...tools.slice(2)],
+    }, config)
+    const rliteAdditional = rlitePathless.input.find((item) => item.type === 'additional_tools')
+    const skillsNamespaceRlite = rliteAdditional.tools.find((namespace) => namespace.name === 'skills')
+    assert.ok(skillsNamespaceRlite)
+    assert.deepEqual(skillsNamespaceRlite.tools.map((tool) => tool.name), ['list', 'read'])
+  })
+})
+
+function makeContextHarness({ skills, cwd }) {
+  const listeners = new Map()
+  const ctx = {
+    on(event, handler) {
+      const list = listeners.get(event) ?? []
+      list.push(handler)
+      listeners.set(event, list)
+      return () => {}
+    },
+    get(name) {
+      if (name === 'skills') return skills
+      return undefined
+    },
+    workingDirectory: {
+      async ensure() { return cwd },
+      host() { return undefined },
+    },
+  }
+  const state = {
+    startInjected: new Set(),
+    modes: new Map(),
+    lastModes: new Map(),
+    fingerprints: new Map(),
+    snapshots: new Map(),
+    goalObjectives: new Map(),
+  }
+  return { ctx, listeners, state }
+}
+
+function sessionWith(events = []) {
+  return {
+    id: 'skills-session',
+    header: { id: 'skills-session' },
+    snapshotEvents() { return events },
+    surface: { nodes: new Set(events.map((event) => event.seq)) },
+  }
+}
+
+test('agent/pre-step publishes durable codex-skills catalog and updates it only when digests change', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-skills-context-'))
+  try {
+    const cwd = join(dir, 'project')
+    const skillDir = join(dir, 'runtime-skill')
+    await mkdir(join(skillDir, 'nested'), { recursive: true })
+    await writeFile(join(skillDir, 'SKILL.md'), '---\nname: runtime\ndescription: Runtime skill\n---\n', 'utf8')
+    await mkdir(join(cwd, '.dsh', 'skills', 'demo'), { recursive: true })
+    await writeFile(join(cwd, '.dsh', 'skills', 'demo', 'SKILL.md'), '---\nname: demo\ndescription: Demo skill\n---\n', 'utf8')
+    let harnessSnapshot = async () => ({
+      complete: true,
+      skills: [
+              {
+                name: 'demo',
+                description: '  Demo   skill ',
+                invocation: { modelInvocable: true, userInvocable: true },
+                source: 'project-dsh',
+                provider: 'filesystem',
+                path: join(cwd, '.dsh', 'skills', 'demo', 'SKILL.md'),
+                resourceBase: { kind: 'directory', path: join(cwd, '.dsh', 'skills', 'demo') },
+              },
+              {
+                name: 'runtime',
+                description: 'Runtime skill',
+                invocation: { modelInvocable: true, userInvocable: true },
+                source: 'runtime',
+                provider: 'superpowers-bootstrap',
+                resourceBase: { kind: 'directory', path: skillDir },
+              },
+              {
+                name: 'opaque',
+                description: 'Opaque skill',
+                invocation: { modelInvocable: true, userInvocable: true },
+                source: 'runtime',
+                provider: 'remote',
+                resourceBase: { kind: 'opaque', description: 'remote' },
+              },
+              {
+                name: 'hidden',
+                description: 'Hidden skill',
+                invocation: { modelInvocable: false, userInvocable: true },
+                source: 'runtime',
+                provider: 'remote',
+                resourceBase: { kind: 'opaque', description: 'hidden' },
+              },
+            ],
+          })
+    const { ctx, listeners, state } = makeContextHarness({
+      cwd,
+      skills: {
+        snapshot: () => harnessSnapshot(),
+      },
+    })
+    registerContext(ctx, state, {})
+    const preStep = listeners.get('agent/pre-step')[0]
+    const user = { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hello' }] }
+    const payload = { agent: { id: 'agent-skills', session: sessionWith([]) }, messages: [user], signal: new AbortController().signal }
+    const first = await preStep(payload, async () => ({ kind: 'enter', messages: [user] }))
+    const catalog = first.messages.find((message) => message.source?.kind === 'codex-skills')
+    assert.ok(catalog)
+    assert.equal(catalog.source.entries.length, 3)
+    assert.deepEqual(catalog.source.entries.map((entry) => entry.name), ['demo', 'opaque', 'runtime'])
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').filePath, join(cwd, '.dsh', 'skills', 'demo', 'SKILL.md'))
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'runtime').filePath, join(skillDir, 'SKILL.md'))
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'opaque').filePath, undefined)
+    assert.equal(catalog.source.entries.some((entry) => entry.name === 'hidden'), false)
+    assert.match(catalog.content[0].text, /demo/)
+
+    // Same digest in visible history: do not append another catalog message.
+    const historyEvent = { type: 'user/message', seq: 9, data: { source: catalog.source, content: catalog.content } }
+    const payloadAgain = { agent: { id: 'agent-skills', session: sessionWith([historyEvent]) }, messages: [user], signal: new AbortController().signal }
+    const second = await preStep(payloadAgain, async () => ({ kind: 'enter', messages: [user] }))
+    assert.equal(second.messages.some((message) => message.source?.kind === 'codex-skills'), false)
+
+    // Changed digest publishes a replacement.
+    const originalSnapshot = harnessSnapshot
+    harnessSnapshot = async () => ({
+      complete: true,
+      skills: [
+        {
+          name: 'demo',
+          description: 'Changed demo skill',
+          invocation: { modelInvocable: true, userInvocable: true },
+          source: 'project-dsh',
+          provider: 'filesystem',
+          path: join(cwd, '.dsh', 'skills', 'demo', 'SKILL.md'),
+          resourceBase: { kind: 'directory', path: join(cwd, '.dsh', 'skills', 'demo') },
+        },
+      ],
+    })
+    const changed = await preStep(payloadAgain, async () => ({ kind: 'enter', messages: [user] }))
+    const replacement = changed.messages.find((message) => message.source?.kind === 'codex-skills')
+    assert.ok(replacement)
+    assert.equal(replacement.source.update, true)
+    assert.deepEqual(replacement.source.entries.map((entry) => entry.name), ['demo'])
+    assert.equal(replacement.source.entries[0].description, 'Changed demo skill')
+    harnessSnapshot = originalSnapshot
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('skills__list and skills__read adapt DSH ctx.skills with host authority, resources, pagination and guards', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-skills-tools-'))
+  try {
+    const demoDir = join(dir, 'demo')
+    await mkdir(join(demoDir, 'references'), { recursive: true })
+    await writeFile(join(demoDir, 'SKILL.md'), 'DEMO BODY', 'utf8')
+    await writeFile(join(demoDir, 'references', 'guide.md'), 'GUIDE BODY', 'utf8')
+    const bigContent = 'x'.repeat(40_000)
+    const definitions = {
+      demo: {
+        name: 'demo',
+        description: 'Demo skill',
+        content: 'DEMO BODY',
+        path: join(demoDir, 'SKILL.md'),
+        resourceBase: { kind: 'directory', path: demoDir },
+        invocation: { modelInvocable: true, userInvocable: true },
+        source: 'project-dsh',
+        provider: 'filesystem',
+      },
+      runtime: {
+        name: 'runtime',
+        description: 'Runtime skill',
+        content: 'RUNTIME BODY',
+        resourceBase: { kind: 'opaque', description: 'runtime' },
+        invocation: { modelInvocable: true, userInvocable: true },
+        source: 'runtime',
+        provider: 'superpowers-bootstrap',
+      },
+      big: {
+        name: 'big',
+        description: 'Big skill',
+        content: bigContent,
+        path: join(dir, 'big', 'SKILL.md'),
+        resourceBase: { kind: 'directory', path: join(dir, 'big') },
+        invocation: { modelInvocable: true, userInvocable: true },
+        source: 'project-dsh',
+        provider: 'filesystem',
+      },
+      hidden: {
+        name: 'hidden',
+        description: 'Hidden skill',
+        content: 'HIDDEN',
+        invocation: { modelInvocable: false, userInvocable: true },
+        source: 'runtime',
+        provider: 'filesystem',
+      },
+    }
+    const skills = {
+      async snapshot() {
+        return {
+          complete: true,
+          skills: Object.values(definitions).map((skill) => ({
+            name: skill.name,
+            description: skill.description,
+            invocation: skill.invocation,
+            source: skill.source,
+            provider: skill.provider,
+            ...(skill.path === undefined ? {} : { path: skill.path }),
+            ...(skill.resourceBase === undefined ? {} : { resourceBase: skill.resourceBase }),
+          })),
+        }
+      },
+      async get(name) { return definitions[name] },
+    }
+    const { makeToolsHarness } = await import('./helpers/skills-harness.js').catch(() => ({}))
+    const harness = makeToolsHarness
+      ? makeToolsHarness({ skills })
+      : await (async () => {
+          const { registerTools } = await import('../src/tools.js')
+          const tools = new Map()
+          const services = { skills, workingDirectory: { async ensure() { return dir } } }
+          const ctx = {
+            tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+            get(name) { return services[name] },
+            workingDirectory: services.workingDirectory,
+          }
+          const dispose = registerTools(ctx, {})
+          return { tools, dispose }
+        })()
+    const agent = { id: 'skills-agent', session: { id: 'skills-session' } }
+    assert.ok(harness.tools.has('skills__list'))
+    assert.ok(harness.tools.has('skills__read'))
+    const listed = JSON.parse(await harness.tools.get('skills__list').execute({}, { agent, signal: undefined }))
+    assert.equal(listed.warnings.length, 0)
+    assert.equal(listed.next_cursor, null)
+    assert.deepEqual(listed.skills.map((skill) => skill.name), ['big', 'demo', 'runtime'])
+    const demoEntry = listed.skills.find((skill) => skill.name === 'demo')
+    assert.equal(demoEntry.authority.kind, 'host')
+    assert.equal(demoEntry.package, 'demo')
+    assert.equal(demoEntry.description, 'Demo skill')
+    assert.equal(demoEntry.main_resource, join(demoDir, 'SKILL.md'))
+    const runtimeEntry = listed.skills.find((skill) => skill.name === 'runtime')
+    assert.equal(runtimeEntry.main_resource, 'skill://runtime/SKILL.md')
+
+    const hostOnly = JSON.parse(await harness.tools.get('skills__list').execute({ authority: { kind: 'host' } }, { agent, signal: undefined }))
+    assert.deepEqual(hostOnly.skills.map((skill) => skill.name), ['big', 'demo', 'runtime'])
+    await assert.rejects(
+      () => harness.tools.get('skills__list').execute({ authority: { kind: 'cloud' } }, { agent, signal: undefined }),
+      /skill authority is not available/,
+    )
+
+    const demoRead = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'demo' }, { agent, signal: undefined }))
+    assert.equal(demoRead.resource, 'SKILL.md')
+    assert.equal(demoRead.contents, 'DEMO BODY')
+    assert.equal(demoRead.skill_root, demoDir)
+    assert.equal(demoRead.next_cursor, null)
+    const guide = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'demo', resource: 'references/guide.md' }, { agent, signal: undefined }))
+    assert.equal(guide.contents, 'GUIDE BODY')
+    assert.equal(guide.resource, 'references/guide.md')
+    const runtimeRead = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'runtime' }, { agent, signal: undefined }))
+    assert.equal(runtimeRead.contents, 'RUNTIME BODY')
+    assert.equal(runtimeRead.skill_root, undefined)
+
+    const firstPage = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'big' }, { agent, signal: undefined }))
+    assert.ok(firstPage.next_cursor, 'long skill body must page')
+    const secondPage = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'big', cursor: firstPage.next_cursor }, { agent, signal: undefined }))
+    assert.equal(firstPage.contents + secondPage.contents, bigContent)
+    assert.equal(secondPage.next_cursor, null)
+
+    await assert.rejects(
+      () => harness.tools.get('skills__read').execute({ package: 'demo', resource: '../outside.txt' }, { agent, signal: undefined }),
+      /resource/,
+    )
+    await assert.rejects(
+      () => harness.tools.get('skills__read').execute({ package: 'missing' }, { agent, signal: undefined }),
+      /unknown or no longer available/,
+    )
+    await harness.dispose()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+
+test('filterCodexMessages keeps codex-skills only for the Responses transport', async () => {
+  const { filterCodexMessages } = await import('../src/provider.js')
+  const messages = [
+    { role: 'user', source: { kind: 'codex-skills' }, content: [{ type: 'text', text: 'catalog' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] },
+  ]
+  assert.equal(filterCodexMessages(messages).length, 1)
+  assert.equal(filterCodexMessages(messages, { keepCodexSkills: true }).length, 2)
+})

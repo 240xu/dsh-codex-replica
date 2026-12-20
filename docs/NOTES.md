@@ -17,8 +17,8 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 288 tests passing at the time of this note.
-- `npm run test:mock` — deterministic local mock-gateway E2E for both profiles: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests) and gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests).
+- `npm test` — 316 tests passing at the time of this note.
+- `npm run test:mock` — deterministic local mock-gateway E2E for both profiles plus DSH integration: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests), gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests), and `codex-mock-e2e-dsh.js` with a real stdio MCP server + project `.dsh/skills` fixture (classic deferred `tool_search` → MCP namespace call → `skills.read`, RLite nested MCP call + skills catalog/`skills.list`, 4 + 2 requests).
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -47,6 +47,18 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
    only for cold targets when restore-only services are absent.
 5. **No host changes**: host-only residuals are documented in
    `docs/PARITY.md`; model-visible gaps are implemented in the bundle.
+6. **DSH MCP / skills / plugin integration**: the preset uses a bundle-local
+   filtered `ToolRegistry` root via `ctx.tools.setRoot()` (replacing the static
+   `dsh-tool-registry-native` allow list) and admits fixed Codex tools plus
+   `mcp__*`, MCP resource tools, `skills__list`/`skills__read`, and
+   `extraTools` opt-ins. `dsh-skill-filesystem` is mounted in the preset;
+   `ctx.skills` snapshots are published as a durable digest-tracked
+   `codex-skills` catalog and merged into `<skills_instructions>`. Eager MCP
+   tools are deferred through `tool_search` on classic and nested under Code
+   Mode `exec` on RLite, with bidirectional namespace/member mapping. DSH
+   `complete: true` persona suppresses host prompt sections, so MCP server
+   instructions/on-demand catalogs are not injected; on-demand MCP loaders are
+   intentionally unsupported and should use eager loading.
 
 ## Ordered implementation plan (bundle-only)
 
@@ -191,14 +203,30 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       `[DONE]` replayState, `response.completed.response.output` fallback,
       pre-turn compaction turn reuse, `command_sessions` outside
       `clientMetadata`, and `reasoningTokens` usage.
-    - Known residuals: MCP nested tools are unsupported; running exec
-      cells/`yield`/`wait` continuation are not implemented (`wait` errors for
-      unknown cells, `yield_control` is a no-op); `send_message` to a cold
-      target may fall back to a wake-capable DSH send; `send_message_to_user_async`
-      uses `userQuestions.askTimed` as the available UI channel; async tool
-      result shapes may differ from official V2 in edge cases; the Code Mode
-      child is not a separate OS sandbox; and `enableExecTool: true` is required
-      (production preset sets it) for RLite `exec`/async tools to exist.
+    - Known residuals: eager MCP nested tools inside Code Mode are supported
+      (on-demand MCP loaders are not); running exec cells/`yield`/`wait`
+      continuation are not implemented (`wait` errors for unknown cells,
+      `yield_control` is a no-op); `send_message` to a cold target may fall
+      back to a wake-capable DSH send; `send_message_to_user_async` uses
+      `userQuestions.askTimed` as the available UI channel; async tool result
+      shapes may differ from official V2 in edge cases; Codex `agent_type`
+      roles, `service_tier`, and `environment_ids` are not implemented; the
+      Code Mode child is not a separate OS sandbox; and `enableExecTool: true`
+      is required (production preset sets it) for RLite `exec`/async tools to
+      exist.
+
+15. [x] **DSH MCP / skills / plugin tools and V2 subagent parity** —
+    implemented bundle-only with unit tests and the dedicated DSH mock E2E:
+    - preset filtered tool root (`src/tool-root.js`) + MCP namespace mapping
+      (`src/mcp-tools.js`), classic deferred `tool_search` / namespace replay,
+      RLite nested MCP tools and JS identifier normalization;
+    - durable `codex-skills` catalog injection in `src/context.js`,
+      transport merge into Codex skills instructions, and `skills__list`/
+      `skills__read` adapter (`src/skills-tools.js`) for pathless skills;
+    - V2 recursive spawn (`maxDepth` omitted), numeric/case-insensitive
+      `fork_turns`, official `list_agent_models` output, canonical V2
+      `FINAL_ANSWER`/`MESSAGE` path formatting (`src/subagent-paths.js`), and
+      V2 `wait_agent` timeout clamp/wake fixes.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

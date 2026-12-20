@@ -55,20 +55,27 @@
   and omits `max_output_tokens` by default. `skillsInstructions: true` and
   `toolsContext: true` and `deferTools: true` are enabled in the bundle default,
   so the initial tool list matches the official golden's seven top-level
-  entries (the DSH registry still holds the 16 classic tools, plus 9 RLite/Code Mode tools when `enableExecTool` is enabled, for session headers). `hostedWebSearch: true` encodes
+  entries (the DSH registry still holds the fixed Codex tools plus any
+  registered DSH MCP, resource, skills or opted-in plugin tools; the clean
+  baseline still emits the same seven top-level tools, while pathless DSH
+  skills add a direct `skills` namespace). `hostedWebSearch: true` encodes
   Codex's hosted `web_search` tool (verified: WorkBuddy executes the search
   and returns the answer); `tool_search` is registered as a function for
   Chat Completions compat (WorkBuddy does not accept the native
   `type:"tool_search"` schema). `toolsContext: true` now appends Codex's
   `<tools>Deferred tool namespaces...</tools>` block to the permissions
   developer message; `skillsInstructions: true` generates the pinned
-  `<skills_instructions>` block from `$CODEX_HOME/skills/.system` (root path
-  and available skills are deployment-dependent). Skills whose
+  `<skills_instructions>` block from `$CODEX_HOME/skills/.system` and merges
+  DSH `ctx.skills` entries (project, user, bundled and runtime providers such
+  as dsh-doc, office and superpowers) from a durable `codex-skills` catalog
+  message. File-backed DSH skills get per-directory roots; pathless skills are
+  rendered as `(package: <name>)` and enable the `skills` namespace
+  (`list`/`read`) adapter over DSH providers. Skills whose
   `agents/openai.yaml` sets `policy.allow_implicit_invocation: false` are
-  hidden from the prompt, matching Codex's `hidden_from_prompt` rule. When
-  the official CLI and the replica share the same `CODEX_HOME`
-  (`/home/dsh/.codex`), the generated block is byte-identical to Codex's
-  (3,109 chars; `docs/evidence/codex-golden-samehome-requests.jsonl`). A structured diff script
+  hidden from the prompt, matching Codex's `hidden_from_prompt` rule. When no
+  DSH skills are present and the official CLI and the replica share the same
+  `CODEX_HOME` (`/home/dsh/.codex`), the generated block is byte-identical to
+  Codex's (3,109 chars; `docs/evidence/codex-golden-samehome-requests.jsonl`). A structured diff script
   (`scripts/diff-requests.py`) compares a Codex CLI golden capture with a
   DSH capture using repo-relative defaults, `(type, name||type)` tool alignment,
   block-prefix matching, and `--json` / `--strict` modes. `client_metadata` is now emitted with the same keys as Codex
@@ -112,7 +119,7 @@
 | `apply_patch` | Model called it through the compat function schema; created `codex-preset-test.txt`; returned `Success. Updated the following files:\nA codex-preset-test.txt` |
 | `request_user_input` | Model called it; SDK client answered the question through `user-question/ask`; answer returned as JSON |
 | `view_image` | Model called it on a PNG; image reached the model and it described the image |
-| Tools exposed | 16 classic DSH-registered tools (`apply_patch`, `close_agent`, `create_goal`, `exec_command`, `get_goal`, `list_agent_models`, `request_user_input`, `resume_agent`, `send_input`, `spawn_agent`, `tool_search`, `update_goal`, `view_image`, `wait_agent`, `web_search`, `write_stdin`); with `enableExecTool: true` the preset additionally registers the 9 RLite/Code Mode tools (`exec`, `wait`, `sleep`, `request_user_input_async`, `send_message_to_user_async`, `followup_task`, `interrupt_agent`, `list_agents`, `send_message`), and classic requests filter those 9 out. With default `deferTools` the classic Responses request exposes 7 top-level tools and activates deferred ones on `tool_search` |
+| Tools exposed | 16 classic DSH-registered tools (`apply_patch`, `close_agent`, `create_goal`, `exec_command`, `get_goal`, `list_agent_models`, `request_user_input`, `resume_agent`, `send_input`, `spawn_agent`, `tool_search`, `update_goal`, `view_image`, `wait_agent`, `web_search`, `write_stdin`); with `enableExecTool: true` the preset additionally registers the 9 RLite/Code Mode tools (`exec`, `wait`, `sleep`, `request_user_input_async`, `send_message_to_user_async`, `followup_task`, `interrupt_agent`, `list_agents`, `send_message`), and classic requests filter those 9 out. A preset-scoped filtered tool root also admits registered DSH MCP tools (`mcp__*`), MCP resource tools, `skills__list`/`skills__read`, and configured `extraTools`; classic requests still expose 7 top-level tools in the clean baseline (plus `skills` only when pathless DSH skills exist), defer MCP tools through `tool_search`, and RLite nests MCP tools under Code Mode `exec` |
 | Responses transport | Classic gpt-5.5 verified historically against WorkBuddy `/v1/responses` and offline against the official golden: two `developer` items (base prompt; skills/permissions/deferred-tools context), `user` context, seven top-level tools in Codex order, `tool_choice: auto`, `parallel_tool_calls: true`, `store: false`, `include: [reasoning.encrypted_content]`, `text.verbosity: low`, no `max_output_tokens`. Official Responses Lite models (`gpt-6.x`/`gpt-5.6`, per `assets/model-profiles.json`) use GPT-6 instructions, `additional_tools` built from available RLite tools, multi-agent role/mode blocks, no top-level tools, `parallel_tool_calls: false`, `reasoning: {effort, context: "all_turns"}`, and the RLite header (verified offline against the official gpt-6.3-astra golden and mock E2E) |
 | Multi-agent (WorkBuddy) | `spawn_agent` → child reply `CHILD-OK`; `wait_agent` returns `{completed:"CHILD-OK"}`; follow-up `send_input` produces `SECOND-OK`; `close_agent` completes |
 | Deferred tools (WorkBuddy, historical) | Historical probe (compat mode): initial request exposes 7 top-level tools; `tool_search` query activated `spawn_agent`/`wait_agent` in the next request; current Codex-native default exposes activated tools through `tool_search_output` history |
@@ -164,16 +171,83 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
   `false` opt-out for non-Codex-compatible backends; the Codex-native shape is
   the default.
 
+### DSH MCP, skills and plugin-tool integration
+
+The preset installs a dynamic filtered `ToolRegistry` root through DSH's
+documented `ctx.tools.setRoot()` API instead of the static
+`dsh-tool-registry-native` allow list. The root delegates to DSH's
+scope-resolved registrations and admits the fixed Codex tool names plus
+`mcp__*` (excluding on-demand `__load_tools` loaders), the three MCP resource
+tools, `skills__list`/`skills__read`, and `extraTools` configured opt-ins; all
+other DSH host/plugin tools remain hidden. DSH `mcp__<server>__<member>` names
+map to Codex `mcp__<server>` namespaces and back to flat DSH names for
+execution:
+
+- **Classic**: with `mcpTools: auto` and `deferTools`/`toolSearch` enabled,
+  MCP tools are deferred out of top-level `tools`, listed in the `<tools>`
+  deferred-namespace block, indexed with Codex-style search text by
+  `tool_search`, exposed as namespace payloads in `tool_search_output`, and
+  replayed as `function_call { namespace: "mcp__<server>", name: "<member>" }`.
+  `mcpTools: direct` (or no tool search/deferral) emits top-level namespace
+  specs; `mcpTools: off` hides MCP and resource tools. RLite keeps MCP tools
+  out of `additional_tools`, adds only their namespace to `<tools>`, and makes
+  them callable as nested Code Mode tools (`tools.mcp__server__member`,
+  normalized to JS identifiers when hyphens are present). Collaboration tools
+  are excluded from Code Mode nested tools, matching the golden role text.
+- **MCP resources**: `list_mcp_resources`/`list_mcp_resource_templates`/
+  `read_mcp_resource` remain ordinary function tools; on RLite they are
+  appended to the `functions` namespace when available.
+- **Skills**: the preset mounts `@deepseek-ai/dsh-skill-filesystem` (default
+  roots plus the bundled dsh-agent-preset skills) and `src/context.js`
+  snapshots `ctx.skills` on each pre-step. A durable `codex-skills` user-role
+  catalog with a digest is published/updated only when the winning skill set
+  changes, mirroring `dsh-tool-skill`'s compaction/resume history logic. The
+  transport reads the latest catalog, skips the message itself, and merges the
+  entries into the Codex `<skills_instructions>` block with file roots. When
+  any model-invocable skill is pathless (opaque/URL/runtime provider), the
+  preset registers `skills__list`/`skills__read` over `ctx.skills` (host
+  authority, pagination, bounded resource reads, path traversal rejection) and
+  exposes them as the `skills` namespace. File-backed skills are read via
+  `exec_command` like Codex; pathless skills are loaded via `skills.read`.
+- **Plugin tools**: `extraTools` is an explicit allowlist for DSH plugin tool
+  names; it does not auto-expose other host tools. DSH plugins can still supply
+  skills through `ctx.skills` or services consumed by Codex tools. Because the
+  Codex persona sets `complete: true`, DSH host system-prompt sections (MCP
+  server instructions, on-demand tool catalogs, superpowers bootstrap) are not
+  injected into Codex sessions; MCP namespace descriptions use Codex's
+  `Tools in the mcp__<server> namespace.` fallback.
+- **Subagent V2 fixes**: RLite children omit `maxDepth: 1` and may spawn their
+  own children; `fork_turns` accepts `none`/`all` case-insensitively and
+  positive legacy turn counts as full history; `list_agent_models` renders the
+  official picker-visible model overrides (descriptions, default/supported
+  reasoning efforts, service tiers) from `assets/model-profiles.json`; V2
+  completion notices render `Message Type: FINAL_ANSWER` with canonical
+  `/root/...` paths tracked by `src/subagent-paths.js`; V2 `agent-message`
+  payloads use recipient/sender paths; V2 `wait_agent` clamps timeouts to the
+  configured minimum (default 10s, max 1h), appends Codex's clamp note, and
+  ignores children already completed before the wait began.
+- **Residuals**: DSH on-demand MCP tool loading (`toolLoading: on-demand`) is
+  not supported in Codex mode because its loader catalog prompt is suppressed
+  by the complete persona; configure MCP servers eagerly. MCP server
+  instructions are not injected; server names containing `__` or hashed
+  DSH-normalized names may fall back to flat function tools when ambiguous.
+  Codex `agent_type` roles, `service_tier`, `environment_ids`, and a true
+  queue-only cold `send_message` remain unimplemented. DSH skills with
+  non-local hosts are treated as pathless/package entries.
+
 ### Offline mock-gateway verification
 
-`npm run test:mock` starts `scripts/mock-responses-gateway.js` and runs two
+`npm run test:mock` starts `scripts/mock-responses-gateway.js` and runs three
 isolated SDK-profile DSH E2E flows through `scripts/sdk-drive.js`: the classic
 gpt-5.5 flow (`exec_command`, reasoning replay, custom `apply_patch`, native
-`tool_search`; 6 captured requests) and the gpt-6.3-astra Responses Lite flow
+`tool_search`; 6 captured requests), the gpt-6.3-astra Responses Lite flow
 (RLite envelope, GPT-6 prompt/role/mode, custom `exec`, nested
 `exec_command`/`apply_patch`, top-level aliases, reasoning replay; 7 captured
-requests). Both scripts resolve the plugin from the current checkout, isolate
-`CODEX_HOME`, and assert full request history. See
+requests), and the DSH integration flow (`codex-mock-e2e-dsh.js`) with a real
+stdio mock MCP server and project `.dsh/skills` fixture for classic deferred
+`tool_search`→namespace call→`skills.read` and RLite nested MCP/skills calls.
+All scripts resolve the plugin from the current checkout, isolate `CODEX_HOME`,
+and assert full request history. See
 `docs/evidence/codex-golden-gpt63-astra-requests.jsonl` for the official CLI
 0.179.0 `gpt-6.3-astra` Responses Lite baseline captured through a custom local
 provider.
@@ -194,8 +268,9 @@ provider.
   `x-openai-internal-codex-responses-lite` header. `functions`/`clock`/
   `collaboration`/goals/message_user namespaces replay in history. Verified
   offline against the official gpt-6.3-astra golden and the RLite mock E2E.
-  Known residuals: MCP nested tools inside Code Mode are unsupported; the
-  Code Mode runtime is isolated from host objects, runs in a child process with
+  Known residuals: MCP nested tools inside Code Mode are supported for eager
+  MCP servers (on-demand loaders are not); the Code Mode runtime is isolated
+  from host objects, runs in a child process with
   a `DONT_CONTEXTIFY` + `codeGeneration:false` VM, and is killable on
   timeout/abort, but is not a separate OS/V8 sandbox; `request_user_input_async`
   and `send_message_to_user_async` are limited to DSH's available question/user
@@ -361,12 +436,18 @@ provider.
    `{"status": {"completed": "..."}}` for a restored finished child.
    `resume_agent` cold-resumes a closed child through the bundle Plan A
    `ctx.agents.resume`/`sessionQuery` path (see item 1), and
-   `list_agent_models` returns the Codex no-overrides message. The Responses
-   transport reframes DSH's `subagent-settled` notice as Codex's V1
-   completion-watcher fragment: a user-role `<subagent_notification>` with
+   `list_agent_models` renders the official picker-visible model overrides
+   from `assets/model-profiles.json` (descriptions, default/supported reasoning
+   efforts, service tiers). The Responses transport reframes DSH's
+   `subagent-settled` notice as Codex's V1 completion-watcher fragment: a
+   user-role `<subagent_notification>` with
    `{"agent_path": <sender>, "status": {"completed": "<payload>"}}` (matching
    the official multi-agent golden), and DSH's `agent-message` relay as
-   Codex's `Message Type: MESSAGE` assistant item. A child's initial
+   Codex's `Message Type: MESSAGE` assistant item. For MultiAgentV2 models it
+   instead emits `Message Type: FINAL_ANSWER` assistant completions with
+   canonical `/root/...` task/sender paths, allows recursive V2 spawning,
+   clamps low `wait_agent` timeouts (with Codex's clamp note), and ignores
+   already-completed children when starting a wait. A child's initial
    `agent-message` envelope is unwrapped to the raw task as a `user` item and
    DSH's appended result-delivery guidance is removed (verified in the child
    capture: `<environment_context>` then the raw task `Reply with exactly

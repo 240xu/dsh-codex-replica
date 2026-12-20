@@ -16,6 +16,14 @@ It supplies:
   multi-agent V1 tools, and opt-in `update_plan`, with Codex deferred-tool
   activation. Official Responses Lite models additionally expose the `exec`
   Code Mode tool and the RLite top-level async/collaboration aliases;
+- DSH integration through a dynamic preset tool root (replacing the static
+  allow-list): DSH MCP tools (`mcp__<server>__<tool>`, deferred through
+  `tool_search` and sent as namespaces in classic mode, nested under Code
+  Mode `exec` on RLite), MCP resource tools, DSH skills read from the
+  `ctx.skills` registry (project/user/file skills merged into Codex's
+  `<skills_instructions>` catalog with roots; pathless skills exposed as
+  `skills.list`/`skills.read`), and explicitly opted-in plugin tools via
+  `extraTools`. DSH approval/guard hooks apply to every MCP call;
 - Codex Plan/Default/Review collaboration modes, Codex compaction prompt and
   summary framing, and a Codex `hooks.json` command-hook bridge;
 - official model profiles (`assets/model-profiles.json`) and Responses Lite
@@ -66,23 +74,29 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   the configured OpenAI-compatible endpoint for API-key bindings). The optional
   `captureFile` transport option writes request bodies locally when configured.
 - Known model-visible and host-only residuals are listed in `docs/PARITY.md`
-  and `docs/NOTES.md`. Notably, MCP nested tools inside Code Mode, the full
-  asynchronous user-question/message UI flow, and a hostile-code V8 isolate
-  (the Code Mode runtime is isolated from host objects/cancelable but not a
-  separate OS sandbox) remain limitations.
+  and `docs/NOTES.md`. Notably, on-demand MCP tool loading is not supported in
+  Codex mode (configure MCP servers with eager `toolLoading`), DSH MCP server
+  instructions and host prompt sections are suppressed by the complete Codex
+  persona, Codex multi-agent `agent_type` roles/service tiers/environment ids
+  are not implemented, the full asynchronous user-question/message UI flow
+  remains partial, and a hostile-code V8 isolate (the Code Mode runtime is
+  isolated from host objects/cancelable but not a separate OS sandbox) remains
+  a limitation.
 
 ## Verification
 
 ```bash
-npm test              # unit tests (288 passing)
-npm run test:mock     # deterministic mock-gateway E2E (classic + RLite)
+npm test              # unit tests (316 passing)
+npm run test:mock     # deterministic mock-gateway E2E (classic + RLite + DSH MCP/skills)
 ```
 
 The mock gateway (`scripts/mock-responses-gateway.js`) records requests and
 streams scripted Responses events; `scripts/codex-mock-e2e.js` verifies the
 classic profile (`exec_command`, reasoning replay, custom `apply_patch`, native
-`tool_search`) and `scripts/codex-mock-e2e-rlite.js` verifies the RLite profile
+`tool_search`), `scripts/codex-mock-e2e-rlite.js` verifies the RLite profile
 (`additional_tools`, GPT-6 prompt/role/mode, custom `exec`, nested tools,
-top-level aliases, reasoning replay) through real isolated DSH SDK-profile
-sessions without external network access. Both E2E scripts resolve the plugin
-from the current checkout and isolate `CODEX_HOME`.
+top-level aliases, reasoning replay), and `scripts/codex-mock-e2e-dsh.js`
+exercises a real stdio MCP server (`tools/mock-mcp-server.js`) plus a project
+`.dsh/skills` fixture across classic `tool_search`/namespace calls and RLite
+nested Code Mode calls. All three scripts resolve the plugin from the current
+checkout, isolate `CODEX_HOME`, and run without external network access.

@@ -72,13 +72,26 @@ ALLOWED_USER_SOURCES = {
     None, "user", "codex-context", "codex-mode", "codex-review", "codex-hook",
     "codex-goal-budget", "codex-goal-objective", "codex-hook-prompt", "goal",
     "tool-goal", "agent-message", "subagent-settled", "compact-checkpoint",
+    "codex-skills",
 }
+MCP_RESOURCE_TOOL_NAMES = {
+    "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource",
+}
+SKILLS_TOOL_NAMES = {"skills__list", "skills__read"}
 FORBIDDEN_SOURCE_HINTS = (
     "runtime-context", "repeat-tool-reminder", "repeat-reminder", "timeline",
     "subagent-identity", "host-context", "environment-injection",
 )
 CONTEXT_MARKER = "<environment_context>"
 AGENTS_MARKER = "# AGENTS.md instructions"
+
+
+def is_dynamic_codex_tool(name: str) -> bool:
+    return (
+        name.startswith("mcp__")
+        or name in MCP_RESOURCE_TOOL_NAMES
+        or name in SKILLS_TOOL_NAMES
+    )
 
 
 def read_text_file(path: pathlib.Path) -> str | None:
@@ -308,14 +321,16 @@ def analyze_session(path: pathlib.Path) -> dict:
     system_has_developer_markers = any(marker in padded_system for marker in ("<skills_instructions>", "<permissions instructions>", "<tools>"))
     has_developer_context = developer_blocks > 0 or developer_context_seen or system_has_developer_markers
 
+    is_custom_transport = provider in CUSTOM_TRANSPORT_PROVIDERS
     expected_catalog = set(CODEX_CATALOG_NAMES)
     if is_rlite_model:
         expected_catalog |= set(RLITE_ONLY_NAMES)
     actual_names = [str(tool.get("name") or tool.get("type") or "") for tool in latest_tools]
     actual_name_set = set(actual_names)
     actual_types = [str(tool.get("type") or "") for tool in latest_tools]
+    dynamic_catalog = sorted(name for name in actual_name_set if is_dynamic_codex_tool(name)) if is_custom_transport else []
     missing_catalog = sorted(expected_catalog - actual_name_set)
-    extra_catalog = sorted(actual_name_set - expected_catalog)
+    extra_catalog = sorted(actual_name_set - expected_catalog - set(dynamic_catalog))
     golden_names = [name for _, name in CODEX_GOLDEN_TOP_LEVEL]
     canonical_order_matches = actual_names == golden_names
     deferred_present = sorted(actual_name_set & set(CODEX_DEFERRED_NAMES))
@@ -327,7 +342,6 @@ def analyze_session(path: pathlib.Path) -> dict:
     web_search_tool = next((tool for tool in latest_tools if tool.get("name") == "web_search"), None)
 
     findings: list[dict] = []
-    is_custom_transport = provider in CUSTOM_TRANSPORT_PROVIDERS
 
     def add(code: str, severity: str, message: str, evidence: dict | None = None):
         item = {"code": code, "severity": severity, "message": message}
@@ -379,7 +393,8 @@ def analyze_session(path: pathlib.Path) -> dict:
     if is_custom_transport:
         add("transport-capture", "warn",
             f"provider is {provider}: exact outgoing request layout requires a transport capture audit",
-            {"canonicalToolCount": len(latest_tools), "canonicalToolOrder": actual_names})
+            {"canonicalToolCount": len(latest_tools), "canonicalToolOrder": actual_names,
+             **({"dynamicCatalog": dynamic_catalog} if dynamic_catalog else {})})
     else:
         if not canonical_order_matches:
             add("tools-layout", "fail",
@@ -445,6 +460,7 @@ def analyze_session(path: pathlib.Path) -> dict:
             "types": actual_types,
             "missingCatalog": missing_catalog,
             "extraCatalog": extra_catalog,
+            "dynamicCatalog": dynamic_catalog,
             "deferredExposed": deferred_present,
             "canonicalOrderMatchesGoldenTopLevel": canonical_order_matches,
         },

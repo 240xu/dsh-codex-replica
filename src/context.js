@@ -8,7 +8,7 @@
 
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { collaborationModeMessage, resolveMode, reviewRequestMessage } from './modes.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
@@ -353,6 +353,7 @@ const ALLOWED_MESSAGE_SOURCES = new Set([
   undefined,
   'user',
   'codex-context',
+  'codex-skills',
   'agent-message',
   'subagent-settled',
   'compact-checkpoint',
@@ -447,6 +448,174 @@ function goalObjectiveUpdatedText(objective, tokensUsed, tokenBudget) {
   return `<codex_internal_context source="goal">\n${body}\n</codex_internal_context>`
 }
 
+
+const SKILL_CATALOG_DESCRIPTION_MAX = 1024
+
+function readCodexSkillEntries(source) {
+  if (!Array.isArray(source?.entries)) return undefined
+  const entries = []
+  for (const entry of source.entries) {
+    if (entry === null || typeof entry !== 'object') return undefined
+    if (typeof entry.name !== 'string' || entry.name.length === 0) return undefined
+    if (typeof entry.description !== 'string') return undefined
+    if (entry.filePath !== undefined && typeof entry.filePath !== 'string') return undefined
+    entries.push({
+      name: entry.name,
+      description: entry.description,
+      ...(entry.filePath === undefined ? {} : { filePath: entry.filePath }),
+    })
+  }
+  return entries
+}
+
+function codexSkillCatalogDigest(entries, incomplete = false) {
+  const canonical = entries
+    .map((entry) => JSON.stringify([entry.name, entry.description, entry.filePath ?? null]))
+    .join('\n')
+  return createHash('sha256')
+    .update(incomplete ? 'incomplete\n' : '')
+    .update(canonical)
+    .digest('hex')
+}
+
+function normalizeSkillDescription(value) {
+  const normalized = String(value ?? '').replace(/\s+/g, ' ').trim()
+  return normalized.length <= SKILL_CATALOG_DESCRIPTION_MAX
+    ? normalized
+    : `${normalized.slice(0, SKILL_CATALOG_DESCRIPTION_MAX - 3)}...`
+}
+
+function codexSkillFilePath(skill, lookup) {
+  if (lookup.host !== undefined) return undefined
+  if (typeof skill.path === 'string' && skill.path.length > 0) return skill.path
+  const base = skill.resourceBase
+  if (base?.kind === 'directory' && base.host === undefined && typeof base.path === 'string' && base.path.length > 0) {
+    const candidate = join(base.path, 'SKILL.md')
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
+function codexSkillUsable(ctx, lookup, skill) {
+  if (lookup.host === undefined) return true
+  let allowHostSwitch
+  try { allowHostSwitch = ctx.get?.('toolExecHosts')?.allowHostSwitch } catch { allowHostSwitch = undefined }
+  if (allowHostSwitch !== false) return true
+  const base = skill.resourceBase
+  return base === undefined || base.kind === 'url' || (base.kind === 'directory' && base.host === lookup.host)
+}
+
+function makeCodexSkillCatalogMessage(entries, incomplete, update) {
+  const lines = entries.length > 0
+    ? entries.map((entry) => entry.filePath !== undefined
+      ? `- ${entry.name}: (file: ${entry.filePath})`
+      : `- ${entry.name}: (package: ${entry.name})`).join('\n')
+    : '- (no skills installed)'
+  return deepFreeze({
+    id: randomUUID(),
+    role: 'user',
+    source: {
+      kind: 'codex-skills',
+      form: 'catalog',
+      entries,
+      ...(incomplete ? { incomplete: true } : {}),
+      ...(update ? { update: true } : {}),
+    },
+    content: [{
+      type: 'text',
+      text: `<codex_skills_catalog>\n${lines}\n</codex_skills_catalog>`,
+    }],
+  })
+}
+
+function codexSkillCatalogHistory(agent) {
+  try {
+    const session = agent?.session
+    const events = session?.snapshotEvents?.() ?? []
+    const visibleNodes = session?.surface?.nodes
+    let published = false
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type !== 'user/message' || event.data?.source?.kind !== 'codex-skills') continue
+      const entries = readCodexSkillEntries(event.data.source)
+      if (entries === undefined) continue
+      published = true
+      const digest = codexSkillCatalogDigest(entries, event.data.source.incomplete === true)
+      const visible = visibleNodes === undefined || event.seq === undefined || visibleNodes.has(event.seq)
+      if (visible) return { visibleDigest: digest, published }
+    }
+    return { published }
+  } catch {
+    return {}
+  }
+}
+
+function existingCodexSkillCatalog(messages) {
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.source?.kind !== 'codex-skills') continue
+    const entries = readCodexSkillEntries(message.source)
+    if (entries !== undefined) {
+      return { message, entries, incomplete: message.source.incomplete === true }
+    }
+  }
+  return undefined
+}
+
+async function injectCodexSkills(ctx, payload, messages) {
+  const skillsService = ctx.get?.('skills')
+  if (skillsService === undefined || typeof skillsService.snapshot !== 'function') return messages
+  const agent = payload.agent
+  const signal = payload.signal
+  signal?.throwIfAborted?.()
+  let lookup
+  try {
+    const host = typeof ctx.workingDirectory?.host === 'function' ? ctx.workingDirectory.host(agent.session) : undefined
+    lookup = host === undefined
+      ? { cwd: await ctx.workingDirectory.ensure(agent, signal), signal, scope: agent }
+      : { cwd: host.cwd, host: host.id, signal, scope: agent }
+  } catch {
+    return messages
+  }
+  let snapshot
+  try {
+    snapshot = await skillsService.snapshot(lookup)
+  } catch {
+    return messages
+  }
+  if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.skills)) return messages
+  const incomplete = snapshot.complete === false
+  const entries = snapshot.skills
+    .filter((skill) => skill?.invocation?.modelInvocable !== false)
+    .filter((skill) => codexSkillUsable(ctx, lookup, skill))
+    .map((skill) => {
+      const filePath = codexSkillFilePath(skill, lookup)
+      return {
+        name: skill.name,
+        description: normalizeSkillDescription(skill.description),
+        ...(filePath === undefined ? {} : { filePath }),
+      }
+    })
+    .filter((entry) => typeof entry.name === 'string' && entry.name.length > 0)
+    .sort((left, right) => left.name.localeCompare(right.name))
+  const digest = codexSkillCatalogDigest(entries, incomplete)
+  const history = codexSkillCatalogHistory(agent)
+  const existing = existingCodexSkillCatalog(messages)
+  if (history.visibleDigest === digest) {
+    if (existing === undefined) return messages
+    return messages.filter((message) => message.id !== existing.message.id)
+  }
+  if (existing !== undefined && codexSkillCatalogDigest(existing.entries, existing.incomplete) === digest) {
+    return messages
+  }
+  if (!history.published && entries.length === 0 && !incomplete) {
+    if (existing === undefined) return messages
+    return messages.filter((message) => message.id !== existing.message.id)
+  }
+  const catalog = makeCodexSkillCatalogMessage(entries, incomplete, history.published === true)
+  return existing === undefined
+    ? [...messages, catalog]
+    : messages.map((message) => (message.id === existing.message.id ? catalog : message))
+}
 
 /**
  * Register the Codex context pre-step listener.
@@ -554,7 +723,8 @@ export function registerContext(ctx, state = {
     const hasUserMessage = messages.some(
       (message) => message?.role === 'user'
         && ALLOWED_MESSAGE_SOURCES.has(message?.source?.kind)
-        && message?.source?.kind !== 'codex-context',
+        && message?.source?.kind !== 'codex-context'
+        && message?.source?.kind !== 'codex-skills',
     )
     if (!hasContext && sessionNeedsPostCompactionContext(payload.agent)) {
       // Codex rebuilds the initial context after compaction: the shadowed
@@ -650,6 +820,13 @@ export function registerContext(ctx, state = {
         else messages = [...messages.slice(0, userIndex), message, ...messages.slice(userIndex)]
       }
       state.lastModes?.set(agentKey, desiredMode)
+    }
+    if (options.includeDshSkills !== false) {
+      try {
+        messages = await injectCodexSkills(ctx, payload, messages)
+      } catch (error) {
+        // Skill discovery is best-effort; do not fail the user turn.
+      }
     }
     return { ...decision, messages }
   })

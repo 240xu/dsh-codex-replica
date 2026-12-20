@@ -10,7 +10,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdir
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { randomUUID } from 'node:crypto'
-import { dirname } from 'node:path'
+import { basename, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,8 +18,16 @@ import { filterCodexMessages, reorderTools } from './provider.js'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { reviewRubricText } from './modes.js'
 import { getCompactionCarryover } from './compaction-state.js'
+import { findSubagentPathByName, lookupSubagentPath } from './subagent-paths.js'
 import { loadGpt6Assets, profileFor, requiresResponsesLite } from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
+import {
+  formatMcpToolSpecs,
+  isMcpToolName,
+  mcpNamespaceDescription,
+  namespaceForFlatTool,
+  parseMcpToolName,
+} from './mcp-tools.js'
 import { proxyFetch, resolveSubscriptionAuth, resolveSubscriptionProxy, subscriptionEndpoint, subscriptionHeaders } from './subscription-auth.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
@@ -136,6 +144,45 @@ function wrapMultiAgentTag(text, tag) {
   return `<${tag}>${value}</${tag}>`
 }
 
+function mcpToolMode(config = {}) {
+  if (config.mcpTools === 'off' || config.mcpTools === false) return 'off'
+  if (config.mcpTools === 'direct') return 'direct'
+  return 'auto'
+}
+
+function mcpToolsAllowed(tools, config = {}) {
+  if (mcpToolMode(config) === 'off') return []
+  return (Array.isArray(tools) ? tools : []).filter((tool) => isMcpToolName(tool?.name))
+}
+
+function mcpToolsDeferred(config = {}) {
+  return mcpToolMode(config) === 'auto'
+    && config.deferTools === true
+    && config.toolSearch !== false
+}
+
+function mcpNamespaceEntries(tools, config = {}) {
+  const namespaces = new Set()
+  for (const tool of mcpToolsAllowed(tools, config)) {
+    const parsed = parseMcpToolName(tool.name)
+    if (parsed !== undefined) namespaces.add(parsed.namespace)
+  }
+  return [...namespaces].sort((left, right) => left.localeCompare(right))
+    .map((namespace) => ({ namespace, description: mcpNamespaceDescription(namespace) }))
+}
+
+function mergeNamespaceEntries(baseEntries, tools, config = {}, includeMcp = true) {
+  const entries = new Map(baseEntries)
+  if (includeMcp && !(config.mcpTools === 'off' || config.mcpTools === false)) {
+    for (const entry of mcpNamespaceEntries(tools, config)) {
+      if (!entries.has(entry.namespace)) entries.set(entry.namespace, entry.description)
+    }
+  }
+  return [...entries.entries()]
+    .sort((left, right) => left[0].localeCompare(right[0]))
+    .map(([namespace, description]) => `- ${namespace}: ${description}`)
+}
+
 function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent) {
   const available = new Set((options.tools ?? [])
     .map((tool) => tool?.name)
@@ -151,12 +198,13 @@ function filterRliteAdditionalTools(additionalTools, options, isReview, isSubage
   return filtered
 }
 
-function buildAllowedToolDefs(options, isReview, isSubagent) {
+function buildAllowedToolDefs(options, isReview, isSubagent, config = {}) {
   const defs = new Map()
   for (const tool of options.tools ?? []) {
     const name = tool?.name
     if (typeof name !== 'string' || defs.has(name)) continue
     if (RLITE_ONLY_TOOLS.has(name)) continue
+    if (isMcpToolName(name) && (config.mcpTools === 'off' || config.mcpTools === false)) continue
     if (isReview && REVIEW_BLOCKED_TOOLS.has(name)) continue
     if (isSubagent && SUBAGENT_BLOCKED_TOOLS.has(name)) continue
     defs.set(name, tool)
@@ -200,10 +248,14 @@ function toolSearchOutputPayload(matchedNames, toolDefs) {
   for (const name of matchedNames) {
     const definition = toolDefs.get(name)
     if (definition === undefined) continue
+    const mcp = parseMcpToolName(name)
     const namespace = CODEX_NAMESPACES.get(name)
+      ?? (mcp !== undefined
+        ? { name: mcp.namespace, description: mcpNamespaceDescription(mcp.namespace) }
+        : undefined)
     const entry = {
       type: 'function',
-      name,
+      name: mcp !== undefined ? mcp.member : name,
       description: definition.description,
       strict: false,
       defer_loading: true,
@@ -229,6 +281,32 @@ function toolSearchOutputPayload(matchedNames, toolDefs) {
   return ordered
 }
 
+function dshSkillsFromMessages(messages) {
+  let entries = []
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.source?.kind !== 'codex-skills') continue
+    const raw = message.source.entries
+    if (!Array.isArray(raw)) {
+      entries = []
+      continue
+    }
+    const validated = []
+    for (const entry of raw) {
+      if (entry === null || typeof entry !== 'object') continue
+      if (typeof entry.name !== 'string' || entry.name.length === 0) continue
+      const description = typeof entry.description === 'string' ? entry.description : ''
+      const filePath = typeof entry.filePath === 'string' && entry.filePath.length > 0 ? entry.filePath : undefined
+      validated.push({
+        name: entry.name,
+        description,
+        ...(filePath === undefined ? {} : { filePath }),
+      })
+    }
+    entries = validated
+  }
+  return entries
+}
+
 function skillAllowsImplicitInvocation(skillDir) {
   try {
     const metaPath = join(skillDir, 'agents', 'openai.yaml')
@@ -240,7 +318,7 @@ function skillAllowsImplicitInvocation(skillDir) {
   }
 }
 
-export function buildSkillsInstructions(skillRoot, includeUsage = true) {
+export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkills = []) {
   const systemRoot = join(skillRoot, 'skills', '.system')
   let names = []
   try {
@@ -252,20 +330,52 @@ export function buildSkillsInstructions(skillRoot, includeUsage = true) {
   } catch {
     names = []
   }
-  const available = names.length > 0
-    ? names.map((name) => `- ${name}: (file: r0/${name}/SKILL.md)`).join('\n')
+  const roots = [systemRoot]
+  const rootAliases = new Map([[systemRoot, 'r0']])
+  const entries = []
+  const seen = new Set()
+  for (const name of names) {
+    seen.add(name)
+    entries.push(`- ${name}: (file: r0/${name}/SKILL.md)`)
+  }
+  let hasPackages = false
+  for (const skill of Array.isArray(dshSkills) ? dshSkills : []) {
+    const name = typeof skill?.name === 'string' ? skill.name : ''
+    if (name.length === 0 || seen.has(name)) continue
+    seen.add(name)
+    if (typeof skill.filePath === 'string' && skill.filePath.length > 0) {
+      const directory = dirname(skill.filePath)
+      const file = basename(skill.filePath) || 'SKILL.md'
+      let alias = rootAliases.get(directory)
+      if (alias === undefined) {
+        alias = `r${roots.length}`
+        roots.push(directory)
+        rootAliases.set(directory, alias)
+      }
+      entries.push(`- ${name}: (file: ${alias}/${file})`)
+    } else {
+      hasPackages = true
+      entries.push(`- ${name}: (package: ${name})`)
+    }
+  }
+  const available = entries.length > 0
+    ? entries.join('\n')
     : '- (no skills installed)'
+  const skillRoots = roots.map((directory, index) => `- \`r${index}\` = \`${directory}\``).join('\n')
+  const packageUsage = hasPackages
+    ? '\n- Package entries: Entries marked `(package: <name>)` have no local `SKILL.md` path; call `skills.read` with that package before acting. Use `skills.list` if you need the package list.'
+    : ''
   const instructions = `<skills_instructions>
 ## Skills
 A skill is a set of local instructions to follow that is stored in a \`SKILL.md\` file. Below is the list of skills that can be used. Each entry includes a name and a short path that can be expanded into an absolute path using the skill roots table.
 ### Skill roots
-- \`r0\` = \`${systemRoot}\`
+${skillRoots}
 ### Available skills
 ${available}
 ### How to use skills
 - Discovery: The list above is the skills available in this session (name + short path). Skill bodies live on disk at the listed paths after expanding the matching alias from \`### Skill roots\`.
 - Trigger rules: If the user names a skill (with \`$SkillName\` or plain text) OR the task clearly matches a skill's name shown above, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.
-- Missing/blocked: If a named skill isn't in the list or the path can't be read, say so briefly and continue with the best fallback.
+- Missing/blocked: If a named skill isn't in the list or the path can't be read, say so briefly and continue with the best fallback.${packageUsage}
 - How to use a skill (progressive disclosure):
   1) After deciding to use a skill, the main agent must expand the listed short \`path\` with the matching alias from \`### Skill roots\`, then open and read its \`SKILL.md\` completely before taking task actions. If a read is truncated or paginated, continue until EOF.
   2) When \`SKILL.md\` references relative paths (e.g., \`scripts/foo.py\`), resolve them relative to the directory containing that expanded \`SKILL.md\` first, and only consider other paths if needed.
@@ -449,7 +559,9 @@ function textOfContent(content) {
 // Codex's multi_agent_v1 completion watcher injects a user-role
 // `<subagent_notification>` fragment carrying `{agent_path, status}` where
 // status is the child's AgentStatus JSON (e.g. {"completed":"CHILD-OK"}).
-function subagentNotificationText(message) {
+// MultiAgentV2 instead renders an assistant-role FINAL_ANSWER message with
+// canonical `/root/...` task and sender paths.
+function subagentNotificationText(message, options = {}) {
   if (message.source?.kind !== 'subagent-settled') return undefined
   const content = message.content ?? []
   const closing = content
@@ -457,15 +569,42 @@ function subagentNotificationText(message) {
     .map((part) => part.text)
   const closingIndex = closing.findIndex((text) => text === 'Its closing message:')
   const payload = closingIndex === -1 ? '' : closing.slice(closingIndex + 1).join('')
-  const sender = String(message.source.senderSessionId ?? '')
+  const senderSessionId = String(message.source.senderSessionId ?? '')
   const stopReason = String(message.source.stopReason ?? 'completed')
+  if (options.v2 === true) {
+    const parentInfo = lookupSubagentPath(options.sessionId)
+    const parentPath = parentInfo?.taskPath ?? '/root'
+    let childPath = lookupSubagentPath(senderSessionId)?.taskPath
+    if (childPath === undefined) {
+      const summary = closing[0] ?? ''
+      const match = /^Background subagent (\S+) /.exec(summary)
+      if (match !== null) childPath = findSubagentPathByName(match[1])?.taskPath
+    }
+    childPath = childPath ?? senderSessionId
+    let finalPayload
+    if (stopReason === 'completed') finalPayload = payload
+    else if (stopReason === 'aborted') finalPayload = payload || 'Agent shut down.'
+    else if (stopReason === 'max-tokens' || stopReason === 'refusal') finalPayload = `Agent errored: ${payload || stopReason}`
+    else finalPayload = `Agent errored: ${payload || stopReason || 'error'}`
+    return `Message Type: FINAL_ANSWER\nTask name: ${parentPath}\nSender: ${childPath}\nPayload:\n${finalPayload}`
+  }
   let status
   if (stopReason === 'completed') status = { completed: payload }
   else if (stopReason === 'aborted') status = 'interrupted'
   else if (stopReason === 'error') status = { errored: payload || 'error' }
   else status = { errored: payload || stopReason }
-  const body = JSON.stringify({ agent_path: sender, status })
+  const body = JSON.stringify({ agent_path: senderSessionId, status })
   return `<subagent_notification>\n${body}\n</subagent_notification>`
+}
+
+function resolveV2SenderPath(senderSessionId, senderName) {
+  const direct = lookupSubagentPath(senderSessionId)
+  if (direct?.taskPath !== undefined) return direct.taskPath
+  if (typeof senderName === 'string' && senderName.length > 0) {
+    const byName = findSubagentPathByName(senderName)
+    if (byName?.taskPath !== undefined) return byName.taskPath
+  }
+  return senderSessionId
 }
 
 function floorUtf8Boundary(buffer, index) {
@@ -728,6 +867,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const useResponsesLite = config.responsesLite === true
     || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
   const rlite = useResponsesLite ? loadGpt6Assets(options.model) : undefined
+  const dshSkills = config.includeDshSkills === false ? [] : dshSkillsFromMessages(options.messages)
+  const pathlessSkills = dshSkills.some((skill) => skill.filePath === undefined)
+  const skillsToolsVisible = pathlessSkills && config.skillsInstructions !== false
   const input = []
   const leadingSystem = []
   let sawRealUserItem = false
@@ -777,6 +919,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           ? buildSkillsInstructions(
             config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'),
             modelProfile?.includeSkillsUsageInstructions !== false,
+            dshSkills,
           )
           : ''
       if (skills.trim().length > 0) {
@@ -803,28 +946,43 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         if (rlite !== undefined) {
           // RLite exposes goals/message_user as deferred namespaces when the
           // corresponding tools are actually present; collaboration tools are
-          // sent in additional_tools instead of multi_agent_v1.
+          // sent in additional_tools instead of multi_agent_v1. MCP tools are
+          // deferred Code Mode nested tools and are listed here as namespaces.
           const available = new Set((options.tools ?? [])
             .map((tool) => tool?.name)
             .filter((name) => typeof name === 'string'))
-          const namespaces = []
+          const base = new Map()
           if (!isReview && ['get_goal', 'create_goal', 'update_goal'].some((name) => available.has(name))) {
-            namespaces.push('- goals: Tools in the goals namespace.')
+            base.set('goals', 'Tools in the goals namespace.')
           }
           if (['request_user_input', 'request_user_input_async'].some((name) => available.has(name))) {
-            namespaces.push('- message_user: Ask the user questions.')
+            base.set('message_user', 'Ask the user questions.')
           }
-          if (namespaces.length > 0) {
-            toolsText = `<tools>\nDeferred tool namespaces:\n${namespaces.join('\n')}\n</tools>`
+          const lines = mergeNamespaceEntries(base, options.tools, config, !isCompaction)
+          if (lines.length > 0) {
+            toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
           }
         } else if (isReview) {
           // Codex's review sub-agent disables collab/multi-agent tools and
-          // omits the goals namespace, leaving only message_user.
-          toolsText = '<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.\n</tools>'
+          // omits the goals namespace, leaving message_user plus MCP tools.
+          const base = new Map([['message_user', 'Ask the user questions.']])
+          const lines = mergeNamespaceEntries(base, options.tools, config)
+          toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
         } else if (isSubagent) {
-          toolsText = '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>'
+          const base = new Map([
+            ['goals', 'Tools in the goals namespace.'],
+            ['message_user', 'Ask the user questions.'],
+          ])
+          const lines = mergeNamespaceEntries(base, options.tools, config)
+          toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
         } else {
-          toolsText = '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>'
+          const base = new Map([
+            ['goals', 'Tools in the goals namespace.'],
+            ['message_user', 'Ask the user questions.'],
+            ['multi_agent_v1', 'Tools for spawning and managing sub-agents.'],
+          ])
+          const lines = mergeNamespaceEntries(base, options.tools, config)
+          toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
         }
         if (toolsText !== undefined) {
           last.content.push({ type: 'input_text', text: toolsText })
@@ -886,6 +1044,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       flushPendingCompaction()
     }
     if (message.role === 'user') {
+      if (message.source?.kind === 'codex-skills') continue
       if (message.source?.kind === 'codex-hook-prompt') {
         const prompt = String(message.source.prompt ?? textOfContent(message.content))
         const escaped = prompt
@@ -928,13 +1087,17 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         continue
       }
       if (message.source?.kind === 'subagent-settled') {
-        const text = subagentNotificationText(message)
+        const v2 = modelProfile?.multiAgentVersion === 'v2'
+        const text = subagentNotificationText(message, { v2, sessionId: options.sessionId })
         if (text !== undefined) {
           input.push({
             type: 'message',
             id: stableId('msg', text),
-            role: 'user',
-            content: [{ type: 'input_text', text }],
+            role: v2 ? 'assistant' : 'user',
+            content: v2
+              ? [{ type: 'output_text', text, annotations: [] }]
+              : [{ type: 'input_text', text }],
+            ...(v2 ? { status: 'completed' } : {}),
           })
           continue
         }
@@ -942,7 +1105,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       if (message.source?.kind === 'agent-message') {
         const parsed = agentMessagePayload(message)
         if (parsed !== undefined && sawRealUserItem) {
-          const text = `Message Type: MESSAGE\nTask name: ${parsed.senderSessionId}\nSender: ${parsed.senderSessionId}\nPayload:\n${parsed.payload}`
+          const v2 = modelProfile?.multiAgentVersion === 'v2'
+          const text = v2
+            ? `Message Type: MESSAGE\nTask name: ${lookupSubagentPath(options.sessionId)?.taskPath ?? '/root'}\nSender: ${resolveV2SenderPath(parsed.senderSessionId, parsed.sender)}\nPayload:\n${parsed.payload}`
+            : `Message Type: MESSAGE\nTask name: ${parsed.senderSessionId}\nSender: ${parsed.senderSessionId}\nPayload:\n${parsed.payload}`
           input.push({
             type: 'message',
             id: stableId('msg', text),
@@ -1061,14 +1227,19 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               arguments: searchArgs,
             })
           } else {
-            const namespace = rlite !== undefined
-              ? (RLITE_TOOL_NAMESPACES.get(name) ?? CODEX_NAMESPACES.get(name)?.name)
-              : CODEX_NAMESPACES.get(name)?.name
+            const mapped = namespaceForFlatTool(name)
+              ?? (rlite !== undefined && RLITE_TOOL_NAMESPACES.get(name) !== undefined
+                ? { namespace: RLITE_TOOL_NAMESPACES.get(name), name }
+                : (CODEX_NAMESPACES.get(name) !== undefined
+                  ? { namespace: CODEX_NAMESPACES.get(name).name, name }
+                  : undefined))
+            const namespace = mapped?.namespace
+            const itemName = mapped?.name ?? name
             input.push({
               type: 'function_call',
               id: stableId('fc', callId),
               call_id: callId,
-              name,
+              name: itemName,
               ...(namespace !== undefined ? { namespace } : {}),
               arguments: args,
               status: 'completed',
@@ -1117,7 +1288,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           .split(/[,\s]+/)
           .map((value) => value.trim())
           .filter((value) => value.length > 0 && value !== 'No')
-        const toolDefs = buildAllowedToolDefs(options, isReview, isSubagent)
+        const toolDefs = buildAllowedToolDefs(options, isReview, isSubagent, config)
         const tools = toolSearchOutputPayload(matched, toolDefs)
         input.push({
           type: 'tool_search_output',
@@ -1168,7 +1339,61 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
 
   flushPendingCompaction()
   if (rlite !== undefined && !isCompaction) {
-    const additionalTools = filterRliteAdditionalTools(rlite.additionalTools, options, isReview, isSubagent)
+    let additionalTools = filterRliteAdditionalTools(rlite.additionalTools, options, isReview, isSubagent)
+    const availableTools = new Map((options.tools ?? []).map((tool) => [tool?.name, tool]))
+    if (skillsToolsVisible) {
+      const members = [['skills__list', 'list'], ['skills__read', 'read']]
+        .filter(([name]) => availableTools.has(name))
+        .map(([name, member]) => ({
+          type: 'function',
+          name: member,
+          description: availableTools.get(name).description,
+          strict: false,
+          parameters: availableTools.get(name).parameters,
+        }))
+      if (members.length > 0 && !additionalTools.some((namespace) => namespace.name === 'skills')) {
+        additionalTools = [...additionalTools, {
+          name: 'skills',
+          description: 'Tools in the skills namespace.',
+          tools: members,
+        }]
+      }
+    }
+    const directNames = new Set()
+    if (mcpToolMode(config) !== 'off') {
+      for (const name of ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource']) directNames.add(name)
+    }
+    for (const name of Array.isArray(config.extraTools) ? config.extraTools : []) {
+      if (typeof name === 'string' && name.length > 0) directNames.add(name)
+    }
+    const represented = new Set(additionalTools.flatMap((namespace) => (namespace.tools ?? []).map((tool) => tool.name)))
+    const directTools = []
+    for (const name of directNames) {
+      if (represented.has(name)) continue
+      if (name.startsWith('mcp__') || name.startsWith('skills__') || RLITE_ONLY_TOOLS.has(name)) continue
+      if (isReview && REVIEW_BLOCKED_TOOLS.has(name)) continue
+      if (isSubagent && SUBAGENT_BLOCKED_TOOLS.has(name)) continue
+      const tool = availableTools.get(name)
+      if (tool === undefined) continue
+      represented.add(name)
+      directTools.push({
+        type: 'function',
+        name,
+        description: tool.description,
+        strict: false,
+        parameters: tool.parameters,
+      })
+    }
+    if (directTools.length > 0) {
+      const functionsIndex = additionalTools.findIndex((namespace) => namespace.name === 'functions')
+      if (functionsIndex === -1) {
+        additionalTools = [...additionalTools, { name: 'functions', description: '', tools: directTools }]
+      } else {
+        additionalTools = additionalTools.map((namespace, index) => index === functionsIndex
+          ? { ...namespace, tools: [...namespace.tools, ...directTools] }
+          : namespace)
+      }
+    }
     if (additionalTools.length > 0) {
       input.unshift({
         type: 'additional_tools',
@@ -1197,6 +1422,15 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     body.parallel_tool_calls = false
   } else if (rlite === undefined) {
     let ordered = reorderTools(options.tools ?? []).filter((tool) => !RLITE_ONLY_TOOLS.has(tool.name))
+    if (mcpToolMode(config) === 'off') {
+      ordered = ordered.filter((tool) => !isMcpToolName(tool?.name)
+        && tool?.name !== 'list_mcp_resources'
+        && tool?.name !== 'list_mcp_resource_templates'
+        && tool?.name !== 'read_mcp_resource')
+    }
+    if (!skillsToolsVisible) {
+      ordered = ordered.filter((tool) => tool.name !== 'skills__list' && tool.name !== 'skills__read')
+    }
     if (isReview) {
       ordered = ordered.filter((tool) => !REVIEW_BLOCKED_TOOLS.has(tool.name))
     }
@@ -1219,23 +1453,37 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         },
       ])
     }
-    if (config.deferTools === true) {
-      if (config.toolSearchOutput === true) {
-        // Codex-native mode: deferred tools are exposed only through the
-        // tool_search_output item in model history, never added to the
-        // request-level tools list.
-        ordered = ordered.filter((tool) => !DEFERRED_TOOL_NAMES.has(tool.name))
-      } else {
-        // Compatibility mode for backends without native tool_search_output.
-        const activated = activatedDeferredTools(options.messages, ordered)
-        ordered = ordered.filter((tool) => !DEFERRED_TOOL_NAMES.has(tool.name) || activated.has(tool.name))
-      }
+    const deferredMcp = mcpToolsDeferred(config)
+    if (config.deferTools === true || deferredMcp) {
+      const nativeDeferred = config.deferTools === true
+      const activated = nativeDeferred && config.toolSearchOutput !== true
+        ? activatedDeferredTools(options.messages, ordered)
+        : new Set()
+      ordered = ordered.filter((tool) => {
+        if (DEFERRED_TOOL_NAMES.has(tool.name)) {
+          if (nativeDeferred) return config.toolSearchOutput === true ? false : activated.has(tool.name)
+          return true
+        }
+        if (isMcpToolName(tool.name) && deferredMcp) {
+          return config.toolSearchOutput === true ? false : activated.has(tool.name)
+        }
+        return true
+      })
     }
     if (config.namespaces === true) {
       const grouped = []
       const byNamespace = new Map()
       for (const tool of ordered) {
-        const namespace = CODEX_NAMESPACES.get(tool.name)
+        const codexNamespace = CODEX_NAMESPACES.get(tool.name)
+        const flatNamespace = codexNamespace === undefined ? namespaceForFlatTool(tool.name) : undefined
+        const namespace = codexNamespace ?? (flatNamespace !== undefined
+          ? {
+            name: flatNamespace.namespace,
+            description: flatNamespace.namespace.startsWith('mcp__')
+              ? mcpNamespaceDescription(flatNamespace.namespace)
+              : `Tools in the ${flatNamespace.namespace} namespace.`,
+          }
+          : undefined)
         if (namespace === undefined) {
           grouped.push(convertToolSchema(tool, config))
           continue
@@ -1253,7 +1501,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         }
         group.tools.push({
           type: 'function',
-          name: tool.name,
+          name: flatNamespace !== undefined ? flatNamespace.name : tool.name,
           description: tool.description,
           parameters: tool.parameters,
           strict: false,
@@ -1742,7 +1990,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const filteredOptions = options.messages === undefined || isAuxiliaryRequestPurpose(options.purpose)
     ? options
-    : { ...options, messages: filterCodexMessages(options.messages) }
+    : { ...options, messages: filterCodexMessages(options.messages, { keepCodexSkills: true }) }
   const attachments = ctx.get('attachments')
   const imageCache = new Map()
   const resolveImage = (attachment) => {
@@ -1926,7 +2174,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const normalizeToolName = (item, fallback) => {
     let name = String(item?.name ?? fallback ?? '')
-    for (const prefix of ['functions.', 'clock.', 'collaboration.']) {
+    for (const prefix of ['functions.', 'clock.', 'collaboration.', 'skills.']) {
       if (name.startsWith(prefix)) {
         name = name.slice(prefix.length)
         break
@@ -1936,6 +2184,11 @@ export async function* streamResponses(ctx, options, config = {}) {
       ? item.namespace
       : (CODEX_NAMESPACES.get(name)?.name)
     if (namespace !== undefined && name.startsWith(`${namespace}.`)) name = name.slice(namespace.length + 1)
+    if (typeof namespace === 'string' && namespace.startsWith('mcp__')) {
+      if (!name.startsWith(`${namespace}__`)) name = `${namespace}__${name}`
+    } else if (namespace === 'skills') {
+      if (!name.startsWith('skills__')) name = `skills__${name}`
+    }
     return name
   }
   const ensureBlock = (outputIndex, kind, item) => {

@@ -361,7 +361,14 @@ async function run() {
     const assets = loadGpt6Assets()
     if (first.input.length !== 7) fail(`expected 7 first RLite input items, got ${first.input.length}: ${JSON.stringify(first.input.map((item) => item.role ?? item.type))}`)
     if (first.input[0]?.type !== 'additional_tools') fail('additional_tools must be the first input item')
-    if (JSON.stringify(first.input[0].tools) !== JSON.stringify(assets.additionalTools)) fail('additional_tools do not match the pinned GPT-6 asset')
+    const assetNamespaces = new Set(assets.additionalTools.map((namespace) => namespace.name))
+    const assetPart = first.input[0].tools.filter((namespace) => assetNamespaces.has(namespace.name))
+    if (JSON.stringify(assetPart) !== JSON.stringify(assets.additionalTools)) fail('additional_tools do not match the pinned GPT-6 asset')
+    for (const namespace of first.input[0].tools.filter((entry) => !assetNamespaces.has(entry.name))) {
+      if (namespace.name !== 'skills' || JSON.stringify(namespace.tools.map((tool) => tool.name)) !== JSON.stringify(['list', 'read'])) {
+        fail(`unexpected dynamic additional_tools namespace: ${JSON.stringify(namespace)}`)
+      }
+    }
     if (first.input[1]?.content?.[0]?.text !== assets.instructions) fail('GPT-6 base instructions were not used')
     if (first.input[2]?.content?.some((part) => String(part.text).startsWith('<permissions instructions>')) !== true) fail('permissions developer block missing')
     if (first.input[3]?.content?.[0]?.text !== assets.multiAgentRole) fail('multi_agent_role block missing')
