@@ -25,7 +25,10 @@ const profile = process.env.CODEX_SDK_PROFILE || 'codesdk'
 const cwd = process.env.CODEX_SDK_CWD || process.cwd()
 const provider = process.env.CODEX_SDK_PROVIDER || 'codex-replica'
 const model = process.env.CODEX_SDK_MODEL || 'deepseek-v4.1-flash'
-const reasoningEffort = process.env.CODEX_SDK_EFFORT || 'medium'
+const rawReasoningEffort = process.env.CODEX_SDK_EFFORT
+// An explicitly empty CODEX_SDK_EFFORT omits the effort so the adapter's
+// profile default applies (an unset variable keeps the historical default).
+const reasoningEffort = rawReasoningEffort === undefined ? 'medium' : rawReasoningEffort
 const task = process.argv.slice(2).join(' ') || 'Reply with exactly OK.'
 const overallTimeoutMs = positiveNumber(process.env.CODEX_SDK_TIMEOUT_MS, 180000)
 const shutdownTimeoutMs = positiveNumber(process.env.CODEX_SDK_SHUTDOWN_TIMEOUT_MS, 1500)
@@ -293,7 +296,7 @@ async function main() {
     cwd,
     provider,
     model,
-    reasoningEffort,
+    ...(reasoningEffort === '' ? {} : { reasoningEffort }),
     approvalRequests: true,
     capabilities: { userQuestions: true },
   })

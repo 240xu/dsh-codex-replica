@@ -67,6 +67,14 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   with `useResponsesLite: true` (for example `gpt-6.3-astra`) automatically use
   the Responses Lite envelope and GPT-6 prompt assets; `gpt-5.5` uses the
   classic Responses shape.
+- `/codex-review` accepts the official `codex exec review` targets:
+  `--uncommitted` (the default), `--base <branch>` (resolved with
+  `git merge-base` in the session working directory), `--commit <sha>`
+  with optional `--title <title>`, or custom review instructions. Set
+  `reviewModel` (or `review_model`) on the `codex-replica` preset config or a
+  bridge binding to mirror Codex's `review_model` override: review turns use
+  that model's profile, default/validated reasoning effort, metadata, and
+  headers while normal turns keep the selected model (Responses transport).
 
 ## Limitations and data flow
 
@@ -78,6 +86,10 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   configured upstream endpoint (ChatGPT backend for subscription bindings or
   the configured OpenAI-compatible endpoint for API-key bindings). The optional
   `captureFile` transport option writes request bodies locally when configured.
+- `reviewModel` overrides target the Responses transport (the bundle default
+  and the route used for official comparison); the legacy Chat Completions
+  forwarding transport keeps the selected model while still receiving the
+  resolved review target prompt.
 - Known model-visible and host-only residuals are listed in `docs/PARITY.md`
   and `docs/NOTES.md`. Notably, on-demand MCP tool loading is not supported in
   Codex mode (configure MCP servers with eager `toolLoading`), DSH MCP server

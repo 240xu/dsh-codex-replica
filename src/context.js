@@ -10,7 +10,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, join, relative } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { collaborationModeMessage, resolveMode, reviewRequestMessage } from './modes.js'
+import { collaborationModeMessage, resolveMode } from './modes.js'
+import { parseReviewInput, reviewRequestMessageForTarget } from './review.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
@@ -669,7 +670,21 @@ export function registerContext(ctx, state = {
     } catch {
       // Carryover rebuild is best-effort; the transport simply omits it.
     }
-    messages = messages.flatMap((message) => {
+    let reviewCwdPromise
+    const resolveReviewCwd = () => {
+      reviewCwdPromise ??= (async () => {
+        try {
+          const cwd = await ctx.workingDirectory?.ensure?.(payload.agent, payload.signal)
+          if (typeof cwd === 'string' && cwd.length > 0) return cwd
+        } catch {
+          // Fall back to the durable session header below.
+        }
+        const headerCwd = payload.agent?.session?.header?.cwd
+        return typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : process.cwd()
+      })()
+      return reviewCwdPromise
+    }
+    messages = (await Promise.all(messages.map(async (message) => {
       const isUser = message?.role === 'user'
         && (message?.source?.kind === 'user' || message?.source?.kind === undefined)
       if (!isUser) return [message]
@@ -688,11 +703,16 @@ export function registerContext(ctx, state = {
       }
       const review = /^\/codex-review(?:\s+([\s\S]*))?$/.exec(raw)
       if (review !== null) {
-        const request = reviewRequestMessage(review[1] ?? '')
+        const input = review[1] ?? ''
+        const target = parseReviewInput(input)
+        const request = reviewRequestMessageForTarget(
+          target,
+          target.kind === 'base' ? { cwd: await resolveReviewCwd() } : {},
+        )
         return [deepFreeze({ ...request, id: randomUUID() })]
       }
       return [message]
-    })
+    }))).flat()
 
     // DSH's goal-round-driver queues a `<goal_round>` prompt for each
     // automatic continuation. Codex instead emits a user-role internal

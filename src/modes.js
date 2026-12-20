@@ -10,6 +10,10 @@
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import {
+  parseReviewInput,
+  reviewRequestMessageForTarget,
+} from './review.js'
 
 const PLAN_TEXT = readFileSync(
   fileURLToPath(new URL('../assets/gpt-5.5/collaboration/plan.md', import.meta.url)),
@@ -24,20 +28,10 @@ const REVIEW_TEXT = readFileSync(
   'utf8',
 )
 
-export const REVIEW_UNCOMMITTED_PROMPT =
-  'Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.'
+export { REVIEW_UNCOMMITTED_PROMPT, reviewRequestMessage } from './review.js'
 
 export function reviewRubricText() {
   return REVIEW_TEXT
-}
-
-export function reviewRequestMessage(instructions = '') {
-  const trimmed = String(instructions ?? '').trim()
-  return {
-    role: 'user',
-    source: { kind: 'codex-review', form: 'instructions' },
-    content: [{ type: 'text', text: trimmed.length > 0 ? trimmed : REVIEW_UNCOMMITTED_PROMPT }],
-  }
 }
 
 // Port of Codex's `without_update_plan_instructions`: when update_plan is
@@ -140,8 +134,9 @@ export function resolveMode(agent, state) {
  * Register Codex mode commands when DSH's command service is composed.
  * @param {any} ctx plugin context
  * @param {{mode: string, lastInjected?: string}} state shared with the context plugin
+ * @param {{resolveCwd?: (agent: any, signal?: AbortSignal) => Promise<string|undefined>}} [options]
  */
-export function registerModeCommands(ctx, state) {
+export function registerModeCommands(ctx, state, options = {}) {
   const commands = ctx.commands ?? ctx.get?.('commands')
   if (commands === undefined) return
   const define = (name, description, mode, text) => ({
@@ -190,14 +185,33 @@ export function registerModeCommands(ctx, state) {
     definitionId: '@local/dsh-codex-replica/mode-codex-review',
     name: 'codex-review',
     description: 'Review code changes using Codex review mode',
-    input: { hint: '[instructions]', attachments: false },
-    handler: (invocation) => {
-      const message = reviewRequestMessage(invocation.rawInput ?? '')
-      invocation.agent?.followup?.({
-        ...message,
-        id: `codex-review-${Date.now()}`,
-      })
-      return { kind: 'success', text: 'Codex review request submitted; it applies to this one-off turn.' }
+    input: { hint: '[--uncommitted | --base <branch> | --commit <sha> [--title <title>] | <instructions>]', attachments: false },
+    handler: async (invocation) => {
+      try {
+        const rawInput = invocation.rawInput ?? ''
+        const target = parseReviewInput(rawInput)
+        let cwd
+        if (target.kind === 'base') {
+          try {
+            const resolved = await options.resolveCwd?.(invocation.agent, invocation.signal)
+            if (typeof resolved === 'string' && resolved.length > 0) cwd = resolved
+          } catch {
+            // Fall back to the durable session cwd below.
+          }
+          if (cwd === undefined) {
+            const headerCwd = invocation.agent?.session?.header?.cwd
+            cwd = typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : process.cwd()
+          }
+        }
+        const message = reviewRequestMessageForTarget(target, cwd === undefined ? {} : { cwd })
+        invocation.agent?.followup?.({
+          ...message,
+          id: `codex-review-${Date.now()}`,
+        })
+        return { kind: 'success', text: 'Codex review request submitted; it applies to this one-off turn.' }
+      } catch (error) {
+        return { kind: 'error', text: error?.message ?? String(error) }
+      }
     },
   })
   for (const entry of entries) {

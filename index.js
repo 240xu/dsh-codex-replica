@@ -45,6 +45,7 @@ export function apply(ctx, config = {}) {
     extraTools: config.extraTools,
     includeDshSkills: config.includeDshSkills,
     updatePlanEnabled: config.enableUpdatePlan === true,
+    reviewModel: config.reviewModel ?? config.review_model,
   })
   const state = {
     startInjected: new Set(),
@@ -131,11 +132,23 @@ export function apply(ctx, config = {}) {
   }
   // `commands` is an optional service; use the dependency-scoped child so the
   // preset still loads when a composition has no command registry.
+  const commandOptions = {
+    resolveCwd: async (agent, signal) => {
+      try {
+        const cwd = await ctx.workingDirectory?.ensure?.(agent, signal)
+        if (typeof cwd === 'string' && cwd.length > 0) return cwd
+      } catch {
+        // Fall back to the durable session header cwd.
+      }
+      const headerCwd = agent?.session?.header?.cwd
+      return typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : undefined
+    },
+  }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['commands'], (commandCtx) => {
-      registerModeCommands(commandCtx, state)
+      registerModeCommands(commandCtx, state, commandOptions)
     })
   } else {
-    registerModeCommands(ctx, state)
+    registerModeCommands(ctx, state, commandOptions)
   }
 }

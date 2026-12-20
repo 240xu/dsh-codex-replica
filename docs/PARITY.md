@@ -610,9 +610,17 @@ provider.
    first-party command identities (the SDK JSON-RPC server) route it natively;
    `/codex-plan`, `/codex-default` and `/codex-review` also have a pre-step
    fallback for adapters that pass custom lines through as prompts.
-   `/codex-review [instructions]`
-   injects Codex's review request (default: uncommitted-changes prompt) and
-   makes that turn a one-shot review turn: the base developer instruction is
+   `/codex-review` accepts the official review targets (`--uncommitted`,
+   `--base <branch>`, `--commit <sha> [--title <title>]`, or custom
+   instructions; omitted arguments default to `--uncommitted`) and renders the
+   pinned `review_request.rs` prompts, including the backup prompt for an
+   unresolvable base branch, trimmed/omitted commit titles, and the workspace
+   `git merge-base` SHA for base reviews. `reviewModel` (or `review_model`)
+   on the preset config or bridge binding mirrors Codex's `review_model`
+   override for review turns: the request model, classic/Responses Lite
+   profile, metadata, headers, tools, and reasoning effort follow the review
+   model, including the official defaulted-effort and unsupported-effort
+   fallback rules. That turn is a one-shot review turn: the base developer instruction is
    replaced by Codex's pinned review rubric (byte-identical to the official
    review capture), the permissions block switches to Codex's
    approval-policy-never template, and the tool set matches the official
@@ -890,8 +898,10 @@ provider.
    only `installation_id`, so DSH must install the bundled system skills itself
    before rendering `<skills_instructions>`), Code Mode
    yield_control cells, `notify`, multi-agent lifecycle/notification flows,
-   `--scenario review` (`codex exec review --uncommitted` vs `/codex-review`
-   for both models in a dirty git workspace, canonicalizing parent thread/turn
+   `--scenario review` (`codex exec review --uncommitted/--base main/--commit
+   <sha> [--title]/custom` vs the matching `/codex-review` invocation in
+   deterministic git workspaces, plus `reviewModel` override scenarios with
+   defaulted and adjusted reasoning effort, canonicalizing parent thread/turn
    IDs and headers), `--scenario compaction-auto` (official `exec` + `exec
    resume --last` pre-turn auto compaction vs DSH two-turn pressure
    compaction), `--scenario compaction-manual` (official app-server

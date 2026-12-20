@@ -257,7 +257,7 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
   })
 }
 
-function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -273,6 +273,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
     `          hooksBypassTrust: ${bypassHookTrust === true}`,
   ]
   if (hookStates !== undefined) trustConfig.push(`          hookStates: ${JSON.stringify(hookStates)}`)
+  if (reviewModel !== undefined) trustConfig.push(`          reviewModel: ${JSON.stringify(reviewModel)}`)
   block = block.replace('includeDshSkills: true', trustConfig.join('\n'))
   if (compactionConfig !== undefined) {
     const needle = "name: '@deepseek-ai/dsh-compaction-basic'"
@@ -292,10 +293,15 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, effort, compactionConfig, modelConfig, bypassHookTrust = true, hookStates }) {
+function dshPatch({ gatewayUrl, model, effort, compactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
-  return `${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates)}
+  const defaultModelConfig = [
+    '    provider: codex-replica',
+    `    model: ${model}`,
+    ...(effort === undefined ? [] : [`    reasoningEffort: ${effort}`]),
+  ].join('\n')
+  return `${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel)}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
@@ -326,9 +332,7 @@ function dshPatch({ gatewayUrl, model, effort, compactionConfig, modelConfig, by
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
-    provider: codex-replica
-    model: ${model}
-    reasoningEffort: ${effort}
+${defaultModelConfig}
 - id: codex-replica-bridge
   name: '@local/dsh-codex-replica/provider'
   config:
@@ -546,27 +550,54 @@ function messageOutput(id, text) {
 }
 
 function runGit(args, cwd, home) {
-  execFileSync('git', args, {
+  return execFileSync('git', args, {
     cwd,
-    stdio: 'ignore',
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env,
       HOME: home,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0',
+      GIT_AUTHOR_NAME: 'Codex Parity',
+      GIT_AUTHOR_EMAIL: 'parity@example.invalid',
+      GIT_COMMITTER_NAME: 'Codex Parity',
+      GIT_COMMITTER_EMAIL: 'parity@example.invalid',
+      GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z',
+      GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z',
     },
-  })
+  }).trim()
 }
 
 async function prepareGitWorkspace(workspace, spec, home) {
-  if (spec === undefined) return
+  if (spec === undefined) return undefined
   await prepareTextFiles(workspace, spec.initial)
-  runGit(['init', '-q'], workspace, home)
+  runGit(['init', '-q', '-b', spec.branch ?? 'main'], workspace, home)
   runGit(['config', 'user.email', 'parity@example.invalid'], workspace, home)
   runGit(['config', 'user.name', 'Codex Parity'], workspace, home)
   runGit(['add', '-A'], workspace, home)
   runGit(['commit', '-qm', spec.commitMessage ?? 'initial commit', '--no-gpg-sign'], workspace, home)
+  const refs = { base: runGit(['rev-parse', 'HEAD'], workspace, home) }
+  for (let index = 0; index < (spec.commits ?? []).length; index += 1) {
+    const step = spec.commits[index]
+    if (step.from !== undefined) runGit(['checkout', '-q', step.from], workspace, home)
+    if (step.branch !== undefined) {
+      runGit(step.createBranch === true
+        ? ['checkout', '-qb', step.branch]
+        : ['checkout', '-q', step.branch], workspace, home)
+    }
+    await prepareTextFiles(workspace, step.files)
+    runGit(['add', '-A'], workspace, home)
+    runGit([
+      'commit', '-qm', step.message ?? `commit ${index + 1}`, '--no-gpg-sign',
+      ...(step.allowEmpty === true ? ['--allow-empty'] : []),
+    ], workspace, home)
+    refs[step.ref ?? `commit${index + 1}`] = runGit(['rev-parse', 'HEAD'], workspace, home)
+  }
+  if (spec.checkout !== undefined) runGit(['checkout', '-q', spec.checkout], workspace, home)
+  refs.head = runGit(['rev-parse', 'HEAD'], workspace, home)
   await prepareTextFiles(workspace, spec.dirty)
+  return refs
 }
 
 async function resetGitWorkspace(workspace, spec, home, { files, workspaceTextFiles, directories, modes }) {
@@ -1752,6 +1783,115 @@ function reviewScenario(model) {
   }
 }
 
+function reviewTargetGitWorkspace() {
+  return {
+    initial: { 'review.txt': 'base line\n', 'note.txt': 'base note\n' },
+    commits: [
+      {
+        branch: 'feature',
+        createBranch: true,
+        message: 'Add feature file',
+        files: { 'review.txt': 'feature line\n', 'feature.txt': 'new file\n' },
+        ref: 'feature1',
+      },
+      {
+        message: 'Tweak feature file',
+        files: { 'review.txt': 'feature line 2\n' },
+        ref: 'feature2',
+      },
+    ],
+    dirty: { 'review.txt': 'dirty line\n', 'untracked.txt': 'new untracked\n' },
+  }
+}
+
+function reviewTargetFixture() {
+  const reviewOutput = JSON.stringify({
+    findings: [],
+    overall_correctness: 'patch is correct',
+    overall_explanation: 'Differential review fixture.',
+    overall_confidence_score: 0.9,
+  })
+  return { maxRequests: 8, responses: [okResponse(reviewOutput)] }
+}
+
+function reviewBaseScenario(model) {
+  return {
+    name: 'review-base',
+    model,
+    review: true,
+    officialReviewArgs: ['--base', 'main'],
+    dshPrompt: '/codex-review --base main',
+    fixture: reviewTargetFixture(),
+    gitWorkspace: reviewTargetGitWorkspace(),
+  }
+}
+
+function reviewBaseMissingScenario(model) {
+  return {
+    name: 'review-base-missing',
+    model,
+    review: true,
+    officialReviewArgs: ['--base', 'does-not-exist'],
+    dshPrompt: '/codex-review --base does-not-exist',
+    fixture: reviewTargetFixture(),
+    gitWorkspace: reviewTargetGitWorkspace(),
+  }
+}
+
+function reviewCommitScenario(model) {
+  return {
+    name: 'review-commit',
+    model,
+    review: true,
+    officialReviewArgs: (repo) => ['--commit', repo.feature1],
+    dshPrompt: (repo) => `/codex-review --commit ${repo.feature1}`,
+    fixture: reviewTargetFixture(),
+    gitWorkspace: reviewTargetGitWorkspace(),
+  }
+}
+
+function reviewCommitTitleScenario(model) {
+  return {
+    name: 'review-commit-title',
+    model,
+    review: true,
+    officialReviewArgs: (repo) => ['--commit', repo.feature2, '--title', 'Tweak feature file'],
+    dshPrompt: (repo) => `/codex-review --commit ${repo.feature2} --title "Tweak feature file"`,
+    fixture: reviewTargetFixture(),
+    gitWorkspace: reviewTargetGitWorkspace(),
+  }
+}
+
+function reviewCustomScenario(model) {
+  return {
+    name: 'review-custom',
+    model,
+    review: true,
+    officialReviewArgs: ['focus on tests and edge cases'],
+    dshPrompt: '/codex-review focus on tests and edge cases',
+    fixture: reviewTargetFixture(),
+    gitWorkspace: reviewTargetGitWorkspace(),
+  }
+}
+
+function reviewModelScenario(parentModel, reviewModel, { effort, omitDshEffort = false } = {}) {
+  return {
+    name: `review-model-${reviewModel}`,
+    model: parentModel,
+    review: true,
+    ...(effort === undefined ? {} : { effort }),
+    ...(omitDshEffort ? { omitDshEffort: true } : {}),
+    reviewModel,
+    officialReviewArgs: ['--uncommitted'],
+    dshPrompt: '/codex-review --uncommitted',
+    fixture: reviewTargetFixture(),
+    gitWorkspace: {
+      initial: { 'review.txt': 'original line\n' },
+      dirty: { 'review.txt': 'changed line\n', 'untracked.txt': 'new file\n' },
+    },
+  }
+}
+
 function compactionAutoScenario() {
   const firstReply = 'FIRST-REPLY ' + 'lorem ipsum dolor sit amet '.repeat(900)
   const bigUsage = {
@@ -2202,6 +2342,9 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     modelConfig,
     officialConfigArgs,
     review,
+    reviewModel,
+    officialReviewArgs,
+    omitDshEffort = false,
     manualCompaction,
     dshPrompt,
     dshFollowups,
@@ -2237,7 +2380,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const resolvedCodexHomeFiles = resolveTextPlaceholders(codexHomeFiles, pathContext)
     await prepareWorkspace(workspace, { files, workspaceTextFiles: resolvedWorkspaceTextFiles, directories, modes, symlinks, gitInit, home })
     await prepareTextFiles(codexHome, resolvedCodexHomeFiles)
-    await prepareGitWorkspace(workspace, gitWorkspace, home)
+    const repoRefs = await prepareGitWorkspace(workspace, gitWorkspace, home)
+    const resolveReviewValue = (value) => (typeof value === 'function' ? value(repoRefs ?? {}) : value)
 
     // 1. Official Codex CLI against the mock gateway. This also installs the
     // official system skills and installation_id into the shared CODEX_HOME.
@@ -2253,6 +2397,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       '-c', 'model_providers.mock.wire_api="responses"',
       ...(effort !== undefined ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       ...(Array.isArray(officialConfigArgs) ? officialConfigArgs : []),
+      ...(reviewModel !== undefined ? ['-c', `review_model=${JSON.stringify(reviewModel)}`] : []),
     ]
     if (manualCompaction) {
       await runOfficialManualCompaction({
@@ -2268,8 +2413,9 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       })
       activeChild = undefined
     } else if (review) {
+      const reviewArgs = resolveReviewValue(officialReviewArgs ?? ['--uncommitted'])
       const officialArgs = [
-        'exec', 'review', '--uncommitted', '--skip-git-repo-check', '-m', model,
+        'exec', 'review', ...reviewArgs, '--skip-git-repo-check', '-m', model,
         ...providerConfig,
       ]
       await runCommand(officialBin, officialArgs, {
@@ -2347,12 +2493,15 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     await verifyProfileResolution({ profileDir: profile, root })
     gateway = await startMockGateway({ fixture, includeRaw: rawDump !== undefined || strictKeyOrder === true })
     activeResources.gateway = gateway
+    const resolvedEffort = effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium')
+    const dshEffort = omitDshEffort ? undefined : resolvedEffort
     await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({
       gatewayUrl: gateway.url,
       model,
-      effort: effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium'),
+      effort: dshEffort,
       compactionConfig,
       modelConfig,
+      reviewModel,
       bypassHookTrust,
       hookStates,
     }))
@@ -2361,7 +2510,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     dshEnv.CODEX_SDK_CWD = runCwd
     dshEnv.CODEX_SDK_PROVIDER = 'codex-replica'
     dshEnv.CODEX_SDK_MODEL = model
-    dshEnv.CODEX_SDK_EFFORT = effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium')
+    dshEnv.CODEX_SDK_EFFORT = dshEffort ?? ''
     dshEnv.CODEX_SDK_TIMEOUT_MS = '120000'
     dshEnv.CODEX_SDK_SETTLE_MS = '0'
     const resolvedDshFollowups = dshFollowups ?? (followup !== undefined ? [followup] : [])
@@ -2385,7 +2534,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       await writeFile(blocksFile, JSON.stringify(contentBlocks))
       dshEnv.CODEX_SDK_CONTENT_BLOCKS_FILE = blocksFile
     }
-    const dshInput = dshPrompt ?? prompt
+    const dshInput = resolveReviewValue(dshPrompt) ?? prompt
     if (coldResume) {
       const sessionId = `codex-${randomUUID()}`
       const firstEnv = { ...dshEnv, CODEX_SDK_SESSION_ID: sessionId }
@@ -2653,7 +2802,17 @@ function hooksScenarios() {
 const scenarios = args.scenario === 'tools'
   ? [classicToolScenario(), rliteToolScenario()]
   : args.scenario === 'review'
-    ? (args.model ? [reviewScenario(args.model)] : [reviewScenario('gpt-5.5'), reviewScenario('gpt-6.3-astra')])
+    ? (args.model ? [reviewScenario(args.model)] : [
+      reviewScenario('gpt-5.5'),
+      reviewScenario('gpt-6.3-astra'),
+      reviewBaseScenario('gpt-5.5'),
+      reviewBaseMissingScenario('gpt-5.5'),
+      reviewCommitScenario('gpt-5.5'),
+      reviewCommitTitleScenario('gpt-5.5'),
+      reviewCustomScenario('gpt-5.5'),
+      reviewModelScenario('gpt-5.5', 'gpt-6.3-astra', { omitDshEffort: true }),
+      reviewModelScenario('gpt-6.3-astra', 'gpt-5.5', { effort: 'max' }),
+    ])
   : args.scenario === 'compaction-auto'
     ? [compactionAutoScenario()]
   : args.scenario === 'compaction-manual'

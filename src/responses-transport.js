@@ -18,6 +18,7 @@ import { filterCodexMessages, reorderTools } from './provider.js'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsCatalog, PACKAGE_GUIDANCE } from './skills-discovery.js'
 import { reviewRubricText } from './modes.js'
+import { adjustReviewEffort, resolveReviewModel } from './review.js'
 import { getCompactionCarryover } from './compaction-state.js'
 import { findSubagentPathByName, lookupSubagentPath } from './subagent-paths.js'
 import { presetConfigOverrides } from './preset-config.js'
@@ -1011,10 +1012,19 @@ function buildAuxiliaryResponsesRequest(options) {
 
 export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined) {
   if (isAuxiliaryRequestPurpose(options.purpose)) return buildAuxiliaryResponsesRequest(options)
-  const modelProfile = config.__modelProfile ?? profileFor(options.model)
+  const isRealUserMessage = (message) => message?.role === 'user'
+    && (message?.source?.kind === undefined || message?.source?.kind === 'user' || message?.source?.kind === 'codex-review')
+  const lastUserMessage = [...(options.messages ?? [])].reverse()
+    .find(isRealUserMessage)
+  const isReview = lastUserMessage?.source?.kind === 'codex-review'
+  const reviewModel = isReview ? resolveReviewModel(config) : undefined
+  const effectiveModel = reviewModel ?? options.model
+  const modelProfile = config.__modelProfile !== undefined && reviewModel === undefined
+    ? config.__modelProfile
+    : profileFor(effectiveModel)
   const useResponsesLite = config.responsesLite === true
     || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
-  const rlite = useResponsesLite ? loadGpt6Assets(options.model) : undefined
+  const rlite = useResponsesLite ? loadGpt6Assets(effectiveModel) : undefined
   // Codex normalizes original-detail images away for Responses Lite models.
   const imageDetail = rlite === undefined ? 'original' : undefined
   const dshSkills = config.includeDshSkills === false ? [] : dshSkillsFromMessages(options.messages)
@@ -1023,11 +1033,6 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const input = []
   const leadingSystem = []
   let sawRealUserItem = false
-  const isRealUserMessage = (message) => message?.role === 'user'
-    && (message?.source?.kind === undefined || message?.source?.kind === 'user' || message?.source?.kind === 'codex-review')
-  const lastUserMessage = [...(options.messages ?? [])].reverse()
-    .find(isRealUserMessage)
-  const isReview = lastUserMessage?.source?.kind === 'codex-review'
   // DSH subagent sessions carry origin "subagent" (or a delegation depth);
   // presence of parentSession alone is not a classification signal (side/rewind
   // and historical user forks may also carry it).
@@ -1040,7 +1045,17 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const forkSnapshot = isSubagent && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2'
     ? lookupChildFork(options.sessionId)
     : undefined
-  const effort = options.reasoningEffort ?? modelProfile?.defaultReasoningLevel ?? 'medium'
+  const defaultEffort = modelProfile?.defaultReasoningLevel ?? 'medium'
+  const requestedEffort = config.__reasoningEffortDefaulted === true ? undefined : options.reasoningEffort
+  const adjustedEffort = reviewModel === undefined
+    ? options.reasoningEffort
+    : adjustReviewEffort({
+      parentModel: options.model,
+      reviewModel,
+      effort: requestedEffort,
+      defaulted: config.__reasoningEffortDefaulted === true,
+    })
+  const effort = adjustedEffort ?? defaultEffort
   let index = 0
   while (index < (options.messages?.length ?? 0) && options.messages[index].role === 'system') {
     leadingSystem.push(textOfContent(options.messages[index].content))
@@ -1862,7 +1877,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
 
   const requestFields = {
-    model: options.model,
+    model: effectiveModel,
     stream: true,
     input,
     tool_choice: 'auto',
@@ -2248,7 +2263,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         strategy: compaction.strategy,
       }
     } else {
-      metadata.model = options.model
+      metadata.model = effectiveModel
       metadata.reasoning_effort = effort
     }
     const metadataSessionId = isSubagent ? parentThreadId : sessionId
@@ -2580,12 +2595,21 @@ export async function* streamResponses(ctx, options, config = {}) {
       // Fall back to the child's own policy if the parent is unavailable.
     }
   }
+  let reasoningEffortDefaulted = false
+  try {
+    if (typeof session?.requestHeader === 'function') {
+      reasoningEffortDefaulted = session.requestHeader()?.adapterDefaults?.reasoningEffort === true
+    }
+  } catch {
+    // Session header lookup is best-effort; treat the effort as explicit.
+  }
   const body = buildResponsesRequest(
     filteredOptions,
     {
       ...config,
       ...(cwd === undefined ? {} : { __cwd: cwd }),
       ...(sessionHeader === undefined ? {} : { __sessionHeader: sessionHeader }),
+      ...(reasoningEffortDefaulted ? { __reasoningEffortDefaulted: true } : {}),
       __permissionText: permissionTextFor(promptPolicy),
       __policy: policy,
     },
@@ -2631,7 +2655,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
   const responsesLite = !auxiliary
     && (config.responsesLite === true
-      || (config.responsesLite !== false && requiresResponsesLite(options.model)))
+      || (config.responsesLite !== false && requiresResponsesLite(body.model)))
   if (subscription) {
     let proxy
     try {
