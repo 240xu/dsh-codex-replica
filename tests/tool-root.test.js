@@ -60,3 +60,10 @@ test('filtered tool root keeps own registrations, removals, and include disposal
   disposeInclude()
   assert.equal(root.get('mcp__s__t', {}), undefined)
 })
+
+
+test('filtered tool root preserves duplicate candidates for DSH conflict resolution', () => {
+  const root = createFilteredToolRoot({})
+  root.include({ get: () => { throw new Error('conflict') }, getAll: () => [tool('mcp__s__t'), tool('mcp__s__t')] })
+  assert.equal(root.getAll({}).length, 2)
+})

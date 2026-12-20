@@ -3,7 +3,7 @@
 // contains pathless (package) skills; the Classic/RLite transport enforces
 // that visibility, while core host services own execution and approvals.
 
-import { readFile } from 'node:fs/promises'
+import { open, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 
 const PAGE_SKILLS = 20
@@ -164,23 +164,27 @@ export function registerSkillsTools(ctx) {
       const root = skillDirectory(skill, lookup)
       const requested = args?.resource
       let resourceName
+      let relative
       let contents
-      if (requested === undefined || requested.length === 0 || requested === 'SKILL.md') {
+      if (requested === undefined || requested.length === 0) {
         resourceName = 'SKILL.md'
+        relative = 'SKILL.md'
+      } else if (requested.startsWith('skill://')) {
+        const rest = requested.slice('skill://'.length)
+        const slash = rest.indexOf('/')
+        if (slash === -1) {
+          relative = rest === packageName ? 'SKILL.md' : rest
+        } else {
+          relative = rest.slice(slash + 1)
+        }
+        resourceName = relative
+      } else {
+        relative = requested
+        resourceName = relative
+      }
+      if (resourceName === 'SKILL.md') {
         contents = String(skill.content ?? '')
       } else {
-        resourceName = requested
-        let relative = requested
-        if (relative.startsWith('skill://')) {
-          const rest = relative.slice('skill://'.length)
-          const slash = rest.indexOf('/')
-          if (slash === -1) {
-            relative = rest === packageName ? 'SKILL.md' : rest
-          } else {
-            relative = rest.slice(slash + 1)
-          }
-          resourceName = relative
-        }
         if (root === undefined) throw new Error(`skill "${packageName}" has no local resource root`)
         if (relative.length === 0 || isAbsolute(relative) || relative.split(/[\\/]+/).some((segment) => segment === '..')) {
           throw new Error(`skill resource "${requested}" is outside the skill directory`)
@@ -190,14 +194,41 @@ export function registerSkillsTools(ctx) {
         if (candidate !== absoluteRoot && !candidate.startsWith(`${absoluteRoot}${sep}`)) {
           throw new Error(`skill resource "${requested}" is outside the skill directory`)
         }
-        let bytes
+        let realRoot
+        let realCandidate
         try {
-          bytes = await readFile(candidate)
+          realRoot = await realpath(absoluteRoot)
+          realCandidate = await realpath(candidate)
         } catch {
           throw new Error(`skill resource "${requested}" is not available`)
         }
-        if (bytes.length > MAX_RESOURCE_BYTES) throw new Error(`skill resource "${requested}" exceeds the size limit`)
-        contents = bytes.toString('utf8')
+        if (realCandidate !== realRoot && !realCandidate.startsWith(`${realRoot}${sep}`)) {
+          throw new Error(`skill resource "${requested}" is outside the skill directory`)
+        }
+        let info
+        try {
+          info = await stat(realCandidate)
+        } catch {
+          throw new Error(`skill resource "${requested}" is not available`)
+        }
+        if (!info.isFile()) throw new Error(`skill resource "${requested}" is not a regular file`)
+        if (info.size > MAX_RESOURCE_BYTES) throw new Error(`skill resource "${requested}" exceeds the size limit`)
+        const handle = await open(realCandidate, 'r')
+        try {
+          const opened = await handle.stat()
+          if (!opened.isFile()) throw new Error(`skill resource "${requested}" is not a regular file`)
+          if (opened.size > MAX_RESOURCE_BYTES) throw new Error(`skill resource "${requested}" exceeds the size limit`)
+          const buffer = Buffer.alloc(Math.min(opened.size, MAX_RESOURCE_BYTES))
+          let offset = 0
+          while (offset < buffer.length) {
+            const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+            if (bytesRead <= 0) break
+            offset += bytesRead
+          }
+          contents = buffer.subarray(0, offset).toString('utf8')
+        } finally {
+          await handle.close()
+        }
       }
       if (offset > contents.length) throw new Error('skills.read cursor is invalid')
       const end = Math.min(contents.length, offset + PAGE_CONTENT_CHARS)

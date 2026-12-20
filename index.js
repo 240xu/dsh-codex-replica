@@ -7,6 +7,7 @@ import { registerModeCommands, resolveMode } from './src/modes.js'
 import { registerHooks } from './src/hooks.js'
 import { installFilteredToolRoot } from './src/tool-root.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
+import { setPresetTransportConfig } from './src/preset-config.js'
 
 export const name = 'dsh-codex-replica'
 export const inject = ['tools', 'workingDirectory']
@@ -29,6 +30,11 @@ export function apply(ctx, config = {}) {
   // Host-level carrier row for the bundle's client settings page; it shares
   // the package manifest (and therefore dsh.client) without registering tools.
   if (config?.uiOnly === true) return
+  setPresetTransportConfig({
+    mcpTools: config.mcpTools,
+    extraTools: config.extraTools,
+    includeDshSkills: config.includeDshSkills,
+  })
   const state = {
     startInjected: new Set(),
     modes: new Map(),

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { applyCodexTransportDefaults, buildResponsesRequest, streamResponses } from '../src/responses-transport.js'
+import { applyCodexTransportDefaults, buildResponsesRequest, createCodexResponsesAdapter, streamResponses } from '../src/responses-transport.js'
 
 function sseResponse(events, status = 200) {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
@@ -56,7 +56,7 @@ test('classic direct MCP tools serialize as namespace declarations and history r
     deferTools: false,
     toolSearch: false,
     toolSearchOutput: false,
-    toolsContext: false,
+    toolsContext: true,
   }
   const body = buildResponsesRequest({
     model: 'm',
@@ -85,6 +85,12 @@ test('classic direct MCP tools serialize as namespace declarations and history r
   assert.equal(call.name, 'get_file')
   const output = body.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_mcp')
   assert.ok(output)
+  const toolsText = body.input
+    .filter((item) => item.role === 'developer' && Array.isArray(item.content))
+    .flatMap((item) => item.content)
+    .find((part) => part.text.startsWith('<tools>'))?.text
+  assert.ok(toolsText)
+  assert.equal(toolsText.includes('- mcp__open-design:'), false)
 })
 
 test('RLite MCP tools stay out of additional_tools, appear in deferred namespace context, and replay with namespace', () => {
@@ -206,4 +212,75 @@ test('classic tools include opted-in plugin tools and MCP resource tools, while 
   }, config)
   assert.ok(body.tools.some((tool) => tool.name === 'list_mcp_resources'))
   assert.ok(body.tools.some((tool) => tool.name === 'plugin_tool'))
+})
+
+
+test('incoming dotted namespace function calls preserve skills and MCP prefixes', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call_skills', name: 'skills.read', arguments: '' } },
+    { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', call_id: 'call_skills', name: 'skills.read', arguments: '{"package":"runtime"}' } },
+    { type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', call_id: 'call_mcp_dot', name: 'mcp__mock.echo', arguments: '' } },
+    { type: 'response.output_item.done', output_index: 1, item: { type: 'function_call', call_id: 'call_mcp_dot', name: 'mcp__mock.echo', arguments: '{"text":"x"}' } },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm', system: 'BASE', messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+      tools: [{ name: 'skills__read', description: 'read', parameters: { type: 'object', properties: {} } }, { name: 'mcp__mock__echo', description: 'echo', parameters: { type: 'object', properties: {} } }],
+    }, { ...applyCodexTransportDefaults({}), skillsInstructions: false })) chunks.push(chunk)
+    const ends = chunks.filter((chunk) => chunk.type === 'block-end').map((chunk) => chunk.block.name)
+    assert.deepEqual(ends, ['skills__read', 'mcp__mock__echo'])
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('preset transport switches are read by the provider adapter at stream time', async () => {
+  const { resetPresetTransportConfig, setPresetTransportConfig } = await import('../src/preset-config.js')
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const captured = []
+  globalThis.fetch = async (_url, init) => {
+    captured.push(JSON.parse(init.body))
+    return sseResponse([
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ])
+  }
+  try {
+    resetPresetTransportConfig()
+    const adapter = createCodexResponsesAdapter({ get() { return undefined } }, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      baseURL: 'http://mock.invalid/v1',
+      skillsInstructions: false,
+      toolsContext: false,
+    })
+    setPresetTransportConfig({ mcpTools: 'direct', extraTools: ['plugin_tool'], includeDshSkills: false })
+    for await (const _chunk of adapter.stream({
+      model: 'm',
+      system: 'BASE',
+      sessionId: 'sess-preset-config',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      tools: [
+        { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+        { name: 'plugin_tool', description: 'plugin', parameters: { type: 'object', properties: {} } },
+        { name: 'mcp__mock__echo', description: 'echo', parameters: { type: 'object', properties: {} } },
+      ],
+    })) { /* drain */ }
+    const body = captured.at(-1)
+    assert.ok(body.tools.some((tool) => tool.type === 'namespace' && tool.name === 'mcp__mock'))
+    assert.ok(body.tools.some((tool) => tool.name === 'plugin_tool'))
+  } finally {
+    resetPresetTransportConfig()
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
 })

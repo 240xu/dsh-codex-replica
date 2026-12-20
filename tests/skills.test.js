@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildResponsesRequest, buildSkillsInstructions } from '../src/responses-transport.js'
@@ -161,7 +161,7 @@ function sessionWith(events = []) {
     id: 'skills-session',
     header: { id: 'skills-session' },
     snapshotEvents() { return events },
-    surface: { nodes: new Set(events.map((event) => event.seq)) },
+    surface: { nodes: events.map((event) => event.seq) },
   }
 }
 
@@ -380,6 +380,25 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
     const runtimeRead = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'runtime' }, { agent, signal: undefined }))
     assert.equal(runtimeRead.contents, 'RUNTIME BODY')
     assert.equal(runtimeRead.skill_root, undefined)
+    const runtimeByUri = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'runtime', resource: 'skill://runtime/SKILL.md' }, { agent, signal: undefined }))
+    assert.equal(runtimeByUri.resource, 'SKILL.md')
+    assert.equal(runtimeByUri.contents, 'RUNTIME BODY')
+    assert.equal(runtimeByUri.skill_root, undefined)
+    const runtimeBareUri = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'runtime', resource: 'skill://runtime' }, { agent, signal: undefined }))
+    assert.equal(runtimeBareUri.contents, 'RUNTIME BODY')
+
+    const outsideSecret = join(dir, 'outside-secret.txt')
+    await writeFile(outsideSecret, 'TOP-SECRET', 'utf8')
+    await symlink(outsideSecret, join(demoDir, 'escape.txt'))
+    await assert.rejects(
+      () => harness.tools.get('skills__read').execute({ package: 'demo', resource: 'escape.txt' }, { agent, signal: undefined }),
+      /outside the skill directory/,
+    )
+    await writeFile(join(demoDir, 'huge.txt'), 'x'.repeat(1024 * 1024 + 1), 'utf8')
+    await assert.rejects(
+      () => harness.tools.get('skills__read').execute({ package: 'demo', resource: 'huge.txt' }, { agent, signal: undefined }),
+      /exceeds the size limit/,
+    )
 
     const firstPage = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'big' }, { agent, signal: undefined }))
     assert.ok(firstPage.next_cursor, 'long skill body must page')
@@ -410,4 +429,24 @@ test('filterCodexMessages keeps codex-skills only for the Responses transport', 
   ]
   assert.equal(filterCodexMessages(messages).length, 1)
   assert.equal(filterCodexMessages(messages, { keepCodexSkills: true }).length, 2)
+})
+
+
+test('codex-skills catalog messages do not advance the Codex user turn id', () => {
+  const state = { sessions: new Map() }
+  const user = { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hello' }] }
+  const catalog = { role: 'user', source: { kind: 'codex-skills', entries: [{ name: 'demo', description: 'Demo' }] }, id: 'skills-1', content: [{ type: 'text', text: '<codex_skills_catalog>demo</codex_skills_catalog>' }] }
+  const base = {
+    model: 'm',
+    system: 'BASE PROMPT',
+    sessionId: 'sess-skill-metadata',
+    tools: [],
+  }
+  const config = { skillsInstructions: false, toolsContext: false, __state: state }
+  const first = buildResponsesRequest({ ...base, messages: [user] }, config)
+  const second = buildResponsesRequest({ ...base, messages: [user, catalog] }, config)
+  const meta1 = JSON.parse(first.client_metadata['x-codex-turn-metadata'])
+  const meta2 = JSON.parse(second.client_metadata['x-codex-turn-metadata'])
+  assert.equal(meta2.turn_id, meta1.turn_id)
+  assert.equal(meta2.root_turn_id, meta1.root_turn_id)
 })

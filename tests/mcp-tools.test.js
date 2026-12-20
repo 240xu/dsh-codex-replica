@@ -70,7 +70,13 @@ test('searchDeferredTools includes MCP tools with Codex-style search text', asyn
     { name: 'spawn_agent', description: 'spawn an agent', parameters: { type: 'object', properties: {} } },
   ]
   assert.deepEqual(searchDeferredTools(tools, 'design file', 8), ['mcp__open-design__get_file'])
+  assert.deepEqual(searchDeferredTools(tools, 'get file', 8), ['mcp__open-design__get_file'])
   assert.deepEqual(searchDeferredTools(tools, 'screenshot', 8), ['mcp__chrome-devtools__take_screenshot'])
   assert.deepEqual(searchDeferredTools(tools, 'load_tools', 8), [])
   assert.deepEqual(searchDeferredTools(tools, 'spawn_agent', 8), ['spawn_agent'])
+  const schemaOnly = [
+    { name: 'mcp__srv__find', description: 'Find things', parameters: { type: 'object', properties: { item_id: { type: 'string', description: 'Widget identifier' } } } },
+  ]
+  assert.deepEqual(searchDeferredTools(schemaOnly, 'widget identifier', 8), ['mcp__srv__find'])
+  assert.deepEqual(searchDeferredTools(schemaOnly, 'item id', 8), ['mcp__srv__find'])
 })

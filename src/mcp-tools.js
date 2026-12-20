@@ -37,11 +37,19 @@ export function mcpNamespaceDescription(namespace) {
   return `Tools in the ${namespace} namespace.`
 }
 
+function pushSearchPart(parts, part) {
+  if (typeof part !== 'string') return
+  const trimmed = part.trim()
+  if (trimmed.length > 0) parts.push(trimmed)
+}
+
 function schemaSearchParts(schema, parts) {
   if (schema === null || typeof schema !== 'object') return
+  if (schema.description !== undefined) pushSearchPart(parts, String(schema.description))
   if (schema.properties !== null && typeof schema.properties === 'object') {
     for (const [name, child] of Object.entries(schema.properties)) {
-      parts.push(name)
+      pushSearchPart(parts, name)
+      pushSearchPart(parts, name.replaceAll('_', ' '))
       schemaSearchParts(child, parts)
     }
   }
@@ -50,15 +58,23 @@ function schemaSearchParts(schema, parts) {
   } else if (schema.items !== undefined) {
     schemaSearchParts(schema.items, parts)
   }
+  for (const key of ['anyOf', 'any_of', 'allOf', 'all_of', 'oneOf']) {
+    if (Array.isArray(schema[key])) {
+      for (const variant of schema[key]) schemaSearchParts(variant, parts)
+    }
+  }
 }
 
 export function mcpToolSearchText(tool, knownServers = []) {
   const parsed = parseMcpToolName(tool?.name, knownServers)
   if (parsed === undefined) return ''
-  const parts = [String(tool.name), parsed.member, parsed.server]
-  if (typeof tool.description === 'string' && tool.description.trim().length > 0) {
-    parts.push(tool.description.trim())
-  }
+  const parts = []
+  pushSearchPart(parts, String(tool.name))
+  pushSearchPart(parts, String(tool.name).replaceAll('_', ' '))
+  pushSearchPart(parts, parsed.member)
+  pushSearchPart(parts, parsed.member.replaceAll('_', ' '))
+  pushSearchPart(parts, parsed.server)
+  if (typeof tool.description === 'string') pushSearchPart(parts, tool.description)
   schemaSearchParts(tool.parameters, parts)
   return parts.join(' ')
 }

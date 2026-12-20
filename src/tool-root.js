@@ -86,19 +86,13 @@ export function createFilteredToolRoot(options = {}) {
     },
     getAll(scope) {
       const result = []
-      const seen = new Set()
       for (const tool of own.values()) {
-        if (!admits(tool?.name) || seen.has(tool.name)) continue
-        seen.add(tool.name)
-        result.push(tool)
+        if (admits(tool?.name)) result.push(tool)
       }
       const registered = included?.getAll?.(scope)
       if (Array.isArray(registered)) {
         for (const tool of registered) {
-          const name = tool?.name
-          if (!admits(name) || seen.has(name)) continue
-          seen.add(name)
-          result.push(tool)
+          if (admits(tool?.name)) result.push(tool)
         }
       }
       return result

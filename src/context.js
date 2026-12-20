@@ -532,7 +532,10 @@ function codexSkillCatalogHistory(agent) {
   try {
     const session = agent?.session
     const events = session?.snapshotEvents?.() ?? []
-    const visibleNodes = session?.surface?.nodes
+    const rawVisible = session?.surface?.nodes
+    const visibleNodes = rawVisible === undefined || rawVisible === null
+      ? undefined
+      : (typeof rawVisible.has === 'function' ? rawVisible : new Set(rawVisible))
     let published = false
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const event = events[index]

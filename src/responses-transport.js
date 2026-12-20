@@ -19,6 +19,7 @@ import { permissionTextFor, resolvePolicy } from './policy.js'
 import { reviewRubricText } from './modes.js'
 import { getCompactionCarryover } from './compaction-state.js'
 import { findSubagentPathByName, lookupSubagentPath } from './subagent-paths.js'
+import { presetConfigOverrides } from './preset-config.js'
 import { loadGpt6Assets, profileFor, requiresResponsesLite } from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import {
@@ -966,14 +967,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           // Codex's review sub-agent disables collab/multi-agent tools and
           // omits the goals namespace, leaving message_user plus MCP tools.
           const base = new Map([['message_user', 'Ask the user questions.']])
-          const lines = mergeNamespaceEntries(base, options.tools, config)
+          const lines = mergeNamespaceEntries(base, options.tools, config, mcpToolsDeferred(config))
           toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
         } else if (isSubagent) {
           const base = new Map([
             ['goals', 'Tools in the goals namespace.'],
             ['message_user', 'Ask the user questions.'],
           ])
-          const lines = mergeNamespaceEntries(base, options.tools, config)
+          const lines = mergeNamespaceEntries(base, options.tools, config, mcpToolsDeferred(config))
           toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
         } else {
           const base = new Map([
@@ -981,7 +982,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             ['message_user', 'Ask the user questions.'],
             ['multi_agent_v1', 'Tools for spawning and managing sub-agents.'],
           ])
-          const lines = mergeNamespaceEntries(base, options.tools, config)
+          const lines = mergeNamespaceEntries(base, options.tools, config, mcpToolsDeferred(config))
           toolsText = `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
         }
         if (toolsText !== undefined) {
@@ -1593,7 +1594,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       && message?.source?.kind !== 'codex-hook-prompt'
       // Codex injects multi-agent traffic without starting a new user turn.
       && message?.source?.kind !== 'agent-message'
-      && message?.source?.kind !== 'subagent-settled')
+      && message?.source?.kind !== 'subagent-settled'
+      && message?.source?.kind !== 'codex-skills')
     const userKey = lastUserMessage === undefined
       ? undefined
       : `${lastUserMessage.id ?? ''}:${textOfContent(lastUserMessage.content)}`
@@ -2172,22 +2174,28 @@ export async function* streamResponses(ctx, options, config = {}) {
     sessionState.contextWindowId = uuidFrom(`${String(options.sessionId)}:${sessionState.windowNumber}`)
     delete sessionState.compactionMetadata
   }
+  const FLAT_NAMESPACE_PREFIXES = new Set(['functions', 'clock', 'collaboration', 'multi_agent_v1', 'goals', 'message_user'])
   const normalizeToolName = (item, fallback) => {
     let name = String(item?.name ?? fallback ?? '')
-    for (const prefix of ['functions.', 'clock.', 'collaboration.', 'skills.']) {
-      if (name.startsWith(prefix)) {
-        name = name.slice(prefix.length)
-        break
-      }
-    }
-    const namespace = typeof item?.namespace === 'string' && item.namespace.length > 0
+    const explicitNamespace = typeof item?.namespace === 'string' && item.namespace.length > 0
       ? item.namespace
-      : (CODEX_NAMESPACES.get(name)?.name)
-    if (namespace !== undefined && name.startsWith(`${namespace}.`)) name = name.slice(namespace.length + 1)
-    if (typeof namespace === 'string' && namespace.startsWith('mcp__')) {
-      if (!name.startsWith(`${namespace}__`)) name = `${namespace}__${name}`
-    } else if (namespace === 'skills') {
-      if (!name.startsWith('skills__')) name = `skills__${name}`
+      : undefined
+    if (explicitNamespace === undefined) {
+      const dotted = /^([A-Za-z0-9_-]+)\.(.+)$/.exec(name)
+      if (dotted !== null) {
+        const [, prefix, member] = dotted
+        if (FLAT_NAMESPACE_PREFIXES.has(prefix)) name = member
+        else if (prefix === 'skills') name = `skills__${member}`
+        else if (prefix.startsWith('mcp__')) name = `${prefix}__${member}`
+      }
+    } else {
+      const namespace = explicitNamespace ?? CODEX_NAMESPACES.get(name)?.name
+      if (name.startsWith(`${namespace}.`)) name = name.slice(namespace.length + 1)
+      if (namespace.startsWith('mcp__')) {
+        if (!name.startsWith(`${namespace}__`)) name = `${namespace}__${name}`
+      } else if (namespace === 'skills') {
+        if (!name.startsWith('skills__')) name = `skills__${name}`
+      }
     }
     return name
   }
@@ -2612,7 +2620,10 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
   if (upstream === provider) throw new Error('codex-replica: upstreamProvider must differ from provider')
 
   const state = { sessions: new Map() }
-  config = { ...applyCodexTransportDefaults(config), __state: state }
+  const baseConfig = applyCodexTransportDefaults(config)
+  config = { ...baseConfig, __state: state }
+  const effectiveConfig = () => ({ ...baseConfig, ...presetConfigOverrides({}), __state: state })
+  config = effectiveConfig()
   if (typeof ctx?.on === 'function') {
     ctx.on('agent/created', ({ agent, source }) => {
       const id = agent?.session?.id ?? agent?.id
@@ -2723,7 +2734,7 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       }
     },
     async *stream(options) {
-      yield* streamResponses(ctx, options, config)
+      yield* streamResponses(ctx, options, effectiveConfig())
     },
   }
 }

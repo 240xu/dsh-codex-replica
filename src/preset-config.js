@@ -1,0 +1,33 @@
+// Bridge between the codex preset plugin row and the separate provider/bridge
+// row. The preset owns model-facing integration switches (`mcpTools`,
+// `extraTools`, `includeDshSkills`); the bridge adapter reads them at request
+// time so both the filtered tool root and the Responses transport use one
+// source of truth.
+
+let presetTransportConfig = {}
+
+export function setPresetTransportConfig(config = {}) {
+  const next = {}
+  if (config.mcpTools !== undefined) next.mcpTools = config.mcpTools
+  if (config.extraTools !== undefined) next.extraTools = Array.isArray(config.extraTools) ? [...config.extraTools] : []
+  if (config.includeDshSkills !== undefined) next.includeDshSkills = config.includeDshSkills !== false
+  presetTransportConfig = next
+  return next
+}
+
+export function getPresetTransportConfig() {
+  return presetTransportConfig
+}
+
+export function resetPresetTransportConfig() {
+  presetTransportConfig = {}
+}
+
+export function presetConfigOverrides(config = {}) {
+  const preset = getPresetTransportConfig()
+  const overrides = {}
+  for (const key of ['mcpTools', 'extraTools', 'includeDshSkills']) {
+    if (preset[key] !== undefined) overrides[key] = preset[key]
+  }
+  return { ...config, ...overrides }
+}
