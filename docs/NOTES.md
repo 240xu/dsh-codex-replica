@@ -17,8 +17,13 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 321 tests passing at the time of this note.
+- `npm test` — 326 tests passing at the time of this note.
 - `npm run test:mock` — deterministic local mock-gateway E2E for both profiles plus DSH integration: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests), gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests), and `codex-mock-e2e-dsh.js` with a real stdio MCP server + project `.dsh/skills` fixture (classic deferred `tool_search` → MCP namespace call → `skills.read`, RLite nested MCP call + skills catalog/`skills.list`, 4 + 2 requests).
+- `npm run test:parity` — differential mock-gateway verification against the
+  official Codex 0.179.0 CLI (`scripts/codex-official-parity.js`): baseline
+  gpt-5.5 + gpt-6.3-astra requests and scripted classic/RLite tool chains
+  match after canonicalizing only nondeterministic IDs, timestamps, and runtime
+  Chunk ID/Wall time values.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -204,7 +209,9 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       pre-turn compaction turn reuse, `command_sessions` outside
       `clientMetadata`, and `reasoningTokens` usage.
     - Known residuals: eager MCP nested tools inside Code Mode are supported
-      (on-demand MCP loaders are not); Code Mode yielded cells are supported
+      (on-demand MCP loaders are not); Code Mode custom tool outputs carry the
+      official content-item array shape (header + output, all indexed by the
+      provider item id in replay); Code Mode yielded cells are supported
       (`yield_time_ms` / `yield_control()` return `Script running with cell
       ID ...`, and `wait` returns new output, completion, or termination),
       while `notify()` is folded into the exec result rather than a separate

@@ -69,10 +69,17 @@ export function resolveToolPolicy(ctx, exec, cwd) {
   return resolvePolicy(ctx, exec?.agent?.session, cwd)
 }
 
+function networkAccessFor(policy, mode) {
+  if (policy?.networkAccess === 'enabled' || policy?.networkAccess === 'disabled') {
+    return policy.networkAccess === 'enabled' ? 'enabled' : 'restricted'
+  }
+  return mode === 'danger-full-access' ? 'enabled' : 'restricted'
+}
+
 export function permissionTextFor(policy) {
   const mode = policy?.mode ?? 'danger-full-access'
   const approval = policy?.approval ?? 'never'
-  const network = policy?.networkAccess === 'disabled' ? 'disabled' : 'enabled'
+  const network = networkAccessFor(policy, mode)
   const sandbox = template(SANDBOX_TEMPLATES[mode] ?? SANDBOX_TEMPLATES['danger-full-access'])
     .replaceAll('{{ network_access }}', network)
     .trimEnd()
@@ -81,15 +88,74 @@ export function permissionTextFor(policy) {
   else if (mode === 'danger-full-access') approvalFile = 'approval_policy/never_full_access.md'
   else approvalFile = 'approval_policy/never.md'
   const approvalText = template(approvalFile).trimEnd()
-  return `${sandbox}\n${approvalText}`
+  let text = `${sandbox}\n${approvalText}`
+  if (mode === 'workspace-write') {
+    const roots = new Set()
+    if (typeof policy?.workspaceRoot === 'string' && policy.workspaceRoot.length > 0) roots.add(policy.workspaceRoot)
+    if (Array.isArray(policy?.additionalWritableRoots)) {
+      for (const root of policy.additionalWritableRoots) {
+        if (typeof root === 'string' && root.length > 0) roots.add(root)
+      }
+    }
+    roots.add('/tmp')
+    const temp = tmpdir()
+    if (typeof temp === 'string' && temp.length > 0) roots.add(temp)
+    const sorted = [...roots].sort()
+    const list = sorted.map((root) => `\`${root}\``).join(', ')
+    text += sorted.length === 1
+      ? `\n The writable root is ${list}.`
+      : `\n The writable roots are ${list}.`
+  }
+  return text
 }
 
-export function environmentPermissionParts(policy) {
+function escapeXml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+}
+
+const PROTECTED_METADATA_PATHS = ['.git', '.agents', '.codex', '.aws']
+
+/**
+ * Render the Codex filesystem permission profile for the effective DSH
+ * sandbox policy. The shape mirrors Codex's managed profile: read-only grants
+ * read access to :root; workspace-write grants the workspace and temporary
+ * directories while keeping project metadata read-only; full access disables
+ * the profile.
+ */
+export function environmentPermissionParts(policy, cwd) {
   const mode = policy?.mode ?? 'danger-full-access'
   if (mode === 'danger-full-access') {
     return '<permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile>'
   }
-  return '<permission_profile type="managed"><file_system type="restricted" /></permission_profile>'
+  const entries = ['<entry access="read"><special>:root</special></entry>']
+  if (mode === 'workspace-write') {
+    const workspaceRoot = typeof policy?.workspaceRoot === 'string' && policy.workspaceRoot.length > 0
+      ? policy.workspaceRoot
+      : (typeof cwd === 'string' && cwd.length > 0 ? cwd : undefined)
+    const writableRoots = []
+    if (workspaceRoot !== undefined) writableRoots.push(workspaceRoot)
+    if (Array.isArray(policy?.additionalWritableRoots)) {
+      for (const root of policy.additionalWritableRoots) {
+        if (typeof root === 'string' && root.length > 0 && !writableRoots.includes(root)) writableRoots.push(root)
+      }
+    }
+    for (const root of writableRoots) {
+      entries.push(`<entry access="write"><path>${escapeXml(root)}</path></entry>`)
+    }
+    entries.push('<entry access="write"><special>:slash_tmp</special></entry>')
+    entries.push('<entry access="write"><special>:tmpdir</special></entry>')
+    for (const root of writableRoots) {
+      for (const name of PROTECTED_METADATA_PATHS) {
+        entries.push(`<entry access="read"><path>${escapeXml(join(root, name))}</path></entry>`)
+      }
+    }
+  }
+  return `<permission_profile type="managed"><file_system type="restricted">${entries.join('')}</file_system></permission_profile>`
 }
 
 function isInside(root, target) {

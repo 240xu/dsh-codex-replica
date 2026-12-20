@@ -26,6 +26,14 @@ function fail(message) {
   throw new Error(message)
 }
 
+function outputText(value) {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    return value.map((part) => (typeof part === 'string' ? part : part?.text ?? '')).join('')
+  }
+  return String(value ?? '')
+}
+
 async function pathExists(path) {
   try {
     await stat(path)
@@ -269,7 +277,7 @@ async function run() {
         { output: [{ id: 'msg_alias_done', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'RLITE-ALIAS-OK', annotations: [] }] }] },
       ],
     }
-    gateway = await startMockGateway({ fixture })
+    gateway = await startMockGateway({ fixture, ...(process.env.CODEX_MOCK_CAPTURE ? { captureFile: process.env.CODEX_MOCK_CAPTURE } : {}) })
     await writeFile(join(profile, 'cordis.patch.yml'), `# Mock-gateway RLite SDK profile.
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
@@ -388,11 +396,11 @@ async function run() {
     const firstCall = second.input.find((item) => item.type === 'custom_tool_call' && item.name === 'exec' && item.call_id === 'call_rlite_1')
     const firstOutput = second.input.find((item) => item.type === 'custom_tool_call_output' && item.call_id === 'call_rlite_1')
     if (!firstCall || !firstOutput) fail('exec custom call/output history missing after nested exec_command')
-    if (!String(firstOutput.output).includes('RLITE-EXEC-OK')) fail('nested exec_command output missing')
+    if (!outputText(firstOutput.output).includes('RLITE-EXEC-OK')) fail('nested exec_command output missing')
 
     const fourth = requests[3]
     const secondOutput = fourth.input.find((item) => item.type === 'custom_tool_call_output' && item.call_id === 'call_rlite_2')
-    if (!secondOutput || !String(secondOutput.output).includes('RLITE-PATCH-APPLIED')) fail('nested apply_patch exec output missing')
+    if (!secondOutput || !outputText(secondOutput.output).includes('RLITE-PATCH-APPLIED')) fail('nested apply_patch exec output missing')
 
     const sixth = requests[5]
     const modelsCall = sixth.input.find((item) => item.type === 'function_call' && item.name === 'list_agent_models')

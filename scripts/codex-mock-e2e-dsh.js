@@ -28,6 +28,14 @@ function fail(message) {
   throw new Error(message)
 }
 
+function outputText(value) {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    return value.map((part) => (typeof part === 'string' ? part : part?.text ?? '')).join('')
+  }
+  return String(value ?? '')
+}
+
 async function pathExists(path) {
   try {
     await stat(path)
@@ -486,9 +494,10 @@ async function runRliteScenario() {
     const execCall = second.input.find((item) => item.type === 'custom_tool_call' && item.call_id === 'call_dsh_rlite')
     const execOutput = second.input.find((item) => item.type === 'custom_tool_call_output' && item.call_id === 'call_dsh_rlite')
     if (!execCall || !execOutput) fail('RLite exec custom call/output history missing')
-    if (!String(execOutput.output).includes('MCP_RESULT=') || !String(execOutput.output).includes('ECHO:MOCK-RLITE-MCP')) fail(`RLite nested MCP tool result missing: ${JSON.stringify(execOutput)}`)
-    if (!String(execOutput.output).includes('MOCK-SKILL-BODY')) fail(`RLite nested skill read missing: ${JSON.stringify(execOutput)}`)
-    if (!String(execOutput.output).includes('official-plugins')) fail(`RLite skills.list output missing host skill: ${JSON.stringify(execOutput)}`)
+    const execOutputText = outputText(execOutput.output)
+    if (!execOutputText.includes('MCP_RESULT=') || !execOutputText.includes('ECHO:MOCK-RLITE-MCP')) fail(`RLite nested MCP tool result missing: ${JSON.stringify(execOutput)}`)
+    if (!execOutputText.includes('MOCK-SKILL-BODY')) fail(`RLite nested skill read missing: ${JSON.stringify(execOutput)}`)
+    if (!execOutputText.includes('official-plugins')) fail(`RLite skills.list output missing host skill: ${JSON.stringify(execOutput)}`)
     process.stdout.write('codex-mock-e2e-dsh rlite: PASS (nested MCP tool, skills catalog/file read, 2 requests)\n')
   } finally {
     try {

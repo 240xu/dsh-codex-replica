@@ -37,8 +37,10 @@ test('environment context carries Codex cwd, shell, date and full-access filesys
 test('environment context reflects a confined sandbox policy', async () => {
   const { environmentContextParts } = await import('../src/context.js')
   const parts = environmentContextParts('/tmp/example', { mode: 'workspace-write' })
-  assert.match(parts.filesystem, /<permission_profile type="managed"><file_system type="restricted" \/>/)
   assert.match(parts.filesystem, /<workspace_roots><root>\/tmp\/example<\/root><\/workspace_roots>/)
+  assert.match(parts.filesystem, /<permission_profile type="managed"><file_system type="restricted"><entry access="read"><special>:root<\/special><\/entry><entry access="write"><path>\/tmp\/example<\/path><\/entry>/)
+  assert.match(parts.filesystem, /<entry access="write"><special>:slash_tmp<\/special><\/entry><entry access="write"><special>:tmpdir<\/special><\/entry>/)
+  assert.match(parts.filesystem, /<entry access="read"><path>\/tmp\/example\/\.git<\/path><\/entry>/)
 })
 
 test('registerContext reinjects Codex context when AGENTS.md changes', async () => {

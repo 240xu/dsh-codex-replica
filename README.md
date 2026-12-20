@@ -87,8 +87,9 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
 ## Verification
 
 ```bash
-npm test              # unit tests (321 passing)
+npm test              # unit tests (326 passing)
 npm run test:mock     # deterministic mock-gateway E2E (classic + RLite + DSH MCP/skills)
+npm run test:parity   # differential CLI parity vs official Codex 0.179.0 (requires official binary)
 ```
 
 The mock gateway (`scripts/mock-responses-gateway.js`) records requests and
@@ -101,3 +102,14 @@ exercises a real stdio MCP server (`tools/mock-mcp-server.js`) plus a project
 `.dsh/skills` fixture across classic `tool_search`/namespace calls and RLite
 nested Code Mode calls. All three scripts resolve the plugin from the current
 checkout, isolate `CODEX_HOME`, and run without external network access.
+
+`scripts/codex-official-parity.js` is a differential mock-gateway check: it
+runs the official Codex 0.179.0 CLI and the DSH Codex Replica against the same
+scripted Responses fixture in the same workspace/HOME/`CODEX_HOME`, then
+compares the captured request bodies field by field. Only nondeterministic IDs,
+timestamps, and timing fields (Chunk ID / Wall time) are canonicalized; all
+model-visible instructions, tools, context blocks, history, metadata, and
+outputs are compared verbatim. Set `CODEX_OFFICIAL_BIN` to an official binary,
+or provide the pinned `codex-0.179.0-linux-x64.tgz` tarball; baseline single-turn
+and scripted `exec_command`/`apply_patch`/`tool_search` + RLite Code Mode
+scenarios are covered.

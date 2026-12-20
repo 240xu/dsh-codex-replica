@@ -64,6 +64,7 @@
       ],
       "displayName": "GPT-6.3-Astra",
       "description": "Our most capable and intuitive model.",
+      "priority": 1,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -131,6 +132,7 @@
       ],
       "displayName": "GPT-6.2-Sol",
       "description": "Fast, go-to model for coding and everyday work.",
+      "priority": 2,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -198,6 +200,7 @@
       ],
       "displayName": "GPT-6.2-Astra",
       "description": "Previous generation model for complex coding and professional work.",
+      "priority": 3,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -265,6 +268,7 @@
       ],
       "displayName": "GPT-6-Astra",
       "description": "Previous generation model for complex coding and professional work.",
+      "priority": 6,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -332,6 +336,7 @@
       ],
       "displayName": "GPT-6.1-Sol",
       "description": "Previous generation model for coding and everyday work.",
+      "priority": 5,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -399,6 +404,7 @@
       ],
       "displayName": "GPT-6.1 Terra",
       "description": "Efficient model that excels at visual understanding and computer use.",
+      "priority": 4,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -466,6 +472,7 @@
       ],
       "displayName": "GPT-6-Sol",
       "description": "Legacy model for coding and everyday work.",
+      "priority": 7,
       "showInPicker": true,
       "defaultServiceTier": "priority",
       "serviceTiers": [
@@ -528,6 +535,7 @@
       ],
       "displayName": "GPT-6-Luna",
       "description": "Fast and affordable model for easier tasks.",
+      "priority": 8,
       "showInPicker": true,
       "defaultServiceTier": "priority",
       "serviceTiers": [
@@ -595,6 +603,7 @@
       ],
       "displayName": "GPT-5.6-Sol",
       "description": "Legacy model for coding and everyday work.",
+      "priority": 9,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -662,6 +671,7 @@
       ],
       "displayName": "GPT-5.6-Terra",
       "description": "Legacy balanced model for agentic coding.",
+      "priority": 10,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -724,6 +734,7 @@
       ],
       "displayName": "GPT-5.6-Luna",
       "description": "Legacy fast model for simpler tasks.",
+      "priority": 11,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -791,6 +802,7 @@
       ],
       "displayName": "Daybreak Blue",
       "description": "Latest frontier agentic coding model for broad defensive cybersecurity work.",
+      "priority": 12,
       "showInPicker": false,
       "defaultServiceTier": null,
       "serviceTiers": []
@@ -852,6 +864,7 @@
       ],
       "displayName": "Daybreak Red",
       "description": "Cyber-permissive variant of our latest frontier agentic coding model for advanced, authorized cybersecurity research.",
+      "priority": 13,
       "showInPicker": false,
       "defaultServiceTier": null,
       "serviceTiers": []
@@ -903,6 +916,7 @@
       ],
       "displayName": "GPT-5.5",
       "description": "Legacy coding model.",
+      "priority": 14,
       "showInPicker": true,
       "defaultServiceTier": null,
       "serviceTiers": [
@@ -965,6 +979,7 @@
       ],
       "displayName": "Codex Auto Review",
       "description": "Automatic approval review model for Codex.",
+      "priority": 43,
       "showInPicker": false,
       "defaultServiceTier": null,
       "serviceTiers": [

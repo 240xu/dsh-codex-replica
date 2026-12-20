@@ -442,8 +442,10 @@ provider.
    `resume_agent` cold-resumes a closed child through the bundle Plan A
    `ctx.agents.resume`/`sessionQuery` path (see item 1), and
    `list_agent_models` renders the official picker-visible model overrides
-   from `assets/model-profiles.json` (descriptions, default/supported reasoning
-   efforts, service tiers). The Responses transport reframes DSH's
+   from `assets/model-profiles.json` in official priority order (descriptions,
+   default/supported reasoning efforts); service tiers are omitted by default
+   to match the clean official CLI, and the preset plugin config
+   `exposeSpawnAgentServiceTier: true` opts into them. The Responses transport reframes DSH's
    `subagent-settled` notice as Codex's V1 completion-watcher fragment: a
    user-role `<subagent_notification>` with
    `{"agent_path": <sender>, "status": {"completed": "<payload>"}}` (matching
@@ -741,7 +743,19 @@ provider.
    `SANDBOX_UNAVAILABLE` when it is not, rather than running unconfined. The
    `sandbox_permissions` argument can request an escalation through DSH's
    approval seam.
-7. **Golden reference**: the captures live in `docs/evidence/`
+7. **Differential mock-gateway verification**: `scripts/codex-official-parity.js`
+   runs the official Codex 0.179.0 CLI and the Codex Replica against identical
+   deterministic Responses fixtures in the same workspace/HOME/`CODEX_HOME`
+   (including the official-installed system skills and shared `installation_id`),
+   then compares full request bodies. Only nondeterministic IDs, timestamps,
+   and runtime `Chunk ID`/`Wall time` values are canonicalized; all remaining
+   strings and structure are compared verbatim. Covered scenarios include
+   gpt-5.5 and gpt-6.3-astra baselines and scripted classic/RLite tool chains
+   (`exec_command`, reasoning replay, custom `apply_patch`, native
+   `tool_search`, RLite `exec` nested tools, `list_agent_models`, `sleep`).
+   The official binary is located via `CODEX_OFFICIAL_BIN` or the pinned
+   `codex-0.179.0-linux-x64.tgz` archive.
+8. **Golden reference**: the captures live in `docs/evidence/`
    (`docs/evidence/README.md` records source class, request counts and sha256
    for all 16 files). `scripts/diff-requests.py` defaults to the repo-local
    baseline and DSH capture, aligns tools by `(type, name||type)`, recognizes

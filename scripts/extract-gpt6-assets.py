@@ -43,6 +43,7 @@ MODEL_FIELDS = [
     "supportedReasoningEfforts",
     "displayName",
     "description",
+    "priority",
     "showInPicker",
     "defaultServiceTier",
     "serviceTiers",
@@ -90,6 +91,7 @@ def profile_for(model: dict) -> dict:
         ],
         "displayName": model.get("display_name"),
         "description": model.get("description"),
+        "priority": model.get("priority"),
         "showInPicker": model.get("visibility") == "list",
         "defaultServiceTier": model.get("default_service_tier"),
         "serviceTiers": [

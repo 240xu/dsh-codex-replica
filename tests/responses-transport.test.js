@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { applyCodexTransportDefaults, buildResponsesRequest, createCodexResponsesAdapter, streamResponses } from '../src/responses-transport.js'
 
 function sseResponse(events, status = 200) {
@@ -1513,7 +1516,7 @@ test('reasoning output is carried in replayState and replayed before its assista
       ],
     }, {})
     assert.deepEqual(body.input.map((item) => item.type), ['message', 'reasoning', 'message', 'message'])
-    assert.deepEqual(body.input[1], reasoningItem)
+    assert.deepEqual(body.input[1], { ...reasoningItem, content: null })
     assert.equal(body.input[2].role, 'assistant')
   } finally {
     globalThis.fetch = previousFetch
@@ -1956,7 +1959,14 @@ test('response.completed with only response.output synthesizes blocks, usage and
     })
     const finish = chunks.find((chunk) => chunk.type === 'finish')
     assert.equal(finish.reason.kind, 'tool-calls')
-    assert.deepEqual(finish.replayState, { response: { reasoningItems: [reasoningItem] } })
+    assert.deepEqual(finish.replayState, { response: {
+      reasoningItems: [reasoningItem],
+      toolItems: [
+        { id: 'fc_out', call_id: 'call_f1', type: 'function_call', name: 'exec_command' },
+        { id: 'ctc_out', call_id: 'call_f2', type: 'custom_tool_call', name: 'apply_patch' },
+        { id: 'tsc_out', call_id: 'call_f3', type: 'tool_search_call', name: 'tool_search' },
+      ],
+    } })
     assert.equal(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'error'), false)
 
     // A message-only completed output still finishes normally.
@@ -2212,7 +2222,7 @@ test('Responses Lite deferred tools context follows present namespaces in golden
   assert.match(classicDeveloper, /- goals:.*\n- message_user:.*\n- multi_agent_v1:/)
 })
 
-test('Responses Lite history replays tool namespaces with CODEX fallback and exec custom namespace', () => {
+test('Responses Lite history replays tool namespaces with CODEX fallback and omits exec custom namespace', () => {
   const tools = ['exec', 'wait', 'sleep', 'spawn_agent', 'create_goal', 'get_goal', 'update_goal', 'request_user_input']
     .map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
   const calls = [
@@ -2237,7 +2247,7 @@ test('Responses Lite history replays tool namespaces with CODEX fallback and exe
     tools,
   }, { toolsContext: false, skillsInstructions: false, freeformApplyPatch: false })
   const execCall = body.input.find((item) => item.type === 'custom_tool_call' && item.name === 'exec')
-  assert.equal(execCall.namespace, 'functions')
+  assert.equal(execCall.namespace, undefined)
   assert.equal(body.input.some((item) => item.type === 'custom_tool_call_output' && item.call_id === 'c_exec'), true)
   const byName = new Map(body.input
     .filter((item) => item.type === 'function_call')
@@ -2268,4 +2278,150 @@ test('node_repl metadata follows the model profile', () => {
     assert.equal(meta.node_repl_auto_review_required, false)
     assert.equal(meta.node_repl_disabled, false)
   }
+})
+
+
+test('hosted web_search external_web_access follows the effective sandbox network access', () => {
+  const options = {
+    model: 'gpt-5.5',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools: [{ name: 'web_search', description: 'web', parameters: { type: 'object', properties: {} } }],
+  }
+  const config = { ...applyCodexTransportDefaults({}), toolsContext: false, skillsInstructions: false }
+  for (const [mode, expected] of [['danger-full-access', true], ['workspace-write', false], ['read-only', false]]) {
+    const body = buildResponsesRequest(options, { ...config, __policy: { mode } })
+    assert.equal(body.tools.find((tool) => tool.type === 'web_search')?.external_web_access, expected, mode)
+  }
+})
+
+test('installation_id persists in CODEX_HOME, reuses valid UUIDs and repairs invalid values', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'codex-installation-'))
+  try {
+    const options = {
+      model: 'gpt-5.5',
+      sessionId: 'installation-test',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      tools: [],
+    }
+    const first = buildResponsesRequest(options, { codexHome: home })
+    const installationId = first.client_metadata['x-codex-installation-id']
+    assert.match(installationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    const file = join(home, 'installation_id')
+    assert.equal(await readFile(file, 'utf8'), installationId)
+    assert.equal((await stat(file)).mode & 0o777, 0o644)
+    const metadata = JSON.parse(first.client_metadata['x-codex-turn-metadata'])
+    assert.equal(metadata.installation_id, installationId)
+
+    const second = buildResponsesRequest(options, { codexHome: home })
+    assert.equal(second.client_metadata['x-codex-installation-id'], installationId)
+
+    await writeFile(file, '11111111-2222-4333-8444-555555555555\n')
+    const reused = buildResponsesRequest(options, { codexHome: home })
+    assert.equal(reused.client_metadata['x-codex-installation-id'], '11111111-2222-4333-8444-555555555555')
+
+    await writeFile(file, 'not-a-uuid')
+    const repaired = buildResponsesRequest(options, { codexHome: home })
+    assert.notEqual(repaired.client_metadata['x-codex-installation-id'], 'not-a-uuid')
+    assert.match(repaired.client_metadata['x-codex-installation-id'], /^[0-9a-f-]{36}$/)
+    assert.equal(await readFile(file, 'utf8'), repaired.client_metadata['x-codex-installation-id'])
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+
+test('tool call replay preserves provider item ids and reasoning content null', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const reasoningItem = {
+    id: 'rs_provider',
+    type: 'reasoning',
+    summary: [{ type: 'summary_text', text: 'plan' }],
+    encrypted_content: 'ENC-TOOL-REPLAY',
+  }
+  const output = [
+    reasoningItem,
+    { id: 'fc_provider', type: 'function_call', status: 'completed', call_id: 'call_exec', name: 'exec_command', arguments: '{"cmd":"echo hi"}' },
+    { id: 'ctc_provider', type: 'custom_tool_call', status: 'completed', call_id: 'call_patch', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch\n' },
+    { id: 'tsc_provider', type: 'tool_search_call', status: 'completed', call_id: 'call_search', name: 'tool_search', arguments: { query: 'agent' } },
+  ]
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-tool-replay',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, { freeformApplyPatch: true, toolSearchCall: true })) chunks.push(chunk)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.ok(finish)
+    assert.deepEqual(finish.replayState, { response: {
+      reasoningItems: [reasoningItem],
+      toolItems: [
+        { id: 'fc_provider', call_id: 'call_exec', type: 'function_call', name: 'exec_command' },
+        { id: 'ctc_provider', call_id: 'call_patch', type: 'custom_tool_call', name: 'apply_patch' },
+        { id: 'tsc_provider', call_id: 'call_search', type: 'tool_search_call', name: 'tool_search' },
+      ],
+    } })
+    const body = buildResponsesRequest({
+      model: 'm',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model', provider: 'codex-replica', model: 'm', replayState: finish.replayState },
+          content: [
+            { type: 'tool-call', id: 'call_exec', name: 'exec_command', arguments: '{"cmd":"echo hi"}' },
+            { type: 'tool-call', id: 'call_patch', name: 'apply_patch', arguments: '{"input":"*** Begin Patch\n*** End Patch\n"}' },
+            { type: 'tool-call', id: 'call_search', name: 'tool_search', arguments: '{"query":"agent"}' },
+          ],
+        },
+      ],
+    }, { freeformApplyPatch: true, toolSearchCall: true })
+    const reasoning = body.input.find((item) => item.type === 'reasoning')
+    assert.equal(reasoning.content, null)
+    assert.equal(body.input.find((item) => item.type === 'function_call').id, 'fc_provider')
+    assert.equal(body.input.find((item) => item.type === 'custom_tool_call').id, 'ctc_provider')
+    assert.equal(body.input.find((item) => item.type === 'tool_search_call').id, 'tsc_provider')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+
+test('RLite custom exec output preserves Code Mode content items and omits history namespace', () => {
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_exec', name: 'exec', arguments: '{"input":"text(\"OK\")"}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_exec' },
+        toolCallId: 'call_exec',
+        content: [
+          { type: 'text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+          { type: 'text', text: 'OK' },
+        ],
+      },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true, toolSearchCall: true })
+  const call = body.input.find((item) => item.type === 'custom_tool_call' && item.name === 'exec')
+  assert.ok(call)
+  assert.equal(call.namespace, undefined)
+  const output = body.input.find((item) => item.type === 'custom_tool_call_output')
+  assert.deepEqual(output.output, [
+    { type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+    { type: 'input_text', text: 'OK' },
+  ])
 })

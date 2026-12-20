@@ -301,7 +301,7 @@ async function run() {
         },
       ],
     }
-    gateway = await startMockGateway({ fixture })
+    gateway = await startMockGateway({ fixture, ...(process.env.CODEX_MOCK_CAPTURE ? { captureFile: process.env.CODEX_MOCK_CAPTURE } : {}) })
     const patch = `# Mock-gateway SDK profile for Codex Replica tests.
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'

@@ -6,7 +6,7 @@
 // DSH's canonical request into that shape and parses the SSE stream back into
 // DSH StreamChunks. It stays dependency-free (global fetch + Node builtins).
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { randomUUID } from 'node:crypto'
@@ -497,7 +497,49 @@ function uuidFrom(seed) {
 }
 
 function stableId(prefix, value) {
-  return `${prefix}_${createHash('sha256').update(String(value)).digest('hex').slice(0, 24)}`
+  return `${prefix}_${uuidFrom(`${prefix}:${value}`)}`
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * Resolve the Codex installation id the way upstream does: keep a UUID in
+ * $CODEX_HOME/installation_id, reusing valid contents (lower-cased) and
+ * repairing an invalid or empty file. Existing explicit config/env overrides
+ * remain available for deployments/tests.
+ */
+function resolveInstallationId(config) {
+  if (typeof config?.installationId === 'string' && config.installationId.length > 0) return config.installationId
+  if (typeof process.env.CODEX_INSTALLATION_ID === 'string' && process.env.CODEX_INSTALLATION_ID.length > 0) {
+    return process.env.CODEX_INSTALLATION_ID
+  }
+  const codexHome = config?.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex')
+  const file = join(codexHome, 'installation_id')
+  try {
+    mkdirSync(codexHome, { recursive: true })
+    if (existsSync(file)) {
+      let contents = ''
+      try { contents = readFileSync(file, 'utf8') } catch { /* regenerate below */ }
+      const trimmed = contents.trim()
+      if (UUID_PATTERN.test(trimmed)) {
+        try { chmodSync(file, 0o644) } catch { /* best effort */ }
+        return trimmed.toLowerCase()
+      }
+    }
+    const created = randomUUID()
+    writeFileSync(file, created, { mode: 0o644 })
+    try { chmodSync(file, 0o644) } catch { /* best effort */ }
+    return created
+  } catch {
+    return uuidFrom(`installation-id:${codexHome}`)
+  }
+}
+
+function networkAccessEnabled(policy) {
+  if (policy?.networkAccess === 'enabled') return true
+  if (policy?.networkAccess === 'disabled') return false
+  if (typeof policy?.mode === 'string') return policy.mode === 'danger-full-access'
+  return true
 }
 
 const MAX_SESSION_STATES = 500
@@ -740,7 +782,7 @@ function convertToolSchema(tool, config) {
   if (tool.name === 'web_search' && config.hostedWebSearch === true) {
     return {
       type: 'web_search',
-      external_web_access: true,
+      external_web_access: networkAccessEnabled(config.__policy),
       search_content_types: ['text', 'image'],
     }
   }
@@ -1174,11 +1216,20 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           const replayItem = { type: 'reasoning' }
           if (item.id !== undefined) replayItem.id = item.id
           replayItem.summary = Array.isArray(item.summary) ? item.summary : []
-          if (Array.isArray(item.content) && item.content.length > 0) replayItem.content = item.content
+          replayItem.content = Array.isArray(item.content) ? item.content : null
           if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) {
             replayItem.encrypted_content = item.encrypted_content
           }
           input.push(replayItem)
+        }
+      }
+      const replayToolItems = new Map()
+      const replayTools = message.source?.replayState?.response?.toolItems
+      if (Array.isArray(replayTools)) {
+        for (const item of replayTools) {
+          if (item !== null && typeof item === 'object' && typeof item.call_id === 'string' && item.call_id.length > 0) {
+            replayToolItems.set(item.call_id, item)
+          }
         }
       }
       for (const block of message.content ?? []) {
@@ -1195,6 +1246,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           const name = String(block.name)
           callNames.set(callId, name)
           let args = String(block.arguments ?? '{}')
+          const replayTool = replayToolItems.get(callId)
+          const replayToolId = typeof replayTool?.id === 'string' && replayTool.id.length > 0 ? replayTool.id : undefined
           if (customTools.has(name)) {
             let rawInput = ''
             try {
@@ -1205,10 +1258,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             }
             input.push({
               type: 'custom_tool_call',
-              id: stableId('ctc', `${callId}:${rawInput}`),
+              id: replayToolId ?? stableId('ctc', `${callId}:${rawInput}`),
               call_id: callId,
               name,
-              ...(rlite !== undefined && name === 'exec' ? { namespace: 'functions' } : {}),
               input: rawInput,
               status: 'completed',
             })
@@ -1221,7 +1273,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             }
             input.push({
               type: 'tool_search_call',
-              id: stableId('tsc', callId),
+              id: replayToolId ?? stableId('tsc', callId),
               call_id: callId,
               status: 'completed',
               execution: 'client',
@@ -1234,11 +1286,13 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
                 : (CODEX_NAMESPACES.get(name) !== undefined
                   ? { namespace: CODEX_NAMESPACES.get(name).name, name }
                   : undefined))
-            const namespace = mapped?.namespace
+            const namespace = typeof replayTool?.namespace === 'string' && replayTool.namespace.length > 0
+              ? replayTool.namespace
+              : mapped?.namespace
             const itemName = mapped?.name ?? name
             input.push({
               type: 'function_call',
-              id: stableId('fc', callId),
+              id: replayToolId ?? stableId('fc', callId),
               call_id: callId,
               name: itemName,
               ...(namespace !== undefined ? { namespace } : {}),
@@ -1278,6 +1332,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           }
         }
         if (items.length > 0) output = items
+      } else if ((name === 'exec' || name === 'wait')) {
+        const textBlocks = content.filter((block) => (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') && typeof block.text === 'string' && block.text.length > 0)
+        if (textBlocks.length > 1) {
+          output = textBlocks.map((block) => ({ type: 'input_text', text: block.text }))
+        }
       }
       if (name === 'tool_search' && config.toolSearchOutput === true) {
         // Codex replays a tool_search call as tool_search_call +
@@ -1658,9 +1717,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     const turnId = sessionState.turnId
     const windowNumber = sessionState.windowNumber
-    const installationId = config.installationId
-      || process.env.CODEX_INSTALLATION_ID
-      || '00000000-0000-4000-8000-000000000000'
+    const installationId = resolveInstallationId(config)
     const cwd = config.__cwd || config.cwd || process.cwd()
     const workspaces = collectWorkspaceMetadata(cwd, !isCompaction)
     // Codex's review runs as a review sub-agent: the parent session keeps
@@ -2164,6 +2221,20 @@ export async function* streamResponses(ctx, options, config = {}) {
 
   const blocks = new Map()
   const reasoningByIndex = new Map()
+  const toolItemsByCallId = new Map()
+  const rememberToolItem = (item) => {
+    if (item === null || typeof item !== 'object') return
+    if (item.type !== 'function_call' && item.type !== 'custom_tool_call' && item.type !== 'tool_search_call') return
+    if (typeof item.id !== 'string' || item.id.length === 0) return
+    const callId = typeof item.call_id === 'string' && item.call_id.length > 0
+      ? item.call_id
+      : (typeof item.id === 'string' ? item.id : undefined)
+    if (callId === undefined) return
+    const entry = { id: item.id, call_id: callId, type: item.type }
+    if (typeof item.name === 'string' && item.name.length > 0) entry.name = item.name
+    if (typeof item.namespace === 'string' && item.namespace.length > 0) entry.namespace = item.namespace
+    toolItemsByCallId.set(callId, entry)
+  }
   let nextIndex = 0
   let finished = false
   let sawToolCall = false
@@ -2242,7 +2313,10 @@ export async function* streamResponses(ctx, options, config = {}) {
       }
       items.push(replay)
     }
-    return items.length > 0 ? { response: { reasoningItems: items } } : undefined
+    const response = {}
+    if (items.length > 0) response.reasoningItems = items
+    if (toolItemsByCallId.size > 0) response.toolItems = [...toolItemsByCallId.values()]
+    return Object.keys(response).length > 0 ? { response } : undefined
   }
   // Some compatible endpoints only return the final items in
   // `response.output` without streaming output_item events. Synthesize the
@@ -2268,6 +2342,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
       } else if (item.type === 'function_call' || item.type === 'custom_tool_call' || item.type === 'tool_search_call') {
         sawToolCall = true
+        rememberToolItem(item)
         const block = ensureBlock(outputIndex, 'tool-call', item)
         push(yieldBlockStart(block))
         if (item.type === 'tool_search_call') {
@@ -2337,6 +2412,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         push(yieldBlockStart(block))
       } else if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
         sawToolCall = true
+        rememberToolItem(item)
         const block = ensureBlock(event.output_index, 'tool-call', item)
         push(yieldBlockStart(block))
       } else if (item?.type === 'web_search_call') {
@@ -2378,6 +2454,9 @@ export async function* streamResponses(ctx, options, config = {}) {
       })
     } else if (type === 'response.output_item.done') {
       const item = event.item
+      if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
+        rememberToolItem(item)
+      }
       let block = blocks.get(event.output_index)
       if (block === undefined && (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call')) {
         sawToolCall = true
@@ -2449,6 +2528,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (Array.isArray(responseInfo.output)) {
         responseInfo.output.forEach((item, index) => {
           if (item?.type === 'reasoning') rememberReasoning(Number.isInteger(item.output_index) ? item.output_index : index, item)
+          else if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') rememberToolItem(item)
         })
       }
       if (blocks.size === 0 && !sawToolCall && Array.isArray(responseInfo.output) && responseInfo.output.length > 0) {

@@ -1942,8 +1942,14 @@ test('list_agent_models returns official picker-visible model overrides for the 
   const lines = result.split('\n')
   assert.equal(lines[0], 'Available model overrides (optional; inherited parent model is preferred):')
   assert.equal(lines.length, 13)
-  assert.ok(result.includes('- `gpt-6.3-astra`: Our most capable and intuitive model. Reasoning efforts: low (default), medium, high, xhigh, max, ultra, persistent. Service tiers: priority.'))
-  assert.ok(result.includes('- `gpt-5.6-luna`: Legacy fast model for simpler tasks. Reasoning efforts: low, medium (default), high, xhigh, max. Service tiers: priority.'))
+  assert.deepEqual(lines.slice(1).map((line) => /^- `([^`]+)`/.exec(line)?.[1]), [
+    'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol',
+    'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra',
+    'gpt-5.6-luna', 'gpt-5.5',
+  ])
+  assert.ok(result.includes('- `gpt-6.3-astra`: Our most capable and intuitive model. Reasoning efforts: low (default), medium, high, xhigh, max, ultra, persistent.'))
+  assert.ok(result.includes('- `gpt-5.6-luna`: Legacy fast model for simpler tasks. Reasoning efforts: low, medium (default), high, xhigh, max.'))
+  assert.equal(result.includes('Service tiers:'), false)
   assert.equal(result.includes('gpt-daybreak-blue-latest'), false)
   assert.equal(result.includes('codex-auto-review'), false)
   const v2 = await listModels.execute({}, {
@@ -1951,7 +1957,14 @@ test('list_agent_models returns official picker-visible model overrides for the 
   })
   assert.equal(v2.split('\n').length, 13)
   assert.ok(v2.includes('- `gpt-6.3-astra`:'))
+  assert.equal(v2.includes('Service tiers:'), false)
   await dispose()
+  const tiered = makeMultiAgentHarness({ config: { exposeSpawnAgentServiceTier: true } })
+  const tieredResult = await tiered.tools.get('list_agent_models').execute({}, {
+    agent: { id: 'models-c', session: { id: 'models-s3', header: { config: { model: 'gpt-6.3-astra' } } } },
+  })
+  assert.ok(tieredResult.includes('- `gpt-6.3-astra`: Our most capable and intuitive model. Reasoning efforts: low (default), medium, high, xhigh, max, ultra, persistent. Service tiers: priority.'))
+  await tiered.dispose()
 })
 
 test('spawn_agent allows recursive V2 children and accepts numeric/case-insensitive fork_turns', async () => {

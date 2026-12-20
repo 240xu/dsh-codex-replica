@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile, mkdir, symlink, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { applyCodexPatch } from '../src/apply-patch.js'
+import { applyCodexPatch, formatApplyPatchExecOutput } from '../src/apply-patch.js'
 
 test('apply_patch adds, updates and deletes files with Codex result text', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-patch-'))
@@ -206,4 +206,16 @@ test('apply_patch rejects updating non-UTF-8 source files without corrupting byt
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+
+test('apply_patch success output uses Codex exec-style header and trailing newline', () => {
+  assert.equal(
+    formatApplyPatchExecOutput('Success. Updated the following files:\nA hello.txt', 120),
+    'Exit code: 0\nWall time: 0.1 seconds\nOutput:\nSuccess. Updated the following files:\nA hello.txt\n',
+  )
+  assert.equal(
+    formatApplyPatchExecOutput('Success. Updated the following files:\nA hello.txt\n', 0),
+    'Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nA hello.txt\n',
+  )
 })

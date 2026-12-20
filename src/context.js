@@ -127,7 +127,7 @@ export function buildAgentsInstructions(cwd) {
 export function environmentContextParts(cwd, policy) {
   const shell = basename(process.env.SHELL || 'bash')
   const filesystem = `<filesystem><workspace_roots><root>${xmlEscape(cwd)}</root></workspace_roots>`
-    + `${environmentPermissionParts(policy)}</filesystem>`
+    + `${environmentPermissionParts(policy, cwd)}</filesystem>`
   return {
     cwd: xmlEscape(cwd),
     shell: xmlEscape(shell),

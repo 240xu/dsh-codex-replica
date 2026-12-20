@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process'
 import { ExecSessionManager } from './exec-sessions.js'
 import { consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
 import { searchDeferredTools } from './tool-search.js'
-import { applyCodexPatch } from './apply-patch.js'
+import { applyCodexPatch, formatApplyPatchExecOutput } from './apply-patch.js'
 import { readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -124,6 +124,23 @@ function textOutput() {
       type: 'text',
       text: typeof value === 'string' ? value : JSON.stringify(value ?? null),
     }],
+  }
+}
+
+function codeModeOutput() {
+  return {
+    schema: { type: 'string' },
+    render: (_args, value) => {
+      const text = typeof value === 'string' ? value : JSON.stringify(value ?? null)
+      const marker = '\nOutput:\n'
+      const index = text.indexOf(marker)
+      if (index === -1) return [{ type: 'text', text }]
+      const header = text.slice(0, index + marker.length)
+      const body = text.slice(index + marker.length)
+      const blocks = [{ type: 'text', text: header }]
+      if (body.length > 0) blocks.push({ type: 'text', text: body })
+      return blocks
+    },
   }
 }
 
@@ -912,7 +929,9 @@ export function registerTools(ctx, config = {}) {
       const effective = rewrite !== undefined ? { ...args, ...rewrite } : args
       const cwd = await resolveCwd(ctx, exec)
       const policy = resolveToolPolicy(ctx, exec, cwd)
-      return applyCodexPatch(String(effective.input ?? ''), cwd, { policy })
+      const started = Date.now()
+      const content = await applyCodexPatch(String(effective.input ?? ''), cwd, { policy })
+      return formatApplyPatchExecOutput(content, Date.now() - started)
     },
   })
 
@@ -965,7 +984,7 @@ export function registerTools(ctx, config = {}) {
     isConcurrencySafe: () => true,
     output: textOutput(),
     async execute(_args, exec) {
-      return formatAgentModelOverrides(parentModelFromAgent(exec?.agent))
+      return formatAgentModelOverrides(parentModelFromAgent(exec?.agent), { exposeServiceTiers: config.exposeSpawnAgentServiceTier === true })
     },
   })
 
@@ -1164,7 +1183,9 @@ export function registerTools(ctx, config = {}) {
       }
       if (name === 'apply_patch') {
         const policy = resolveToolPolicy(ctx, exec, cwd)
-        return await applyCodexPatch(String(args?.input ?? ''), cwd, { policy })
+        const started = Date.now()
+        const content = await applyCodexPatch(String(args?.input ?? ''), cwd, { policy })
+        return formatApplyPatchExecOutput(content, Date.now() - started)
       }
       if (name === 'view_image') {
         const loaded = await readViewImageFile(ctx, exec, String(args?.path ?? ''), cwd, { saveAttachment: false })
@@ -1503,7 +1524,7 @@ export function registerTools(ctx, config = {}) {
       description: execSpec?.description ?? 'Run JavaScript code to orchestrate/compose tool calls. Nested tools are available on the global `tools` object; use text(...) to append output.',
       parameters: objectSchema({ input: stringDescription('Raw JavaScript source text.') }, ['input']),
       isConcurrencySafe: () => true,
-      output: textOutput(),
+      output: codeModeOutput(),
       async execute(args, exec) {
         return runCodeMode(args, exec)
       },
@@ -1623,7 +1644,7 @@ export function registerTools(ctx, config = {}) {
         terminate: { type: 'boolean', description: 'True stops the running exec cell; false or omitted waits for output.' },
       }, ['cell_id']),
       isConcurrencySafe: () => true,
-      output: textOutput(),
+      output: codeModeOutput(),
       async execute(args, exec) {
         if (codeModeWaitCell === undefined) throw new Error('exec cells are not available in this composition')
         return await codeModeWaitCell(args, exec)

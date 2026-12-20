@@ -194,8 +194,8 @@
       "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
     },
     "assets/model-profiles.json": {
-      "sha256": "4f68513e84567023e0c65e2cbd645ba1d76f80f712cc400a60e6cb4c5ca3c49d",
-      "source": "codex-rs/models-manager/models.json fields: useResponsesLite, toolMode, multiAgentVersion, includeSkillsUsageInstructions, defaultReasoningLevel, defaultReasoningSummary, defaultVerbosity, applyPatchToolType, webSearchToolType, truncationPolicy, contextWindow, maxContextWindow, compHash, visibility, nodeReplAutoReviewRequired, nodeReplDisabled, supportsReasoningEffortUpdates, supportedReasoningLevels, supportedReasoningEfforts, displayName, description, showInPicker, defaultServiceTier, serviceTiers",
+      "sha256": "91283a72d8a0de03f0b5106b664fbd3d2c79075ebc990df3313e78262bce1aeb",
+      "source": "codex-rs/models-manager/models.json fields: useResponsesLite, toolMode, multiAgentVersion, includeSkillsUsageInstructions, defaultReasoningLevel, defaultReasoningSummary, defaultVerbosity, applyPatchToolType, webSearchToolType, truncationPolicy, contextWindow, maxContextWindow, compHash, visibility, nodeReplAutoReviewRequired, nodeReplDisabled, supportsReasoningEffortUpdates, supportedReasoningLevels, supportedReasoningEfforts, displayName, description, priority, showInPicker, defaultServiceTier, serviceTiers",
       "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
     }
   }

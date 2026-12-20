@@ -19,16 +19,56 @@ test('permissionTextFor renders Codex sandbox and approval templates per mode', 
   )
   const workspace = permissionTextFor({ mode: 'workspace-write', approval: 'ask' })
   assert.match(workspace, /`sandbox_mode` is `workspace-write`/)
-  assert.match(workspace, /Network access is enabled\.\n# Escalation Requests/)
+  assert.match(workspace, /Network access is restricted\.\n# Escalation Requests/)
+  const workspaceWithRoots = permissionTextFor({ mode: 'workspace-write', approval: 'ask', workspaceRoot: '/work' })
+  const roots = [...new Set([tmpdir(), '/work'])].sort()
+  assert.ok(workspaceWithRoots.endsWith(`\n The writable roots are ${roots.map((root) => `\`${root}\``).join(', ')}.`))
   const readOnly = permissionTextFor({ mode: 'read-only', approval: 'never' })
   assert.match(readOnly, /`sandbox_mode` is `read-only`/)
+  assert.match(readOnly, /Network access is restricted\./)
   assert.match(readOnly, /Approval policy is currently never\. Do not provide the `sandbox_permissions`/)
 })
 
 test('environmentPermissionParts switches the permission profile for confined modes', () => {
-  assert.match(environmentPermissionParts({ mode: 'danger-full-access' }), /permission_profile type="disabled"><file_system type="unrestricted"/)
-  assert.match(environmentPermissionParts({ mode: 'workspace-write' }), /permission_profile type="managed"><file_system type="restricted"/)
-  assert.match(environmentPermissionParts({ mode: 'read-only' }), /permission_profile type="managed"><file_system type="restricted"/)
+  assert.equal(
+    environmentPermissionParts({ mode: 'danger-full-access' }),
+    '<permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile>',
+  )
+  assert.equal(
+    environmentPermissionParts({ mode: 'read-only' }),
+    '<permission_profile type="managed"><file_system type="restricted"><entry access="read"><special>:root</special></entry></file_system></permission_profile>',
+  )
+  assert.equal(
+    environmentPermissionParts({ mode: 'workspace-write', workspaceRoot: '/work' }),
+    '<permission_profile type="managed"><file_system type="restricted">'
+      + '<entry access="read"><special>:root</special></entry>'
+      + '<entry access="write"><path>/work</path></entry>'
+      + '<entry access="write"><special>:slash_tmp</special></entry>'
+      + '<entry access="write"><special>:tmpdir</special></entry>'
+      + '<entry access="read"><path>/work/.git</path></entry>'
+      + '<entry access="read"><path>/work/.agents</path></entry>'
+      + '<entry access="read"><path>/work/.codex</path></entry>'
+      + '<entry access="read"><path>/work/.aws</path></entry>'
+      + '</file_system></permission_profile>',
+  )
+  assert.equal(
+    environmentPermissionParts({ mode: 'workspace-write', workspaceRoot: '/work', additionalWritableRoots: ['/extra'] }),
+    '<permission_profile type="managed"><file_system type="restricted">'
+      + '<entry access="read"><special>:root</special></entry>'
+      + '<entry access="write"><path>/work</path></entry>'
+      + '<entry access="write"><path>/extra</path></entry>'
+      + '<entry access="write"><special>:slash_tmp</special></entry>'
+      + '<entry access="write"><special>:tmpdir</special></entry>'
+      + '<entry access="read"><path>/work/.git</path></entry>'
+      + '<entry access="read"><path>/work/.agents</path></entry>'
+      + '<entry access="read"><path>/work/.codex</path></entry>'
+      + '<entry access="read"><path>/work/.aws</path></entry>'
+      + '<entry access="read"><path>/extra/.git</path></entry>'
+      + '<entry access="read"><path>/extra/.agents</path></entry>'
+      + '<entry access="read"><path>/extra/.codex</path></entry>'
+      + '<entry access="read"><path>/extra/.aws</path></entry>'
+      + '</file_system></permission_profile>',
+  )
 })
 
 test('resolvePolicy reads DSH sandboxPolicy and approval services with safe defaults', () => {

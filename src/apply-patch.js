@@ -272,3 +272,16 @@ export async function applyCodexPatch(input, cwd, options = {}) {
   }
   return lines.join('\n')
 }
+
+
+/**
+ * Wrap a successful apply_patch result the way Codex's apply_patch emitter does:
+ * the same exit-code/wall-time/output header used for exec-style tool output.
+ * The body keeps its trailing newline so tool history matches the official CLI.
+ */
+export function formatApplyPatchExecOutput(content, wallTimeMs) {
+  const seconds = Math.round(Math.max(0, Number(wallTimeMs) || 0) / 100) / 10
+  const text = String(content ?? '')
+  const body = text.endsWith('\n') ? text : `${text}\n`
+  return `Exit code: 0\nWall time: ${seconds} seconds\nOutput:\n${body}`
+}
