@@ -1544,3 +1544,64 @@ test('user image tag prefers the resolvable attachment host path over the displa
   assert.equal(content[0].text, '<image name=[Image #1] path="/host/attachments/att-1">')
   assert.equal(content[1].image_url, 'data:image/png;base64,AA==')
 })
+
+test('session-title requests keep their own system/user messages without Codex agent shaping', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    purpose: 'session-title',
+    system: 'Create a concise title for an AI coding-assistant session from the supplied human messages.',
+    messages: [
+      { role: 'user', source: { kind: 'dsh-session-title-llm' }, content: [{ type: 'text', text: 'Human asked about mock gateways' }] },
+    ],
+    tools: [{ name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } }],
+  }, {
+    skillsInstructions: '<skills_instructions>should not appear</skills_instructions>',
+    __permissionText: 'Filesystem sandboxing should not appear',
+    toolsContext: true,
+  })
+  assert.equal(body.tools, undefined)
+  assert.equal(body.parallel_tool_calls, undefined)
+  assert.equal(body.tool_choice, undefined)
+  assert.deepEqual(body.input.map((item) => item.role), ['developer', 'user'])
+  assert.match(body.input[0].content[0].text, /^Create a concise title/)
+  assert.equal(body.input[1].content[0].text, 'Human asked about mock gateways')
+  const serialized = JSON.stringify(body)
+  assert.equal(serialized.includes('skills_instructions'), false)
+  assert.equal(serialized.includes('permissions instructions'), false)
+  assert.equal(serialized.includes('You are Codex'), false)
+})
+
+test('adapter does not drop title-generation messages through the Codex source filter', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'test-key'
+  const previousFetch = globalThis.fetch
+  const captured = []
+  globalThis.fetch = async (_url, init) => {
+    captured.push(JSON.parse(init.body))
+    return sseResponse([
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ])
+  }
+  try {
+    const ctx = {
+      on() {},
+      get() { return undefined },
+      llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
+    }
+    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+    for await (const _ of adapter.stream({
+      model: 'm',
+      purpose: 'session-title',
+      system: 'Create a concise title for an AI coding-assistant session from the supplied human messages.',
+      messages: [{ role: 'user', source: { kind: 'dsh-session-title-llm' }, content: [{ type: 'text', text: 'Human asked about mock gateways' }] }],
+    })) { /* drain */ }
+    const body = captured.at(-1)
+    assert.equal(body.input.length, 2)
+    assert.equal(body.input[1].content[0].text, 'Human asked about mock gateways')
+    assert.equal(JSON.stringify(body).includes('permissions instructions'), false)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})

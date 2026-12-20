@@ -164,6 +164,17 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
   `false` opt-out for non-Codex-compatible backends; the Codex-native shape is
   the default.
 
+### Offline mock-gateway verification
+
+`npm run test:mock` starts `scripts/mock-responses-gateway.js`, boots an isolated
+SDK-profile DSH home, and drives the Codex preset through `scripts/sdk-drive.js`
+for `exec_command`, reasoning replay, custom `apply_patch`, and native
+`tool_search` (6 captured requests). It asserts request history, encrypted
+reasoning replay, tool results, file creation, and `tool_search_output` deferred
+tool payloads. See `docs/evidence/codex-golden-gpt63-astra-requests.jsonl` for
+the official CLI 0.179.0 `gpt-6.3-astra` Responses Lite baseline captured
+through a custom local provider.
+
 ## Known differences and unimplemented items
 
 1. **Transport is now Codex-shaped Responses, but not byte-identical.**
@@ -683,4 +694,4 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
 - `scripts/sdk-drive.js` — dependency-free SDK JSON-RPC client (default provider
   `codex-replica`, cwd from `CODEX_SDK_CWD` or process cwd)
 - `scripts/parity-check.py` — session request parity summary (`--strict`)
-- `tests/*.test.js` — unit tests (`npm test`, 210 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 216 passing)

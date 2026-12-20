@@ -551,7 +551,83 @@ function convertToolSchema(tool, config) {
  * Build a Codex-shaped Responses request body from DSH GenerateOptions.
  * Exported for unit tests.
  */
+const AUXILIARY_REQUEST_PURPOSES = new Set(['session-title'])
+
+export function isAuxiliaryRequestPurpose(purpose) {
+  return AUXILIARY_REQUEST_PURPOSES.has(purpose)
+}
+
+// DSH auxiliary LLM calls (session-title generation) are not Codex agent turns:
+// keep their own system/user messages and do not inject the Codex base prompt,
+// permissions/skills/tools developer context, environment context, or tools.
+function buildAuxiliaryResponsesRequest(options) {
+  const input = []
+  const leading = []
+  let index = 0
+  const messages = options.messages ?? []
+  while (index < messages.length && messages[index].role === 'system') {
+    leading.push(textOfContent(messages[index].content))
+    index++
+  }
+  if (options.system) leading.unshift(options.system)
+  const systemText = leading.filter(Boolean).join('\n\n')
+  if (systemText.length > 0) {
+    input.push({
+      type: 'message',
+      id: stableId('msg', systemText),
+      role: 'developer',
+      content: [{ type: 'input_text', text: systemText }],
+    })
+  }
+  for (; index < messages.length; index++) {
+    const message = messages[index]
+    if (message.role === 'system' || message.role === 'developer') {
+      const text = textOfContent(message.content)
+      if (text.length > 0) {
+        input.push({
+          type: 'message',
+          id: stableId('msg', text),
+          role: 'developer',
+          content: [{ type: 'input_text', text }],
+        })
+      }
+    } else if (message.role === 'user') {
+      const content = convertUserContent(message.content)
+      if (content.length > 0) {
+        input.push({
+          type: 'message',
+          id: stableId('msg', `${message.id ?? ''}:${textOfContent(message.content)}`),
+          role: 'user',
+          content,
+        })
+      }
+    } else if (message.role === 'assistant') {
+      const text = textOfContent(message.content)
+      if (text.length > 0) {
+        input.push({
+          type: 'message',
+          id: stableId('msg', text),
+          role: 'assistant',
+          content: [{ type: 'output_text', text, annotations: [] }],
+          status: 'completed',
+        })
+      }
+    }
+  }
+  return {
+    model: options.model,
+    input,
+    stream: true,
+    store: false,
+    include: ['reasoning.encrypted_content'],
+    reasoning: { effort: options.reasoningEffort ?? 'medium' },
+    text: { verbosity: 'low' },
+    ...(options.sessionId === undefined ? {} : { prompt_cache_key: String(options.sessionId) }),
+  }
+}
+
 export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined) {
+  if (isAuxiliaryRequestPurpose(options.purpose)) return buildAuxiliaryResponsesRequest(options)
   const input = []
   const leadingSystem = []
   let sawRealUserItem = false
@@ -1459,7 +1535,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       return
     }
   }
-  const filteredOptions = options.messages === undefined
+  const filteredOptions = options.messages === undefined || isAuxiliaryRequestPurpose(options.purpose)
     ? options
     : { ...options, messages: filterCodexMessages(options.messages) }
   const attachments = ctx.get('attachments')

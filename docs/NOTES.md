@@ -17,7 +17,8 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 210 tests passing at the time of this note.
+- `npm test` — 216 tests passing at the time of this note.
+- `npm run test:mock` — deterministic local mock-gateway E2E: `exec_command`, reasoning replay, custom `apply_patch`, and native `tool_search` (6 requests).
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -143,6 +144,17 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     icon was redrawn as a self-contained 36x36 mark, and `engines.dsh` now
     matches the running `0.3.0-rc.3` prerelease (`^0.3.0-rc.3`). Tests cover the
     manifest/icon/locale rules.
+
+13. [x] **Mock gateway, auxiliary request shaping, and optional-service registration** —
+    added `scripts/mock-responses-gateway.js` (fixture/predicate/sequential
+    responses, detailed capture, tool/reasoning SSE) and `scripts/codex-mock-e2e.js`
+    (`npm run test:mock`) which boots an isolated SDK-profile DSH home and verifies
+    `exec_command`, reasoning replay with `encrypted_content`, custom `apply_patch`,
+    and native `tool_search` request history without external network access.
+    Fixed `session-title` auxiliary requests (they now keep their own system/user
+    messages and skip Codex developer/tool shaping instead of being filtered by
+    `filterCodexMessages`), and made subagent/goal/web tools register reactively
+    through `ctx.inject` when their optional services activate later.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

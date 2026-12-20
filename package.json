@@ -31,7 +31,8 @@
   ],
   "scripts": {
     "test": "node --test tests/*.test.js",
-    "sync": "python3 scripts/sync-codex-assets.py"
+    "sync": "python3 scripts/sync-codex-assets.py",
+    "test:mock": "node scripts/codex-mock-e2e.js"
   },
   "engines": {
     "node": ">=22",

@@ -56,3 +56,16 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   `captureFile` transport option writes request bodies locally when configured.
 - Known model-visible and host-only residuals are listed in `docs/PARITY.md`
   and `docs/NOTES.md`.
+
+## Verification
+
+```bash
+npm test              # unit tests (216 passing)
+npm run test:mock     # deterministic mock-gateway Codex preset E2E
+```
+
+The mock gateway (`scripts/mock-responses-gateway.js`) records requests and
+streams scripted Responses events; `scripts/codex-mock-e2e.js` verifies
+`exec_command`, reasoning replay, custom `apply_patch`, and native
+`tool_search` through a real isolated DSH SDK-profile session without
+external network access.

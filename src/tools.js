@@ -647,10 +647,11 @@ export function registerTools(ctx, config = {}) {
   // Codex multi_agent_v1 namespace. DSH's tool contract has no namespaces and
   // its Chat Completions transport flattens function names, so the compat
   // surface exposes the V1 names directly and maps them to DSH subagents.
-  // Only register when the composition actually provides subagents; otherwise
-  // leave the tools absent (rather than advertising unusable tools).
-  const multiAgentAvailable = () => subagents() !== undefined
-  if (multiAgentAvailable()) {
+  // Only register when the composition actually provides subagents; wait for
+  // the optional service instead of sampling it during plugin activation.
+  const registerMultiAgentTools = (ctx) => {
+    const subagents = () => ctx.get('subagents')
+    if (subagents() === undefined) return
     ctx.tools.register({
       name: 'spawn_agent',
       description: SPAWN_AGENT_DESCRIPTION,
@@ -947,6 +948,13 @@ export function registerTools(ctx, config = {}) {
       },
     })
   }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['subagents'], (subCtx) => {
+      registerMultiAgentTools(subCtx)
+    })
+  } else if (subagents() !== undefined) {
+    registerMultiAgentTools(ctx)
+  }
 
   const modeOf = (agent) => {
     try {
@@ -1029,12 +1037,14 @@ export function registerTools(ctx, config = {}) {
   })
 
   // Codex's `goals` deferred namespace (get_goal/create_goal/update_goal).
-  // The tools are registered only when DSH's goal service is mounted. Their
-  // descriptions and parameter schemas come from the official Codex CLI
+  // The tools are registered only when DSH's goal service is mounted; wait for
+  // the optional service instead of sampling it during plugin activation.
+  // Their descriptions and parameter schemas come from the official Codex CLI
   // tool_search golden (`assets/gpt-5.5/goals_tools.json`), and results use
   // Codex's camelCase GoalToolResponse shape.
-  const goalsService = () => ctx.get('goals')
-  if (goalsService() !== undefined) {
+  const registerGoalTools = (ctx) => {
+    const goalsService = () => ctx.get('goals')
+    if (goalsService() === undefined) return
     const goalsAssets = JSON.parse(readFileSync(
       fileURLToPath(new URL('../assets/gpt-5.5/goals_tools.json', import.meta.url)),
       'utf8',
@@ -1166,12 +1176,20 @@ export function registerTools(ctx, config = {}) {
       },
     })
   }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['goals'], (subCtx) => {
+      registerGoalTools(subCtx)
+    })
+  } else if (ctx.get('goals') !== undefined) {
+    registerGoalTools(ctx)
+  }
 
   // Codex's gpt-5.5 profile exposes a provider-hosted `web_search` tool.
   // The Chat Completions transport cannot carry a hosted tool, so the
   // compat surface exposes a single-query function backed by DSH's web seam.
-  const existingWebSearch = ctx.tools.getAll().some((tool) => tool.name === 'web_search')
-  if (!existingWebSearch && ctx.get('web') !== undefined) {
+  const registerWebSearchTool = (ctx) => {
+    const existingWebSearch = ctx.tools.getAll().some((tool) => tool.name === 'web_search')
+    if (existingWebSearch || ctx.get('web') === undefined) return
     ctx.tools.register({
       name: 'web_search',
       description: 'Search the web for current information. Provide a single query string.',
@@ -1196,6 +1214,13 @@ export function registerTools(ctx, config = {}) {
         return lines.join('\n\n')
       },
     })
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['web'], (subCtx) => {
+      registerWebSearchTool(subCtx)
+    })
+  } else if (ctx.get('web') !== undefined) {
+    registerWebSearchTool(ctx)
   }
 
   return () => execSessions.dispose()

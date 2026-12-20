@@ -47,7 +47,7 @@ test('evidence README classifies fixture markers and hashes every golden file', 
   const { readdir } = await import('node:fs/promises')
   const readme = await readFile(join(root, 'docs/evidence/README.md'), 'utf8')
   const files = (await readdir(join(root, 'docs/evidence'))).filter((name) => name.endsWith('.jsonl')).sort()
-  assert.equal(files.length, 15)
+  assert.equal(files.length, 16)
   for (const file of files) {
     const data = await readFile(join(root, 'docs/evidence', file))
     const hash = createHash('sha256').update(data).digest('hex')

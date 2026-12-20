@@ -1085,3 +1085,35 @@ test('local_audio reads a data URL and transport converts audio sentinels to inp
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('optional subagent, goal, and web tools register when their services arrive later', () => {
+  const tools = []
+  const injected = new Map()
+  const ctx = {
+    tools: {
+      register(definition) { tools.push(definition); return () => {} },
+      getAll() { return tools },
+    },
+    get() { return undefined },
+    workingDirectory: { async ensure() { return process.cwd() } },
+    inject(deps, callback) { injected.set(deps.join(','), callback) },
+  }
+  registerTools(ctx, { enableUpdatePlan: false })
+  const initial = tools.map((tool) => tool.name)
+  assert.equal(initial.includes('spawn_agent'), false)
+  assert.equal(initial.includes('get_goal'), false)
+  assert.equal(initial.includes('web_search'), false)
+  const childFor = (overrides) => ({
+    ...ctx,
+    get(name) {
+      return overrides[name]
+    },
+  })
+  injected.get('subagents')(childFor({ subagents: {} }))
+  injected.get('goals')(childFor({ goals: {} }))
+  injected.get('web')(childFor({ web: { search: async () => ({ sources: [] }) } }))
+  const names = tools.map((tool) => tool.name)
+  for (const expected of ['spawn_agent', 'wait_agent', 'send_input', 'get_goal', 'create_goal', 'update_goal', 'web_search']) {
+    assert.ok(names.includes(expected), `${expected} should register after its service activates`)
+  }
+})
