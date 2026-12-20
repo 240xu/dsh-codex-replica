@@ -243,8 +243,9 @@ execution:
   Model-visible MCP content-block, pagination, multi-server aggregation, and
   `outputSchema`/`structuredContent` behavior is documented in
   [`MCP-PARITY.md`](MCP-PARITY.md), with differential scenarios runnable via
-  `npm run test:parity:mcp`; that document also lists the DSH host validation
-  limits that remain outside plugin control.
+  `npm run test:parity:mcp`; the bundle's scoped host-MCP bridge bypasses the
+  host result-validation/pagination limits for Codex calls, and that document
+  records the implementation plus residual edge cases.
 - **Skills**: the preset mounts `@deepseek-ai/dsh-skill-filesystem` (default
   roots plus the bundled dsh-agent-preset skills) and `src/context.js`
   snapshots `ctx.skills` on each pre-step. A durable `codex-skills` user-role

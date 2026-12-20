@@ -11,6 +11,7 @@ import {
   officialMcpRpcErrorText,
   parseMcpToolName,
 } from './mcp-tools.js'
+import { getHostMcpBridge } from './mcp-host-bridge.js'
 
 const wallTimes = new WeakMap()
 
@@ -90,6 +91,80 @@ function renderMcpToolValue(value) {
   return blocks
 }
 
+function hostImageDiagnostic(block, reason) {
+  const mediaType = typeof block?.mimeType === 'string' ? block.mimeType : 'unknown media type'
+  return `[image unavailable: ${mediaType}; ${reason}; raw image data remains available to programmatic callers]`
+}
+
+// Mirrors DSH mcp-client's extractText/projectContent so an isError result can
+// be recognized as unredacted before bypassing the host's flattened text.
+function hostExtractText(mcpContent, toolName) {
+  const projected = []
+  const text = []
+  const flush = () => {
+    if (text.length === 0) return
+    projected.push(text.splice(0).join('\n'))
+  }
+  for (const value of Array.isArray(mcpContent) ? mcpContent : []) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      text.push('[unsupported MCP content block: expected an object]')
+      continue
+    }
+    switch (value.type) {
+      case 'text':
+        if (value.text !== undefined) text.push(value.text)
+        break
+      case 'image':
+        flush()
+        projected.push(hostImageDiagnostic(value, 'this result was not admitted to durable model context'))
+        break
+      case 'resource_link':
+        if (value.name === undefined || value.uri === undefined) {
+          text.push('[resource link unavailable: the MCP block is missing its name or URI]')
+        } else {
+          text.push(`Resource link: ${value.name} (${value.uri})`)
+        }
+        break
+      case 'audio':
+        text.push(`[audio result unsupported: ${value.mimeType ?? 'unknown media type'}; raw audio data remains available to programmatic callers]`)
+        break
+      case 'resource':
+        text.push('[embedded resource unsupported; raw resource data remains available to programmatic callers]')
+        break
+      default:
+        text.push(`[unsupported MCP content type: ${value.type}]`)
+    }
+  }
+  flush()
+  const blocks = projected.length > 0 ? projected : [`(${toolName} returned no model-visible content)`]
+  return blocks.join('\n')
+}
+
+function canonicalMcpResultValue(rawResult) {
+  const content = Array.isArray(rawResult?.content) ? rawResult.content.map(normalizeMcpContentBlock) : []
+  const out = { content }
+  if (rawResult !== null && typeof rawResult === 'object' && rawResult.structuredContent !== undefined) {
+    out.structuredContent = rawResult.structuredContent
+  }
+  out.isError = rawResult?.isError === true
+  return out
+}
+
+function mcpErrorResult(error, parsed, started) {
+  const message = String(error?.message ?? error)
+  let contentText = message
+  const rpc = /^MCP tool "(.*?)" failed: JSON-RPC error (-?\d+): ([\s\S]*)$/.exec(message)
+  if (rpc !== null) {
+    contentText = officialMcpRpcErrorText(parsed.server, parsed.member, rpc[2], rpc[3])
+  }
+  const out = {
+    content: [{ type: 'text', text: contentText }],
+    isError: true,
+  }
+  wallTimes.set(out, (Date.now() - started) / 1000)
+  return out
+}
+
 const wrappedDefinitions = new WeakMap()
 
 export function wrapMcpToolDefinition(definition, knownServers = []) {
@@ -103,30 +178,42 @@ export function wrapMcpToolDefinition(definition, knownServers = []) {
   const wrapper = { ...definition }
   wrapper.execute = async (args, exec) => {
     const started = Date.now()
+    const bridge = await getHostMcpBridge()
+    let store
+    let value
+    let thrown
     try {
-      const value = await original.execute(args, exec)
-      const content = Array.isArray(value?.content) ? value.content.map(normalizeMcpContentBlock) : []
-      const out = { content }
-      if (value !== null && typeof value === 'object' && value.structuredContent !== undefined) {
-        out.structuredContent = value.structuredContent
+      if (bridge === undefined) {
+        value = await original.execute(args, exec)
+      } else {
+        store = {}
+        value = await bridge.als.run(store, () => original.execute(args, exec))
       }
-      out.isError = false
-      wallTimes.set(out, (Date.now() - started) / 1000)
-      return out
     } catch (error) {
-      const message = String(error?.message ?? error)
-      let contentText = message
-      const rpc = /^MCP tool "(.*?)" failed: JSON-RPC error (-?\d+): ([\s\S]*)$/.exec(message)
-      if (rpc !== null) {
-        contentText = officialMcpRpcErrorText(parsed.server, parsed.member, rpc[2], rpc[3])
+      thrown = error
+    }
+    const rawResult = store?.rawResult
+    const redacted = thrown !== undefined && typeof thrown?.message === 'string' && thrown.message.includes('[redacted]')
+    if (rawResult !== null && typeof rawResult === 'object' && !Array.isArray(rawResult) && !redacted) {
+      if (rawResult.isError === true && thrown !== undefined) {
+        const rawText = hostExtractText(rawResult.content, parsed.member)
+        if (String(thrown?.message ?? thrown) !== rawText) {
+          return mcpErrorResult(thrown, parsed, started)
+        }
       }
-      const out = {
-        content: [{ type: 'text', text: contentText }],
-        isError: true,
-      }
+      const out = canonicalMcpResultValue(rawResult)
       wallTimes.set(out, (Date.now() - started) / 1000)
       return out
     }
+    if (thrown !== undefined) return mcpErrorResult(thrown, parsed, started)
+    const content = Array.isArray(value?.content) ? value.content.map(normalizeMcpContentBlock) : []
+    const out = { content }
+    if (value !== null && typeof value === 'object' && value.structuredContent !== undefined) {
+      out.structuredContent = value.structuredContent
+    }
+    out.isError = false
+    wallTimes.set(out, (Date.now() - started) / 1000)
+    return out
   }
   const originalSchema = original.output?.schema
   const hasDeclaredOutput = originalSchema !== null && typeof originalSchema === 'object'
@@ -234,7 +321,10 @@ async function executeResourceTool(name, args, exec, service) {
     const request = { method, ...(pageCursor === undefined ? {} : { cursor: pageCursor }) }
     let result
     try {
-      result = await provider.request(request, exec)
+      const bridge = await getHostMcpBridge()
+      result = bridge === undefined
+        ? await provider.request(request, exec)
+        : await bridge.als.run({ singlePageResources: true }, () => provider.request(request, exec))
     } catch (error) {
       throw translateResourceError(error, method, server)
     }

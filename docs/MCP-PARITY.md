@@ -3,8 +3,8 @@
 This note records the official Codex 0.179.0 MCP behavior measured with the
 isolated differential harness (`scripts/codex-official-mcp-parity.js` against
 `scripts/mock-mcp-parity-server.js` and the pinned official binary), the DSH
-Codex Replica alignment implemented in this bundle, and the remaining DSH host
-limitations that cannot be fixed from a plugin.
+Codex Replica alignment implemented in this bundle, and the host-bridge
+workaround that bypasses DSH's MCP result validation for model-visible parity.
 
 ## Official probe commands
 
@@ -84,15 +84,33 @@ The mock server exposes deterministic content tools (`content_blocks`,
 
 ## DSH implementation notes
 
+- `src/mcp-host-bridge.js` locates the host's already-loaded
+  `@modelcontextprotocol/client` module at runtime (via `createRequire` from
+  the real `process.argv[1]` or `DSH_INSTALL_DIR`, with no static
+  `@deepseek-ai/*` import) and wraps two `Client.prototype` methods, scoped
+  with `AsyncLocalStorage`:
+  - `_resolveOutboundCodec` returns a per-call codec proxy for `tools/call`
+    while the Codex wrapper is executing, capturing the raw MCP result before
+    DSH's host validation rejects it; outside the wrapper the original codec
+    and validation are untouched.
+  - `listResources` / `listResourceTemplates` issue a single-page
+    `this.request` when the Codex resource override is active and no cursor
+    was supplied; outside that scope the SDK's auto-aggregating behavior is
+    unchanged.
 - `src/mcp-runtime.js` wraps MCP tool definitions to:
+  - consume the captured raw MCP result when available (including
+    `outputSchema` missing/mismatched/null results, `structuredContent: null`,
+    image/audio `data:` URLs, and rich `isError` results), falling back to the
+    host error path for redacted/credential-template error text and RPC
+    errors;
   - strip DSH's host-only image `attachment` field and canonicalize content
     block key order before exposing results to classic history and Code Mode;
   - render the `Wall time: ... Output:` header, text/image/audio/resource
     blocks, prefer non-null `structuredContent`, and keep `isError` handling
     and official RPC error text;
   - override the three resource tools with Codex schemas, field ordering,
-    cursor validation, aggregate all-page traversal, `nextCursor` omission on
-    aggregate results, and official error wording.
+    cursor validation, single-server page/`nextCursor` pass-through, aggregate
+    all-page traversal with `nextCursor` omission, and official error wording.
 - `src/responses-transport.js` converts MCP/Code Mode tool content blocks into
   ordered Responses content items (`input_image` with classic
   `detail: "original"` or RLite no detail, `input_audio` for audio-capable
@@ -105,50 +123,55 @@ The mock server exposes deterministic content tools (`content_blocks`,
   type instead of flattening them to text.
 - `tests/mcp-runtime.test.js`, `tests/responses-transport.test.js`, and
   `tests/tools.test.js` cover block normalization, rendering, resource
-  pagination/aggregation, transport replay, and Code Mode media output.
+  pagination/aggregation, transport replay, and Code Mode media output;
+  `tests/mcp-host-bridge.test.js` covers the scoped codec/listResources
+  patches and reload idempotence.
   `package.json` exposes all MCP differential scenarios as
   `npm run test:parity:mcp`.
 
-## Residual DSH host limitations (documented and asserted in parity)
+## Bypassed DSH host limitations
 
-These are enforced inside DSH's `@deepseek-ai/dsh-mcp-client` / MCP SDK
-before this plugin can observe the raw MCP result, so a plugin-level workaround
-is not possible without changing the DSH host:
+The host source in `/opt/dsh-0300rc/node_modules/@deepseek-ai/dsh-mcp-client`
+originally enforced all of the following before the bundle could observe the
+raw result:
 
-1. **Single-server first-page `nextCursor`**: DSH's MCP SDK
-   `Client.listResources()` / `listResourceTemplates()` auto-aggregates all
-   pages when called without `cursor`, and DSH's bridge passes `undefined`
-   when the tool has no cursor. The official single-server first page (items
-   plus `nextCursor`) is therefore returned already aggregated with no
-   `nextCursor`. Continuation calls with an explicit `cursor` still return a
-   single server page, and aggregate all-server listing matches official
-   because it also wants all pages.
-2. **`data:` URLs in MCP image/audio `data` fields**: the host SDK validates
-   block `data` as base64 before the plugin sees it and rejects `data:...`
-   values with `Invalid Base64 string`; official accepts and preserves data
-   URLs. Normal base64 blocks work and are emitted as data URLs by the
-   replica.
-3. **`structuredContent: null`**: DSH's MCP result schema rejects null
-   `structuredContent` as `expected record, received null`; official treats
-   null as absent in classic history and preserves it in Code Mode result
-   JSON.
-4. **Advertised `outputSchema` enforcement**: DSH validates successful
-   `structuredContent` against `outputSchema` and throws for missing,
-   mismatched, or null values (`output_schema_missing`,
-   `output_schema_invalid`, `output_schema_null`), while official passes the
-   raw result/content through. Valid structured content matches exactly.
-5. **MCP `isError` rich results**: DSH throws `McpToolError` for `isError:
-   true`, flattening the result to diagnostic text. Non-text content blocks
-   (image/resource_link) and `structuredContent` are lost; official keeps the
-   full content array and structured content and exposes `isError: true` in
-   Code Mode.
-6. **Content-block key order**: DSH's host schema reconstructs
-   `resource_link` / embedded-resource objects in its own field order; the
-   replica restores the standard MCP order observed from official Codex, but
-   arbitrary non-standard key order chosen by a server is not preserved
-   through the DSH host.
+1. **`outputSchema` missing/mismatched/null**: host `createExecutor` validates
+   `specTypeSchemas.CallToolResult`, then `outputCheck.check(structuredContent)`
+   throws `MCP_INVALID_RESULT` instead of passing the server's content/value
+   through.
+2. **`structuredContent: null`**: the host MCP SDK's legacy wire
+   `CallToolResultWireSchema` rejects null `structuredContent` as
+   `expected record, received null`.
+3. **image/audio `data:` URLs**: the same wire schema validates block `data`
+   as base64 (`Invalid Base64 string`), rejecting existing `data:` URLs.
+4. **rich `isError` results**: host `createExecutor` throws `McpToolError`
+   with `extractText`/`projectContent` flattened text, dropping image,
+   resource_link, audio, embedded resource, and `structuredContent`.
+5. **single-server first-page `nextCursor`**: host
+   `McpResourceProvider.request` calls SDK `listResources(undefined, options)`
+   which runs `_listAllPages`, hiding the first page's `nextCursor`; DSH's
+   provider surface only exposes `{ request }`, `ctx.mcpManager` exposes no raw
+   connection, and the tool definition closure exposes no client.
 
-All other differences in the MCP differential scenarios are expected to be
-zero; the parity script accepts these limitations only through explicit
-predicates that also validate the exact alternate DSH shape (see
-`hostLimitations` in `scripts/codex-official-mcp-parity.js`).
+The bundle bridge resolves all five for the Codex replica's own calls. The
+formerly `*-host-limits` and pagination scenarios now compare with **no**
+allowed differences; `scripts/codex-official-mcp-parity.js` has no
+host-limitation allowlist.
+
+## Residual edge cases
+
+- **Credential-template redaction**: if the host error text contains
+  `[redacted]`, or an `isError` result's host error text differs from the
+  unredacted projection, the wrapper deliberately falls back to the host's
+  flattened redacted error instead of using the raw result, so secrets are
+  never exposed by the bypass.
+- **Uncompilable `outputSchema`**: DSH's `compileOutputCheck` can reject an
+  invalid schema before calling the server, so no raw result exists to
+  capture; this edge is outside the differential scenarios.
+- **Non-standard content-block key order**: the replica restores the standard
+  MCP field order observed from official Codex; arbitrary non-standard field
+  order chosen by a server is canonicalized rather than preserved.
+- **Host SDK resolution**: if the host's `@modelcontextprotocol/client`
+  cannot be resolved from `process.argv[1]` or `DSH_INSTALL_DIR`, the bridge
+  degrades to the original host validation behavior. The official parity
+  environment resolves the host module from the installed DSH binary.
