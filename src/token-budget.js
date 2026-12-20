@@ -5,6 +5,8 @@
 // one-shot reminder/fallback decisions live here so the bundle can reuse and
 // test the exact official wording independently.
 
+export const DEFAULT_REMINDER_MESSAGE_TEMPLATE = 'Your context window is nearly exhausted (only {n_remaining} tokens remaining) and will be automatically reset for you soon. Once reset, message items in current context window will be cleared in the new window, but notes and history items will be persistent across windows.'
+
 function firstDefined(...values) {
   for (const value of values) {
     if (value !== undefined) return value
@@ -67,9 +69,9 @@ export function normalizeTokenBudgetConfig(raw) {
     ...(reminderThresholdRaw === undefined || reminderThresholdRaw === null
       ? {}
       : { reminderThresholdTokens: positiveInteger(reminderThresholdRaw, 'reminder_threshold_tokens') }),
-    ...(reminderTemplateRaw === undefined || reminderTemplateRaw === null
-      ? {}
-      : { reminderMessageTemplate: nonEmptyString(reminderTemplateRaw, 'reminder_message_template') }),
+    reminderMessageTemplate: reminderTemplateRaw === undefined || reminderTemplateRaw === null
+      ? DEFAULT_REMINDER_MESSAGE_TEMPLATE
+      : nonEmptyString(reminderTemplateRaw, 'reminder_message_template'),
     ...(guidanceRaw === undefined || guidanceRaw === null
       ? {}
       : { guidanceMessage: nonEmptyString(guidanceRaw, 'guidance_message') }),
@@ -190,4 +192,54 @@ export function bufferedAutoCompactLimit(input) {
   if (typeof input.scopeLimit !== 'number') return undefined
   const buffer = typeof input.fallbackBufferTokens === 'number' ? input.fallbackBufferTokens : 0
   return input.scopeLimit + buffer
+}
+
+/**
+ * Compute the official token-budget status used by live reminder/fallback
+ * injection and get_context_remaining. Mirrors context_window.rs:
+ * - remaining tokens are reported against the unbuffered scope/full limits;
+ * - only a configured fallback prompt reserves the fallback buffer;
+ * - the full context window remains a hard cap regardless of scope.
+ */
+export function evaluateTokenBudgetStatus(input = {}) {
+  const activeTokens = Math.max(0, Number(input.activeTokens) || 0)
+  const autoCompactScopeTokens = input.autoCompactScopeTokens === undefined
+    ? activeTokens
+    : Math.max(0, Number(input.autoCompactScopeTokens) || 0)
+  const profile = input.profile ?? {}
+  const autoCompactScopeLimit = typeof profile.autoCompactTokenLimit === 'number'
+    ? profile.autoCompactTokenLimit
+    : undefined
+  const fullContextWindowLimit = typeof profile.fullContextWindowLimit === 'number'
+    ? profile.fullContextWindowLimit
+    : (typeof profile.usableContextWindow === 'number' ? profile.usableContextWindow : undefined)
+  const remainingFor = (limit, used) => (typeof limit === 'number'
+    ? Math.max(0, limit - used)
+    : undefined)
+  const candidates = [
+    remainingFor(autoCompactScopeLimit, autoCompactScopeTokens),
+    remainingFor(fullContextWindowLimit, activeTokens),
+  ].filter((value) => value !== undefined)
+  const baseWindowTokensRemaining = candidates.length === 0 ? undefined : Math.min(...candidates)
+  const fallbackBufferTokens = input.tokenBudgetConfig?.autoCompactFallbackPrompt !== undefined
+    ? Math.max(0, Number(input.tokenBudgetConfig?.autoCompactFallbackBufferTokens ?? 0) || 0)
+    : 0
+  const bufferedAutoCompactLimit = typeof autoCompactScopeLimit === 'number'
+    ? autoCompactScopeLimit + fallbackBufferTokens
+    : undefined
+  const fullContextWindowLimitReached = typeof fullContextWindowLimit === 'number'
+    && activeTokens >= fullContextWindowLimit
+  const tokenLimitReached = (typeof bufferedAutoCompactLimit === 'number'
+      && autoCompactScopeTokens >= bufferedAutoCompactLimit)
+    || fullContextWindowLimitReached
+  return {
+    activeTokens,
+    autoCompactScopeTokens,
+    autoCompactScopeLimit,
+    fullContextWindowLimit,
+    baseWindowTokensRemaining,
+    bufferedAutoCompactLimit,
+    fullContextWindowLimitReached,
+    tokenLimitReached,
+  }
 }

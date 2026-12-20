@@ -825,13 +825,30 @@ provider.
    `additional_tools`/multi-agent context without a top-level `tools` field,
    classic-session -> RLite model switches keep the pinned V1 deferred
    `multi_agent_v1` surface, and non-Astra GPT-6 roles compose Codex's runtime
-   multi-agent usage hints. `src/token-budget.js` provides deterministic
-   experimental token-budget config parsing, `<context_window>`/guidance/
-   reminder/fallback rendering, one-shot claim decisions, and buffered limit
-   math. Residual differences: async/remote-compaction-v2, live token-budget
-   `new_context` window resets/tool registration/reminder injection and
-   goal/context-window token-budget triggers, DSH token-meter heuristic deltas
-   near thresholds, and DSH's host compaction lock/error semantics. After a
+   multi-agent usage hints. The experimental token-budget feature is
+   implemented behind explicit config (`tokenBudget`/`features.token_budget`
+   on the codex-replica row plus `modelContextWindow`/`modelAutoCompactTokenLimit`
+   on the compaction row) and stays disabled by default. `src/token-budget.js`
+   holds the deterministic config/prompt/status helpers and
+   `src/token-budget-runtime.js` resolves deterministic window IDs and
+   per-window one-shot claims from durable session events and the token meter.
+   Classic windows expose `new_context`/`get_context_remaining` in Codex's
+   tool order; RLite adds `new_context` to `functions` additional_tools and
+   exposes `get_context_remaining` in Code Mode's nested catalog. Full contexts
+   inject `<context_window>` (developer blocks or
+   `context_window_as_tool_output` `agent.thread_hint` FunctionCallOutput) and
+   optional guidance before skills/permissions/tools. Reminders and fallback
+   prompts emit one-shot per window before the next model step. `new_context`,
+   buffered auto-limit rollover, cold-resume pre-turn rollover, and manual
+   `/compact` install a fresh window without summarization (PreCompact/
+   PostCompact hooks, window-number/context_window_id metadata, and previous
+   window correlation), and `body_after_prefix` feeds live reminder and
+   remaining-token calculations. Goal token-budget automatic budget-limit
+   steering is implemented and covered by unit tests. Residual differences:
+   async/remote-compaction-v2, model-owned `models.json` token-budget defaults
+   and the `use_history_notes_extension` history-notes surface, DSH token-meter
+   heuristic deltas near thresholds, and DSH's host compaction lock/error
+   semantics. After a
    compaction checkpoint the Codex context plugin re-injects the canonical
    initial context before the next model call after the checkpoint (no new user
    message is required), matching Codex's
@@ -1196,12 +1213,13 @@ provider.
    apps/plugins are configured and are absent from the default golden requests
    (`apps_instructions`/`plugins_instructions` occur 0 times in
    `docs/evidence/*.jsonl`), and DSH has no Codex apps/plugins source to
-   mirror. The bundle includes deterministic token-budget helpers and
-   `body_after_prefix` compaction scope; live token-budget `new_context` window
-   resets/tool registration/reminder injection, apps/plugins sections, and
-   `request_permissions` remain upstream-gated and need the corresponding
-   Codex auth/model-config and client grant protocols rather than a default-on
-   bundle change.
+   mirror. The bundle implements the experimental token-budget live flow
+   (`new_context`/`get_context_remaining` tools, `<context_window>`/guidance/
+   reminder/fallback injection, `new_context`/manual/auto window resets, and
+   `body_after_prefix`) behind explicit config so it remains off by default
+   like upstream; apps/plugins sections and `request_permissions` remain
+   upstream-gated and need the corresponding Codex auth/model-config and client
+   grant protocols rather than a default-on bundle change.
    Compaction requests now match Codex's local compaction shape: `tools: []`,
    `parallel_tool_calls: false`, `request_kind: "compaction"` with
    `compaction: {trigger:"manual", reason:"user_requested",
@@ -1367,7 +1385,20 @@ provider.
    `comp_hash` mutation across cold resume), `--scenario
    compaction-body-after-prefix` and `--scenario
    compaction-body-after-prefix-below` (`body_after_prefix` prefill baseline
-   trigger and no-trigger), and a deterministic multi-query
+   trigger and no-trigger), `--scenario token-budget-classic` (initial
+   `<context_window>`, guidance, and tool surface),
+   `--scenario token-budget-get-remaining` (`get_context_remaining` result),
+   `--scenario token-budget-reminder` (one-shot reminder across cold resume),
+   `--scenario token-budget-fallback` (buffered fallback prompt),
+   `--scenario token-budget-pre-turn-reset` (cold-resume pre-turn fresh window),
+   `--scenario token-budget-new-context` (`new_context` window reset and
+   follow-up tool), `--scenario token-budget-auto-reset` (mid-turn buffered
+   limit reset), `--scenario token-budget-body-after-prefix` (live
+   body-after-prefix remaining tokens), `--scenario token-budget-rlite` (RLite
+   tools, guidance, and context window), `--scenario token-budget-tool-output`
+   (`context_window_as_tool_output` FunctionCallOutput), `--scenario
+   token-budget-manual-compaction` (manual `/compact` local window reset), and
+   a deterministic multi-query
    `tool_search` chain), plus the exec-environment scenarios (`tty`,
    `tty-env`, `tty-parallel`, `tty-shell-env`) covering unified-exec PTY
    sessions, env probes, parallel sessions, and login-shell snapshot env
@@ -1513,6 +1544,8 @@ provider.
   `assets/gpt-6/provenance.json` records extracted prompt assets
 - `src/compaction-policy.js` — Codex 0.179.0 auto-compaction trigger policy
   (context-window limits, post-turn threshold, comp_hash/downshift decisions)
+- `src/token-budget.js`, `src/token-budget-runtime.js` — experimental
+  token-budget config/prompts/status and live window/claim runtime helpers
 - `src/responses-transport.js` — classical + RLite Responses transport
 - `src/codex-headers.js` — Codex functional HTTP request headers, metadata
   correlation, and derived User-Agent
@@ -1528,4 +1561,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 579 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 584 passing)

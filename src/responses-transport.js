@@ -8,7 +8,6 @@
 
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname } from 'node:path'
 import { homedir } from 'node:os'
@@ -32,6 +31,14 @@ import { MODEL_SWITCH_SOURCE_KIND } from './model-switch.js'
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { presetConfigOverrides } from './preset-config.js'
+import { renderContextWindowGuidance, tokenBudgetFromConfig } from './token-budget.js'
+import {
+  completedWindowCount,
+  getTokenBudgetRuntimeConfig,
+  getTokenBudgetRuntimePolicy,
+  uuidFrom,
+} from './token-budget-runtime.js'
+import { resolveModelCompactionProfile } from './compaction-policy.js'
 import { resolveTranscriptPath, runModelRequestHook } from './hooks.js'
 import { currentTurnNumber as currentHookTurnNumber, hookTurnIdForSession } from './hook-rollout.js'
 import { recallImageRecord } from './image-originals.js'
@@ -703,11 +710,6 @@ function collectWorkspaceMetadataUncached(cwd, includeChanges) {
   return { [root]: workspace }
 }
 
-function uuidFrom(seed) {
-  const hex = createHash('sha256').update(String(seed)).digest('hex')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`
-}
-
 function stableId(prefix, value) {
   return `${prefix}_${uuidFrom(`${prefix}:${value}`)}`
 }
@@ -792,6 +794,21 @@ function ensureSessionState(config, sessionId) {
   if (sessionState.turnTrigger === undefined) sessionState.turnTrigger = 'exec'
   if (sessionState.windowNumber === undefined) sessionState.windowNumber = 0
   return sessionState
+}
+
+function syncSessionWindowFromEvents(ctx, sessionId, config) {
+  if (sessionId === undefined || sessionId === null) return
+  try {
+    const session = ctx?.get?.('sessions')?.get?.(String(sessionId))
+    const events = session?.snapshotEvents?.() ?? []
+    if (events.length === 0) return
+    const completed = completedWindowCount(events)
+    const state = ensureSessionState(config, String(sessionId))
+    state.windowNumber = completed
+    state.contextWindowId = uuidFrom(`${String(sessionId)}:${completed}`)
+  } catch {
+    // Window derivation from durable events is best effort.
+  }
 }
 
 function deriveSessionModelWindow(ctx, sessionId) {
@@ -1212,6 +1229,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const modelProfile = config.__modelProfile !== undefined && reviewModel === undefined
     ? config.__modelProfile
     : (reviewProfile?.profile ?? profileFor(effectiveModel))
+  const tokenBudgetConfig = tokenBudgetFromConfig(config) ?? getTokenBudgetRuntimeConfig()
+  const tokenBudgetProfile = tokenBudgetConfig === undefined
+    ? undefined
+    : resolveModelCompactionProfile(effectiveModel, getTokenBudgetRuntimePolicy())
+  const tokenBudgetContextEnabled = tokenBudgetConfig !== undefined
+    && tokenBudgetProfile?.contextWindow !== undefined
   const useResponsesLite = config.responsesLite === true
     || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
   const rlite = useResponsesLite ? loadGpt6Assets(effectiveModel) : undefined
@@ -1247,6 +1270,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const leadingSystem = []
   let sawRealUserItem = false
   let pendingAbortedTurnMarker = false
+  const pendingRliteWorldState = []
   // DSH subagent sessions carry origin "subagent" (or a delegation depth);
   // presence of parentSession alone is not a classification signal (side/rewind
   // and historical user forks may also carry it).
@@ -1320,6 +1344,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             { cwd: config.__cwd || config.cwd, pathlessHostSkills: config.pathlessHostSkills === true },
           )
           : ''
+      if (tokenBudgetContextEnabled && !isReview
+        && typeof tokenBudgetConfig.guidanceMessage === 'string'
+        && tokenBudgetConfig.guidanceMessage.length > 0) {
+        content.push({
+          type: 'input_text',
+          text: renderContextWindowGuidance(tokenBudgetConfig.guidanceMessage),
+        })
+      }
       if (skills.trim().length > 0) {
         content.push({ type: 'input_text', text: skills })
       }
@@ -1400,13 +1432,13 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         windowBaseEffort === 'ultra' ? baseRlite.modeProactive : baseRlite.modeExplicit,
         'multi_agent_mode',
       )
-      input.push({
+      pendingRliteWorldState.push({
         type: 'message',
         id: stableId('msg', role),
         role: 'developer',
         content: [{ type: 'input_text', text: role }],
       })
-      input.push({
+      pendingRliteWorldState.push({
         type: 'message',
         id: stableId('msg', mode),
         role: 'developer',
@@ -1549,8 +1581,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }))
   }
 
+  const flushRliteWorldState = () => {
+    while (pendingRliteWorldState.length > 0) input.push(pendingRliteWorldState.shift())
+  }
   for (; index < (options.messages?.length ?? 0); index++) {
     const message = options.messages[index]
+    if (pendingRliteWorldState.length > 0 && message?.source?.kind !== 'codex-token-budget') {
+      flushRliteWorldState()
+    }
     if (pendingCompaction !== undefined
       && !(message.role === 'user' && message.source?.kind === 'codex-context')) {
       flushPendingCompaction()
@@ -1597,6 +1635,44 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             text: `<hook_prompt hook_run_id="${fragment.hookRunId}">${escapeHookPrompt(fragment.prompt)}</hook_prompt>`,
           })),
         })
+        continue
+      }
+      if (message.source?.kind === 'codex-token-budget') {
+        const texts = Array.isArray(message.content)
+          ? message.content
+            .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text)
+          : [textOfContent(message.content)]
+        const blocks = texts.length > 0 ? texts : [textOfContent(message.content)]
+        if (message.source?.form === 'tool-output') {
+          input.push({
+            type: 'function_call_output',
+            id: stableId('fco', `token_budget:${blocks.join('')}`),
+            name: 'thread_hint',
+            namespace: 'agent',
+            output: blocks.join(''),
+          })
+        } else {
+          input.push({
+            type: 'message',
+            id: stableId('msg', blocks.join('\n')),
+            role: 'developer',
+            content: blocks.map((text) => ({ type: 'input_text', text })),
+          })
+        }
+        continue
+      }
+      if (message.source?.kind === 'codex-token-budget-reminder'
+        || message.source?.kind === 'codex-token-budget-fallback') {
+        const text = textOfContent(message.content)
+        if (text.length > 0) {
+          input.push({
+            type: 'message',
+            id: stableId('msg', text),
+            role: 'developer',
+            content: [{ type: 'input_text', text }],
+          })
+        }
         continue
       }
       if (message.source?.kind === 'codex-mode'
@@ -2083,6 +2159,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     forkRendered = true
     sawRealUserItem = true
   }
+  flushRliteWorldState()
   flushPendingCompaction()
   for (const { item, anchorCallId } of anchoredHookItems) {
     const outputIndex = input.findIndex((entry) =>
@@ -2112,6 +2189,25 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       forkSnapshot !== undefined,
       legacyRliteSurface,
     )
+    const newContextTool = (options.tools ?? []).find((tool) => tool?.name === 'new_context')
+    if (newContextTool !== undefined) {
+      const spec = canonicalizeToolSpec({
+        type: 'function',
+        name: 'new_context',
+        description: newContextTool.description,
+        strict: false,
+        parameters: newContextTool.parameters,
+      })
+      additionalTools = additionalTools.map((namespace) => {
+        if (namespace.name !== 'functions') return namespace
+        if ((namespace.tools ?? []).some((tool) => tool.name === 'new_context')) return namespace
+        const tools = [...namespace.tools]
+        const listIndex = tools.findIndex((tool) => tool.name === 'list_agent_models')
+        if (listIndex === -1) tools.push(spec)
+        else tools.splice(listIndex, 0, spec)
+        return { ...namespace, tools }
+      })
+    }
     if (legacyRliteSurface) {
       const listAgentTool = (options.tools ?? []).find((tool) => tool?.name === 'list_agent_models')
       if (listAgentTool !== undefined) {
@@ -3006,6 +3102,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       session = undefined
     }
   }
+  if (options.sessionId !== undefined) syncSessionWindowFromEvents(ctx, options.sessionId, config)
   const cwd = resolveWorkspaceCwd(ctx, session, config.cwd)
   const policy = resolvePolicy(ctx, session, cwd)
   // DSH pins delegated children to approval=never for host safety, while Codex

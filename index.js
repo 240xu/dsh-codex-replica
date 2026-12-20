@@ -2,6 +2,8 @@
 // tools and the Codex world-state context injector in the preset's scope.
 
 import { registerContext } from './src/context.js'
+import { tokenBudgetFromConfig } from './src/token-budget.js'
+import { setTokenBudgetRuntimeConfig } from './src/token-budget-runtime.js'
 import { registerTools } from './src/tools.js'
 import { registerModeCommands, resolveMode } from './src/modes.js'
 import { registerHooks } from './src/hooks.js'
@@ -65,6 +67,8 @@ export function apply(ctx, config = {}) {
     hookStates: config.hookStates,
     hookOutputDir: config.hookOutputDir,
   })
+  const tokenBudget = tokenBudgetFromConfig(config)
+  setTokenBudgetRuntimeConfig(tokenBudget)
   const state = {
     startInjected: new Set(),
     modes: new Map(),
@@ -129,6 +133,14 @@ export function apply(ctx, config = {}) {
   registerContext(ctx, state, {
     updatePlanEnabled: config.enableUpdatePlan === true,
     includeDshSkills: config.includeDshSkills !== false,
+    tokenBudget,
+    hookOptions: {
+      enabled: config.hooks !== false,
+      trustProject: config.hooksTrustProject === true,
+      bypassHookTrust: config.hooksBypassTrust,
+      hookStates: config.hookStates,
+      hookOutputDir: config.hookOutputDir,
+    },
   })
   if (typeof ctx.on === 'function') {
     ctx.on('agent/disposed', ({ agent }) => {

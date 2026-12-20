@@ -3,6 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   bufferedAutoCompactLimit,
+  evaluateTokenBudgetStatus,
   normalizeTokenBudgetConfig,
   renderAutoCompactFallbackPrompt,
   renderContextRemainingText,
@@ -70,4 +71,58 @@ test('token budget reminder and fallback decisions are one-shot', () => {
   assert.deepEqual(tokenBudgetFallbackDecision({ remainingTokens: 0, allowFallback: false, prompt: 'p', claimed: false }), { emit: false, claim: false })
   assert.equal(bufferedAutoCompactLimit({ scopeLimit: 10000, fallbackBufferTokens: 16384 }), 26384)
   assert.equal(bufferedAutoCompactLimit({}), undefined)
+})
+
+test('token budget status computes remaining tokens and buffers fallback only with a prompt', () => {
+  const config = normalizeTokenBudgetConfig({
+    enabled: true,
+    auto_compact_fallback_prompt: 'Save state.',
+    auto_compact_fallback_buffer_tokens: 4000,
+  })
+  const profile = { autoCompactTokenLimit: 9000, fullContextWindowLimit: 47500 }
+  const fallback = evaluateTokenBudgetStatus({
+    activeTokens: 9500,
+    autoCompactScopeTokens: 9500,
+    profile,
+    tokenBudgetConfig: config,
+  })
+  assert.equal(fallback.baseWindowTokensRemaining, 0)
+  assert.equal(fallback.bufferedAutoCompactLimit, 13000)
+  assert.equal(fallback.tokenLimitReached, false)
+  assert.equal(fallback.fullContextWindowLimitReached, false)
+
+  const buffered = evaluateTokenBudgetStatus({
+    activeTokens: 13000,
+    autoCompactScopeTokens: 13000,
+    profile,
+    tokenBudgetConfig: config,
+  })
+  assert.equal(buffered.baseWindowTokensRemaining, 0)
+  assert.equal(buffered.tokenLimitReached, true)
+
+  const noPrompt = evaluateTokenBudgetStatus({
+    activeTokens: 9500,
+    autoCompactScopeTokens: 9500,
+    profile,
+    tokenBudgetConfig: normalizeTokenBudgetConfig({ enabled: true }),
+  })
+  assert.equal(noPrompt.bufferedAutoCompactLimit, 9000)
+  assert.equal(noPrompt.tokenLimitReached, true)
+
+  const scoped = evaluateTokenBudgetStatus({
+    activeTokens: 8600,
+    autoCompactScopeTokens: 600,
+    profile: { autoCompactTokenLimit: 1000, fullContextWindowLimit: 9500 },
+    tokenBudgetConfig: normalizeTokenBudgetConfig({ enabled: true }),
+  })
+  assert.equal(scoped.baseWindowTokensRemaining, 400)
+  assert.equal(scoped.tokenLimitReached, false)
+
+  const unbounded = evaluateTokenBudgetStatus({
+    activeTokens: 100,
+    profile: { autoCompactTokenLimit: undefined, fullContextWindowLimit: undefined },
+    tokenBudgetConfig: normalizeTokenBudgetConfig({ enabled: true }),
+  })
+  assert.equal(unbounded.baseWindowTokensRemaining, undefined)
+  assert.equal(unbounded.tokenLimitReached, false)
 })

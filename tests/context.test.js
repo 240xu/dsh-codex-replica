@@ -460,6 +460,47 @@ test('goal round prompts reframe as Codex continuation and budget_limit steering
   clearGoalTokenBudget('goal-ctx-1')
 })
 
+test('active goal token budget crossing injects budget_limit steering on the next step', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const { setGoalTokenBudget, clearGoalTokenBudget, isGoalBudgetLimited } = await import('../src/goal-state.js')
+  const listeners = new Map()
+  let paused = false
+  const goal = { id: 'goal-auto-budget', revision: 1, objective: 'Finish the task', phase: 'active', createdAt: 1700000000000, updatedAt: 1700000005000 }
+  const ctx = {
+    on(event, handler) { listeners.set(event, handler) },
+    get(name) {
+      if (name === 'goals') return { get() { return goal }, pause() { paused = true } }
+      return undefined
+    },
+  }
+  registerContext(ctx, { startInjected: new Set(['agent-auto']), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }, {})
+  const agent = {
+    id: 'agent-auto',
+    session: {
+      id: 'session-goal-auto',
+      snapshotEvents() {
+        return [
+          { seq: 1, type: 'goal/change', data: { operation: 'create' } },
+          { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 30, outputTokens: 20 } } },
+        ]
+      },
+    },
+  }
+  setGoalTokenBudget('goal-auto-budget', 40)
+  const payload = { agent, turn: 1, signal: undefined, messages: [] }
+  const next = async () => ({ kind: 'enter', messages: [] })
+  const first = await listeners.get('agent/pre-step')(payload, next)
+  assert.equal(first.messages.length, 1)
+  assert.equal(first.messages[0].source.kind, 'codex-goal-budget')
+  assert.match(first.messages[0].content[0].text, /^<codex_internal_context source="goal">\nThe active thread goal has reached its token budget\./)
+  assert.equal(isGoalBudgetLimited(agent, 'goal-auto-budget'), true)
+  const second = await listeners.get('agent/pre-step')(payload, next)
+  assert.equal(second.messages.length, 0)
+  await listeners.get('agent/turn-stopping')({ agent })
+  assert.equal(paused, true)
+  clearGoalTokenBudget('goal-auto-budget')
+})
+
 test('a resumed process reconstructs the world-state snapshot from durable context messages', async () => {
   const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')

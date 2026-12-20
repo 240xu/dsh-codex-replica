@@ -17,6 +17,8 @@ import { resolveReviewModelProfile } from './model-profiles.js'
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
   'write_stdin',
+  'new_context',
+  'get_context_remaining',
   'list_mcp_resources',
   'list_mcp_resource_templates',
   'read_mcp_resource',
@@ -66,6 +68,9 @@ const CODEX_VISIBLE_SOURCE_KINDS = new Set([
   'codex-goal-objective',
   'codex-hook-prompt',
   'codex-model-switch',
+  'codex-token-budget',
+  'codex-token-budget-reminder',
+  'codex-token-budget-fallback',
   'goal',
   'tool-goal',
 ])

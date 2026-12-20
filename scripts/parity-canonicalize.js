@@ -238,11 +238,24 @@ function normalizeRuntimeText(value, sessionMap, placeholders) {
   return normalized
 }
 
-function normalizeContent(content, sessionMap) {
+function normalizeContextWindowText(text, placeholders) {
+  if (typeof text !== 'string') return text
+  if (!text.includes('<context_window>') && !text.includes('First context window id:')
+    && !text.includes('Current context window id:')) {
+    return text
+  }
+  return text.replace(
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
+    (value) => placeholderFor(value, placeholders),
+  )
+}
+
+function normalizeContent(content, sessionMap, placeholders) {
   if (!Array.isArray(content)) return
   for (const part of content) {
     if (part && typeof part.text === 'string') {
       let text = normalizeCommandSessionsText(part.text, sessionMap)
+      text = normalizeContextWindowText(text, placeholders)
       if (text.includes('<environment_context>')) {
         // Both CLIs derive the prompt date from the wall clock; a long parity
         // run crossing midnight must not turn that runtime value into a diff.
@@ -356,12 +369,15 @@ export function canonicalize(body, options = {}, stateInput = undefined) {
           item.output = normalizeMultiAgentOutput(item.output, state)
         }
       }
+      if (item && typeof item.output === 'string' && item.output.includes('First context window id:')) {
+        item.output = normalizeContextWindowText(item.output, placeholders)
+      }
       if (item && Array.isArray(item.output) && TOOL_OUTPUT_ITEM_TYPES.has(item.type)) {
         for (const part of item.output) {
           if (part && typeof part.text === 'string') part.text = normalizeRuntimeText(part.text, sessionMap, placeholders)
         }
       }
-      if (item && item.content !== undefined) normalizeContent(item.content, sessionMap)
+      if (item && item.content !== undefined) normalizeContent(item.content, sessionMap, placeholders)
       if (item && typeof item.arguments === 'string') {
         try {
           const parsed = JSON.parse(item.arguments)

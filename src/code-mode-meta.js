@@ -39,6 +39,7 @@ export const CODEX_NESTED_BLOCKED_TOOLS = Object.freeze(new Set([
   'send_message', 'followup_task', 'interrupt_agent', 'list_agents',
   'list_agent_models', 'sleep', 'tool_search', 'web_search',
   'request_user_input_async', 'send_message_to_user_async',
+  'new_context',
 ]))
 
 const NESTED_TOOL_DESCRIPTION_SUFFIXES = new Map([
@@ -46,6 +47,7 @@ const NESTED_TOOL_DESCRIPTION_SUFFIXES = new Map([
   ['get_goal', 'Tools in the goals namespace.\n\nexec tool declaration:\n```ts\ndeclare const tools: { goals__get_goal(args: {}): Promise<unknown>; };\n```'],
   ['update_goal', 'Tools in the goals namespace.\n\nexec tool declaration:\n```ts\ndeclare const tools: { goals__update_goal(args: {\n  // Required. `paused` requires an explicit user request. Set to `complete` only when the objective is achieved and no required work remains. Set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. After a previously blocked goal is resumed, the resumed run starts a fresh blocked audit.\n  status: "complete" | "blocked" | "paused";\n}): Promise<unknown>; };\n```'],
   ['request_user_input', 'Ask the user questions.\n\nexec tool declaration:\n```ts\ndeclare const tools: { message_user__request_user_input(args: {\n  // Questions to show the user. Prefer 1 and do not exceed 3\n  questions: Array<{\n  // Short header label shown in the UI (12 or fewer chars).\n  header: string;\n  // Stable identifier for mapping answers (snake_case).\n  id: string;\n  // Provide 2-3 mutually exclusive choices. Put the recommended option first and suffix its label with "(Recommended)". Do not include an "Other" option in this list; the client will add a free-form "Other" option automatically.\n  options: Array<{\n  // One short sentence explaining impact/tradeoff if selected.\n  description: string;\n  // User-facing label (1-5 words).\n  label: string;\n}>;\n  // Single-sentence prompt shown to the user.\n  question: string;\n}>;\n}): Promise<unknown>; };\n```'],
+  ['get_context_remaining', '\n\nexec tool declaration:\n```ts\ndeclare const tools: { get_context_remaining(args: {}): Promise<{\n  // Remaining tokens in the current context window, or null when unavailable.\n  tokens_left: number | null;\n}>; };\n```'],
 ])
 
 const NESTED_SUFFIX_METADATA = new Map()

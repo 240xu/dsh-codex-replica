@@ -23,6 +23,30 @@ import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } f
 import { ensureCompactionCarryover } from './compaction-state.js'
 import { buildModelSwitchBlocks, makeModelSwitchMessage } from './model-switch.js'
 import { defaultReasoningLevelFor } from './model-profiles.js'
+import { runCompactionHook } from './hooks.js'
+import {
+  renderAutoCompactFallbackPrompt,
+  renderContextWindowBlocks,
+  renderTokenBudgetReminder,
+  tokenBudgetFallbackDecision,
+  tokenBudgetReminderDecision,
+} from './token-budget.js'
+import {
+  completedWindowCount,
+  contextWindowIdsFor,
+  getTokenBudgetRuntimeConfig,
+  getTokenBudgetRuntimePolicy,
+  hasAssistantResponseInCurrentWindow,
+  resetTokenBudgetWindowClaims,
+  resolveTokenBudgetSessionStatus,
+  sessionEventsFor,
+  sessionIdFor,
+  syncTokenBudgetWindowState,
+  takeNewContextWindowRequest,
+  tokenBudgetContextAvailable,
+  tokenBudgetSessionState,
+} from './token-budget-runtime.js'
+import { resolveModelCompactionProfile } from './compaction-policy.js'
 
 const PROJECT_DOC_MAX_BYTES = 32_768
 const PROJECT_DOC_SEPARATOR = '\n\n--- project-doc ---\n\n'
@@ -376,6 +400,9 @@ const ALLOWED_MESSAGE_SOURCES = new Set([
   'codex-goal-objective',
   'codex-hook-prompt',
   'codex-model-switch',
+  'codex-token-budget',
+  'codex-token-budget-reminder',
+  'codex-token-budget-fallback',
   'goal',
   'tool-goal',
 ])
@@ -669,6 +696,190 @@ async function injectCodexSkills(ctx, payload, messages) {
     : messages.map((message) => (message.id === existing.message.id ? catalog : message))
 }
 
+function currentModelForAgent(agent, modelSelection) {
+  if (typeof modelSelection?.model === 'string' && modelSelection.model.length > 0) return modelSelection.model
+  try {
+    const headerModel = agent?.session?.requestHeader?.()?.config?.model
+    if (typeof headerModel === 'string' && headerModel.length > 0) return headerModel
+  } catch {
+    // Fall through to the agent model selection.
+  }
+  try {
+    const selected = agent?.model?.current?.()?.model
+    if (typeof selected === 'string' && selected.length > 0) return selected
+  } catch {
+    // No model selection available.
+  }
+  return undefined
+}
+
+function makeTokenBudgetContextMessage(agent, config, windowNumber, options = {}) {
+  const sessionId = sessionIdFor(agent)
+  const ids = contextWindowIdsFor(sessionId, windowNumber)
+  const toolOutput = config?.contextWindowAsToolOutput === true
+  const blocks = renderContextWindowBlocks({
+    agentPath: options.agentPath ?? '/root',
+    ...ids,
+    contextWindowAsToolOutput: toolOutput,
+  })
+  return deepFreeze({
+    id: randomUUID(),
+    role: 'user',
+    content: blocks.map((text) => ({ type: 'text', text })),
+    source: {
+      kind: 'codex-token-budget',
+      form: toolOutput ? 'tool-output' : 'developer',
+      windowNumber,
+    },
+  })
+}
+
+function makeTokenBudgetNoticeMessage(kind, text) {
+  return deepFreeze({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind, form: 'notice' },
+  })
+}
+
+function tokenBudgetHooksEnabled(hookOptions) {
+  return hookOptions?.enabled !== false
+}
+
+function hookStopReason(outcome) {
+  if (outcome === undefined) return undefined
+  if (outcome.stop || outcome.decision === 'deny') {
+    return outcome.reason ?? 'compaction hook stopped compaction'
+  }
+  return undefined
+}
+
+/**
+ * Codex token-budget compaction: install a fresh context window without a
+ * model summarization request, while preserving the compaction lifecycle and
+ * PreCompact/PostCompact hooks.
+ * @param {any} agent
+ * @param {any} ctx
+ * @param {{ trigger?: 'auto'|'manual', sourceCommandId?: string, signal?: AbortSignal, tokenBudget?: any, hookOptions?: any, model?: string, agentPath?: string, flush?: boolean }} [options]
+ */
+export async function performTokenBudgetReset(agent, ctx, options = {}) {
+  const session = agent?.session
+  if (session === undefined) return undefined
+  const tokenBudget = options.tokenBudget ?? getTokenBudgetRuntimeConfig()
+  if (tokenBudget === undefined) return undefined
+  const trigger = options.trigger === 'manual' ? 'manual' : 'auto'
+  const sessionId = sessionIdFor(agent)
+  const events = sessionEventsFor(agent)
+  const windowNumber = completedWindowCount(events) + 1
+  const model = options.model ?? currentModelForAgent(agent)
+  const policy = getTokenBudgetRuntimePolicy()
+  const profile = resolveModelCompactionProfile(model, policy)
+  const contextEnabled = tokenBudgetContextAvailable(profile)
+  let cwd
+  try {
+    cwd = await ctx?.workingDirectory?.ensure?.(agent, options.signal)
+  } catch {
+    cwd = undefined
+  }
+  if (typeof cwd !== 'string' || cwd.length === 0) {
+    const headerCwd = agent?.session?.header?.cwd
+    cwd = typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : process.cwd()
+  }
+  const resolvedPolicy = resolvePolicy(ctx, session, cwd)
+  const hookOptions = options.hookOptions ?? {}
+  if (tokenBudgetHooksEnabled(hookOptions)) {
+    const pre = await runCompactionHook(agent, 'PreCompact', trigger, {
+      ...hookOptions,
+      ctx,
+      cwd,
+      signal: options.signal,
+    })
+    const preStop = hookStopReason(pre)
+    if (preStop !== undefined) throw new Error(preStop)
+  }
+  const fresh = []
+  if (contextEnabled) {
+    fresh.push(makeTokenBudgetContextMessage(agent, tokenBudget, windowNumber, { agentPath: options.agentPath }))
+  }
+  fresh.push(makeCodexContextMessage(cwd, resolvedPolicy))
+  const compactionId = randomUUID()
+  const lifecycle = {
+    compactionId,
+    ...(options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId }),
+  }
+  const startEvent = session.append('compaction/start', lifecycle)
+  let shadowedSeqs = []
+  let closed = false
+  try {
+    const nodes = session.surface?.nodes
+    if (Array.isArray(nodes) && nodes.length > 0) {
+      let firstIdx = 0
+      try {
+        if (session.eventAt?.(nodes[0])?.type === 'system/message') firstIdx = 1
+      } catch {
+        firstIdx = 0
+      }
+      shadowedSeqs = nodes.slice(firstIdx)
+    }
+    if (shadowedSeqs.length > 0 && fresh.length > 0) {
+      const [first, ...rest] = fresh
+      session.append('user/message', first, {
+        surfaceOp: { op: 'replace', startSeq: shadowedSeqs[0], endSeq: shadowedSeqs[shadowedSeqs.length - 1] },
+        sourceEventSeqs: [startEvent.seq, ...shadowedSeqs],
+      })
+      for (const message of rest) session.append('user/message', message, { surfaceOp: 'append' })
+    } else {
+      for (const message of fresh) session.append('user/message', message, { surfaceOp: 'append' })
+    }
+    const endEvent = session.append('compaction/end', lifecycle)
+    closed = true
+    if (options.flush === true) {
+      try {
+        const sessions = ctx?.get?.('sessions')
+        if (typeof sessions?.flush === 'function') await sessions.flush(session)
+      } catch {
+        // Persistence checkpoint is best effort in the bundle.
+      }
+    }
+    if (tokenBudgetHooksEnabled(hookOptions)) {
+      const post = await runCompactionHook(agent, 'PostCompact', trigger, {
+        ...hookOptions,
+        ctx,
+        cwd,
+        signal: options.signal,
+      })
+      const postStop = hookStopReason(post)
+      if (postStop !== undefined) throw new Error(postStop)
+    }
+    resetTokenBudgetWindowClaims(sessionId, windowNumber)
+    return {
+      compactionId,
+      ...(options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId }),
+      startSeq: startEvent.seq,
+      summarySeq: endEvent.seq,
+      endSeq: endEvent.seq,
+      shadowedSeqs: [...shadowedSeqs],
+      shadowedTokenCount: 0,
+      ...(shadowedSeqs.length > 0
+        ? { shadowedRange: { start: shadowedSeqs[0], end: shadowedSeqs[shadowedSeqs.length - 1] } }
+        : {}),
+      cwd,
+      policy: resolvedPolicy,
+      windowNumber,
+    }
+  } catch (error) {
+    if (!closed) {
+      try {
+        session.append('compaction/end', { ...lifecycle, error: String(error?.message ?? error) })
+      } catch {
+        // Best-effort close; preserve the original failure.
+      }
+    }
+    throw error
+  }
+}
+
 /**
  * Register the Codex context pre-step listener.
  * @param {any} ctx plugin context
@@ -805,6 +1016,58 @@ export function registerContext(ctx, state = {
       })
     }))
 
+    const tokenBudgetConfig = options.tokenBudget ?? getTokenBudgetRuntimeConfig()
+    let tokenBudgetContextMessage
+    let tokenBudgetStatus
+    let tokenBudgetPriorResponse = false
+    let tokenBudgetSessionId
+    if (tokenBudgetConfig !== undefined) {
+      tokenBudgetSessionId = sessionIdFor(payload.agent)
+      const events = sessionEventsFor(payload.agent)
+      const currentWindow = completedWindowCount(events)
+      const previousWindowState = tokenBudgetSessionState(tokenBudgetSessionId)
+      const hadExplicitRequest = previousWindowState.newContextRequested === true
+      syncTokenBudgetWindowState(tokenBudgetSessionId, currentWindow)
+      const model = currentModelForAgent(payload.agent, payload.modelSelection)
+      const policy = getTokenBudgetRuntimePolicy()
+      const profile = resolveModelCompactionProfile(model, policy)
+      const contextAvailable = tokenBudgetContextAvailable(profile)
+      tokenBudgetPriorResponse = hasAssistantResponseInCurrentWindow(events)
+      tokenBudgetStatus = tokenBudgetPriorResponse
+        ? resolveTokenBudgetSessionStatus({
+          ctx,
+          agent: payload.agent,
+          model,
+          tokenBudgetConfig,
+          policy,
+          profile,
+        })
+        : undefined
+      if (hadExplicitRequest || (tokenBudgetPriorResponse && tokenBudgetStatus?.tokenLimitReached === true)) {
+        if (hadExplicitRequest) takeNewContextWindowRequest(tokenBudgetSessionId)
+        const reset = await performTokenBudgetReset(payload.agent, ctx, {
+          trigger: 'auto',
+          tokenBudget: tokenBudgetConfig,
+          signal: payload.signal,
+          hookOptions: options.hookOptions,
+          model,
+        })
+        if (reset !== undefined) {
+          state.fingerprints?.set(agentKey, contextFingerprint(reset.cwd, reset.policy))
+          state.snapshots?.set(agentKey, contextSnapshot(reset.cwd, reset.policy))
+          state.startInjected.add(agentKey)
+          return { ...decision, messages }
+        }
+      }
+      if (contextAvailable) {
+        tokenBudgetContextMessage = makeTokenBudgetContextMessage(
+          payload.agent,
+          tokenBudgetConfig,
+          currentWindow,
+        )
+      }
+    }
+
     const hasContext = [...payload.messages, ...messages]
       .some((message) => message?.source?.kind === 'codex-context')
     const hasUserMessage = messages.some(
@@ -812,7 +1075,10 @@ export function registerContext(ctx, state = {
         && ALLOWED_MESSAGE_SOURCES.has(message?.source?.kind)
         && message?.source?.kind !== 'codex-context'
         && message?.source?.kind !== 'codex-skills'
-        && message?.source?.kind !== 'codex-model-switch',
+        && message?.source?.kind !== 'codex-model-switch'
+        && message?.source?.kind !== 'codex-token-budget'
+        && message?.source?.kind !== 'codex-token-budget-reminder'
+        && message?.source?.kind !== 'codex-token-budget-fallback',
     )
     const needsPostCompactionContext = !hasContext && sessionNeedsPostCompactionContext(payload.agent)
     if (needsPostCompactionContext) {
@@ -825,7 +1091,11 @@ export function registerContext(ctx, state = {
         cwd = process.cwd()
       }
       const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
-      messages = [makeCodexContextMessage(cwd, policy), ...messages]
+      messages = [
+        ...(tokenBudgetContextMessage === undefined ? [] : [tokenBudgetContextMessage]),
+        makeCodexContextMessage(cwd, policy),
+        ...messages,
+      ]
       state.fingerprints?.set(agentKey, contextFingerprint(cwd, policy))
       state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
       state.startInjected.add(agentKey)
@@ -856,7 +1126,11 @@ export function registerContext(ctx, state = {
           state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
         }
       } else {
-        messages = [makeCodexContextMessage(cwd, policy), ...messages]
+        messages = [
+          ...(tokenBudgetContextMessage === undefined ? [] : [tokenBudgetContextMessage]),
+          makeCodexContextMessage(cwd, policy),
+          ...messages,
+        ]
         state.fingerprints?.set(agentKey, fingerprint)
         state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
       }
@@ -974,6 +1248,40 @@ export function registerContext(ctx, state = {
       }
     } catch {
       // Budget steering is best effort on adapters without goal services.
+    }
+    if (tokenBudgetConfig !== undefined
+      && tokenBudgetPriorResponse
+      && tokenBudgetStatus !== undefined
+      && tokenBudgetStatus.baseWindowTokensRemaining !== undefined) {
+      const budgetState = tokenBudgetSessionState(tokenBudgetSessionId)
+      const notices = []
+      const remaining = tokenBudgetStatus.baseWindowTokensRemaining
+      const reminderDecision = tokenBudgetReminderDecision({
+        remainingTokens: remaining,
+        thresholdTokens: tokenBudgetConfig.reminderThresholdTokens,
+        claimed: budgetState.reminderClaimed,
+      })
+      if (reminderDecision.emit) {
+        budgetState.reminderClaimed = true
+        notices.push(makeTokenBudgetNoticeMessage(
+          'codex-token-budget-reminder',
+          renderTokenBudgetReminder(tokenBudgetConfig.reminderMessageTemplate, remaining),
+        ))
+      }
+      const fallbackDecision = tokenBudgetFallbackDecision({
+        remainingTokens: remaining,
+        allowFallback: tokenBudgetStatus.tokenLimitReached !== true,
+        prompt: tokenBudgetConfig.autoCompactFallbackPrompt,
+        claimed: budgetState.fallbackClaimed,
+      })
+      if (fallbackDecision.emit) {
+        budgetState.fallbackClaimed = true
+        notices.push(makeTokenBudgetNoticeMessage(
+          'codex-token-budget-fallback',
+          renderAutoCompactFallbackPrompt(tokenBudgetConfig.autoCompactFallbackPrompt),
+        ))
+      }
+      if (notices.length > 0) messages = [...notices, ...messages]
     }
     return { ...decision, messages }
   })

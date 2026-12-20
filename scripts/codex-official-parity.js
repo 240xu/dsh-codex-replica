@@ -264,7 +264,7 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
   })
 }
 
-function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, hooksEnvMode) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, hooksEnvMode, tokenBudget) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -284,6 +284,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
   if (hookStates !== undefined) trustConfig.push(`          hookStates: ${JSON.stringify(hookStates)}`)
   if (reviewModel !== undefined) trustConfig.push(`          reviewModel: ${JSON.stringify(reviewModel)}`)
   if (hooksEnvMode !== undefined) trustConfig.push(`          hooksEnvMode: ${JSON.stringify(hooksEnvMode)}`)
+  if (tokenBudget !== undefined) trustConfig.push(`          tokenBudget: ${JSON.stringify(tokenBudget)}`)
   block = block.replace('includeDshSkills: true', trustConfig.join('\n'))
   if (compactionConfig !== undefined) {
     const needle = "name: '@deepseek-ai/dsh-compaction-basic'"
@@ -320,7 +321,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, tokenBudget }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -363,7 +364,7 @@ ${additionalWritableRoots.map((root) => `      - ${JSON.stringify(root)}`).join(
         args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]
         failOnStartupError: true`).join('\n    ')}
 `
-  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, hooksEnvMode)}
+  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, hooksEnvMode, tokenBudget)}
 ${sandboxPolicyConfig}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
@@ -4960,6 +4961,338 @@ function compactionBodyAfterPrefixBelowScenario() {
   }
 }
 
+
+function tbFunctionCall(callId, name, args = '{}') {
+  return {
+    id: `fc_${callId}`, type: 'function_call', status: 'completed', call_id: callId,
+    name, arguments: args,
+  }
+}
+
+function tbUsage(input, output = 0) {
+  return {
+    input_tokens: input,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: output,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: input + output,
+  }
+}
+
+function tokenBudgetClassicScenario() {
+  return {
+    name: 'token-budget-classic',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.guidance_message="Use the model-owned context-window guidance."',
+      '-c', 'model_context_window=10000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000 },
+    tokenBudget: {
+      enabled: true,
+      guidanceMessage: 'Use the model-owned context-window guidance.',
+    },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetGetRemainingScenario() {
+  return {
+    name: 'token-budget-get-remaining',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Check remaining context.',
+    officialConfigArgs: ['-c', 'features.token_budget.enabled=true', '-c', 'model_context_window=10000'],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000 },
+    tokenBudget: { enabled: true },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(2500), output: [tbFunctionCall('remaining-call', 'get_context_remaining')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetReminderScenario() {
+  return {
+    name: 'token-budget-reminder',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Cross threshold.',
+    followup: 'Observe reminder.',
+    coldResume: true,
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.reminder_threshold_tokens=2000',
+      '-c', 'model_context_window=10000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000 },
+    tokenBudget: { enabled: true, reminderThresholdTokens: 2000 },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(8000), output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetFallbackScenario() {
+  return {
+    name: 'token-budget-fallback',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Use fallback buffer.',
+    followup: 'Observe fallback.',
+    coldResume: true,
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.auto_compact_fallback_prompt="Save the important state before rollover."',
+      '-c', 'features.token_budget.auto_compact_fallback_buffer_tokens=4000',
+      '-c', 'model_context_window=50000',
+      '-c', 'model_auto_compact_token_limit=9000',
+    ],
+    modelConfig: { contextWindow: 50000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 50000, modelAutoCompactTokenLimit: 9000 },
+    tokenBudget: {
+      enabled: true,
+      autoCompactFallbackPrompt: 'Save the important state before rollover.',
+      autoCompactFallbackBufferTokens: 4000,
+    },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(9500), output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetPreTurnResetScenario() {
+  return {
+    name: 'token-budget-pre-turn-reset',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Spend over limit.',
+    followup: 'Continue in a fresh window.',
+    coldResume: true,
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'model_context_window=10000',
+      '-c', 'model_auto_compact_token_limit=9000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000, modelAutoCompactTokenLimit: 9000 },
+    tokenBudget: { enabled: true },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(9500), output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetNewContextScenario() {
+  return {
+    name: 'token-budget-new-context',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Start a new context window.',
+    officialConfigArgs: ['-c', 'features.token_budget.enabled=true', '-c', 'model_context_window=50000'],
+    modelConfig: { contextWindow: 50000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 50000 },
+    tokenBudget: { enabled: true },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(500), output: [tbFunctionCall('new-window-call', 'new_context')] },
+        { usage: tbUsage(10000), output: [tbFunctionCall('after-reset-call', 'get_context_remaining')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetAutoResetScenario() {
+  return {
+    name: 'token-budget-auto-reset',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Trigger auto compaction.',
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'model_context_window=10000',
+      '-c', 'model_auto_compact_token_limit=9000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000, modelAutoCompactTokenLimit: 9000 },
+    tokenBudget: { enabled: true },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(9500), output: [tbFunctionCall('remaining-call', 'get_context_remaining')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetBodyAfterPrefixScenario() {
+  return {
+    name: 'token-budget-body-after-prefix',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Check remaining context.',
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'model_context_window=10000',
+      '-c', 'model_auto_compact_token_limit=7000',
+      '-c', 'model_auto_compact_token_limit_scope=body_after_prefix',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: {
+      modelContextWindow: 10000,
+      modelAutoCompactTokenLimit: 7000,
+      modelAutoCompactTokenLimitScope: 'body_after_prefix',
+    },
+    tokenBudget: { enabled: true },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(2000, 500), output: [tbFunctionCall('remaining-call', 'get_context_remaining')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetRliteScenario() {
+  return {
+    name: 'token-budget-rlite',
+    model: 'gpt-6.3-astra',
+    opaqueItemIds: true,
+    effort: 'low',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.guidance_message="Use the custom RLite guidance."',
+      '-c', 'features.token_budget.reminder_threshold_tokens=2000',
+      '-c', 'features.token_budget.reminder_message_template="Model reminder: {n_remaining} tokens remain."',
+      '-c', 'features.token_budget.auto_compact_fallback_prompt="Save state before rollover."',
+      '-c', 'features.token_budget.auto_compact_fallback_buffer_tokens=4000',
+      '-c', 'model_context_window=10000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000 },
+    tokenBudget: {
+      enabled: true,
+      guidanceMessage: 'Use the custom RLite guidance.',
+      reminderThresholdTokens: 2000,
+      reminderMessageTemplate: 'Model reminder: {n_remaining} tokens remain.',
+      autoCompactFallbackPrompt: 'Save state before rollover.',
+      autoCompactFallbackBufferTokens: 4000,
+    },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+
+function tokenBudgetToolOutputScenario() {
+  return {
+    name: 'token-budget-tool-output',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.context_window_as_tool_output=true',
+      '-c', 'model_context_window=10000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000 },
+    tokenBudget: {
+      enabled: true,
+      contextWindowAsToolOutput: true,
+    },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+
+function tokenBudgetManualCompactionScenario() {
+  return {
+    name: 'token-budget-manual-compaction',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply FIRST-REPLY.',
+    followup: 'Now reply DONE.',
+    dshFollowups: ['/compact', 'Now reply DONE.'],
+    manualCompaction: true,
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'model_context_window=10000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000 },
+    tokenBudget: { enabled: true },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
 function compactionManualScenario() {
   return {
     name: 'compaction-manual',
@@ -5386,6 +5719,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     compactionConfig,
     codexCompactionConfig,
     modelConfig,
+    tokenBudget,
     officialConfigArgs,
     review,
     reviewModel,
@@ -5584,6 +5918,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       compactionConfig,
       codexCompactionConfig,
       modelConfig,
+      tokenBudget,
       reviewModel,
       bypassHookTrust,
       hookStates,
@@ -6056,6 +6391,28 @@ const scenarios = args.scenario === 'tools'
     ? [compactionBodyAfterPrefixScenario()]
   : args.scenario === 'compaction-body-after-prefix-below'
     ? [compactionBodyAfterPrefixBelowScenario()]
+  : args.scenario === 'token-budget-classic'
+    ? [tokenBudgetClassicScenario()]
+  : args.scenario === 'token-budget-get-remaining'
+    ? [tokenBudgetGetRemainingScenario()]
+  : args.scenario === 'token-budget-reminder'
+    ? [tokenBudgetReminderScenario()]
+  : args.scenario === 'token-budget-fallback'
+    ? [tokenBudgetFallbackScenario()]
+  : args.scenario === 'token-budget-pre-turn-reset'
+    ? [tokenBudgetPreTurnResetScenario()]
+  : args.scenario === 'token-budget-new-context'
+    ? [tokenBudgetNewContextScenario()]
+  : args.scenario === 'token-budget-auto-reset'
+    ? [tokenBudgetAutoResetScenario()]
+  : args.scenario === 'token-budget-body-after-prefix'
+    ? [tokenBudgetBodyAfterPrefixScenario()]
+  : args.scenario === 'token-budget-rlite'
+    ? [tokenBudgetRliteScenario()]
+  : args.scenario === 'token-budget-tool-output'
+    ? [tokenBudgetToolOutputScenario()]
+  : args.scenario === 'token-budget-manual-compaction'
+    ? [tokenBudgetManualCompactionScenario()]
   : args.scenario === 'compaction-auto'
     ? [compactionAutoScenario()]
   : args.scenario === 'compaction-manual'

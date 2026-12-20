@@ -22,6 +22,8 @@ export const CODEX_STATIC_TOOLS = Object.freeze([
   'list_agents',
   'send_message',
   'write_stdin',
+  'new_context',
+  'get_context_remaining',
   'apply_patch',
   'update_plan',
   'view_image',

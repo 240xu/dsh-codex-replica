@@ -46,6 +46,13 @@ import { aliasChildFork, captureChildForkSnapshot, lookupResponseToolItem } from
 import { encodeV2Deliveries, isPlaintextToolCall } from './multiagent-v2-messages.js'
 import { profileFor } from './model-profiles.js'
 import { registerSkillsTools } from './skills-tools.js'
+import { renderContextRemainingText, tokenBudgetFromConfig } from './token-budget.js'
+import {
+  getTokenBudgetRuntimeConfig,
+  getTokenBudgetRuntimePolicy,
+  requestNewContextWindow,
+  resolveTokenBudgetSessionStatus,
+} from './token-budget-runtime.js'
 
 const MAX_IMAGE_BYTES = 79 * 1024 * 1024
 const MAX_AUDIO_BYTES = 50 * 1024 * 1024
@@ -730,6 +737,7 @@ export function registerTools(ctx, config = {}) {
   // Codex 0.179's gpt-5.5 default has update_plan disabled
   // (`tools.update_plan.enabled` defaults to false); keep it opt-in.
   const enableUpdatePlan = config.enableUpdatePlan === true
+  const tokenBudgetConfig = tokenBudgetFromConfig(config) ?? getTokenBudgetRuntimeConfig()
   /** @type {Map<string, { activation?: any, handle?: any, name?: string, parentId?: string, rootId?: string, taskName?: string, taskPath?: string, settled?: any }>} */
   const multiAgents = new Map()
   /** @type {Map<string, Array<{ payload: string, format: 'plaintext' | 'encrypted' }>>} */
@@ -1172,6 +1180,70 @@ export function registerTools(ctx, config = {}) {
     },
   })
 
+  if (tokenBudgetConfig !== undefined) {
+    registerTool({
+      name: 'new_context',
+      description: 'Start a new context window. Does not clear, reset, or otherwise affect environment state.',
+      parameters: objectSchema({}),
+      output: textOutput(),
+      async execute(_args, exec) {
+        const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '')
+        requestNewContextWindow(sessionId)
+        return 'A new context window will start without summarizing conversation history.'
+      },
+    })
+    registerTool({
+      name: 'get_context_remaining',
+      description: 'Get the remaining tokens in the current context window.',
+      parameters: objectSchema({}),
+      isConcurrencySafe: () => true,
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            tokens_left: {
+              oneOf: [{ type: 'integer' }, { type: 'null' }],
+              description: 'Remaining tokens in the current context window, or null when unavailable.',
+            },
+          },
+          required: ['tokens_left'],
+          additionalProperties: false,
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: renderContextRemainingText(value?.tokens_left),
+        }],
+      },
+      async execute(_args, exec) {
+        const agent = exec?.agent
+        let model
+        try {
+          model = agent?.session?.requestHeader?.()?.config?.model
+        } catch {
+          model = undefined
+        }
+        if (typeof model !== 'string' || model.length === 0) {
+          try {
+            model = agent?.model?.current?.()?.model
+          } catch {
+            model = undefined
+          }
+        }
+        const status = resolveTokenBudgetSessionStatus({
+          ctx,
+          agent,
+          model,
+          tokenBudgetConfig,
+          policy: getTokenBudgetRuntimePolicy(),
+        })
+        const tokensLeft = typeof status?.baseWindowTokensRemaining === 'number'
+          ? status.baseWindowTokensRemaining
+          : null
+        return { tokens_left: tokensLeft }
+      },
+    })
+  }
+
   registerTool({
     name: 'apply_patch',
     // Codex's native tool is FREEFORM+custom grammar. DSH's tool contract is
@@ -1494,6 +1566,16 @@ export function registerTools(ctx, config = {}) {
           return parseExecResult(typeof value === 'string' ? value : contentText(result.content))
         }
         if (dshName === 'view_image') return await nestedImageValue(exec, args, result, signal)
+        if (dshName === 'get_context_remaining') {
+          if (value !== null && typeof value === 'object' && Object.hasOwn(value, 'tokens_left')) {
+            return { tokens_left: value.tokens_left ?? null }
+          }
+          if (typeof value === 'string') {
+            const match = /^You have (\d+) tokens left in this context window\.$/.exec(value)
+            if (match !== null) return { tokens_left: Number(match[1]) }
+            if (value === 'You have unknown tokens left in this context window.') return { tokens_left: null }
+          }
+        }
         if (typeof value === 'string' && (dshName === 'get_goal' || dshName === 'create_goal' || dshName === 'update_goal')) {
           try {
             const parsed = JSON.parse(value)

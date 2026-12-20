@@ -13,6 +13,8 @@
 // after compaction-basic's listener in this preset.
 
 import { randomUUID } from 'node:crypto'
+import { performTokenBudgetReset } from './context.js'
+import { getTokenBudgetRuntimeConfig, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
 import { runCompactionHook } from './hooks.js'
 import {
   clearCompactionEffort,
@@ -198,6 +200,7 @@ export function apply(ctx, config = {}) {
   const engine = ctx.compaction ?? ctx.get?.('compaction')
   if (engine === undefined || engine === null) return
   const policy = normalizeCompactionPolicyConfig(config)
+  setTokenBudgetRuntimePolicy(policy)
   const original = {
     compactIfNeeded: engine.compactIfNeeded,
     compactPressure: engine.compactPressure,
@@ -524,6 +527,7 @@ export function apply(ctx, config = {}) {
 
   if (typeof original.compactIfNeeded === 'function') {
     engine.compactIfNeeded = async function compactIfNeeded(agent, trigger, signal) {
+      if (trigger === 'pressure' && getTokenBudgetRuntimeConfig() !== undefined) return null
       if (trigger === 'pressure') {
         const decision = decidePressureCompaction(agent)
         if (decision === null) return null
@@ -544,6 +548,7 @@ export function apply(ctx, config = {}) {
 
   if (typeof original.compactPressure === 'function') {
     engine.compactPressure = async function compactPressure(agent, header, signal, requireBelowThreshold) {
+      if (getTokenBudgetRuntimeConfig() !== undefined) return null
       const decision = decideModelSwitchCompaction(agent, header)
       if (decision === null) return null
       if (decision !== undefined) return runOfficialCompaction(agent, decision, signal)
@@ -563,6 +568,7 @@ export function apply(ctx, config = {}) {
   if (typeof ctx.on === 'function') {
     ctx.on('agent/turn-stopping', async ({ agent, signal } = {}) => {
       try {
+        if (getTokenBudgetRuntimeConfig() !== undefined) return
         if (!(policy.modelPostTurnCompactThresholdPercent > 0)) return
         if (signal?.aborted === true) return
         if (typeof meterFor()?.measure !== 'function') return
@@ -637,6 +643,51 @@ export function apply(ctx, config = {}) {
   if (typeof original.compactNow === 'function') {
     engine.compactNow = async function compactNow(agent, signal, sourceCommandId) {
       const cwd = cwdFor(agent)
+      if (getTokenBudgetRuntimeConfig() !== undefined) {
+        let task
+        try {
+          const reset = () => performTokenBudgetReset(agent, ctx, {
+            trigger: 'manual',
+            sourceCommandId,
+            signal,
+            tokenBudget: getTokenBudgetRuntimeConfig(),
+            hookOptions,
+            model: currentModelFor(agent) ?? previousModelFor(agent),
+            flush: true,
+          })
+          if (typeof agent?.runMaintenance === 'function') {
+            task = agent.runMaintenance(async (agentSignal) => {
+              const operationSignal = AbortSignal.any([agentSignal, signal])
+              try {
+                operationSignal.throwIfAborted()
+                return await performTokenBudgetReset(agent, ctx, {
+                  trigger: 'manual',
+                  sourceCommandId,
+                  signal: operationSignal,
+                  tokenBudget: getTokenBudgetRuntimeConfig(),
+                  hookOptions,
+                  model: currentModelFor(agent) ?? previousModelFor(agent),
+                  flush: true,
+                })
+              } catch (error) {
+                if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) {
+                  const cancelled = new Error('manual compaction was cancelled')
+                  cancelled.code = 'cancelled'
+                  cancelled.cause = error
+                  throw cancelled
+                }
+                operationSignal.throwIfAborted()
+                throw error
+              }
+            })
+          } else {
+            task = reset()
+          }
+        } catch (error) {
+          throw manualBusyError('manual compaction requires an idle agent with no waking queued work', error)
+        }
+        return await task
+      }
       const pre = await runCompactionHook(agent, 'PreCompact', 'manual', {
         ...hookOptions,
         cwd,

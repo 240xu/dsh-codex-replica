@@ -18,7 +18,12 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 551 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm run test:parity:token-budget` — 11 deterministic differential scenarios
+  covering classic/RLite token-budget context/tools/guidance,
+  `get_context_remaining`, reminder/fallback injection, pre-turn/new_context/
+  auto/manual window resets, `body_after_prefix`, and
+  `context_window_as_tool_output` (also appended to `test:parity`).
 - `npm run test:mock` — deterministic local mock-gateway E2E for both profiles plus DSH integration: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests), gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests), and `codex-mock-e2e-dsh.js` with a real stdio MCP server + project `.dsh/skills` fixture (classic deferred `tool_search` → MCP namespace call → `skills.read`, RLite nested MCP call + skills catalog/`skills.list`, 4 + 2 requests). Work roots use a `.git`-free temp base with isolated `TMPDIR`/`XDG_*`; profiles are minimal unless `CODEX_MOCK_PROFILE` explicitly supplies one.
 - `npm run test:parity` — differential mock-gateway verification against the
   official Codex 0.179.0 CLI (`scripts/codex-official-parity.js`) with
@@ -200,17 +205,33 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      prefill baseline (restored-history estimate on cold resume, otherwise the
      window's first server prompt size) and applies the same full-context
      hard cap/post-turn percent rules.
-   - [x] Deterministic token-budget helpers (`src/token-budget.js`): config
-     normalization, official `<context_window>`/guidance/reminder/fallback
-     rendering, `get_context_remaining` text, one-shot reminder/fallback claim
-     decisions, and buffered auto-compact limit math, covered by unit tests.
+   - [x] Live experimental token-budget flow (explicit config only, off by
+     default like upstream): preset `tokenBudget`/`features.token_budget`
+     config drives `src/token-budget.js` (config/prompt/status math) and
+     `src/token-budget-runtime.js` (deterministic window IDs, per-window
+     one-shot claims, `body_after_prefix` scope, last-usage + unreported-item
+     active tokens). Classic tool order exposes `new_context` and
+     `get_context_remaining`; RLite injects `new_context` into `functions`
+     additional_tools and `get_context_remaining` into the Code Mode nested
+     catalog. Full contexts inject `<context_window>` (developer blocks or
+     `context_window_as_tool_output` `agent.thread_hint` FunctionCallOutput)
+     plus optional guidance; reminders and fallback prompts emit one-shot
+     before the next model step; `new_context`, buffered auto-limit rollover,
+     cold-resume pre-turn rollover, and manual `/compact` install a fresh
+     window without summarization with PreCompact/PostCompact hooks and
+     correlated `window_number`/`context_window_id` metadata. Goal token-budget
+     automatic budget-limit steering is covered by a unit test for the active
+     turn trigger as well as the continuation/turn-stop paths; 11 token-budget
+     parity scenarios pass strict body/header/key-order diffing.
    - [x] Residuals kept documented rather than faked: async/remote
      `remote_compaction_v2` (requires a backend supporting remote compaction;
-     local mock/official path stays synchronous), live experimental token-budget
-     flow (`new_context` window reset/tool registration, reminder/fallback
-     injection, goal/context-window token-budget triggers), DSH tokenMeter
-     heuristic deltas near exact thresholds, and host compaction lock/error
-     semantics (post-turn failures log and preserve the completed turn).
+     local mock/official path stays synchronous), model-owned `models.json`
+     token-budget defaults and `use_history_notes_extension` history-notes
+     tools, DSH tokenMeter heuristic deltas near exact thresholds, and host
+     compaction lock/error semantics (post-turn failures log and preserve the
+     completed turn). Context-window token-budget automatic rollover is
+     implemented; the remaining goal residual is only DSH's host durable
+     `budget_limited` phase/UI enum (bundle simulates the status).
      `compaction-basic`'s automatic listener still drives pre-step cadence, so
      the model-switch path relies on the current host's `compactPressure`
      method; if a future host removes it, unknown/unsupported policy cases fall
@@ -262,11 +283,12 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      request_permissions is only registered under its feature in
      `codex-rs/core/src/tools/spec_plan.rs:1704-1710` and depends on the Codex
      app-server grant protocol), so emitting them by default would break
-     default gpt-5.5 parity. Deterministic token-budget config/prompt/claim
-     helpers and `body_after_prefix` compaction scope are implemented and
-     tested; live `new_context` resets/tools/reminder injection remain
-     upstream-gated / host-protocol work rather than default-on bundle
-     behavior.
+     default gpt-5.5 parity. The explicit-config live token-budget flow
+     (tools, context/guidance/reminder/fallback injection, `new_context`/auto/
+     manual fresh window resets, and `body_after_prefix`) is implemented and
+     tested while remaining off by default; apps/plugins sections and
+     `request_permissions` remain upstream-gated / host-protocol work rather
+     than default-on bundle behavior.
 8. [x] **Final verification and documentation** — full tests and strict
    diff/parity (exit 0), provenance (20/20), and docs truth pass completed;
    current test count is recorded under "Current verification".
