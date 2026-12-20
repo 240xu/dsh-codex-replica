@@ -202,6 +202,39 @@ const BOOTSTRAP_SOURCE = String.raw`
     else appendOutput(value);
   }
 
+  function emitContentBlock(block) {
+    if (block === null || typeof block !== 'object' || Array.isArray(block)) {
+      throw 'content expects one MCP ContentBlock';
+    }
+    if (block.type === 'text') {
+      if (typeof block.text !== 'string') throw 'content expects one MCP ContentBlock';
+      appendOutput(block.text);
+      return;
+    }
+    if (block.type === 'image' || block.type === 'audio') {
+      if (typeof block.data !== 'string') throw 'content expects one MCP ContentBlock';
+      const mimeType = typeof block.mimeType === 'string'
+        ? block.mimeType
+        : (typeof block.mime_type === 'string' ? block.mime_type : 'application/octet-stream');
+      const url = /^data:/i.test(block.data) ? block.data : 'data:' + mimeType + ';base64,' + block.data;
+      sendMediaHost(block.type, url);
+      return;
+    }
+    if (block.type === 'resource_link' || block.type === 'resource') {
+      appendOutput(JSON.stringify(block));
+      return;
+    }
+    throw 'content expects one MCP ContentBlock';
+  }
+
+  function contentOutput(value) {
+    if (value !== null && typeof value === 'object' && typeof value[Symbol.iterator] === 'function') {
+      for (const block of value) emitContentBlock(block);
+      return;
+    }
+    emitContentBlock(value);
+  }
+
   function appendGeneratedImage(value) {
     if (value === undefined || value === null) return;
     const url = mediaUrl(value, 'image_url');
@@ -290,6 +323,7 @@ const BOOTSTRAP_SOURCE = String.raw`
     notify: { value: notifyOutput, enumerable: true, writable: true, configurable: true },
     image: { value: appendImage, enumerable: true, writable: true, configurable: true },
     audio: { value: appendAudio, enumerable: true, writable: true, configurable: true },
+    content: { value: contentOutput, enumerable: true, writable: true, configurable: true },
     generatedImage: { value: appendGeneratedImage, enumerable: true, writable: true, configurable: true },
     store: { value: storeValue, enumerable: true, writable: true, configurable: true },
     load: { value: loadValue, enumerable: true, writable: true, configurable: true },

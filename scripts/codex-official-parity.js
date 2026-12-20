@@ -1618,6 +1618,24 @@ function rliteAllToolsScenario() {
   }
 }
 
+function rliteContentHelperScenario() {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const source = `content({ type: "text", text: "T1" })\ncontent([{ type: "text", text: "T2" }, { type: "text", text: "T3" }])\ncontent({ type: "image", data: "${png}", mimeType: "image/png" })\ncontent({ type: "resource_link", uri: "file:///x", name: "x", description: "d" })\ntext("END")\n`
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Emit MCP content blocks with the content helper.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_content', type: 'custom_tool_call', status: 'completed', call_id: 'call_content', name: 'exec', input: source }] },
+        okResponse('CONTENT-DONE'),
+      ],
+    },
+  }
+}
+
 function toolSearchScenario() {
   const queries = ['spawn_agent', 'goal budget token', 'user question ask', 'message', 'web search']
   const responses = queries.map((query, index) => ({
@@ -4655,6 +4673,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteStoreErrorScenario()]
   : args.scenario === 'rlite-alltools'
     ? [rliteAllToolsScenario()]
+  : args.scenario === 'rlite-content-helper'
+    ? [rliteContentHelperScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'

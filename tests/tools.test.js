@@ -2584,6 +2584,44 @@ test('Code Mode ALL_TOOLS entries and tools globals are mutable like official', 
   await dispose()
 })
 
+test('Code Mode content helper emits MCP text, media, resource, and iterable blocks', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const result = await tools.get('exec').execute({
+    input: [
+      'content({ type: "text", text: "T1" })',
+      'content([{ type: "text", text: "T2" }, { type: "text", text: "T3" }])',
+      `content({ type: "image", data: "${png}", mimeType: "image/png" })`,
+      'content({ type: "resource_link", uri: "file:///x", name: "x" })',
+      'text("END")',
+    ].join('; '),
+  }, {
+    agent: { id: 'content-agent', session: { id: 'content-session' } },
+    callId: 'c-content',
+    signal: undefined,
+  })
+  assert.match(result, /Script completed/)
+  const rendered = tools.get('exec').output.render({}, result)
+  assert.deepEqual(rendered.slice(1), [
+    { type: 'text', text: 'T1' },
+    { type: 'text', text: 'T2' },
+    { type: 'text', text: 'T3' },
+    { type: 'image', dataUrl: `data:image/png;base64,${png}` },
+    { type: 'text', text: '{"type":"resource_link","uri":"file:///x","name":"x"}' },
+    { type: 'text', text: 'END' },
+  ])
+  const invalid = await tools.get('exec').execute({
+    input: 'content("bad"); text("AFTER")',
+  }, {
+    agent: { id: 'content-agent', session: { id: 'content-session' } },
+    callId: 'c-content-bad',
+    signal: undefined,
+  })
+  assert.match(invalid, /Script failed/)
+  assert.match(invalid, /Script error:\ncontent expects one MCP ContentBlock/)
+  await dispose()
+})
+
 test('Code Mode image() and audio() render typed media blocks in output order', async () => {
   const { tools, dispose } = makeExecHarness()
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
