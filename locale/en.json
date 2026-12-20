@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "Codex Replica",
-    "description": "Adds a Codex (openai/codex v0.179.0, gpt-5.5 profile) agent preset with Codex instructions, world-state context, and core tools.",
-    "detail": "docs/DETAIL.md"
+    "description": "Adds the Codex agent preset (openai/codex v0.179.0, gpt-5.5 profile) and a provider bridge with a Codex-shaped Responses transport. Manage bridge bindings in Settings → Codex Replica; ChatGPT subscription bindings reuse the installed WSL043 subscription login, account vault, model catalog, and dedicated proxy. Requests from those bindings are reshaped by this bundle, and configuration saves go through DSH's config editor."
   }
 }

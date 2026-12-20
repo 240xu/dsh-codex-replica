@@ -2,7 +2,7 @@
   "name": "@local/dsh-codex-replica",
   "version": "0.1.0",
   "private": true,
-  "description": "Codex (v0.179.0 gpt-5.5) model-visible replica for DeepSeek Harness: preset codex, Codex prompt/world-state context and core tools.",
+  "description": "Codex (v0.179.0 gpt-5.5) model-visible replica for DeepSeek Harness: codex agent preset, Codex prompt/world-state context, core tools, and provider bridge settings.",
   "type": "module",
   "license": "MIT",
   "main": "index.js",
@@ -35,7 +35,7 @@
   },
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.3.0-rc.1"
+    "dsh": "^0.3.0-rc.3"
   },
   "dsh": {
     "bundle": {

@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "Codex 复刻",
-    "description": "新增 Codex（openai/codex v0.179.0，gpt-5.5 档）agent 预设，带 Codex 指令、世界状态上下文与核心工具。",
-    "detail": "docs/DETAIL.md"
+    "description": "新增 Codex agent 预设（openai/codex v0.179.0，gpt-5.5 档）以及使用 Codex 形状 Responses 传输的供应商桥接。可在「设置 → Codex Replica」管理桥接绑定；ChatGPT 订阅绑定复用已安装的 WSL043 订阅登录、账号 vault、模型目录与专用代理。来自这些绑定的请求由本 bundle 重新整形，配置保存通过 DSH 的 config editor 完成。"
   }
 }

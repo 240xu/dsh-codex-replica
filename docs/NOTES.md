@@ -17,7 +17,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 208 tests passing at the time of this note.
+- `npm test` — 210 tests passing at the time of this note.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -136,6 +136,13 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     shaping toggles; tests cover normalization, rollback, read-only and write
     validation. See `docs/SUBSCRIPTION.md`.
 
+
+12. [x] **Bundle metadata compliance** — localized `meta.description` now covers
+    bridge/settings usage and limitations, `meta.detail` was removed for the
+    README fallback (the old multi-section `docs/DETAIL.md` was deleted), the
+    icon was redrawn as a self-contained 36x36 mark, and `engines.dsh` now
+    matches the running `0.3.0-rc.3` prerelease (`^0.3.0-rc.3`). Tests cover the
+    manifest/icon/locale rules.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

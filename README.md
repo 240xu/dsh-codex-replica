@@ -32,3 +32,27 @@ It supplies:
   `docs/SUBSCRIPTION.md`.
 
 See `docs/PARITY.md` for what is exact and what is protocol-mapped.
+
+## Usage
+
+- Open a new session and choose the **Codex Replica** agent preset (`codex`).
+- Manage provider bridge bindings in **Settings → Codex Replica** (source
+  provider, bridge route id, auth mode, upstream URL, Codex shaping toggles).
+  Saving uses DSH's config editor and reloads the bridge plugin.
+- For the ChatGPT subscription route, sign in under **Settings → Codex
+  subscription** first (the installed `dsh-codex-subscription` bundle owns the
+  account vault and login UI), then select **Codex Replica (ChatGPT
+  Subscription)** in the model picker.
+
+## Limitations and data flow
+
+- The subscription bridge depends on the installed WSL043
+  `dsh-codex-subscription` plugin for login/settings UI and the model catalog;
+  its dedicated proxy file must be configured (`DSH_CODEX_SUBSCRIPTION_PROXY` or
+  `$DSH_HOME/codex-subscription.proxy`, fail-closed).
+- Model requests shaped by the Codex Responses transport are sent to the
+  configured upstream endpoint (ChatGPT backend for subscription bindings or
+  the configured OpenAI-compatible endpoint for API-key bindings). The optional
+  `captureFile` transport option writes request bodies locally when configured.
+- Known model-visible and host-only residuals are listed in `docs/PARITY.md`
+  and `docs/NOTES.md`.
