@@ -1196,6 +1196,13 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   /** @type {Map<string, string>} call id -> tool name */
   const callNames = new Map()
+  const anchoredHookItems = []
+  const escapeHookPrompt = (value) => String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
 
   let forkRendered = false
   const appendForkHistory = (payload) => {
@@ -1314,19 +1321,24 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     if (message.role === 'user') {
       if (message.source?.kind === 'codex-skills') continue
       if (message.source?.kind === 'codex-hook-prompt') {
-        const prompt = String(message.source.prompt ?? textOfContent(message.content))
-        const escaped = prompt
-          .replaceAll('&', '&amp;')
-          .replaceAll('<', '&lt;')
-          .replaceAll('>', '&gt;')
-          .replaceAll('"', '&quot;')
-          .replaceAll("'", '&#39;')
-        const runId = String(message.source.hookRunId ?? '')
+        const sourceFragments = Array.isArray(message.source.fragments) && message.source.fragments.length > 0
+          ? message.source.fragments
+          : [{ prompt: message.source.prompt ?? textOfContent(message.content), hookRunId: message.source.hookRunId ?? '' }]
+        const fragments = sourceFragments.map((fragment) => ({
+          prompt: String(fragment?.prompt ?? ''),
+          hookRunId: String(fragment?.hookRunId ?? ''),
+        }))
+        const idSeed = fragments.length === 1
+          ? `hook_prompt:${fragments[0].hookRunId}:${fragments[0].prompt}`
+          : `hook_prompt:${fragments.map((fragment) => `${fragment.hookRunId}:${fragment.prompt}`).join('|')}`
         input.push({
           type: 'message',
-          id: stableId('msg', `hook_prompt:${runId}:${prompt}`),
+          id: stableId('msg', idSeed),
           role: 'user',
-          content: [{ type: 'input_text', text: `<hook_prompt hook_run_id="${runId}">${escaped}</hook_prompt>` }],
+          content: fragments.map((fragment) => ({
+            type: 'input_text',
+            text: `<hook_prompt hook_run_id="${fragment.hookRunId}">${escapeHookPrompt(fragment.prompt)}</hook_prompt>`,
+          })),
         })
         continue
       }
@@ -1345,13 +1357,36 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         else input[1].content.splice(toolsIndex, 0, modePart)
         continue
       }
-      if (message.source?.kind === 'codex-mode' || message.source?.kind === 'codex-hook') {
+      if (message.source?.kind === 'codex-mode') {
         input.push({
           type: 'message',
           id: stableId('msg', textOfContent(message.content)),
           role: 'developer',
           content: [{ type: 'input_text', text: textOfContent(message.content) }],
         })
+        continue
+      }
+      if (message.source?.kind === 'codex-hook') {
+        const texts = Array.isArray(message.content)
+          ? message.content
+            .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text)
+          : []
+        const contextTexts = texts.length > 0 ? texts : [textOfContent(message.content)]
+        const anchored = message.source.placement === 'before-tool-output'
+          && typeof message.source.toolUseId === 'string'
+          && message.source.toolUseId.length > 0
+        for (const text of contextTexts) {
+          if (text.length === 0) continue
+          const item = {
+            type: 'message',
+            id: stableId('msg', text),
+            role: 'developer',
+            content: [{ type: 'input_text', text }],
+          }
+          if (anchored) anchoredHookItems.push({ item, anchorCallId: message.source.toolUseId })
+          else input.push(item)
+        }
         continue
       }
       if (message.source?.kind === 'subagent-settled') {
@@ -1736,6 +1771,23 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     sawRealUserItem = true
   }
   flushPendingCompaction()
+  for (const { item, anchorCallId } of anchoredHookItems) {
+    const outputIndex = input.findIndex((entry) =>
+      (entry?.type === 'function_call_output' || entry?.type === 'custom_tool_call_output')
+      && entry.call_id === anchorCallId)
+    if (outputIndex !== -1) {
+      input.splice(outputIndex, 0, item)
+      continue
+    }
+    const callIndex = input.findIndex((entry) =>
+      (entry?.type === 'function_call' || entry?.type === 'custom_tool_call')
+      && entry.call_id === anchorCallId)
+    if (callIndex !== -1) {
+      input.splice(callIndex + 1, 0, item)
+      continue
+    }
+    input.push(item)
+  }
   if (rlite !== undefined && !isCompaction) {
     const v2Surface = modelProfile?.multiAgentVersion === 'v2'
     let additionalTools = filterRliteAdditionalTools(rlite.additionalTools, options, isReview, isSubagent, v2Surface)

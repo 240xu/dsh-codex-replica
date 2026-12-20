@@ -1007,3 +1007,644 @@ test('SubagentStop runs on serial turn-stopping and blocks child stop with a con
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('hooks.json parser tolerates description, unknown events, and observer events', () => {
+  const parsed = parseHooksConfig({
+    description: 'Codex hooks compatibility fixture',
+    hooks: {
+      PreModelRequest: [{ hooks: [{ type: 'command', command: 'echo pre-model' }] }],
+      PostModelRequest: [{ hooks: [{ type: 'command', command: 'echo post-model' }] }],
+      FutureEvent: [{ hooks: [{ type: 'command', command: 'echo future' }] }],
+      SessionStart: [{ hooks: [{ type: 'command', command: 'echo start' }] }],
+    },
+  })
+  assert.equal(parsed.SessionStart?.[0]?.hooks?.[0]?.command, 'echo start')
+  assert.equal(parsed.PreModelRequest?.[0]?.hooks?.[0]?.command, 'echo pre-model')
+  assert.equal(parsed.PostModelRequest?.[0]?.hooks?.[0]?.command, 'echo post-model')
+  assert.equal(parsed.FutureEvent, undefined)
+})
+
+test('PreToolUse deny keeps additionalContext and anchors it to the tool call', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-deny-context-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreToolUse: [{
+          matcher: 'Bash',
+          hooks: [{
+            type: 'command',
+            command: `printf '{"decision":"block","reason":"no bash","hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"DENY-CTX"}}'`,
+          }],
+        }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const injected = []
+    const agent = { id: 'a1', session: { id: 's1', header: {} }, inject(message) { injected.push(message) } }
+    const denied = await listeners.get('tools/pre-execute')(
+      { name: 'exec_command', arguments: { cmd: 'ls' }, callId: 'call-deny', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(denied.kind, 'deny')
+    assert.equal(denied.reason, 'Command blocked by PreToolUse hook: no bash')
+    assert.equal(injected.length, 1)
+    assert.equal(injected[0].source.kind, 'codex-hook')
+    assert.equal(injected[0].source.toolUseId, 'call-deny')
+    assert.equal(injected[0].source.placement, 'before-tool-output')
+    assert.equal(injected[0].content[0].text, 'DENY-CTX')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('PreToolUse and PostToolUse additionalContext carry before-output tool anchors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-anchor-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreToolUse: [{
+          matcher: 'Bash',
+          hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"PRE-CTX"}}'` }],
+        }],
+        PostToolUse: [{
+          matcher: 'Bash',
+          hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"POST-CTX"}}'` }],
+        }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const injected = []
+    const agent = { id: 'a1', session: { id: 's1', header: {} }, inject(message) { injected.push(message) } }
+    const allowed = await listeners.get('tools/pre-execute')(
+      { name: 'exec_command', arguments: { cmd: 'true' }, callId: 'call-anchor', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(allowed.kind, 'allow')
+    assert.equal(injected.length, 1)
+    assert.equal(injected[0].source.toolUseId, 'call-anchor')
+    assert.equal(injected[0].source.placement, 'before-tool-output')
+    assert.equal(injected[0].content[0].text, 'PRE-CTX')
+    const post = await listeners.get('tools/post-execute')(
+      { name: 'exec_command', arguments: { cmd: 'true' }, callId: 'call-anchor', agent, signal: undefined },
+      { isError: false, content: [{ type: 'text', text: 'Chunk ID: abc\nWall time: 0.1 seconds\nProcess exited with code 0\nOriginal token count: 0\nOutput:\n' }] },
+      async () => ({ kind: 'accept' }),
+    )
+    assert.equal(post.kind, 'accept')
+    assert.equal(post.additionalContexts.length, 1)
+    assert.equal(post.additionalContexts[0].source.toolUseId, 'call-anchor')
+    assert.equal(post.additionalContexts[0].source.placement, 'before-tool-output')
+    assert.equal(post.additionalContexts[0].content[0].text, 'POST-CTX')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Stop hooks use Codex hook_run_id and aggregate multiple blocking hooks', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-stop-id-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        Stop: [{
+          hooks: [
+            { type: 'command', command: `printf '{"decision":"block","reason":"first"}'` },
+            { type: 'command', command: `printf '{"decision":"block","reason":"second"}'` },
+          ],
+        }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const steered = []
+    const agent = { id: 'agent-stop', session: { id: 'sess-stop', header: {} }, steer(message) { steered.push(message) } }
+    await listeners.get('agent/turn-stopping')({ agent, turn: 1, signal: undefined })
+    const hooksPath = join(home, 'hooks.json')
+    assert.equal(steered.length, 1)
+    assert.equal(steered[0].source.kind, 'codex-hook-prompt')
+    assert.deepEqual(steered[0].source.fragments, [
+      { prompt: 'first', hookRunId: `stop:0:${hooksPath}` },
+      { prompt: 'second', hookRunId: `stop:1:${hooksPath}` },
+    ])
+    assert.deepEqual(steered[0].content.map((part) => part.text), ['first', 'second'])
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Stop hooks do not cap repeated blocking continuations at eight', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-stop-uncapped-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: { Stop: [{ hooks: [{ type: 'command', command: `printf '{"decision":"block","reason":"again"}'` }] }] },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const steered = []
+    const agent = { id: 'agent-stop', session: { id: 'sess-stop', header: {} }, steer(message) { steered.push(message) } }
+    for (let index = 0; index < 10; index += 1) {
+      await listeners.get('agent/turn-stopping')({ agent, turn: 1, signal: undefined })
+    }
+    assert.equal(steered.length, 10)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('hook stdin payload carries approval policy, current model, turn id, transcript path, workdir cwd, and raw output', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-payload-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    const preLog = join(dir, 'pre.jsonl')
+    const postLog = join(dir, 'post.jsonl')
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreToolUse: [{
+          matcher: 'Bash',
+          hooks: [{ type: 'command', command: `cat >> ${JSON.stringify(preLog)}; echo >> ${JSON.stringify(preLog)}; printf '{}'` }],
+        }],
+        PostToolUse: [{
+          matcher: 'Bash',
+          hooks: [{ type: 'command', command: `cat >> ${JSON.stringify(postLog)}; echo >> ${JSON.stringify(postLog)}; printf '{}'` }],
+        }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const transcriptPath = join(dir, 'sessions', 'sess-payload.jsonl')
+    const transcriptBySession = new Map([['sess-payload', transcriptPath]])
+    let approvalPolicy = 'never'
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+      get(name) {
+        if (name === 'approval') return { effectivePolicy: () => approvalPolicy }
+        if (name === 'sessionPersistence') {
+          return { stat: async (id) => ({ location: { path: transcriptBySession.get(String(id)) } }) }
+        }
+        return undefined
+      },
+    }
+    registerHooks(ctx, { model: 'fallback-model', hookOutputDir: join(dir, 'outputs') })
+    const session = {
+      id: 'sess-payload',
+      header: { cwd: dir },
+      snapshotEvents: () => [{ type: 'turn/start', data: { turn: 4 } }],
+      requestContext: () => ({ model: 'gpt-5.5-current' }),
+    }
+    const agent = { id: 'agent-payload', session, model: { current: () => ({ model: 'gpt-5.5-current' }) }, inject() {}, steer() {} }
+    const pre = await listeners.get('tools/pre-execute')(
+      { name: 'exec_command', arguments: { cmd: 'pwd', workdir: 'sub' }, callId: 'call-1', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(pre.kind, 'allow')
+    const prePayload = JSON.parse((await readFile(preLog, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(prePayload.permission_mode, 'bypassPermissions')
+    assert.equal(prePayload.model, 'gpt-5.5-current')
+    assert.equal(prePayload.turn_id, '4')
+    assert.equal(prePayload.transcript_path, transcriptPath)
+    assert.equal(prePayload.cwd, join(dir, 'sub'))
+    assert.equal(prePayload.tool_use_id, 'call-1')
+    assert.deepEqual(prePayload.tool_input, { command: 'pwd' })
+    approvalPolicy = 'ask'
+    await listeners.get('tools/pre-execute')(
+      { name: 'exec_command', arguments: { cmd: 'pwd', workdir: 'sub' }, callId: 'call-2', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    const secondPre = JSON.parse((await readFile(preLog, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(secondPre.permission_mode, 'default')
+
+    const formatted = 'Chunk ID: abc123\nWall time: 0.1234 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nRAW-OUT\n'
+    const post = await listeners.get('tools/post-execute')(
+      { name: 'exec_command', arguments: { cmd: 'pwd', workdir: 'sub' }, callId: 'call-1', agent, signal: undefined },
+      { isError: false, content: [{ type: 'text', text: formatted }] },
+      async () => ({ kind: 'accept' }),
+    )
+    assert.equal(post.kind, 'accept')
+    const postPayload = JSON.parse((await readFile(postLog, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(postPayload.tool_response, 'RAW-OUT\n')
+    assert.equal(postPayload.cwd, join(dir, 'sub'))
+    assert.equal(postPayload.permission_mode, 'default')
+    assert.equal(postPayload.turn_id, '4')
+    assert.equal(postPayload.transcript_path, transcriptPath)
+    assert.equal(postPayload.tool_use_id, 'call-1')
+
+    const running = 'Chunk ID: def456\nWall time: 0.1234 seconds\nProcess running with session ID 42\nOriginal token count: 2\nOutput:\nrun\n'
+    await listeners.get('tools/post-execute')(
+      { name: 'exec_command', arguments: { cmd: 'sleep 1', workdir: 'sub' }, callId: 'call-running', agent, signal: undefined },
+      { isError: false, content: [{ type: 'text', text: running }] },
+      async () => ({ kind: 'accept' }),
+    )
+    const runningPayload = JSON.parse((await readFile(postLog, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(runningPayload.tool_response, running)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('SubagentStart continue:false stays non-blocking and SubagentStart/Stop use Codex payload fields', async () => {
+  const { runSubagentStartHook } = await import('../src/hooks.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-sub-fields-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    const log = join(dir, 'subagent.jsonl')
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        SubagentStart: [{
+          matcher: 'default',
+          hooks: [{
+            type: 'command',
+            command: `cat >> ${JSON.stringify(log)}; echo >> ${JSON.stringify(log)}; printf '{"continue":false,"stopReason":"skip child","hookSpecificOutput":{"hookEventName":"SubagentStart","additionalContext":"child context"}}'`,
+          }],
+        }],
+        SubagentStop: [{
+          matcher: 'default',
+          hooks: [{
+            type: 'command',
+            command: `cat >> ${JSON.stringify(log)}; echo >> ${JSON.stringify(log)}; printf '{}'`,
+          }],
+        }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const rootTranscript = join(dir, 'sessions', 'root-session.jsonl')
+    const childTranscript = join(dir, 'sessions', 'child-session.jsonl')
+    const transcriptBySession = new Map([['root-session', rootTranscript], ['child-session', childTranscript]])
+    const headers = new Map([
+      ['root-session', { id: 'root-session', cwd: dir }],
+      ['child-session', { id: 'child-session', parentSession: 'root-session', origin: 'subagent', cwd: dir }],
+    ])
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+      get(name) {
+        if (name === 'sessions') {
+          return {
+            get: (id) => (headers.has(String(id)) ? { id, header: headers.get(String(id)) } : undefined),
+          }
+        }
+        if (name === 'sessionPersistence') {
+          return { stat: async (id) => ({ location: { path: transcriptBySession.get(String(id)) } }) }
+        }
+        if (name === 'approval') return { effectivePolicy: () => 'ask' }
+        return undefined
+      },
+    }
+    registerHooks(ctx, { model: 'fallback-model', hookOutputDir: join(dir, 'outputs') })
+    const parent = {
+      id: 'root-session',
+      session: {
+        id: 'root-session',
+        header: { id: 'root-session', cwd: dir },
+        snapshotEvents: () => [{ type: 'turn/start', data: { turn: 2 } }],
+        requestContext: () => ({ model: 'gpt-5.5-parent' }),
+      },
+      model: { current: () => ({ model: 'gpt-5.5-parent' }) },
+      inject() {},
+      steer() {},
+    }
+    const started = await runSubagentStartHook(ctx, parent, 'child-session', dir, undefined, {
+      model: 'fallback-model',
+      hookOutputDir: join(dir, 'outputs'),
+    })
+    assert.equal(started.outcome.stop, false)
+    assert.equal(started.outcome.decision, undefined)
+    assert.ok(started.context)
+    assert.equal(started.context.content[0].text, 'child context')
+    const startPayload = JSON.parse((await readFile(log, 'utf8')).trim().split('\n')[0])
+    assert.equal(startPayload.hook_event_name, 'SubagentStart')
+    assert.equal(startPayload.session_id, 'root-session')
+    assert.equal(startPayload.agent_id, 'child-session')
+    assert.equal(startPayload.agent_type, 'default')
+    assert.equal(startPayload.cwd, dir)
+    assert.equal(startPayload.permission_mode, 'default')
+    assert.equal(startPayload.transcript_path, childTranscript)
+
+    const child = {
+      id: 'child-session',
+      session: {
+        id: 'child-session',
+        header: headers.get('child-session'),
+        snapshotEvents: () => [
+          { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'partial work' }] } } },
+        ],
+        requestContext: () => ({ model: 'gpt-5.5-child' }),
+      },
+      model: { current: () => ({ model: 'gpt-5.5-child' }) },
+      inject(message) { this.injected = message },
+      steer() {},
+    }
+    const preStep = await listeners.get('agent/pre-step')(
+      { agent: child, messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] }], signal: undefined },
+      async () => ({ kind: 'enter', messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'work' }] }] }),
+    )
+    assert.equal(preStep.kind, 'enter')
+    assert.equal(preStep.messages.at(-1).content[0].text, 'child context')
+
+    await listeners.get('agent/turn-stopping')({ agent: child, turn: 2, signal: undefined })
+    const lines = (await readFile(log, 'utf8')).trim().split('\n')
+    const stopPayload = JSON.parse(lines.at(-1))
+    assert.equal(stopPayload.hook_event_name, 'SubagentStop')
+    assert.equal(stopPayload.session_id, 'root-session')
+    assert.equal(stopPayload.agent_id, 'child-session')
+    assert.equal(stopPayload.agent_type, 'default')
+    assert.equal(stopPayload.transcript_path, rootTranscript)
+    assert.equal(stopPayload.agent_transcript_path, childTranscript)
+    assert.equal(stopPayload.last_assistant_message, 'partial work')
+    assert.equal(stopPayload.permission_mode, 'default')
+    assert.equal(stopPayload.model, 'gpt-5.5-child')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('async hook systemMessage stays out of model-visible hook context', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-async-warning-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        SessionStart: [{
+          hooks: [{
+            type: 'command',
+            async: true,
+            command: `node -e "setTimeout(() => console.log(JSON.stringify({systemMessage:'async warning',hookSpecificOutput:{hookEventName:'SessionStart',additionalContext:'async context'}})), 20)"`,
+          }],
+        }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const events = []
+    const agent = {
+      id: 'a-async-warning',
+      session: { id: 's-async-warning', header: {}, append(type, data) { events.push({ type, data }) } },
+      inject() {},
+      steer() {},
+    }
+    await listeners.get('agent/created')({ agent, source: 'startup', signal: undefined })
+    await waitForCondition(
+      () => events.some((event) => event.type === 'hook/result'),
+      { timeoutMs: 15_000, message: 'async hook did not complete' },
+    )
+    const messages = [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }]
+    const result = await listeners.get('agent/pre-step')({ agent, messages, signal: undefined }, async () => ({ kind: 'enter', messages }))
+    const context = result.messages.find((message) => message.source?.kind === 'codex-hook')
+    assert.ok(context)
+    assert.match(context.content[0].text, /async context/)
+    assert.doesNotMatch(context.content[0].text, /async warning/)
+    const resultEvent = events.find((event) => event.type === 'hook/result')
+    assert.equal(resultEvent.data.warning, 'async warning')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('PostToolUse continue:false uses reason, stopReason, and Codex fallback wording', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-post-stop-'))
+  try {
+    const run = async (command) => {
+      const config = parseHooksConfig({
+        hooks: { PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }] },
+      })
+      return runHookEvent(config, 'PostToolUse', { hook_event_name: 'PostToolUse' }, { cwd: dir, matcherInput: 'Bash' })
+    }
+    const withReason = await run(`printf '{"continue":false,"stopReason":"STOP-REASON","reason":"REASON"}'`)
+    assert.equal(withReason.stop, true)
+    assert.equal(withReason.reason, 'REASON')
+    const withStopReason = await run(`printf '{"continue":false,"stopReason":"STOP-REASON"}'`)
+    assert.equal(withStopReason.stop, true)
+    assert.equal(withStopReason.reason, 'STOP-REASON')
+    const bare = await run(`printf '{"continue":false}'`)
+    assert.equal(bare.stop, true)
+    assert.equal(bare.reason, 'PostToolUse hook stopped execution')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('compaction hooks use trigger matcher and omit permission_mode from stdin', async () => {
+  const { runCompactionHook } = await import('../src/hooks.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-compact-payload-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    const log = join(dir, 'compact.jsonl')
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreCompact: [{
+          matcher: 'manual',
+          hooks: [{ type: 'command', command: `cat >> ${JSON.stringify(log)}; echo >> ${JSON.stringify(log)}; printf '{}'` }],
+        }],
+        PostCompact: [{
+          hooks: [{ type: 'command', command: `cat >> ${JSON.stringify(log)}; echo >> ${JSON.stringify(log)}; printf '{}'` }],
+        }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const agent = {
+      id: 'a-compact',
+      session: {
+        id: 'sess-compact',
+        header: { cwd: dir },
+        snapshotEvents: () => [{ type: 'turn/start', data: { turn: 3 } }],
+        requestContext: () => ({ model: 'gpt-5.5-compact' }),
+      },
+      model: { current: () => ({ model: 'gpt-5.5-compact' }) },
+      inject() {},
+      steer() {},
+    }
+    const auto = await runCompactionHook(agent, 'PreCompact', 'auto', { cwd: dir, hookOutputDir: join(dir, 'outputs') })
+    assert.equal(auto.results.length, 0)
+    const manual = await runCompactionHook(agent, 'PreCompact', 'manual', { cwd: dir, hookOutputDir: join(dir, 'outputs') })
+    assert.equal(manual.results.length, 1)
+    const post = await runCompactionHook(agent, 'PostCompact', 'auto', { cwd: dir, hookOutputDir: join(dir, 'outputs') })
+    assert.equal(post.results.length, 1)
+    const lines = (await readFile(log, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(lines.length, 2)
+    assert.equal(lines[0].hook_event_name, 'PreCompact')
+    assert.equal(lines[0].trigger, 'manual')
+    assert.equal(lines[0].turn_id, '3')
+    assert.equal(lines[0].model, 'gpt-5.5-compact')
+    assert.equal(Object.hasOwn(lines[0], 'permission_mode'), false)
+    assert.equal(lines[1].hook_event_name, 'PostCompact')
+    assert.equal(lines[1].trigger, 'auto')
+    assert.equal(Object.hasOwn(lines[1], 'permission_mode'), false)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('PreToolUse updatedInput covers view_image/generic tools and preserves environment selectors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-updated-generic-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    const listenersFor = (homeDir) => {
+      const listeners = new Map()
+      const ctx = {
+        on(event, handler) { listeners.set(event, handler) },
+        workingDirectory: { async ensure() { return dir } },
+      }
+      registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+      return listeners
+    }
+    process.env.CODEX_HOME = home
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreToolUse: [{
+          hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"path":"image.png"}}}'` }],
+        }],
+      },
+    }), 'utf8')
+    let listeners = listenersFor(home)
+    const agent = { id: 'a', session: { id: 'sess', header: {} }, inject() {}, steer() {} }
+    const view = await listeners.get('tools/pre-execute')(
+      { name: 'view_image', arguments: { path: 'other.png' }, callId: 'call-view', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(view.kind, 'allow')
+    assert.deepEqual(consumeHookInputRewrite('call-view', 'sess'), { path: 'image.png' })
+
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreToolUse: [{
+          hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"foo":"bar","environment_id":"same"}}}'` }],
+        }],
+      },
+    }), 'utf8')
+    listeners = listenersFor(home)
+    const generic = await listeners.get('tools/pre-execute')(
+      { name: 'custom_tool', arguments: { foo: 'old', environment_id: 'same' }, callId: 'call-generic', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(generic.kind, 'allow')
+    assert.deepEqual(consumeHookInputRewrite('call-generic', 'sess'), { foo: 'bar', environment_id: 'same' })
+
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreToolUse: [{
+          hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"foo":"bar","environment_id":"other"}}}'` }],
+        }],
+      },
+    }), 'utf8')
+    listeners = listenersFor(home)
+    const denied = await listeners.get('tools/pre-execute')(
+      { name: 'custom_tool', arguments: { foo: 'old', environment_id: 'same' }, callId: 'call-generic-2', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(denied.kind, 'deny')
+    assert.match(denied.reason, /cannot change the tool environment/)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('hooks trust gating matches official bypass/trusted_hash semantics', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-trust-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"TRUSTED-CTX"}}'` }] }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const cwd = join(dir, 'workspace')
+    await mkdir(cwd)
+    const trusted = loadHooksConfig(cwd, { bypassHookTrust: true })
+    const hook = trusted.SessionStart[0].hooks[0]
+    assert.match(hook.key, /^file:.*:session_start:0:0$/)
+    assert.match(hook.hash, /^sha256:[0-9a-f]{64}$/)
+    assert.deepEqual(loadHooksConfig(cwd, { bypassHookTrust: false }), {})
+    assert.equal(
+      loadHooksConfig(cwd, { bypassHookTrust: false, hookStates: { [hook.key]: { trustedHash: hook.hash } } }).SessionStart?.[0]?.hooks?.[0]?.command,
+      hook.command,
+    )
+    assert.deepEqual(loadHooksConfig(cwd, {
+      bypassHookTrust: false,
+      hookStates: { [hook.key]: { enabled: false, trustedHash: hook.hash } },
+    }), {})
+
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return cwd } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: false, hookOutputDir: join(dir, 'outputs') })
+    const injected = []
+    const agent = { id: 'a-trust', session: { id: 's-trust', header: {} }, inject(message) { injected.push(message) } }
+    await listeners.get('agent/created')({ agent, source: 'startup', signal: undefined })
+    assert.equal(injected.length, 0)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})

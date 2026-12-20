@@ -113,7 +113,14 @@ export function apply(ctx, config = {}) {
       }
     })
   }
-  if (config.hooks !== false) registerHooks(ctx, { model: config.hookModel, trustProject: config.hooksTrustProject === true })
+  if (config.hooks !== false) {
+    registerHooks(ctx, {
+      model: config.hookModel,
+      trustProject: config.hooksTrustProject === true,
+      bypassHookTrust: config.hooksBypassTrust,
+      hookStates: config.hookStates,
+    })
+  }
   // `commands` is an optional service; use the dependency-scoped child so the
   // preset still loads when a composition has no command registry.
   if (typeof ctx.inject === 'function') {

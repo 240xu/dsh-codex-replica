@@ -9,7 +9,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { basename, extname, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { ExecSessionManager } from './exec-sessions.js'
-import { consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
+import { applyHookInputRewrite, consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
 import { searchDeferredTools } from './tool-search.js'
 import { getMcpServerInstructions } from './mcp-state.js'
 import {
@@ -672,6 +672,21 @@ export function registerTools(ctx, config = {}) {
   let codeModeWaitCell
   const pendingAsyncAsks = new Set()
   const disposers = [() => execSessions.dispose()]
+  const hookSessionKeyOf = (exec) => String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '')
+  const registerTool = (definition) => {
+    if (definition === null || typeof definition !== 'object' || typeof definition.execute !== 'function') {
+      return ctx.tools.register(definition)
+    }
+    const execute = definition.execute
+    return ctx.tools.register({
+      ...definition,
+      execute(args, exec) {
+        const rewrite = consumeHookInputRewrite(exec?.callId, hookSessionKeyOf(exec))
+        if (rewrite === undefined) return execute(args, exec)
+        return execute(applyHookInputRewrite(definition.name, args, rewrite), exec)
+      },
+    })
+  }
 
   const resolveRootInfo = async (caller, manager) => {
     const callerId = agentIdOf(caller)
@@ -903,7 +918,7 @@ export function registerTools(ctx, config = {}) {
     }
   }
 
-  ctx.tools.register({
+  registerTool({
     name: 'exec_command',
     description: 'Runs a command in a PTY, returning output or a session ID for ongoing interaction.',
     parameters: objectSchema({
@@ -968,12 +983,13 @@ export function registerTools(ctx, config = {}) {
           callId: exec?.callId,
           toolName: 'exec_command',
           arguments: effective,
+          cwd: workdir,
         },
       })
     },
   })
 
-  ctx.tools.register({
+  registerTool({
     name: 'write_stdin',
     description: 'Writes characters to an existing unified exec session and returns recent output.',
     parameters: objectSchema({
@@ -996,7 +1012,7 @@ export function registerTools(ctx, config = {}) {
     },
   })
 
-  ctx.tools.register({
+  registerTool({
     name: 'apply_patch',
     // Codex's native tool is FREEFORM+custom grammar. DSH's tool contract is
     // JSON-function based, so this registration exposes the same patch grammar
@@ -1023,7 +1039,7 @@ export function registerTools(ctx, config = {}) {
 
   if (enableUpdatePlan) {
     const planStatus = { type: 'string', enum: ['pending', 'in_progress', 'completed'] }
-    ctx.tools.register({
+    registerTool({
       name: 'update_plan',
       description: 'Updates the task plan.\nProvide an optional explanation and a list of plan items, each with a step and status.\nAt most one step can be in_progress at a time.\n',
       parameters: objectSchema({
@@ -1047,7 +1063,7 @@ export function registerTools(ctx, config = {}) {
     })
   }
 
-  ctx.tools.register({
+  registerTool({
     name: 'view_image',
     description: 'View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.',
     parameters: objectSchema({
@@ -1066,7 +1082,7 @@ export function registerTools(ctx, config = {}) {
     },
   })
 
-  ctx.tools.register({
+  registerTool({
     name: 'list_agent_models',
     description: 'List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, and any selectable service tiers. No arguments.',
     parameters: objectSchema({}, []),
@@ -1081,7 +1097,7 @@ export function registerTools(ctx, config = {}) {
   // deferred namespaces (message_user, multi_agent_v1, ...). With deferTools
   // enabled the transport hides deferred tools until tool_search exposes them;
   // this tool returns the deterministic matched deferred tool names.
-  ctx.tools.register({
+  registerTool({
     name: 'tool_search',
     description: '# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search` instead of `list_mcp_resources` or `list_mcp_resource_templates`.',
     parameters: objectSchema({
@@ -1369,7 +1385,7 @@ export function registerTools(ctx, config = {}) {
         const text = await execSessions.execCommand(inputArgs, workdir, signal, sessionKey, {
           policy,
           sandbox: ctx.get('sandbox'),
-          origin: { callId: exec?.callId, toolName: 'exec_command', arguments: inputArgs },
+          origin: { callId: exec?.callId, toolName: 'exec_command', arguments: inputArgs, cwd: workdir },
         })
         return parseExecResult(text)
       }
@@ -1751,7 +1767,7 @@ export function registerTools(ctx, config = {}) {
       }
     })
     const execSpec = rliteToolSpec('exec')
-    ctx.tools.register({
+    registerTool({
       name: 'exec',
       description: execSpec?.description ?? 'Run JavaScript code to orchestrate/compose tool calls. Nested tools are available on the global `tools` object; use text(...) to append output.',
       parameters: objectSchema({ input: stringDescription('Raw JavaScript source text.') }, ['input']),
@@ -1866,7 +1882,7 @@ export function registerTools(ctx, config = {}) {
     }
     const waitSpec = spec('wait')
     const waitBaseDescription = waitSpec?.description ?? 'Waits on a yielded `exec` cell and returns new output or completion.'
-    ctx.tools.register({
+    registerTool({
       name: 'wait',
       description: waitBaseDescription,
       parameters: waitSpec?.parameters ?? objectSchema({
@@ -1883,7 +1899,7 @@ export function registerTools(ctx, config = {}) {
       },
     })
     const sleepSpec = spec('sleep')
-    ctx.tools.register({
+    registerTool({
       name: 'sleep',
       description: sleepSpec?.description ?? 'Pause execution for a specified duration.',
       parameters: sleepSpec?.parameters ?? objectSchema({ duration_ms: { type: 'number', description: 'How long to sleep in milliseconds.' } }, ['duration_ms']),
@@ -1946,7 +1962,7 @@ export function registerTools(ctx, config = {}) {
       },
     })
     const asyncAskSpec = spec('request_user_input_async')
-    ctx.tools.register({
+    registerTool({
       name: 'request_user_input_async',
       description: asyncAskSpec?.description ?? 'Ask the user one or more questions during ongoing work.',
       parameters: asyncAskSpec?.parameters ?? objectSchema({
@@ -1984,7 +2000,7 @@ export function registerTools(ctx, config = {}) {
       },
     })
     const asyncMessageSpec = spec('send_message_to_user_async')
-    ctx.tools.register({
+    registerTool({
       name: 'send_message_to_user_async',
       description: asyncMessageSpec?.description ?? 'Send a concise message that needs the user\'s attention during ongoing work.',
       parameters: asyncMessageSpec?.parameters ?? objectSchema({ message: stringDescription('The concise question or update to send to the user.') }, ['message']),
@@ -2011,7 +2027,7 @@ export function registerTools(ctx, config = {}) {
   const registerMultiAgentTools = (ctx) => {
     const subagents = () => ctx.get('subagents')
     if (subagents() === undefined) return
-    ctx.tools.register({
+    registerTool({
       name: 'spawn_agent',
       description: SPAWN_AGENT_DESCRIPTION,
       parameters: objectSchema({
@@ -2138,6 +2154,8 @@ export function registerTools(ctx, config = {}) {
         await runSubagentStartHook(ctx, exec.agent, reservedChildId, spawnCwd, exec.signal, {
           model: config.hookModel ?? 'gpt-5.5',
           trustProject: config.hooksTrustProject === true,
+          bypassHookTrust: config.hooksBypassTrust,
+          hookStates: config.hookStates,
           hookOutputDir: config.hookOutputDir,
         })
         const agentOptions = {}
@@ -2205,7 +2223,7 @@ export function registerTools(ctx, config = {}) {
       },
     })
 
-    ctx.tools.register({
+    registerTool({
       name: 'send_input',
       description: 'Send a message to an existing agent. Use interrupt=true to redirect work immediately. You should reuse the agent by send_input if you believe your assigned task is highly dependent on the context of a previous task.',
       parameters: objectSchema({
@@ -2249,7 +2267,7 @@ export function registerTools(ctx, config = {}) {
       },
     })
 
-    ctx.tools.register({
+    registerTool({
       name: 'wait_agent',
       description: "Wait for agents to reach a final status. Completed statuses may include the agent's final message. Returns empty status when timed out. Once the agent reaches a final status, a notification message will be received containing the same completed status.",
       parameters: objectSchema({
@@ -2453,7 +2471,7 @@ export function registerTools(ctx, config = {}) {
       },
     })
 
-    ctx.tools.register({
+    registerTool({
       name: 'close_agent',
       description: "Close an agent and any open descendants when they are no longer needed, and return the target agent's previous status before shutdown was requested. Completed agents remain open and count toward the concurrency limit until closed. Don't keep agents open for too long if they are not needed anymore.",
       parameters: objectSchema({
@@ -2502,7 +2520,7 @@ export function registerTools(ctx, config = {}) {
       },
     })
 
-    ctx.tools.register({
+    registerTool({
       name: 'resume_agent',
       description: 'Resume a previously closed agent by id so it can receive send_input and wait_agent calls.',
       parameters: objectSchema({
@@ -2677,7 +2695,7 @@ export function registerTools(ctx, config = {}) {
         return ''
       }
       const followupSpec = collabSpec('followup_task')
-      ctx.tools.register({
+      registerTool({
         name: 'followup_task',
         description: followupSpec?.description ?? 'Send a follow-up task to an existing non-root target agent.',
         parameters: followupSpec?.parameters ?? objectSchema({ target: stringDescription('Target agent id or task name.'), message: stringDescription('Message text.') }, ['target', 'message']),
@@ -2688,7 +2706,7 @@ export function registerTools(ctx, config = {}) {
         },
       })
       const sendMessageSpec = collabSpec('send_message')
-      ctx.tools.register({
+      registerTool({
         name: 'send_message',
         description: sendMessageSpec?.description ?? 'Send a message to an existing agent.',
         parameters: sendMessageSpec?.parameters ?? objectSchema({ target: stringDescription('Target agent id or task name.'), message: stringDescription('Message text.') }, ['target', 'message']),
@@ -2699,7 +2717,7 @@ export function registerTools(ctx, config = {}) {
         },
       })
       const interruptSpec = collabSpec('interrupt_agent')
-      ctx.tools.register({
+      registerTool({
         name: 'interrupt_agent',
         description: interruptSpec?.description ?? 'Interrupt an agent\'s current turn, if any.',
         parameters: interruptSpec?.parameters ?? objectSchema({ target: stringDescription('Target agent id or task name.') }, ['target']),
@@ -2720,7 +2738,7 @@ export function registerTools(ctx, config = {}) {
         },
       })
       const listAgentsSpec = collabSpec('list_agents')
-      ctx.tools.register({
+      registerTool({
         name: 'list_agents',
         description: listAgentsSpec?.description ?? 'List live agents in the current root thread tree.',
         parameters: listAgentsSpec?.parameters ?? objectSchema({ path_prefix: stringDescription('Optional task-path prefix.') }),
@@ -2826,7 +2844,7 @@ export function registerTools(ctx, config = {}) {
     }
   }
 
-  ctx.tools.register({
+  registerTool({
     name: 'request_user_input',
     description: 'Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode.',
     parameters: objectSchema({
@@ -2953,7 +2971,7 @@ export function registerTools(ctx, config = {}) {
       return { goals, agent }
     }
 
-    ctx.tools.register({
+    registerTool({
       name: 'get_goal',
       description: goalsAssets.get_goal.description,
       parameters: goalsAssets.get_goal.parameters,
@@ -2966,7 +2984,7 @@ export function registerTools(ctx, config = {}) {
       },
     })
 
-    ctx.tools.register({
+    registerTool({
       name: 'create_goal',
       description: goalsAssets.create_goal.description,
       parameters: goalsAssets.create_goal.parameters,
@@ -3003,7 +3021,7 @@ export function registerTools(ctx, config = {}) {
       },
     })
 
-    ctx.tools.register({
+    registerTool({
       name: 'update_goal',
       description: goalsAssets.update_goal.description,
       parameters: goalsAssets.update_goal.parameters,
@@ -3095,7 +3113,7 @@ export function registerTools(ctx, config = {}) {
       },
     }
     try {
-      ctx.tools.register(definition)
+      registerTool(definition)
     } catch (error) {
       // A scoped composition may already expose a same-name tool through a
       // registry that the unscoped getAll() above could not read.

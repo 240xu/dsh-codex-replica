@@ -2751,3 +2751,89 @@ test('review requests force Codex approval-policy-never permissions instructions
   assert.match(permissions, /Approval policy is currently never\. Do not provide the `sandbox_permissions` for any reason/)
   assert.doesNotMatch(permissions, /# Escalation Requests/)
 })
+
+test('anchored codex-hook context renders before its function_call_output in order', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'run it' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_anchor', name: 'exec_command', arguments: '{"cmd":"echo hi"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_anchor', content: [{ type: 'text', text: 'hi' }] },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_anchor', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'PRE-CTX' }, { type: 'text', text: 'POST-CTX' }],
+      },
+    ],
+  }, {})
+  assert.deepEqual(body.input.map((item) => item.type), [
+    'message',
+    'function_call',
+    'message',
+    'message',
+    'function_call_output',
+  ])
+  assert.deepEqual(body.input.slice(2, 4).map((item) => ({ role: item.role, text: item.content[0].text })), [
+    { role: 'developer', text: 'PRE-CTX' },
+    { role: 'developer', text: 'POST-CTX' },
+  ])
+  assert.equal(body.input[4].call_id, 'call_anchor')
+  assert.equal(body.input[4].output, 'hi')
+})
+
+test('anchored deny context renders before the blocked function_call_output', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'run it' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_deny', name: 'exec_command', arguments: '{"cmd":"echo nope"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_deny', isError: true, content: [{ type: 'text', text: 'Error: Command blocked by PreToolUse hook: no bash' }] },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_deny', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DENY-CTX' }],
+      },
+    ],
+  }, {})
+  assert.deepEqual(body.input.map((item) => item.type), [
+    'message',
+    'function_call',
+    'message',
+    'function_call_output',
+  ])
+  assert.equal(body.input[2].role, 'developer')
+  assert.equal(body.input[2].content[0].text, 'DENY-CTX')
+  assert.match(body.input[3].output, /Command blocked by PreToolUse hook: no bash/)
+})
+
+test('codex-hook-prompt fragments render as one user message with multiple items', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [{
+      role: 'user',
+      source: {
+        kind: 'codex-hook-prompt',
+        form: 'instructions',
+        fragments: [
+          { prompt: 'first', hookRunId: 'stop:0:/tmp/hooks.json' },
+          { prompt: 'second <&>', hookRunId: 'stop:1:/tmp/hooks.json' },
+        ],
+      },
+      content: [{ type: 'text', text: 'first' }, { type: 'text', text: 'second <&>' }],
+    }],
+  }, {})
+  assert.equal(body.input.length, 1)
+  assert.equal(body.input[0].role, 'user')
+  assert.deepEqual(body.input[0].content, [
+    { type: 'input_text', text: '<hook_prompt hook_run_id="stop:0:/tmp/hooks.json">first</hook_prompt>' },
+    { type: 'input_text', text: '<hook_prompt hook_run_id="stop:1:/tmp/hooks.json">second &lt;&amp;&gt;</hook_prompt>' },
+  ])
+})

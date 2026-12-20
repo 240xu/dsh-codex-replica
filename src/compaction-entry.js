@@ -187,7 +187,10 @@ export function apply(ctx, config = {}) {
   const hookOptions = {
     model: config.hookModel ?? 'gpt-5.5',
     trustProject: config.hooksTrustProject === true,
+    bypassHookTrust: config.hooksBypassTrust,
+    hookStates: config.hookStates,
     hookOutputDir: config.hookOutputDir,
+    ctx,
   }
   const cwdFor = (agent) => agent?.session?.header?.cwd ?? process.cwd()
 

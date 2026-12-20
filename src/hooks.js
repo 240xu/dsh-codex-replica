@@ -12,11 +12,12 @@ import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { dirname, join, resolve } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { scrubbedChildEnv } from './env.js'
 import { takeCompletedExecOrigin } from './exec-sessions.js'
+import { resolvePolicy } from './policy.js'
 
 const DEFAULT_TIMEOUT_MS = 600_000
 const MAX_CAPTURE_BYTES = 1_000_000
@@ -50,7 +51,6 @@ function queueAsyncHookResult(threadId, parsed) {
   const key = String(threadId)
   if (key.length === 0) return
   const texts = []
-  if (typeof parsed.systemMessage === 'string' && parsed.systemMessage.length > 0) texts.push(parsed.systemMessage)
   if (typeof parsed.additionalContext === 'string' && parsed.additionalContext.length > 0) texts.push(parsed.additionalContext)
   if (texts.length === 0) return
   let entry = pendingAsyncHookResults.get(key)
@@ -97,10 +97,10 @@ export function hookInputForTool(name, args) {
   return args ?? {}
 }
 
-export function codexPermissionMode() {
-  // The replica runs with approval_policy=never, which Codex maps to
-  // bypassPermissions in hook payloads.
-  return 'bypassPermissions'
+export function codexPermissionMode(approvalPolicy) {
+  // Codex maps approval_policy=never to bypassPermissions and every other
+  // policy (on-request / unless-trusted / granular) to default.
+  return approvalPolicy === 'never' ? 'bypassPermissions' : 'default'
 }
 
 function findProjectRoot(cwd) {
@@ -128,27 +128,78 @@ export function discoverHookFiles(cwd, options = {}) {
 }
 
 const SUPPORTED_EVENTS = [
+  'PreModelRequest',
+  'PostModelRequest',
   'PreToolUse',
+  'PermissionRequest',
   'PostToolUse',
-  'SessionStart',
-  'UserPromptSubmit',
-  'Stop',
-  'SessionEnd',
-  'SubagentStart',
-  'SubagentStop',
   'PreCompact',
   'PostCompact',
+  'SessionStart',
+  'SessionEnd',
+  'UserPromptSubmit',
+  'SubagentStart',
+  'SubagentStop',
+  'Stop',
+  'Interrupt',
 ]
+
+const EVENT_RUN_ID_LABELS = {
+  PreToolUse: 'pre-tool-use',
+  PermissionRequest: 'permission-request',
+  PostToolUse: 'post-tool-use',
+  PreCompact: 'pre-compact',
+  PostCompact: 'post-compact',
+  PreModelRequest: 'pre-model-request',
+  PostModelRequest: 'post-model-request',
+  SessionStart: 'session-start',
+  SessionEnd: 'session-end',
+  UserPromptSubmit: 'user-prompt-submit',
+  SubagentStart: 'subagent-start',
+  SubagentStop: 'subagent-stop',
+  Stop: 'stop',
+  Interrupt: 'interrupt',
+}
+
+const EVENT_KEY_LABELS = {
+  PreToolUse: 'pre_tool_use',
+  PermissionRequest: 'permission_request',
+  PostToolUse: 'post_tool_use',
+  PreCompact: 'pre_compact',
+  PostCompact: 'post_compact',
+  PreModelRequest: 'pre_model_request',
+  PostModelRequest: 'post_model_request',
+  SessionStart: 'session_start',
+  SessionEnd: 'session_end',
+  UserPromptSubmit: 'user_prompt_submit',
+  SubagentStart: 'subagent_start',
+  SubagentStop: 'subagent_stop',
+  Stop: 'stop',
+  Interrupt: 'interrupt',
+}
+
+function hookContentHash(event, matcher, hook) {
+  const identity = {
+    event,
+    matcher: matcher ?? null,
+    command: hook.command,
+    timeoutSec: hook.timeoutSec ?? null,
+    async: hook.async === true,
+    onFailure: hook.onFailure ?? 'continue',
+    includeWorkspaceRoots: hook.includeWorkspaceRoots === true,
+    additionalContextLimit: hook.additionalContextLimit ?? null,
+    statusMessage: hook.statusMessage ?? null,
+  }
+  return `sha256:${createHash('sha256').update(JSON.stringify(identity)).digest('hex')}`
+}
 
 export function parseHooksConfig(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
   const rootKeys = Object.keys(raw)
-  if (rootKeys.length !== 1 || rootKeys[0] !== 'hooks') return {}
+  if (rootKeys.some((key) => key !== 'hooks' && key !== 'description')) return {}
+  if (raw.description !== undefined && typeof raw.description !== 'string') return {}
   const events = raw.hooks
   if (events === null || typeof events !== 'object' || Array.isArray(events)) return {}
-  for (const event of Object.keys(events)) {
-    if (!SUPPORTED_EVENTS.includes(event)) return {}
-  }
   const config = {}
   for (const event of SUPPORTED_EVENTS) {
     const groups = events?.[event]
@@ -163,12 +214,12 @@ export function parseHooksConfig(raw) {
       const hooks = []
       for (const hook of group.hooks) {
         if (hook === null || typeof hook !== 'object' || Array.isArray(hook)) return {}
+        if (hook.type === 'prompt' || hook.type === 'agent' || hook.type === 'mcp_tool') continue
         const allowed = new Set([
           'type', 'command', 'commandWindows', 'timeout', 'timeoutSec', 'async', 'onFailure',
           'includeWorkspaceRoots', 'additionalContextLimit', 'statusMessage',
         ])
         if (Object.keys(hook).some((key) => !allowed.has(key))) return {}
-        if (hook.type === 'prompt' || hook.type === 'agent' || hook.type === 'mcp_tool') continue
         if (hook.type !== 'command' || typeof hook.command !== 'string' || hook.command.length === 0) return {}
         if (hook.timeout !== undefined && (typeof hook.timeout !== 'number' || !Number.isFinite(hook.timeout) || hook.timeout < 0)) return {}
         if (hook.timeoutSec !== undefined && (typeof hook.timeoutSec !== 'number' || !Number.isFinite(hook.timeoutSec) || hook.timeoutSec < 0)) return {}
@@ -194,6 +245,7 @@ export function parseHooksConfig(raw) {
       }
       if (hooks.length === 0) continue
       const matcher = event === 'UserPromptSubmit' || event === 'Stop'
+        || event === 'PreModelRequest' || event === 'PostModelRequest' || event === 'Interrupt'
         ? undefined
         : group.matcher
       parsed.push({ matcher, hooks })
@@ -205,11 +257,46 @@ export function parseHooksConfig(raw) {
 
 export function loadHooksConfig(cwd, options = {}) {
   const merged = {}
+  let displayOrder = 0
+  const bypassHookTrust = options.bypassHookTrust !== false
+    || process.env.CODEX_REPLICA_BYPASS_HOOK_TRUST === '1'
+  const hookStates = options.hookStates !== null && typeof options.hookStates === 'object'
+    ? options.hookStates
+    : {}
   for (const file of discoverHookFiles(cwd, options)) {
     try {
       const parsed = parseHooksConfig(JSON.parse(readFileSync(file, 'utf8')))
-      for (const [event, groups] of Object.entries(parsed)) {
-        merged[event] = [...(merged[event] ?? []), ...groups]
+      for (const event of SUPPORTED_EVENTS) {
+        const groups = parsed[event]
+        if (groups === undefined) continue
+        const acceptedGroups = []
+        for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+          const group = groups[groupIndex]
+          const acceptedHooks = []
+          for (let handlerIndex = 0; handlerIndex < group.hooks.length; handlerIndex += 1) {
+            const hook = group.hooks[handlerIndex]
+            hook.eventName = event
+            hook.sourcePath = file
+            hook.displayOrder = displayOrder
+            hook.runId = `${EVENT_RUN_ID_LABELS[event]}:${displayOrder}:${file}`
+            hook.key = `file:${file}:${EVENT_KEY_LABELS[event]}:${groupIndex}:${handlerIndex}`
+            hook.hash = hookContentHash(event, group.matcher, hook)
+            displayOrder += 1
+            if (!bypassHookTrust) {
+              const state = hookStates[hook.key]
+              const trustedHash = typeof state === 'string'
+                ? state
+                : (state !== null && typeof state === 'object' ? state.trustedHash : undefined)
+              const enabled = !(state !== null && typeof state === 'object' && state.enabled === false)
+              if (!enabled || typeof trustedHash !== 'string' || trustedHash !== hook.hash) continue
+            }
+            acceptedHooks.push(hook)
+          }
+          if (acceptedHooks.length > 0) acceptedGroups.push({ ...group, hooks: acceptedHooks })
+        }
+        if (acceptedGroups.length > 0) {
+          merged[event] = [...(merged[event] ?? []), ...acceptedGroups]
+        }
       }
     } catch {
       // Codex records a warning and continues when a hooks file is invalid.
@@ -434,10 +521,12 @@ async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, optio
       if (invalidReason === undefined) {
         if (wire.continue === false) {
           stop = true
-          reason = wire.stopReason ?? reason
+          const trimmed = trimmedReason(wire.reason)
+          reason = trimmed
+            ?? (typeof wire.stopReason === 'string' ? wire.stopReason : 'PostToolUse hook stopped execution')
         } else if (wire.decision === 'block') {
           decision = 'deny'
-          reason = trimmedReason(wire.reason) ?? reason
+          reason = typeof wire.reason === 'string' ? wire.reason : (trimmedReason(wire.reason) ?? reason)
         }
       }
     } else if (event === 'UserPromptSubmit' || event === 'Stop' || event === 'SubagentStop') {
@@ -452,9 +541,10 @@ async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, optio
           reason = trimmedReason(wire.reason)
         }
       }
-    } else if (wire.continue === false) {
-      // SessionStart/SubagentStart/PreCompact/PostCompact/SessionEnd: the
-      // universal `continue` flag stops the run in Codex rather than blocking.
+    } else if (wire.continue === false
+      && (event === 'SessionStart' || event === 'PreCompact' || event === 'PostCompact')) {
+      // Codex honors continue:false for SessionStart and compaction hooks.
+      // SubagentStart is context-injection-only and SessionEnd ignores output.
       stop = true
       reason = wire.stopReason ?? reason
     }
@@ -688,7 +778,17 @@ export async function runHookEvent(config, event, payload, options) {
     if (typeof result.exitCode === 'number') data.exitCode = result.exitCode
     const stderr = String(result.stderr ?? '').trim()
     if (stderr.length > 0) data.stderrSummary = stderr.slice(0, 500)
+    if (typeof parsed.systemMessage === 'string' && parsed.systemMessage.length > 0) {
+      data.warning = parsed.systemMessage
+    }
     recordHookSessionEvent(options, 'hook/result', data)
+  }
+  const blockReasons = []
+  const continuationFragments = []
+  const hookRunIdFor = (hook) => {
+    if (typeof hook?.runId === 'string' && hook.runId.length > 0) return hook.runId
+    const label = EVENT_RUN_ID_LABELS[event] ?? event.toLowerCase()
+    return `${label}:${hook?.displayOrder ?? 0}:${hook?.sourcePath ?? ''}`
   }
   for (const hook of groups) {
     const payloadForHook = payload
@@ -747,6 +847,14 @@ export async function runHookEvent(config, event, payload, options) {
       decision = 'deny'
       reason = parsed.reason
     }
+    if (parsed.invalidReason === undefined && parsed.decision === 'deny') {
+      if (typeof parsed.reason === 'string' && parsed.reason.length > 0) {
+        blockReasons.push(parsed.reason)
+        if (event === 'Stop' || event === 'SubagentStop') {
+          continuationFragments.push({ prompt: parsed.reason, hookRunId: hookRunIdFor(hook) })
+        }
+      }
+    }
     if (parsed.additionalContext !== undefined) contexts.push(parsed.additionalContext)
     if (parsed.updatedInput !== undefined) updatedInput = parsed.updatedInput
     // Codex marks a hook Failed on non-zero exit, timeout, spawn error, or
@@ -756,9 +864,18 @@ export async function runHookEvent(config, event, payload, options) {
       || result.exitCode === undefined
       || (result.exitCode !== 0 && result.exitCode !== 2)
     if (failed && hook.onFailure === 'block' && event !== 'SessionEnd') {
+      const failureReason = `${event} hook failed. This hook is configured to block continuation on failure.`
       decision = 'deny'
-      reason = `${event} hook failed. This hook is configured to block continuation on failure.`
+      reason = failureReason
+      blockReasons.push(failureReason)
+      if (event === 'Stop' || event === 'SubagentStop') {
+        continuationFragments.push({ prompt: failureReason, hookRunId: hookRunIdFor(hook) })
+      }
     }
+  }
+  if (decision === 'deny' && blockReasons.length > 1
+    && (event === 'Stop' || event === 'SubagentStop' || event === 'PostToolUse')) {
+    reason = blockReasons.join('\n\n')
   }
   return {
     decision,
@@ -767,6 +884,7 @@ export async function runHookEvent(config, event, payload, options) {
     updatedInput,
     stop,
     results,
+    ...(continuationFragments.length > 0 ? { continuationFragments } : {}),
     ...(systemMessage !== undefined ? { systemMessage } : {}),
     ...(statusMessage !== undefined ? { statusMessage } : {}),
   }
@@ -819,7 +937,7 @@ export function consumeHookInputRewrite(callId, sessionId) {
   return undefined
 }
 
-export function hookInputRewriteFor(toolName, updatedInput) {
+export function hookInputRewriteFor(toolName, updatedInput, originalArgs) {
   if (updatedInput === null || typeof updatedInput !== 'object' || Array.isArray(updatedInput)) {
     throw new Error('hook returned updatedInput that is not an object')
   }
@@ -835,7 +953,29 @@ export function hookInputRewriteFor(toolName, updatedInput) {
     }
     return { input: updatedInput.command }
   }
-  throw new Error(`hook returned updatedInput for unsupported tool ${toolName}; only exec_command and apply_patch support updatedInput`)
+  const rewrite = { ...updatedInput }
+  if (originalArgs !== null && typeof originalArgs === 'object' && !Array.isArray(originalArgs)) {
+    for (const field of ['environment_id', 'environmentId']) {
+      const original = Object.hasOwn(originalArgs, field) ? originalArgs[field] : undefined
+      if (Object.hasOwn(rewrite, field)) {
+        const provided = rewrite[field]
+        const unchanged = provided === original || (original === undefined && provided === null)
+        if (!unchanged) {
+          throw new Error(`PreToolUse hook cannot change the tool environment (${field})`)
+        }
+      }
+      if (original !== undefined) rewrite[field] = original
+    }
+  }
+  return rewrite
+}
+
+export function applyHookInputRewrite(toolName, args, rewrite) {
+  if (rewrite === undefined) return args
+  if (toolName === 'exec_command' || toolName === 'apply_patch') {
+    return { ...args, ...rewrite }
+  }
+  return { ...rewrite }
 }
 
 // Codex keeps hook additional context within a 2,500-token model-visible
@@ -919,11 +1059,16 @@ async function spillHookText(text, tokenLimit, options = {}) {
   return `${formattedTruncateText(text, previewLimit)}${footer}`
 }
 
-export function hookContextMessage(texts) {
+export function hookContextMessage(texts, options = {}) {
   if (texts.length === 0) return undefined
   return {
     role: 'user',
-    source: { kind: 'codex-hook', form: 'instructions' },
+    source: {
+      kind: 'codex-hook',
+      form: 'instructions',
+      ...(options.toolUseId !== undefined ? { toolUseId: String(options.toolUseId) } : {}),
+      ...(options.placement !== undefined ? { placement: options.placement } : {}),
+    },
     content: texts.map((text) => ({ type: 'text', text })),
     id: randomUUID(),
   }
@@ -974,18 +1119,95 @@ function contentText(blocks) {
     .join('')
 }
 
-function hookBase(agent, event, model, cwd, turnId) {
+function currentModelFor(agent, fallback, selection) {
+  const candidates = []
+  if (selection !== null && typeof selection === 'object') candidates.push(selection.model)
+  try {
+    const current = agent?.model?.current?.()
+    if (current !== undefined) candidates.push(current.model)
+  } catch {
+    // best effort
+  }
+  try {
+    candidates.push(agent?.session?.requestContext?.()?.model)
+  } catch {
+    // best effort
+  }
+  try {
+    candidates.push(agent?.session?.requestHeader?.()?.config?.model)
+  } catch {
+    // best effort
+  }
+  try {
+    candidates.push(agent?.session?.header?.config?.model, agent?.session?.model, agent?.model)
+  } catch {
+    // best effort
+  }
+  try {
+    candidates.push(agent?.options?.model)
+  } catch {
+    // best effort
+  }
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.length > 0) return candidate
+  }
+  return fallback
+}
+
+function hookPermissionMode(ctx, agent, cwd) {
+  try {
+    const policy = resolvePolicy(ctx, agent?.session, cwd)
+    return codexPermissionMode(policy?.approval)
+  } catch {
+    return codexPermissionMode('ask')
+  }
+}
+
+async function resolveTranscriptPath(ctx, sessionId) {
+  if (sessionId === undefined || sessionId === null || String(sessionId).length === 0) return null
+  const id = String(sessionId)
+  try {
+    const persistence = ctx?.get?.('sessionPersistence')
+    if (persistence !== undefined && typeof persistence.stat === 'function') {
+      let stored = await persistence.stat(id)
+      if (!(typeof stored?.location?.path === 'string' && stored.location.path.length > 0)) {
+        try {
+          const sessions = ctx?.get?.('sessions')
+          const session = sessions?.get?.(id)
+          if (session !== undefined && typeof sessions?.flush === 'function') {
+            await sessions.flush(session)
+            stored = await persistence.stat(id)
+          }
+        } catch {
+          // best effort
+        }
+      }
+      const path = stored?.location?.path
+      if (typeof path === 'string' && path.length > 0) return path
+    }
+  } catch {
+    // best effort
+  }
+  return null
+}
+
+function hookBase(agent, event, model, cwd, turnId, options = {}) {
   const header = agent?.session?.header
   return {
     session_id: String(agent?.session?.id ?? agent?.id ?? ''),
     ...(turnId !== undefined ? { turn_id: String(turnId) } : {}),
-    transcript_path: null,
+    transcript_path: options.transcriptPath ?? null,
     cwd,
     hook_event_name: event,
     model: model ?? '',
-    permission_mode: codexPermissionMode(),
+    ...(options.includePermissionMode === false
+      ? {}
+      : { permission_mode: options.permissionMode ?? codexPermissionMode('ask') }),
     ...(isSubagentSessionHeader(header)
-      ? { agent_id: String(agent?.session?.id ?? agent?.id ?? ''), agent_type: 'default' }
+      ? {
+          agent_id: String(agent?.session?.id ?? agent?.id ?? ''),
+          agent_type: options.agentType ?? 'default',
+        }
       : {}),
   }
 }
@@ -999,6 +1221,32 @@ function resultText(result) {
     .join('')
 }
 
+function rawExecToolResponse(text) {
+  if (text.includes('Process running with session ID ')) return text
+  const marker = '\nOutput:\n'
+  const index = text.indexOf(marker)
+  if (index !== -1) return text.slice(index + marker.length)
+  if (text.startsWith('Output:\n')) return text.slice('Output:\n'.length)
+  return text
+}
+
+function hookToolResponse(toolName, result) {
+  const text = resultText(result)
+  if (toolName === 'exec_command' || toolName === 'write_stdin') return rawExecToolResponse(text)
+  return text
+}
+
+function hookToolCwd(toolName, args, baseCwd) {
+  if (toolName !== 'exec_command' && toolName !== 'write_stdin') return baseCwd
+  const workdir = args !== null && typeof args === 'object' ? args.workdir : undefined
+  if (typeof workdir !== 'string' || workdir.length === 0) return baseCwd
+  try {
+    return resolve(baseCwd, workdir)
+  } catch {
+    return baseCwd
+  }
+}
+
 /**
  * Run Codex's SubagentStart hook before a child activation starts. The child's
  * pre-step consumes the queued context or stop decision without a synthetic
@@ -1006,7 +1254,11 @@ function resultText(result) {
  */
 export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signal, options = {}) {
   const model = options.model ?? 'gpt-5.5'
-  const config = loadHooksConfig(cwd, { trustProject: options.trustProject === true })
+  const config = loadHooksConfig(cwd, {
+    trustProject: options.trustProject === true,
+    bypassHookTrust: options.bypassHookTrust,
+    hookStates: options.hookStates,
+  })
   let rootId = String(parentAgent?.session?.id ?? parentAgent?.id ?? '')
   const seen = new Set()
   while (rootId.length > 0 && !seen.has(rootId)) {
@@ -1022,11 +1274,13 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     rootId = String(parent)
   }
   const payload = {
-    ...hookBase(parentAgent, 'SubagentStart', model, cwd, currentTurnNumber(parentAgent)),
+    ...hookBase(parentAgent, 'SubagentStart', currentModelFor(parentAgent, model), cwd, currentTurnNumber(parentAgent), {
+      permissionMode: hookPermissionMode(ctx, parentAgent, cwd),
+      transcriptPath: await resolveTranscriptPath(ctx, childId),
+    }),
     session_id: rootId,
     agent_id: String(childId),
     agent_type: 'default',
-    transcript_path: null,
   }
   const outcome = await runHookEvent(config, 'SubagentStart', payload, {
     cwd,
@@ -1055,16 +1309,23 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
  */
 export async function runCompactionHook(agent, event, trigger, options = {}) {
   const cwd = options.cwd ?? agent?.session?.header?.cwd ?? process.cwd()
-  const config = loadHooksConfig(cwd, { trustProject: options.trustProject === true })
-  const model = options.model ?? agent?.options?.model ?? agent?.session?.requestHeader?.()?.config?.model ?? 'gpt-5.5'
+  const config = loadHooksConfig(cwd, {
+    trustProject: options.trustProject === true,
+    bypassHookTrust: options.bypassHookTrust,
+    hookStates: options.hookStates,
+  })
+  const model = currentModelFor(agent, options.model ?? 'gpt-5.5')
   const payload = {
-    ...hookBase(agent, event, model, cwd, currentTurnNumber(agent)),
+    ...hookBase(agent, event, model, cwd, currentTurnNumber(agent), {
+      includePermissionMode: false,
+      transcriptPath: await resolveTranscriptPath(options.ctx, agent?.session?.id ?? agent?.id),
+    }),
     trigger,
-    transcript_path: null,
   }
   return runHookEvent(config, event, payload, {
     cwd,
     signal: options.signal,
+    matcherInput: trigger,
     hookOutputDir: options.hookOutputDir,
     session: agent?.session,
   })
@@ -1136,7 +1397,11 @@ export function registerHooks(ctx, options = {}) {
   const configFor = (cwd) => {
     const signature = configSignature(cwd)
     if (cachedConfig === undefined || cachedCwd !== cwd || cachedSignature !== signature) {
-      cachedConfig = loadHooksConfig(cwd, { trustProject: options.trustProject === true })
+      cachedConfig = loadHooksConfig(cwd, {
+        trustProject: options.trustProject === true,
+        bypassHookTrust: options.bypassHookTrust,
+        hookStates: options.hookStates,
+      })
       cachedCwd = cwd
       cachedSignature = signature
     }
@@ -1159,8 +1424,12 @@ export function registerHooks(ctx, options = {}) {
     if (isSubagentSessionHeader(agent?.session?.header)) return
     const cwd = await ensureCwd(agent, signal)
     const config = configFor(cwd)
+    const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id)
     const payload = {
-      ...hookBase(agent, 'SessionStart', model, cwd, undefined),
+      ...hookBase(agent, 'SessionStart', currentModelFor(agent, model), cwd, undefined, {
+        permissionMode: hookPermissionMode(ctx, agent, cwd),
+        transcriptPath,
+      }),
       source: source === 'resume' ? 'resume' : source === 'compact' ? 'compact' : 'startup',
     }
     const outcome = await runHookEvent(config, 'SessionStart', payload, {
@@ -1205,14 +1474,16 @@ export function registerHooks(ctx, options = {}) {
     const config = configFor(cwd)
     const trigger = event?.data?.sourceCommandId !== undefined ? 'manual' : 'auto'
     const eventName = type === 'compaction/start' ? 'PreCompact' : 'PostCompact'
+    const turnId = typeof event?.data?.turn === 'number'
+      ? event.data.turn
+      : (currentTurnNumber(agent) ?? String(session?.id ?? ''))
     const payload = {
-      ...hookBase(agent, eventName, model, cwd, undefined),
+      ...hookBase(agent, eventName, currentModelFor(agent, model), cwd, turnId, {
+        includePermissionMode: false,
+        transcriptPath: await resolveTranscriptPath(ctx, session?.id),
+      }),
       session_id: String(session?.id ?? ''),
-      transcript_path: null,
       trigger,
-      turn_id: event?.data?.turn === null || event?.data?.turn === undefined
-        ? String(session?.id ?? '')
-        : `turn-${event.data.turn}`,
     }
     await runHookEvent(config, eventName, payload, {
       cwd,
@@ -1249,7 +1520,7 @@ export function registerHooks(ctx, options = {}) {
     const config = configFor(cwd)
     const payload = {
       session_id: sessionId,
-      transcript_path: null,
+      transcript_path: await resolveTranscriptPath(ctx, sessionId),
       cwd,
       hook_event_name: 'SessionEnd',
       reason: 'other',
@@ -1276,15 +1547,19 @@ export function registerHooks(ctx, options = {}) {
     const agent = agents?.get?.(info.id)
     const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
     const config = configFor(cwd)
+    const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId)
+    const agentTranscript = await resolveTranscriptPath(ctx, info.id)
     const payload = {
-      ...hookBase(agent, 'SubagentStop', model, cwd, currentTurnNumber(agent)),
+      ...hookBase(agent, 'SubagentStop', currentModelFor(agent, model), cwd, currentTurnNumber(agent), {
+        permissionMode: hookPermissionMode(ctx, agent, cwd),
+        transcriptPath: parentTranscript,
+      }),
       session_id: rootSessionId(info.parentSessionId),
       agent_id: String(info.id),
       agent_type: 'default',
-      agent_transcript_path: null,
+      agent_transcript_path: agentTranscript,
       stop_hook_active: false,
       last_assistant_message: contentText(info.lastAssistantMessage) || lastAssistantText(agent),
-      transcript_path: null,
       ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', 'default') ? { workspace_roots: [cwd] } : {}),
     }
     await runHookEvent(config, 'SubagentStop', payload, {
@@ -1332,8 +1607,19 @@ export function registerHooks(ctx, options = {}) {
       .map((part) => part.text)
       .join('\n')
     if (promptText.trim().length > 0) {
+      const transcriptPath = await resolveTranscriptPath(ctx, payload.agent?.session?.id ?? payload.agent?.id)
       const hookPayload = {
-        ...hookBase(payload.agent, 'UserPromptSubmit', model, cwd, payload.turn),
+        ...hookBase(
+          payload.agent,
+          'UserPromptSubmit',
+          currentModelFor(payload.agent, model, payload.modelSelection),
+          cwd,
+          payload.turn ?? currentTurnNumber(payload.agent),
+          {
+            permissionMode: hookPermissionMode(ctx, payload.agent, cwd),
+            transcriptPath,
+          },
+        ),
         prompt: promptText,
       }
       const outcome = await runHookEvent(config, 'UserPromptSubmit', hookPayload, {
@@ -1365,8 +1651,13 @@ export function registerHooks(ctx, options = {}) {
     const toolName = hookToolName(exec.name)
     const matcherInputs = [toolName, ...(HOOK_TOOL_ALIASES.get(exec.name) ?? [])]
     const sessionId = agentStateKey(exec.agent)
+    const payloadCwd = hookToolCwd(exec.name, exec.arguments, cwd)
+    const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id)
     const hookPayload = {
-      ...hookBase(exec.agent, 'PreToolUse', model, cwd, currentTurnNumber(exec.agent)),
+      ...hookBase(exec.agent, 'PreToolUse', currentModelFor(exec.agent, model), payloadCwd, currentTurnNumber(exec.agent), {
+        permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
+        transcriptPath,
+      }),
       tool_name: toolName,
       tool_input: hookInputForTool(exec.name, exec.arguments),
       tool_use_id: String(exec.callId),
@@ -1379,6 +1670,11 @@ export function registerHooks(ctx, options = {}) {
       hookOutputDir: options.hookOutputDir,
       session: exec.agent?.session,
     })
+    const context = hookContextMessage(outcome.additionalContexts, {
+      toolUseId: exec.callId,
+      placement: 'before-tool-output',
+    })
+    if (context !== undefined) exec.agent?.inject?.(context)
     if (outcome.decision === 'deny') {
       consumeHookInputRewrite(exec.callId, sessionId)
       const reason = String(outcome.reason ?? 'blocked by PreToolUse hook').replace(/\.+$/, '')
@@ -1389,7 +1685,7 @@ export function registerHooks(ctx, options = {}) {
     }
     if (outcome.updatedInput !== undefined) {
       try {
-        const rewrite = hookInputRewriteFor(exec.name, outcome.updatedInput)
+        const rewrite = hookInputRewriteFor(exec.name, outcome.updatedInput, exec.arguments)
         recordHookInputRewrite(exec.callId, rewrite, sessionId)
       } catch (error) {
         return {
@@ -1399,8 +1695,6 @@ export function registerHooks(ctx, options = {}) {
         }
       }
     }
-    const context = hookContextMessage(outcome.additionalContexts)
-    if (context !== undefined) exec.agent?.inject?.(context)
     return next()
   })
 
@@ -1415,6 +1709,7 @@ export function registerHooks(ctx, options = {}) {
         name: origin.toolName ?? 'exec_command',
         arguments: origin.arguments ?? {},
         callId: origin.callId ?? exec.callId,
+        ...(typeof origin.cwd === 'string' && origin.cwd.length > 0 ? { cwd: origin.cwd } : {}),
       }
     } else {
       consumeHookInputRewrite(exec.callId, agentStateKey(exec.agent))
@@ -1424,11 +1719,18 @@ export function registerHooks(ctx, options = {}) {
     const config = configFor(cwd)
     const toolName = hookToolName(effective.name)
     const matcherInputs = [toolName, ...(HOOK_TOOL_ALIASES.get(effective.name) ?? [])]
+    const payloadCwd = effective.name === 'exec_command'
+      ? hookToolCwd(effective.name, effective.arguments, cwd)
+      : (typeof effective.cwd === 'string' && effective.cwd.length > 0 ? effective.cwd : cwd)
+    const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id)
     const hookPayload = {
-      ...hookBase(exec.agent, 'PostToolUse', model, cwd, currentTurnNumber(exec.agent)),
+      ...hookBase(exec.agent, 'PostToolUse', currentModelFor(exec.agent, model), payloadCwd, currentTurnNumber(exec.agent), {
+        permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
+        transcriptPath,
+      }),
       tool_name: toolName,
       tool_input: hookInputForTool(effective.name, effective.arguments),
-      tool_response: resultText(result),
+      tool_response: hookToolResponse(effective.name, result),
       tool_use_id: String(effective.callId),
       ...(hooksOptedIntoWorkspaceRoots(config, 'PostToolUse', matcherInputs) ? { workspace_roots: [cwd] } : {}),
     }
@@ -1439,11 +1741,19 @@ export function registerHooks(ctx, options = {}) {
       hookOutputDir: options.hookOutputDir,
       session: exec.agent?.session,
     })
-    const context = hookContextMessage(outcome.additionalContexts)
+    const context = hookContextMessage(outcome.additionalContexts, {
+      toolUseId: effective.callId,
+      placement: 'before-tool-output',
+    })
     if (outcome.decision === 'deny' || outcome.stop) {
+      const feedbackText = await spillHookText(
+        String(outcome.reason ?? 'blocked by PostToolUse hook'),
+        undefined,
+        { threadId: agentStateKey(exec.agent), hookOutputDir: options.hookOutputDir },
+      )
       return {
         kind: 'block',
-        feedback: [{ type: 'text', text: outcome.reason ?? 'blocked by PostToolUse hook' }],
+        feedback: [{ type: 'text', text: feedbackText }],
         info: { name: 'HookError', code: 'HOOK_BLOCKED' },
         ...(context !== undefined ? { additionalContexts: [context] } : {}),
       }
@@ -1462,20 +1772,32 @@ export function registerHooks(ctx, options = {}) {
     const stateKey = agentStateKey(agent)
     const isSubagent = isSubagentSessionHeader(agent?.session?.header)
     const event = isSubagent ? 'SubagentStop' : 'Stop'
+    const agentSessionId = String(agent?.session?.id ?? agent?.id ?? '')
+    const parentSessionId = agent?.session?.header?.parentSession ?? agent?.session?.parentSession
+    const transcriptPath = await resolveTranscriptPath(
+      ctx,
+      isSubagent ? parentSessionId : agentSessionId,
+    )
+    const agentTranscriptPath = isSubagent ? await resolveTranscriptPath(ctx, agentSessionId) : null
     const hookPayload = isSubagent
       ? {
-          ...hookBase(agent, 'SubagentStop', model, cwd, turn),
+          ...hookBase(agent, 'SubagentStop', currentModelFor(agent, model), cwd, turn, {
+            permissionMode: hookPermissionMode(ctx, agent, cwd),
+            transcriptPath,
+          }),
           session_id: rootSessionId(agent?.session?.id),
-          agent_id: String(agent?.session?.id ?? agent?.id ?? ''),
+          agent_id: agentSessionId,
           agent_type: 'default',
-          agent_transcript_path: null,
+          agent_transcript_path: agentTranscriptPath,
           stop_hook_active: stopHookActive.get(stateKey) === true,
           last_assistant_message: lastAssistantText(agent),
-          transcript_path: null,
           ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', 'default') ? { workspace_roots: [cwd] } : {}),
         }
       : {
-          ...hookBase(agent, 'Stop', model, cwd, turn),
+          ...hookBase(agent, 'Stop', currentModelFor(agent, model), cwd, turn, {
+            permissionMode: hookPermissionMode(ctx, agent, cwd),
+            transcriptPath,
+          }),
           stop_hook_active: stopHookActive.get(stateKey) === true,
           last_assistant_message: lastAssistantText(agent),
           ...(hooksOptedIntoWorkspaceRoots(config, 'Stop') ? { workspace_roots: [cwd] } : {}),
@@ -1493,21 +1815,30 @@ export function registerHooks(ctx, options = {}) {
       return
     }
     if (outcome.decision === 'deny') {
-      const count = (stopContinuations.get(stateKey) ?? 0) + 1
-      if (count > 8) {
-        stopHookActive.set(stateKey, false)
-        stopContinuations.delete(stateKey)
-        return
-      }
-      stopContinuations.set(stateKey, count)
+      stopContinuations.delete(stateKey)
       stopHookActive.set(stateKey, true)
-      const prompt = outcome.reason ?? 'continue: blocked by Stop hook'
-      agent.steer?.({
-        role: 'user',
-        source: { kind: 'codex-hook-prompt', form: 'instructions', prompt, hookRunId: randomUUID() },
-        content: [{ type: 'text', text: prompt }],
-        id: randomUUID(),
-      })
+      const fragments = Array.isArray(outcome.continuationFragments) && outcome.continuationFragments.length > 0
+        ? outcome.continuationFragments
+        : (outcome.reason !== undefined ? [{ prompt: outcome.reason, hookRunId: '' }] : [])
+      if (fragments.length > 0) {
+        const sourceFragments = fragments.map((fragment) => ({
+          prompt: fragment.prompt,
+          hookRunId: fragment.hookRunId,
+        }))
+        agent.steer?.({
+          role: 'user',
+          source: {
+            kind: 'codex-hook-prompt',
+            form: 'instructions',
+            ...(sourceFragments.length === 1
+              ? { prompt: sourceFragments[0].prompt, hookRunId: sourceFragments[0].hookRunId }
+              : {}),
+            fragments: sourceFragments,
+          },
+          content: sourceFragments.map((fragment) => ({ type: 'text', text: fragment.prompt })),
+          id: randomUUID(),
+        })
+      }
     } else {
       stopHookActive.set(stateKey, false)
       stopContinuations.delete(stateKey)

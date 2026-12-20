@@ -2479,3 +2479,38 @@ setInterval(() => {}, 1000)
     }
   }
 })
+
+test('view_image consumes a PreToolUse updatedInput rewrite before reading the file', async () => {
+  const { recordHookInputRewrite } = await import('../src/hooks.js')
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-view-rewrite-'))
+  const tools = new Map()
+  const saved = []
+  const ctx = {
+    tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+    get(name) {
+      if (name === 'attachments') return { async saveImage(input) { saved.push(input); return { attachmentId: 'sha256:v', mediaType: input.mediaType } } }
+      if (name === 'workingDirectory') return { async ensure() { return dir } }
+      return undefined
+    },
+    workingDirectory: { async ensure() { return dir } },
+    effect() {},
+  }
+  registerTools(ctx, {})
+  const view = tools.get('view_image')
+  try {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    await writeFile(join(dir, 'image.png'), png)
+    recordHookInputRewrite('call-view-rewrite', { path: 'image.png' }, 'agent-view')
+    const result = await view.execute(
+      { path: 'missing.png' },
+      { callId: 'call-view-rewrite', agent: { id: 'agent-view', session: { id: 'agent-view' } }, signal: undefined },
+    )
+    assert.equal(result.attachmentId, 'sha256:v')
+    assert.equal(saved.length, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
