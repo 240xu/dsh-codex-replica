@@ -51,6 +51,115 @@ test('normalizeBindings rejects protected, duplicate, and malformed bindings', (
   assert.throws(() => normalizeBinding(null), /must be an object/)
 })
 
+test('normalizeBindings recognizes legacy single-provider aliases and defaults a missing provider', () => {
+  const byId = normalizeBindings({
+    id: 'legacy-id-route',
+    sourceProvider: 'wbcn',
+    baseURL: 'https://workbuddy.sepic.space/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+  })
+  assert.equal(byId.length, 1)
+  assert.equal(byId[0].provider, 'legacy-id-route')
+  assert.equal(byId[0].upstreamProvider, 'wbcn')
+  assert.equal(byId[0].id, undefined)
+  assert.equal(byId[0].sourceProvider, undefined)
+  assert.equal(Object.hasOwn(byId[0], 'id'), false)
+  assert.equal(Object.hasOwn(byId[0], 'sourceProvider'), false)
+
+  const bySource = normalizeBindings({
+    source: 'openai-codex',
+    auth: 'subscription',
+  })
+  assert.equal(bySource.length, 1)
+  assert.equal(bySource[0].provider, 'codex-replica')
+  assert.equal(bySource[0].upstreamProvider, 'openai-codex')
+  assert.equal(bySource[0].source, undefined)
+  assert.equal(Object.hasOwn(bySource[0], 'source'), false)
+  assert.equal(Object.hasOwn(bySource[0], 'apiKeyEnv'), false)
+
+  const bySourceProviderOnly = normalizeBindings({
+    sourceProvider: 'wbcn',
+    baseURL: 'https://workbuddy.sepic.space/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+  })
+  assert.equal(bySourceProviderOnly.length, 1)
+  assert.equal(bySourceProviderOnly[0].provider, 'codex-replica')
+  assert.equal(bySourceProviderOnly[0].upstreamProvider, 'wbcn')
+})
+
+test('normalizeBindings rejects non-array bindings instead of treating them as empty', () => {
+  for (const bindings of ['', 'nope', {}, null, 42]) {
+    assert.throws(() => normalizeBindings({ bindings }), /bindings must be an array/)
+  }
+  assert.deepEqual(normalizeBindings({}), [])
+})
+
+test('normalizeBinding drops legacy aliases and hidden subscription apiKeyEnv, and validates booleans consistently', () => {
+  const normalized = normalizeBinding({
+    id: 'route-a',
+    provider: 'route-b',
+    sourceProvider: 'wbcn',
+    source: 'ignored-source',
+    upstreamProvider: 'wbcn',
+    auth: 'subscription',
+    apiKeyEnv: 'SHOULD_NOT_SURVIVE',
+    enabled: true,
+    deferTools: false,
+    extraOption: 'kept',
+  })
+  assert.equal(normalized.provider, 'route-b')
+  assert.equal(normalized.upstreamProvider, 'wbcn')
+  assert.equal(Object.hasOwn(normalized, 'id'), false)
+  assert.equal(Object.hasOwn(normalized, 'sourceProvider'), false)
+  assert.equal(Object.hasOwn(normalized, 'source'), false)
+  assert.equal(Object.hasOwn(normalized, 'apiKeyEnv'), false)
+  assert.equal(normalized.deferTools, false)
+  assert.equal(normalized.enabled, true)
+  assert.equal(normalized.extraOption, 'kept')
+  assert.throws(
+    () => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'openai-codex', auth: 'subscription', enabled: 'false' }] }),
+    /enabled must be a boolean/,
+  )
+  assert.throws(
+    () => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'openai-codex', auth: 'subscription', deferTools: 'true' }] }),
+    /deferTools must be a boolean/,
+  )
+  assert.throws(
+    () => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'openai-codex', auth: 'subscription', freeformApplyPatch: 1 }] }),
+    /freeformApplyPatch must be a boolean/,
+  )
+})
+
+test('subscription baseURL and endpoint require https and transport errors mention forward', () => {
+  assert.throws(
+    () => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'openai-codex', auth: 'subscription', baseURL: 'http://example.test/backend' }] }),
+    /https URL for subscription auth/,
+  )
+  assert.throws(
+    () => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'openai-codex', auth: 'subscription', endpoint: 'http://example.test/codex/responses' }] }),
+    /https URL for subscription auth/,
+  )
+  const https = normalizeBindings({
+    bindings: [{
+      provider: 'p',
+      upstreamProvider: 'openai-codex',
+      auth: 'subscription',
+      baseURL: 'https://example.test/backend',
+      endpoint: 'https://example.test/codex/responses',
+    }],
+  })
+  assert.equal(https[0].baseURL, 'https://example.test/backend')
+  assert.equal(https[0].endpoint, 'https://example.test/codex/responses')
+  const apiKeyHttp = normalizeBindings({
+    bindings: [{ provider: 'p', upstreamProvider: 'custom', apiKeyEnv: 'KEY', baseURL: 'http://example.test/v1' }],
+  })
+  assert.equal(apiKeyHttp[0].baseURL, 'http://example.test/v1')
+  assert.throws(
+    () => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'wbcn', transport: 'bogus' }] }),
+    /responses.*chat-completions.*forward/,
+  )
+})
+
 test('provider-entry apply registers one adapter per enabled binding and disposes them together', () => {
   const registered = []
   const cleanups = []

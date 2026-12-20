@@ -37,3 +37,16 @@ test('client bundle registers its module and exposes apply/inject without top-le
   assert.ok(source.includes("h('select'"), 'source provider uses a native select')
   assert.equal(source.includes('datalist'), false, 'datalist is not used')
 })
+
+test('client locks edit controls while read-only or saving and refreshes state after save', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /const locked = !state\.writable \|\| state\.saving/)
+  assert.ok((source.match(/disabled: locked/g) ?? []).length >= 9, 'all binding controls are locked')
+  assert.match(source, /disabled: state\.saving \|\| !state\.dirty \|\| !state\.writable/)
+  assert.match(source, /disabled: !state\.writable \|\| state\.saving \|\| !state\.dirty/)
+  assert.ok(source.includes('if (!previous.writable || previous.saving) return previous'))
+  assert.match(source, /refreshed = await fetchBridge\(\)/)
+  assert.match(source, /if \(previous\.revision !== submittedRevision\)/)
+  assert.match(source, /patch\.apiKeyEnv = undefined/)
+  assert.ok(source.includes("fetch('/api/codex-replica/bridge', { credentials: 'same-origin'"))
+})

@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createCodexForwardingAdapter, filterCodexMessages, CODEX_TOOL_ORDER } from '../src/provider.js'
 
 test('Codex tool order is applied before forwarding upstream', async () => {
@@ -118,4 +121,149 @@ test('explicit legacy forwarding prepends permissions/skills/tools developer con
   assert.match(text, /sandbox_mode/ )
   assert.match(text, /<tools>/)
   assert.equal(seen[0].messages[1].role, 'user')
+})
+
+test('forwarded auxiliary requests bypass source filtering and Codex context injection without a session', async () => {
+  const seen = []
+  const ctx = {
+    get(name) { throw new Error(`unexpected service lookup: ${name}`) },
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream(options) {
+        seen.push(options)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    skillsInstructions: '<skills_instructions>must not be injected</skills_instructions>',
+    toolsContext: true,
+  })
+  const messages = [
+    { role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'Title prompt' }] },
+    { role: 'user', source: { kind: 'dsh-session-title-llm' }, content: [{ type: 'text', text: 'Summarize the session' }] },
+    { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'host note' }] },
+  ]
+  for await (const _chunk of adapter.stream({
+    provider: 'codex-replica',
+    model: 'deepseek-v4.1-flash',
+    purpose: 'session-title',
+    messages,
+  })) { /* drain */ }
+  assert.equal(seen.length, 1)
+  assert.deepEqual(seen[0].messages, messages)
+  assert.equal(seen[0].messages.some((message) => message.source?.kind === 'codex-context'), false)
+})
+
+test('forwarded auxiliary requests skip Codex context injection even when a session id is present', async () => {
+  const seen = []
+  let sessionReads = 0
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') {
+        sessionReads += 1
+        return { get: (id) => ({ id, header: { cwd: '/tmp/legacy' } }) }
+      }
+      return undefined
+    },
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream(options) {
+        seen.push(options)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    skillsInstructions: '<skills_instructions>must not be injected</skills_instructions>',
+    toolsContext: true,
+  })
+  const messages = [
+    { role: 'user', source: { kind: 'dsh-session-title-llm' }, content: [{ type: 'text', text: 'Make a title' }] },
+  ]
+  for await (const _chunk of adapter.stream({
+    provider: 'codex-replica',
+    model: 'deepseek-v4.1-flash',
+    sessionId: 'session-title-1',
+    purpose: 'session-title',
+    messages,
+  })) { /* drain */ }
+  assert.equal(seen.length, 1)
+  assert.equal(sessionReads, 0)
+  assert.deepEqual(seen[0].messages, messages)
+})
+
+test('forwarding strips Responses Lite-only tools from classic requests before upstream', async () => {
+  const seen = []
+  const ctx = {
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream(options) {
+        seen.push(options)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+  })
+  const names = [
+    'exec_command',
+    'exec',
+    'wait',
+    'sleep',
+    'request_user_input_async',
+    'send_message_to_user_async',
+    'followup_task',
+    'interrupt_agent',
+    'list_agents',
+    'send_message',
+    'web_search',
+  ]
+  const tools = names.map((name) => ({ name }))
+  for await (const _chunk of adapter.stream({
+    provider: 'codex-replica',
+    model: 'gpt-5.5',
+    tools,
+  })) { /* drain */ }
+  assert.equal(seen.length, 1)
+  assert.deepEqual(seen[0].tools.map((tool) => tool.name), ['exec_command', 'web_search'])
+})
+
+test('forward capture chmods an existing capture file to 0600', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-forward-capture-'))
+  try {
+    const captureFile = join(dir, 'capture.jsonl')
+    await writeFile(captureFile, '', 'utf8')
+    await chmod(captureFile, 0o644)
+    const ctx = {
+      llm: {
+        async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+        async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } },
+      },
+    }
+    const adapter = createCodexForwardingAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      captureFile,
+    })
+    for await (const _chunk of adapter.stream({
+      provider: 'codex-replica',
+      model: 'gpt-5.5',
+      system: 'sys',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      tools: [],
+    })) { /* drain */ }
+    assert.equal((await stat(captureFile)).mode & 0o777, 0o600)
+    const records = (await readFile(captureFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(records.length, 1)
+    assert.equal(records[0].transport, 'chat-completions-forwarded')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

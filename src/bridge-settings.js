@@ -3,22 +3,26 @@
 // BrowserAuth); this module deliberately adds no Host/Origin fence.
 
 import { MAX_BRIDGE_BINDINGS, normalizeBindings } from './bridge-config.js'
+import { SUBSCRIPTION_LEGACY_REFS, accountIdFromAccessToken, assertOAuthCredential } from './subscription-auth.js'
 
 export const BRIDGE_SETTINGS_PATH = '/api/codex-replica/bridge'
 const MAX_BODY_BYTES = 64 * 1024
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, options = {}) {
   const body = JSON.stringify(payload)
   res.statusCode = status
   res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('content-length', String(Buffer.byteLength(body)))
   res.setHeader('cache-control', 'no-store')
   res.setHeader('x-content-type-options', 'nosniff')
-  res.end(body)
+  if (options.head === true) res.end()
+  else res.end(body)
 }
 
 async function readJsonBody(req) {
-  const type = String(req.headers?.['content-type'] ?? '').toLowerCase()
-  if (!type.includes('application/json')) {
+  const raw = req.headers?.['content-type']
+  const mediaType = typeof raw === 'string' ? raw.split(';', 1)[0].trim().toLowerCase() : ''
+  if (mediaType !== 'application/json') {
     throw Object.assign(new Error('content-type must be application/json'), { status: 400 })
   }
   const chunks = []
@@ -59,18 +63,47 @@ function listSources(ctx, excludeIds = new Set()) {
 async function subscriptionAccount(ctx) {
   try {
     const credentials = ctx.get?.('credentials')
-    if (credentials === undefined || typeof credentials.readRecord !== 'function') return { signedIn: false }
-    const record = await credentials.readRecord('codex-subscription/accounts')
-    const payload = record?.payload
-    if (!record || record.kind !== 'grant' || !payload || !Array.isArray(payload.accounts)) return { signedIn: false }
-    const account = payload.accounts.find((candidate) => candidate?.id === payload.activeId)
-    if (!account?.credential || typeof account.credential.expires !== 'number') return { signedIn: false }
-    return {
-      signedIn: true,
-      email: typeof account.credential.email === 'string' ? account.credential.email : undefined,
-      expiresAt: account.credential.expires,
-      accountId: account.id,
+    if (credentials === undefined || credentials === null) return { signedIn: false }
+    if (typeof credentials.readRecord === 'function') {
+      const record = await credentials.readRecord('codex-subscription/accounts')
+      if (record !== undefined && record !== null) {
+        const payload = record?.payload
+        if (record.kind !== 'grant' || !payload || !Array.isArray(payload.accounts)) return { signedIn: false }
+        const account = payload.accounts.find((candidate) => candidate?.id === payload.activeId)
+        if (!account?.credential || typeof account.credential.expires !== 'number') return { signedIn: false }
+        return {
+          signedIn: true,
+          email: typeof account.credential.email === 'string' ? account.credential.email : undefined,
+          expiresAt: account.credential.expires,
+          accountId: account.id,
+        }
+      }
     }
+    // Vault missing: fall back to the legacy single-account credential refs.
+    if (typeof credentials.resolve !== 'function') return { signedIn: false }
+    for (const ref of SUBSCRIPTION_LEGACY_REFS) {
+      let hit
+      try {
+        hit = await credentials.resolve(ref)
+      } catch {
+        continue
+      }
+      if (hit?.value === undefined || hit.value === '') continue
+      let credential
+      try {
+        credential = assertOAuthCredential(JSON.parse(hit.value))
+      } catch {
+        return { signedIn: false }
+      }
+      const accountId = credential.accountId ?? accountIdFromAccessToken(credential.access)
+      return {
+        signedIn: true,
+        email: typeof credential.email === 'string' ? credential.email : undefined,
+        expiresAt: credential.expires,
+        ...(typeof accountId === 'string' && accountId.length > 0 ? { accountId } : {}),
+      }
+    }
+    return { signedIn: false }
   } catch {
     return { signedIn: false }
   }
@@ -161,7 +194,7 @@ export function registerBridgeSettingsRoutes(ws, deps) {
         }
         if (req.method === 'GET' || req.method === 'HEAD') {
           const payload = await describe(deps)
-          sendJson(res, payload.ok ? 200 : 503, payload)
+          sendJson(res, payload.ok ? 200 : 503, payload, { head: req.method === 'HEAD' })
           return
         }
         if (req.method === 'POST') {

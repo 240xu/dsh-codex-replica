@@ -31,13 +31,21 @@ serialization.
 - `buildResponsesRequest` (two developer items, golden tool order, custom Lark
   `apply_patch`, hosted `web_search`, native `tool_search`, deferred namespace
   declarations, reasoning/verbosity, context filtering);
-- SSE parsing into DSH chunks and reasoning replay envelopes;
+- the official Responses Lite branch for `assets/model-profiles.json` models
+  with `useResponsesLite:true` (GPT-6 instructions, `additional_tools` built
+  from the actually available RLite tools, multi-agent role/mode blocks,
+  `parallel_tool_calls:false`, `reasoning:{effort, context:"all_turns"}`,
+  `reasoning` replay, and the `x-openai-internal-codex-responses-lite: true`
+  header; `session-title`/auxiliary requests skip Codex shaping and that header);
+- SSE parsing into DSH chunks and reasoning replay envelopes (including
+  `response.completed.response.output` fallback);
 - subscription authentication headers (`Authorization`, `chatgpt-account-id`,
-  `OpenAI-Beta: responses=experimental`, `session-id`, `x-client-request-id`)
-  and the ChatGPT backend endpoint `https://chatgpt.com/backend-api/codex/responses`.
+  `OpenAI-Beta: responses=experimental`, `session-id`, `x-client-request-id`,
+  and the RLite header for RLite models) and the ChatGPT backend endpoint
+  `https://chatgpt.com/backend-api/codex/responses`.
 
 The subscription routes HTTP through a small HTTPS CONNECT/TLS/HTTP1.1 client in
-`src/subscription-auth.js` (`proxyFetch`), with chunked/chunked-encoding and
+`src/subscription-auth.js` (`proxyFetch`), with chunked transfer encoding and
 zstd/gzip/br/deflate decoding, so no external proxy-agent dependency is required.
 
 ## Usage
@@ -54,7 +62,9 @@ zstd/gzip/br/deflate decoding, so no external proxy-agent dependency is required
 3. In a `codex` preset session, switch the model selector from **ChatGPT
    subscription / `openai-codex`** to **Codex Replica (ChatGPT Subscription)**
    (`codex-replica-subscription`). The model list is mirrored from the
-   subscription model catalog (for example `gpt-6.3-astra`).
+   subscription model catalog (for example `gpt-6.3-astra`, which is an
+   official Responses Lite model with `useResponsesLite:true`; `gpt-5.5` uses
+   the classic shape).
 4. The Codex tool set continues to come from the preset; requests now pass
    through our transport and headers.
 
@@ -79,11 +89,18 @@ without registering preset tools at host scope.
 
 - `tests/subscription-auth.test.js`: vault read, refresh persistence and
   rotation, legacy reference fallback, account-id extraction, fail-closed proxy.
-- `tests/subscription-transport.test.js`: subscription headers/endpoint, body
-  shaping through `streamResponses`, `response.done` SSE completion, model
-  mirroring under the new provider id.
-- Live probe (manual, real account): a `gpt-6.3-astra` turn with the Codex
-  seven-tool shape returned `OK` through our transport and proxy.
+- `tests/subscription-transport.test.js`: subscription headers/endpoint
+  (including RLite header), classic and RLite body shaping through
+  `streamResponses`, `response.done` SSE completion, and model mirroring under
+  the new provider id.
+- `docs/evidence/codex-golden-gpt63-astra-requests.jsonl`: official Codex CLI
+  0.179.0 Responses Lite baseline for `gpt-6.3-astra`; `npm run test:mock` runs
+  the RLite mock E2E against an isolated DSH session.
+- Historical live probe (manual, real account, before the RLite envelope was
+  implemented): a `gpt-6.3-astra` turn with the classic seven-tool shape
+  returned `OK` through our transport and proxy. The RLite envelope has been
+  verified offline against the official golden and the mock gateway; it has
+  not yet been re-probed against the live ChatGPT backend in this round.
 
 ## Current boundary
 

@@ -94,6 +94,76 @@ const CODEX_NAMESPACES = new Map([
   ['update_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
 ])
 
+const REVIEW_BLOCKED_TOOLS = new Set([
+  'web_search',
+  'list_agent_models',
+  'spawn_agent',
+  'send_input',
+  'wait_agent',
+  'close_agent',
+  'resume_agent',
+  'get_goal',
+  'create_goal',
+  'update_goal',
+  'request_user_input',
+])
+
+const SUBAGENT_BLOCKED_TOOLS = new Set([
+  'list_agent_models',
+  'spawn_agent',
+  'send_input',
+  'wait_agent',
+  'close_agent',
+  'resume_agent',
+])
+
+// Responses Lite collaboration tools (and list_agent_models) are disabled for
+// review threads and spawned children; exec/wait/async user-message/sleep
+// remain available.
+const RLITE_BLOCKED_TOOLS = new Set([
+  'list_agent_models',
+  'followup_task',
+  'interrupt_agent',
+  'list_agents',
+  'send_message',
+  'spawn_agent',
+  'wait_agent',
+])
+
+function wrapMultiAgentTag(text, tag) {
+  const value = String(text ?? '')
+  if (value.includes(`<${tag}>`) || value.includes(`</${tag}>`)) return value
+  return `<${tag}>${value}</${tag}>`
+}
+
+function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent) {
+  const available = new Set((options.tools ?? [])
+    .map((tool) => tool?.name)
+    .filter((name) => typeof name === 'string'))
+  const restricted = isReview || isSubagent
+  const filtered = []
+  for (const namespace of additionalTools ?? []) {
+    const tools = (namespace.tools ?? []).filter((tool) =>
+      available.has(tool.name) && !(restricted && RLITE_BLOCKED_TOOLS.has(tool.name)))
+    if (tools.length === 0) continue
+    filtered.push({ ...namespace, tools })
+  }
+  return filtered
+}
+
+function buildAllowedToolDefs(options, isReview, isSubagent) {
+  const defs = new Map()
+  for (const tool of options.tools ?? []) {
+    const name = tool?.name
+    if (typeof name !== 'string' || defs.has(name)) continue
+    if (RLITE_ONLY_TOOLS.has(name)) continue
+    if (isReview && REVIEW_BLOCKED_TOOLS.has(name)) continue
+    if (isSubagent && SUBAGENT_BLOCKED_TOOLS.has(name)) continue
+    defs.set(name, tool)
+  }
+  return defs
+}
+
 
 function activatedDeferredTools(messages, tools) {
   const activated = new Set()
@@ -574,15 +644,16 @@ function convertToolSchema(tool, config) {
  * Build a Codex-shaped Responses request body from DSH GenerateOptions.
  * Exported for unit tests.
  */
-const AUXILIARY_REQUEST_PURPOSES = new Set(['session-title'])
+const AUXILIARY_REQUEST_PURPOSES = new Set(['session-title', 'auto-review', 'timeline-report'])
 
 export function isAuxiliaryRequestPurpose(purpose) {
   return AUXILIARY_REQUEST_PURPOSES.has(purpose)
 }
 
-// DSH auxiliary LLM calls (session-title generation) are not Codex agent turns:
-// keep their own system/user messages and do not inject the Codex base prompt,
-// permissions/skills/tools developer context, environment context, or tools.
+// DSH auxiliary LLM calls (session-title, auto-review, timeline-report) are not
+// Codex agent turns: keep their own system/user messages and do not inject the
+// Codex base prompt, permissions/skills/tools developer context, environment
+// context, turn state, or tools.
 function buildAuxiliaryResponsesRequest(options) {
   const input = []
   const leading = []
@@ -646,6 +717,8 @@ function buildAuxiliaryResponsesRequest(options) {
     reasoning: { effort: options.reasoningEffort ?? 'medium' },
     text: { verbosity: 'low' },
     ...(options.sessionId === undefined ? {} : { prompt_cache_key: String(options.sessionId) }),
+    ...(options.maxTokens === undefined ? {} : { max_output_tokens: options.maxTokens }),
+    ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
   }
 }
 
@@ -671,6 +744,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const isSubagent = !isReview
     && (sessionOrigin === 'subagent'
       || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0))
+  const isCompaction = options.purpose === 'compaction'
+  const effort = options.reasoningEffort ?? modelProfile?.defaultReasoningLevel ?? 'medium'
   let index = 0
   while (index < (options.messages?.length ?? 0) && options.messages[index].role === 'system') {
     leadingSystem.push(textOfContent(options.messages[index].content))
@@ -724,32 +799,55 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     if (config.toolsContext === true) {
       const last = input[input.length - 1]
       if (last?.role === 'developer' && Array.isArray(last.content)) {
-        last.content.push({
-          type: 'input_text',
+        let toolsText
+        if (rlite !== undefined) {
+          // RLite exposes goals/message_user as deferred namespaces when the
+          // corresponding tools are actually present; collaboration tools are
+          // sent in additional_tools instead of multi_agent_v1.
+          const available = new Set((options.tools ?? [])
+            .map((tool) => tool?.name)
+            .filter((name) => typeof name === 'string'))
+          const namespaces = []
+          if (!isReview && ['get_goal', 'create_goal', 'update_goal'].some((name) => available.has(name))) {
+            namespaces.push('- goals: Tools in the goals namespace.')
+          }
+          if (['request_user_input', 'request_user_input_async'].some((name) => available.has(name))) {
+            namespaces.push('- message_user: Ask the user questions.')
+          }
+          if (namespaces.length > 0) {
+            toolsText = `<tools>\nDeferred tool namespaces:\n${namespaces.join('\n')}\n</tools>`
+          }
+        } else if (isReview) {
           // Codex's review sub-agent disables collab/multi-agent tools and
           // omits the goals namespace, leaving only message_user.
-          text: rlite
-            ? '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n</tools>'
-            : isReview
-              ? '<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.\n</tools>'
-              : isSubagent
-                ? '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>'
-                : '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>',
-        })
+          toolsText = '<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.\n</tools>'
+        } else if (isSubagent) {
+          toolsText = '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>'
+        } else {
+          toolsText = '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>'
+        }
+        if (toolsText !== undefined) {
+          last.content.push({ type: 'input_text', text: toolsText })
+        }
       }
     }
-    if (rlite !== undefined) {
+    if (rlite !== undefined && modelProfile?.multiAgentVersion === 'v2' && !isReview && !isCompaction) {
+      const role = wrapMultiAgentTag(isSubagent ? rlite.roleSubagent : rlite.roleRoot, 'multi_agent_role')
+      const mode = wrapMultiAgentTag(
+        effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit,
+        'multi_agent_mode',
+      )
       input.push({
         type: 'message',
-        id: stableId('msg', rlite.multiAgentRole),
+        id: stableId('msg', role),
         role: 'developer',
-        content: [{ type: 'input_text', text: rlite.multiAgentRole }],
+        content: [{ type: 'input_text', text: role }],
       })
       input.push({
         type: 'message',
-        id: stableId('msg', rlite.multiAgentMode),
+        id: stableId('msg', mode),
         role: 'developer',
-        content: [{ type: 'input_text', text: rlite.multiAgentMode }],
+        content: [{ type: 'input_text', text: mode }],
       })
     }
   }
@@ -943,6 +1041,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               id: stableId('ctc', `${callId}:${rawInput}`),
               call_id: callId,
               name,
+              ...(rlite !== undefined && name === 'exec' ? { namespace: 'functions' } : {}),
               input: rawInput,
               status: 'completed',
             })
@@ -963,7 +1062,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             })
           } else {
             const namespace = rlite !== undefined
-              ? RLITE_TOOL_NAMESPACES.get(name)
+              ? (RLITE_TOOL_NAMESPACES.get(name) ?? CODEX_NAMESPACES.get(name)?.name)
               : CODEX_NAMESPACES.get(name)?.name
             input.push({
               type: 'function_call',
@@ -1018,7 +1117,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           .split(/[,\s]+/)
           .map((value) => value.trim())
           .filter((value) => value.length > 0 && value !== 'No')
-        const toolDefs = new Map((options.tools ?? []).map((tool) => [tool.name, tool]))
+        const toolDefs = buildAllowedToolDefs(options, isReview, isSubagent)
         const tools = toolSearchOutputPayload(matched, toolDefs)
         input.push({
           type: 'tool_search_output',
@@ -1068,16 +1167,18 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
 
   flushPendingCompaction()
-  if (rlite !== undefined) {
-    input.unshift({
-      type: 'additional_tools',
-      id: stableId('at', JSON.stringify(rlite.additionalTools)),
-      role: 'developer',
-      tools: rlite.additionalTools,
-    })
+  if (rlite !== undefined && !isCompaction) {
+    const additionalTools = filterRliteAdditionalTools(rlite.additionalTools, options, isReview, isSubagent)
+    if (additionalTools.length > 0) {
+      input.unshift({
+        type: 'additional_tools',
+        id: stableId('at', JSON.stringify(additionalTools)),
+        role: 'developer',
+        tools: additionalTools,
+      })
+    }
   }
 
-  const effort = options.reasoningEffort ?? modelProfile?.defaultReasoningLevel ?? 'medium'
   const body = {
     model: options.model,
     input,
@@ -1089,43 +1190,34 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     reasoning: rlite === undefined ? { effort } : { effort, context: 'all_turns' },
     text: { verbosity: rlite === undefined ? 'low' : (modelProfile?.defaultVerbosity ?? 'low') },
   }
-  const isCompaction = options.purpose === 'compaction'
   if (isCompaction) {
     // Codex's local compaction request sends no tools and disables parallel
     // tool calls.
     body.tools = []
     body.parallel_tool_calls = false
-  } else if (rlite === undefined && options.tools !== undefined && options.tools.length > 0) {
-    let ordered = reorderTools(options.tools).filter((tool) => !RLITE_ONLY_TOOLS.has(tool.name))
+  } else if (rlite === undefined) {
+    let ordered = reorderTools(options.tools ?? []).filter((tool) => !RLITE_ONLY_TOOLS.has(tool.name))
     if (isReview) {
-      const reviewBlocked = new Set([
-        'web_search',
-        'list_agent_models',
-        'spawn_agent',
-        'send_input',
-        'wait_agent',
-        'close_agent',
-        'resume_agent',
-        'get_goal',
-        'create_goal',
-        'update_goal',
-        'request_user_input',
-      ])
-      ordered = ordered.filter((tool) => !reviewBlocked.has(tool.name))
+      ordered = ordered.filter((tool) => !REVIEW_BLOCKED_TOOLS.has(tool.name))
     }
     if (isSubagent) {
       // Codex's agent_max_depth default is 1: a spawned child cannot spawn
       // further agents, and list_agent_models is only registered when
       // spawn_agent is allowed.
-      const childBlocked = new Set([
-        'list_agent_models',
-        'spawn_agent',
-        'send_input',
-        'wait_agent',
-        'close_agent',
-        'resume_agent',
+      ordered = ordered.filter((tool) => !SUBAGENT_BLOCKED_TOOLS.has(tool.name))
+    }
+    if (config.hostedWebSearch === true && !isReview && !ordered.some((tool) => tool.name === 'web_search')) {
+      // Codex always advertises hosted web_search in the classic surface even
+      // when the local web service did not register a compat web_search tool.
+      // Reviews exclude web_search, while spawned children keep it.
+      ordered = reorderTools([
+        ...ordered,
+        {
+          name: 'web_search',
+          description: 'Search the web for up-to-date information.',
+          parameters: { type: 'object', properties: {} },
+        },
       ])
-      ordered = ordered.filter((tool) => !childBlocked.has(tool.name))
     }
     if (config.deferTools === true) {
       if (config.toolSearchOutput === true) {
@@ -1167,8 +1259,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           strict: false,
         })
       }
-      body.tools = grouped
-    } else {
+      if (grouped.length > 0 || (options.tools?.length ?? 0) > 0) body.tools = grouped
+    } else if (ordered.length > 0 || (options.tools?.length ?? 0) > 0) {
       body.tools = ordered.map((tool) => convertToolSchema(tool, config))
     }
   }
@@ -1184,62 +1276,64 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     : undefined
   const cacheSessionId = isSubagent ? parentSessionId : options.sessionId
   if (cacheSessionId !== undefined) body.prompt_cache_key = String(cacheSessionId)
+  if (options.sessionId !== undefined && config.commandSessions !== false) {
+    const sessionId = String(options.sessionId)
+    const sessionState = ensureSessionState(config, sessionId)
+    // Codex appends a developer <command_sessions> world-state fragment only
+    // when the retained unified exec session snapshot changes.
+    const snapshot = commandSessionsSnapshot(sessionId)
+    const running = snapshot.filter((entry) => entry.status === 'running')
+      .map((entry) => entry.inUse ? `${entry.sessionId} (in use)` : String(entry.sessionId))
+    const exited = snapshot.filter((entry) => entry.status === 'exited')
+      .map((entry) => entry.inUse ? `${entry.sessionId} (in use)` : String(entry.sessionId))
+    const parts = []
+    if (running.length > 0) parts.push(`running ${running.join(' ')}`)
+    if (exited.length > 0) parts.push(`exited; poll to collect ${exited.join(' ')}`)
+    if ((snapshot.omitted ?? 0) > 0) parts.push(`${snapshot.omitted} omitted`)
+    const text = parts.length > 0 ? parts.join(' | ') : 'none'
+    if (sessionState.commandSessionsKey !== text) {
+      const firstObservation = sessionState.commandSessionsKey === undefined
+      sessionState.commandSessionsKey = text
+      // The initial empty state is absent in Codex (only changes are shown).
+      if (!(firstObservation && text === 'none')) {
+        let anchorCallId
+        for (let i = input.length - 1; i >= 0; i -= 1) {
+          if (input[i]?.type === 'function_call_output') {
+            anchorCallId = input[i].call_id
+            break
+          }
+        }
+        const fragment = {
+          id: stableId('msg', `command_sessions:${text}`),
+          text: `<command_sessions>${text}</command_sessions>`,
+          ...(anchorCallId === undefined ? {} : { anchorCallId }),
+        }
+        sessionState.commandSessionFragments ??= []
+        sessionState.commandSessionFragments.push(fragment)
+      }
+    }
+    for (const fragment of sessionState.commandSessionFragments ?? []) {
+      const item = {
+        type: 'message',
+        id: fragment.id,
+        role: 'developer',
+        content: [{ type: 'input_text', text: fragment.text }],
+      }
+      if (fragment.anchorCallId !== undefined) {
+        const anchorIndex = input.findIndex((entry) =>
+          entry?.type === 'function_call_output' && entry.call_id === fragment.anchorCallId)
+        if (anchorIndex !== -1) {
+          input.splice(anchorIndex + 1, 0, item)
+          continue
+        }
+      }
+      input.push(item)
+    }
+  }
   if (config.clientMetadata !== false && options.sessionId !== undefined) {
     const sessionId = String(options.sessionId)
     const state = config.__state
     const sessionState = ensureSessionState(config, sessionId)
-    // Codex appends a developer <command_sessions> world-state fragment only
-    // when the retained unified exec session snapshot changes.
-    if (config.commandSessions !== false) {
-      const snapshot = commandSessionsSnapshot(sessionId)
-      const running = snapshot.filter((entry) => entry.status === 'running')
-        .map((entry) => entry.inUse ? `${entry.sessionId} (in use)` : String(entry.sessionId))
-      const exited = snapshot.filter((entry) => entry.status === 'exited')
-        .map((entry) => entry.inUse ? `${entry.sessionId} (in use)` : String(entry.sessionId))
-      const parts = []
-      if (running.length > 0) parts.push(`running ${running.join(' ')}`)
-      if (exited.length > 0) parts.push(`exited; poll to collect ${exited.join(' ')}`)
-      if ((snapshot.omitted ?? 0) > 0) parts.push(`${snapshot.omitted} omitted`)
-      const text = parts.length > 0 ? parts.join(' | ') : 'none'
-      if (sessionState.commandSessionsKey !== text) {
-        const firstObservation = sessionState.commandSessionsKey === undefined
-        sessionState.commandSessionsKey = text
-        // The initial empty state is absent in Codex (only changes are shown).
-        if (!(firstObservation && text === 'none')) {
-          let anchorCallId
-          for (let i = input.length - 1; i >= 0; i -= 1) {
-            if (input[i]?.type === 'function_call_output') {
-              anchorCallId = input[i].call_id
-              break
-            }
-          }
-          const fragment = {
-            id: stableId('msg', `command_sessions:${text}`),
-            text: `<command_sessions>${text}</command_sessions>`,
-            ...(anchorCallId === undefined ? {} : { anchorCallId }),
-          }
-          sessionState.commandSessionFragments ??= []
-          sessionState.commandSessionFragments.push(fragment)
-        }
-      }
-      for (const fragment of sessionState.commandSessionFragments ?? []) {
-        const item = {
-          type: 'message',
-          id: fragment.id,
-          role: 'developer',
-          content: [{ type: 'input_text', text: fragment.text }],
-        }
-        if (fragment.anchorCallId !== undefined) {
-          const anchorIndex = input.findIndex((entry) =>
-            entry?.type === 'function_call_output' && entry.call_id === fragment.anchorCallId)
-          if (anchorIndex !== -1) {
-            input.splice(anchorIndex + 1, 0, item)
-            continue
-          }
-        }
-        input.push(item)
-      }
-    }
     const lastUserMessage = [...(options.messages ?? [])].reverse().find((message) =>
       message?.role === 'user'
       && message?.source?.kind !== 'codex-context'
@@ -1258,29 +1352,59 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     const messageKind = lastUserMessage?.source?.kind === 'goal'
       ? 'goal'
       : lastUserMessage?.source?.kind === 'codex-review' ? 'review' : 'user'
-    if (!isCompaction && userKey !== undefined && userKey !== sessionState.lastUserKey) {
-      if (!isReview) sessionState.reviewParentTurnId = undefined
-      if (sessionState.lastUserKey !== undefined) {
-        // A new user turn starts a fresh turn id; tool-call follow-ups keep
-        // the turn id of the user message that opened it, like Codex.
+    if (isCompaction) {
+      const compactionPhase = sessionState.compactionMetadata?.phase ?? 'pre_turn'
+      if (!isReview && compactionPhase !== 'standalone_turn' && sessionState.preTurnCompactionTurnId === undefined) {
+        // Codex's pre-turn compaction opens the upcoming user turn with a
+        // fresh turn id/root turn; the next real user turn reuses it.
         const previousTurnId = sessionState.turnId
         sessionState.previousTurnId = previousTurnId
         sessionState.turnId = randomUUID()
+        sessionState.rootTurnId = sessionState.turnId
         sessionState.turnStartedAt = Date.now()
-        if (messageKind === 'goal') {
-          // Codex goal continuations open a goal-triggered turn that keeps
-          // the conversation's root turn and records its parent turn.
-          sessionState.turnTrigger = 'goal'
-          sessionState.parentTurnId = previousTurnId
-        } else {
-          sessionState.rootTurnId = sessionState.turnId
-          sessionState.turnTrigger = 'exec'
-          sessionState.parentTurnId = undefined
-        }
-      } else {
-        sessionState.turnTrigger = messageKind === 'goal' ? 'goal' : 'exec'
+        sessionState.turnTrigger = 'exec'
+        sessionState.parentTurnId = undefined
+        sessionState.preTurnCompactionTurnId = sessionState.turnId
       }
-      sessionState.lastUserKey = userKey
+    } else if (userKey !== undefined) {
+      if (sessionState.preTurnCompactionTurnId !== undefined) {
+        const isNewUserTurn = userKey !== sessionState.lastUserKey
+        sessionState.preTurnCompactionTurnId = undefined
+        if (isNewUserTurn) {
+          if (!isReview) sessionState.reviewParentTurnId = undefined
+          if (messageKind === 'goal') {
+            sessionState.turnTrigger = 'goal'
+            sessionState.parentTurnId = sessionState.previousTurnId
+          } else {
+            sessionState.turnTrigger = 'exec'
+            sessionState.parentTurnId = undefined
+          }
+          sessionState.lastUserKey = userKey
+        }
+      } else if (userKey !== sessionState.lastUserKey) {
+        if (!isReview) sessionState.reviewParentTurnId = undefined
+        if (sessionState.lastUserKey !== undefined) {
+          // A new user turn starts a fresh turn id; tool-call follow-ups keep
+          // the turn id of the user message that opened it, like Codex.
+          const previousTurnId = sessionState.turnId
+          sessionState.previousTurnId = previousTurnId
+          sessionState.turnId = randomUUID()
+          sessionState.turnStartedAt = Date.now()
+          if (messageKind === 'goal') {
+            // Codex goal continuations open a goal-triggered turn that keeps
+            // the conversation's root turn and records its parent turn.
+            sessionState.turnTrigger = 'goal'
+            sessionState.parentTurnId = previousTurnId
+          } else {
+            sessionState.rootTurnId = sessionState.turnId
+            sessionState.turnTrigger = 'exec'
+            sessionState.parentTurnId = undefined
+          }
+        } else {
+          sessionState.turnTrigger = messageKind === 'goal' ? 'goal' : 'exec'
+        }
+        sessionState.lastUserKey = userKey
+      }
     }
     const turnId = sessionState.turnId
     const windowNumber = sessionState.windowNumber
@@ -1358,8 +1482,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     metadata.sandbox = policyMode === 'danger-full-access' ? 'none' : 'seccomp'
     metadata.sandbox_mode = policyMode
     metadata.auto_review_enabled = false
-    metadata.node_repl_auto_review_required = false
-    metadata.node_repl_disabled = false
+    metadata.node_repl_auto_review_required = modelProfile?.nodeReplAutoReviewRequired === true
+    metadata.node_repl_disabled = modelProfile?.nodeReplDisabled === true
     if (workspaces !== undefined) metadata.workspaces = workspaces
     metadata.turn_started_at_unix_ms = sessionState.turnStartedAt ?? Date.now()
     metadata.analytics_enabled = true
@@ -1373,7 +1497,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
     } else {
       metadata.model = options.model
-      metadata.reasoning_effort = options.reasoningEffort ?? modelProfile?.defaultReasoningLevel ?? 'medium'
+      metadata.reasoning_effort = effort
     }
     const metadataSessionId = isSubagent ? parentThreadId : sessionId
     const metadataThreadId = isSubagent ? sessionId : reviewThreadId
@@ -1407,11 +1531,13 @@ function mapUsage(usage) {
   const cached = Number(usage.input_tokens_details?.cached_tokens ?? 0)
   const inputTokens = Math.max(0, Number(usage.input_tokens ?? 0) - cached)
   const outputTokens = Number(usage.output_tokens ?? 0)
+  const reasoningTokens = Number(usage.output_tokens_details?.reasoning_tokens ?? 0)
   return {
     inputTokens,
     outputTokens,
     totalTokens: Number(usage.total_tokens ?? inputTokens + cached + outputTokens),
     ...(cached > 0 ? { cacheReadTokens: cached } : {}),
+    ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
   }
 }
 
@@ -1523,14 +1649,37 @@ function appendCapture(captureFile, record) {
         // Keep the newly created directory if the filesystem refuses chmod.
       }
     }
+    let rotate = false
     try {
-      if (statSync(captureFile).size >= MAX_CAPTURE_BYTES) {
-        renameSync(captureFile, `${captureFile}.1`)
-      }
+      rotate = statSync(captureFile).size >= MAX_CAPTURE_BYTES
     } catch {
       // First write: no existing capture to rotate.
     }
+    if (rotate) {
+      try {
+        chmodSync(captureFile, 0o600)
+      } catch {
+        // Best effort: keep rotating even if chmod is refused.
+      }
+      renameSync(captureFile, `${captureFile}.1`)
+      try {
+        chmodSync(`${captureFile}.1`, 0o600)
+      } catch {
+        // Best effort: the rotated backup should also be private.
+      }
+    } else {
+      try {
+        chmodSync(captureFile, 0o600)
+      } catch {
+        // Best effort: tighten a pre-existing capture file before appending.
+      }
+    }
     appendFileSync(captureFile, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 })
+    try {
+      chmodSync(captureFile, 0o600)
+    } catch {
+      // Best effort: mode on appendFileSync only applies when creating a file.
+    }
   } catch (error) {
     process.stderr.write(`codex-replica capture failed: ${error?.message ?? error}\n`)
   }
@@ -1702,14 +1851,15 @@ export async function* streamResponses(ctx, options, config = {}) {
     fetchImpl = config.__fetch ?? ((url, init) => proxyFetch(url, init, proxy))
   } else {
     requestUrl = `${baseURL}/responses`
+    const responsesLite = !isAuxiliaryRequestPurpose(options.purpose)
+      && (config.responsesLite === true
+        || (config.responsesLite !== false && requiresResponsesLite(options.model)))
     requestHeaders = {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
       'User-Agent': 'deepseek-harness-codex-replica',
-      ...(requiresResponsesLite(options.model) || config.responsesLite === true
-        ? { 'x-openai-internal-codex-responses-lite': 'true' }
-        : {}),
+      ...(responsesLite ? { 'x-openai-internal-codex-responses-lite': 'true' } : {}),
     }
   }
   let response
@@ -1832,6 +1982,86 @@ export async function* streamResponses(ctx, options, config = {}) {
       items.push(replay)
     }
     return items.length > 0 ? { response: { reasoningItems: items } } : undefined
+  }
+  // Some compatible endpoints only return the final items in
+  // `response.output` without streaming output_item events. Synthesize the
+  // same blocks the per-item stream path would have produced.
+  const emitResponseOutputFallback = (outputItems) => {
+    for (const [position, item] of outputItems.entries()) {
+      if (item === null || typeof item !== 'object') continue
+      const outputIndex = Number.isInteger(item.output_index) ? item.output_index : position
+      if (item.type === 'reasoning') {
+        const block = ensureBlock(outputIndex, 'reasoning', item)
+        rememberReasoning(outputIndex, item)
+        push(yieldBlockStart(block))
+        const full = (item.summary ?? []).map((part) => part.text ?? '').join('')
+        block.text = full
+        push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: full } })
+      } else if (item.type === 'message') {
+        const block = ensureBlock(outputIndex, 'text', item)
+        push(yieldBlockStart(block))
+        const full = typeof item.content === 'string'
+          ? item.content
+          : (item.content ?? []).map((part) => part.text ?? '').join('')
+        block.text = full
+        push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
+      } else if (item.type === 'function_call' || item.type === 'custom_tool_call' || item.type === 'tool_search_call') {
+        sawToolCall = true
+        const block = ensureBlock(outputIndex, 'tool-call', item)
+        push(yieldBlockStart(block))
+        if (item.type === 'tool_search_call') {
+          const args = typeof item.arguments === 'string'
+            ? item.arguments
+            : JSON.stringify(item.arguments ?? {})
+          block.text = args
+          push({
+            type: 'block-end',
+            index: block.index,
+            block: {
+              type: 'tool-call',
+              id: String(item.call_id ?? item.id ?? block.id),
+              name: String(item.name ?? 'tool_search'),
+              arguments: args,
+            },
+          })
+        } else if (item.type === 'custom_tool_call') {
+          const rawInput = String(item.input ?? '')
+          const args = JSON.stringify({ input: rawInput })
+          block.text = args
+          push({
+            type: 'block-end',
+            index: block.index,
+            block: {
+              type: 'tool-call',
+              id: String(item.call_id ?? block.id),
+              name: normalizeToolName(item, block.name),
+              arguments: args,
+            },
+          })
+        } else {
+          const args = String(item.arguments ?? '{}')
+          block.text = args
+          push({
+            type: 'block-end',
+            index: block.index,
+            block: {
+              type: 'tool-call',
+              id: String(item.call_id ?? block.id),
+              name: normalizeToolName(item, block.name),
+              arguments: args,
+            },
+          })
+        }
+      } else if (item.type === 'web_search_call') {
+        const block = ensureBlock(outputIndex, 'text', item)
+        block.webSearch = true
+        push(yieldBlockStart(block))
+        const full = webSearchText(item)
+        block.text = full
+        recordStreamEvent(config.captureFile, { item })
+        push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
+      }
+    }
   }
   let stop = false
   const handleEvent = (event) => {
@@ -1960,6 +2190,9 @@ export async function* streamResponses(ctx, options, config = {}) {
           if (item?.type === 'reasoning') rememberReasoning(Number.isInteger(item.output_index) ? item.output_index : index, item)
         })
       }
+      if (blocks.size === 0 && !sawToolCall && Array.isArray(responseInfo.output) && responseInfo.output.length > 0) {
+        emitResponseOutputFallback(responseInfo.output)
+      }
       const usage = mapUsage(responseInfo.usage)
       if (usage !== undefined) push({ type: 'usage', usage })
       if (blocks.size === 0 && !sawToolCall) {
@@ -2020,7 +2253,12 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (!finished) {
         if (blocks.size > 0) {
           if (options.purpose === 'compaction') advanceCompactionWindow()
-          push({ type: 'finish', reason: { kind: sawToolCall ? 'tool-calls' : 'stop' } })
+          const replayState = reasoningReplayState()
+          push({
+            type: 'finish',
+            reason: { kind: sawToolCall ? 'tool-calls' : 'stop' },
+            ...(replayState === undefined ? {} : { replayState }),
+          })
           finished = true
         } else {
           push(failureChunk('Responses stream ended with [DONE] without output', options.signal, { empty: true }))

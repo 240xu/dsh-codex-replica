@@ -7,19 +7,29 @@
 
 import { readFile, stat } from 'node:fs/promises'
 import { basename, extname, resolve } from 'node:path'
+import { spawn } from 'node:child_process'
 import { ExecSessionManager } from './exec-sessions.js'
 import { consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
 import { searchDeferredTools } from './tool-search.js'
 import { applyCodexPatch } from './apply-patch.js'
 import { readFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
-import { Script, createContext } from 'node:vm'
+import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, setGoalTokenBudget } from './goal-state.js'
 import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
 
 const MAX_IMAGE_BYTES = 79 * 1024 * 1024
 const MAX_AUDIO_BYTES = 50 * 1024 * 1024
+const CODE_MODE_CHILD = fileURLToPath(new URL('./code-mode-child.js', import.meta.url))
+const DEFAULT_EXEC_TIMEOUT_MS = 30_000
+const DEFAULT_MAX_OUTPUT_TOKENS = 10_000
+const MAX_MAX_OUTPUT_TOKENS = 100_000
+const MAX_STORE_CHARS = 64 * 1024
+const MAX_STORE_ENTRIES = 1000
+const MAX_STORE_TOTAL_CHARS = 4 * 1024 * 1024
+const ASYNC_QUESTION_TIMEOUT_MS = 10 * 60 * 1000
+const TASK_NAME_PATTERN = /^[a-z0-9_]+$/
+const TASK_NAME_MAX_LENGTH = 64
 
 function audioMimeForPath(path) {
   const extension = extname(path).toLowerCase()
@@ -136,6 +146,54 @@ function imageMediaType(path) {
   }
 }
 
+async function readViewImageFile(ctx, exec, requestedPath, cwd, options = {}) {
+  const rawPath = String(requestedPath ?? '')
+  let target
+  try {
+    target = resolve(cwd, rawPath)
+  } catch (error) {
+    throw new Error(`unable to resolve image path \`${rawPath}\` against environment cwd \`${cwd}\`: ${error?.message ?? error}`)
+  }
+  const policy = resolveToolPolicy(ctx, exec, cwd)
+  await assertPathAllowed(policy, target, { write: false })
+  let info
+  try {
+    info = await stat(target)
+  } catch (error) {
+    throw new Error(`unable to locate image at \`${rawPath}\`: ${error?.message ?? error}`)
+  }
+  if (!info.isFile()) throw new Error(`image path \`${rawPath}\` is not a file`)
+  if (info.size > MAX_IMAGE_BYTES) {
+    throw new Error('unable to process image: invalid or unsupported image data')
+  }
+  let data
+  try {
+    data = await readFile(target)
+  } catch (error) {
+    throw new Error(`unable to read image at \`${rawPath}\`: ${error?.message ?? error}`)
+  }
+  if (data.length > MAX_IMAGE_BYTES) {
+    throw new Error('unable to process image: invalid or unsupported image data')
+  }
+  const mediaType = detectImageMediaType(data)
+  if (mediaType === undefined) {
+    throw new Error('unable to process image: invalid or unsupported image data')
+  }
+  if (options.saveAttachment === true) {
+    const attachments = ctx.get('attachments')
+    if (attachments === undefined) {
+      throw new Error('view_image requires an attachment store in this composition')
+    }
+    const ref = await attachments.saveImage({
+      data,
+      mediaType,
+      name: basename(target),
+    })
+    return { target, data, mediaType, ref }
+  }
+  return { target, data, mediaType }
+}
+
 function mapAskAnswers(result) {
   // Codex serializes RequestUserInputResponse as
   // `{ answers: { <question_id>: { answers: [label, "user_note: ..."] } } }`.
@@ -215,6 +273,154 @@ async function isInCallerTree(ctx, caller, childHeader) {
     depth += 1
   }
   return false
+}
+
+function agentIdOf(agent) {
+  return String(agent?.session?.id ?? agent?.id ?? '')
+}
+
+function liveHeaderOfSession(ctx, id) {
+  try {
+    const live = ctx.get?.('sessions')?.get?.(id)
+    if (live?.header !== undefined) return live.header
+  } catch {
+    // Session registry unavailable or scoped out.
+  }
+  return undefined
+}
+
+async function observeSessionHeader(ctx, id) {
+  try {
+    const query = ctx.get?.('sessionQuery')
+    if (query?.observeSession === undefined) return undefined
+    const observation = await query.observeSession(id, { projectionMode: 'none' })
+    try {
+      return observation?.header
+    } finally {
+      try {
+        if (typeof observation?.[Symbol.dispose] === 'function') observation[Symbol.dispose]()
+        else if (typeof observation?.dispose === 'function') observation.dispose()
+      } catch {
+        // Best effort lease release.
+      }
+    }
+  } catch {
+    return undefined
+  }
+}
+
+async function lookupSessionHeader(ctx, id, options = {}) {
+  const live = liveHeaderOfSession(ctx, id)
+  if (live !== undefined) return live
+  const observed = await observeSessionHeader(ctx, id)
+  if (observed !== undefined) return observed
+  if (options.allowSnapshotRead === true) {
+    try {
+      const snapshot = await ctx.get?.('sessionQuery')?.readSession?.(id)
+      return snapshot?.session?.header
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+async function headerInRootTree(ctx, targetId, rootId, options = {}) {
+  if (targetId.length === 0 || rootId.length === 0) return false
+  if (targetId === rootId) return true
+  const header = await lookupSessionHeader(ctx, targetId, options)
+  return await headerChainReachesRoot(ctx, header, targetId, rootId, options)
+}
+
+async function headerChainReachesRoot(ctx, header, targetId, rootId, options = {}) {
+  if (header === undefined || header === null) return false
+  if (String(header.id ?? targetId) === rootId) return true
+  let cursor = header.parentSession
+  let depth = 0
+  while (cursor !== undefined && depth < 64) {
+    if (String(cursor) === rootId) return true
+    const parentHeader = await lookupSessionHeader(ctx, cursor, options)
+    if (parentHeader === undefined || parentHeader === null) return false
+    cursor = parentHeader.parentSession
+    depth += 1
+  }
+  return false
+}
+
+function taskNameToDshName(taskName, canonicalPath) {
+  let base = String(taskName).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  if (base.length === 0) base = 'task'
+  if (!/^[a-z]/.test(base)) base = `task-${base}`
+  if (base === 'lead') base = 'lead-task'
+  if (base.length > 32) {
+    const digest = createHash('sha256').update(String(canonicalPath)).digest('hex').slice(0, 8)
+    base = `${base.slice(0, 23)}-${digest}`
+  }
+  return base
+}
+
+function parseExecSource(source) {
+  const raw = String(source ?? '')
+  const lines = raw.split(/\r?\n/)
+  let code = raw
+  let yieldTimeMs = DEFAULT_EXEC_TIMEOUT_MS
+  let maxOutputTokens = DEFAULT_MAX_OUTPUT_TOKENS
+  if (lines.length > 0 && /^[ \t]*\/\/ @exec:/.test(lines[0])) {
+    const pragmaText = lines[0].replace(/^[ \t]*\/\/ @exec:[ \t]*/, '').trim()
+    let pragma
+    try {
+      pragma = JSON.parse(pragmaText)
+    } catch (error) {
+      throw new Error(`invalid @exec pragma: ${error?.message ?? String(error)}`)
+    }
+    if (pragma === null || typeof pragma !== 'object' || Array.isArray(pragma)) {
+      throw new Error('invalid @exec pragma: expected a JSON object')
+    }
+    if (pragma.yield_time_ms !== undefined) {
+      const requested = Number(pragma.yield_time_ms)
+      if (!Number.isFinite(requested) || requested <= 0) {
+        throw new Error('@exec pragma yield_time_ms must be a positive number')
+      }
+      yieldTimeMs = Math.min(3_600_000, Math.max(1, Math.round(requested)))
+    }
+    if (pragma.max_output_tokens !== undefined) {
+      const requested = Number(pragma.max_output_tokens)
+      if (!Number.isFinite(requested) || requested <= 0) {
+        throw new Error('@exec pragma max_output_tokens must be a positive number')
+      }
+      maxOutputTokens = Math.min(MAX_MAX_OUTPUT_TOKENS, Math.max(1, Math.round(requested)))
+    }
+    code = lines.slice(1).join('\n')
+  }
+  return { code, yieldTimeMs, maxOutputTokens }
+}
+
+function truncateCodeModeOutput(body, maxOutputTokens) {
+  if (!Number.isFinite(maxOutputTokens) || maxOutputTokens <= 0) return body
+  const text = String(body ?? '')
+  const originalTokens = Math.ceil(text.length / 4)
+  if (originalTokens <= maxOutputTokens) return text
+  const budgetChars = Math.max(1, Math.floor(maxOutputTokens * 4))
+  const headChars = Math.max(0, Math.min(text.length, Math.floor(budgetChars / 2)))
+  const tailChars = Math.max(0, Math.min(text.length - headChars, budgetChars - headChars))
+  const head = text.slice(0, headChars)
+  const tail = tailChars > 0 ? text.slice(text.length - tailChars) : ''
+  const keptTokens = Math.ceil((head.length + tail.length) / 4)
+  const removedTokens = Math.max(1, originalTokens - keptTokens)
+  const lines = text.length === 0 ? 1 : text.split('\n').length
+  return `Warning: truncated output (original token count: ${originalTokens})\nTotal output lines: ${lines}\n\n${head}…${removedTokens} tokens truncated…${tail}`
+}
+
+function formatCodeModeResult({ ok, error, output, wallTimeMs, maxOutputTokens }) {
+  const body = truncateCodeModeOutput(output, maxOutputTokens)
+  const wallTime = (Math.round((Math.max(0, wallTimeMs) / 1000) * 10) / 10).toFixed(1)
+  const status = ok ? 'Script completed' : 'Script failed'
+  let text = `${status}\nWall time ${wallTime} seconds\nOutput:\n${body}`
+  if (!ok && error !== undefined) {
+    const errorText = truncateCodeModeOutput(String(error), maxOutputTokens)
+    text += `${body.length > 0 ? '\n' : ''}Script error:\n${errorText}`
+  }
+  return text
 }
 
 function activationResult(entry) {
@@ -413,9 +619,175 @@ export function registerTools(ctx, config = {}) {
   // Codex 0.179's gpt-5.5 default has update_plan disabled
   // (`tools.update_plan.enabled` defaults to false); keep it opt-in.
   const enableUpdatePlan = config.enableUpdatePlan === true
-  /** @type {Map<string, { activation: any, name: string }>} */
+  /** @type {Map<string, { activation?: any, handle?: any, name?: string, parentId?: string, rootId?: string, taskName?: string, taskPath?: string, settled?: any }>} */
   const multiAgents = new Map()
   const subagents = () => ctx.get('subagents')
+  /** @type {Map<string, Map<string, string>>} session-scoped Code Mode store */
+  const codeModeStores = new Map()
+  const pendingAsyncAsks = new Set()
+  const disposers = [() => execSessions.dispose()]
+
+  const resolveRootInfo = async (caller, manager) => {
+    const callerId = agentIdOf(caller)
+    if (typeof manager?.rootOf === 'function') {
+      try {
+        const root = manager.rootOf(caller)
+        const rootId = agentIdOf(root)
+        if (rootId.length > 0) return { rootId, rootAgent: root }
+      } catch {
+        // Fall back to durable parent-session ancestry below.
+      }
+    }
+    const header = caller?.session?.header
+    let rootId = String(header?.id ?? callerId)
+    if (header?.parentSession !== undefined) {
+      let cursor = header.parentSession
+      let depth = 0
+      while (cursor !== undefined && depth < 64) {
+        const parentHeader = await lookupSessionHeader(ctx, cursor)
+        if (parentHeader === undefined || parentHeader === null) {
+          rootId = String(cursor)
+          break
+        }
+        rootId = String(parentHeader.id ?? cursor)
+        cursor = parentHeader.parentSession
+        depth += 1
+      }
+    }
+    if (rootId.length === 0) rootId = callerId
+    let rootAgent
+    try { rootAgent = ctx.get?.('agents')?.get?.(rootId) } catch { /* optional */ }
+    return { rootId, rootAgent }
+  }
+
+  const findTrackedTarget = (rootId, requested) => {
+    for (const [id, entry] of multiAgents) {
+      if (entry.rootId !== rootId) continue
+      if (id === requested) return id
+      if (entry.name === requested) return id
+      if (entry.taskName !== undefined && requested === entry.taskName) return id
+      if (entry.taskPath !== undefined && requested === entry.taskPath) return id
+      if (entry.taskName !== undefined && requested === `/${entry.taskName}`) return id
+    }
+    return undefined
+  }
+
+  const targetInTree = async (manager, caller, targetId, rootInfo, signal, options = {}) => {
+    if (targetId.length === 0) return false
+    if (targetId === rootInfo.rootId) return true
+    if (targetId === agentIdOf(caller)) return false
+    const tracked = multiAgents.get(targetId)
+    if (tracked !== undefined && tracked.rootId === rootInfo.rootId) return true
+    if (typeof manager?.listDescendants === 'function') {
+      try {
+        const entries = await manager.listDescendants(rootInfo.rootId, signal)
+        if (Array.isArray(entries) && entries.some((entry) => entry !== null && typeof entry === 'object'
+          && entry.kind !== 'diagnostic' && String(entry.id) === targetId)) return true
+      } catch {
+        // Fall through to header ancestry.
+      }
+    }
+    return await headerInRootTree(ctx, targetId, rootInfo.rootId, {
+      allowSnapshotRead: options.allowSnapshotRead === true,
+    })
+  }
+
+  const resolveAuthorizedTarget = async (manager, exec, rawTarget, options = {}) => {
+    const toolName = options.toolName ?? 'tool'
+    if (exec?.agent === undefined) throw new Error(`${toolName} requires a calling agent`)
+    const requested = rawTarget === undefined || rawTarget === null ? '' : String(rawTarget)
+    if (requested.length === 0) throw new Error(`${toolName} requires a target`)
+    const callerId = agentIdOf(exec.agent)
+    const rootInfo = options.rootInfo ?? await resolveRootInfo(exec.agent, manager)
+    const trackedAlias = findTrackedTarget(rootInfo.rootId, requested)
+    let targetId
+    if (trackedAlias !== undefined) {
+      targetId = trackedAlias
+    } else if (multiAgents.has(requested)) {
+      const entry = multiAgents.get(requested)
+      if (entry.rootId !== rootInfo.rootId) {
+        throw new Error(`agent "${requested}" is not a member of this subagent tree`)
+      }
+      targetId = requested
+    } else if (typeof manager?.resolveName === 'function') {
+      targetId = String(await manager.resolveName(exec.agent, requested, exec.signal))
+    } else {
+      targetId = requested
+    }
+    if (options.rejectRoot === true && targetId === rootInfo.rootId) {
+      throw new Error("Follow-up tasks can't target the root agent")
+    }
+    if (targetId === callerId) {
+      throw new Error(options.selfMessage ?? `${toolName} requires another agent in the subagent tree`)
+    }
+    if (!(await targetInTree(manager, exec.agent, targetId, rootInfo, exec.signal, options))) {
+      throw new Error(`agent "${requested}" is not a member of this subagent tree`)
+    }
+    return { targetId, rootInfo, requested }
+  }
+
+  const sessionKeyOf = (exec) => String(exec?.agent?.session?.id ?? exec?.agent?.id ?? 'default')
+  const storeMapFor = (sessionKey, create = true) => {
+    let map = codeModeStores.get(sessionKey)
+    if (map === undefined && create) {
+      map = new Map()
+      codeModeStores.set(sessionKey, map)
+    }
+    return map
+  }
+  const storeSnapshotJson = (sessionKey) => {
+    const map = storeMapFor(sessionKey, false)
+    if (map === undefined || map.size === 0) return '[]'
+    return JSON.stringify([...map])
+  }
+  const applyStoreUpdate = (sessionKey, key, json) => {
+    if (typeof key !== 'string' || key.length === 0) return
+    if (typeof json !== 'string' || json.length > MAX_STORE_CHARS) return
+    try { JSON.parse(json) } catch { return }
+    const map = storeMapFor(sessionKey, true)
+    if (!map.has(key) && map.size >= MAX_STORE_ENTRIES) return
+    let totalChars = json.length
+    for (const [existingKey, existingJson] of map) {
+      if (existingKey !== key) totalChars += existingJson.length
+    }
+    if (totalChars > MAX_STORE_TOTAL_CHARS) return
+    map.set(key, json)
+  }
+
+  const disposeAgentState = (agent) => {
+    const ids = new Set()
+    const rawId = agent?.id
+    const rawSessionId = agent?.session?.id
+    if (rawId !== undefined) ids.add(String(rawId))
+    if (rawSessionId !== undefined) ids.add(String(rawSessionId))
+    for (const id of ids) {
+      multiAgents.delete(id)
+      codeModeStores.delete(id)
+    }
+    for (const [childId, entry] of [...multiAgents]) {
+      const parentId = entry.parentId === undefined ? '' : String(entry.parentId)
+      const rootId = entry.rootId === undefined ? '' : String(entry.rootId)
+      if (ids.has(parentId) || ids.has(rootId)) {
+        multiAgents.delete(childId)
+        codeModeStores.delete(childId)
+      }
+    }
+  }
+  if (typeof ctx.on === 'function') {
+    const onDisposed = (payload) => {
+      disposeAgentState(payload?.agent ?? payload)
+    }
+    try {
+      const offDisposed = ctx.on('agent/disposed', onDisposed)
+      if (typeof offDisposed === 'function') {
+        disposers.push(offDisposed)
+      } else if (typeof ctx.off === 'function') {
+        disposers.push(() => { try { ctx.off('agent/disposed', onDisposed) } catch { /* ignore */ } })
+      }
+    } catch {
+      // Event subscription unavailable in minimal compositions.
+    }
+  }
 
   ctx.tools.register({
     name: 'exec_command',
@@ -570,44 +942,8 @@ export function registerTools(ctx, config = {}) {
     async execute(args, exec) {
       const cwd = await resolveCwd(ctx, exec)
       const requestedPath = String(args.path ?? '')
-      let target
-      try {
-        target = resolve(cwd, requestedPath)
-      } catch (error) {
-        throw new Error(`unable to resolve image path \`${requestedPath}\` against environment cwd \`${cwd}\`: ${error?.message ?? error}`)
-      }
-      const policy = resolveToolPolicy(ctx, exec, cwd)
-      await assertPathAllowed(policy, target, { write: false })
-      let info
-      try {
-        info = await stat(target)
-      } catch (error) {
-        throw new Error(`unable to locate image at \`${requestedPath}\`: ${error?.message ?? error}`)
-      }
-      if (!info.isFile()) throw new Error(`image path \`${requestedPath}\` is not a file`)
-      if (info.size > MAX_IMAGE_BYTES) {
-        throw new Error('unable to process image: invalid or unsupported image data')
-      }
-      const attachments = ctx.get('attachments')
-      if (attachments === undefined) {
-        throw new Error('view_image requires an attachment store in this composition')
-      }
-      let data
-      try {
-        data = await readFile(target)
-      } catch (error) {
-        throw new Error(`unable to read image at \`${requestedPath}\`: ${error?.message ?? error}`)
-      }
-      const mediaType = detectImageMediaType(data)
-      if (mediaType === undefined) {
-        throw new Error('unable to process image: invalid or unsupported image data')
-      }
-      const ref = await attachments.saveImage({
-        data,
-        mediaType,
-        name: basename(target),
-      })
-      return ref
+      const loaded = await readViewImageFile(ctx, exec, requestedPath, cwd, { saveAttachment: true })
+      return loaded.ref
     },
   })
 
@@ -660,8 +996,6 @@ export function registerTools(ctx, config = {}) {
   })
 
   if (config.enableExecTool === true) {
-    const codeModeStore = new Map()
-    const CODE_MODE_EXIT = Symbol('code-mode-exit')
     const parseExecResult = (text) => {
       const raw = String(text ?? '')
       const result = { output: raw, wall_time_seconds: 0 }
@@ -677,93 +1011,348 @@ export function registerTools(ctx, config = {}) {
       if (outputMarker >= 0) result.output = raw.slice(outputMarker + 'Output:\n'.length)
       return result
     }
-    const runCodeMode = async (args, exec) => {
-      const source = String(args?.input ?? '')
-      const lines = source.split(/\r?\n/)
-      const code = lines.length > 0 && /^\s*\/\/\s*@exec:/.test(lines[0]) ? lines.slice(1).join('\n') : source
-      const output = []
-      const append = (value) => {
-        if (value === undefined || value === null) return
-        if (typeof value === 'string') output.push(value)
-        else {
-          try { output.push(JSON.stringify(value)) } catch { output.push(String(value)) }
+    const contentText = (content) => {
+      if (!Array.isArray(content)) return ''
+      return content
+        .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+        .map((part) => part.text)
+        .join('')
+    }
+    const normalizeNestedArgs = (name, input) => {
+      const isObject = input !== null && typeof input === 'object' && !Array.isArray(input)
+      if (name === 'exec_command') return typeof input === 'string' ? { cmd: input } : (isObject ? { ...input } : {})
+      if (name === 'write_stdin') return typeof input === 'string' ? { chars: input } : (isObject ? { ...input } : {})
+      if (name === 'apply_patch') return typeof input === 'string' ? { input } : (isObject ? { ...input } : { input: String(input ?? '') })
+      if (name === 'view_image') return typeof input === 'string' ? { path: input } : (isObject ? { ...input } : { path: '' })
+      if (input === undefined || input === null) return {}
+      if (isObject || Array.isArray(input)) return input
+      return { input }
+    }
+    const collectNestedTools = (exec) => {
+      const seen = new Set()
+      const list = []
+      const add = (name, description) => {
+        if (typeof name !== 'string' || name.length === 0 || seen.has(name)) return
+        if (name === 'exec' || name === 'wait') return
+        seen.add(name)
+        list.push({ name, description: String(description ?? '') })
+      }
+      let tools = []
+      let listed = false
+      try {
+        const found = exec?.agent !== undefined ? ctx.tools.getAll?.(exec.agent) : ctx.tools.getAll?.()
+        if (Array.isArray(found)) {
+          tools = found
+          listed = true
+        }
+      } catch {
+        // Fall back to the unscoped listing or the core fallback below.
+      }
+      if (!listed) {
+        try {
+          const all = ctx.tools.getAll?.()
+          if (Array.isArray(all)) {
+            tools = all
+            listed = true
+          }
+        } catch {
+          // Core fallback below.
+        }
+      }
+      for (const tool of tools) {
+        if (tool === null || typeof tool !== 'object') continue
+        add(String(tool.name ?? ''), tool.description ?? '')
+      }
+      if (!listed) {
+        add('exec_command', 'Runs a command in a PTY, returning output or a session ID for ongoing interaction.')
+        add('write_stdin', 'Writes characters to an existing unified exec session and returns recent output.')
+        add('apply_patch', 'The `apply_patch` tool can be used to edit files.')
+        add('view_image', 'View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.')
+      }
+      add('clock__curr_time', 'Return the current time in UTC.')
+      list.sort((left, right) => left.name.localeCompare(right.name))
+      return list
+    }
+    const nestedImageValue = async (exec, args, result, signal) => {
+      const value = result?.value
+      const attachments = ctx.get('attachments')
+      if (value !== null && typeof value === 'object' && typeof value.attachmentId === 'string'
+        && typeof attachments?.readImage === 'function') {
+        try {
+          const stored = await attachments.readImage(value, signal)
+          if (stored?.data !== undefined) {
+            const mediaType = stored?.ref?.mediaType ?? value.mediaType ?? 'image/png'
+            return { image_url: `data:${mediaType};base64,${Buffer.from(stored.data).toString('base64')}` }
+          }
+        } catch {
+          // Fall through to the already policy-validated file read.
         }
       }
       const cwd = await resolveCwd(ctx, exec)
-      const sessionKey = exec?.agent?.session?.id ?? exec?.agent?.id
-      const nested = {
-        exec_command: async (input) => {
-          const inputArgs = typeof input === 'string' ? { cmd: input } : (input ?? {})
-          const workdir = inputArgs.workdir ? resolve(cwd, inputArgs.workdir) : cwd
-          let policy = resolveToolPolicy(ctx, exec, cwd)
-          if (inputArgs.sandbox_permissions === 'require_escalated') {
-            policy = await requestToolEscalation(ctx, exec, policy, {
-              requestedMode: 'danger-full-access',
-              justification: inputArgs.justification,
-              toolName: 'exec_command',
-            })
-          }
-          const text = await execSessions.execCommand(inputArgs, workdir, exec.signal, sessionKey, {
-            policy,
-            sandbox: ctx.get('sandbox'),
-            origin: { callId: exec?.callId, toolName: 'exec_command', arguments: inputArgs },
-          })
-          return parseExecResult(text)
-        },
-        write_stdin: async (input) => {
-          const inputArgs = typeof input === 'string' ? { chars: input } : (input ?? {})
-          const text = await execSessions.writeStdin(inputArgs, exec.signal, sessionKey)
-          return parseExecResult(text)
-        },
-        apply_patch: async (input) => {
-          const patch = typeof input === 'string' ? input : String(input?.input ?? '')
-          const policy = resolveToolPolicy(ctx, exec, cwd)
-          return applyCodexPatch(patch, cwd, { policy })
-        },
-        view_image: async (input) => {
-          const inputArgs = typeof input === 'string' ? { path: input } : (input ?? {})
-          const target = resolve(cwd, String(inputArgs.path ?? ''))
-          const policy = resolveToolPolicy(ctx, exec, cwd)
-          await assertPathAllowed(policy, target, { write: false })
-          const data = await readFile(target)
-          const mediaType = detectImageMediaType(data)
-          if (mediaType === undefined) throw new Error('unable to process image: invalid or unsupported image data')
-          return { image_url: `data:${mediaType};base64,${data.toString('base64')}` }
-        },
-        clock__curr_time: async () => ({
-          current_time: `${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC`,
-        }),
-      }
-      const sandbox = {
-        tools: nested,
-        text: append,
-        notify: append,
-        image: append,
-        audio: append,
-        generatedImage: append,
-        store: (key, value) => { codeModeStore.set(String(key), value) },
-        load: (key) => codeModeStore.get(String(key)),
-        exit: () => { throw CODE_MODE_EXIT },
-        ALL_TOOLS: Object.entries(nested).map(([name, fn]) => ({ name, description: fn.description ?? '' })),
-        setTimeout,
-        clearTimeout,
-        yield_control: () => {},
-      }
-      sandbox.globalThis = sandbox
-      const context = createContext(sandbox)
-      const started = Date.now()
-      try {
-        const script = new Script(`(async () => {\n${code}\n})()`, { filename: 'codex-exec.js' })
-        await script.runInContext(context, { timeout: 30_000 })
-      } catch (error) {
-        if (error !== CODE_MODE_EXIT) throw new Error(`exec failed: ${error?.message ?? String(error)}`)
-      }
-      const elapsed = ((Date.now() - started) / 1000).toFixed(1)
-      return `Script completed\nWall time ${elapsed} seconds\nOutput:\n${output.join('\n')}`
+      const loaded = await readViewImageFile(ctx, exec, String(args?.path ?? ''), cwd, { saveAttachment: false })
+      return { image_url: `data:${loaded.mediaType};base64,${loaded.data.toString('base64')}` }
     }
+    const dispatchNestedTool = async ({ name, args, exec, signal, callId }) => {
+      if (name === 'exec') throw new Error('exec cannot invoke itself')
+      if (name === 'clock__curr_time') {
+        return { current_time: `${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC` }
+      }
+      const cwd = await resolveCwd(ctx, exec)
+      const sessionKey = sessionKeyOf(exec)
+      if (typeof ctx.tools?.execute === 'function') {
+        const batch = await ctx.tools.execute({
+          calls: [{
+            type: 'tool-call',
+            id: callId,
+            name,
+            arguments: JSON.stringify(args ?? {}),
+          }],
+          signal,
+          agent: exec?.agent,
+        })
+        const result = batch?.results?.[0]?.result
+        if (result === undefined) throw new Error(`${name} did not return a result`)
+        if (result.isError === true) {
+          const message = contentText(result.content) || result.error?.message || `${name} failed`
+          throw new Error(message)
+        }
+        let value = result.value
+        if (value === undefined) value = contentText(result.content)
+        if (name === 'exec_command' || name === 'write_stdin') {
+          if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value
+          return parseExecResult(typeof value === 'string' ? value : contentText(result.content))
+        }
+        if (name === 'view_image') return await nestedImageValue(exec, args, result, signal)
+        return value
+      }
+      // Explicit legacy fallback for compositions/tests without ctx.tools.execute.
+      if (name === 'exec_command') {
+        const inputArgs = args ?? {}
+        const workdir = inputArgs.workdir ? resolve(cwd, inputArgs.workdir) : cwd
+        let policy = resolveToolPolicy(ctx, exec, cwd)
+        if (inputArgs.sandbox_permissions === 'require_escalated') {
+          policy = await requestToolEscalation(ctx, exec, policy, {
+            requestedMode: 'danger-full-access',
+            justification: inputArgs.justification,
+            toolName: 'exec_command',
+          })
+        }
+        const text = await execSessions.execCommand(inputArgs, workdir, signal, sessionKey, {
+          policy,
+          sandbox: ctx.get('sandbox'),
+          origin: { callId: exec?.callId, toolName: 'exec_command', arguments: inputArgs },
+        })
+        return parseExecResult(text)
+      }
+      if (name === 'write_stdin') {
+        const text = await execSessions.writeStdin(args ?? {}, signal, sessionKey)
+        return parseExecResult(text)
+      }
+      if (name === 'apply_patch') {
+        const policy = resolveToolPolicy(ctx, exec, cwd)
+        return await applyCodexPatch(String(args?.input ?? ''), cwd, { policy })
+      }
+      if (name === 'view_image') {
+        const loaded = await readViewImageFile(ctx, exec, String(args?.path ?? ''), cwd, { saveAttachment: false })
+        return { image_url: `data:${loaded.mediaType};base64,${loaded.data.toString('base64')}` }
+      }
+      throw new Error(`${name} is unavailable without ctx.tools.execute in this composition`)
+    }
+    const runCodeModeChild = ({ code, timeoutMs, maxOutputTokens, nestedTools, storeJson, exec, sessionKey }) => new Promise((resolve) => {
+      const started = Date.now()
+      const output = []
+      const nestedController = new AbortController()
+      let child
+      let timer
+      let settled = false
+      let stderr = ''
+      let callCounter = 0
+      let timedOutMessage
+      const abortReason = () => {
+        const reason = exec?.signal?.reason
+        if (reason instanceof Error) return reason
+        if (reason !== undefined) return reason
+        const error = new Error('exec aborted')
+        error.name = 'AbortError'
+        return error
+      }
+      const nestedSignal = exec?.signal !== undefined && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([exec.signal, nestedController.signal])
+        : (exec?.signal ?? nestedController.signal)
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        try { nestedController.abort(new Error('exec finished')) } catch { /* ignore */ }
+        try { exec?.signal?.removeEventListener?.('abort', onAbort) } catch { /* ignore */ }
+        if (child !== undefined) {
+          try { child.removeAllListeners('message') } catch { /* ignore */ }
+          try { child.removeAllListeners('exit') } catch { /* ignore */ }
+          try { child.removeAllListeners('error') } catch { /* ignore */ }
+          try { if (child.connected) child.disconnect() } catch { /* ignore */ }
+          try { if (child.exitCode === null) child.kill('SIGKILL') } catch { /* ignore */ }
+        }
+      }
+      const finishReject = (error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve({ kind: 'reject', error })
+      }
+      const finishResult = (outcome) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve({
+          kind: 'result',
+          text: formatCodeModeResult({
+            ok: outcome.ok,
+            error: outcome.error,
+            output: output.join('\n'),
+            wallTimeMs: Date.now() - started,
+            maxOutputTokens,
+          }),
+        })
+      }
+      function onAbort() {
+        finishReject(abortReason())
+      }
+      if (exec?.signal?.aborted) {
+        finishReject(abortReason())
+        return
+      }
+      const sendToChild = (message) => {
+        if (settled || child === undefined || !child.connected) return
+        try {
+          child.send(message, (error) => {
+            if (error !== undefined && !settled) {
+              // A failed IPC write means the script cannot make progress.
+            }
+          })
+        } catch {
+          // The exit handler settles the run.
+        }
+      }
+      const handleToolRequest = async (message) => {
+        const id = message.id
+        const name = String(message.name ?? '')
+        let input
+        try {
+          input = JSON.parse(typeof message.inputJson === 'string' ? message.inputJson : 'null')
+        } catch {
+          sendToChild({ type: 'tool-result', id, ok: false, error: 'nested tool input is not valid JSON' })
+          return
+        }
+        try {
+          if (settled) return
+          const normalized = normalizeNestedArgs(name, input)
+          const callId = `${String(exec?.callId ?? 'exec')}:exec:${++callCounter}`
+          const value = await dispatchNestedTool({
+            name,
+            args: normalized,
+            exec,
+            signal: nestedSignal,
+            callId,
+          })
+          sendToChild({ type: 'tool-result', id, ok: true, value })
+        } catch (error) {
+          sendToChild({ type: 'tool-result', id, ok: false, error: String(error?.message ?? error) })
+        }
+      }
+      const onMessage = (message) => {
+        if (settled || message === null || typeof message !== 'object') return
+        if (message.type === 'ready') {
+          sendToChild({
+            type: 'start',
+            code,
+            tools: nestedTools,
+            storeJson,
+            timeoutMs,
+          })
+          return
+        }
+        if (message.type === 'output') {
+          if (typeof message.text === 'string') output.push(message.text)
+          return
+        }
+        if (message.type === 'store') {
+          applyStoreUpdate(sessionKey, message.key, message.json)
+          return
+        }
+        if (message.type === 'tool') {
+          void handleToolRequest(message)
+          return
+        }
+        if (message.type === 'done') {
+          if (message.ok === true) finishResult({ ok: true })
+          else finishResult({ ok: false, error: message.error ?? 'script failed' })
+        }
+      }
+      try {
+        child = spawn(process.execPath, [CODE_MODE_CHILD], {
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+          env: {
+            PATH: process.env.PATH ?? '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            ...(process.env.HOME !== undefined ? { HOME: process.env.HOME } : {}),
+            ...(process.env.LANG !== undefined ? { LANG: process.env.LANG } : {}),
+          },
+          windowsHide: true,
+        })
+      } catch (error) {
+        finishResult({ ok: false, error: `unable to start isolated exec runtime: ${error?.message ?? error}` })
+        return
+      }
+      child.stdout?.on('data', () => {})
+      child.stderr?.on('data', (chunk) => {
+        if (stderr.length < 8192) stderr += String(chunk).slice(0, 8192 - stderr.length)
+      })
+      child.on('message', onMessage)
+      child.on('error', (error) => {
+        finishResult({ ok: false, error: `exec runtime error: ${error?.message ?? error}` })
+      })
+      child.on('exit', (code, signal) => {
+        if (settled) return
+        if (timedOutMessage !== undefined) {
+          finishResult({ ok: false, error: timedOutMessage })
+          return
+        }
+        const detail = stderr.trim()
+        const suffix = detail.length > 0 ? `: ${detail}` : ''
+        finishResult({
+          ok: false,
+          error: `exec runtime exited before completion${code !== null ? ` (code ${code})` : ''}${signal !== null ? ` (signal ${signal})` : ''}${suffix}`,
+        })
+      })
+      try { exec?.signal?.addEventListener?.('abort', onAbort, { once: true }) } catch { /* ignore */ }
+      timer = setTimeout(() => {
+        if (settled) return
+        timedOutMessage = `Script timed out after ${timeoutMs}ms`
+        finishResult({ ok: false, error: timedOutMessage })
+      }, timeoutMs)
+    })
+    const runCodeMode = async (args, exec) => {
+      const source = String(args?.input ?? '')
+      const { code, yieldTimeMs, maxOutputTokens } = parseExecSource(source)
+      const nestedTools = collectNestedTools(exec)
+      const sessionKey = sessionKeyOf(exec)
+      const storeJson = storeSnapshotJson(sessionKey)
+      const result = await runCodeModeChild({
+        code,
+        timeoutMs: yieldTimeMs,
+        maxOutputTokens,
+        nestedTools,
+        storeJson,
+        exec,
+        sessionKey,
+      })
+      if (result.kind === 'reject') throw result.error
+      return result.text
+    }
+    const execSpec = rliteToolSpec('exec')
     ctx.tools.register({
       name: 'exec',
-      description: 'Run JavaScript code to orchestrate/compose tool calls. Nested tools are available on the global `tools` object; use text(...) to append output.',
+      description: execSpec?.description ?? 'Run JavaScript code to orchestrate/compose tool calls. Nested tools are available on the global `tools` object; use text(...) to append output.',
       parameters: objectSchema({ input: stringDescription('Raw JavaScript source text.') }, ['input']),
       isConcurrencySafe: () => true,
       output: textOutput(),
@@ -775,15 +1364,119 @@ export function registerTools(ctx, config = {}) {
 
   if (config.enableExecTool === true) {
     const spec = (name) => rliteToolSpec(name)
+    const mapAsyncQuestionError = (error, toolName) => {
+      const code = error?.code
+      if (code === 'ASK_ABORTED' || error?.name === 'AbortError') {
+        return new Error(`${toolName} was cancelled before delivery`)
+      }
+      if (code === 'DELEGATED_CALLER') {
+        return new Error(`${toolName} can only be used by the root thread`)
+      }
+      if (code === 'CALLER_NOT_LIVE') {
+        return new Error(`${toolName} requires the exact live calling agent`)
+      }
+      if (code === 'NO_PROVIDER') {
+        return new Error(`${toolName} could not be delivered because no user-questions answerer is available`)
+      }
+      const message = error?.message ?? String(error)
+      return new Error(message)
+    }
+    const deliverAsyncUserReply = (agent, result, toolName) => {
+      if (agent === undefined || result === undefined || result === null) return
+      let payload
+      try { payload = mapAskAnswers(result) } catch { return }
+      const text = toolName === 'request_user_input_async'
+        ? `User answered the async question:\n${JSON.stringify(payload)}`
+        : `User replied to the async message:\n${JSON.stringify(payload)}`
+      const message = {
+        id: randomUUID(),
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text }],
+      }
+      try {
+        if (agent.status === 'running' && typeof agent.steer === 'function') agent.steer(message)
+        else if (typeof agent.followup === 'function') agent.followup(message)
+        else if (typeof agent.steer === 'function') agent.steer(message)
+        else if (typeof agent.send === 'function') agent.send(message, 'next-turn', true)
+      } catch {
+        // The answer was already surfaced by the question UI; delivery is best effort.
+      }
+    }
+    const deliverAsyncUserQuestion = async (exec, toolName, questions) => {
+      const userQuestions = ctx.get('userQuestions')
+      if (userQuestions === undefined) {
+        throw new Error(`${toolName} requires the userQuestions service in this composition`)
+      }
+      if (exec?.agent === undefined) {
+        throw new Error(`${toolName} requires a calling agent`)
+      }
+      const callId = `${String(exec.callId ?? 'async')}:${toolName}:${randomUUID()}`
+      const controller = new AbortController()
+      let outcome
+      const onSuccess = (value) => {
+        if (outcome === undefined) outcome = { ok: true, value }
+        pendingAsyncAsks.delete(controller)
+        if (value !== undefined && value !== null && value.pending !== true) {
+          deliverAsyncUserReply(exec.agent, value, toolName)
+        }
+      }
+      const onFailure = (error) => {
+        if (outcome === undefined) outcome = { ok: false, error }
+        pendingAsyncAsks.delete(controller)
+      }
+      pendingAsyncAsks.add(controller)
+      let delivered
+      try {
+        if (typeof userQuestions.askTimed === 'function') {
+          delivered = userQuestions.askTimed({
+            questions,
+            agent: exec.agent,
+            signal: controller.signal,
+          }, callId, ASYNC_QUESTION_TIMEOUT_MS)
+        } else if (typeof userQuestions.ask === 'function') {
+          delivered = userQuestions.ask({
+            questions,
+            agent: exec.agent,
+            wait: { callId },
+            signal: controller.signal,
+          })
+        } else {
+          throw new Error(`${toolName} cannot deliver: userQuestions exposes no ask method`)
+        }
+      } catch (error) {
+        pendingAsyncAsks.delete(controller)
+        controller.abort()
+        throw mapAsyncQuestionError(error, toolName)
+      }
+      Promise.resolve(delivered).then(onSuccess, onFailure)
+      // Let an immediate provider/caller rejection surface before reporting
+      // acceptance, while never blocking the turn on a pending human answer.
+      await Promise.race([
+        Promise.resolve(delivered).then(() => undefined, () => undefined),
+        new Promise((resolveDelay) => { setTimeout(resolveDelay, 10) }),
+      ])
+      if (outcome !== undefined && outcome.ok === false) {
+        try { controller.abort() } catch { /* ignore */ }
+        pendingAsyncAsks.delete(controller)
+        throw mapAsyncQuestionError(outcome.error, toolName)
+      }
+      return callId
+    }
     const waitSpec = spec('wait')
+    const waitBaseDescription = waitSpec?.description ?? 'Waits on a yielded exec cell and returns new output or completion.'
     ctx.tools.register({
       name: 'wait',
-      description: waitSpec?.description ?? 'Waits on a yielded exec cell and returns new output or completion.',
+      description: `${waitBaseDescription}\n\nLimitation: this runtime executes scripts to completion within yield_time_ms and does not yield running cells; wait only reports unknown cells.`,
       parameters: waitSpec?.parameters ?? objectSchema({ cell_id: stringDescription('Identifier of the running exec cell.') }, ['cell_id']),
       isConcurrencySafe: () => true,
       output: textOutput(),
       async execute(args) {
-        throw new Error(`wait: unknown exec cell ${String(args?.cell_id ?? '')}`)
+        const cellId = args?.cell_id
+        if (typeof cellId !== 'string' || cellId.length === 0) {
+          throw new Error('wait requires a cell_id')
+        }
+        throw new Error(`wait: unknown exec cell ${cellId} (running exec cells are not supported)`)
       },
     })
     const sleepSpec = spec('sleep')
@@ -795,25 +1488,58 @@ export function registerTools(ctx, config = {}) {
       output: textOutput(),
       async execute(args, exec) {
         const duration = Number(args?.duration_ms)
-        if (!Number.isFinite(duration) || duration < 1 || duration > 43_200_000) {
+        if (!Number.isInteger(duration) || duration < 1 || duration > 43_200_000) {
           throw new Error('sleep duration_ms must be between 1 and 43200000')
         }
         const started = Date.now()
-        await new Promise((resolve, reject) => {
-          const timer = setTimeout(resolve, duration)
+        const interrupted = await new Promise((resolve, reject) => {
+          let settled = false
+          let timer
+          let offInbox
+          const cleanup = () => {
+            if (timer !== undefined) clearTimeout(timer)
+            try { if (typeof offInbox === 'function') offInbox() } catch { /* ignore */ }
+            try { exec?.signal?.removeEventListener?.('abort', onAbort) } catch { /* ignore */ }
+          }
+          const finish = (result) => {
+            if (settled) return
+            settled = true
+            cleanup()
+            resolve(result)
+          }
           const onAbort = () => {
-            clearTimeout(timer)
-            reject(new Error('sleep aborted'))
+            finish(true)
           }
           if (exec?.signal?.aborted) {
-            clearTimeout(timer)
-            reject(new Error('sleep aborted'))
+            onAbort()
             return
           }
-          exec?.signal?.addEventListener('abort', onAbort, { once: true })
+          timer = setTimeout(() => finish(false), duration)
+          try { exec?.signal?.addEventListener?.('abort', onAbort, { once: true }) } catch { /* ignore */ }
+          if (typeof ctx.on === 'function') {
+            try {
+              const off = ctx.on('agent/inbox/inserted', (payload) => {
+                const recipient = payload?.agent
+                if (recipient === exec?.agent
+                  || (recipient !== undefined && exec?.agent !== undefined && agentIdOf(recipient) === agentIdOf(exec.agent))) {
+                  finish(true)
+                }
+              })
+              if (typeof off === 'function') offInbox = off
+            } catch {
+              // Event subscription unavailable in minimal compositions.
+            }
+          }
+          const inbox = exec?.agent?.inbox
+          if ((Array.isArray(inbox?.nextStep) && inbox.nextStep.length > 0)
+            || (Array.isArray(inbox?.nextTurn) && inbox.nextTurn.length > 0)) {
+            finish(true)
+          }
         })
         const elapsed = Date.now() - started
-        return JSON.stringify({ elapsed_ms: elapsed, wall_time_seconds: +(elapsed / 1000).toFixed(3) })
+        const wallTime = (Math.max(0, elapsed) / 1000).toFixed(4)
+        const message = interrupted ? 'Sleep interrupted by new input.' : 'Sleep completed.'
+        return `Wall time: ${wallTime} seconds\n${message}`
       },
     })
     const asyncAskSpec = spec('request_user_input_async')
@@ -825,28 +1551,33 @@ export function registerTools(ctx, config = {}) {
       }, ['questions']),
       output: textOutput(),
       async execute(args, exec) {
-        const userQuestions = ctx.get('userQuestions')
-        if (userQuestions === undefined) throw new Error('request_user_input_async requires the userQuestions service in this composition')
-        const rawQuestions = Array.isArray(args?.questions) ? args.questions : []
+        const rawQuestions = args?.questions
+        if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) {
+          throw new Error('questions must not be empty')
+        }
         const questions = rawQuestions.map((question, index) => {
-          const options = Array.isArray(question?.options)
-            ? question.options.map((label) => ({ label: String(label), description: String(label) }))
-            : [{ label: 'Continue', description: 'Continue' }]
+          if (question === null || typeof question !== 'object' || Array.isArray(question)) {
+            throw new Error('question titles must not be empty')
+          }
+          if (typeof question.title !== 'string' || question.title.trim().length === 0) {
+            throw new Error('question titles must not be empty')
+          }
+          let options
+          if (question.options !== undefined) {
+            if (!Array.isArray(question.options) || question.options.length === 0
+              || question.options.some((option) => typeof option !== 'string' || option.trim().length === 0)) {
+              throw new Error('options must contain at least one non-empty answer')
+            }
+            options = question.options.map((label) => ({ label }))
+          }
           return {
             id: `question_${index + 1}`,
-            header: String(question?.title ?? question?.question ?? 'Question').slice(0, 12),
-            question: String(question?.title ?? question?.question ?? ''),
-            options,
+            question: question.title,
+            ...(options !== undefined ? { options } : {}),
           }
         })
-        if (questions.length === 0) throw new Error('request_user_input_async requires at least one question')
-        const result = await userQuestions.ask({
-          questions,
-          ...(exec?.agent !== undefined ? { agent: exec.agent } : {}),
-          ...(exec?.callId !== undefined ? { wait: { callId: exec.callId } } : {}),
-          signal: exec?.signal,
-        })
-        return JSON.stringify(mapAskAnswers(result))
+        await deliverAsyncUserQuestion(exec, 'request_user_input_async', questions)
+        return '{"accepted":true}'
       },
     })
     const asyncMessageSpec = spec('send_message_to_user_async')
@@ -855,10 +1586,16 @@ export function registerTools(ctx, config = {}) {
       description: asyncMessageSpec?.description ?? 'Send a concise message that needs the user\'s attention during ongoing work.',
       parameters: asyncMessageSpec?.parameters ?? objectSchema({ message: stringDescription('The concise question or update to send to the user.') }, ['message']),
       output: textOutput(),
-      async execute(args) {
-        const message = String(args?.message ?? '')
-        if (message.trim().length === 0) throw new Error('send_message_to_user_async requires a non-empty message')
-        return JSON.stringify({ sent: true })
+      async execute(args, exec) {
+        const message = args?.message
+        if (typeof message !== 'string' || message.trim().length === 0) {
+          throw new Error('message must not be empty')
+        }
+        await deliverAsyncUserQuestion(exec, 'send_message_to_user_async', [{
+          id: 'message_1',
+          question: message.trim(),
+        }])
+        return '{"accepted":true}'
       },
     })
   }
@@ -891,27 +1628,78 @@ export function registerTools(ctx, config = {}) {
         if (manager === undefined) throw new Error('spawn_agent requires the subagents service')
         if (exec.agent === undefined) throw new Error('spawn_agent requires a calling agent')
         const spawnCwd = await resolveCwd(ctx, exec)
-        const content = await collabInputContent(ctx, args, 'spawn_agent', {
-          cwd: spawnCwd,
-        })
-        if (content.length === 0) throw new Error('spawn_agent requires a non-empty message')
+        const rliteSpawn = args.fork_turns !== undefined || args.task_name !== undefined
+        let content
+        let labelText
+        let provider
+        let taskName
+        let canonicalTaskPath
+        if (rliteSpawn) {
+          if (args.fork_context !== undefined) {
+            throw new Error('fork_context is not supported in MultiAgentV2; use fork_turns instead')
+          }
+          if (args.items !== undefined) {
+            throw new Error('unknown field `items`')
+          }
+          if (args.task_name === undefined) throw new Error('missing field `task_name`')
+          if (typeof args.task_name !== 'string') {
+            throw new Error('agent_name must use only lowercase letters, digits, and underscores')
+          }
+          taskName = args.task_name
+          if (taskName.length === 0 || taskName.length > TASK_NAME_MAX_LENGTH || !TASK_NAME_PATTERN.test(taskName)) {
+            throw new Error('agent_name must use only lowercase letters, digits, and underscores')
+          }
+          if (args.fork_turns === undefined) {
+            provider = 'fork'
+          } else {
+            if (typeof args.fork_turns !== 'string') throw new Error('fork_turns must be `none` or `all`')
+            const forkTurns = args.fork_turns.trim()
+            if (forkTurns === 'none') provider = 'spawn'
+            else if (forkTurns === 'all') provider = 'fork'
+            else throw new Error('fork_turns must be `none` or `all`')
+          }
+          if (args.message === undefined) throw new Error('missing field `message`')
+          if (typeof args.message !== 'string') throw new Error('missing field `message`')
+          if (args.message.trim().length === 0) throw new Error("Empty message can't be sent to an agent")
+          content = [{ type: 'text', text: args.message }]
+          labelText = taskName
+        } else {
+          content = await collabInputContent(ctx, args, 'spawn_agent', {
+            cwd: spawnCwd,
+          })
+          if (content.length === 0) throw new Error('spawn_agent requires a non-empty message')
+          const text = content
+            .filter((part) => part.type === 'text')
+            .map((part) => part.text)
+            .join('\n')
+          labelText = text.trim().length > 0 ? text : 'image task'
+          provider = args.fork_context === true ? 'fork' : 'spawn'
+        }
+        const rootInfo = await resolveRootInfo(exec.agent, manager)
+        const callerId = agentIdOf(exec.agent)
+        let dshAgentName
+        if (rliteSpawn) {
+          const parentEntry = multiAgents.get(callerId)
+          const parentTaskPath = parentEntry !== undefined && parentEntry.rootId === rootInfo.rootId && parentEntry.taskPath !== undefined
+            ? parentEntry.taskPath
+            : '/root'
+          canonicalTaskPath = `${parentTaskPath}/${taskName}`
+          for (const [existingId, existing] of multiAgents) {
+            if (existing.rootId === rootInfo.rootId && existing.taskPath === canonicalTaskPath) {
+              throw new Error(`agent name ${JSON.stringify(taskName)} is already used by another subagent you created; choose another name`)
+            }
+            if (existing.rootId === rootInfo.rootId && existingId === canonicalTaskPath) {
+              throw new Error(`agent name ${JSON.stringify(taskName)} is already used by another subagent you created; choose another name`)
+            }
+          }
+          dshAgentName = taskNameToDshName(taskName, canonicalTaskPath)
+        }
         const reservedChildId = randomUUID()
         await runSubagentStartHook(ctx, exec.agent, reservedChildId, spawnCwd, exec.signal, {
           model: config.hookModel ?? 'gpt-5.5',
           trustProject: config.hooksTrustProject === true,
           hookOutputDir: config.hookOutputDir,
         })
-        const text = content
-          .filter((part) => part.type === 'text')
-          .map((part) => part.text)
-          .join('\n')
-        const labelText = typeof args.task_name === 'string' && args.task_name.length > 0
-          ? args.task_name
-          : text.trim().length > 0 ? text : 'image task'
-        const rliteSpawn = args.fork_turns !== undefined || args.task_name !== undefined
-        const provider = rliteSpawn
-          ? (args.fork_turns === 'none' ? 'spawn' : 'fork')
-          : (args.fork_context === true ? 'fork' : 'spawn')
         const agentOptions = {}
         if (typeof args.model === 'string' && args.model.length > 0) agentOptions.model = args.model
         if (typeof args.reasoning_effort === 'string' && args.reasoning_effort.length > 0) {
@@ -923,18 +1711,28 @@ export function registerTools(ctx, config = {}) {
           label: labelText.slice(0, 80),
           prompt: content,
           parent: exec.agent,
+          ...(rliteSpawn && dshAgentName !== undefined ? { name: dshAgentName } : {}),
           ...(provider === 'spawn' ? { agentPreset: 'codex' } : {}),
           signal: exec.signal,
           delivery: 'parent',
           maxDepth: 1,
           ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
         })
-        const entry = { activation, name: activation.name, parentId: String(exec.agent.session?.id ?? exec.agent.id ?? '') }
+        const entry = {
+          activation,
+          name: activation.name,
+          parentId: callerId,
+          rootId: rootInfo.rootId,
+          ...(rliteSpawn ? { taskName, taskPath: canonicalTaskPath } : {}),
+        }
         multiAgents.set(String(activation.childId), entry)
         activation.result.then(
           (value) => { entry.settled = agentStatusForResult(value) },
           (error) => { entry.settled = { errored: String(error?.message ?? error) } },
         )
+        if (rliteSpawn) {
+          return JSON.stringify({ task_name: canonicalTaskPath, nickname: activation.name ?? null })
+        }
         return JSON.stringify({ agent_id: String(activation.childId), nickname: activation.name ?? null })
       },
     })
@@ -961,8 +1759,9 @@ export function registerTools(ctx, config = {}) {
           cwd: await resolveCwd(ctx, exec),
         })
         if (content.length === 0) throw new Error('send_input requires a non-empty message')
-        const targetId = await manager.resolveName(exec.agent, String(args.target), exec.signal)
-        const ownedEntry = multiAgents.get(String(targetId))
+        const { targetId, rootInfo } = await resolveAuthorizedTarget(manager, exec, args.target, { toolName: 'send_input' })
+        const ownedCandidate = multiAgents.get(String(targetId))
+        const ownedEntry = ownedCandidate?.rootId === rootInfo.rootId ? ownedCandidate : undefined
         const liveTarget = ownedEntry?.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
         if (liveTarget !== undefined && typeof liveTarget.followup === 'function' && typeof liveTarget.steer === 'function') {
           const message = createSubagentInputMessage(exec.agent, content)
@@ -1002,22 +1801,118 @@ export function registerTools(ctx, config = {}) {
         const manager = subagents()
         if (manager === undefined) throw new Error('wait_agent requires the subagents service')
         if (exec.agent === undefined) throw new Error('wait_agent requires a calling agent')
-        const ids = Array.isArray(args.targets) ? args.targets.map(String) : []
-        if (ids.length === 0) {
-          if (args.timeout_ms === undefined) throw new Error('wait_agent requires at least one target')
-          ids.push(...multiAgents.keys())
-          if (ids.length === 0) return JSON.stringify({ status: {}, timed_out: true })
-        }
         if (args.timeout_ms !== undefined) {
           const requested = Number(args.timeout_ms)
           if (!Number.isFinite(requested) || requested <= 0) {
             throw new Error('timeout_ms must be greater than zero')
           }
         }
+        const callerId = agentIdOf(exec.agent)
+        const rootInfo = await resolveRootInfo(exec.agent, manager)
+        const rootEntries = () => {
+          const entries = []
+          for (const [id, entry] of multiAgents) {
+            if (entry.rootId === rootInfo.rootId) entries.push([id, entry])
+          }
+          return entries
+        }
+        const entryIsFinal = (entry) => {
+          if (activationResult(entry) !== undefined) return true
+          const handleAgent = entry.handle?.agent
+          const child = handleAgent ?? (entry.activation?.childId !== undefined
+            ? ctx.get('agents')?.get?.(entry.activation.childId)
+            : undefined)
+          return child !== undefined && child.status !== 'running'
+        }
+        const inboxHasPendingInput = () => {
+          const inbox = exec.agent?.inbox
+          return (Array.isArray(inbox?.nextStep) && inbox.nextStep.length > 0)
+            || (Array.isArray(inbox?.nextTurn) && inbox.nextTurn.length > 0)
+        }
+        if (args.targets === undefined) {
+          // RLite / MultiAgentV2 wait: only an optional timeout_ms; waits for
+          // new input or for a child in the caller's tree to finish.
+          const timeoutMs = args.timeout_ms === undefined ? 30_000 : Number(args.timeout_ms)
+          if (timeoutMs > 3_600_000) throw new Error('timeout_ms must be at most 3600000')
+          const outcome = await new Promise((resolveWait) => {
+            let settled = false
+            let timer
+            let offInbox
+            const cleanup = () => {
+              if (timer !== undefined) clearTimeout(timer)
+              try { if (typeof offInbox === 'function') offInbox() } catch { /* ignore */ }
+              try { exec.signal?.removeEventListener?.('abort', onAbort) } catch { /* ignore */ }
+            }
+            const finish = (value) => {
+              if (settled) return
+              settled = true
+              cleanup()
+              resolveWait(value)
+            }
+            const onAbort = () => finish('aborted')
+            if (exec.signal?.aborted) {
+              finish('aborted')
+              return
+            }
+            if (typeof ctx.on === 'function') {
+              try {
+                const off = ctx.on('agent/inbox/inserted', (payload) => {
+                  const recipient = payload?.agent
+                  if (recipient === exec.agent
+                    || (recipient !== undefined && agentIdOf(recipient) === callerId)) {
+                    finish('completed')
+                  }
+                })
+                if (typeof off === 'function') offInbox = off
+              } catch {
+                // Event subscription unavailable in minimal compositions.
+              }
+            }
+            try { exec.signal?.addEventListener?.('abort', onAbort, { once: true }) } catch { /* ignore */ }
+            const deadline = Date.now() + timeoutMs
+            const poll = () => {
+              if (settled) return
+              if (inboxHasPendingInput() || rootEntries().some(([, entry]) => entryIsFinal(entry))) {
+                finish('completed')
+                return
+              }
+              const remaining = deadline - Date.now()
+              if (remaining <= 0) {
+                finish('timed_out')
+                return
+              }
+              timer = setTimeout(poll, Math.min(25, Math.max(1, remaining)))
+            }
+            poll()
+          })
+          if (outcome === 'completed') return JSON.stringify({ message: 'Wait completed.', timed_out: false })
+          if (outcome === 'aborted') return JSON.stringify({ message: 'Wait interrupted by new input.', timed_out: false })
+          return JSON.stringify({ message: 'Wait timed out.', timed_out: true })
+        }
+        if (!Array.isArray(args.targets)) throw new Error('wait_agent targets must be an array')
+        const ids = args.targets.map(String)
+        if (ids.length === 0) {
+          if (args.timeout_ms === undefined) throw new Error('wait_agent requires at least one target')
+          ids.push(...rootEntries().map(([id]) => id))
+          if (ids.length === 0) return JSON.stringify({ status: {}, timed_out: true })
+        }
         const timeoutMs = Math.min(3_600_000, Math.max(10_000, args.timeout_ms === undefined ? 30_000 : Number(args.timeout_ms)))
+        if (exec.signal?.aborted) return JSON.stringify({ status: {}, timed_out: true })
+        const authorized = new Map()
+        for (const id of ids) {
+          if (id === callerId) throw new Error('wait_agent cannot target the calling agent itself')
+          const tracked = multiAgents.get(id)
+          if (tracked !== undefined && tracked.rootId !== rootInfo.rootId) {
+            authorized.set(id, false)
+            continue
+          }
+          authorized.set(id, await targetInTree(manager, exec.agent, id, rootInfo, exec.signal))
+        }
         const statusOf = (id) => {
+          if (authorized.get(id) !== true) return 'not_found'
           const entry = multiAgents.get(id)
           if (entry !== undefined) {
+            if (entry.rootId !== rootInfo.rootId) return 'not_found'
             const settled = activationResult(entry)
             if (settled !== undefined) return settled
             if (entry.handle !== undefined) {
@@ -1067,11 +1962,11 @@ export function registerTools(ctx, config = {}) {
         const manager = subagents()
         if (manager === undefined) throw new Error('close_agent requires the subagents service')
         if (exec.agent === undefined) throw new Error('close_agent requires a calling agent')
-        const requested = String(args.target)
-        let targetId
-        if (multiAgents.has(requested) || ctx.get('agents')?.get?.(requested) !== undefined) targetId = requested
-        else targetId = await manager.resolveName(exec.agent, requested, exec.signal)
-        const entry = multiAgents.get(String(targetId))
+        const { targetId, rootInfo } = await resolveAuthorizedTarget(manager, exec, args.target, {
+          toolName: 'close_agent',
+        })
+        const candidateEntry = multiAgents.get(String(targetId))
+        const entry = candidateEntry?.rootId === rootInfo.rootId ? candidateEntry : undefined
         const child = entry?.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
         let previous
         if (entry !== undefined) {
@@ -1087,7 +1982,7 @@ export function registerTools(ctx, config = {}) {
           if (targets.includes(id)) return
           targets.push(id)
           for (const [candidateId, candidate] of multiAgents) {
-            if (candidate.parentId === id) visit(candidateId)
+            if (candidate.rootId === rootInfo.rootId && candidate.parentId === id) visit(candidateId)
           }
         }
         visit(String(targetId))
@@ -1118,6 +2013,40 @@ export function registerTools(ctx, config = {}) {
         if (exec.agent === undefined) throw new Error('resume_agent requires a calling agent')
         const id = String(args.id ?? '')
         if (id.length === 0) throw new Error('resume_agent requires an id')
+        const callerId = agentIdOf(exec.agent)
+        const rootInfo = await resolveRootInfo(exec.agent, manager)
+        if (id === callerId) throw new Error('resume_agent requires another agent in the subagent tree')
+        let authorized = false
+        const tracked = multiAgents.get(id)
+        if (tracked !== undefined && tracked.rootId === rootInfo.rootId) authorized = true
+        if (!authorized && id === rootInfo.rootId) authorized = true
+        let snapshot
+        if (!authorized) {
+          authorized = await targetInTree(manager, exec.agent, id, rootInfo, exec.signal)
+        }
+        if (!authorized) {
+          const knownHeader = await lookupSessionHeader(ctx, id)
+          if (knownHeader !== undefined && knownHeader !== null) {
+            if (!(await headerChainReachesRoot(ctx, knownHeader, id, rootInfo.rootId))) {
+              throw new Error(`agent "${id}" is not a member of this subagent tree`)
+            }
+            authorized = true
+          } else {
+            const query = ctx.get('sessionQuery')
+            if (query?.readSession !== undefined) {
+              try {
+                const candidate = await query.readSession(id, exec.signal)
+                if (await headerChainReachesRoot(ctx, candidate?.session?.header, id, rootInfo.rootId)) {
+                  authorized = true
+                  snapshot = candidate
+                }
+              } catch {
+                // Missing or unreadable session is rejected below.
+              }
+            }
+          }
+        }
+        if (!authorized) throw new Error(`agent "${id}" is not a member of this subagent tree`)
         const live = ctx.get('agents')?.get?.(id)
         if (live !== undefined) {
           return JSON.stringify({
@@ -1127,16 +2056,16 @@ export function registerTools(ctx, config = {}) {
         const agents = ctx.get('agents')
         const query = ctx.get('sessionQuery')
         if (agents?.resume !== undefined && query?.readSession !== undefined) {
-          const snapshot = await query.readSession(id)
-          const descriptor = foldContinuableDescriptor(snapshot?.events)
+          const log = snapshot ?? await query.readSession(id)
+          const header = log?.session?.header ?? {}
+          if (id !== rootInfo.rootId && !(await headerChainReachesRoot(ctx, header, id, rootInfo.rootId))) {
+            throw new Error(`agent "${id}" is not a member of this subagent tree`)
+          }
+          const descriptor = foldContinuableDescriptor(log?.events)
           if (descriptor === undefined) {
             throw new Error(`subagent "${id}" has no supported continuation state and cannot be resumed; choose a different target`)
           }
-          const header = snapshot?.session?.header ?? {}
-          if (!(await isInCallerTree(ctx, exec.agent, header))) {
-            throw new Error(`agent "${id}" is not a member of this subagent tree`)
-          }
-          const agentPreset = presetFromSnapshot(snapshot)
+          const agentPreset = presetFromSnapshot(log)
           const handle = await agents.resume({
             resumeSessionId: id,
             ...(exec.signal === undefined ? {} : { signal: exec.signal }),
@@ -1160,8 +2089,9 @@ export function registerTools(ctx, config = {}) {
           })
           multiAgents.set(id, {
             handle,
-            name: String(header.parentSession ?? id),
+            name: String(header.label ?? id),
             parentId: header.parentSession === undefined ? undefined : String(header.parentSession),
+            rootId: rootInfo.rootId,
             settled: undefined,
           })
           const restored = handle.agent
@@ -1177,47 +2107,72 @@ export function registerTools(ctx, config = {}) {
     })
     if (config.enableExecTool === true) {
       const collabSpec = (name) => rliteToolSpec(name)
-      const resolveTarget = async (manager, exec, target) => {
-        const requested = String(target)
-        if (multiAgents.has(requested) || ctx.get('agents')?.get?.(requested) !== undefined) return requested
-        return String(await manager.resolveName(exec.agent, requested, exec.signal))
-      }
-      const previousStatus = (targetId) => {
+      const previousStatus = (targetId, rootInfo) => {
         const entry = multiAgents.get(targetId)
-        const child = entry?.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
-        if (entry !== undefined) {
+        if (entry !== undefined && entry.rootId === rootInfo.rootId) {
           const settled = activationResult(entry)
-          return settled ?? (child?.status === 'running' ? 'running' : { completed: finalAssistantText(child) })
+          if (settled !== undefined) return settled
+          const child = entry.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
+          if (child !== undefined) return child.status === 'running' ? 'running' : { completed: finalAssistantText(child) }
+          return 'running'
         }
+        const child = ctx.get('agents')?.get?.(targetId)
         if (child !== undefined) return child.status === 'running' ? 'running' : { completed: finalAssistantText(child) }
         return 'not_found'
       }
-      const collabSend = async (args, exec, interrupt) => {
+      const collabSend = async (args, exec, mode) => {
+        const toolName = mode === 'followup' ? 'followup_task' : 'send_message'
         const manager = subagents()
-        if (manager === undefined) throw new Error('collaboration send requires the subagents service')
-        if (exec.agent === undefined) throw new Error('collaboration send requires a calling agent')
-        const content = await collabInputContent(ctx, args, 'send_message', {
-          cwd: await resolveCwd(ctx, exec),
-        })
-        if (content.length === 0) throw new Error('collaboration send requires a non-empty message')
-        const targetId = await resolveTarget(manager, exec, args.target)
-        const ownedEntry = multiAgents.get(targetId)
-        const liveTarget = ownedEntry?.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
-        if (liveTarget !== undefined && typeof liveTarget.followup === 'function' && typeof liveTarget.steer === 'function') {
-          const message = createSubagentInputMessage(exec.agent, content)
-          if (interrupt) {
-            if (typeof manager.interrupt === 'function') {
-              try { manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent }) } catch { /* best effort */ }
-            }
-            liveTarget.steer(message)
-          } else {
-            liveTarget.followup(message)
-          }
-          return JSON.stringify({ submission_id: String(message.id) })
+        if (manager === undefined) throw new Error(`${toolName} requires the subagents service`)
+        if (exec.agent === undefined) throw new Error(`${toolName} requires a calling agent`)
+        if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+          throw new Error(`${toolName} requires an object argument`)
         }
-        if (interrupt) manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent })
-        const messageId = await manager.sendMessage(exec.agent, targetId, content, { signal: exec.signal })
-        return JSON.stringify({ submission_id: String(messageId) })
+        if (args.items !== undefined) throw new Error('unknown field `items`')
+        if (args.interrupt !== undefined) throw new Error('unknown field `interrupt`')
+        if (args.target === undefined) throw new Error('missing field `target`')
+        if (args.message === undefined) throw new Error('missing field `message`')
+        if (typeof args.message !== 'string' || args.message.trim().length === 0) {
+          throw new Error("Empty message can't be sent to an agent")
+        }
+        const { targetId, rootInfo } = await resolveAuthorizedTarget(manager, exec, args.target, {
+          toolName,
+          rejectRoot: mode === 'followup',
+        })
+        const content = [{ type: 'text', text: args.message }]
+        const ownedEntry = multiAgents.get(targetId)
+        const liveTarget = (ownedEntry !== undefined && ownedEntry.rootId === rootInfo.rootId
+          ? ownedEntry.handle?.agent
+          : undefined) ?? ctx.get('agents')?.get?.(targetId)
+        const message = createSubagentInputMessage(exec.agent, content)
+        if (mode === 'followup') {
+          if (liveTarget !== undefined && typeof liveTarget.followup === 'function') {
+            liveTarget.followup(message)
+            return ''
+          }
+          if (liveTarget !== undefined && typeof liveTarget.steer === 'function') {
+            liveTarget.steer(message)
+            return ''
+          }
+          await manager.sendMessage(exec.agent, targetId, content, { signal: exec.signal })
+          return ''
+        }
+        // send_message is queue-only and must not trigger a new turn.
+        if (liveTarget !== undefined && typeof liveTarget.send === 'function') {
+          liveTarget.send(message, 'next-step', false)
+          return ''
+        }
+        if (liveTarget !== undefined && typeof liveTarget.inbox?.append === 'function') {
+          liveTarget.inbox.append('next-step', message)
+          return ''
+        }
+        if (typeof manager.sendMessage !== 'function') {
+          throw new Error('send_message requires a live agent with queue-only delivery or subagents.sendMessage')
+        }
+        // DSH exposes no queue-only cold delivery: manager.sendMessage resumes
+        // the target and may wake an idle turn. Documented degradation.
+        await manager.sendMessage(exec.agent, targetId, content, { signal: exec.signal })
+        return ''
       }
       const followupSpec = collabSpec('followup_task')
       ctx.tools.register({
@@ -1227,7 +2182,7 @@ export function registerTools(ctx, config = {}) {
         isConcurrencySafe: () => true,
         output: textOutput(),
         async execute(args, exec) {
-          return collabSend(args, exec, false)
+          return collabSend(args, exec, 'followup')
         },
       })
       const sendMessageSpec = collabSpec('send_message')
@@ -1238,7 +2193,7 @@ export function registerTools(ctx, config = {}) {
         isConcurrencySafe: () => true,
         output: textOutput(),
         async execute(args, exec) {
-          return collabSend(args, exec, false)
+          return collabSend(args, exec, 'queue')
         },
       })
       const interruptSpec = collabSpec('interrupt_agent')
@@ -1251,11 +2206,14 @@ export function registerTools(ctx, config = {}) {
           const manager = subagents()
           if (manager === undefined) throw new Error('interrupt_agent requires the subagents service')
           if (exec.agent === undefined) throw new Error('interrupt_agent requires a calling agent')
-          const targetId = await resolveTarget(manager, exec, args.target)
-          const previous = previousStatus(targetId)
-          if (typeof manager.interrupt === 'function') {
-            manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent })
+          const { targetId, rootInfo } = await resolveAuthorizedTarget(manager, exec, args.target, {
+            toolName: 'interrupt_agent',
+          })
+          const previous = previousStatus(targetId, rootInfo)
+          if (typeof manager.interrupt !== 'function') {
+            throw new Error('interrupt_agent requires subagents.interrupt')
           }
+          manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent })
           return JSON.stringify({ previous_status: previous })
         },
       })
@@ -1266,27 +2224,82 @@ export function registerTools(ctx, config = {}) {
         parameters: listAgentsSpec?.parameters ?? objectSchema({ path_prefix: stringDescription('Optional task-path prefix.') }),
         isConcurrencySafe: () => true,
         output: textOutput(),
-        async execute(args) {
-          const prefix = typeof args?.path_prefix === 'string' ? args.path_prefix : undefined
-          const agents = []
-          const seen = new Set()
-          try {
-            for (const agent of ctx.get('agents')?.list?.() ?? []) {
-              const id = String(agent?.id ?? agent?.session?.id ?? '')
-              if (!id || seen.has(id)) continue
-              seen.add(id)
-              agents.push({ agent_id: id, status: agent?.status ?? 'unknown' })
-            }
-          } catch {
-            // Fall back to plugin-tracked children below.
+        async execute(args, exec) {
+          const manager = subagents()
+          if (manager === undefined) throw new Error('list_agents requires the subagents service')
+          if (exec.agent === undefined) throw new Error('list_agents requires a calling agent')
+          const rootInfo = await resolveRootInfo(exec.agent, manager)
+          const callerId = agentIdOf(exec.agent)
+          const rows = new Map()
+          const add = (id, name, status) => {
+            if (typeof name !== 'string' || name.length === 0) return
+            const key = id !== undefined && id.length > 0 ? String(id) : name
+            if (rows.has(key)) return
+            rows.set(key, { agent_name: name, agent_status: status })
           }
+          const rootAgent = rootInfo.rootAgent ?? (callerId === rootInfo.rootId ? exec.agent : undefined)
+          let rootStatus = 'not_found'
+          if (rootAgent !== undefined) {
+            rootStatus = rootAgent.status === 'running' ? 'running' : { completed: finalAssistantText(rootAgent) }
+          }
+          add(rootInfo.rootId, '/root', rootStatus)
           for (const [id, entry] of multiAgents) {
-            if (seen.has(id)) continue
-            const status = activationResult(entry) ?? (entry.handle?.agent?.status ?? 'running')
-            agents.push({ agent_id: id, name: entry.name, status })
+            if (entry.rootId !== rootInfo.rootId) continue
+            const settled = activationResult(entry)
+            let status = settled
+            if (status === undefined) {
+              const child = entry.handle?.agent ?? ctx.get('agents')?.get?.(id)
+              if (child !== undefined) status = child.status === 'running' ? 'running' : { completed: finalAssistantText(child) }
+              else status = 'running'
+            }
+            const rawName = String(entry.name ?? id).replace(/^lead\//, '')
+            const agentName = entry.taskPath ?? `/root/${rawName === rootInfo.rootId ? id : rawName}`
+            add(id, agentName, status)
           }
-          const filtered = prefix === undefined ? agents : agents.filter((agent) => String(agent.agent_id).startsWith(prefix) || String(agent.name ?? '').startsWith(prefix))
-          return JSON.stringify({ agents: filtered })
+          if (typeof manager.listDescendants === 'function') {
+            try {
+              const entries = await manager.listDescendants(rootInfo.rootId, exec.signal)
+              for (const entry of entries ?? []) {
+                if (entry === null || typeof entry !== 'object' || entry.kind === 'diagnostic') continue
+                const id = String(entry.id ?? '')
+                if (id.length === 0 || id === rootInfo.rootId || rows.has(id)) continue
+                if (entry.mode !== undefined && entry.mode !== 'continuable') continue
+                const live = ctx.get('agents')?.get?.(id)
+                if (live === undefined && entry.activity === undefined) continue
+                let status
+                if (live !== undefined) {
+                  status = live.status === 'running' ? 'running' : { completed: finalAssistantText(live) }
+                } else {
+                  status = entry.activity === 'running' ? 'running' : 'inactive'
+                }
+                const name = entry.path !== undefined ? `/root/${entry.path}` : `/root/${id}`
+                add(id, name, status)
+              }
+            } catch {
+              // Listing unavailable; tracked members above still answer.
+            }
+          }
+          let agents = [...rows.values()]
+          const rawPrefix = typeof args?.path_prefix === 'string' ? args.path_prefix : undefined
+          if (rawPrefix !== undefined) {
+            let callerPath = '/root'
+            const callerEntry = multiAgents.get(callerId)
+            if (callerEntry !== undefined && callerEntry.rootId === rootInfo.rootId && callerEntry.taskPath !== undefined) {
+              callerPath = callerEntry.taskPath
+            } else if (callerId !== rootInfo.rootId) {
+              try {
+                const names = manager.namesOf?.(exec.agent)
+                if (typeof names?.self === 'string' && names.self !== 'lead') callerPath = `/root/${names.self}`
+              } catch {
+                // Fall back to root-relative prefix.
+              }
+            }
+            const prefix = rawPrefix.startsWith('/')
+              ? rawPrefix
+              : (callerPath === '/root' ? `/root/${rawPrefix}` : `${callerPath}/${rawPrefix}`)
+            agents = agents.filter((agent) => agent.agent_name === prefix || agent.agent_name.startsWith(`${prefix}/`))
+          }
+          return JSON.stringify({ agents })
         },
       })
     }
@@ -1531,9 +2544,18 @@ export function registerTools(ctx, config = {}) {
   // The Chat Completions transport cannot carry a hosted tool, so the
   // compat surface exposes a single-query function backed by DSH's web seam.
   const registerWebSearchTool = (ctx) => {
-    const existingWebSearch = ctx.tools.getAll().some((tool) => tool.name === 'web_search')
+    let existingWebSearch = false
+    try {
+      existingWebSearch = ctx.tools.getAll().some((tool) => tool.name === 'web_search')
+    } catch {
+      try {
+        existingWebSearch = ctx.tools.get?.('web_search') !== undefined
+      } catch {
+        existingWebSearch = false
+      }
+    }
     if (existingWebSearch || ctx.get('web') === undefined) return
-    ctx.tools.register({
+    const definition = {
       name: 'web_search',
       description: 'Search the web for current information. Provide a single query string.',
       parameters: objectSchema({
@@ -1556,7 +2578,14 @@ export function registerTools(ctx, config = {}) {
         }
         return lines.join('\n\n')
       },
-    })
+    }
+    try {
+      ctx.tools.register(definition)
+    } catch (error) {
+      // A scoped composition may already expose a same-name tool through a
+      // registry that the unscoped getAll() above could not read.
+      if (!/already|duplicate|conflict/i.test(String(error?.message ?? error))) throw error
+    }
   }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['web'], (subCtx) => {
@@ -1566,5 +2595,15 @@ export function registerTools(ctx, config = {}) {
     registerWebSearchTool(ctx)
   }
 
-  return () => execSessions.dispose()
+  return () => {
+    for (const controller of pendingAsyncAsks) {
+      try { controller.abort() } catch { /* ignore */ }
+    }
+    pendingAsyncAsks.clear()
+    const results = []
+    for (const dispose of disposers.reverse()) {
+      try { results.push(dispose()) } catch { /* ignore */ }
+    }
+    return Promise.allSettled(results)
+  }
 }

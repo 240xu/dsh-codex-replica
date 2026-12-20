@@ -144,17 +144,20 @@ window.__ModuleLoader__.load({
       const t = typeof props.t === 'function' ? props.t : (key) => zh[key] ?? key
       const [state, setState] = React.useState({
         loading: true, error: null, saving: false, saved: false, dirty: false,
-        writable: false, bindings: [], sources: [], account: null,
+        writable: false, bindings: [], sources: [], account: null, revision: 0,
       })
-      const load = React.useCallback(() => {
-        let cancelled = false
-        setState((previous) => ({ ...previous, loading: true, error: null }))
-        fetch('/api/codex-replica/bridge', { credentials: 'same-origin', headers: { accept: 'application/json' } })
+      const fetchBridge = React.useCallback(() => {
+        return fetch('/api/codex-replica/bridge', { credentials: 'same-origin', headers: { accept: 'application/json' } })
           .then(async (response) => {
             const payload = await response.json().catch(() => ({}))
             if (!response.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${response.status}`)
             return payload
           })
+      }, [])
+      const load = React.useCallback(() => {
+        let cancelled = false
+        setState((previous) => ({ ...previous, loading: true, error: null, saved: false, dirty: false }))
+        fetchBridge()
           .then((payload) => {
             if (cancelled) return
             setState((previous) => ({
@@ -167,6 +170,7 @@ window.__ModuleLoader__.load({
               error: null,
               dirty: false,
               saved: false,
+              revision: previous.revision + 1,
             }))
           })
           .catch((error) => {
@@ -174,12 +178,20 @@ window.__ModuleLoader__.load({
             setState((previous) => ({ ...previous, loading: false, error: error.message || String(error) }))
           })
         return () => { cancelled = true }
-      }, [])
+      }, [fetchBridge])
       React.useEffect(() => load(), [load])
       const update = (index, patch) => {
         setState((previous) => {
-          const bindings = previous.bindings.map((binding, position) => position === index ? { ...binding, ...patch } : binding)
-          return { ...previous, bindings, dirty: true, saved: false, error: null }
+          if (!previous.writable || previous.saving) return previous
+          const bindings = previous.bindings.map((binding, position) => {
+            if (position !== index) return binding
+            const next = { ...binding, ...patch }
+            for (const key of Object.keys(patch)) {
+              if (patch[key] === undefined) delete next[key]
+            }
+            return next
+          })
+          return { ...previous, bindings, dirty: true, saved: false, error: null, revision: previous.revision + 1 }
         })
       }
       const updateSource = (index, value) => {
@@ -187,6 +199,7 @@ window.__ModuleLoader__.load({
         if (value === 'openai-codex') {
           patch.auth = 'subscription'
           patch.baseURL = 'https://chatgpt.com/backend-api'
+          patch.apiKeyEnv = undefined
         } else if (value === 'wbcn') {
           patch.auth = 'api-key'
           patch.baseURL = 'https://workbuddy.sepic.space/v1'
@@ -194,34 +207,81 @@ window.__ModuleLoader__.load({
         }
         update(index, patch)
       }
+      const updateAuth = (index, value) => {
+        if (value === 'subscription') {
+          update(index, { auth: value, apiKeyEnv: undefined })
+          return
+        }
+        update(index, { auth: value })
+      }
       const add = () => {
-        setState((previous) => ({
-          ...previous,
-          bindings: [...previous.bindings, defaultBinding(previous.bindings)],
-          dirty: true,
-          saved: false,
-        }))
+        setState((previous) => {
+          if (!previous.writable || previous.saving) return previous
+          return {
+            ...previous,
+            bindings: [...previous.bindings, defaultBinding(previous.bindings)],
+            dirty: true,
+            saved: false,
+            error: null,
+            revision: previous.revision + 1,
+          }
+        })
       }
       const remove = (index) => {
-        setState((previous) => ({
-          ...previous,
-          bindings: previous.bindings.filter((_, position) => position !== index),
-          dirty: true,
-          saved: false,
-        }))
+        setState((previous) => {
+          if (!previous.writable || previous.saving) return previous
+          return {
+            ...previous,
+            bindings: previous.bindings.filter((_, position) => position !== index),
+            dirty: true,
+            saved: false,
+            error: null,
+            revision: previous.revision + 1,
+          }
+        })
       }
       const save = async () => {
+        if (!state.writable || state.saving) return
+        const submitted = state.bindings
+        const submittedRevision = state.revision
         setState((previous) => ({ ...previous, saving: true, error: null, saved: false }))
         try {
           const response = await fetch('/api/codex-replica/bridge', {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ bindings: state.bindings }),
+            body: JSON.stringify({ bindings: submitted }),
           })
           const payload = await response.json().catch(() => ({}))
           if (!response.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${response.status}`)
+          let refreshed
+          try {
+            refreshed = await fetchBridge()
+          } catch {
+            refreshed = undefined
+          }
           setState((previous) => {
+            if (previous.revision !== submittedRevision) {
+              // Edits arrived while the save was in flight; keep them visible
+              // instead of silently replacing them with the server snapshot.
+              return { ...previous, saving: false, saved: true, error: null }
+            }
+            if (refreshed !== undefined) {
+              return {
+                ...previous,
+                saving: false,
+                dirty: false,
+                saved: true,
+                error: null,
+                writable: refreshed.writable === true,
+                bindings: Array.isArray(refreshed.bindings)
+                  ? refreshed.bindings
+                  : Array.isArray(payload.bindings) ? payload.bindings : previous.bindings,
+                sources: Array.isArray(refreshed.sources) ? refreshed.sources : previous.sources,
+                account: refreshed.account !== undefined ? refreshed.account : (previous.account ?? null),
+                revision: previous.revision + 1,
+              }
+            }
             const bindings = Array.isArray(payload.bindings) ? payload.bindings : previous.bindings
             const ownProviders = new Set(bindings.map((binding) => binding.provider))
             return {
@@ -231,6 +291,7 @@ window.__ModuleLoader__.load({
               saved: true,
               bindings,
               sources: previous.sources.filter((source) => !ownProviders.has(source.id)),
+              revision: previous.revision + 1,
             }
           })
         } catch (error) {
@@ -241,6 +302,7 @@ window.__ModuleLoader__.load({
       const accountText = state.account?.signedIn
         ? `${t('signedIn')}${state.account.email ? `: ${state.account.email}` : ''}${state.account.expiresAt ? ` · ${t('expires')} ${new Date(state.account.expiresAt).toLocaleString()}` : ''}`
         : t('signedOut')
+      const locked = !state.writable || state.saving
       return h('div', { className: 'crb-page' },
         h('style', null, css),
         h('div', { className: 'crb-head' },
@@ -260,45 +322,45 @@ window.__ModuleLoader__.load({
                 state.bindings.map((binding, index) => h('section', { className: 'crb-card', key: index },
                   h('div', { className: 'crb-row', style: { justifyContent: 'space-between' } },
                     h('strong', null, `${binding.displayName || binding.provider || `#${index + 1}`}`),
-                    h('button', { className: 'crb-btn crb-btnGhost', type: 'button', onClick: () => remove(index) }, t('remove'))),
+                    h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: locked, onClick: () => remove(index) }, t('remove'))),
                   h('div', { className: 'crb-grid' },
                     h('label', { className: 'crb-field' },
                       h('span', { className: 'crb-label' }, t('source')),
-                      h('select', { className: 'crb-input', value: binding.upstreamProvider ?? '', onChange: (event) => updateSource(index, event.target.value) },
+                      h('select', { className: 'crb-input', value: binding.upstreamProvider ?? '', disabled: locked, onChange: (event) => updateSource(index, event.target.value) },
                         sourceOptions(binding, state.sources).map((source) => h('option', { key: source.id, value: source.id }, sourceLabel(source)))),
                       h('span', { className: 'crb-hint' }, t('sourceHint'))),
                     h('label', { className: 'crb-field' },
                       h('span', { className: 'crb-label' }, t('provider')),
-                      h('input', { className: 'crb-input', value: binding.provider ?? '', onChange: (event) => update(index, { provider: event.target.value }) }),
+                      h('input', { className: 'crb-input', value: binding.provider ?? '', disabled: locked, onChange: (event) => update(index, { provider: event.target.value }) }),
                       h('span', { className: 'crb-hint' }, t('providerHint'))),
                     h('label', { className: 'crb-field' },
                       h('span', { className: 'crb-label' }, t('displayName')),
-                      h('input', { className: 'crb-input', value: binding.displayName ?? '', onChange: (event) => update(index, { displayName: event.target.value }) })),
+                      h('input', { className: 'crb-input', value: binding.displayName ?? '', disabled: locked, onChange: (event) => update(index, { displayName: event.target.value }) })),
                     h('label', { className: 'crb-field' },
                       h('span', { className: 'crb-label' }, t('auth')),
-                      h('select', { className: 'crb-input', value: binding.auth ?? 'api-key', onChange: (event) => update(index, { auth: event.target.value }) },
+                      h('select', { className: 'crb-input', value: binding.auth ?? 'api-key', disabled: locked, onChange: (event) => updateAuth(index, event.target.value) },
                         h('option', { value: 'subscription' }, t('authSubscription')),
                         h('option', { value: 'api-key' }, t('authApiKey')))),
                     h('label', { className: 'crb-field' },
                       h('span', { className: 'crb-label' }, t('baseURL')),
-                      h('input', { className: 'crb-input', value: binding.baseURL ?? '', onChange: (event) => update(index, { baseURL: event.target.value }) })),
+                      h('input', { className: 'crb-input', value: binding.baseURL ?? '', disabled: locked, onChange: (event) => update(index, { baseURL: event.target.value }) })),
                     (binding.auth ?? 'api-key') === 'api-key' && h('label', { className: 'crb-field' },
                       h('span', { className: 'crb-label' }, t('apiKeyEnv')),
-                      h('input', { className: 'crb-input', value: binding.apiKeyEnv ?? '', onChange: (event) => update(index, { apiKeyEnv: event.target.value }) })),
+                      h('input', { className: 'crb-input', value: binding.apiKeyEnv ?? '', disabled: locked, onChange: (event) => update(index, { apiKeyEnv: event.target.value }) })),
                   ),
                   h('div', { className: 'crb-field' },
                     h('span', { className: 'crb-label' }, t('shaping')),
                     h('div', { className: 'crb-checks' },
                       [['freeformApplyPatch', 'applyPatch'], ['toolSearch', 'toolSearch'], ['hostedWebSearch', 'webSearch'], ['deferTools', 'deferTools'], ['toolsContext', 'toolsContext'], ['skillsInstructions', 'skills']].map(([field, label]) =>
                         h('label', { className: 'crb-check', key: field },
-                          h('input', { type: 'checkbox', checked: binding[field] !== false, onChange: (event) => update(index, { [field]: event.target.checked }) }),
+                          h('input', { type: 'checkbox', checked: binding[field] !== false, disabled: locked, onChange: (event) => update(index, { [field]: event.target.checked }) }),
                           t(label))))
                   )
                 )),
                 h('div', { className: 'crb-row' },
-                  h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: !state.writable, onClick: add }, t('add')),
+                  h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: locked, onClick: add }, t('add')),
                   h('button', { className: 'crb-btn', type: 'button', disabled: state.saving || !state.dirty || !state.writable, onClick: save }, state.saving ? t('saving') : t('save')),
-                  h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: state.saving || !state.dirty, onClick: reset }, t('discard')),
+                  h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: !state.writable || state.saving || !state.dirty, onClick: reset }, t('discard')),
                   h('span', { className: 'crb-status', role: 'status', 'aria-live': 'polite' },
                     state.saved ? t('saved') : state.error ? `${t('error')}: ${state.error}` : ''))
               )

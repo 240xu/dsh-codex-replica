@@ -26,6 +26,9 @@ const MODEL_TRUNCATION_TOKENS = 10_000
 const INTERRUPT = '\u0003'
 const MAX_OUTPUT_BYTES = 1024 * 1024
 const MAX_SESSIONS = 64
+// Managers are shared across agent sessions, so cap each session's share to
+// keep one conversation from exhausting capacity or evicting another's.
+const MAX_SESSIONS_PER_SESSION = 16
 const MAX_SNAPSHOT_SESSIONS = 16
 const EXEC_FAILURE_MAX_BYTES = 900
 
@@ -105,6 +108,10 @@ function truncateWithTokenBudget(text, maxTokens) {
 
 function chunkId() {
   return randomBytes(3).toString('hex')
+}
+
+function ownerKey(sessionId) {
+  return sessionId === undefined || sessionId === null ? '' : String(sessionId)
 }
 
 function truncateMiddleUtf8(text, maxBytes) {
@@ -204,6 +211,8 @@ export class ExecSessionManager {
     this.locks = new Map()
     this.live = new Set()
     this.completedOrigins = new Map()
+    this.pendingByOwner = new Map()
+    this.pendingSpawns = 0
     this.nextId = 1000
     execSessionManagers.add(this)
   }
@@ -276,6 +285,13 @@ export class ExecSessionManager {
       spawnError: undefined,
     }
     this.live.add(child)
+    let detachAbortListener
+    const cleanupAbortListener = () => {
+      if (detachAbortListener !== undefined) {
+        detachAbortListener()
+        detachAbortListener = undefined
+      }
+    }
     const notify = () => {
       for (const waiter of session.waiters) waiter()
       session.waiters.clear()
@@ -307,6 +323,7 @@ export class ExecSessionManager {
     child.stdout?.on('data', (data) => appendText(stdoutDecoder.write(data)))
     child.stderr?.on('data', (data) => appendText(stderrDecoder.write(data)))
     child.on('error', (error) => {
+      cleanupAbortListener()
       this.live.delete(child)
       session.spawnError = error?.message ?? String(error)
       session.exited = true
@@ -314,6 +331,7 @@ export class ExecSessionManager {
       notify()
     })
     child.on('close', (code, termSignal) => {
+      cleanupAbortListener()
       this.live.delete(child)
       appendText(stdoutDecoder.end())
       appendText(stderrDecoder.end())
@@ -325,12 +343,42 @@ export class ExecSessionManager {
     })
     if (signal) {
       const onAbort = () => {
-        killProcessGroup(child, 'SIGKILL')
+        cleanupAbortListener()
+        if (!session.exited && child.exitCode === null && child.signalCode === null) {
+          killProcessGroup(child, 'SIGKILL')
+        }
       }
-      if (signal.aborted) onAbort()
-      else signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) {
+        onAbort()
+      } else {
+        signal.addEventListener('abort', onAbort, { once: true })
+        detachAbortListener = () => signal.removeEventListener('abort', onAbort)
+      }
     }
     return session
+  }
+
+  _reclaimExited(owner) {
+    for (const [id, existing] of this.sessions) {
+      if (ownerKey(existing?.sessionId) !== owner) continue
+      if (existing.exited && existing.inUse !== true) {
+        this.sessions.delete(id)
+        return true
+      }
+    }
+    return false
+  }
+
+  _reserveSlot(owner) {
+    this.pendingByOwner.set(owner, (this.pendingByOwner.get(owner) ?? 0) + 1)
+    this.pendingSpawns += 1
+  }
+
+  _releaseSlot(owner) {
+    const remaining = (this.pendingByOwner.get(owner) ?? 0) - 1
+    if (remaining > 0) this.pendingByOwner.set(owner, remaining)
+    else this.pendingByOwner.delete(owner)
+    this.pendingSpawns = Math.max(0, this.pendingSpawns - 1)
   }
 
   _interrupt(session) {
@@ -378,63 +426,75 @@ export class ExecSessionManager {
 
   async execCommand(args, cwd, signal, sessionId, options = {}) {
     const started = Date.now()
-    if (this.sessions.size >= MAX_SESSIONS) {
-      let evicted = false
-      for (const [id, existing] of this.sessions) {
-        if (existing.exited && existing.inUse !== true) {
-          this.sessions.delete(id)
-          evicted = true
-          break
-        }
+    const owner = ownerKey(sessionId)
+    let ownedCount = this.pendingByOwner.get(owner) ?? 0
+    for (const existing of this.sessions.values()) {
+      if (ownerKey(existing?.sessionId) === owner) ownedCount += 1
+    }
+    while (ownedCount >= MAX_SESSIONS_PER_SESSION) {
+      if (!this._reclaimExited(owner)) {
+        return spawnFailureText(`too many active sessions for this session (${MAX_SESSIONS_PER_SESSION})`)
       }
-      if (!evicted) return spawnFailureText(`too many active sessions (${MAX_SESSIONS})`)
+      ownedCount -= 1
     }
-    const yieldMs = clampNumber(
-      args.yield_time_ms,
-      DEFAULT_EXEC_YIELD_MS,
-      MIN_EXEC_YIELD_MS,
-      MAX_EXEC_YIELD_MS,
-    )
-    const tty = args.tty === true
-    let session
+    while (this.sessions.size + this.pendingSpawns >= MAX_SESSIONS) {
+      if (!this._reclaimExited(owner)) {
+        return spawnFailureText(`too many active sessions (${MAX_SESSIONS})`)
+      }
+    }
+    this._reserveSlot(owner)
     try {
-      session = await this._spawn(String(args.cmd ?? ''), {
-        shell: args.shell,
-        login: args.login,
-        sandbox: options.sandbox,
-      }, cwd, signal, tty, sessionId, options.policy)
-    } catch (error) {
-      if (error?.code === 'SANDBOX_UNAVAILABLE') throw error
-      return spawnFailureText(error?.message ?? String(error))
-    }
-    session.origin = options.origin
-    await this._awaitExitOrTimeout(session, yieldMs, signal)
-    const wall = (Date.now() - started) / 1000
-    if (signal?.aborted) {
-      killProcessGroup(session.child, 'SIGKILL')
-      return `Wall time: ${wall.toFixed(1)} seconds\naborted by user`
-    }
-    if (session.spawnError !== undefined) return spawnFailureText(session.spawnError)
-    const { text, originalTokenCount } = this._readNewOutput(session, args.max_output_tokens)
-    if (session.exited) {
+      const yieldMs = clampNumber(
+        args.yield_time_ms,
+        DEFAULT_EXEC_YIELD_MS,
+        MIN_EXEC_YIELD_MS,
+        MAX_EXEC_YIELD_MS,
+      )
+      const tty = args.tty === true
+      let session
+      try {
+        session = await this._spawn(String(args.cmd ?? ''), {
+          shell: args.shell,
+          login: args.login,
+          sandbox: options.sandbox,
+        }, cwd, signal, tty, sessionId, options.policy)
+      } catch (error) {
+        if (error?.code === 'SANDBOX_UNAVAILABLE') throw error
+        return spawnFailureText(error?.message ?? String(error))
+      }
+      session.origin = options.origin
+      await this._awaitExitOrTimeout(session, yieldMs, signal)
+      const wall = (Date.now() - started) / 1000
+      if (signal?.aborted) {
+        if (!session.exited && session.child.exitCode === null && session.child.signalCode === null) {
+          killProcessGroup(session.child, 'SIGKILL')
+        }
+        return `Wall time: ${wall.toFixed(1)} seconds\naborted by user`
+      }
+      if (session.spawnError !== undefined) return spawnFailureText(session.spawnError)
+      const { text, originalTokenCount } = this._readNewOutput(session, args.max_output_tokens)
+      if (session.exited) {
+        return formatExecOutput({
+          chunk: chunkId(),
+          wallTimeSeconds: wall,
+          exitCode: session.exitCode ?? 1,
+          originalTokenCount,
+          output: text,
+        })
+      }
+      const id = this.nextId++
+      session.id = id
+      this.sessions.set(id, session)
       return formatExecOutput({
         chunk: chunkId(),
         wallTimeSeconds: wall,
-        exitCode: session.exitCode ?? 1,
+        sessionId: id,
         originalTokenCount,
         output: text,
       })
+    } finally {
+      this._releaseSlot(owner)
     }
-    const id = this.nextId++
-    session.id = id
-    this.sessions.set(id, session)
-    return formatExecOutput({
-      chunk: chunkId(),
-      wallTimeSeconds: wall,
-      sessionId: id,
-      originalTokenCount,
-      output: text,
-    })
   }
 
   async writeStdin(args, signal, sessionId) {
@@ -518,6 +578,8 @@ export class ExecSessionManager {
     this.sessions.clear()
     this.locks.clear()
     this.completedOrigins.clear()
+    this.pendingByOwner.clear()
+    this.pendingSpawns = 0
     execSessionManagers.delete(this)
   }
 }

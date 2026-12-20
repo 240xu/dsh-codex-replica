@@ -156,6 +156,25 @@ test('apply_patch supports move operations', async () => {
   }
 })
 
+test('apply_patch rejects moving a file onto itself without deleting it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-patch-'))
+  try {
+    await writeFile(join(dir, 'same.txt'), 'one\n', 'utf8')
+    for (const target of ['same.txt', './same.txt']) {
+      await assert.rejects(
+        () => applyCodexPatch(
+          `*** Begin Patch\n*** Update File: same.txt\n*** Move to: ${target}\n@@\n-one\n+two\n*** End Patch\n`,
+          dir,
+        ),
+        /apply_patch verification failed: Move destination is the same as source path same\.txt/,
+      )
+      assert.equal(await readFile(join(dir, 'same.txt'), 'utf8'), 'one\n')
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('apply_patch rejects workspace-write through a dangling symlink to outside', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-patch-link-'))
   try {

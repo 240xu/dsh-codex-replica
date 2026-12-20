@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { getModelProfile, profileFor, requiresResponsesLite, loadGpt6Assets } from '../src/model-profiles.js'
 
 test('official model profiles distinguish classic gpt-5.5 from gpt-6 Responses Lite models', () => {
@@ -37,4 +39,30 @@ test('pinned GPT-6 assets carry the official instructions, multi-agent blocks, a
   const gpt62 = loadGpt6Assets('gpt-6.2-astra')
   assert.equal(gpt62.instructions.length, 25933)
   assert.notEqual(gpt62.instructions, assets.instructions)
+})
+
+test('all official RLite models are covered and provenance hashes match the assets', async () => {
+  const profiles = JSON.parse(await readFile(new URL('../assets/model-profiles.json', import.meta.url), 'utf8'))
+  assert.equal(Object.keys(profiles.models).length, 15)
+  const rlite = Object.entries(profiles.models).filter(([, profile]) => profile.useResponsesLite)
+  assert.equal(rlite.length, 14)
+  for (const slug of ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-daybreak-blue-latest', 'gpt-daybreak-red-latest', 'codex-auto-review']) {
+    assert.equal(requiresResponsesLite(slug), true, `${slug} must be RLite`)
+    assert.ok(loadGpt6Assets(slug).instructions.length > 0)
+  }
+  assert.equal(getModelProfile('gpt-5.6-luna').multiAgentVersion, 'v1')
+  assert.equal(getModelProfile('gpt-6.3-astra').nodeReplAutoReviewRequired, true)
+  assert.equal(loadGpt6Assets('gpt-6.3-astra').roleRoot.startsWith('<multi_agent_role>'), true)
+  assert.equal(loadGpt6Assets('gpt-6.3-astra').modeExplicit.startsWith('<multi_agent_mode>'), true)
+  assert.ok(loadGpt6Assets('gpt-6.3-astra').modeProactive.includes('Proactive multi-agent delegation is active.'))
+  assert.equal(loadGpt6Assets('gpt-6.3-astra').roleSubagent.includes('You are an agent in a team'), true)
+
+  const provenance = JSON.parse(await readFile(new URL('../assets/gpt-6/provenance.json', import.meta.url), 'utf8'))
+  assert.equal(provenance.upstream.commit, 'def35dcf1e9d26e96d542cbe87d9db15d088cb6b')
+  assert.ok(Object.keys(provenance.assets).length >= 19)
+  for (const [relative, entry] of Object.entries(provenance.assets)) {
+    const data = await readFile(new URL(`../${relative}`, import.meta.url))
+    const hash = createHash('sha256').update(data).digest('hex')
+    assert.equal(hash, entry.sha256, `${relative} hash must match provenance`)
+  }
 })

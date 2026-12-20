@@ -56,6 +56,24 @@ test('evidence README classifies fixture markers and hashes every golden file', 
   }
   assert.match(readme, /`codex-golden-compact-requests\.jsonl` \| 3 \| scripted-fixture/)
   assert.match(readme, /`codex-golden-viewimage-requests\.jsonl` \| 2 \| scripted-fixture/)
+  const rows = new Map()
+  for (const line of readme.split('\n')) {
+    const match = /^\| `([^`]+\.jsonl)` \| (\d+) \| (official-cli|scripted-fixture) \| `([0-9a-f]{64})` \|/.exec(line)
+    if (match !== null) rows.set(match[1], { count: Number(match[2]), clazz: match[3], sha: match[4] })
+  }
+  assert.equal(rows.size, files.length)
+  const scriptedMarkers = [/msg_rec/, /call_vi/, /call_ts_1/, /call_recorder_1/, /call_goal_1/, /call_spawn_1/, /call_1/, /FIRST-REPLY/, /SUMMARY-OF-EARLIER-CONTEXT/]
+  for (const file of files) {
+    const data = await readFile(join(root, 'docs/evidence', file))
+    const row = rows.get(file)
+    assert.ok(row !== undefined, `${file} table row`)
+    const lines = data.toString('utf8').split('\n').filter((line) => line.trim().length > 0)
+    assert.equal(row.count, lines.length, `${file} request count`)
+    const hash = createHash('sha256').update(data).digest('hex')
+    assert.equal(row.sha, hash, `${file} row sha256`)
+    const hasScriptedMarker = scriptedMarkers.some((pattern) => pattern.test(data.toString('utf8')))
+    assert.equal(row.clazz, hasScriptedMarker ? 'scripted-fixture' : 'official-cli', `${file} provenance class`)
+  }
 })
 
 test('codex-monitor reports provider/layout gaps on an openai-codex live-style session', async () => {
@@ -80,8 +98,8 @@ test('codex-monitor reports provider/layout gaps on an openai-codex live-style s
       { type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: instructions.slice(0, -1) }] } } },
       { type: 'user/message', data: { source: { kind: 'codex-context' }, role: 'user', content: [{ type: 'text', text: '<environment_context>\n  <cwd>/tmp/work</cwd>\n</environment_context>' }] } },
       { type: 'user/message', data: { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'do the task' }] } },
-      { type: 'request/header', data: { header: { config: { provider: 'openai-codex', model: 'gpt-6.3-astra' }, tools } } },
-      { type: 'assistant/message', data: { message: { source: { kind: 'model', provider: 'openai-codex', model: 'gpt-6.3-astra', replayState: { response: { kind: 'pi-ai', version: 2 } } }, content: [{ type: 'text', text: 'done' }] } } },
+      { type: 'request/header', data: { header: { config: { provider: 'openai-codex', model: 'gpt-5.5' }, tools } } },
+      { type: 'assistant/message', data: { message: { source: { kind: 'model', provider: 'openai-codex', model: 'gpt-5.5', replayState: { response: { kind: 'pi-ai', version: 2 } } }, content: [{ type: 'text', text: 'done' }] } } },
     ]
     await writeFile(sessionPath, `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8')
     const result = runPython('codex-monitor.py', ['--session', sessionPath, '--json', '--strict'])
@@ -95,7 +113,6 @@ test('codex-monitor reports provider/layout gaps on an openai-codex live-style s
     for (const code of ['provider-route', 'tools-layout', 'deferred-tools', 'apply-patch', 'tool-search', 'web-search', 'developer-context']) {
       assert.ok(report.summary.failingCodes.includes(code), `reports ${code}`)
     }
-    assert.ok(report.summary.warningCodes.includes('model-profile'))
     assert.equal(report.sessions[0].messages.assistantWithReplayState, 1)
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -142,7 +159,7 @@ test('codex-monitor accepts the codex-replica-subscription transport route as cu
       { type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: instructions }] } } },
       { type: 'user/message', data: { source: { kind: 'codex-context' }, role: 'user', content: [{ type: 'text', text: '<environment_context><cwd>/tmp/work</cwd></environment_context>' }] } },
       { type: 'user/message', data: { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'go' }] } },
-      { type: 'request/header', data: { header: { config: { provider: 'codex-replica-subscription', model: 'gpt-6.3-astra' }, tools: ['apply_patch', 'close_agent', 'create_goal', 'exec_command', 'get_goal', 'list_agent_models', 'request_user_input', 'resume_agent', 'send_input', 'spawn_agent', 'tool_search', 'update_goal', 'view_image', 'wait_agent', 'web_search', 'write_stdin'].map((name) => ({ name })) } } },
+      { type: 'request/header', data: { header: { config: { provider: 'codex-replica-subscription', model: 'gpt-6.3-astra' }, tools: ['apply_patch', 'close_agent', 'create_goal', 'exec_command', 'exec', 'followup_task', 'get_goal', 'interrupt_agent', 'list_agent_models', 'list_agents', 'request_user_input', 'request_user_input_async', 'resume_agent', 'send_input', 'send_message', 'send_message_to_user_async', 'sleep', 'spawn_agent', 'tool_search', 'update_goal', 'view_image', 'wait', 'wait_agent', 'web_search', 'write_stdin'].map((name) => ({ name })) } } },
     ]
     await writeFile(sessionPath, `${events.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8')
     const result = runPython('codex-monitor.py', ['--session', sessionPath, '--json', '--strict'])

@@ -198,6 +198,9 @@ export async function applyCodexPatch(input, cwd, options = {}) {
       await checkAllowed(source)
       const destination = op.moveTo ? resolvedPath(cwd, op.moveTo) : undefined
       if (destination !== undefined) {
+        if (destination === source) {
+          throw new Error(`apply_patch verification failed: Move destination is the same as source path ${op.path}`)
+        }
         await checkAllowed(destination)
       }
       const original = plannedContents.has(source)

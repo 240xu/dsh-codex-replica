@@ -641,8 +641,12 @@ test('compaction request has Codex auto compaction metadata, no tools, and windo
     strategy: 'memento',
   })
   assert.equal(compMeta.window_number, 0)
-  assert.equal(compMeta.turn_id, turnMeta.turn_id)
-  assert.equal(compMeta.root_turn_id, turnMeta.root_turn_id)
+  // Codex's pre-turn compaction opens the upcoming turn: it allocates a fresh
+  // turn id/root turn, and the next real user turn reuses that turn id.
+  assert.notEqual(compMeta.turn_id, turnMeta.turn_id)
+  assert.equal(compMeta.root_turn_id, compMeta.turn_id)
+  assert.equal(compMeta.parent_turn_id, undefined)
+  assert.equal(compMeta.turn_trigger, 'exec')
   assert.equal('model' in compMeta, false)
   assert.equal('reasoning_effort' in compMeta, false)
   const next = buildResponsesRequest({
@@ -651,6 +655,9 @@ test('compaction request has Codex auto compaction metadata, no tools, and windo
   }, { __state: state })
   const nextMeta = JSON.parse(next.client_metadata['x-codex-turn-metadata'])
   assert.equal(nextMeta.window_number, 0)
+  assert.equal(nextMeta.turn_id, compMeta.turn_id)
+  assert.equal(nextMeta.root_turn_id, compMeta.turn_id)
+  assert.equal(nextMeta.turn_started_at_unix_ms, compMeta.turn_started_at_unix_ms)
   assert.equal(next.client_metadata['x-codex-window-id'], 'sess-1:0')
   assert.equal(nextMeta.context_window_id, turnMeta.context_window_id)
 })
@@ -692,13 +699,17 @@ test('manual compaction metadata comes from the durable compaction/start marker'
     purpose: 'compaction',
     messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hello' }] }],
   }, { __state: state })
-  assert.deepEqual(JSON.parse(compaction.client_metadata['x-codex-turn-metadata']).compaction, {
+  const manualMeta = JSON.parse(compaction.client_metadata['x-codex-turn-metadata'])
+  assert.deepEqual(manualMeta.compaction, {
     trigger: 'manual',
     reason: 'user_requested',
     implementation: 'responses',
     phase: 'standalone_turn',
     strategy: 'memento',
   })
+  // Manual standalone compaction keeps the session's current turn id.
+  assert.equal(manualMeta.turn_id, 'turn-1')
+  assert.equal(manualMeta.root_turn_id, 'turn-1')
 })
 
 test('turn id is stable across tool follow-ups and changes on the next user turn', () => {
@@ -1085,15 +1096,23 @@ test('capture files use private permissions and rotate past the size limit', asy
     }, { captureFile })) { /* drain */ }
     assert.equal((await stat(join(dir, 'nested'))).mode & 0o777, 0o700)
     assert.equal((await stat(captureFile)).mode & 0o777, 0o600)
+    // Existing capture files with looser permissions are tightened on append.
+    await chmod(captureFile, 0o644)
+    for await (const _ of streamResponses({ get() { return undefined } }, {
+      model: 'm', sessionId: 'sess-cap', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }, { captureFile })) { /* drain */ }
+    assert.equal((await stat(captureFile)).mode & 0o777, 0o600)
     const seed = await open(captureFile, 'w')
     await seed.truncate(64 * 1024 * 1024)
     await seed.close()
     await chmod(join(dir, 'nested'), 0o755)
+    await chmod(captureFile, 0o644)
     for await (const _ of streamResponses({ get() { return undefined } }, {
       model: 'm', sessionId: 'sess-cap', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
     }, { captureFile })) { /* drain */ }
     assert.equal((await stat(join(dir, 'nested'))).mode & 0o777, 0o755)
     assert.equal((await stat(captureFile)).mode & 0o777, 0o600)
+    assert.equal((await stat(`${captureFile}.1`)).mode & 0o777, 0o600)
     assert.equal((await stat(`${captureFile}.1`)).size, 64 * 1024 * 1024)
     const entries = await readdir(join(dir, 'nested'))
     assert.deepEqual(entries.sort(), ['capture.jsonl', 'capture.jsonl.1'])
@@ -1609,13 +1628,18 @@ test('adapter does not drop title-generation messages through the Codex source f
 test('gpt-6 Responses Lite request matches the official golden prompt/tool envelope', async () => {
   const { readFile } = await import('node:fs/promises')
   const golden = JSON.parse((await readFile(new URL('../docs/evidence/codex-golden-gpt63-astra-requests.jsonl', import.meta.url), 'utf8')).split('\n')[0])
+  const rliteTools = [
+    'exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'list_agent_models',
+    'sleep', 'followup_task', 'interrupt_agent', 'list_agents', 'send_message', 'spawn_agent', 'wait_agent',
+    'get_goal', 'create_goal', 'update_goal', 'request_user_input',
+  ].map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
   const body = buildResponsesRequest({
     model: 'gpt-6.3-astra',
     system: 'BASE PROMPT',
     messages: [
       { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Reply with exactly OK.' }] },
     ],
-    tools: [{ name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } }],
+    tools: rliteTools,
   }, {
     freeformApplyPatch: true,
     toolsContext: true,
@@ -1631,7 +1655,617 @@ test('gpt-6 Responses Lite request matches the official golden prompt/tool envel
   assert.deepEqual(body.input[0].tools, golden.input[0].tools)
   assert.equal(body.input[1].content[0].text, golden.input[1].content[0].text)
   assert.ok(body.input[2].content.some((part) => part.text.startsWith('<permissions instructions>')))
+  const toolsContext = body.input[2].content.find((part) => part.text.startsWith('<tools>'))?.text
+  assert.equal(
+    toolsContext,
+    '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>',
+  )
   assert.equal(body.input[3].content[0].text, golden.input[3].content[0].text)
   assert.equal(body.input[4].content[0].text, golden.input[4].content[0].text)
   assert.equal(body.input.some((item) => item.role === 'developer' && item.content?.[0]?.text === 'BASE PROMPT'), false)
+})
+
+test('auxiliary purposes keep their own messages, map limits, and skip Codex shaping and state', () => {
+  for (const purpose of ['session-title', 'auto-review', 'timeline-report']) {
+    const state = { sessions: new Map() }
+    const body = buildResponsesRequest({
+      model: 'gpt-6.3-astra',
+      purpose,
+      system: 'AUX SYSTEM',
+      sessionId: 'sess-aux',
+      reasoningEffort: 'low',
+      maxTokens: 256,
+      temperature: 0.2,
+      stop: ['DONE'],
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'SYSTEM EXTRA' }] },
+        { role: 'user', source: { kind: 'dsh-session-title-llm' }, content: [{ type: 'text', text: 'first' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+        { role: 'user', source: { kind: 'dsh-session-title-llm' }, content: [{ type: 'text', text: 'second' }] },
+      ],
+      tools: [{ name: 'exec', description: 'exec', parameters: { type: 'object', properties: {} } }],
+    }, {
+      __state: state,
+      skillsInstructions: '<skills_instructions>should not appear</skills_instructions>',
+      __permissionText: 'permissions should not appear',
+      toolsContext: true,
+      commandSessions: true,
+    })
+    assert.equal(body.model, 'gpt-6.3-astra')
+    assert.equal(body.stream, true)
+    assert.equal(body.store, false)
+    assert.equal(body.max_output_tokens, 256)
+    assert.equal(body.temperature, 0.2)
+    assert.equal('stop' in body, false)
+    assert.equal('tools' in body, false)
+    assert.equal('tool_choice' in body, false)
+    assert.equal('parallel_tool_calls' in body, false)
+    assert.equal('client_metadata' in body, false)
+    assert.deepEqual(body.input.map((item) => item.role), ['developer', 'user', 'assistant', 'user'])
+    assert.equal(body.input[0].content[0].text, 'AUX SYSTEM\n\nSYSTEM EXTRA')
+    assert.equal(body.input[1].content[0].text, 'first')
+    assert.equal(body.input[2].content[0].text, 'answer')
+    assert.equal(body.input[3].content[0].text, 'second')
+    const serialized = JSON.stringify(body)
+    assert.equal(serialized.includes('should not appear'), false)
+    assert.equal(serialized.includes('multi_agent_role'), false)
+    assert.equal(serialized.includes('additional_tools'), false)
+    assert.equal(state.sessions.size, 0)
+  }
+})
+
+test('API-key RLite header respects auxiliary purposes and responsesLite overrides', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init })
+    return sseResponse([
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+    ])
+  }
+  const ctx = { get() { return undefined } }
+  const run = async (options, config = {}) => {
+    for await (const _ of streamResponses(ctx, options, config)) { /* drain */ }
+    return calls.at(-1).init.headers['x-openai-internal-codex-responses-lite']
+  }
+  const userMessage = [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]
+  try {
+    assert.equal(await run({ model: 'gpt-6.3-astra', sessionId: 's-hdr', messages: userMessage }), 'true')
+    assert.equal(await run({ model: 'gpt-6.3-astra', sessionId: 's-hdr', messages: userMessage }, { responsesLite: false }), undefined)
+    assert.equal(await run({ model: 'gpt-5.5', sessionId: 's-hdr', messages: userMessage }, { responsesLite: true }), 'true')
+    for (const purpose of ['session-title', 'auto-review', 'timeline-report']) {
+      assert.equal(await run({
+        model: 'gpt-6.3-astra',
+        purpose,
+        sessionId: 's-hdr',
+        messages: [{ role: 'user', source: { kind: 'dsh-timeline-report-llm' }, content: [{ type: 'text', text: 'report' }] }],
+      }, { responsesLite: true }), undefined)
+      const body = JSON.parse(calls.at(-1).init.body)
+      assert.equal(body.input.length, 1)
+      assert.equal(body.input[0].role, 'user')
+      assert.equal(body.input[0].content[0].text, 'report')
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('review and subagent tool_search_output only exposes allowed tool definitions', () => {
+  const tools = [
+    { name: 'tool_search', description: 'search', parameters: { type: 'object', properties: {} } },
+    { name: 'create_goal', description: 'create', parameters: { type: 'object', properties: {} } },
+    { name: 'spawn_agent', description: 'spawn', parameters: { type: 'object', properties: {} } },
+    { name: 'request_user_input', description: 'ask', parameters: { type: 'object', properties: {} } },
+    { name: 'list_agents', description: 'list', parameters: { type: 'object', properties: {} } },
+    { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+  ]
+  const toolSearchHistory = [
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'ts1', name: 'tool_search', arguments: '{"query":"agent goal"}' }] },
+    { role: 'tool', toolCallId: 'ts1', content: [{ type: 'text', text: 'Available deferred tools: create_goal, spawn_agent, request_user_input, list_agents' }] },
+  ]
+  const config = { toolSearchOutput: true, namespaces: false }
+  const review = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'change code' }] },
+      { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'Review the current code changes' }] },
+      ...toolSearchHistory,
+    ],
+    tools,
+  }, config)
+  const reviewOutput = review.input.find((item) => item.type === 'tool_search_output')
+  assert.deepEqual(reviewOutput.tools, [])
+
+  const subagent = buildResponsesRequest({
+    model: 'm',
+    sessionId: 'child-1',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'child task' }] },
+      ...toolSearchHistory,
+    ],
+    tools,
+  }, {
+    ...config,
+    __sessionHeader: { id: 'child-1', parentSession: 'parent-1', origin: 'subagent', delegationDepth: 1 },
+  })
+  const subagentOutput = subagent.input.find((item) => item.type === 'tool_search_output')
+  assert.deepEqual(subagentOutput.tools.map((entry) => entry.name), ['goals', 'message_user'])
+  assert.deepEqual(subagentOutput.tools[0].tools.map((tool) => tool.name), ['create_goal'])
+  assert.deepEqual(subagentOutput.tools[1].tools.map((tool) => tool.name), ['request_user_input'])
+
+  const root = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'root task' }] },
+      ...toolSearchHistory,
+    ],
+    tools,
+  }, config)
+  const rootOutput = root.input.find((item) => item.type === 'tool_search_output')
+  const rootToolNames = rootOutput.tools.flatMap((entry) => entry.tools ? entry.tools.map((tool) => tool.name) : [entry.name])
+  assert.equal(rootToolNames.includes('create_goal'), true)
+  assert.equal(rootToolNames.includes('spawn_agent'), true)
+  assert.equal(rootToolNames.includes('request_user_input'), true)
+  assert.equal(rootToolNames.includes('list_agents'), false)
+})
+
+test('classic requests inject hosted web_search in Codex order when no local web_search tool exists', () => {
+  const defs = (names) => names.map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
+  const config = {
+    hostedWebSearch: true,
+    freeformApplyPatch: true,
+    namespaces: false,
+    toolSearch: true,
+    deferTools: false,
+  }
+  const base = {
+    model: 'gpt-5.5',
+    system: 'BASE',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'search' }] }],
+    tools: defs(['tool_search', 'write_stdin', 'exec_command', 'apply_patch', 'view_image', 'list_agent_models']),
+  }
+  const body = buildResponsesRequest(base, config)
+  assert.deepEqual(body.tools.map((tool) => tool.name ?? tool.type), [
+    'exec_command', 'write_stdin', 'apply_patch', 'view_image', 'list_agent_models', 'tool_search', 'web_search',
+  ])
+  assert.deepEqual(body.tools.at(-1), {
+    type: 'web_search',
+    external_web_access: true,
+    search_content_types: ['text', 'image'],
+  })
+
+  const bare = buildResponsesRequest({ ...base, tools: undefined }, config)
+  assert.deepEqual(bare.tools, [{
+    type: 'web_search',
+    external_web_access: true,
+    search_content_types: ['text', 'image'],
+  }])
+
+  const review = buildResponsesRequest({
+    ...base,
+    tools: defs(['exec_command', 'apply_patch', 'view_image']),
+    messages: [{ role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'Review the current code changes' }] }],
+  }, config)
+  assert.deepEqual(review.tools.map((tool) => tool.name), ['exec_command', 'apply_patch', 'view_image'])
+  assert.equal(review.tools.some((tool) => tool.type === 'web_search'), false)
+
+  const subagent = buildResponsesRequest({
+    ...base,
+    tools: defs(['exec_command', 'spawn_agent']),
+  }, {
+    ...config,
+    __sessionHeader: { id: 'child-1', parentSession: 'parent-1', origin: 'subagent', delegationDepth: 1 },
+  })
+  assert.equal(subagent.tools.some((tool) => tool.type === 'web_search'), true)
+  assert.equal(subagent.tools.some((tool) => tool.name === 'spawn_agent'), false)
+})
+
+test('[DONE] terminal finish carries reasoning replayState', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const reasoningItem = {
+    id: 'rs_done',
+    type: 'reasoning',
+    summary: [{ type: 'summary_text', text: 'thinking' }],
+    encrypted_content: 'ENC-DONE',
+  }
+  globalThis.fetch = async () => new Response(
+    'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_done","type":"reasoning","summary":[]}}\n\n'
+    + `data: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: reasoningItem })}\n\n`
+    + 'data: {"type":"response.output_item.added","output_index":1,"item":{"type":"message","role":"assistant","content":[]}}\n\n'
+    + 'data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}\n\n'
+    + 'data: [DONE]\n\n',
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  )
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-done-reasoning',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'stop')
+    assert.deepEqual(finish.replayState, { response: { reasoningItems: [reasoningItem] } })
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('response.completed with only response.output synthesizes blocks, usage and replayState', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const reasoningItem = {
+    id: 'rs_out',
+    type: 'reasoning',
+    summary: [{ type: 'summary_text', text: 'plan' }],
+    encrypted_content: 'ENC-OUT',
+  }
+  const output = [
+    reasoningItem,
+    { id: 'msg_out', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'hello' }] },
+    { id: 'fc_out', type: 'function_call', status: 'completed', call_id: 'call_f1', name: 'exec_command', arguments: '{"cmd":"ls"}' },
+    { id: 'ctc_out', type: 'custom_tool_call', status: 'completed', call_id: 'call_f2', name: 'apply_patch', input: '*** Begin Patch\n*** End Patch' },
+    { id: 'tsc_out', type: 'tool_search_call', status: 'completed', call_id: 'call_f3', name: 'tool_search', arguments: { query: 'goal' } },
+    { id: 'ws_out', type: 'web_search_call', status: 'completed', action: { type: 'search', query: 'codex' } },
+  ]
+  const usage = {
+    input_tokens: 10,
+    output_tokens: 5,
+    total_tokens: 15,
+    output_tokens_details: { reasoning_tokens: 3 },
+  }
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output, usage } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-output-fallback',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    const ends = chunks.filter((chunk) => chunk.type === 'block-end').map((chunk) => chunk.block)
+    assert.deepEqual(ends.map((block) => block.type), ['reasoning', 'text', 'tool-call', 'tool-call', 'tool-call', 'text'])
+    assert.equal(ends[0].text, 'plan')
+    assert.equal(ends[1].text, 'hello')
+    assert.equal(ends[2].name, 'exec_command')
+    assert.deepEqual(JSON.parse(ends[2].arguments), { cmd: 'ls' })
+    assert.equal(ends[3].name, 'apply_patch')
+    assert.deepEqual(JSON.parse(ends[3].arguments), { input: '*** Begin Patch\n*** End Patch' })
+    assert.equal(ends[4].name, 'tool_search')
+    assert.deepEqual(JSON.parse(ends[4].arguments), { query: 'goal' })
+    assert.equal(ends[5].text, 'Web search: codex')
+    const usageChunk = chunks.find((chunk) => chunk.type === 'usage')
+    assert.deepEqual(usageChunk.usage, {
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+      reasoningTokens: 3,
+    })
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'tool-calls')
+    assert.deepEqual(finish.replayState, { response: { reasoningItems: [reasoningItem] } })
+    assert.equal(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'error'), false)
+
+    // A message-only completed output still finishes normally.
+    globalThis.fetch = async () => sseResponse([
+      {
+        type: 'response.completed',
+        response: {
+          id: 'r2',
+          status: 'completed',
+          output: [{ id: 'msg_only', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }],
+        },
+      },
+    ])
+    const messageChunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-output-fallback-2',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) messageChunks.push(chunk)
+    assert.equal(messageChunks.some((chunk) => chunk.type === 'block-end' && chunk.block?.text === 'done'), true)
+    const messageFinish = messageChunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(messageFinish.reason.kind, 'stop')
+    assert.equal(messageFinish.reason.failure, undefined)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('usage mapping forwards reasoning tokens only when positive', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const streamWithUsage = async (usage) => {
+    globalThis.fetch = async () => sseResponse([
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage } },
+    ])
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-usage',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    return chunks.find((chunk) => chunk.type === 'usage')
+  }
+  try {
+    const positive = await streamWithUsage({
+      input_tokens: 10,
+      output_tokens: 5,
+      total_tokens: 15,
+      input_tokens_details: { cached_tokens: 2 },
+      output_tokens_details: { reasoning_tokens: 7 },
+    })
+    assert.deepEqual(positive.usage, {
+      inputTokens: 8,
+      outputTokens: 5,
+      totalTokens: 15,
+      cacheReadTokens: 2,
+      reasoningTokens: 7,
+    })
+    const zero = await streamWithUsage({
+      input_tokens: 10,
+      output_tokens: 5,
+      total_tokens: 15,
+      output_tokens_details: { reasoning_tokens: 0 },
+    })
+    assert.equal('reasoningTokens' in zero.usage, false)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('clientMetadata:false still emits command_sessions world-state fragments', async () => {
+  const { ExecSessionManager } = await import('../src/exec-sessions.js')
+  const manager = new ExecSessionManager()
+  try {
+    const state = { sessions: new Map() }
+    const base = {
+      model: 'm',
+      sessionId: 'sess-cmd-nometa',
+      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+      tools: [],
+    }
+    manager.sessions.set(4242, { id: 4242, sessionId: 'sess-cmd-nometa', exited: false, inUse: false })
+    const body = buildResponsesRequest(base, { __state: state, clientMetadata: false })
+    assert.equal('client_metadata' in body, false)
+    assert.equal(body.input.at(-1).role, 'developer')
+    assert.equal(body.input.at(-1).content[0].text, '<command_sessions>running 4242</command_sessions>')
+    assert.equal(state.sessions.get('sess-cmd-nometa').lastUserKey, undefined)
+    const disabled = buildResponsesRequest(base, { __state: state, clientMetadata: false, commandSessions: false })
+    assert.equal(disabled.input.some((item) => item.content?.[0]?.text?.includes('<command_sessions>')), false)
+  } finally {
+    manager.sessions.clear()
+    manager.dispose()
+  }
+})
+
+test('Responses Lite additional_tools are filtered by available tools in official order', () => {
+  const make = (names) => names.map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
+  const build = (names, optionsPatch = {}, config = {}) => buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    system: 'BASE',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools: make(names),
+    ...optionsPatch,
+  }, { toolsContext: false, skillsInstructions: false, ...config })
+
+  const subset = build(['spawn_agent', 'sleep', 'exec', 'wait_agent', 'exec_command'])
+  assert.equal(subset.input[0].type, 'additional_tools')
+  assert.equal(subset.input[0].role, 'developer')
+  assert.deepEqual(subset.input[0].tools.map((ns) => [ns.name, ns.tools.map((tool) => tool.name)]), [
+    ['functions', ['exec']],
+    ['clock', ['sleep']],
+    ['collaboration', ['spawn_agent', 'wait_agent']],
+  ])
+
+  const ordered = build(['wait_agent', 'sleep', 'exec', 'wait'])
+  assert.deepEqual(ordered.input[0].tools.map((ns) => [ns.name, ns.tools.map((tool) => tool.name)]), [
+    ['functions', ['exec', 'wait']],
+    ['clock', ['sleep']],
+    ['collaboration', ['wait_agent']],
+  ])
+
+  const classicOnly = build(['exec_command', 'write_stdin', 'apply_patch'])
+  assert.equal(classicOnly.input.some((item) => item.type === 'additional_tools'), false)
+  const none = build([])
+  assert.equal(none.input.some((item) => item.type === 'additional_tools'), false)
+  const compaction = build(['exec', 'sleep'], { purpose: 'compaction' })
+  assert.equal(compaction.input.some((item) => item.type === 'additional_tools'), false)
+})
+
+test('Responses Lite role/mode blocks follow profile version, review/subagent and ultra effort', () => {
+  const rliteTools = [
+    'exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'list_agent_models',
+    'sleep', 'followup_task', 'interrupt_agent', 'list_agents', 'send_message', 'spawn_agent', 'wait_agent',
+    'get_goal', 'create_goal', 'update_goal', 'request_user_input',
+  ].map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
+  const base = {
+    model: 'gpt-6.3-astra',
+    system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written.',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools: rliteTools,
+  }
+  const baseConfig = {
+    toolsContext: true,
+    skillsInstructions: false,
+    __permissionText: 'Filesystem sandboxing defines which files can be read or written.',
+  }
+  const roleOf = (body) => body.input.find((item) =>
+    item.role === 'developer' && /<multi_agent_role>/.test(item.content?.[0]?.text ?? ''))
+  const modeOf = (body) => body.input.find((item) =>
+    item.role === 'developer' && /<multi_agent_mode>/.test(item.content?.[0]?.text ?? ''))
+  const toolsOf = (body) => body.input.find((item) => item.type === 'additional_tools')?.tools
+  const namespacedNames = (tools) => tools.map((ns) => [ns.name, ns.tools.map((tool) => tool.name)])
+  const restricted = [
+    ['functions', ['exec', 'wait', 'request_user_input_async', 'send_message_to_user_async']],
+    ['clock', ['sleep']],
+  ]
+
+  const root = buildResponsesRequest(base, baseConfig)
+  assert.equal(roleOf(root).content[0].text.startsWith('<multi_agent_role>You are `/root`'), true)
+  assert.equal(roleOf(root).content[0].text.includes('<multi_agent_role><multi_agent_role>'), false)
+  assert.equal(modeOf(root).content[0].text.startsWith('<multi_agent_mode>Any earlier instruction'), true)
+  assert.deepEqual(namespacedNames(toolsOf(root)), [
+    ['functions', ['exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'list_agent_models']],
+    ['clock', ['sleep']],
+    ['collaboration', ['followup_task', 'interrupt_agent', 'list_agents', 'send_message', 'spawn_agent', 'wait_agent']],
+  ])
+
+  const ultra = buildResponsesRequest({ ...base, reasoningEffort: 'ultra' }, baseConfig)
+  assert.equal(modeOf(ultra).content[0].text.startsWith('<multi_agent_mode>Proactive multi-agent delegation is active.'), true)
+  assert.equal(modeOf(ultra).content[0].text.endsWith('</multi_agent_mode>'), true)
+  assert.equal(modeOf(ultra).content[0].text.includes('<multi_agent_mode><multi_agent_mode>'), false)
+
+  const subagent = buildResponsesRequest(base, {
+    ...baseConfig,
+    __sessionHeader: { id: 'child-1', parentSession: 'parent-1', origin: 'subagent', delegationDepth: 1 },
+  })
+  assert.equal(roleOf(subagent).content[0].text.startsWith('<multi_agent_role>You are an agent in a team'), true)
+  assert.equal(roleOf(subagent).content[0].text.endsWith('</multi_agent_role>'), true)
+  assert.equal(modeOf(subagent).content[0].text.startsWith('<multi_agent_mode>Any earlier instruction'), true)
+  assert.deepEqual(namespacedNames(toolsOf(subagent)), restricted)
+
+  const review = buildResponsesRequest({
+    ...base,
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] },
+      { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'Review the current code changes' }] },
+    ],
+  }, baseConfig)
+  assert.equal(roleOf(review), undefined)
+  assert.equal(modeOf(review), undefined)
+  assert.deepEqual(namespacedNames(toolsOf(review)), restricted)
+  const reviewDeveloper = review.input.find((item) => item.role === 'developer'
+    && item.content?.some((part) => part.text?.startsWith('<permissions instructions>')))
+  const reviewToolsContext = reviewDeveloper.content.find((part) => part.text?.startsWith('<tools>'))?.text
+  assert.equal(reviewToolsContext, '<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.\n</tools>')
+
+  for (const model of ['gpt-5.6-luna', 'codex-auto-review']) {
+    const v1 = buildResponsesRequest({ ...base, model }, baseConfig)
+    assert.equal(roleOf(v1), undefined)
+    assert.equal(modeOf(v1), undefined)
+    assert.deepEqual(namespacedNames(toolsOf(v1)), namespacedNames(toolsOf(root)))
+  }
+
+  const compaction = buildResponsesRequest({ ...base, purpose: 'compaction' }, baseConfig)
+  assert.equal(toolsOf(compaction), undefined)
+  assert.equal(roleOf(compaction), undefined)
+  assert.equal(modeOf(compaction), undefined)
+  assert.deepEqual(compaction.tools, [])
+
+  const untagged = buildResponsesRequest({ ...base, model: 'gpt-6.2-sol' }, baseConfig)
+  assert.equal(roleOf(untagged).content[0].text.startsWith('<multi_agent_role>You are `/root`'), true)
+  assert.equal(roleOf(untagged).content[0].text.endsWith('</multi_agent_role>'), true)
+})
+
+test('Responses Lite deferred tools context follows present namespaces in golden order', () => {
+  const defs = (names) => names.map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
+  const build = (tools) => {
+    const body = buildResponsesRequest({
+      model: 'gpt-6.3-astra',
+      system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written.',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      tools,
+    }, {
+      toolsContext: true,
+      skillsInstructions: false,
+      __permissionText: 'Filesystem sandboxing defines which files can be read or written.',
+    })
+    const developer = body.input.find((item) => item.role === 'developer'
+      && item.content?.some((part) => part.text?.startsWith('<tools>')))
+    return developer?.content.find((part) => part.text?.startsWith('<tools>'))?.text
+  }
+  assert.equal(
+    build(defs(['request_user_input', 'get_goal'])),
+    '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n</tools>',
+  )
+  assert.equal(build(defs(['create_goal'])), '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n</tools>')
+  assert.equal(build(defs(['request_user_input'])), '<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.\n</tools>')
+  assert.equal(build(defs(['exec'])), undefined)
+  const classic = buildResponsesRequest({
+    model: 'gpt-5.5',
+    system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written.',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools: defs(['exec_command']),
+  }, { toolsContext: true, skillsInstructions: false })
+  const classicDeveloper = classic.input[1].content.find((part) => part.text?.startsWith('<tools>'))?.text
+  assert.match(classicDeveloper, /- goals:.*\n- message_user:.*\n- multi_agent_v1:/)
+})
+
+test('Responses Lite history replays tool namespaces with CODEX fallback and exec custom namespace', () => {
+  const tools = ['exec', 'wait', 'sleep', 'spawn_agent', 'create_goal', 'get_goal', 'update_goal', 'request_user_input']
+    .map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
+  const calls = [
+    { type: 'tool-call', id: 'c_exec', name: 'exec', arguments: JSON.stringify({ input: 'text(1)' }) },
+    { type: 'tool-call', id: 'c_wait', name: 'wait', arguments: '{"cell_id":"9"}' },
+    { type: 'tool-call', id: 'c_sleep', name: 'sleep', arguments: '{"duration_ms":1}' },
+    { type: 'tool-call', id: 'c_spawn', name: 'spawn_agent', arguments: '{"task_name":"t","message":"m"}' },
+    { type: 'tool-call', id: 'c_create', name: 'create_goal', arguments: '{"objective":"o"}' },
+    { type: 'tool-call', id: 'c_get', name: 'get_goal', arguments: '{}' },
+    { type: 'tool-call', id: 'c_update', name: 'update_goal', arguments: '{}' },
+    { type: 'tool-call', id: 'c_ask', name: 'request_user_input', arguments: '{}' },
+  ]
+  const messages = [
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'run' }] },
+    { role: 'assistant', content: calls },
+    ...calls.map((call) => ({ role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'ok' }] })),
+  ]
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    system: 'BASE',
+    messages,
+    tools,
+  }, { toolsContext: false, skillsInstructions: false, freeformApplyPatch: false })
+  const execCall = body.input.find((item) => item.type === 'custom_tool_call' && item.name === 'exec')
+  assert.equal(execCall.namespace, 'functions')
+  assert.equal(body.input.some((item) => item.type === 'custom_tool_call_output' && item.call_id === 'c_exec'), true)
+  const byName = new Map(body.input
+    .filter((item) => item.type === 'function_call')
+    .map((item) => [item.name, item]))
+  assert.equal(byName.get('wait').namespace, 'functions')
+  assert.equal(byName.get('sleep').namespace, 'clock')
+  assert.equal(byName.get('spawn_agent').namespace, 'collaboration')
+  assert.equal(byName.get('create_goal').namespace, 'goals')
+  assert.equal(byName.get('get_goal').namespace, 'goals')
+  assert.equal(byName.get('update_goal').namespace, 'goals')
+  assert.equal(byName.get('request_user_input').namespace, 'message_user')
+})
+
+test('node_repl metadata follows the model profile', () => {
+  const metadataFor = (model) => JSON.parse(buildResponsesRequest({
+    model,
+    sessionId: `sess-node-repl-${model}`,
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools: [],
+  }, {}).client_metadata['x-codex-turn-metadata'])
+  const astra = metadataFor('gpt-6.3-astra')
+  assert.equal(astra.node_repl_auto_review_required, true)
+  assert.equal(astra.node_repl_disabled, false)
+  const astra6 = metadataFor('gpt-6-astra')
+  assert.equal(astra6.node_repl_auto_review_required, true)
+  for (const model of ['gpt-6-luna', 'gpt-5.5', 'unknown-model']) {
+    const meta = metadataFor(model)
+    assert.equal(meta.node_repl_auto_review_required, false)
+    assert.equal(meta.node_repl_disabled, false)
+  }
 })

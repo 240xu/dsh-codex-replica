@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import { BRIDGE_SETTINGS_PATH, registerBridgeSettingsRoutes } from '../src/bridge-settings.js'
+import { SUBSCRIPTION_LEGACY_REFS } from '../src/subscription-auth.js'
 
 function makeResponse() {
   let resolve
@@ -31,7 +32,7 @@ async function invoke(handler, method, body, headers = {}) {
   return await done
 }
 
-function harness({ config = {}, editor = undefined, entry = { id: 'codex-replica-bridge' }, account = undefined } = {}) {
+function harness({ config = {}, editor = undefined, entry = { id: 'codex-replica-bridge' }, account = undefined, refs = {} } = {}) {
   let routes
   const ws = {
     register(route) {
@@ -43,6 +44,10 @@ function harness({ config = {}, editor = undefined, entry = { id: 'codex-replica
     async readRecord(key) {
       if (key !== 'codex-subscription/accounts') return undefined
       return account
+    },
+    async resolve(ref) {
+      const value = refs[ref]
+      return value === undefined ? undefined : { value }
     },
   }
   const ctx = {
@@ -142,4 +147,68 @@ test('bridge settings returns read-only and 503 semantics without a writable edi
   assert.equal(JSON.parse(post.body).ok, false)
   const put = await invoke(handler, 'PUT', {})
   assert.equal(put.status, 405)
+})
+
+test('bridge settings HEAD returns headers without a body and GET keeps the JSON payload', async () => {
+  const { handler } = harness({ config: { bindings: [] } })
+  const get = await invoke(handler, 'GET')
+  const head = await invoke(handler, 'HEAD')
+  assert.equal(get.status, 200)
+  assert.ok(get.body.length > 0)
+  assert.equal(head.status, 200)
+  assert.equal(head.body, '')
+  assert.equal(head.headers['content-type'], 'application/json; charset=utf-8')
+  assert.equal(head.headers['content-length'], String(Buffer.byteLength(get.body)))
+})
+
+test('bridge settings requires an exact application/json media type', async () => {
+  const editor = { async edit(entry, mutate) { return mutate({}) } }
+  const { handler } = harness({ config: { bindings: [] }, editor })
+  const accepted = await invoke(handler, 'POST', { bindings: [] }, { 'content-type': 'application/json; charset=utf-8' })
+  assert.equal(accepted.status, 200)
+  for (const contentType of [
+    'text/plain; application/json',
+    'application/jsonp',
+    'application/json-patch+json',
+    'text/plain',
+    '',
+  ]) {
+    const response = await invoke(handler, 'POST', { bindings: [] }, { 'content-type': contentType })
+    assert.equal(response.status, 400, `content-type ${contentType}`)
+    assert.match(JSON.parse(response.body).error, /content-type/)
+  }
+})
+
+test('bridge settings subscription status falls back to legacy credential refs when the vault is absent', async () => {
+  const legacyCredential = {
+    type: 'oauth',
+    access: 'legacy-access-secret',
+    refresh: 'legacy-refresh-secret',
+    expires: 222333,
+    email: 'legacy@example.com',
+    accountId: 'acct-legacy',
+  }
+  const { handler } = harness({
+    config: { bindings: [] },
+    refs: { [SUBSCRIPTION_LEGACY_REFS[0]]: JSON.stringify(legacyCredential) },
+  })
+  const response = await invoke(handler, 'GET')
+  assert.equal(response.status, 200)
+  const payload = JSON.parse(response.body)
+  assert.deepEqual(payload.account, {
+    signedIn: true,
+    email: 'legacy@example.com',
+    expiresAt: 222333,
+    accountId: 'acct-legacy',
+  })
+  assert.equal(response.body.includes('legacy-access-secret'), false)
+  assert.equal(response.body.includes('legacy-refresh-secret'), false)
+
+  const absent = harness({ config: { bindings: [] } })
+  assert.equal(JSON.parse((await invoke(absent.handler, 'GET')).body).account.signedIn, false)
+  const malformed = harness({
+    config: { bindings: [] },
+    refs: { [SUBSCRIPTION_LEGACY_REFS[0]]: 'not-json' },
+  })
+  assert.equal(JSON.parse((await invoke(malformed.handler, 'GET')).body).account.signedIn, false)
 })

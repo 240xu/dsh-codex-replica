@@ -1,0 +1,202 @@
+{
+  "upstream": {
+    "repository": "openai/codex",
+    "tag": "rust-v0.179.0",
+    "commit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+    "source": "codex-rs/models-manager/models.json",
+    "sourceSha256": "46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb"
+  },
+  "generatedBy": "scripts/extract-gpt6-assets.py",
+  "assets": {
+    "assets/gpt-6.3-astra/additional_tools.json": {
+      "sha256": "cc3a66aa7e6cdf230f6099530416eee94dc6cdb6f2b5e1d54cc51f22d3b8fa3c",
+      "source": "docs/evidence/codex-golden-gpt63-astra-requests.jsonl input[0].tools",
+      "goldenSha256": "7b489f0f5b62bc5d6d195759f61527b3cd5dbdb5e7a195645f8142485a25000e"
+    },
+    "assets/gpt-6.3-astra/instructions.md": {
+      "sha256": "6e6fec53f844610a8e2283eb363f6796ac96ae04a6ac9cdbaab04edc1b968655",
+      "source": "models[slug=gpt-6.3-astra].model_messages.instructions_template (byte-equal to golden input[1])",
+      "goldenSha256": "7b489f0f5b62bc5d6d195759f61527b3cd5dbdb5e7a195645f8142485a25000e"
+    },
+    "assets/gpt-6.3-astra/mode_explicit.md": {
+      "sha256": "6ded806e3cdbb35599ecaf8742574bc5274908472b1729090010c404c2151e8e",
+      "source": "docs/evidence/codex-golden-gpt63-astra-requests.jsonl input[4].content[0].text",
+      "goldenSha256": "7b489f0f5b62bc5d6d195759f61527b3cd5dbdb5e7a195645f8142485a25000e"
+    },
+    "assets/gpt-6.3-astra/mode_proactive.md": {
+      "sha256": "32825bc6ba538928c4e067f7a100f905c7ca5353373dcd7278b588c97bc85c1e",
+      "source": "codex-rs/prompts/src/model_messages/multi_agent.rs PROACTIVE_MULTI_AGENT_MODE_TEXT",
+      "goldenSha256": "7b489f0f5b62bc5d6d195759f61527b3cd5dbdb5e7a195645f8142485a25000e"
+    },
+    "assets/gpt-6.3-astra/multi_agent_mode.md": {
+      "sha256": "6ded806e3cdbb35599ecaf8742574bc5274908472b1729090010c404c2151e8e",
+      "source": "docs/evidence/codex-golden-gpt63-astra-requests.jsonl input[4].content[0].text",
+      "goldenSha256": "7b489f0f5b62bc5d6d195759f61527b3cd5dbdb5e7a195645f8142485a25000e"
+    },
+    "assets/gpt-6.3-astra/multi_agent_role.md": {
+      "sha256": "7069a9f039694cd8325c7e2e3dc61f6da1eead8f92d0d42b606edda70ad42515",
+      "source": "docs/evidence/codex-golden-gpt63-astra-requests.jsonl input[3].content[0].text",
+      "goldenSha256": "7b489f0f5b62bc5d6d195759f61527b3cd5dbdb5e7a195645f8142485a25000e"
+    },
+    "assets/gpt-6.3-astra/role_root.md": {
+      "sha256": "7069a9f039694cd8325c7e2e3dc61f6da1eead8f92d0d42b606edda70ad42515",
+      "source": "docs/evidence/codex-golden-gpt63-astra-requests.jsonl input[3].content[0].text",
+      "goldenSha256": "7b489f0f5b62bc5d6d195759f61527b3cd5dbdb5e7a195645f8142485a25000e"
+    },
+    "assets/gpt-6/codex-auto-review/instructions.md": {
+      "sha256": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415",
+      "source": "codex-rs/models-manager/models.json models[slug=codex-auto-review].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-5.6-luna/instructions.md": {
+      "sha256": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-5.6-luna].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-5.6-sol/instructions.md": {
+      "sha256": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-5.6-sol].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-5.6-terra/instructions.md": {
+      "sha256": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-5.6-terra].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6-astra/instructions.md": {
+      "sha256": "4ddce5803b638f01342f657002289d1307634c677df840eeefdd4bc5b451276d",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6-astra].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6-astra/role_root.md": {
+      "sha256": "4c86e7411c24afc557c906f31a267c991568311715cc81ba0129604c70b83755",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6-astra].model_messages.multi_agent.role.root",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6-astra/role_subagent.md": {
+      "sha256": "3651a6dee0715ee4990f23bfbc35a13c5da42e24f35a9eda2809614fd3b0a87b",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6-astra].model_messages.multi_agent.role.subagent",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6-luna/instructions.md": {
+      "sha256": "e52174f354e3970ad8de5935fff8d04ddf2890a35659283d163befb56490198c",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6-luna].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6-luna/role_root.md": {
+      "sha256": "4c86e7411c24afc557c906f31a267c991568311715cc81ba0129604c70b83755",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6-luna].model_messages.multi_agent.role.root",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6-luna/role_subagent.md": {
+      "sha256": "3651a6dee0715ee4990f23bfbc35a13c5da42e24f35a9eda2809614fd3b0a87b",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6-luna].model_messages.multi_agent.role.subagent",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6-sol/instructions.md": {
+      "sha256": "a8567d97e0fb03f19942650430e0905fd2e092f102e8d98c03fc1b89995619c2",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6-sol].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6-sol/role_root.md": {
+      "sha256": "4c86e7411c24afc557c906f31a267c991568311715cc81ba0129604c70b83755",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6-sol].model_messages.multi_agent.role.root",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6-sol/role_subagent.md": {
+      "sha256": "3651a6dee0715ee4990f23bfbc35a13c5da42e24f35a9eda2809614fd3b0a87b",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6-sol].model_messages.multi_agent.role.subagent",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.1-sol/instructions.md": {
+      "sha256": "d12e6dbdfd4a4ddb26a1f6048b69a32b8b32f74e4add9791d1dff7f4cac0b032",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.1-sol].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.1-sol/role_root.md": {
+      "sha256": "4c86e7411c24afc557c906f31a267c991568311715cc81ba0129604c70b83755",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.1-sol].model_messages.multi_agent.role.root",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.1-sol/role_subagent.md": {
+      "sha256": "3651a6dee0715ee4990f23bfbc35a13c5da42e24f35a9eda2809614fd3b0a87b",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.1-sol].model_messages.multi_agent.role.subagent",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.1-terra/instructions.md": {
+      "sha256": "4ddce5803b638f01342f657002289d1307634c677df840eeefdd4bc5b451276d",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.1-terra].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.1-terra/role_root.md": {
+      "sha256": "4c86e7411c24afc557c906f31a267c991568311715cc81ba0129604c70b83755",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.1-terra].model_messages.multi_agent.role.root",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.1-terra/role_subagent.md": {
+      "sha256": "3651a6dee0715ee4990f23bfbc35a13c5da42e24f35a9eda2809614fd3b0a87b",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.1-terra].model_messages.multi_agent.role.subagent",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.2-astra/instructions.md": {
+      "sha256": "aa47d2dee261594c4944241b646088730d74d87afa4da8d2da0554540a5e7623",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.2-astra].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.2-astra/role_root.md": {
+      "sha256": "3f2fec41a52aa25fad971f6afdfaf542311ce3fefb0b8329c02516b7e1d72752",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.2-astra].model_messages.multi_agent.role.root",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.2-astra/role_subagent.md": {
+      "sha256": "be01b651acebea2401c192d45012bc54912a812a74a37786cd38daafc41cdd3c",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.2-astra].model_messages.multi_agent.role.subagent",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.2-sol/instructions.md": {
+      "sha256": "aa47d2dee261594c4944241b646088730d74d87afa4da8d2da0554540a5e7623",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.2-sol].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.2-sol/role_root.md": {
+      "sha256": "4c86e7411c24afc557c906f31a267c991568311715cc81ba0129604c70b83755",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.2-sol].model_messages.multi_agent.role.root",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.2-sol/role_subagent.md": {
+      "sha256": "3651a6dee0715ee4990f23bfbc35a13c5da42e24f35a9eda2809614fd3b0a87b",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.2-sol].model_messages.multi_agent.role.subagent",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.3-astra/instructions.md": {
+      "sha256": "6e6fec53f844610a8e2283eb363f6796ac96ae04a6ac9cdbaab04edc1b968655",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.3-astra].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.3-astra/role_root.md": {
+      "sha256": "3f2fec41a52aa25fad971f6afdfaf542311ce3fefb0b8329c02516b7e1d72752",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.3-astra].model_messages.multi_agent.role.root",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-6.3-astra/role_subagent.md": {
+      "sha256": "be01b651acebea2401c192d45012bc54912a812a74a37786cd38daafc41cdd3c",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-6.3-astra].model_messages.multi_agent.role.subagent",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-daybreak-blue-latest/instructions.md": {
+      "sha256": "a91357a1cd2727a0be06d461248d6e3a7274746e38108f548a3adf2cc2430415",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-daybreak-blue-latest].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/gpt-6/gpt-daybreak-red-latest/instructions.md": {
+      "sha256": "0972574f9d43b6c30321624b9ba5eec3a47db32251b7ba6d94807bf5295170e3",
+      "source": "codex-rs/models-manager/models.json models[slug=gpt-daybreak-red-latest].model_messages.instructions_template",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/model-profiles.json": {
+      "sha256": "dea57172cd73188497dd26ccd31259e8601a3d805b639111ee54cbffa6011916",
+      "source": "codex-rs/models-manager/models.json fields: useResponsesLite, toolMode, multiAgentVersion, includeSkillsUsageInstructions, defaultReasoningLevel, defaultReasoningSummary, defaultVerbosity, applyPatchToolType, webSearchToolType, truncationPolicy, contextWindow, maxContextWindow, compHash, visibility, nodeReplAutoReviewRequired, nodeReplDisabled, supportsReasoningEffortUpdates, supportedReasoningLevels",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    }
+  }
+}

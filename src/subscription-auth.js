@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { Readable } from 'node:stream'
+import { Readable, pipeline } from 'node:stream'
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib'
 import tls from 'node:tls'
 import { requiresResponsesLite } from './model-profiles.js'
@@ -85,10 +85,7 @@ function assertVaultPayload(record) {
   return payload
 }
 
-async function readActiveFromVault(credentials) {
-  const record = await credentials.readRecord(SUBSCRIPTION_VAULT_KEY)
-  if (record === undefined) return undefined
-  const payload = assertVaultPayload(record)
+function vaultSnapshot(payload) {
   const account = payload.accounts.find((candidate) => candidate.id === payload.activeId)
   return {
     accountId: account.id,
@@ -97,6 +94,12 @@ async function readActiveFromVault(credentials) {
     source: 'vault',
     legacyAccount: payload.legacyAccountId === account.id,
   }
+}
+
+async function readActiveFromVault(credentials) {
+  const record = await credentials.readRecord(SUBSCRIPTION_VAULT_KEY)
+  if (record === undefined) return undefined
+  return vaultSnapshot(assertVaultPayload(record))
 }
 
 async function readLegacyCredential(credentials) {
@@ -125,33 +128,90 @@ async function readLegacyCredential(credentials) {
   return undefined
 }
 
-async function readActiveCredential(credentials) {
-  const vault = await readActiveFromVault(credentials)
-  if (vault !== undefined) return vault
-  const legacy = await readLegacyCredential(credentials)
-  if (legacy !== undefined) return legacy
-  throw new Error('ChatGPT subscription is not signed in')
+function sameStoredCredential(left, right) {
+  return left?.access === right?.access
+    && left?.refresh === right?.refresh
+    && left?.expires === right?.expires
 }
 
-async function persistRefreshedCredential(credentials, current, refreshed) {
-  if (current.source === 'vault') {
-    await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, (record) => {
-      const payload = assertVaultPayload(record)
-      const accounts = payload.accounts.map((account) => {
-        if (account.id !== current.accountId) return account
-        const previous = account.credential
-        const next = { ...refreshed }
-        const email = emailFromAccessToken(next.access) ?? previous.email ?? current.credential.email
-        if (email !== undefined) next.email = email
-        const accountId = current.credential.accountId ?? accountIdFromAccessToken(next.access) ?? previous.accountId
-        if (accountId !== undefined) next.accountId = accountId
-        return { ...account, credential: next }
-      })
-      return { kind: 'grant', payload: { ...payload, accounts } }
-    })
-    return
+function withCredentialMetadata(previous, refreshed) {
+  const next = { ...refreshed }
+  const email = emailFromAccessToken(next.access) ?? previous.email
+  if (email !== undefined) next.email = email
+  const accountId = previous.accountId ?? accountIdFromAccessToken(next.access)
+  if (accountId !== undefined) next.accountId = accountId
+  return next
+}
+
+async function resolveVaultCredential(credentials, options, refresh) {
+  const snapshot = await readActiveFromVault(credentials)
+  if (snapshot === undefined) return undefined
+  if (snapshot.credential.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) return snapshot
+
+  let outcome
+  await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, async (record) => {
+    if (record === undefined) {
+      outcome = undefined
+      return undefined
+    }
+    // Re-decide against the record as it stands at lock acquisition. Another
+    // plugin may have rotated the active account after our initial read.
+    const payload = assertVaultPayload(record)
+    const account = payload.accounts.find((candidate) => candidate.id === payload.activeId)
+    const previous = clone(account.credential)
+    if (previous.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) {
+      outcome = { ...vaultSnapshot(payload), legacySync: undefined }
+      return undefined
+    }
+    const refreshed = await refresh(previous)
+    const nextCredential = withCredentialMetadata(previous, refreshed)
+    const accounts = payload.accounts.map((candidate) => candidate.id === account.id
+      ? { ...candidate, credential: nextCredential }
+      : candidate)
+    const legacyAccount = payload.legacyAccountId === account.id
+    outcome = {
+      ...vaultSnapshot(payload),
+      credential: clone(nextCredential),
+      legacySync: legacyAccount ? clone(nextCredential) : undefined,
+    }
+    return { kind: 'grant', payload: { ...payload, accounts } }
+  })
+
+  if (outcome === undefined) return undefined
+  const { legacySync, ...result } = outcome
+  if (legacySync !== undefined) {
+    try {
+      // WSL043 keeps the legacy single-account ref as a rollback copy in sync
+      // when the imported account rotates its refresh token.
+      await credentials.set(SUBSCRIPTION_LEGACY_REFS[0], JSON.stringify(legacySync))
+    } catch {
+      // Best-effort sync: never fail a live request because the legacy ref is unwritable.
+    }
   }
-  await credentials.set(current.legacyRef, JSON.stringify(refreshed))
+  return result
+}
+
+async function resolveLegacyCredential(credentials, options, refresh) {
+  const current = await readLegacyCredential(credentials)
+  if (current === undefined) throw new Error('ChatGPT subscription is not signed in')
+  if (current.credential.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) return current
+  const refreshed = await refresh(current.credential)
+  const nextCredential = withCredentialMetadata(current.credential, refreshed)
+  // Compare-and-set: another writer may have rotated the legacy ref while the
+  // refresh request was in flight; prefer its newer value and do not clobber it.
+  const latest = await readLegacyCredential(credentials)
+  if (latest === undefined) throw new Error('ChatGPT subscription is not signed in')
+  if (latest.legacyRef !== current.legacyRef || !sameStoredCredential(latest.credential, current.credential)) {
+    return latest
+  }
+  await credentials.set(current.legacyRef, JSON.stringify(nextCredential))
+  return {
+    accountId: undefined,
+    label: undefined,
+    credential: nextCredential,
+    source: 'legacy',
+    legacyRef: current.legacyRef,
+  }
 }
 
 export function resolveSubscriptionProxy(env = process.env) {
@@ -180,6 +240,24 @@ export function resolveSubscriptionProxy(env = process.env) {
   return parsed
 }
 
+const HEADER_NAME_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+const HEADER_VALUE_CONTROL = /[\x00-\x1f\x7f]/
+
+function validateHeader(name, value) {
+  if (typeof name !== 'string' || !HEADER_NAME_TOKEN.test(name)) {
+    throw new Error(`invalid HTTP header name: ${String(name).slice(0, 80)}`)
+  }
+  const text = String(value ?? '')
+  if (HEADER_VALUE_CONTROL.test(text)) {
+    throw new Error(`invalid HTTP header value for "${name}"`)
+  }
+  return text
+}
+
+function validateHeaderEntries(headers) {
+  for (const [name, value] of Object.entries(headers)) validateHeader(name, value)
+}
+
 function openTunnel(proxy, target, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -192,6 +270,7 @@ function openTunnel(proxy, target, signal) {
       const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`
       headers['Proxy-Authorization'] = `Basic ${Buffer.from(credentials).toString('base64')}`
     }
+    validateHeaderEntries(headers)
     const request = http.request({
       hostname: proxy.hostname,
       port: Number(proxy.port || 80),
@@ -329,14 +408,21 @@ async function* rawBodyGenerator(headers, initial, reader) {
   }
 }
 
-function decodedBodyStream(headers, initial, reader) {
+// Exported for unit tests; proxyFetch uses it to decode compressed bodies.
+export function decodedBodyStream(headers, initial, reader) {
   const encoding = String(headers['content-encoding'] ?? '').trim().toLowerCase()
   const raw = Readable.from(rawBodyGenerator(headers, initial, reader))
-  if (encoding === 'zstd') return raw.pipe(createZstdDecompress())
-  if (encoding === 'gzip' || encoding === 'x-gzip') return raw.pipe(createGunzip())
-  if (encoding === 'deflate') return raw.pipe(createInflate())
-  if (encoding === 'br') return raw.pipe(createBrotliDecompress())
-  return raw
+  let decoder
+  if (encoding === 'zstd') decoder = createZstdDecompress()
+  else if (encoding === 'gzip' || encoding === 'x-gzip') decoder = createGunzip()
+  else if (encoding === 'deflate') decoder = createInflate()
+  else if (encoding === 'br') decoder = createBrotliDecompress()
+  if (decoder === undefined) return raw
+  // pipeline wires error/close propagation in both directions. A socket reset
+  // or abort that rejects rawBodyGenerator destroys the decoder with the
+  // error instead of leaving the raw stream's 'error' event unhandled.
+  pipeline(raw, decoder, () => {})
+  return decoder
 }
 
 function wrapResponse(status, statusText, headers, bodyStream, cleanup) {
@@ -397,6 +483,26 @@ export async function proxyFetch(url, init = {}, proxy = undefined) {
   if (proxyUrl.protocol !== 'http:') throw new Error('No proxy available: only http proxies are supported')
   const signal = init.signal
   if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+  const headers = { ...(init.headers ?? {}) }
+  validateHeaderEntries(headers)
+  const lowerNames = new Set(Object.keys(headers).map((name) => name.toLowerCase()))
+  if (!lowerNames.has('host')) headers.Host = target.host
+  if (!lowerNames.has('connection')) headers.Connection = 'close'
+  if (!lowerNames.has('accept-encoding')) headers['Accept-Encoding'] = 'identity'
+  let body = init.body
+  if (body !== undefined && body !== null) {
+    if (typeof body === 'string') body = Buffer.from(body)
+    else if (body instanceof Uint8Array) body = Buffer.from(body)
+    if (!lowerNames.has('content-length')) headers['Content-Length'] = String(body.length)
+  }
+  const method = init.method ?? (body === undefined ? 'GET' : 'POST')
+  if (typeof method !== 'string' || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(method)) {
+    throw new Error(`invalid HTTP method: ${String(method).slice(0, 40)}`)
+  }
+  validateHeaderEntries(headers)
+  const requestText = `${method} ${target.pathname}${target.search} HTTP/1.1\r\n`
+    + Object.entries(headers).map(([name, value]) => `${name}: ${validateHeader(name, value)}`).join('\r\n')
+    + '\r\n\r\n'
   const rawSocket = await openTunnel(proxyUrl, target, signal)
   const tlsSocket = tls.connect({ socket: rawSocket, servername: target.hostname })
   try {
@@ -423,21 +529,6 @@ export async function proxyFetch(url, init = {}, proxy = undefined) {
     try { tlsSocket.destroy() } catch { /* ignore */ }
     try { rawSocket.destroy() } catch { /* ignore */ }
   }
-  const headers = { ...(init.headers ?? {}) }
-  const lowerNames = new Set(Object.keys(headers).map((name) => name.toLowerCase()))
-  if (!lowerNames.has('host')) headers.Host = target.host
-  if (!lowerNames.has('connection')) headers.Connection = 'close'
-  if (!lowerNames.has('accept-encoding')) headers['Accept-Encoding'] = 'identity'
-  let body = init.body
-  if (body !== undefined && body !== null) {
-    if (typeof body === 'string') body = Buffer.from(body)
-    else if (body instanceof Uint8Array) body = Buffer.from(body)
-    if (!lowerNames.has('content-length')) headers['Content-Length'] = String(body.length)
-  }
-  const method = init.method ?? (body === undefined ? 'GET' : 'POST')
-  const requestText = `${method} ${target.pathname}${target.search} HTTP/1.1\r\n`
-    + Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\r\n')
-    + '\r\n\r\n'
   const reader = createSocketReader(tlsSocket)
   const onAbort = () => tlsSocket.destroy(Object.assign(new Error('aborted'), { name: 'AbortError' }))
   signal?.addEventListener('abort', onAbort, { once: true })
@@ -481,9 +572,15 @@ export function subscriptionHeaders(auth, options = {}, config = {}) {
     headers['x-client-request-id'] = String(options.sessionId)
   }
   if (auth.fedramp === true) headers['x-openai-fedramp'] = 'true'
-  if (requiresResponsesLite(options.model) || config.responsesLite === true) {
+  const auxiliary = options.purpose === 'session-title'
+    || options.purpose === 'auto-review'
+    || options.purpose === 'timeline-report'
+  const responsesLite = config.responsesLite === true
+    || (config.responsesLite !== false && requiresResponsesLite(options.model))
+  if (!auxiliary && responsesLite) {
     headers['x-openai-internal-codex-responses-lite'] = 'true'
   }
+  validateHeaderEntries(headers)
   return headers
 }
 
@@ -554,14 +651,11 @@ export async function resolveSubscriptionAuthWithCredentials(credentials, option
   const proxy = options.proxy ?? resolveSubscriptionProxy(env)
   const fetchImpl = options.fetchImpl ?? ((url, init) => proxyFetch(url, init, proxy))
   return withCredentialLock(credentials, async () => {
-    const current = await readActiveCredential(credentials)
-    let credential = current.credential
-    if (!(credential.expires > now + SUBSCRIPTION_EXPIRY_SKEW_MS)) {
-      const refreshed = await refreshAccessToken(credential, { fetchImpl, signal, now, proxy })
-      await persistRefreshedCredential(credentials, current, refreshed)
-      credential = { ...refreshed, email: refreshed.email ?? current.credential.email, accountId: refreshed.accountId ?? current.credential.accountId }
-    }
-    const accountId = current.credential.accountId ?? credential.accountId ?? accountIdFromAccessToken(credential.access)
+    const refresh = (credential) => refreshAccessToken(credential, { fetchImpl, signal, now, proxy })
+    let resolved = await resolveVaultCredential(credentials, { now }, refresh)
+    if (resolved === undefined) resolved = await resolveLegacyCredential(credentials, { now }, refresh)
+    const credential = resolved.credential
+    const accountId = credential.accountId ?? accountIdFromAccessToken(credential.access)
     if (typeof accountId !== 'string' || accountId.length === 0) {
       throw new Error('ChatGPT subscription token does not contain an account id')
     }
@@ -571,7 +665,7 @@ export async function resolveSubscriptionAuthWithCredentials(credentials, option
       email: credential.email ?? emailFromAccessToken(credential.access),
       expires: credential.expires,
       fedramp: isFedrampAccessToken(credential.access),
-      source: current.source,
+      source: resolved.source,
     }
   })
 }

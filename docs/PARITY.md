@@ -55,7 +55,7 @@
   and omits `max_output_tokens` by default. `skillsInstructions: true` and
   `toolsContext: true` and `deferTools: true` are enabled in the bundle default,
   so the initial tool list matches the official golden's seven top-level
-  entries (the DSH registry still holds all 16 tools for session headers). `hostedWebSearch: true` encodes
+  entries (the DSH registry still holds the 16 classic tools, plus 9 RLite/Code Mode tools when `enableExecTool` is enabled, for session headers). `hostedWebSearch: true` encodes
   Codex's hosted `web_search` tool (verified: WorkBuddy executes the search
   and returns the answer); `tool_search` is registered as a function for
   Chat Completions compat (WorkBuddy does not accept the native
@@ -112,8 +112,8 @@
 | `apply_patch` | Model called it through the compat function schema; created `codex-preset-test.txt`; returned `Success. Updated the following files:\nA codex-preset-test.txt` |
 | `request_user_input` | Model called it; SDK client answered the question through `user-question/ask`; answer returned as JSON |
 | `view_image` | Model called it on a PNG; image reached the model and it described the image |
-| Tools exposed | 16 DSH-registered (`apply_patch`, `close_agent`, `create_goal`, `exec_command`, `get_goal`, `list_agent_models`, `request_user_input`, `resume_agent`, `send_input`, `spawn_agent`, `tool_search`, `update_goal`, `view_image`, `wait_agent`, `web_search`, `write_stdin`); with default `deferTools` the Responses request exposes 7 top-level tools and activates deferred ones on `tool_search` |
-| Responses transport | Verified against WorkBuddy `/v1/responses`: request has two `developer` items (base prompt; skills/permissions/deferred-tools context), `user` context, the seven top-level tools in Codex order (16 DSH-registered tools; deferred tools activate after `tool_search`), `tool_choice: auto`, `parallel_tool_calls: true`, `store: false`, `include: [reasoning.encrypted_content]`, `text.verbosity: low`, no `max_output_tokens`; `exec_command`, `apply_patch`, `tool_search`, goals and hosted `web_search` tested |
+| Tools exposed | 16 classic DSH-registered tools (`apply_patch`, `close_agent`, `create_goal`, `exec_command`, `get_goal`, `list_agent_models`, `request_user_input`, `resume_agent`, `send_input`, `spawn_agent`, `tool_search`, `update_goal`, `view_image`, `wait_agent`, `web_search`, `write_stdin`); with `enableExecTool: true` the preset additionally registers the 9 RLite/Code Mode tools (`exec`, `wait`, `sleep`, `request_user_input_async`, `send_message_to_user_async`, `followup_task`, `interrupt_agent`, `list_agents`, `send_message`), and classic requests filter those 9 out. With default `deferTools` the classic Responses request exposes 7 top-level tools and activates deferred ones on `tool_search` |
+| Responses transport | Classic gpt-5.5 verified historically against WorkBuddy `/v1/responses` and offline against the official golden: two `developer` items (base prompt; skills/permissions/deferred-tools context), `user` context, seven top-level tools in Codex order, `tool_choice: auto`, `parallel_tool_calls: true`, `store: false`, `include: [reasoning.encrypted_content]`, `text.verbosity: low`, no `max_output_tokens`. Official Responses Lite models (`gpt-6.x`/`gpt-5.6`, per `assets/model-profiles.json`) use GPT-6 instructions, `additional_tools` built from available RLite tools, multi-agent role/mode blocks, no top-level tools, `parallel_tool_calls: false`, `reasoning: {effort, context: "all_turns"}`, and the RLite header (verified offline against the official gpt-6.3-astra golden and mock E2E) |
 | Multi-agent (WorkBuddy) | `spawn_agent` → child reply `CHILD-OK`; `wait_agent` returns `{completed:"CHILD-OK"}`; follow-up `send_input` produces `SECOND-OK`; `close_agent` completes |
 | Deferred tools (WorkBuddy, historical) | Historical probe (compat mode): initial request exposes 7 top-level tools; `tool_search` query activated `spawn_agent`/`wait_agent` in the next request; current Codex-native default exposes activated tools through `tool_search_output` history |
 | DSH prompt/tool leaks (SDK profile) | None in the inspected requests: system prompt is the Codex prompt; tool whitelist hides DSH Host tools |
@@ -166,37 +166,42 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
 
 ### Offline mock-gateway verification
 
-`npm run test:mock` starts `scripts/mock-responses-gateway.js`, boots an isolated
-SDK-profile DSH home, and drives the Codex preset through `scripts/sdk-drive.js`
-for `exec_command`, reasoning replay, custom `apply_patch`, and native
-`tool_search` (6 captured requests). It asserts request history, encrypted
-reasoning replay, tool results, file creation, and `tool_search_output` deferred
-tool payloads. See `docs/evidence/codex-golden-gpt63-astra-requests.jsonl` for
-the official CLI 0.179.0 `gpt-6.3-astra` Responses Lite baseline captured
-through a custom local provider.
+`npm run test:mock` starts `scripts/mock-responses-gateway.js` and runs two
+isolated SDK-profile DSH E2E flows through `scripts/sdk-drive.js`: the classic
+gpt-5.5 flow (`exec_command`, reasoning replay, custom `apply_patch`, native
+`tool_search`; 6 captured requests) and the gpt-6.3-astra Responses Lite flow
+(RLite envelope, GPT-6 prompt/role/mode, custom `exec`, nested
+`exec_command`/`apply_patch`, top-level aliases, reasoning replay; 7 captured
+requests). Both scripts resolve the plugin from the current checkout, isolate
+`CODEX_HOME`, and assert full request history. See
+`docs/evidence/codex-golden-gpt63-astra-requests.jsonl` for the official CLI
+0.179.0 `gpt-6.3-astra` Responses Lite baseline captured through a custom local
+provider.
 
 ## Known differences and unimplemented items
 
-- **Responses Lite / Code Mode envelope (gpt-6.x profiles)**: models whose
-  official profile sets `use_responses_lite` now receive GPT-6 instructions
-  (per-model templates from `models.json`), pinned `additional_tools`
-  namespaces, multi-agent role/mode developer blocks, no top-level tools,
-  `parallel_tool_calls: false`, `reasoning.context: "all_turns"`, and the
-  `x-openai-internal-codex-responses-lite` header. The preset registers an
-  `exec` Code Mode tool that evaluates JavaScript in a Node `vm` context with
-  nested `exec_command`/`write_stdin`/`apply_patch`/`view_image`/`clock__curr_time`
-  and returns Codex's `Script completed / Wall time / Output` text. Verified
-  offline against `codex-mock-e2e-rlite.js`. Top-level RLite tools have DSH
-  aliases using the pinned official schemas (`wait`, `sleep`,
-  `request_user_input_async`, `send_message_to_user_async`, `followup_task`,
-  `interrupt_agent`, `list_agents`, `send_message`), with `spawn_agent`
-  accepting `task_name`/`fork_turns`, timeout-only `wait_agent`, and
-  `functions`/`clock`/`collaboration` namespace replay; classic gpt-5.5 requests
-  filter these aliases out. Known residuals: MCP nested tools remain
-  unsupported; `gpt-5.6-luna` reuses v2 multi-agent assets; async user-question
-  and user-message aliases are functional placeholders rather than the full
-  asynchronous UI flow; the runtime is Node `vm`, not a hostile-code V8
-  isolate.
+- **Responses Lite / Code Mode envelope (official RLite profiles)**: all 14
+  official `use_responses_lite` models from `models.json` (`gpt-6.x` family plus
+  `gpt-5.6-*`, `gpt-daybreak-*`, `codex-auto-review`) are present in
+  `assets/model-profiles.json`; per-model instruction templates and v2
+  role/subagent bases are extracted from the pinned upstream commit with
+  `assets/gpt-6/provenance.json` recording every hash. The RLite request uses
+  GPT-6 instructions, `additional_tools` filtered by the actually available
+  RLite tools, multi-agent role/mode developer blocks only for v2 non-review
+  non-compaction requests (ultra effort selects the proactive mode), no
+  top-level tools, `parallel_tool_calls: false`,
+  `reasoning: {effort, context: "all_turns"}`, and the
+  `x-openai-internal-codex-responses-lite` header. `functions`/`clock`/
+  `collaboration`/goals/message_user namespaces replay in history. Verified
+  offline against the official gpt-6.3-astra golden and the RLite mock E2E.
+  Known residuals: MCP nested tools inside Code Mode are unsupported; the
+  Code Mode runtime is isolated from host objects, runs in a child process with
+  a `DONT_CONTEXTIFY` + `codeGeneration:false` VM, and is killable on
+  timeout/abort, but is not a separate OS/V8 sandbox; `request_user_input_async`
+  and `send_message_to_user_async` are limited to DSH's available question/user
+  message paths rather than Codex's full asynchronous UI flow; and top-level
+  async/collaboration return shapes follow the closest DSH contracts where
+  noted in `docs/NOTES.md`.
 
 
 1. **Transport is now Codex-shaped Responses, but not byte-identical.**
@@ -209,8 +214,6 @@ through a custom local provider.
    `text.verbosity: "low"`, `prompt_cache_key`, and `client_metadata`.
    Remaining differences (compatibility opt-outs exist for non-Codex backends;
    defaults now use Codex-native shapes):
-   - reasoning replay items are not round-tripped; Codex's encrypted
-     reasoning content from earlier turns is not preserved by DSH history;
    - `view_image` tool results and user image blocks are sent as Codex's
      `input_image` content items with the stored attachment bytes as a
      `data:image/...;base64,...` URL and `detail: "original"` (verified with
@@ -505,7 +508,8 @@ through a custom local provider.
    still differs from Codex's. The compaction request now shares the route's
    selected reasoning effort (Codex's `RequestEffortUsage::Compaction` uses
    the same pinned effort as sampling; the replica pins the route default to
-   `medium` so DSH's materialized default no longer becomes `max`). After a
+   `config.reasoningEffort || profileFor(model).defaultReasoningLevel || medium`
+   so DSH's materialized default no longer becomes `max`). After a
    compaction checkpoint the Codex context plugin re-injects the canonical
    initial context before the next model call after the checkpoint (no new user
    message is required), matching Codex's
@@ -653,7 +657,7 @@ through a custom local provider.
    approval seam.
 7. **Golden reference**: the captures live in `docs/evidence/`
    (`docs/evidence/README.md` records source class, request counts and sha256
-   for all 15 files). `scripts/diff-requests.py` defaults to the repo-local
+   for all 16 files). `scripts/diff-requests.py` defaults to the repo-local
    baseline and DSH capture, aligns tools by `(type, name||type)`, recognizes
    developer blocks by prefix, and supports `--json`/`--strict`. The stored
    repo-local capture predates the Codex-native defaults, so its strict diff
@@ -678,9 +682,9 @@ through a custom local provider.
    catalog still lists the `codex-replica` group with all three models.
 9. **Context updates** use Codex's replacement/removal notice and environment
    diff format, driven by a per-session snapshot of AGENTS.md + environment
-   context, and occur before the next user turn after a change. The refresh
-   relies on in-process state, so a resumed session in a new process does not
-   emit a diff notice until the next change.
+   context, and occur before the next user turn after a change. The snapshot is
+   rebuilt from durable `codex-context` transcript messages on resume, so a
+   resumed session in a new process still emits the next diff notice.
 10. **The `codex-replica` route is the only path with DSH-runtime-context
     filtering and Codex tool ordering.** A session using the stock provider
     route still gets the Codex prompt/context/tools, but DSH Host-injected
@@ -689,16 +693,18 @@ through a custom local provider.
 
 ## How to use in the Web profile
 
-1. Restart DSH Web once so the profile reloads
-   `@local/dsh-codex-replica` (its patch now declares the Codex route and the
-   `update_plan`-off preset).
+1. After a plugin/bundle update, reload the profile row or restart DSH Web so
+   the new bundle code is loaded.
 2. Create a new session and select the **Codex Replica** preset.
-3. Select provider **Codex Replica (WorkBuddy)** with model
-   `deepseek-v4.1-flash` (the route forwards to `wbcn`), or use the stock
-   WorkBuddy provider directly.
-4. WorkBuddy routes require `WBCN_API_KEY`; the normal Web profile reads it
-   from the credentials service. The `codesdk` test profile passes
-   `WBCN_API_KEY` in the environment.
+3. Open **Settings → Codex Replica** to manage provider bindings (source
+   provider, bridge route id, auth mode, base URL/API-key reference, Codex
+   shaping toggles); saving goes through DSH's config editor and reloads the
+   bridge plugin.
+4. Choose a model route in the model picker: WorkBuddy `wbcn` bindings (API-key
+   env `WBCN_API_KEY`), the stock WorkBuddy provider, or a ChatGPT subscription
+   binding (`codex-replica-subscription`) after signing in under **Settings →
+   Codex subscription**. Official `gpt-6.x`/`gpt-5.6` models automatically use
+   the Responses Lite envelope; `gpt-5.5` uses the classic shape.
 
 ## Files
 
@@ -706,14 +712,25 @@ through a custom local provider.
 - `src/context.js` — Codex prompt/context injection
 - `src/modes.js` — Codex collaboration modes and `/codex-*` commands
 - `src/hooks.js` — Codex `hooks.json` command-hook bridge
-- `src/tools.js` — Codex tool definitions
+- `src/tools.js` — Codex tool definitions, Code Mode `exec`, RLite aliases
+- `src/code-mode-child.js` — isolated child-process runtime for Code Mode JS
 - `src/exec-sessions.js` — exec_command / write_stdin session manager
 - `src/apply-patch.js` — Codex-style patch application
-- `src/provider.js`, `src/provider-entry.js` — `codex-replica` route
-- `scripts/sync-codex-assets.py` — pinned asset extraction + patch generation
+- `src/goal-state.js` — goal token/budget state
 - `src/policy.js` — DSH sandbox/approval policy resolution and path enforcement
-- `src/env.js` — scrubbed child-process environment
-- `scripts/sdk-drive.js` — dependency-free SDK JSON-RPC client (default provider
-  `codex-replica`, cwd from `CODEX_SDK_CWD` or process cwd)
-- `scripts/parity-check.py` — session request parity summary (`--strict`)
-- `tests/*.test.js` — unit tests (`npm test`, 221 passing)
+- `src/model-profiles.js`, `assets/model-profiles.json` — official Codex model
+  profiles; `assets/gpt-6/provenance.json` records extracted prompt assets
+- `src/responses-transport.js` — classical + RLite Responses transport
+- `src/provider.js`, `src/provider-entry.js` — provider routes and bridge rows
+- `src/subscription-auth.js` — WSL043 vault/OAuth/proxy bridge
+- `src/bridge-config.js`, `src/bridge-settings.js`, `client.js` — binding table
+  and **Settings → Codex Replica** UI/API
+- `scripts/sync-codex-assets.py`, `scripts/extract-gpt6-assets.py` — pinned
+  gpt-5.5 and GPT-6 asset extraction
+- `scripts/mock-responses-gateway.js`, `scripts/codex-mock-e2e*.js`,
+  `scripts/sdk-drive.js` — deterministic mock gateway and isolated DSH E2E
+  harnesses
+- `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
+  `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
+  and live monitoring
+- `tests/*.test.js` — unit tests (`npm test`, 288 passing)

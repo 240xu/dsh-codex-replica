@@ -9,7 +9,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, statSync 
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { permissionTextFor, resolvePolicy } from './policy.js'
-import { buildSkillsInstructions, resolveWorkspaceCwd } from './responses-transport.js'
+import { buildSkillsInstructions, isAuxiliaryRequestPurpose, resolveWorkspaceCwd } from './responses-transport.js'
 
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
@@ -26,6 +26,14 @@ export const CODEX_TOOL_ORDER = Object.freeze([
   'close_agent',
   'resume_agent',
   'update_plan',
+])
+
+// Tools that only exist in the GPT-6 Responses Lite surface. Classic
+// chat-completions/forward requests must not advertise them upstream. Keep in
+// sync with RLITE_ONLY_TOOLS in responses-transport.js.
+const RLITE_ONLY_TOOLS = new Set([
+  'exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'sleep',
+  'followup_task', 'interrupt_agent', 'list_agents', 'send_message',
 ])
 
 // Sources whose messages are part of the Codex-visible transcript. DSH host
@@ -89,7 +97,9 @@ function recordCapture(captureFile, options, upstream) {
       try { chmodSync(directory, 0o700) } catch { /* best effort */ }
     }
     try {
-      if (statSync(captureFile).size >= 64 * 1024 * 1024) renameSync(captureFile, `${captureFile}.1`)
+      const stats = statSync(captureFile)
+      try { chmodSync(captureFile, 0o600) } catch { /* best effort */ }
+      if (stats.size >= 64 * 1024 * 1024) renameSync(captureFile, `${captureFile}.1`)
     } catch {
       // First write: no existing capture to rotate.
     }
@@ -195,41 +205,48 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
     },
 
     async *stream(options) {
+      const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
       const upstreamOptions = {
         ...options,
         provider: upstream,
       }
       if (options.messages !== undefined) {
-        let messages = filterCodexMessages(options.messages)
-        if (options.sessionId !== undefined && Array.isArray(messages)) {
-          try {
-            const session = ctx.get?.('sessions')?.get?.(options.sessionId)
-            const cwd = resolveWorkspaceCwd(ctx, session, undefined)
-            const policy = resolvePolicy(ctx, session, cwd)
-            const blocks = []
-            const skills = typeof config.skillsInstructions === 'string'
-              ? config.skillsInstructions
-              : config.skillsInstructions === true
-                ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'))
-                : ''
-            if (skills.trim().length > 0) blocks.push(skills)
-            blocks.push(`<permissions instructions>\n${permissionTextFor(policy)}\n</permissions instructions>`)
-            if (config.toolsContext === true) {
-              blocks.push('<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>')
+        let messages = options.messages
+        if (!auxiliary) {
+          messages = filterCodexMessages(options.messages)
+          if (options.sessionId !== undefined && Array.isArray(messages)) {
+            try {
+              const session = ctx.get?.('sessions')?.get?.(options.sessionId)
+              const cwd = resolveWorkspaceCwd(ctx, session, undefined)
+              const policy = resolvePolicy(ctx, session, cwd)
+              const blocks = []
+              const skills = typeof config.skillsInstructions === 'string'
+                ? config.skillsInstructions
+                : config.skillsInstructions === true
+                  ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'))
+                  : ''
+              if (skills.trim().length > 0) blocks.push(skills)
+              blocks.push(`<permissions instructions>\n${permissionTextFor(policy)}\n</permissions instructions>`)
+              if (config.toolsContext === true) {
+                blocks.push('<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>')
+              }
+              messages = [{
+                role: 'developer',
+                source: { kind: 'codex-context' },
+                content: [{ type: 'text', text: blocks.join('\n\n') }],
+              }, ...messages]
+            } catch {
+              // Legacy forwarding is best-effort; keep messages unchanged on failure.
             }
-            messages = [{
-              role: 'developer',
-              source: { kind: 'codex-context' },
-              content: [{ type: 'text', text: blocks.join('\n\n') }],
-            }, ...messages]
-          } catch {
-            // Legacy forwarding is best-effort; keep messages unchanged on failure.
           }
         }
         upstreamOptions.messages = messages
       }
       if (options.tools !== undefined) {
-        upstreamOptions.tools = reorderTools(options.tools)
+        const reordered = reorderTools(options.tools)
+        upstreamOptions.tools = Array.isArray(reordered)
+          ? reordered.filter((tool) => !RLITE_ONLY_TOOLS.has(tool?.name))
+          : reordered
       }
       recordCapture(config.captureFile, upstreamOptions, upstream)
       yield* ctx.llm.stream(upstreamOptions)

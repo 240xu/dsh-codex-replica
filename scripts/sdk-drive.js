@@ -2,10 +2,23 @@
 // Minimal newline-delimited JSON-RPC client for driving the SDK preset test
 // profile (`codesdk`). It exists so the Codex replica preset can be exercised
 // through a real DSH Agent while keeping the harness dependency-free.
+//
+// Reliability behavior: the dsh child is spawned detached in its own process
+// group on POSIX, child exit immediately rejects all pending requests, stdin
+// errors are handled instead of crashing, and shutdown escalates from graceful
+// shutdown -> stdin close -> SIGTERM -> SIGKILL with bounded waits. The
+// overall timer uses CODEX_SDK_TIMEOUT_MS (default 180000) and SIGKILLs the
+// process group before exiting 124, so a stuck child cannot hang the driver.
 
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
+
+function positiveNumber(raw, fallback) {
+  if (raw === undefined || raw === '') return fallback
+  const value = Number(raw)
+  return Number.isFinite(value) && value > 0 ? value : fallback
+}
 
 const profile = process.env.CODEX_SDK_PROFILE || 'codesdk'
 const cwd = process.env.CODEX_SDK_CWD || process.cwd()
@@ -13,33 +26,154 @@ const provider = process.env.CODEX_SDK_PROVIDER || 'codex-replica'
 const model = process.env.CODEX_SDK_MODEL || 'deepseek-v4.1-flash'
 const reasoningEffort = process.env.CODEX_SDK_EFFORT || 'medium'
 const task = process.argv.slice(2).join(' ') || 'Reply with exactly OK.'
+const overallTimeoutMs = positiveNumber(process.env.CODEX_SDK_TIMEOUT_MS, 180000)
+const shutdownTimeoutMs = positiveNumber(process.env.CODEX_SDK_SHUTDOWN_TIMEOUT_MS, 1500)
+const exitGraceMs = positiveNumber(process.env.CODEX_SDK_EXIT_GRACE_MS, 500)
+const termGraceMs = positiveNumber(process.env.CODEX_SDK_TERM_GRACE_MS, 500)
+const killGraceMs = positiveNumber(process.env.CODEX_SDK_KILL_GRACE_MS, 500)
+const isWindows = process.platform === 'win32'
 
 const child = spawn('dsh', ['--profile', profile], {
   cwd,
   env: process.env,
   stdio: ['pipe', 'pipe', 'pipe'],
+  detached: !isWindows,
 })
 
 const rl = createInterface({ input: child.stdout })
 const pending = new Map()
 let nextId = 1
-let activeSessionId = `codex-${randomUUID()}`
-let promptSent = false
+const activeSessionId = `codex-${randomUUID()}`
 const events = []
+let exited = false
+let exitInfo
+let spawnError
+let stdinError
+let exitResolve
+const exitPromise = new Promise((resolve) => { exitResolve = resolve })
+
+function rejectAllPending(error) {
+  for (const [id, waiter] of [...pending.entries()]) {
+    pending.delete(id)
+    waiter.reject(error)
+  }
+}
+
+function exitDescription() {
+  if (spawnError !== undefined) return spawnError.message
+  if (exitInfo === undefined) return 'process exited'
+  if (exitInfo.error !== undefined) return exitInfo.error.message
+  const code = exitInfo.code === null || exitInfo.code === undefined ? 'null' : String(exitInfo.code)
+  const signal = exitInfo.signal === null || exitInfo.signal === undefined ? 'none' : String(exitInfo.signal)
+  return `code=${code}, signal=${signal}`
+}
+
+child.once('error', (error) => {
+  spawnError = error
+  if (!exited) {
+    exited = true
+    exitInfo = { error }
+    rejectAllPending(new Error(`dsh failed to start: ${error.message}`))
+    exitResolve(exitInfo)
+  }
+})
+
+child.once('exit', (code, signal) => {
+  exited = true
+  exitInfo = { code, signal }
+  rejectAllPending(new Error(`dsh exited before completing request (code=${code}, signal=${signal})`))
+  exitResolve(exitInfo)
+})
+
+child.stdin.on('error', (error) => {
+  stdinError = error
+  rejectAllPending(new Error(`sdk-drive stdin error: ${error?.message ?? String(error)}`))
+})
+
+function killChild(signal) {
+  if (exited || !child.pid) return false
+  if (!isWindows) {
+    try {
+      process.kill(-child.pid, signal)
+      return true
+    } catch (error) {
+      if (error?.code !== 'ESRCH') {
+        // Fall back to killing the child itself below.
+      }
+    }
+  }
+  try {
+    child.kill(signal)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function destroyStdio() {
+  for (const stream of [child.stdin, child.stdout, child.stderr]) {
+    try { stream?.destroy() } catch { /* ignore */ }
+  }
+}
 
 function send(message) {
+  if (exited || spawnError !== undefined) {
+    throw new Error(`dsh is not running${spawnError === undefined ? '' : `: ${spawnError.message}`}`)
+  }
+  if (child.stdin.destroyed || child.stdin.writableEnded) throw new Error('dsh stdin is closed')
   child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
 }
 
-function request(method, params) {
+function request(method, params, timeoutMs) {
+  if (exited || spawnError !== undefined) {
+    return Promise.reject(new Error(`dsh is not running${spawnError === undefined ? '' : `: ${spawnError.message}`}`))
+  }
   const id = nextId++
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject })
-    send({ id, method, params })
+    let timer
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+    }
+    const waiter = {
+      resolve(value) {
+        cleanup()
+        resolve(value)
+      },
+      reject(error) {
+        cleanup()
+        reject(error)
+      },
+    }
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        if (!pending.has(id)) return
+        pending.delete(id)
+        reject(new Error(`${method} timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+      timer.unref?.()
+    }
+    pending.set(id, waiter)
+    try {
+      send({ id, method, params })
+    } catch (error) {
+      pending.delete(id)
+      waiter.reject(error)
+    }
   })
 }
 
-rl.on('line', async (line) => {
+function reply(message) {
+  try {
+    send(message)
+  } catch {
+    // The child may have exited while it was still asking a question.
+  }
+}
+
+rl.on('line', (line) => {
   let frame
   try {
     frame = JSON.parse(line)
@@ -54,11 +188,11 @@ rl.on('line', async (line) => {
         id: question.id,
         selected: question.options?.[0] ? [question.options[0].label] : [],
       }))
-      send({ id: frame.id, result: { answers } })
+      reply({ id: frame.id, result: { answers } })
     } else if (frame.method === 'approval/request') {
-      send({ id: frame.id, result: { outcome: 'allowed-once' } })
+      reply({ id: frame.id, result: { outcome: 'allowed-once' } })
     } else {
-      send({ id: frame.id, error: { code: -32601, message: `unsupported ${frame.method}` } })
+      reply({ id: frame.id, error: { code: -32601, message: `unsupported ${frame.method}` } })
     }
     return
   }
@@ -103,20 +237,36 @@ child.stderr.on('data', (chunk) => {
   process.stderr.write(chunk)
 })
 
+function waitForExit(timeoutMs) {
+  if (exited) return Promise.resolve(true)
+  let timer
+  return Promise.race([
+    exitPromise.then(() => true),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs)
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+}
+
 async function finish() {
   try {
-    await request('shutdown', undefined)
+    await request('shutdown', undefined, shutdownTimeoutMs)
   } catch {
-    // shutdown can close stdio before a response is read.
+    // shutdown can close stdio before a response is read, or time out.
   }
-  child.stdin.end()
-  setTimeout(() => {
-    try {
-      child.kill('SIGTERM')
-    } catch {
-      // ignore
-    }
-  }, 1000).unref()
+  try {
+    if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end()
+  } catch {
+    // ignore
+  }
+  if (await waitForExit(exitGraceMs)) return
+  killChild('SIGTERM')
+  if (await waitForExit(termGraceMs)) return
+  killChild('SIGKILL')
+  if (await waitForExit(killGraceMs)) return
+  throw new Error(`dsh did not exit after SIGKILL (pid=${child.pid})`)
 }
 
 async function main() {
@@ -134,7 +284,6 @@ async function main() {
     sessionId: activeSessionId,
     contentBlocks: [{ type: 'text', text: task }],
   })
-  promptSent = true
   if (result?.kind === 'command') {
     process.stdout.write(`[session] ${activeSessionId} command=${result.execution?.result?.kind}:${result.execution?.result?.text ?? ''}\n`)
   } else {
@@ -160,27 +309,30 @@ async function main() {
   await finish()
 }
 
-const timeout = setTimeout(() => {
-  console.error('sdk-drive timed out')
-  try {
-    child.kill('SIGKILL')
-  } catch {
-    // ignore
-  }
+const overallTimeout = setTimeout(() => {
+  console.error(`sdk-drive timed out after ${overallTimeoutMs}ms`)
+  killChild('SIGKILL')
+  destroyStdio()
   process.exit(124)
-}, Number(process.env.CODEX_SDK_TIMEOUT_MS || 180000))
+}, overallTimeoutMs)
+
+function onSignal(signal) {
+  killChild('SIGKILL')
+  destroyStdio()
+  process.exit(signal === 'SIGINT' ? 130 : 143)
+}
+process.once('SIGINT', () => onSignal('SIGINT'))
+process.once('SIGTERM', () => onSignal('SIGTERM'))
 
 main()
   .then(() => {
-    clearTimeout(timeout)
+    clearTimeout(overallTimeout)
   })
   .catch((error) => {
-    clearTimeout(timeout)
-    console.error(`sdk-drive failed: ${error?.message ?? error}`)
-    try {
-      child.kill('SIGKILL')
-    } catch {
-      // ignore
-    }
+    clearTimeout(overallTimeout)
+    const detail = stdinError === undefined ? '' : ` (stdin: ${stdinError.message})`
+    console.error(`sdk-drive failed: ${error?.message ?? error}${detail}${exitInfo === undefined ? '' : ` [${exitDescription()}]`}`)
+    killChild('SIGKILL')
+    destroyStdio()
     process.exit(1)
   })

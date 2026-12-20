@@ -275,3 +275,122 @@ test('exec output retention trims on UTF-8 boundaries for multibyte output', asy
     manager.dispose()
   }
 })
+
+function makeFakeSignal() {
+  return {
+    aborted: false,
+    listeners: new Set(),
+    added: 0,
+    removed: 0,
+    addEventListener(type, listener) {
+      if (type !== 'abort') return
+      this.added += 1
+      this.listeners.add(listener)
+    },
+    removeEventListener(type, listener) {
+      if (type !== 'abort') return
+      if (this.listeners.delete(listener)) this.removed += 1
+    },
+    abort() {
+      if (this.aborted) return
+      this.aborted = true
+      for (const listener of [...this.listeners]) listener({ type: 'abort' })
+    },
+  }
+}
+
+test('exec_command removes abort listeners after close, error and abort', async () => {
+  const manager = new ExecSessionManager()
+  try {
+    const completedSignal = makeFakeSignal()
+    const completed = await manager.execCommand({ cmd: 'printf hi' }, '/tmp', completedSignal)
+    assert.match(completed, /Process exited with code 0/)
+    assert.equal(completedSignal.listeners.size, 0)
+    assert.ok(completedSignal.added > 0)
+    assert.equal(completedSignal.added, completedSignal.removed)
+
+    const erroredSignal = makeFakeSignal()
+    const failed = await manager.execCommand(
+      { cmd: 'printf hi', shell: '/nonexistent-shell-xyz', login: false },
+      '/tmp',
+      erroredSignal,
+    )
+    assert.match(failed, /^exec_command failed: /)
+    assert.equal(erroredSignal.listeners.size, 0)
+    assert.equal(erroredSignal.added, erroredSignal.removed)
+
+    const yieldedSignal = makeFakeSignal()
+    const started = await manager.execCommand(
+      { cmd: 'sleep 0.35', login: false, yield_time_ms: 250 },
+      '/tmp',
+      yieldedSignal,
+    )
+    assert.match(started, /Process running with session ID/)
+    assert.equal(yieldedSignal.listeners.size, 1)
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(yieldedSignal.listeners.size, 0)
+    assert.equal(yieldedSignal.added, yieldedSignal.removed)
+
+    const abortedSignal = makeFakeSignal()
+    const pending = manager.execCommand({ cmd: 'sleep 5', yield_time_ms: 1000 }, '/tmp', abortedSignal)
+    setTimeout(() => abortedSignal.abort(), 50)
+    const aborted = await pending
+    assert.match(aborted, /^Wall time: \d+\.\d seconds\naborted by user$/)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(abortedSignal.listeners.size, 0)
+    assert.equal(abortedSignal.added, abortedSignal.removed)
+  } finally {
+    manager.dispose()
+  }
+})
+
+test('exec sessions enforce per-session quotas without evicting another session', async () => {
+  const manager = new ExecSessionManager()
+  try {
+    for (let index = 0; index < 16; index++) {
+      manager.sessions.set(3000 + index, {
+        id: 3000 + index,
+        sessionId: 'sess-a',
+        exited: false,
+        inUse: false,
+      })
+    }
+    const refused = await manager.execCommand({ cmd: 'printf hi' }, '/tmp', undefined, 'sess-a')
+    assert.match(refused, /^exec_command failed: too many active sessions for this session \(16\)/)
+    const other = await manager.execCommand({ cmd: 'printf ok' }, '/tmp', undefined, 'sess-b')
+    assert.match(other, /Output:\nok/)
+    assert.equal(manager.sessions.size, 16)
+
+    // A full quota can reclaim the owner's own exited session, but never
+    // another session's uncollected output.
+    manager.sessions.clear()
+    for (let index = 0; index < 15; index++) {
+      manager.sessions.set(4000 + index, {
+        id: 4000 + index,
+        sessionId: 'sess-a',
+        exited: false,
+        inUse: false,
+      })
+    }
+    manager.sessions.set(4100, { id: 4100, sessionId: 'sess-a', exited: true, inUse: false })
+    const reclaimed = await manager.execCommand({ cmd: 'printf reclaimed' }, '/tmp', undefined, 'sess-a')
+    assert.match(reclaimed, /Output:\nreclaimed/)
+    assert.equal(manager.sessions.has(4100), false)
+
+    manager.sessions.clear()
+    for (let index = 0; index < 63; index++) {
+      manager.sessions.set(5000 + index, {
+        id: 5000 + index,
+        sessionId: 'sess-a',
+        exited: false,
+        inUse: false,
+      })
+    }
+    manager.sessions.set(6000, { id: 6000, sessionId: 'sess-victim', exited: true, inUse: false })
+    const blocked = await manager.execCommand({ cmd: 'printf hi' }, '/tmp', undefined, 'sess-b')
+    assert.match(blocked, /^exec_command failed: too many active sessions \(64\)/)
+    assert.equal(manager.sessions.has(6000), true)
+  } finally {
+    manager.dispose()
+  }
+})

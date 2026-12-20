@@ -55,6 +55,18 @@ CODEX_DEFERRED_NAMES = [
     "close_agent", "create_goal", "get_goal", "request_user_input",
     "resume_agent", "send_input", "spawn_agent", "update_goal", "wait_agent",
 ]
+RLITE_ONLY_NAMES = [
+    "exec", "wait", "sleep", "request_user_input_async",
+    "send_message_to_user_async", "followup_task", "interrupt_agent",
+    "list_agents", "send_message",
+]
+MODEL_PROFILES_PATH = ROOT / "assets" / "model-profiles.json"
+GPT6_ASSETS_DIR = ROOT / "assets" / "gpt-6"
+try:
+    _profile_doc = json.loads(MODEL_PROFILES_PATH.read_text(encoding="utf-8"))
+    MODEL_PROFILES = _profile_doc.get("models") if isinstance(_profile_doc.get("models"), dict) else {}
+except (OSError, json.JSONDecodeError):
+    MODEL_PROFILES = {}
 CUSTOM_TRANSPORT_PROVIDERS = {"codex-replica", "codex-replica-subscription"}
 ALLOWED_USER_SOURCES = {
     None, "user", "codex-context", "codex-mode", "codex-review", "codex-hook",
@@ -278,13 +290,27 @@ def analyze_session(path: pathlib.Path) -> dict:
                 subagent_events += 1
 
     pinned = PINNED_INSTRUCTIONS_PATH.read_text(encoding="utf-8") if PINNED_INSTRUCTIONS_PATH.exists() else ""
-    system_matches = bool(pinned) and system_text.rstrip("\n") == pinned.rstrip("\n")
-    system_contains = bool(pinned) and system_text.rstrip("\n").startswith(pinned.rstrip("\n"))
+    model_profile = MODEL_PROFILES.get(model) if isinstance(model, str) else None
+    is_rlite_model = bool(model_profile and model_profile.get("useResponsesLite"))
+    model_instructions_path = GPT6_ASSETS_DIR / str(model) / "instructions.md" if is_rlite_model and isinstance(model, str) else None
+    model_instructions = ""
+    if model_instructions_path is not None and model_instructions_path.exists():
+        try:
+            model_instructions = model_instructions_path.read_text(encoding="utf-8")
+        except OSError:
+            model_instructions = ""
+    expected_instructions = model_instructions or pinned
+    system_matches_pinned = bool(pinned) and system_text.rstrip("\n") == pinned.rstrip("\n")
+    system_matches_model = bool(expected_instructions) and system_text.rstrip("\n") == expected_instructions.rstrip("\n")
+    system_matches = system_matches_model or (is_rlite_model and system_matches_pinned)
+    system_contains = bool(expected_instructions) and system_text.rstrip("\n").startswith(expected_instructions.rstrip("\n"))
     padded_system = system_text.rstrip("\n")
     system_has_developer_markers = any(marker in padded_system for marker in ("<skills_instructions>", "<permissions instructions>", "<tools>"))
     has_developer_context = developer_blocks > 0 or developer_context_seen or system_has_developer_markers
 
     expected_catalog = set(CODEX_CATALOG_NAMES)
+    if is_rlite_model:
+        expected_catalog |= set(RLITE_ONLY_NAMES)
     actual_names = [str(tool.get("name") or tool.get("type") or "") for tool in latest_tools]
     actual_name_set = set(actual_names)
     actual_types = [str(tool.get("type") or "") for tool in latest_tools]
@@ -318,16 +344,21 @@ def analyze_session(path: pathlib.Path) -> dict:
             f"provider is {provider!r}, not a codex-replica transport route; the custom Codex Responses transport is bypassed")
     if model is None:
         add("model", "warn", "no model recorded in session")
-    elif model != PINNED_MODEL:
+    elif model == PINNED_MODEL:
+        pass
+    elif model_profile is not None:
+        add("model-profile", "info" if is_rlite_model else "warn",
+            f"model is {model!r}, an official Codex profile ({'Responses Lite' if is_rlite_model else 'classic'})")
+    else:
         add("model-profile", "warn",
-            f"model is {model!r}, while the replica targets the pinned gpt-5.5 profile")
+            f"model is {model!r}, not present in assets/model-profiles.json (unknown profile)")
     if not system_text:
         add("system-prompt", "fail", "system/message is missing")
     elif not system_matches:
-        add("system-prompt", "fail", "system prompt does not match the pinned Codex gpt-5.5 instructions",
-            {"actualChars": len(system_text), "expectedChars": len(pinned),
-             "actualSha256": text_hash(system_text), "expectedSha256": text_hash(pinned),
-             "containsPinnedPrompt": system_contains})
+        add("system-prompt", "fail", "system prompt does not match the pinned Codex instructions",
+            {"actualChars": len(system_text), "expectedChars": len(expected_instructions),
+             "actualSha256": text_hash(system_text), "expectedSha256": text_hash(expected_instructions),
+             "containsPinnedPrompt": system_contains, "model": model, "responsesLite": is_rlite_model})
     if not context_present:
         add("context-environment", "fail", "codex-context environment_context message is missing")
     disallowed = sorted({str(source) for source in user_sources if source not in ALLOWED_USER_SOURCES})
@@ -403,6 +434,7 @@ def analyze_session(path: pathlib.Path) -> dict:
             "chars": len(system_text),
             "sha256": text_hash(system_text) if system_text else None,
             "matchesPinnedPrompt": system_matches,
+            "matchesModelInstructions": system_matches_model,
             "containsPinnedPrompt": system_contains,
             "updates": system_updates,
         },

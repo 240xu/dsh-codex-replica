@@ -18,6 +18,13 @@ const baseOptions = {
     { name: 'write_stdin', description: 'write', parameters: { type: 'object', properties: {} } },
     { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
     { name: 'apply_patch', description: 'patch', parameters: { type: 'object', properties: { input: { type: 'string' } } } },
+    // Full Codex preset also exposes the Responses Lite top-level aliases and
+    // the classic deferred namespaces; additional_tools is filtered against
+    // the available tool names.
+    ...['exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'list_agent_models',
+      'sleep', 'followup_task', 'interrupt_agent', 'list_agents', 'send_message', 'spawn_agent', 'wait_agent',
+      'get_goal', 'create_goal', 'update_goal', 'request_user_input']
+      .map((name) => ({ name, description: name, parameters: { type: 'object', properties: {} } })),
   ],
   sessionId: 'session-sub-test',
 }
@@ -88,6 +95,44 @@ test('streamResponses subscription mode reports proxy failure before dispatch', 
   })) chunks.push(chunk)
   assert.match(chunks.at(-1).reason.failure.message, /No proxy available/)
   assert.equal(chunks.at(-1).reason.kind, 'error')
+})
+
+test('streamResponses subscription auxiliary session-title requests skip RLite headers and Codex prompt shaping', async () => {
+  const calls = []
+  const chunks = []
+  for await (const chunk of streamResponses({ get() { return undefined } }, {
+    model: 'gpt-6.3-astra',
+    sessionId: 'session-title-sub',
+    purpose: 'session-title',
+    system: 'Create a concise title for an AI coding-assistant session.',
+    messages: [
+      { role: 'user', source: { kind: 'dsh-session-title-llm' }, content: [{ type: 'text', text: 'Human asked about mock gateways' }] },
+    ],
+  }, {
+    auth: 'subscription',
+    provider: 'codex-replica-subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+    __subscriptionAuth: { access: 'sub-token', accountId: 'acct-sub', fedramp: false },
+    __proxy: new URL('http://127.0.0.1:27891'),
+    __fetch: async (url, init) => {
+      calls.push({ url, init })
+      return sseResponse([
+        { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+        { type: 'response.output_text.delta', output_index: 0, delta: 'Title' },
+        { type: 'response.output_item.done', output_index: 0, item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Title' }], status: 'completed' } },
+        { type: 'response.done', response: { status: 'completed', output: [] } },
+      ])
+    },
+  })) chunks.push(chunk)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].init.headers['x-openai-internal-codex-responses-lite'], undefined)
+  const body = JSON.parse(calls[0].init.body)
+  assert.deepEqual(body.input.map((item) => item.role), ['developer', 'user'])
+  assert.match(body.input[0].content[0].text, /^Create a concise title/)
+  assert.equal(body.input[1].content[0].text, 'Human asked about mock gateways')
+  assert.equal(JSON.stringify(body).includes('permissions instructions'), false)
+  assert.equal(JSON.stringify(body).includes('You are Codex'), false)
+  assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'))
 })
 
 test('createCodexResponsesAdapter subscription route mirrors subscription models under its own provider id', async () => {

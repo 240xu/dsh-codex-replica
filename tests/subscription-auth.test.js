@@ -3,10 +3,13 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import {
   SUBSCRIPTION_LEGACY_REFS,
   SUBSCRIPTION_VAULT_KEY,
   assertOAuthCredential,
+  decodedBodyStream,
+  proxyFetch,
   resolveSubscriptionAuthWithCredentials,
   resolveSubscriptionProxy,
   subscriptionEndpoint,
@@ -69,6 +72,39 @@ function vaultFor(credential) {
       legacyAccountId: 'account-1',
       accounts: [{ id: 'account-1', label: 'Account 1', credential }],
     },
+  }
+}
+
+function makeSharedStore(initialVault) {
+  let record = initialVault === undefined ? undefined : structuredClone(initialVault)
+  let lock = Promise.resolve()
+  const refs = new Map()
+  const client = () => ({
+    async readRecord(key) {
+      assert.equal(key, SUBSCRIPTION_VAULT_KEY)
+      return record === undefined ? undefined : structuredClone(record)
+    },
+    async modifyRecord(key, mutate) {
+      assert.equal(key, SUBSCRIPTION_VAULT_KEY)
+      const run = lock.then(async () => {
+        const next = await mutate(record === undefined ? undefined : structuredClone(record))
+        if (next !== undefined) record = structuredClone(next)
+        return record === undefined ? undefined : structuredClone(record)
+      })
+      lock = run.catch(() => undefined)
+      return run
+    },
+    async resolve(ref) {
+      const value = refs.get(ref)
+      return value === undefined ? undefined : { value }
+    },
+    async set(ref, value) {
+      refs.set(ref, value)
+    },
+  })
+  return {
+    client,
+    snapshot: () => ({ record, refs: Object.fromEntries(refs) }),
   }
 }
 
@@ -156,13 +192,198 @@ test('resolveSubscriptionAuth reports a missing sign-in and malformed vault clea
   )
 })
 
+test('compressed response streams propagate mid-stream transport errors without uncaughtException', async () => {
+  const payload = gzipSync(Buffer.from('hello world'))
+  let reads = 0
+  const reader = {
+    async read() {
+      reads += 1
+      if (reads === 1) return payload.subarray(4)
+      throw new Error('socket reset mid-stream')
+    },
+  }
+  const stream = decodedBodyStream({ 'content-encoding': 'gzip' }, payload.subarray(0, 4), reader)
+  const chunks = []
+  await assert.rejects(async () => {
+    for await (const chunk of stream) chunks.push(chunk)
+  }, /socket reset mid-stream/)
+  assert.ok(reads >= 1)
+  assert.ok(chunks.every((chunk) => Buffer.isBuffer(chunk)))
+})
+
+test('concurrent vault refreshes across credential clients refresh once under the record lock', async () => {
+  const oldCredential = makeCredential({ expires: 1_000_000 + 60_000 })
+  const store = makeSharedStore(vaultFor(oldCredential))
+  const freshAccess = jwt({
+    'https://api.openai.com/auth': { chatgpt_account_id: 'acct_123' },
+    'https://api.openai.com/profile': { email: 'concurrent@example.com' },
+  })
+  let fetched = 0
+  let startedResolve
+  const started = new Promise((resolve) => { startedResolve = resolve })
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const fetchImpl = async () => {
+    fetched += 1
+    startedResolve()
+    await gate
+    return new Response(JSON.stringify({
+      access_token: freshAccess,
+      refresh_token: 'refresh-concurrent',
+      expires_in: 3600,
+    }), { status: 200 })
+  }
+  const first = resolveSubscriptionAuthWithCredentials(store.client(), { env: ENV, now: 1_000_000, fetchImpl })
+  const second = resolveSubscriptionAuthWithCredentials(store.client(), { env: ENV, now: 1_000_000, fetchImpl })
+  await started
+  release()
+  const [authA, authB] = await Promise.all([first, second])
+  assert.equal(fetched, 1)
+  assert.equal(authA.access, freshAccess)
+  assert.equal(authB.access, freshAccess)
+  assert.equal(authA.email, 'concurrent@example.com')
+  assert.equal(authB.email, 'concurrent@example.com')
+  const snapshot = store.snapshot()
+  assert.equal(snapshot.record.payload.accounts[0].credential.access, freshAccess)
+  assert.equal(snapshot.record.payload.accounts[0].credential.refresh, 'refresh-concurrent')
+  assert.equal(JSON.parse(snapshot.refs[SUBSCRIPTION_LEGACY_REFS[0]]).refresh, 'refresh-concurrent')
+})
+
+test('vault refresh re-decides under the lock and accepts a newer concurrent rotation', async () => {
+  const expired = makeCredential({ expires: 1_000_000 + 60_000 })
+  const rotatedAccess = jwt({
+    'https://api.openai.com/auth': { chatgpt_account_id: 'acct_123' },
+    'https://api.openai.com/profile': { email: 'rotated@example.com' },
+  })
+  const rotated = makeCredential({
+    access: rotatedAccess,
+    refresh: 'refresh-rotated',
+    expires: 9_000_000,
+    email: 'rotated@example.com',
+  })
+  let record = vaultFor(expired)
+  let firstRead = true
+  let fetched = 0
+  const refs = new Map()
+  const credentials = {
+    async readRecord(key) {
+      assert.equal(key, SUBSCRIPTION_VAULT_KEY)
+      if (firstRead) {
+        firstRead = false
+        return structuredClone(record)
+      }
+      return structuredClone(record)
+    },
+    async modifyRecord(key, mutate) {
+      assert.equal(key, SUBSCRIPTION_VAULT_KEY)
+      // Another plugin rotated the vault after our initial read but before we got the lock.
+      record = vaultFor(rotated)
+      const next = await mutate(structuredClone(record))
+      if (next !== undefined) record = structuredClone(next)
+      return structuredClone(record)
+    },
+    async resolve() { return undefined },
+    async set(ref, value) { refs.set(ref, value) },
+  }
+  const auth = await resolveSubscriptionAuthWithCredentials(credentials, {
+    env: ENV,
+    now: 1_000_000,
+    fetchImpl: async () => { fetched += 1; throw new Error('must not refresh a rotated fresh token') },
+  })
+  assert.equal(fetched, 0)
+  assert.equal(auth.access, rotatedAccess)
+  assert.equal(auth.email, 'rotated@example.com')
+  assert.equal(record.payload.accounts[0].credential.refresh, 'refresh-rotated')
+  assert.equal(refs.size, 0)
+})
+
+test('refreshing a legacy-imported vault account syncs the legacy reference only when it is the active legacy account', async () => {
+  const oldCredential = makeCredential({ expires: 1_000_000 + 60_000 })
+  const freshAccess = jwt({
+    'https://api.openai.com/auth': { chatgpt_account_id: 'acct_123' },
+    'https://api.openai.com/profile': { email: 'synced@example.com' },
+  })
+  const fetchImpl = async () => new Response(JSON.stringify({
+    access_token: freshAccess,
+    refresh_token: 'refresh-synced',
+    expires_in: 3600,
+  }), { status: 200 })
+  const syncedCredentials = makeCredentials({ vault: vaultFor(oldCredential) })
+  await resolveSubscriptionAuthWithCredentials(syncedCredentials, { env: ENV, now: 1_000_000, fetchImpl })
+  const synced = JSON.parse(syncedCredentials.snapshot().refs[SUBSCRIPTION_LEGACY_REFS[0]])
+  assert.equal(synced.access, freshAccess)
+  assert.equal(synced.refresh, 'refresh-synced')
+
+  const vault = vaultFor(oldCredential)
+  vault.payload.legacyAccountId = 'account-other'
+  vault.payload.accounts.push({
+    id: 'account-other',
+    label: 'Other',
+    credential: makeCredential({ expires: 9_000_000 }),
+  })
+  const unrelatedCredentials = makeCredentials({ vault })
+  await resolveSubscriptionAuthWithCredentials(unrelatedCredentials, { env: ENV, now: 1_000_000, fetchImpl })
+  assert.equal(unrelatedCredentials.snapshot().refs[SUBSCRIPTION_LEGACY_REFS[0]], undefined)
+})
+
+test('legacy refresh does not overwrite a newer rotation written while refresh was in flight', async () => {
+  const oldCredential = makeCredential({ expires: 1_000_000 + 60_000 })
+  const newerAccess = jwt({
+    'https://api.openai.com/auth': { chatgpt_account_id: 'acct_newer' },
+    'https://api.openai.com/profile': { email: 'newer@example.com' },
+  })
+  const newerCredential = makeCredential({
+    access: newerAccess,
+    refresh: 'refresh-newer',
+    expires: 9_000_000,
+  })
+  const oldAccess = jwt({
+    'https://api.openai.com/auth': { chatgpt_account_id: 'acct_old' },
+    'https://api.openai.com/profile': { email: 'old@example.com' },
+  })
+  let stored = JSON.stringify(oldCredential)
+  let setCalls = 0
+  const credentials = {
+    async readRecord() { return undefined },
+    async modifyRecord() { throw new Error('vault must not be created') },
+    async resolve(ref) {
+      if (ref !== SUBSCRIPTION_LEGACY_REFS[0]) return undefined
+      return { value: stored }
+    },
+    async set(ref, value) {
+      setCalls += 1
+      if (ref === SUBSCRIPTION_LEGACY_REFS[0]) stored = value
+    },
+  }
+  const auth = await resolveSubscriptionAuthWithCredentials(credentials, {
+    env: ENV,
+    now: 1_000_000,
+    fetchImpl: async () => {
+      // Another plugin rotates the legacy ref while our network refresh is in flight.
+      stored = JSON.stringify(newerCredential)
+      return new Response(JSON.stringify({
+        access_token: oldAccess,
+        refresh_token: 'refresh-old-overwritten',
+        expires_in: 3600,
+      }), { status: 200 })
+    },
+  })
+  assert.equal(setCalls, 0)
+  assert.equal(auth.access, newerAccess)
+  assert.equal(auth.source, 'legacy')
+  assert.equal(JSON.parse(stored).refresh, 'refresh-newer')
+})
+
 test('resolveSubscriptionProxy is fail-closed for missing, empty, invalid, and unsupported proxies', async () => {
   assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: '' }), /No proxy available/)
+  assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: '   ' }), /No proxy available/)
   assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: 'not-a-url' }), /No proxy available/)
   assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: 'socks5://127.0.0.1:1080' }), /No proxy available/)
+  assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: 'https://127.0.0.1:8443' }), /only http proxies are supported/)
   assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY_FILE: '/nonexistent/codex.proxy' }), /No proxy available/)
   const dir = await mkdtemp(join(tmpdir(), 'codex-proxy-'))
   try {
+    assert.throws(() => resolveSubscriptionProxy({ DSH_HOME: join(dir, 'empty-home') }), /No proxy available/)
     const file = join(dir, 'proxy')
     await writeFile(file, '  http://127.0.0.1:27891\n', 'utf8')
     const parsed = resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY_FILE: file })
@@ -172,6 +393,29 @@ test('resolveSubscriptionProxy is fail-closed for missing, empty, invalid, and u
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('proxyFetch rejects http-only proxy violations and invalid headers before network I/O', async () => {
+  await assert.rejects(
+    proxyFetch('https://example.test/v1', {}, new URL('https://127.0.0.1:8443')),
+    /only http proxies are supported/,
+  )
+  await assert.rejects(
+    proxyFetch('http://example.test/v1', {}, new URL('http://127.0.0.1:1')),
+    /requires an https target URL/,
+  )
+  await assert.rejects(
+    proxyFetch('https://example.test/v1', { headers: { 'x-test': 'ok\r\nInjected: 1' } }, new URL('http://127.0.0.1:1')),
+    /invalid HTTP header value/,
+  )
+  await assert.rejects(
+    proxyFetch('https://example.test/v1', { headers: { 'x-test': 'ok\u0000bad' } }, new URL('http://127.0.0.1:1')),
+    /invalid HTTP header value/,
+  )
+  await assert.rejects(
+    proxyFetch('https://example.test/v1', { headers: { 'bad name': 'ok' } }, new URL('http://127.0.0.1:1')),
+    /invalid HTTP header name/,
+  )
 })
 
 test('subscription endpoint and headers match the Codex ChatGPT backend contract', () => {
@@ -190,4 +434,31 @@ test('subscription endpoint and headers match the Codex ChatGPT backend contract
   assert.equal(headers['x-client-request-id'], 'sess-1')
   assert.equal(headers['x-openai-fedramp'], 'true')
   assert.throws(() => assertOAuthCredential({ type: 'oauth' }), /malformed/)
+})
+
+test('subscriptionHeaders rejects CR/LF and control characters in values while allowing configured legal fields', () => {
+  const auth = { access: 'token-1', accountId: 'acct_1' }
+  assert.throws(
+    () => subscriptionHeaders(auth, { sessionId: 'sess\r\nX-Evil: 1' }),
+    /invalid HTTP header value/,
+  )
+  assert.throws(
+    () => subscriptionHeaders(auth, {}, { originator: 'codex\r\nX-Evil: 1' }),
+    /invalid HTTP header value/,
+  )
+  assert.throws(
+    () => subscriptionHeaders(auth, {}, { userAgent: 'agent\nInjected: x' }),
+    /invalid HTTP header value/,
+  )
+  assert.throws(
+    () => subscriptionHeaders({ access: 'bad\u0007token', accountId: 'acct_1' }),
+    /invalid HTTP header value/,
+  )
+  const headers = subscriptionHeaders(auth, { sessionId: 'sess-ok' }, {
+    originator: 'codex_custom',
+    userAgent: 'agent/1.0 (test)',
+  })
+  assert.equal(headers.originator, 'codex_custom')
+  assert.equal(headers['User-Agent'], 'agent/1.0 (test)')
+  assert.equal(headers['session-id'], 'sess-ok')
 })

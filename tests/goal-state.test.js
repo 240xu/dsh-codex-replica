@@ -149,3 +149,45 @@ test('goalTokensUsedIncludingPersisted reads non-live descendants from sessionQu
   assert.equal(goalTokensUsedCached(agent, ctx, 'g-persist'), 10)
   assert.equal(await goalTokensUsedIncludingPersisted(agent, { get() { return undefined } }), 0)
 })
+
+test('goalTokensUsedIncludingPersisted counts root, live and cold usage once', async () => {
+  const events = [
+    { seq: 1, time: 1000, type: 'goal/change', data: { operation: 'create', goal: { id: 'g-root-cold' } } },
+    { seq: 2, time: 1500, type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 20 } } },
+  ]
+  const agent = makeAgent(events)
+  assert.equal(goalTokensUsed(agent), 120)
+  const liveSession = {
+    id: 'live-child',
+    header: { parentSession: 'goal-session' },
+    snapshotEvents: () => [
+      { time: 1600, type: 'assistant/message', data: { usage: { inputTokens: 4, outputTokens: 1 } } },
+    ],
+  }
+  const liveAgent = { id: 'live-child', session: liveSession }
+  const ctx = {
+    get(name) {
+      if (name === 'agents') return { list: () => [agent, liveAgent] }
+      if (name !== 'sessionQuery') return undefined
+      return {
+        async listSessions() {
+          return [
+            { header: { id: 'goal-session' }, live: true },
+            { header: { id: 'live-child', parentSession: 'goal-session' }, live: false },
+            { header: { id: 'cold-child', parentSession: 'goal-session' }, live: false },
+          ]
+        },
+        async readSession(id) {
+          assert.equal(id, 'cold-child')
+          return {
+            events: [{ time: 2000, type: 'assistant/message', data: { usage: { inputTokens: 7, outputTokens: 3 } } }],
+          }
+        },
+      }
+    },
+  }
+  assert.equal(goalTokensUsed(agent, ctx), 125)
+  assert.equal(await goalTokensUsedIncludingPersisted(agent, ctx), 135)
+  assert.equal(goalTokensUsedCached(agent, ctx, 'g-root-cold'), 135)
+  assert.equal(await goalTokensUsedIncludingPersisted(agent, ctx), 135)
+})

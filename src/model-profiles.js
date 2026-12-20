@@ -35,25 +35,40 @@ function readText(name) {
   return readFileSync(fileURLToPath(new URL(`../assets/gpt-6.3-astra/${name}`, import.meta.url)), 'utf8')
 }
 
-function modelInstructions(model) {
-  const slug = typeof model === 'string' && /^[A-Za-z0-9._-]+$/.test(model) ? model : 'gpt-6.3-astra'
-  const candidate = fileURLToPath(new URL(`../assets/gpt-6/${slug}/instructions.md`, import.meta.url))
-  if (existsSync(candidate)) return readFileSync(candidate, 'utf8')
-  return readText('instructions.md')
+function safeSlug(model) {
+  return typeof model === 'string' && /^[A-Za-z0-9._-]+$/.test(model) ? model : 'gpt-6.3-astra'
+}
+
+function readAsset(slug, name) {
+  const candidate = fileURLToPath(new URL(`../assets/gpt-6/${slug}/${name}`, import.meta.url))
+  return existsSync(candidate) ? readFileSync(candidate, 'utf8') : undefined
+}
+
+function modelInstructions(slug) {
+  return readAsset(slug, 'instructions.md') ?? readText('instructions.md')
 }
 
 const assetsCache = new Map()
 
 export function loadGpt6Assets(model = 'gpt-6.3-astra') {
-  const key = typeof model === 'string' && model.length > 0 ? model : 'gpt-6.3-astra'
-  const cached = assetsCache.get(key)
+  const slug = safeSlug(model)
+  const cached = assetsCache.get(slug)
   if (cached !== undefined) return cached
+  const roleRoot = slug === 'gpt-6.3-astra'
+    ? readText('role_root.md')
+    : (readAsset(slug, 'role_root.md') ?? readText('role_root.md'))
+  const roleSubagent = readAsset(slug, 'role_subagent.md') ?? readAsset('gpt-6.3-astra', 'role_subagent.md') ?? readText('role_root.md')
   const assets = Object.freeze({
-    instructions: modelInstructions(key),
-    multiAgentRole: readText('multi_agent_role.md'),
-    multiAgentMode: readText('multi_agent_mode.md'),
+    instructions: modelInstructions(slug),
+    roleRoot,
+    roleSubagent,
+    modeExplicit: readText('mode_explicit.md'),
+    modeProactive: readText('mode_proactive.md'),
+    // Back-compat aliases used by earlier tests and external callers.
+    multiAgentRole: roleRoot,
+    multiAgentMode: readText('mode_explicit.md'),
     additionalTools: JSON.parse(readText('additional_tools.json')),
   })
-  assetsCache.set(key, assets)
+  assetsCache.set(slug, assets)
   return assets
 }

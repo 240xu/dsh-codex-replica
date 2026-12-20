@@ -1,0 +1,428 @@
+// Isolated child-process runtime for the Code Mode `exec` tool.
+//
+// The user script executes in a fresh V8 context created with
+// `vm.constants.DONT_CONTEXTIFY` and code generation from strings disabled.
+// Host functions/objects are never placed on the context global: a small
+// bootstrap IIFE captures the IPC/timer bridge in a closure, deletes the
+// temporary globals, and installs only context-realm wrappers. All data
+// crossing the bridge is exchanged as JSON strings, so context code can never
+// reach child-realm Function/Object prototypes.
+
+import vm from 'node:vm'
+
+const MAX_STORE_CHARS = 64 * 1024
+const MAX_STORE_ENTRIES = 1000
+const MAX_STORE_TOTAL_CHARS = 4 * 1024 * 1024
+const MAX_TIMER_DELAY_MS = 2_147_483_647
+
+const BOOTSTRAP_SOURCE = String.raw`
+(() => {
+  'use strict';
+  const ipcCall = globalThis.__dshIpcCall;
+  const setToolResultHandlerHost = globalThis.__dshSetToolResultHandler;
+  const sendOutputHost = globalThis.__dshSendOutput;
+  const sendStoreHost = globalThis.__dshSendStore;
+  const setTimerHost = globalThis.__dshSetTimer;
+  const clearTimerHost = globalThis.__dshClearTimer;
+  const toolsJson = globalThis.__dshToolsJson;
+  const storeJson = globalThis.__dshStoreJson;
+  delete globalThis.__dshIpcCall;
+  delete globalThis.__dshSetToolResultHandler;
+  delete globalThis.__dshSendOutput;
+  delete globalThis.__dshSendStore;
+  delete globalThis.__dshSetTimer;
+  delete globalThis.__dshClearTimer;
+  delete globalThis.__dshToolsJson;
+  delete globalThis.__dshStoreJson;
+  delete globalThis.console;
+
+  const toolWaiters = new Map();
+  let nextToolId = 1;
+  setToolResultHandlerHost((responseJson) => {
+    let response;
+    try { response = JSON.parse(responseJson); } catch { return; }
+    if (response === null || typeof response !== 'object') return;
+    const waiter = toolWaiters.get(response.id);
+    if (waiter === undefined) return;
+    toolWaiters.delete(response.id);
+    if (response.ok === true) waiter.resolve(response.value);
+    else waiter.reject(new Error(String(response.error ?? 'Tool call failed')));
+  });
+
+  function requestTool(name, input) {
+    return new Promise((resolve, reject) => {
+      let inputJson;
+      try {
+        inputJson = JSON.stringify(input === undefined ? null : input);
+      } catch {
+        reject(new Error('tool input is not JSON-serializable'));
+        return;
+      }
+      if (typeof inputJson !== 'string') {
+        reject(new Error('tool input is not JSON-serializable'));
+        return;
+      }
+      const id = nextToolId++;
+      toolWaiters.set(id, { resolve, reject });
+      try {
+        ipcCall(JSON.stringify({ id, name, inputJson }));
+      } catch {
+        toolWaiters.delete(id);
+        reject(new Error('tool bridge unavailable'));
+      }
+    });
+  }
+
+  const specs = JSON.parse(toolsJson);
+  const tools = Object.create(null);
+  const allTools = [];
+  for (const spec of specs) {
+    const name = String(spec.name);
+    const description = String(spec.description ?? '');
+    const wrapper = async function(input) {
+      return await requestTool(name, input);
+    };
+    Object.defineProperty(tools, name, {
+      value: wrapper,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+    allTools.push(Object.freeze({ name, description }));
+  }
+  Object.freeze(allTools);
+  Object.freeze(tools);
+
+  function formatValue(value) {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value === 'string') return value;
+    try {
+      const json = JSON.stringify(value);
+      return typeof json === 'string' ? json : String(value);
+    } catch {
+      return String(value);
+    }
+  }
+
+  function appendOutput(value) {
+    const text = formatValue(value);
+    if (text !== undefined) sendOutputHost(text);
+  }
+
+  function notifyOutput(value) {
+    appendOutput(value);
+  }
+
+  function mediaUrl(value, directKey, mimePrefix) {
+    if (typeof value === 'string') return value;
+    if (value === null || typeof value !== 'object') return undefined;
+    if (typeof value[directKey] === 'string') return value[directKey];
+    const type = value.type;
+    if ((type === 'image' || type === 'audio') && typeof value.data === 'string') {
+      const mime = typeof value.mimeType === 'string' && value.mimeType.length > 0
+        ? value.mimeType
+        : (type === 'image' ? 'image/png' : 'audio/wav');
+      return 'data:' + mime + ';base64,' + value.data;
+    }
+    if (typeof value.url === 'string') return value.url;
+    if (type === 'image' || type === 'audio') {
+      const url = typeof value.image_url === 'string' ? value.image_url : value.audio_url;
+      if (typeof url === 'string') return url;
+    }
+    return undefined;
+  }
+
+  function appendImage(value) {
+    const url = mediaUrl(value, 'image_url');
+    if (url !== undefined) sendOutputHost(url);
+    else appendOutput(value);
+  }
+
+  function appendAudio(value) {
+    const url = mediaUrl(value, 'audio_url');
+    if (url !== undefined) sendOutputHost(url);
+    else appendOutput(value);
+  }
+
+  function appendGeneratedImage(value) {
+    const url = mediaUrl(value, 'image_url');
+    if (url === undefined) {
+      appendOutput(value);
+      return;
+    }
+    if (/^https?:\/\//i.test(url)) {
+      throw new Error('generatedImage requires a data URL');
+    }
+    sendOutputHost(url);
+    if (value !== null && typeof value === 'object' && typeof value.output_hint === 'string') {
+      sendOutputHost('Output hint: ' + value.output_hint);
+    }
+  }
+
+  const storeMap = new Map(JSON.parse(storeJson));
+  function storeValue(key, value) {
+    if (typeof key !== 'string' || key.length === 0) {
+      throw new Error('store key must be a non-empty string');
+    }
+    let json;
+    try {
+      json = JSON.stringify(value);
+    } catch {
+      throw new Error('store value must be JSON-serializable');
+    }
+    if (typeof json !== 'string') {
+      throw new Error('store value must be JSON-serializable');
+    }
+    if (json.length > ${MAX_STORE_CHARS}) {
+      throw new Error('store value exceeds maximum size');
+    }
+    if (!storeMap.has(key) && storeMap.size >= ${MAX_STORE_ENTRIES}) {
+      throw new Error('store exceeds maximum entry count');
+    }
+    let totalChars = json.length;
+    for (const [existingKey, existingJson] of storeMap) {
+      if (existingKey !== key) totalChars += existingJson.length;
+    }
+    if (totalChars > ${MAX_STORE_TOTAL_CHARS}) {
+      throw new Error('store exceeds maximum total size');
+    }
+    storeMap.set(key, json);
+    sendStoreHost(key, json);
+  }
+  function loadValue(key) {
+    if (typeof key !== 'string') return undefined;
+    const json = storeMap.get(key);
+    if (json === undefined) return undefined;
+    return JSON.parse(json);
+  }
+
+  const activeTimers = new Set();
+  function setTimeoutInContext(callback, delayMs) {
+    if (typeof callback !== 'function') {
+      throw new TypeError('setTimeout callback must be a function');
+    }
+    let delay = Number(delayMs);
+    if (!Number.isFinite(delay) || delay < 0) delay = 0;
+    const id = setTimerHost(() => {
+      activeTimers.delete(id);
+      try {
+        callback();
+      } catch {
+        // A throwing timeout callback must not tear down the child process.
+      }
+    }, delay);
+    activeTimers.add(id);
+    return id;
+  }
+  function clearTimeoutInContext(timeoutId) {
+    if (timeoutId === undefined || timeoutId === null) return;
+    activeTimers.delete(timeoutId);
+    clearTimerHost(timeoutId);
+  }
+
+  function exitNow() {
+    const error = new Error('__dsh_code_mode_exit__');
+    error.__dshCodeModeExit = true;
+    throw error;
+  }
+
+  Object.defineProperties(globalThis, {
+    tools: { value: tools, enumerable: true, writable: false, configurable: false },
+    ALL_TOOLS: { value: allTools, enumerable: true, writable: false, configurable: false },
+    text: { value: appendOutput, enumerable: true, writable: false, configurable: false },
+    notify: { value: notifyOutput, enumerable: true, writable: false, configurable: false },
+    image: { value: appendImage, enumerable: true, writable: false, configurable: false },
+    audio: { value: appendAudio, enumerable: true, writable: false, configurable: false },
+    generatedImage: { value: appendGeneratedImage, enumerable: true, writable: false, configurable: false },
+    store: { value: storeValue, enumerable: true, writable: false, configurable: false },
+    load: { value: loadValue, enumerable: true, writable: false, configurable: false },
+    exit: { value: exitNow, enumerable: true, writable: false, configurable: false },
+    setTimeout: { value: setTimeoutInContext, enumerable: true, writable: false, configurable: false },
+    clearTimeout: { value: clearTimeoutInContext, enumerable: true, writable: false, configurable: false },
+    yield_control: { value: () => {}, enumerable: true, writable: false, configurable: false },
+  });
+})()
+`
+
+function renderScriptError(error) {
+  try {
+    if (error !== null && typeof error === 'object') {
+      const name = typeof error.name === 'string' && error.name.length > 0 ? error.name : undefined
+      const message = typeof error.message === 'string' ? error.message : undefined
+      if (message !== undefined) {
+        if (message.length === 0) return name ?? 'Error'
+        return name !== undefined ? `${name}: ${message}` : message
+      }
+      const stack = typeof error.stack === 'string' ? error.stack : undefined
+      if (stack !== undefined) return stack
+    }
+    return String(error)
+  } catch {
+    return '[unrenderable error]'
+  }
+}
+
+function finish(message) {
+  if (finished) return
+  finished = true
+  try {
+    for (const handle of activeHostTimers.values()) clearTimeout(handle)
+  } catch {
+    // Best effort timer cleanup.
+  }
+  activeHostTimers.clear()
+  if (typeof process.send !== 'function') return
+  try {
+    process.send(message)
+  } catch {
+    // Parent is gone; disconnect handler exits.
+  }
+}
+
+let finished = false
+let started = false
+const activeHostTimers = new Map()
+let nextHostTimerId = 1
+let deliverToolResult = undefined
+
+function sendMessage(message) {
+  try {
+    process.send?.(message)
+  } catch {
+    // Parent is gone; exit below.
+  }
+}
+
+function handleStart(message) {
+  if (started) return
+  started = true
+  const context = vm.createContext(vm.constants.DONT_CONTEXTIFY, {
+    name: 'codex-exec',
+    codeGeneration: { strings: false, wasm: false },
+  })
+
+  context.__dshIpcCall = (requestJson) => {
+    if (finished || typeof requestJson !== 'string') return
+    let request
+    try {
+      request = JSON.parse(requestJson)
+    } catch {
+      return
+    }
+    if (request === null || typeof request !== 'object') return
+    const id = Number(request.id)
+    const name = String(request.name ?? '')
+    if (!Number.isFinite(id) || name.length === 0) return
+    sendMessage({ type: 'tool', id, name, inputJson: typeof request.inputJson === 'string' ? request.inputJson : 'null' })
+  }
+  context.__dshSetToolResultHandler = (handler) => {
+    if (typeof handler === 'function') deliverToolResult = handler
+  }
+  context.__dshSendOutput = (text) => {
+    if (finished || typeof text !== 'string') return
+    sendMessage({ type: 'output', text })
+  }
+  context.__dshSendStore = (key, json) => {
+    if (finished || typeof key !== 'string' || typeof json !== 'string') return
+    sendMessage({ type: 'store', key, json })
+  }
+  context.__dshSetTimer = (callback, delay) => {
+    if (typeof callback !== 'function') return 0
+    const id = nextHostTimerId++
+    let safeDelay = Number(delay)
+    if (!Number.isFinite(safeDelay) || safeDelay < 0) safeDelay = 0
+    if (safeDelay > MAX_TIMER_DELAY_MS) safeDelay = MAX_TIMER_DELAY_MS
+    const handle = setTimeout(() => {
+      activeHostTimers.delete(id)
+      if (finished) return
+      try { callback() } catch { /* ignore callback failure */ }
+    }, safeDelay)
+    activeHostTimers.set(id, handle)
+    return id
+  }
+  context.__dshClearTimer = (id) => {
+    const key = Number(id)
+    const handle = activeHostTimers.get(key)
+    if (handle !== undefined) {
+      clearTimeout(handle)
+      activeHostTimers.delete(key)
+    }
+  }
+  context.__dshToolsJson = JSON.stringify(Array.isArray(message.tools) ? message.tools : [])
+  context.__dshStoreJson = typeof message.storeJson === 'string' ? message.storeJson : '[]'
+
+  try {
+    const bootstrap = new vm.Script(BOOTSTRAP_SOURCE, { filename: 'codex-exec-bootstrap.js' })
+    bootstrap.runInContext(context)
+  } catch (error) {
+    finish({ type: 'done', ok: false, error: `bootstrap failed: ${renderScriptError(error)}` })
+    return
+  }
+
+  const timeoutMs = Number.isFinite(Number(message.timeoutMs)) && Number(message.timeoutMs) > 0
+    ? Math.min(Number(message.timeoutMs), 2_147_483_647)
+    : 30_000
+  const source = String(message.code ?? '')
+  const wrapped = `(async () => {\n${source}\n})()`
+  let script
+  try {
+    script = new vm.Script(wrapped, { filename: 'codex-exec.js' })
+  } catch (error) {
+    finish({ type: 'done', ok: false, error: renderScriptError(error) })
+    return
+  }
+
+  Promise.resolve()
+    .then(async () => {
+      const promise = script.runInContext(context, { timeout: timeoutMs })
+      await promise
+      finish({ type: 'done', ok: true })
+    })
+    .catch((error) => {
+      if (error !== null && typeof error === 'object' && error.__dshCodeModeExit === true) {
+        finish({ type: 'done', ok: true })
+        return
+      }
+      finish({ type: 'done', ok: false, error: renderScriptError(error) })
+    })
+}
+
+process.on('unhandledRejection', () => {
+  // Codex discards unawaited promises when a cell finishes; do not let one
+  // crash the child before the script itself settles.
+})
+
+process.on('disconnect', () => {
+  if (!finished) {
+    finished = true
+    for (const handle of activeHostTimers.values()) clearTimeout(handle)
+    activeHostTimers.clear()
+  }
+  process.exit(0)
+})
+
+process.on('message', (message) => {
+  if (message === null || typeof message !== 'object') return
+  if (message.type === 'start') {
+    handleStart(message)
+  } else if (message.type === 'tool-result') {
+    if (typeof deliverToolResult !== 'function') return
+    const response = {
+      id: message.id,
+      ok: message.ok === true,
+      ...(message.ok === true ? { value: message.value } : { error: String(message.error ?? 'Tool call failed') }),
+    }
+    let responseJson
+    try {
+      responseJson = JSON.stringify(response)
+    } catch {
+      responseJson = JSON.stringify({ id: message.id, ok: false, error: 'Tool result is not JSON-serializable' })
+    }
+    if (typeof responseJson !== 'string') {
+      responseJson = JSON.stringify({ id: message.id, ok: false, error: 'Tool result is not JSON-serializable' })
+    }
+    try { deliverToolResult(responseJson) } catch { /* context handler failure */ }
+  }
+})
+
+sendMessage({ type: 'ready' })

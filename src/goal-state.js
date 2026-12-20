@@ -266,8 +266,7 @@ export function goalTokensUsedCached(agent, ctx, goalId = undefined) {
   return live + extra
 }
 
-export function goalTokensUsed(agent, ctxOrOptions) {
-  const events = sessionEvents(agent)
+function rootGoalTokensUsed(agent, events) {
   let createIndex = -1
   let currentId
   let active = false
@@ -319,6 +318,32 @@ export function goalTokensUsed(agent, ctxOrOptions) {
     if (event?.type !== 'assistant/message') continue
     tokens += usageTokens(event.data?.usage)
   }
+  return tokens
+}
+
+function descendantGoalTokensUsed(agent, events, descendants) {
+  if (descendants.length === 0) return 0
+  const intervals = goalActiveTimeIntervals(events)
+  if (intervals.length === 0) return 0
+  const rootId = String(agent?.session?.id ?? agent?.id ?? '')
+  let tokens = 0
+  for (const descendant of descendants) {
+    if (descendant?.id !== undefined && String(descendant.id) === rootId) continue
+    const childEvents = Array.isArray(descendant)
+      ? descendant
+      : (descendant?.snapshotEvents?.() ?? [])
+    for (const childEvent of childEvents) {
+      if (childEvent?.type !== 'assistant/message') continue
+      const time = typeof childEvent.time === 'number' ? childEvent.time : 0
+      if (!intervals.some(([start, end]) => time >= start && time <= end)) continue
+      tokens += usageTokens(childEvent.data?.usage)
+    }
+  }
+  return tokens
+}
+
+export function goalTokensUsed(agent, ctxOrOptions) {
+  const events = sessionEvents(agent)
   // Aggregate descendant subagent usage while the root goal is active.
   let descendants = []
   if (Array.isArray(ctxOrOptions)) {
@@ -327,25 +352,7 @@ export function goalTokensUsed(agent, ctxOrOptions) {
     if (Array.isArray(ctxOrOptions.descendants)) descendants = ctxOrOptions.descendants
     else descendants = descendantEvents(ctxOrOptions, agent)
   }
-  if (descendants.length > 0) {
-    const intervals = goalActiveTimeIntervals(events)
-    if (intervals.length > 0) {
-      const rootId = String(agent?.session?.id ?? agent?.id ?? '')
-      for (const descendant of descendants) {
-        if (descendant?.id !== undefined && String(descendant.id) === rootId) continue
-        const childEvents = Array.isArray(descendant)
-          ? descendant
-          : (descendant?.snapshotEvents?.() ?? [])
-        for (const childEvent of childEvents) {
-          if (childEvent?.type !== 'assistant/message') continue
-          const time = typeof childEvent.time === 'number' ? childEvent.time : 0
-          if (!intervals.some(([start, end]) => time >= start && time <= end)) continue
-          tokens += usageTokens(childEvent.data?.usage)
-        }
-      }
-    }
-  }
-  return tokens
+  return rootGoalTokensUsed(agent, events) + descendantGoalTokensUsed(agent, events, descendants)
 }
 
 export async function goalTokensUsedIncludingPersisted(agent, ctx, signal) {
@@ -379,24 +386,30 @@ export async function goalTokensUsedIncludingPersisted(agent, ctx, signal) {
     const id = record?.header?.id
     if (id !== undefined) byId.set(String(id), record)
   }
-  const descendantIds = []
+  // Live descendants are already included in liveTokens; skip their persisted
+  // copies so a live/cold session is never billed twice.
+  const liveDescendantIds = new Set()
+  for (const liveSession of descendantEvents(ctx, agent)) {
+    if (liveSession?.id !== undefined) liveDescendantIds.add(String(liveSession.id))
+  }
+  const descendantIds = new Set()
   for (const record of records) {
     const header = record?.header
     if (header === undefined || header.id === undefined) continue
     const id = String(header.id)
-    if (id === rootId || record.live === true) continue
+    if (id === rootId || record.live === true || liveDescendantIds.has(id)) continue
     let parent = header.parentSession
     let depth = 0
     while (parent !== undefined && depth < 64) {
       if (String(parent) === rootId) {
-        descendantIds.push(id)
+        descendantIds.add(id)
         break
       }
       parent = byId.get(String(parent))?.header?.parentSession
       depth += 1
     }
   }
-  if (descendantIds.length === 0) {
+  if (descendantIds.size === 0) {
     const noDescendantKey = goalCacheKey(agent, cacheGoalId)
     if (noDescendantKey !== undefined) persistedGoalTokenCache.set(noDescendantKey, 0)
     return liveTokens
@@ -410,9 +423,10 @@ export async function goalTokensUsedIncludingPersisted(agent, ctx, signal) {
       // Best-effort: unreadable cold sessions do not block goal accounting.
     }
   }
-  const total = liveTokens + goalTokensUsed(agent, { descendants: persistedEvents })
+  const extraTokens = descendantGoalTokensUsed(agent, sessionEvents(agent), persistedEvents)
+  const total = liveTokens + extraTokens
   const cacheKey = goalCacheKey(agent, cacheGoalId)
-  if (cacheKey !== undefined) persistedGoalTokenCache.set(cacheKey, Math.max(0, total - liveTokens))
+  if (cacheKey !== undefined) persistedGoalTokenCache.set(cacheKey, extraTokens)
   return total
 }
 

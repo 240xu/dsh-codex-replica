@@ -29,6 +29,97 @@ function makeContext({ web = true, subagents = true } = {}) {
   }
 }
 
+function makeExecHarness(options = {}) {
+  const tools = new Map()
+  const services = {
+    sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+    workingDirectory: { async ensure() { return options.cwd ?? process.cwd() } },
+    ...(options.services ?? {}),
+  }
+  const ctx = {
+    tools: {
+      register(definition) { tools.set(definition.name, definition); return () => {} },
+      getAll() { return [...tools.values()] },
+    },
+    get(name) { return services[name] },
+    workingDirectory: { async ensure() { return options.cwd ?? process.cwd() } },
+    ...(options.ctx ?? {}),
+  }
+  const dispose = registerTools(ctx, { enableExecTool: true, ...(options.config ?? {}) })
+  return { ctx, tools, dispose }
+}
+
+function makeMultiAgentHarness(options = {}) {
+  const tools = new Map()
+  const activations = new Map()
+  const managerCalls = []
+  const liveAgents = new Map(options.liveAgents ?? [])
+  const headers = new Map(options.headers ?? [])
+  const listeners = new Map()
+  let counter = 0
+  const manager = {
+    async startActivation(spec) {
+      counter += 1
+      const childId = `child-${counter}`
+      let resolveResult
+      const result = new Promise((resolve) => { resolveResult = resolve })
+      const activation = {
+        childId,
+        name: spec.name ?? `agent-${counter}`,
+        result,
+        async dispose() { managerCalls.push(['dispose', childId]) },
+      }
+      activations.set(childId, { activation, spec, resolve: resolveResult })
+      managerCalls.push(['startActivation', spec])
+      return activation
+    },
+    async resolveName(_agent, name) { managerCalls.push(['resolveName', name]); return String(name) },
+    interrupt(target, authority) { managerCalls.push(['interrupt', target, authority]) },
+    async sendMessage(sender, target, content) { managerCalls.push(['sendMessage', target, content]); return 'msg-sent' },
+    ...(options.manager ?? {}),
+  }
+  const services = {
+    subagents: manager,
+    sessions: { get: (id) => (headers.has(id) ? { header: headers.get(id) } : undefined) },
+    agents: {
+      get: (id) => liveAgents.get(id),
+      list: () => { throw new Error('agents.list must not be used for scoped multi-agent operations') },
+    },
+    sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+    workingDirectory: { async ensure() { return options.cwd ?? process.cwd() } },
+    ...(options.services ?? {}),
+  }
+  const ctx = {
+    tools: {
+      register(definition) { tools.set(definition.name, definition); return () => {} },
+      getAll() { return [...tools.values()] },
+    },
+    get(name) { return services[name] },
+    workingDirectory: { async ensure() { return options.cwd ?? process.cwd() } },
+    on(event, listener) {
+      const set = listeners.get(event) ?? new Set()
+      set.add(listener)
+      listeners.set(event, set)
+      return () => set.delete(listener)
+    },
+  }
+  const dispose = registerTools(ctx, { ...(options.config ?? {}) })
+  return {
+    ctx,
+    tools,
+    manager,
+    managerCalls,
+    activations,
+    liveAgents,
+    headers,
+    listeners,
+    dispose,
+    emit(event, payload) {
+      for (const listener of listeners.get(event) ?? []) listener(payload)
+    },
+  }
+}
+
 test('registers the 13-tool compat Codex surface', () => {
   const ctx = makeContext()
   registerTools(ctx, { enableUpdatePlan: false })
@@ -415,6 +506,15 @@ test('wait_agent returns immediately when the tool signal is aborted and resume_
           async sendMessage() { throw new Error('cancelled by user') },
         }
       }
+      if (name === 'sessions') {
+        return {
+          get(id) {
+            return id === 'child-1'
+              ? { header: { id: 'child-1', parentSession: 'parent' } }
+              : undefined
+          },
+        }
+      }
       if (name === 'agents') {
         return {
           get: () => (liveAgent ? { id: 'child-1', status: 'running', session: { snapshotEvents: () => [] } } : undefined),
@@ -453,16 +553,26 @@ test('wait_agent and close_agent use Codex AgentStatus result shapes', async () 
     get(name) {
       if (name === 'subagents') return subagents
       if (name === 'agents') return { get: (id) => (id === 'child-1' ? child : undefined) }
+      if (name === 'sessions') {
+        return {
+          get(id) {
+            if (id === 'parent-session') return { header: { id: 'parent-session' } }
+            if (id === 'child-1') return { header: { id: 'child-1', parentSession: 'parent-session' } }
+            return undefined
+          },
+        }
+      }
       return undefined
     },
     effect() {},
   }
   registerTools(ctx, {})
-  const wait = await tools.get('wait_agent').execute({ targets: ['child-1'], timeout_ms: 1000 }, { agent: { id: 'parent' } })
+  const parent = { id: 'parent', session: { id: 'parent-session', header: { id: 'parent-session' } } }
+  const wait = await tools.get('wait_agent').execute({ targets: ['child-1'], timeout_ms: 1000 }, { agent: parent })
   assert.deepEqual(JSON.parse(wait), { status: { 'child-1': { completed: 'CHILD-OK' } }, timed_out: false })
-  const missing = await tools.get('wait_agent').execute({ targets: ['nope'], timeout_ms: 1000 }, { agent: { id: 'parent' } })
+  const missing = await tools.get('wait_agent').execute({ targets: ['nope'], timeout_ms: 1000 }, { agent: parent })
   assert.deepEqual(JSON.parse(missing), { status: { nope: 'not_found' }, timed_out: false })
-  const closed = await tools.get('close_agent').execute({ target: 'child-1' }, { agent: { id: 'parent' } })
+  const closed = await tools.get('close_agent').execute({ target: 'child-1' }, { agent: parent })
   assert.deepEqual(JSON.parse(closed), { previous_status: { completed: 'CHILD-OK' } })
 })
 
@@ -1141,7 +1251,7 @@ test('exec code-mode tool runs JavaScript and exposes nested tools', async () =>
   assert.match(result, /EXEC-CODE-OK/)
 })
 
-test('RLite top-level aliases register with official schemas and execute', async () => {
+test('RLite top-level aliases register with official schemas and truthful wait limitation', async () => {
   const tools = new Map()
   const ctx = {
     tools: {
@@ -1170,15 +1280,598 @@ test('RLite top-level aliases register with official schemas and execute', async
   assert.ok(tools.get('request_user_input_async').parameters.properties.questions)
   assert.ok(tools.get('wait').parameters.properties.cell_id)
   assert.equal(tools.get('list_agents').parameters.additionalProperties, false)
-  const sleep = await tools.get('sleep').execute({ duration_ms: 5 }, { signal: undefined })
-  assert.ok(Number.isFinite(JSON.parse(sleep).elapsed_ms))
-  const sent = await tools.get('send_message_to_user_async').execute({ message: 'hello' })
-  assert.deepEqual(JSON.parse(sent), { sent: true })
-  const listed = await tools.get('list_agents').execute({})
-  assert.ok(Array.isArray(JSON.parse(listed).agents))
-  const agent = { id: 'agent-rlite', session: { id: 'sess-rlite' } }
-  const interrupted = await tools.get('interrupt_agent').execute({ target: 'child' }, { agent, signal: undefined })
-  assert.equal(typeof JSON.parse(interrupted).previous_status, 'string')
-  const followed = await tools.get('followup_task').execute({ target: 'child', message: 'follow up' }, { agent, callId: 'call-1', signal: undefined })
-  assert.ok(JSON.parse(followed).submission_id)
+  assert.match(tools.get('wait').description, /does not yield running cells|Limitation/)
+  await assert.rejects(() => tools.get('wait').execute({ cell_id: 'cell-9' }, {}), /unknown exec cell cell-9.*not supported/)
+  await assert.rejects(() => tools.get('wait').execute({}, {}), /wait requires a cell_id/)
+})
+
+test('exec code mode isolates scripts in a fresh context without host objects or escape hatches', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const result = await tools.get('exec').execute({
+    input: `
+text('process=' + typeof process)
+text('require=' + typeof require)
+text('fetch=' + typeof fetch)
+text('Buffer=' + typeof Buffer)
+text('module=' + typeof module)
+text('console=' + typeof console)
+let escaped = 'no'
+try { escaped = this.constructor.constructor('return process')() } catch (error) { escaped = error.name }
+text('escape1=' + escaped)
+let escaped2 = 'no'
+try { escaped2 = tools.exec_command.constructor('return process')() } catch (error) { escaped2 = error.name }
+text('escape2=' + escaped2)
+let escaped3 = 'no'
+try { await import('node:fs'); escaped3 = 'imported' } catch (error) { escaped3 = error.name }
+text('import=' + escaped3)
+let escaped4 = 'no'
+try { escaped4 = process.env.HOME } catch (error) { escaped4 = error.name }
+text('env=' + escaped4)
+`,
+  }, { agent: { id: 'exec-escape', session: { id: 'sess-escape' } }, callId: 'call-escape', signal: undefined })
+  assert.match(result, /Script completed/)
+  assert.match(result, /process=undefined/)
+  assert.match(result, /require=undefined/)
+  assert.match(result, /fetch=undefined/)
+  assert.match(result, /Buffer=undefined/)
+  assert.match(result, /module=undefined/)
+  assert.match(result, /console=undefined/)
+  assert.match(result, /escape1=EvalError/)
+  assert.match(result, /escape2=EvalError/)
+  assert.match(result, /import=(TypeError|Error)/)
+  assert.match(result, /env=ReferenceError/)
+  await dispose()
+})
+
+test('exec code mode scopes store per session, validates JSON/size, buffers notify, and cleans timers', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const execTool = tools.get('exec')
+  const agentA = { id: 'store-a', session: { id: 'store-sess-a' } }
+  const agentB = { id: 'store-b', session: { id: 'store-sess-b' } }
+  const run = (agent, input, callId = 'call-store') => execTool.execute({ input }, { agent, callId, signal: undefined })
+
+  const started = Date.now()
+  const first = await run(agentA, `
+notify('FIRST')
+text(JSON.stringify(ALL_TOOLS.map((tool) => tool.name)))
+store('answer', { value: 42 })
+text(JSON.stringify(load('answer')))
+setTimeout(() => text('LATE'), 50)
+text('LAST')
+`)
+  assert.match(first, /Script completed/)
+  assert.ok(Date.now() - started < 1000, 'pending timeouts must not keep exec alive')
+  assert.ok(first.indexOf('FIRST') < first.indexOf('LAST'))
+  assert.match(first, /\{"value":42\}/)
+  assert.doesNotMatch(first, /LATE/)
+  assert.match(first, /clock__curr_time/)
+  assert.match(first, /exec_command/)
+
+  const again = await run(agentA, `text(JSON.stringify(load('answer')))`, 'call-store-2')
+  assert.match(again, /\{"value":42\}/)
+  const otherSession = await run(agentB, `text(String(load('answer')))`, 'call-store-3')
+  assert.match(otherSession, /Script completed/)
+  assert.match(otherSession, /Output:\nundefined/)
+
+  const invalid = await run(agentA, `store('bad', () => {})`, 'call-store-4')
+  assert.match(invalid, /Script failed/)
+  assert.match(invalid, /Script error:\nError: store value must be JSON-serializable/)
+  const oversized = await run(agentA, `store('big', 'x'.repeat(70000))`, 'call-store-5')
+  assert.match(oversized, /Script failed/)
+  assert.match(oversized, /store value exceeds maximum size/)
+
+  const ordered = await run(agentA, `
+notify('NOTIFY-1')
+await tools.clock__curr_time()
+notify('NOTIFY-2')
+text('TAIL')
+`, 'call-store-6')
+  assert.match(ordered, /Script completed/)
+  assert.ok(ordered.indexOf('NOTIFY-1') < ordered.indexOf('NOTIFY-2'))
+  assert.ok(ordered.indexOf('NOTIFY-2') < ordered.indexOf('TAIL'))
+  const allTools = await run(agentA, `text(String(ALL_TOOLS.some((tool) => tool.name === 'exec_command' && tool.description.includes('Runs a command'))))`, 'call-store-7')
+  assert.match(allTools, /Output:\ntrue/)
+  await dispose()
+})
+
+test('exec code mode enforces timeout, abort, failures, pragmas, and output budget', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const execTool = tools.get('exec')
+  const agent = { id: 'timeout-agent', session: { id: 'timeout-sess' } }
+  const timedStarted = Date.now()
+  const timed = await execTool.execute({
+    input: '// @exec: {"yield_time_ms": 250}\nawait new Promise((resolve) => setTimeout(resolve, 3000)); text("LATE")',
+  }, { agent, callId: 'c-timeout', signal: undefined })
+  assert.ok(Date.now() - timedStarted < 2000)
+  assert.match(timed, /Script failed/)
+  assert.match(timed, /Script error:\nScript timed out after 250ms/)
+
+  const failed = await execTool.execute({ input: 'throw new Error("boom-err")' }, { agent, callId: 'c-fail', signal: undefined })
+  assert.match(failed, /Script failed/)
+  assert.match(failed, /Script error:\nError: boom-err/)
+
+  const exited = await execTool.execute({ input: 'text("BEFORE"); exit(); text("AFTER")' }, { agent, callId: 'c-exit', signal: undefined })
+  assert.match(exited, /Script completed/)
+  assert.match(exited, /BEFORE/)
+  assert.doesNotMatch(exited, /AFTER/)
+
+  const truncated = await execTool.execute({
+    input: '// @exec: {"max_output_tokens": 5}\ntext("0123456789012345678901234567890123456789")',
+  }, { agent, callId: 'c-trunc', signal: undefined })
+  assert.match(truncated, /Script completed/)
+  assert.match(truncated, /Warning: truncated output \(original token count: 10\)/)
+  assert.match(truncated, /tokens truncated/)
+
+  const controller = new AbortController()
+  const abortedStarted = Date.now()
+  const abortedPromise = execTool.execute({
+    input: '// @exec: {"yield_time_ms": 5000}\nawait new Promise(() => {})',
+  }, { agent, callId: 'c-abort', signal: controller.signal })
+  setTimeout(() => controller.abort(new Error('cancelled-by-test')), 50)
+  await assert.rejects(() => abortedPromise, /cancelled-by-test/)
+  assert.ok(Date.now() - abortedStarted < 1500)
+
+  await assert.rejects(
+    () => execTool.execute({ input: '// @exec: {not json}\ntext("x")' }, { agent, callId: 'c-pragma', signal: undefined }),
+    /invalid @exec pragma/,
+  )
+  await dispose()
+})
+
+test('exec code mode routes nested tools through ctx.tools.execute with agent and callId', async () => {
+  const pipelineCalls = []
+  const { ctx, tools, dispose } = makeExecHarness()
+  ctx.tools.execute = async ({ calls, signal, agent }) => {
+    const call = calls[0]
+    const args = JSON.parse(call.arguments)
+    pipelineCalls.push({ call, args, signal, agent })
+    if (call.name === 'exec_command') {
+      return {
+        results: [{
+          callId: call.id,
+          result: {
+            isError: false,
+            value: `Chunk ID: c1\nWall time: 0.1000 seconds\nProcess exited with code 0\nOutput:\nPIPE:${args.cmd}`,
+            content: [{ type: 'text', text: 'PIPE' }],
+          },
+        }],
+        additionalContexts: [],
+        concluded: false,
+      }
+    }
+    if (call.name === 'apply_patch') {
+      return {
+        results: [{ callId: call.id, result: { isError: false, value: `PATCHED:${args.input.length}`, content: [{ type: 'text', text: 'PATCHED' }] } }],
+        additionalContexts: [],
+        concluded: false,
+      }
+    }
+    return {
+      results: [{
+        callId: call.id,
+        result: { isError: true, error: { message: 'denied by test guard' }, content: [{ type: 'text', text: 'denied by test guard' }] },
+      }],
+      additionalContexts: [],
+      concluded: false,
+    }
+  }
+  const agent = { id: 'pipe-agent', session: { id: 'pipe-sess' } }
+  const result = await tools.get('exec').execute({
+    input: `
+const r = await tools.exec_command({ cmd: 'echo hi' })
+text('OUT=' + r.output.trim())
+text('PATCH=' + await tools.apply_patch('*** Begin Patch'))
+try { await tools.view_image('x.png') } catch (error) { text('IMGERR=' + error.message) }
+text('ALL=' + ALL_TOOLS.some((tool) => tool.name === 'exec_command' && tool.description.length > 0))
+`,
+  }, { agent, callId: 'outer-call', signal: undefined })
+  assert.match(result, /Script completed/)
+  assert.match(result, /OUT=PIPE:echo hi/)
+  assert.match(result, /PATCH=PATCHED:15/)
+  assert.match(result, /IMGERR=denied by test guard/)
+  assert.match(result, /ALL=true/)
+  assert.equal(pipelineCalls.length, 3)
+  assert.deepEqual(pipelineCalls.map((entry) => entry.call.name), ['exec_command', 'apply_patch', 'view_image'])
+  assert.ok(pipelineCalls.every((entry) => entry.agent === agent))
+  assert.equal(pipelineCalls[0].call.type, 'tool-call')
+  assert.match(pipelineCalls[0].call.id, /^outer-call:exec:1$/)
+  assert.match(pipelineCalls[1].call.id, /^outer-call:exec:2$/)
+  assert.match(pipelineCalls[2].call.id, /^outer-call:exec:3$/)
+  assert.deepEqual(pipelineCalls[0].args, { cmd: 'echo hi' })
+  assert.deepEqual(pipelineCalls[1].args, { input: '*** Begin Patch' })
+  assert.deepEqual(pipelineCalls[2].args, { path: 'x.png' })
+  assert.ok(pipelineCalls[0].signal instanceof AbortSignal)
+  await dispose()
+})
+
+test('exec nested view_image enforces size, type, and policy limits in fallback mode', async () => {
+  const { mkdtemp, writeFile, truncate, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-exec-image-'))
+  try {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    await writeFile(join(dir, 'tiny.png'), png)
+    await writeFile(join(dir, 'note.txt'), 'not an image')
+    const huge = join(dir, 'huge.png')
+    await writeFile(huge, Buffer.alloc(0))
+    await truncate(huge, 79 * 1024 * 1024 + 1)
+    const { tools, dispose } = makeExecHarness({ cwd: dir })
+    const agent = { id: 'img-agent', session: { id: 'img-sess' } }
+    const result = await tools.get('exec').execute({
+      input: `
+const small = await tools.view_image('tiny.png')
+text('SMALL=' + small.image_url.slice(0, 22))
+try { await tools.view_image('note.txt') } catch (error) { text('TYPE=' + error.message) }
+try { await tools.view_image('huge.png') } catch (error) { text('SIZE=' + error.message) }
+`,
+    }, { agent, callId: 'c-img', signal: undefined })
+    assert.match(result, /Script completed/)
+    assert.match(result, /SMALL=data:image\/png;base64/)
+    assert.match(result, /TYPE=unable to process image: invalid or unsupported image data/)
+    assert.match(result, /SIZE=unable to process image: invalid or unsupported image data/)
+    await dispose()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('wait_agent RLite accepts {} and waits for child completion or times out cleanly', async () => {
+  const h = makeMultiAgentHarness()
+  const parent = { id: 'root', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  const spawned = JSON.parse(await h.tools.get('spawn_agent').execute({ message: 'work' }, { agent: parent, signal: undefined }))
+  assert.equal(spawned.agent_id, 'child-1')
+  const waiting = h.tools.get('wait_agent').execute({}, { agent: parent, signal: undefined })
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  h.activations.get('child-1').resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'DONE' }] })
+  const waited = JSON.parse(await waiting)
+  assert.deepEqual(waited, { message: 'Wait completed.', timed_out: false })
+
+  const h2 = makeMultiAgentHarness()
+  h2.headers.set('root-session', { id: 'root-session' })
+  const timedStarted = Date.now()
+  const timed = JSON.parse(await h2.tools.get('wait_agent').execute({ timeout_ms: 30 }, { agent: parent, signal: undefined }))
+  assert.deepEqual(timed, { message: 'Wait timed out.', timed_out: true })
+  assert.ok(Date.now() - timedStarted < 1000)
+
+  const aborted = JSON.parse(await h2.tools.get('wait_agent').execute({}, { agent: parent, signal: AbortSignal.abort() }))
+  assert.deepEqual(aborted, { message: 'Wait interrupted by new input.', timed_out: false })
+
+  const eventWait = h2.tools.get('wait_agent').execute({ timeout_ms: 1000 }, { agent: parent, signal: undefined })
+  setTimeout(() => h2.emit('agent/inbox/inserted', { agent: parent, message: { id: 'm1' } }), 15)
+  assert.deepEqual(JSON.parse(await eventWait), { message: 'Wait completed.', timed_out: false })
+  await h.dispose()
+  await h2.dispose()
+})
+
+test('multi-agent operations reject foreign sessions without reading their final text', async () => {
+  let externalReads = 0
+  let externalResumeReads = 0
+  const external = {
+    id: 'foreign-session',
+    status: 'idle',
+    session: {
+      id: 'foreign-session',
+      header: { id: 'foreign-session', parentSession: 'foreign-root' },
+      snapshotEvents: () => {
+        externalReads += 1
+        return [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'FOREIGN-SECRET' }] } } }]
+      },
+    },
+  }
+  const h = makeMultiAgentHarness({
+    liveAgents: [['foreign-session', external]],
+    headers: [
+      ['root-session', { id: 'root-session' }],
+      ['foreign-session', { id: 'foreign-session', parentSession: 'foreign-root' }],
+      ['foreign-root', { id: 'foreign-root' }],
+    ],
+    services: {
+      sessionQuery: {
+        async observeSession(id) {
+          const header = id === 'foreign-session' ? { id: 'foreign-session', parentSession: 'foreign-root' } : undefined
+          if (header === undefined) throw new Error('missing')
+          return { header, [Symbol.dispose]() {} }
+        },
+        async readSession(id) {
+          if (id === 'foreign-session') externalResumeReads += 1
+          return { session: { header: { id: 'foreign-session', parentSession: 'foreign-root' } }, events: [] }
+        },
+      },
+    },
+    config: { enableExecTool: true },
+  })
+  const parent = { id: 'root-agent', session: { id: 'root-session', header: { id: 'root-session' } } }
+  const waited = JSON.parse(await h.tools.get('wait_agent').execute({ targets: ['foreign-session'], timeout_ms: 1000 }, { agent: parent, signal: undefined }))
+  assert.deepEqual(waited, { status: { 'foreign-session': 'not_found' }, timed_out: false })
+  await assert.rejects(() => h.tools.get('close_agent').execute({ target: 'foreign-session' }, { agent: parent, signal: undefined }), /not a member/)
+  await assert.rejects(() => h.tools.get('interrupt_agent').execute({ target: 'foreign-session' }, { agent: parent, signal: undefined }), /not a member/)
+  await assert.rejects(() => h.tools.get('send_message').execute({ target: 'foreign-session', message: 'hi' }, { agent: parent, signal: undefined }), /not a member/)
+  await assert.rejects(() => h.tools.get('followup_task').execute({ target: 'foreign-session', message: 'hi' }, { agent: parent, signal: undefined }), /not a member/)
+  await assert.rejects(() => h.tools.get('resume_agent').execute({ id: 'foreign-session' }, { agent: parent, signal: undefined }), /not a member/)
+  await assert.rejects(() => h.tools.get('send_message').execute({ target: 'root-session', message: 'hi' }, { agent: parent, signal: undefined }), /another agent|itself/)
+  assert.equal(externalReads, 0)
+  assert.equal(externalResumeReads, 0)
+  await h.dispose()
+})
+
+test('spawn_agent RLite validates task_name/fork_turns, maps DSH names, and returns task_name/nickname', async () => {
+  const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  const parent = { id: 'p', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  const spawn = h.tools.get('spawn_agent')
+  const result = JSON.parse(await spawn.execute({ message: 'work', task_name: 'my_task' }, { agent: parent, signal: undefined }))
+  assert.deepEqual(result, { task_name: '/root/my_task', nickname: 'my-task' })
+  const firstSpec = h.managerCalls.find(([name]) => name === 'startActivation')[1]
+  assert.equal(firstSpec.provider, 'fork')
+  assert.equal(firstSpec.name, 'my-task')
+  const second = JSON.parse(await spawn.execute({ message: 'work2', task_name: '1_bad_start', fork_turns: 'none' }, { agent: parent, signal: undefined }))
+  assert.equal(second.task_name, '/root/1_bad_start')
+  const secondSpec = h.managerCalls.filter(([name]) => name === 'startActivation')[1][1]
+  assert.equal(secondSpec.provider, 'spawn')
+  assert.match(secondSpec.name, /^[a-z][a-z0-9-]{0,31}$/)
+  await assert.rejects(() => spawn.execute({ message: 'x', fork_turns: 'all' }, { agent: parent, signal: undefined }), /missing field `task_name`/)
+  await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'BadName' }, { agent: parent, signal: undefined }), /agent_name must use only lowercase letters, digits, and underscores/)
+  await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'worker', fork_turns: '2' }, { agent: parent, signal: undefined }), /fork_turns must be/)
+  await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'worker', fork_context: true }, { agent: parent, signal: undefined }), /fork_context is not supported/)
+  await assert.rejects(() => spawn.execute({ message: 'x', task_name: 'my_task' }, { agent: parent, signal: undefined }), /already used/)
+  await assert.rejects(() => spawn.execute({ items: [{ type: 'text', text: 'x' }], task_name: 'worker' }, { agent: parent, signal: undefined }), /unknown field `items`/)
+  await h.dispose()
+})
+
+test('send_message is queue-only while followup_task triggers a new turn, with RLite task targets', async () => {
+  const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  const parent = { id: 'p', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  const liveCalls = []
+  const liveChild = {
+    id: 'child-1',
+    status: 'running',
+    send(...args) { liveCalls.push(['send', ...args]) },
+    followup(message) { liveCalls.push(['followup', message]) },
+    steer(message) { liveCalls.push(['steer', message]) },
+  }
+  h.liveAgents.set('child-1', liveChild)
+  await h.tools.get('spawn_agent').execute({ message: 'work', task_name: 'worker_one' }, { agent: parent, signal: undefined })
+  const sent = await h.tools.get('send_message').execute({ target: 'worker_one', message: 'ping' }, { agent: parent, callId: 'c-send', signal: undefined })
+  assert.equal(sent, '')
+  assert.equal(liveCalls.length, 1)
+  assert.equal(liveCalls[0][0], 'send')
+  assert.equal(liveCalls[0][2], 'next-step')
+  assert.equal(liveCalls[0][3], false)
+  assert.equal(liveCalls[0][1].content[1].text, 'ping')
+  const followed = await h.tools.get('followup_task').execute({ target: '/root/worker_one', message: 'next' }, { agent: parent, callId: 'c-follow', signal: undefined })
+  assert.equal(followed, '')
+  assert.equal(liveCalls[1][0], 'followup')
+  assert.equal(liveCalls[1][1].content[1].text, 'next')
+  assert.equal(liveCalls.some(([kind]) => kind === 'steer'), false)
+  assert.equal(h.managerCalls.some(([name]) => name === 'sendMessage'), false)
+  await assert.rejects(() => h.tools.get('send_message').execute({ target: 'worker_one', message: 'x', items: [{ type: 'text', text: 'y' }] }, { agent: parent, signal: undefined }), /unknown field `items`/)
+  await assert.rejects(() => h.tools.get('followup_task').execute({ target: 'worker_one', message: 'x', interrupt: true }, { agent: parent, signal: undefined }), /unknown field `interrupt`/)
+
+  const childAgent = { id: 'child-1', session: { id: 'child-1', header: { id: 'child-1', parentSession: 'root-session' } } }
+  h.headers.set('child-1', { id: 'child-1', parentSession: 'root-session' })
+  h.manager.resolveName = async (_agent, name) => (name === '/root' ? 'root-session' : String(name))
+  await assert.rejects(
+    () => h.tools.get('followup_task').execute({ target: '/root', message: 'x' }, { agent: childAgent, signal: undefined }),
+    /Follow-up tasks can't target the root agent/,
+  )
+  await h.dispose()
+})
+
+test('list_agents lists only the caller root tree in RLite shape and filters path_prefix', async () => {
+  const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  const parentA = { id: 'root-a', status: 'running', session: { id: 'root-session-a', header: { id: 'root-session-a' } } }
+  const parentB = { id: 'root-b', status: 'running', session: { id: 'root-session-b', header: { id: 'root-session-b' } } }
+  h.headers.set('root-session-a', { id: 'root-session-a' })
+  h.headers.set('root-session-b', { id: 'root-session-b' })
+  h.liveAgents.set('root-a', parentA)
+  h.liveAgents.set('root-b', parentB)
+  h.liveAgents.set('foreign', { id: 'foreign', status: 'running' })
+  await h.tools.get('spawn_agent').execute({ message: 'a1', task_name: 'worker_one' }, { agent: parentA, signal: undefined })
+  await h.tools.get('spawn_agent').execute({ message: 'a2', task_name: 'researcher' }, { agent: parentA, signal: undefined })
+  await h.tools.get('spawn_agent').execute({ message: 'b1', task_name: 'worker_two' }, { agent: parentB, signal: undefined })
+  const listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parentA, signal: undefined }))
+  assert.deepEqual(listed.agents.map((agent) => agent.agent_name), ['/root', '/root/worker_one', '/root/researcher'])
+  for (const agent of listed.agents) {
+    assert.equal(typeof agent.agent_name, 'string')
+    assert.ok(Object.hasOwn(agent, 'agent_status'))
+  }
+  assert.equal(listed.agents.find((agent) => agent.agent_name === '/root').agent_status, 'running')
+  const filtered = JSON.parse(await h.tools.get('list_agents').execute({ path_prefix: 'worker_one' }, { agent: parentA, signal: undefined }))
+  assert.deepEqual(filtered.agents.map((agent) => agent.agent_name), ['/root/worker_one'])
+  const rootPrefix = JSON.parse(await h.tools.get('list_agents').execute({ path_prefix: '/root' }, { agent: parentA, signal: undefined }))
+  assert.deepEqual(rootPrefix.agents.map((agent) => agent.agent_name), ['/root', '/root/worker_one', '/root/researcher'])
+  const absolute = JSON.parse(await h.tools.get('list_agents').execute({ path_prefix: '/root/researcher' }, { agent: parentA, signal: undefined }))
+  assert.deepEqual(absolute.agents.map((agent) => agent.agent_name), ['/root/researcher'])
+
+  const childResearcher = { id: 'child-2', session: { id: 'child-2', header: { id: 'child-2', parentSession: 'root-session-a' } } }
+  h.headers.set('child-2', { id: 'child-2', parentSession: 'root-session-a' })
+  await h.tools.get('spawn_agent').execute({ message: 'nested', task_name: 'worker' }, { agent: childResearcher, signal: undefined })
+  const nestedFiltered = JSON.parse(await h.tools.get('list_agents').execute({ path_prefix: 'worker' }, { agent: childResearcher, signal: undefined }))
+  assert.deepEqual(nestedFiltered.agents.map((agent) => agent.agent_name), ['/root/researcher/worker'])
+  await h.dispose()
+})
+
+test('sleep returns official wall-time text and ends early on new input or abort', async () => {
+  const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  const agent = { id: 'sleep-agent', session: { id: 'sleep-session' }, inbox: { nextStep: [], nextTurn: [] } }
+  const ok = await h.tools.get('sleep').execute({ duration_ms: 5 }, { agent, signal: undefined })
+  assert.match(ok, /^Wall time: \d+\.\d{4} seconds\nSleep completed\.$/)
+
+  const waiting = h.tools.get('sleep').execute({ duration_ms: 5000 }, { agent, signal: undefined })
+  const started = Date.now()
+  setTimeout(() => h.emit('agent/inbox/inserted', { agent, message: { id: 'm1' } }), 20)
+  const interrupted = await waiting
+  assert.match(interrupted, /^Wall time: \d+\.\d{4} seconds\nSleep interrupted by new input\.$/)
+  assert.ok(Date.now() - started < 1000)
+
+  const pendingAgent = { id: 'sleep-agent-2', session: { id: 'sleep-session-2' }, inbox: { nextStep: [{ id: 'already' }], nextTurn: [] } }
+  const immediately = await h.tools.get('sleep').execute({ duration_ms: 5000 }, { agent: pendingAgent, signal: undefined })
+  assert.match(immediately, /Sleep interrupted by new input\./)
+
+  await assert.rejects(() => h.tools.get('sleep').execute({ duration_ms: 0 }, { agent, signal: undefined }), /duration_ms must be between 1 and 43200000/)
+  const controller = new AbortController()
+  const aborted = h.tools.get('sleep').execute({ duration_ms: 5000 }, { agent, signal: controller.signal })
+  setTimeout(() => controller.abort(), 20)
+  assert.match(await aborted, /^Wall time: \d+\.\d{4} seconds\nSleep interrupted by new input\.$/)
+  await h.dispose()
+})
+
+test('request_user_input_async validates schema, returns accepted, and delivers via userQuestions', async () => {
+  const asks = []
+  const pending = makeMultiAgentHarness({
+    config: { enableExecTool: true },
+    services: {
+      userQuestions: {
+        askTimed(request, callId, timeoutMs) {
+          asks.push({ request, callId, timeoutMs })
+          return new Promise(() => {})
+        },
+      },
+    },
+  })
+  const agent = { id: 'user-agent', session: { id: 'user-session' } }
+  const started = Date.now()
+  const accepted = await pending.tools.get('request_user_input_async').execute({
+    questions: [{ title: 'Pick one?', options: ['A', 'B'] }, { title: 'Free text?' }],
+  }, { agent, callId: 'call-ask', signal: undefined })
+  assert.equal(accepted, '{"accepted":true}')
+  assert.ok(Date.now() - started < 500)
+  assert.equal(asks.length, 1)
+  assert.equal(asks[0].request.agent, agent)
+  assert.deepEqual(asks[0].request.questions.map((question) => ({ id: question.id, question: question.question, options: question.options })), [
+    { id: 'question_1', question: 'Pick one?', options: [{ label: 'A' }, { label: 'B' }] },
+    { id: 'question_2', question: 'Free text?', options: undefined },
+  ])
+  assert.equal(JSON.stringify(asks[0].request.questions).includes('Continue'), false)
+  assert.ok(asks[0].request.signal instanceof AbortSignal)
+  await pending.dispose()
+  await assert.rejects(() => pending.tools.get('request_user_input_async').execute({ questions: [] }, { agent }), /questions must not be empty/)
+  await assert.rejects(() => pending.tools.get('request_user_input_async').execute({ questions: [{ title: '   ' }] }, { agent }), /question titles must not be empty/)
+  await assert.rejects(() => pending.tools.get('request_user_input_async').execute({ questions: [{ title: 'Q', options: [] }] }, { agent }), /options must contain at least one non-empty answer/)
+
+  const failing = makeMultiAgentHarness({
+    config: { enableExecTool: true },
+    services: {
+      userQuestions: {
+        async askTimed() {
+          throw Object.assign(new Error('no answerer'), { code: 'NO_PROVIDER' })
+        },
+      },
+    },
+  })
+  await assert.rejects(() => failing.tools.get('request_user_input_async').execute({ questions: [{ title: 'Q' }] }, { agent }), /could not be delivered/)
+  await failing.dispose()
+
+  const missing = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  await assert.rejects(() => missing.tools.get('request_user_input_async').execute({ questions: [{ title: 'Q' }] }, { agent }), /requires the userQuestions service/)
+  await missing.dispose()
+
+  const replies = []
+  const answered = makeMultiAgentHarness({
+    config: { enableExecTool: true },
+    services: {
+      userQuestions: {
+        askTimed() {
+          return Promise.resolve({ answers: [{ id: 'question_1', selected: ['A'] }] })
+        },
+      },
+    },
+  })
+  const idleAgent = { id: 'user-agent-2', session: { id: 'user-session-2' }, status: 'idle', followup(message) { replies.push(message) } }
+  assert.equal(await answered.tools.get('request_user_input_async').execute({ questions: [{ title: 'Pick?', options: ['A'] }] }, { agent: idleAgent, callId: 'call-ask-2', signal: undefined }), '{"accepted":true}')
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(replies.length, 1)
+  assert.match(replies[0].content[0].text, /question_1/)
+  assert.match(replies[0].content[0].text, /"A"/)
+  await answered.dispose()
+})
+
+test('send_message_to_user_async validates message and delivers via userQuestions', async () => {
+  const asks = []
+  const h = makeMultiAgentHarness({
+    config: { enableExecTool: true },
+    services: {
+      userQuestions: {
+        askTimed(request, callId, timeoutMs) {
+          asks.push({ request, callId, timeoutMs })
+          return Promise.resolve({ pending: true, callId })
+        },
+      },
+    },
+  })
+  const agent = { id: 'msg-agent', session: { id: 'msg-session' } }
+  const accepted = await h.tools.get('send_message_to_user_async').execute({ message: '  hello  ' }, { agent, callId: 'call-msg', signal: undefined })
+  assert.equal(accepted, '{"accepted":true}')
+  assert.equal(asks.length, 1)
+  assert.deepEqual(asks[0].request.questions, [{ id: 'message_1', question: 'hello' }])
+  await assert.rejects(() => h.tools.get('send_message_to_user_async').execute({ message: '  ' }, { agent }), /message must not be empty/)
+  await h.dispose()
+
+  const missing = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  await assert.rejects(() => missing.tools.get('send_message_to_user_async').execute({ message: 'hi' }, { agent }), /requires the userQuestions service/)
+  await missing.dispose()
+})
+
+test('enableExecTool false hides exec and RLite aliases while shared classic tools remain', async () => {
+  const off = makeMultiAgentHarness({ config: { enableExecTool: false } })
+  const offNames = off.ctx.tools.getAll().map((tool) => tool.name)
+  for (const name of ['exec', 'wait', 'sleep', 'request_user_input_async', 'send_message_to_user_async', 'followup_task', 'interrupt_agent', 'list_agents', 'send_message']) {
+    assert.equal(offNames.includes(name), false, `${name} must not be registered when enableExecTool is false`)
+  }
+  assert.ok(offNames.includes('spawn_agent'))
+  assert.ok(offNames.includes('wait_agent'))
+  await off.dispose()
+  const on = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  for (const name of ['exec', 'wait', 'sleep', 'request_user_input_async', 'send_message_to_user_async', 'followup_task', 'interrupt_agent', 'list_agents', 'send_message']) {
+    assert.ok(on.tools.has(name), `${name} should register when enableExecTool is true`)
+  }
+  await on.dispose()
+})
+
+test('web_search registration tolerates ctx.tools.getAll throwing in scoped compositions', async () => {
+  const tools = new Map()
+  const ctx = {
+    tools: {
+      register(definition) { tools.set(definition.name, definition); return () => {} },
+      getAll() { throw new Error('scoped composition unavailable') },
+      get() { throw new Error('scoped composition unavailable') },
+    },
+    get(name) {
+      if (name === 'web') {
+        return {
+          async search({ query }) {
+            return { content: `results for ${query}`, sources: [] }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  registerTools(ctx, {})
+  assert.ok(tools.has('web_search'))
+  const output = await tools.get('web_search').execute({ query: 'dsh' }, { agent: { id: 'w' }, signal: undefined })
+  assert.match(output, /results for dsh/)
+})
+
+test('multiAgents and Code Mode store state are cleaned when an agent is disposed', async () => {
+  const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  const parent = { id: 'root-agent', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  await h.tools.get('spawn_agent').execute({ message: 'work', task_name: 'worker' }, { agent: parent, signal: undefined })
+  let listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parent, signal: undefined }))
+  assert.ok(listed.agents.some((agent) => agent.agent_name === '/root/worker'))
+  const childAgent = { id: 'child-1', session: { id: 'child-1' } }
+  const stored = await h.tools.get('exec').execute({ input: 'store("k", 1)' }, { agent: childAgent, callId: 'cs', signal: undefined })
+  assert.match(stored, /Script completed/)
+  h.emit('agent/disposed', { agent: { id: 'child-1', session: { id: 'child-1' } } })
+  listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parent, signal: undefined }))
+  assert.equal(listed.agents.some((agent) => agent.agent_name === '/root/worker'), false)
+  const after = await h.tools.get('exec').execute({ input: 'text(String(load("k")))' }, { agent: childAgent, callId: 'cs2', signal: undefined })
+  assert.match(after, /Script completed/)
+  assert.match(after, /Output:\nundefined/)
+  await h.dispose()
 })

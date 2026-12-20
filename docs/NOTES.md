@@ -17,12 +17,13 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 221 tests passing at the time of this note.
+- `npm test` — 288 tests passing at the time of this note.
 - `npm run test:mock` — deterministic local mock-gateway E2E for both profiles: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests) and gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests).
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
 - `assets/gpt-5.5/provenance.json` — 20/20 sha256 entries verified.
+- `assets/gpt-6/provenance.json` — 38/38 asset sha256 entries verified (15 official model profiles, per-model GPT-6 instructions/roles, pinned gpt-6.3-astra tools/role/mode).
 
 ## Settled design decisions
 
@@ -56,7 +57,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      `<hook_prompt>` continuation when blocked (external subagents still use
      observe-only `subagent/end`);
    - regression tests added for both paths; hooks suite 25/25 passing.
-2. [ ] **PreCompact/PostCompact + compaction selection/carryover**:
+2. [x] **PreCompact/PostCompact + compaction selection/carryover**:
    - [x] PreCompact/PostCompact hooks via a bundle plugin loaded inside the
      preset's isolated `compaction` group (`src/compaction-entry.js`): wraps the
      live engine's public `compactIfNeeded`/`compactRegion`/`compactNow`
@@ -112,9 +113,9 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      app-server grant protocol), so emitting them by default would break
      default gpt-5.5 parity; documented as upstream-gated / host-protocol work
      rather than default-on bundle behavior.
-8. [x] **Final verification and documentation** — full tests (186/186), strict
+8. [x] **Final verification and documentation** — full tests and strict
    diff/parity (exit 0), provenance (20/20), and docs truth pass completed;
-   pushed to `main`.
+   current test count is recorded under "Current verification".
 9. [x] **ChatGPT subscription bridge** — `src/subscription-auth.js` and the
    `codex-replica-subscription` provider route keep the WSL043 plugin's account
    vault/login/settings/model catalog and dedicated proxy, but send requests
@@ -156,29 +157,48 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     `filterCodexMessages`), and made subagent/goal/web tools register reactively
     through `ctx.inject` when their optional services activate later.
 
-14. [x] **Model profiles and Responses Lite/Code Mode** — added
-    `assets/model-profiles.json` (official `models.json` fields for gpt-5.5 and
-    gpt-6.x/gpt-5.6-luna), per-model GPT-6 instruction assets, and pinned
-    gpt-6.3-astra `additional_tools`/multi-agent role/mode assets. The transport
-    now emits the RLite envelope for models whose official profile sets
-    `use_responses_lite` (`additional_tools` input item, no top-level tools,
-    `parallel_tool_calls: false`, `reasoning.context: "all_turns"`, GPT-6
-    instructions, RLite header, profile default reasoning effort); `exec`
-    registers a Node vm-based Code Mode tool with nested
-    `exec_command`/`write_stdin`/`apply_patch`/`view_image`/`clock__curr_time`.
-    Top-level RLite tools now have DSH aliases with the official schemas:
-    `wait`, `sleep`, `request_user_input_async`, `send_message_to_user_async`,
-    `followup_task`, `interrupt_agent`, `list_agents`, and `send_message`
-    (classic gpt-5.5 requests filter them out); `spawn_agent` accepts RLite
-    `task_name`/`fork_turns`, `wait_agent` accepts timeout-only waits, and
-    namespace prefixes/fields replay (`functions`, `clock`, `collaboration`).
-    Verified by `scripts/codex-mock-e2e-rlite.js` and unit tests. Remaining
-    limitations: MCP nested tools listed in the pinned exec description are
-    unsupported, `gpt-5.6-luna` reuses the v2 role/mode/additional_tools assets
-    (v1 collaboration differences are unverified), `request_user_input_async`
-    currently awaits the DSH question service instead of returning immediately,
-    `send_message_to_user_async` is an acknowledgement-only placeholder, and the
-    exec runtime is a Node vm rather than a separate V8 isolate.
+14. [x] **Model profiles and Responses Lite/Code Mode** — completed and
+    hardened after the 2026-12-20 expert audit:
+    - `assets/model-profiles.json` covers all 15 official models (14
+      `use_responses_lite: true` + classic `gpt-5.5`), with per-model GPT-6
+      instructions and v2 role/subagent bases extracted by
+      `scripts/extract-gpt6-assets.py`; `assets/gpt-6/provenance.json` records
+      hashes (38 entries). `loadGpt6Assets(model)` exposes identity assets.
+    - The transport builds RLite `additional_tools` dynamically from the
+      actually available RLite tool names (review/subagent/compaction/empty
+      sets prune namespaces), only injects multi-agent role/mode for v2
+      non-review non-compaction requests (subagent role / ultra proactive mode
+      included), generates the deferred `<tools>` context from present
+      namespaces, replays `functions`/`clock`/`collaboration`/goals/message_user
+      namespaces (including `exec` custom-tool namespace), and emits profile
+      `node_repl_auto_review_required` metadata.
+    - `exec` Code Mode runs in an isolated child process
+      (`src/code-mode-child.js`) with a `DONT_CONTEXTIFY` VM, disabled code
+      generation, JSON-only bridge wrappers, per-session `store/load`, hard
+      timeout/abort killing, output-budget truncation, and nested tools routed
+      through `ctx.tools.execute` (PreToolUse/rewrite/guards/approval/restrict).
+    - Multi-agent target resolution checks the caller root tree and rejects
+      cross-session access; `multiAgents`/Code Mode state is cleaned on agent
+      disposal. RLite aliases implement `wait_agent({})`/timeout V2 shape,
+      `send_message` queue-only vs `followup_task` trigger-turn, `spawn_agent`
+      `task_name`/`fork_turns` validation and canonical mapping, root-tree
+      `list_agents`, `sleep` official text/early interrupt, and fail-closed
+      async user-question/message delivery via DSH `userQuestions.askTimed`.
+    - Auxiliary purposes `session-title`/`auto-review`/`timeline-report` keep
+      their own system/messages and skip Codex shaping/RLite header/turn state.
+      Classic transport fixes include `tool_search_output` scope filtering,
+      hosted `web_search` injection when the local web tool is absent,
+      `[DONE]` replayState, `response.completed.response.output` fallback,
+      pre-turn compaction turn reuse, `command_sessions` outside
+      `clientMetadata`, and `reasoningTokens` usage.
+    - Known residuals: MCP nested tools are unsupported; running exec
+      cells/`yield`/`wait` continuation are not implemented (`wait` errors for
+      unknown cells, `yield_control` is a no-op); `send_message` to a cold
+      target may fall back to a wake-capable DSH send; `send_message_to_user_async`
+      uses `userQuestions.askTimed` as the available UI channel; async tool
+      result shapes may differ from official V2 in edge cases; the Code Mode
+      child is not a separate OS sandbox; and `enableExecTool: true` is required
+      (production preset sets it) for RLite `exec`/async tools to exist.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
