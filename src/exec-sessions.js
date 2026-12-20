@@ -10,9 +10,11 @@
 
 import { spawn } from 'node:child_process'
 import { randomBytes, randomInt } from 'node:crypto'
+import { resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { unifiedExecChildEnv } from './env.js'
+import { applySnapshotEnv, isSnapshotEnvKeyAllowed, unifiedExecChildEnv } from './env.js'
 import { protectWorkspaceMetadata } from './exec-carveout.js'
+import { captureLoginShellEnv } from './shell-snapshot.js'
 
 const DEFAULT_EXEC_YIELD_MS = 10_000
 const MIN_EXEC_YIELD_MS = 250
@@ -47,6 +49,12 @@ const SIGNAL_NUMBERS = Object.freeze({
 
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`
+}
+
+function shellSupportsSnapshot(shell) {
+  if (process.platform === 'win32') return false
+  const name = String(shell).replaceAll('\\', '/').split('/').pop()
+  return name === 'bash'
 }
 
 function signalExitCode(signal, tty) {
@@ -225,6 +233,7 @@ export class ExecSessionManager {
     this.completedOrigins = new Map()
     this.pendingByOwner = new Map()
     this.pendingSpawns = 0
+    this.shellSnapshots = new Map()
     this._randomInt = typeof options.randomInt === 'function' ? options.randomInt : randomInt
     execSessionManagers.add(this)
   }
@@ -236,11 +245,35 @@ export class ExecSessionManager {
     }
   }
 
+  async _getLoginShellSnapshot({ shell, cwd, sessionId, signal, confine }) {
+    const key = `${ownerKey(sessionId)}\0${shell}\0${resolve(cwd)}`
+    let pending = this.shellSnapshots.get(key)
+    if (pending === undefined) {
+      pending = captureLoginShellEnv({
+        shell,
+        cwd,
+        signal,
+        confine,
+        isAllowedKey: isSnapshotEnvKeyAllowed,
+      }).then((captured) => {
+        if (captured === undefined && this.shellSnapshots.get(key) === pending) {
+          this.shellSnapshots.delete(key)
+        }
+        return captured
+      }).catch(() => {
+        if (this.shellSnapshots.get(key) === pending) this.shellSnapshots.delete(key)
+        return undefined
+      })
+      this.shellSnapshots.set(key, pending)
+    }
+    return await pending
+  }
+
   async _spawn(command, options, cwd, signal, tty, sessionId, policy) {
     const shell = options.shell || process.env.SHELL || '/bin/bash'
     const login = options.login !== false
-    const shellArg = login ? '-lc' : '-c'
-    const env = unifiedExecChildEnv({
+    const selectionCwd = options.selectionCwd ?? cwd
+    const baseEnv = unifiedExecChildEnv({
       sessionId,
       threadId: options.threadId ?? sessionId,
       toolCallId: options.toolCallId ?? options.origin?.callId,
@@ -248,22 +281,45 @@ export class ExecSessionManager {
       networkDisabled: networkDisabledForPolicy(policy),
       extra: options.env ?? {},
     })
-    let argv = [shell, shellArg, command]
-    if (policy !== undefined && policy.mode !== 'danger-full-access') {
-      const sandbox = options.sandbox
-      if (sandbox === undefined || typeof sandbox.confine !== 'function') {
-        const error = new Error(`SANDBOX_UNAVAILABLE: sandbox mode "${policy.mode}" is requested but no sandbox service is composed`)
-        error.code = 'SANDBOX_UNAVAILABLE'
-        throw error
-      }
-      const prepared = await sandbox.confine(argv, {
+    const sandboxNeeded = policy !== undefined && policy.mode !== 'danger-full-access'
+    if (sandboxNeeded && (options.sandbox === undefined || typeof options.sandbox.confine !== 'function')) {
+      const error = new Error(`SANDBOX_UNAVAILABLE: sandbox mode "${policy.mode}" is requested but no sandbox service is composed`)
+      error.code = 'SANDBOX_UNAVAILABLE'
+      throw error
+    }
+    const sandbox = options.sandbox
+    const sandboxOptions = sandboxNeeded
+      ? {
         mode: policy.mode,
         workspaceRoot: policy.workspaceRoot ?? cwd,
         ...(Array.isArray(policy.additionalWritableRoots)
           ? { additionalWritableRoots: policy.additionalWritableRoots }
           : {}),
         ...(typeof policy.sessionId === 'string' ? { sessionId: policy.sessionId } : {}),
-      }, signal)
+      }
+      : undefined
+    let env = baseEnv
+    let shellArg = login ? '-lc' : '-c'
+    if (login && shellSupportsSnapshot(shell) && resolve(cwd) === resolve(selectionCwd)) {
+      const captured = await this._getLoginShellSnapshot({
+        shell,
+        cwd,
+        sessionId,
+        signal,
+        confine: sandboxNeeded
+          ? async (captureArgv) => sandbox.confine(captureArgv, sandboxOptions)
+          : undefined,
+      })
+      if (captured !== undefined) {
+        env = applySnapshotEnv(baseEnv, captured, { extra: options.env ?? {} })
+        // Official snapshot wrapping runs the user script through `bash -c`
+        // after sourcing the snapshot; the inner shell is therefore non-login.
+        shellArg = '-c'
+      }
+    }
+    let argv = [shell, shellArg, command]
+    if (sandboxNeeded) {
+      const prepared = await sandbox.confine(argv, sandboxOptions, signal)
       argv = prepared?.argv
       if (!Array.isArray(argv) || argv.length === 0 || argv.some((part) => typeof part !== 'string')) {
         const error = new Error(`SANDBOX_UNAVAILABLE: sandbox mode "${policy.mode}" returned no confined argv`)
@@ -495,6 +551,7 @@ export class ExecSessionManager {
           shell: args.shell,
           login: args.login,
           sandbox: options.sandbox,
+          selectionCwd: options.selectionCwd,
           origin: options.origin,
           permissionProfile: options.permissionProfile,
           threadId: options.threadId,
@@ -634,6 +691,7 @@ export class ExecSessionManager {
     this.completedOrigins.clear()
     this.pendingByOwner.clear()
     this.pendingSpawns = 0
+    this.shellSnapshots.clear()
     execSessionManagers.delete(this)
   }
 }

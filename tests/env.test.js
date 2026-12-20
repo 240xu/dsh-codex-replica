@@ -1,7 +1,13 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { scrubbedChildEnv, unifiedExecChildEnv } from '../src/env.js'
+import {
+  applySnapshotEnv,
+  isSnapshotEnvKeyAllowed,
+  scrubbedChildEnv,
+  snapshotCaptureEnv,
+  unifiedExecChildEnv,
+} from '../src/env.js'
 
 test('scrubbedChildEnv removes credentials and DSH_ variables but keeps PATH/HOME', () => {
   const previous = {
@@ -144,4 +150,96 @@ test('unifiedExecChildEnv removes absent runtime metadata and maps an explicit p
       else process.env[key] = value
     }
   }
+})
+
+test('scrubbedChildEnv removes official non-inheritable launch variables', () => {
+  const env = scrubbedChildEnv({
+    CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN: 'noise',
+    NODE_REPL_AUTH_TOKEN: 'repl',
+    CODEX_GUARDIAN_DECISIONS_API_KEY: 'guardian',
+    OPENAI_FEDERATION_RULE_ID: 'rule',
+    OPENAI_IDENTITY_TOKEN_FILE: '/tmp/token-file',
+    OPENAI_IDENTITY_TOKEN_SOURCE: 'source',
+    OPENAI_SPIFFE_AUDIENCE: 'audience',
+    OPENAI_SPIFFE_ID: 'spiffe-id',
+    OPENAI_WORKLOAD_IDENTITY_CONTEXT: 'identity-context',
+    SPIFFE_ENDPOINT_SOCKET: 'unix:///run/spire.sock',
+    KEEP_ME: 'ok',
+  })
+  for (const key of [
+    'CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN',
+    'NODE_REPL_AUTH_TOKEN',
+    'CODEX_GUARDIAN_DECISIONS_API_KEY',
+    'OPENAI_FEDERATION_RULE_ID',
+    'OPENAI_IDENTITY_TOKEN_FILE',
+    'OPENAI_IDENTITY_TOKEN_SOURCE',
+    'OPENAI_SPIFFE_AUDIENCE',
+    'OPENAI_SPIFFE_ID',
+    'OPENAI_WORKLOAD_IDENTITY_CONTEXT',
+  ]) {
+    assert.equal(env[key], undefined, key)
+  }
+  // SPIFFE_ENDPOINT_SOCKET is not in Codex's non-inheritable list.
+  assert.equal(env.SPIFFE_ENDPOINT_SOCKET, 'unix:///run/spire.sock')
+  assert.equal(env.KEEP_ME, 'ok')
+})
+
+test('snapshot env helpers filter credentials, runtime state, and restore precedence', () => {
+  const previous = { TERM: process.env.TERM, OPENAI_SPIFFE_ID: process.env.OPENAI_SPIFFE_ID }
+  process.env.TERM = 'xterm-256color'
+  process.env.OPENAI_SPIFFE_ID = 'launch-context'
+  try {
+    const captureEnv = snapshotCaptureEnv({ DSH_INTERNAL: '1', CUSTOM: 'ok', PWD: '/stale' })
+    assert.equal(captureEnv.TERM, 'xterm-256color')
+    assert.equal(captureEnv.CUSTOM, 'ok')
+    assert.equal(captureEnv.DSH_INTERNAL, undefined)
+    assert.equal(captureEnv.OPENAI_SPIFFE_ID, undefined)
+    assert.equal(captureEnv.PWD, undefined)
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+
+  assert.equal(isSnapshotEnvKeyAllowed('FROM_BASHRC'), true)
+  assert.equal(isSnapshotEnvKeyAllowed('PATH'), true)
+  assert.equal(isSnapshotEnvKeyAllowed('PWD'), false)
+  assert.equal(isSnapshotEnvKeyAllowed('BAD-NAME'), false)
+  assert.equal(isSnapshotEnvKeyAllowed('MOCK_API_KEY'), false)
+  assert.equal(isSnapshotEnvKeyAllowed('DSH_SESSION_ID'), false)
+  assert.equal(isSnapshotEnvKeyAllowed('OPENAI_SPIFFE_ID'), false)
+  assert.equal(isSnapshotEnvKeyAllowed('CODEX_VERSION'), false)
+  assert.equal(isSnapshotEnvKeyAllowed('CODEX_PERMISSION_PROFILE'), false)
+
+  const baseEnv = {
+    TERM: 'dumb',
+    LANG: 'C.UTF-8',
+    LC_ALL: 'C.UTF-8',
+    PAGER: 'cat',
+    CODEX_VERSION: '0.179.0',
+    CUSTOM_CALL: 'base',
+  }
+  const merged = applySnapshotEnv(baseEnv, {
+    TERM: 'xterm-256color',
+    LANG: 'en_US.UTF-8',
+    FROM_BASHRC: 'yes',
+    CODEX_SESSION_ID: 'stale-from-snapshot',
+    CODEX_VERSION: '0.0.0',
+  }, { extra: { CUSTOM_CALL: 'override' } })
+  assert.equal(merged.TERM, 'xterm-256color')
+  assert.equal(merged.LANG, 'en_US.UTF-8')
+  assert.equal(merged.LC_ALL, 'C.UTF-8')
+  assert.equal(merged.FROM_BASHRC, 'yes')
+  assert.equal(merged.CODEX_VERSION, '0.179.0')
+  assert.equal(merged.CODEX_SESSION_ID, undefined)
+  assert.equal(merged.CUSTOM_CALL, 'override')
+
+  const scrubbed = applySnapshotEnv(baseEnv, {}, {
+    extra: { MOCK_API_KEY: 'secret', DSH_INTERNAL: '1', CODEX_VERSION: '0.0.0', CUSTOM_CALL: 'override' },
+  })
+  assert.equal(scrubbed.MOCK_API_KEY, undefined)
+  assert.equal(scrubbed.DSH_INTERNAL, undefined)
+  assert.equal(scrubbed.CODEX_VERSION, '0.179.0')
+  assert.equal(scrubbed.CUSTOM_CALL, 'override')
 })

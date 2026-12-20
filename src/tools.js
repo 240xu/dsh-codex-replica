@@ -1138,6 +1138,7 @@ export function registerTools(ctx, config = {}) {
       return execSessions.execCommand(effective, workdir, exec.signal, sessionKey, {
         policy,
         sandbox: ctx.get('sandbox'),
+        selectionCwd: cwd,
         origin: {
           callId: exec?.callId,
           toolName: 'exec_command',
@@ -1529,6 +1530,7 @@ export function registerTools(ctx, config = {}) {
         const text = await execSessions.execCommand(inputArgs, workdir, signal, sessionKey, {
           policy,
           sandbox: ctx.get('sandbox'),
+          selectionCwd: cwd,
           origin: { callId: exec?.callId, toolName: 'exec_command', arguments: inputArgs, cwd: workdir },
         })
         return parseExecResult(text)

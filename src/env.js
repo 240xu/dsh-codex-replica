@@ -15,6 +15,24 @@ export function isOfficialNonInheritableEnvVar(name) {
   return OFFICIAL_NON_INHERITABLE_ENV_VARS.has(String(name).toUpperCase())
 }
 
+// Codex v0.179.0's NON_INHERITABLE_ENV_VARS: launch-context variables that
+// model-reachable child processes must not inherit. Kept as an explicit list
+// in addition to DSH's broader credential scrubbing because several of these
+// names do not match the generic credential pattern.
+export const NON_INHERITABLE_ENV_VARS = Object.freeze([
+  'CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN',
+  'NODE_REPL_AUTH_TOKEN',
+  'CODEX_GUARDIAN_DECISIONS_API_KEY',
+  'OPENAI_FEDERATION_RULE_ID',
+  'OPENAI_IDENTITY_TOKEN_FILE',
+  'OPENAI_IDENTITY_TOKEN_SOURCE',
+  'OPENAI_SPIFFE_AUDIENCE',
+  'OPENAI_SPIFFE_ID',
+  'OPENAI_WORKLOAD_IDENTITY_CONTEXT',
+])
+
+const NON_INHERITABLE_ENV_SET = new Set(NON_INHERITABLE_ENV_VARS.map((key) => key.toUpperCase()))
+
 // Codex's unified_exec UNIFIED_EXEC_ENV defaults (v0.179.0). These are
 // inserted after the inherited environment so host values never leak through.
 export const UNIFIED_EXEC_ENV = Object.freeze({
@@ -32,7 +50,7 @@ export const UNIFIED_EXEC_ENV = Object.freeze({
 
 // Runtime-owned unified exec variables must be recomputed per invocation or
 // removed when absent, never inherited from a parent Codex/DSH process.
-const RUNTIME_OWNED_KEYS = Object.freeze([
+export const RUNTIME_OWNED_KEYS = Object.freeze([
   'CODEX_THREAD_ID',
   'CODEX_SESSION_ID',
   'CODEX_TOOL_CALL_ID',
@@ -42,10 +60,23 @@ const RUNTIME_OWNED_KEYS = Object.freeze([
   'CODEX_SANDBOX_NETWORK_DISABLED',
 ])
 
+const RUNTIME_OWNED_KEY_SET = new Set(RUNTIME_OWNED_KEYS)
+
+/**
+ * True for variables that must never cross from DSH/Codex launch context into
+ * model-reachable child shells (credentials, DSH internals, and Codex's
+ * explicit non-inheritable launch variables).
+ */
+export function isScrubbedEnvKey(key) {
+  return SENSITIVE.test(key)
+    || key.toUpperCase().startsWith('DSH_')
+    || NON_INHERITABLE_ENV_SET.has(key.toUpperCase())
+}
+
 export function scrubbedChildEnv(extra = {}) {
   const env = {}
   for (const [key, value] of Object.entries({ ...process.env, ...extra })) {
-    if (SENSITIVE.test(key) || key.toUpperCase().startsWith('DSH_')) continue
+    if (isScrubbedEnvKey(key)) continue
     env[key] = value
   }
   return env
@@ -71,6 +102,55 @@ export function hookChildEnv({ snapshot, mode = 'scrubbed', extra = {} } = {}) {
     if (isOfficialNonInheritableEnvVar(key)) continue
     if (!official && (SENSITIVE.test(key) || key.toUpperCase().startsWith('DSH_'))) continue
     env[key] = value
+  }
+  return env
+}
+
+/**
+ * Environment for the login-shell capture process used to build a v1 shell
+ * snapshot. Official Codex captures with the inherited host environment (not
+ * UNIFIED_EXEC_ENV); DSH keeps its credential/DSH scrubbing and removes
+ * runtime-owned Codex variables so a stale parent invocation cannot leak into
+ * the captured snapshot. PWD/OLDPWD are recomputed by the capture shell.
+ */
+export function snapshotCaptureEnv(extra = {}) {
+  const env = scrubbedChildEnv(extra)
+  for (const key of RUNTIME_OWNED_KEYS) delete env[key]
+  delete env.PWD
+  delete env.OLDPWD
+  return env
+}
+
+/**
+ * True when a captured export is safe to replay into a unified exec command.
+ * The capture process already runs with snapshotCaptureEnv(), but login
+ * startup files can export additional credentials or runtime variables; those
+ * must not override the scrubbed command environment.
+ */
+export function isSnapshotEnvKeyAllowed(key) {
+  if (typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return false
+  if (key === 'PWD' || key === 'OLDPWD') return false
+  if (RUNTIME_OWNED_KEY_SET.has(key.toUpperCase())) return false
+  return !isScrubbedEnvKey(key)
+}
+
+/**
+ * Overlay a captured login-shell snapshot environment on the unified exec
+ * command environment. Snapshot exports override UNIFIED_EXEC_ENV defaults
+ * (matching official Codex), then runtime-owned variables and per-call
+ * overrides are re-applied so a snapshot can never resurrect stale runtime
+ * state or defeat an explicit caller override.
+ */
+export function applySnapshotEnv(baseEnv, snapshotEnv, { extra = {} } = {}) {
+  const env = { ...baseEnv, ...snapshotEnv }
+  for (const key of RUNTIME_OWNED_KEYS) {
+    if (Object.hasOwn(baseEnv, key)) env[key] = baseEnv[key]
+    else delete env[key]
+  }
+  for (const [key, value] of Object.entries(extra)) {
+    if (isScrubbedEnvKey(key) || RUNTIME_OWNED_KEY_SET.has(key.toUpperCase())) continue
+    if (value === undefined) delete env[key]
+    else env[key] = value
   }
   return env
 }

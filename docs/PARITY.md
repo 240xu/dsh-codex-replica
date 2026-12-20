@@ -799,6 +799,20 @@ provider.
    that output, matching the interleaving position in
    `codex-golden-tty-requests.jsonl` (fragments with no tool-output anchor
    replay at the end of input).
+   Unified exec env now mirrors Codex 0.179.0's v1 shell-snapshot observable
+   behavior: for `login:true` commands whose workdir matches the selection cwd
+   on bash, a login-shell capture (with `/etc/profile`, `~/.profile`, and the
+   startup script's `~/.bashrc` source when `BASH_ENV` is unset) restores
+   exported login-shell variables over `UNIFIED_EXEC_ENV` defaults, then
+   re-applies runtime-owned `CODEX_*` variables and maps the command back to a
+   non-login `bash -c`; other workdirs and capture failures keep the direct
+   login shell with unified defaults. Snapshot capture runs with DSH's scrubbed
+   host environment and filters credential/DSH/non-inheritable and runtime
+   names (including Codex's explicit `NON_INHERITABLE_ENV_VARS` list), so
+   official credential inheritance and snapshot shell functions/aliases
+   (lost across official's inner `exec bash -c`) are intentional residuals;
+   official's workspace-write network seccomp also makes non-login `bash -c`
+   source `~/.bashrc` via `getpeername` `EPERM`, which is not replicated.
    The bundle's `codex-compaction` wrapper (src/compaction-entry.js, loaded in
    the preset's isolated compaction group) now aligns automatic compaction
    shape without DSH edits: before calling the engine's public `compactRegion`
@@ -1215,9 +1229,11 @@ provider.
    `--scenario compaction-model-downshift` (same comp_hash 500k->272k model
    switch with server usage above the new limit), and a deterministic multi-query
    `tool_search` chain), plus the exec-environment scenarios (`tty`,
-   `tty-env`, `tty-parallel`) covering unified-exec PTY sessions, env probes,
-   and parallel sessions with dynamic session-ID/CODEX env placeholder
-   normalization and `{{match.N}}` fixture matching, plus the hooks scenarios
+   `tty-env`, `tty-parallel`, `tty-shell-env`) covering unified-exec PTY
+   sessions, env probes, parallel sessions, and login-shell snapshot env
+   restoration under a non-fixed host locale with selection-cwd fallback,
+   dynamic session-ID/CODEX env placeholder normalization, and `{{match.N}}`
+   fixture matching, plus the hooks scenarios
    (`--scenario hooks` or individual `hooks-context`, `hooks-deny`,
    `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
    `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,

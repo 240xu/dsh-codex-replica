@@ -39,8 +39,10 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   error paths, view_image/user images, skills roots/discovery/ancestors, Code
   Mode yield/notify, classic `list_agent_models`, multi-agent flows,
   auto/manual compaction, a deterministic multi-query `tool_search` chain, and
-  exec-environment PTY scenarios (`tty`, `tty-env`, `tty-parallel`; dynamic
-  session IDs and `{{match.N}}` fixture matching), plus the hooks scenarios
+  exec-environment PTY scenarios (`tty`, `tty-env`, `tty-parallel`,
+  `tty-shell-env`; dynamic session IDs and `{{match.N}}` fixture matching;
+  `tty-shell-env` exercises non-fixed locale login-shell snapshot env
+  restoration and selection-cwd fallback), plus the hooks scenarios
   (`--scenario hooks`, or individually `hooks-context`, `hooks-deny`,
   `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
   `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,

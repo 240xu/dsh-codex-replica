@@ -149,7 +149,7 @@ function parseArgs(argv) {
   return out
 }
 
-function buildBaseEnv({ home, codexHome, dshHome, modal, tmpDir }) {
+function buildBaseEnv({ home, codexHome, dshHome, modal, tmpDir, envOverrides }) {
   const env = {}
   for (const key of SAFE_ENV_KEYS) {
     if (typeof process.env[key] === 'string') env[key] = process.env[key]
@@ -179,6 +179,12 @@ function buildBaseEnv({ home, codexHome, dshHome, modal, tmpDir }) {
   env.GIT_ALLOW_PROTOCOL = 'file'
   env.GIT_TERMINAL_PROMPT = '0'
   if (modal) env.DSH_PERMISSION_MODE = modal
+  if (envOverrides !== undefined) {
+    for (const [key, value] of Object.entries(envOverrides)) {
+      if (value === undefined) delete env[key]
+      else env[key] = String(value)
+    }
+  }
   return env
 }
 
@@ -2785,6 +2791,85 @@ function ttyEnvScenario() {
   }
 }
 
+function ttyShellEnvScenario() {
+  const baseFormat = "login=%s|TERM=%s|LANG=%s|LC_ALL=%s|LC_CTYPE=%s|COLORTERM=%s|NO_COLOR=%s|PAGER=%s|GIT_PAGER=%s|GH_PAGER=%s|CODEX_CI=%s|CUSTOM_HOST=%s|FROM_PROFILE=%s|FROM_BASHRC=%s|SHARED=%s|CODEX_THREAD_ID=%s|CODEX_SESSION_ID=%s|CODEX_TOOL_CALL_ID=%s|CODEX_VERSION=%s|CODEX_PERMISSION_PROFILE=%s|CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS=%s|CODEX_SANDBOX_NETWORK_DISABLED=%s"
+  const loginValues = "\"$(shopt -q login_shell && echo yes || echo no)\" \"$TERM\" \"$LANG\" \"$LC_ALL\" \"$LC_CTYPE\" \"$COLORTERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$GH_PAGER\" \"$CODEX_CI\" \"$CUSTOM_HOST\" \"${FROM_PROFILE-unset}\" \"${FROM_BASHRC-unset}\" \"${SHARED-unset}\" \"$CODEX_THREAD_ID\" \"$CODEX_SESSION_ID\" \"$CODEX_TOOL_CALL_ID\" \"$CODEX_VERSION\" \"${CODEX_PERMISSION_PROFILE-unset}\" \"$CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS\" \"$CODEX_SANDBOX_NETWORK_DISABLED\""
+  const snapshotProbe = `printf '${baseFormat}' ${loginValues}`
+  const unifiedFormat = "login=%s|TERM=%s|LANG=%s|LC_ALL=%s|LC_CTYPE=%s|COLORTERM=%s|NO_COLOR=%s|PAGER=%s|GIT_PAGER=%s|GH_PAGER=%s|CODEX_CI=%s|CUSTOM_HOST=%s|CODEX_THREAD_ID=%s|CODEX_SESSION_ID=%s|CODEX_TOOL_CALL_ID=%s|CODEX_VERSION=%s|CODEX_PERMISSION_PROFILE=%s|CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS=%s|CODEX_SANDBOX_NETWORK_DISABLED=%s"
+  const unifiedValues = "\"$(shopt -q login_shell && echo yes || echo no)\" \"$TERM\" \"$LANG\" \"$LC_ALL\" \"$LC_CTYPE\" \"$COLORTERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$GH_PAGER\" \"$CODEX_CI\" \"$CUSTOM_HOST\" \"$CODEX_THREAD_ID\" \"$CODEX_SESSION_ID\" \"$CODEX_TOOL_CALL_ID\" \"$CODEX_VERSION\" \"${CODEX_PERMISSION_PROFILE-unset}\" \"$CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS\" \"$CODEX_SANDBOX_NETWORK_DISABLED\""
+  const unifiedProbe = `printf '${unifiedFormat}' ${unifiedValues}`
+  return {
+    name: 'tty-shell-env',
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'Probe the unified exec shell environment under a non-fixed locale.',
+    directories: ['sub'],
+    homeTextFiles: {
+      '.profile': 'export FROM_PROFILE=yes\nexport SHARED=profile-value\n',
+      '.bashrc': 'export FROM_BASHRC=yes\nexport SHARED=bashrc-value\n',
+    },
+    hostEnv: {
+      LANG: 'en_US.UTF-8',
+      LC_ALL: undefined,
+      LC_CTYPE: undefined,
+      TERM: 'xterm-256color',
+      NO_COLOR: '0',
+      COLORTERM: 'truecolor',
+      PAGER: 'less',
+      GIT_PAGER: 'less',
+      GH_PAGER: 'less',
+      CUSTOM_HOST: 'host value with spaces',
+    },
+    fixture: {
+      maxRequests: 12,
+      responses: [
+        {
+          output: [{
+            id: 'fc_shell_env_tty',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_tty',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: snapshotProbe, tty: true, yield_time_ms: 10000 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_shell_env_pipe',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_pipe',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: snapshotProbe, tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_shell_env_nologin',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_nologin',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: unifiedProbe, tty: false, login: false, yield_time_ms: 10000 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_shell_env_sub',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_sub',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: snapshotProbe, tty: false, workdir: 'sub', yield_time_ms: 10000 }),
+          }],
+        },
+        okResponse('SHELL-ENV-OK'),
+      ],
+    },
+  }
+}
+
 function ttyParallelScenario() {
   return {
     model: 'gpt-5.5',
@@ -4365,6 +4450,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     followupImages,
     workspaceTextFiles,
     codexHomeFiles,
+    homeTextFiles,
+    hostEnv,
     directories,
     modes,
     symlinks,
@@ -4422,10 +4509,12 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const resolvedMcpServers = resolveMcpServers(mcpServers, pathContext)
     const resolvedWorkspaceTextFiles = resolveTextPlaceholders(workspaceTextFiles, pathContext)
     const resolvedCodexHomeFiles = resolveTextPlaceholders(codexHomeFiles, pathContext)
+    const resolvedHomeTextFiles = resolveTextPlaceholders(homeTextFiles, pathContext)
     const resolvedImages = resolveScenarioImages(images, pathContext)
     const resolvedFollowupImages = resolveScenarioImages(followupImages, pathContext)
     await prepareWorkspace(workspace, { files, workspaceTextFiles: resolvedWorkspaceTextFiles, directories, modes, symlinks, gitInit, home })
     await prepareTextFiles(codexHome, resolvedCodexHomeFiles)
+    await prepareTextFiles(home, resolvedHomeTextFiles)
     const repoRefs = await prepareGitWorkspace(workspace, gitWorkspace, home)
     const resolveReviewValue = (value) => (typeof value === 'function' ? value(repoRefs ?? {}) : value)
 
@@ -4433,7 +4522,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     // official system skills and installation_id into the shared CODEX_HOME.
     gateway = await startMockGateway({ fixture, includeRaw: rawDump !== undefined || strictKeyOrder === true })
     activeResources.gateway = gateway
-    const officialEnv = buildBaseEnv({ home, codexHome, dshHome: join(workRoot, 'official-dsh-home'), modal: undefined, tmpDir })
+    const officialEnv = buildBaseEnv({ home, codexHome, dshHome: join(workRoot, 'official-dsh-home'), modal: undefined, tmpDir, envOverrides: hostEnv })
     const providerConfig = [
       '-c', 'features.plugins=false',
       '-c', 'model_provider="mock"',
@@ -4566,7 +4655,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       hostSkillsRead,
       pathlessHostSkills,
     }))
-    const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir })
+    const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir, envOverrides: hostEnv })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
     dshEnv.CODEX_SDK_CWD = runCwd
     dshEnv.CODEX_SDK_PROVIDER = 'codex-replica'
@@ -5100,6 +5189,8 @@ const scenarios = args.scenario === 'tools'
     ? [ttyEnvScenario()]
   : args.scenario === 'tty-parallel'
     ? [ttyParallelScenario()]
+  : args.scenario === 'tty-shell-env'
+    ? [ttyShellEnvScenario()]
   : args.scenario === 'hooks'
     ? hooksScenarios()
   : args.scenario === 'hooks-context'
