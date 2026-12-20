@@ -828,11 +828,21 @@ test('manual compaction metadata comes from the durable compaction/start marker'
     phase: 'standalone_turn',
     strategy: 'memento',
   })
-  // Manual standalone compaction keeps the session's current turn id and
-  // omits turn_trigger (Codex's standalone compact turn has none).
-  assert.equal(manualMeta.turn_id, 'turn-1')
-  assert.equal(manualMeta.root_turn_id, 'turn-1')
+  // Manual standalone compaction runs as its own fresh turn and omits
+  // turn_trigger (Codex's standalone compact turn has none).
+  assert.notEqual(manualMeta.turn_id, 'turn-1')
+  assert.equal(manualMeta.root_turn_id, manualMeta.turn_id)
   assert.equal('turn_trigger' in manualMeta, false)
+  // Repeated builds of the same compaction request keep the standalone turn id.
+  const repeat = buildResponsesRequest({
+    model: 'm',
+    sessionId: 'sess-manual',
+    purpose: 'compaction',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hello' }] }],
+  }, { __state: state })
+  const repeatMeta = JSON.parse(repeat.client_metadata['x-codex-turn-metadata'])
+  assert.equal(repeatMeta.turn_id, manualMeta.turn_id)
+  assert.equal(repeatMeta.root_turn_id, manualMeta.turn_id)
 })
 
 test('turn id is stable across tool follow-ups and changes on the next user turn', () => {

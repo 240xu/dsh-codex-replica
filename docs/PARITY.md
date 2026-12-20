@@ -351,7 +351,8 @@ provider.
      thread id, while the replica keeps the same DSH session id and derives a
      review thread id for metadata; each new non-review user turn clears the
      cached review parent_turn_id so a later review derives a fresh parent id;
-   - workspace metadata (git root/remotes/HEAD/has_changes) resolves cwd via
+   - workspace metadata (git root/remotes/HEAD/has_changes on turns and
+     compaction requests) resolves cwd via
      `ctx.workingDirectory.host(session).cwd` / `get(session)` (committed
      workspace-root/change state), falling back to the session header cwd, and
      caches the git queries per resolved cwd for 1 s; a workspace move changes
@@ -608,10 +609,13 @@ provider.
    injects Codex's review request (default: uncommitted-changes prompt) and
    makes that turn a one-shot review turn: the base developer instruction is
    replaced by Codex's pinned review rubric (byte-identical to the official
-   review capture) and the tool set matches the official review request
-   (`exec_command`, `write_stdin`, `apply_patch`, `view_image`, `tool_search`;
-   `web_search`, `list_agent_models`, `request_user_input` and multi-agent
-   tools are omitted, and the deferred-tools block lists only `message_user`).
+   review capture), the permissions block switches to Codex's
+   approval-policy-never template, and the tool set matches the official
+   review request (`exec_command`, `write_stdin`, `apply_patch`, `view_image`,
+   `tool_search`; `web_search`, `list_agent_models`, `request_user_input`,
+   `request_user_input_async`, `send_message_to_user_async` and multi-agent
+   tools are omitted on classic/RLite, and the deferred-tools block lists only
+   `message_user`).
    Review metadata also matches the official review sub-agent shape:
    `thread_source: "subagent"`, `subagent_kind: "review"`, distinct
    `thread_id`/`window_id`, `parent_thread_id`/`parent_turn_id`/`root_turn_id`
@@ -757,12 +761,16 @@ provider.
    `parallel_tool_calls: false`, `request_kind: "compaction"` with
    `compaction: {trigger:"manual", reason:"user_requested",
    implementation:"responses", phase:"standalone_turn",
-   strategy:"memento"}`, and the context window advances
+   strategy:"memento"}`, the compaction prompt item omits a response-item id,
+   manual standalone compaction omits `turn_trigger` and allocates a fresh
+   standalone turn id/root turn id, and the context window advances
    (`window_id` `:0` → `:1`, fresh `context_window_id`) for the next turn.
-   `client_metadata` now also carries the git `workspaces` snapshot
-   (root, sanitized fetch remotes, HEAD commit, `has_changes` on turns),
-   keeps `turn_id` stable across tool-call follow-ups, and starts a fresh
-   `turn_id`/`root_turn_id` per user turn. The `update_plan` tool
+   Manual `/compact` resolves `tokenMeter`/`sessions` through `ctx.get(...)`
+   so the bundle-side transaction runs under DSH 0.3.0-rc.3 without extra
+   plugin injects. `client_metadata` now also carries the git `workspaces`
+   snapshot (root, sanitized fetch remotes, HEAD commit, `has_changes` on
+   turns and compaction requests), keeps `turn_id` stable across tool-call
+   follow-ups, and starts a fresh `turn_id`/`root_turn_id` per user turn. The `update_plan` tool
    exists but is off by default to match Codex's `gpt-5.5` profile; enable it
    with `enableUpdatePlan: true` in the preset plugin config.
 5. **`request_user_input` response shape** now follows Codex's
@@ -823,11 +831,24 @@ provider.
    (`exec_command`, reasoning replay, custom `apply_patch`, native
    `tool_search`, RLite `exec` nested tools, `list_agent_models`, `sleep`,
    user follow-up turns, error paths, view_image, custom/repo/system skills,
-   Code Mode yield_control cells, and `notify`). `npm run test:parity` runs the
-   full matrix; only opaque IDs, timestamps, runtime timing/session/cell IDs
-   are canonicalized, plus the resumed-process `history_initialization` note
-   for the follow-up scenario where the official CLI cold-resumes while the
-   DSH harness sends an in-process follow-up.
+   Code Mode yield_control cells, and `notify`). Additional scenarios:
+   `--scenario review` runs `codex exec review --uncommitted` vs DSH
+   `/codex-review` for both gpt-5.5 and gpt-6.3-astra against a dirty git
+   workspace and review fixture (canonicalizing parent thread/turn IDs and their
+   headers); `--scenario compaction-auto` drives official `exec` + `exec
+   resume --last` pre-turn auto compaction using fixture `usage` and
+   `model_auto_compact_token_limit` against DSH's two-turn automatic pressure
+   compaction with a small `compaction-basic` threshold; `--scenario
+   compaction-manual` drives official app-server `thread/compact/start`
+   against DSH `/compact`. Compaction scenarios intentionally use a non-git
+   workspace because official `workspaces` metadata on compaction requests is
+   published asynchronously and can be absent, hash-only, or complete.
+   `npm run test:parity` runs the full matrix; only opaque IDs (including
+   review parent IDs), timestamps, runtime timing/session/cell IDs are
+   canonicalized, plus the resumed-process `history_initialization` note
+   (`cold_resume` vs warm DSH follow-up) for the follow-up and compaction-auto
+   scenarios. Official CLI invocations pass `-c features.plugins=false` so the
+   background curated-plugin sync stays offline.
    The official binary is located via `CODEX_OFFICIAL_BIN` or the pinned
    `codex-0.179.0-linux-x64.tgz` archive.
 8. **Golden reference**: the captures live in `docs/evidence/`

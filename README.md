@@ -87,7 +87,7 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
 ## Verification
 
 ```bash
-npm test              # unit tests (328 passing)
+npm test              # unit tests (358 passing)
 npm run test:mock     # deterministic mock-gateway E2E (classic + RLite + DSH MCP/skills)
 npm run test:parity   # differential CLI parity vs official Codex 0.179.0 (requires official binary)
 ```
@@ -117,4 +117,16 @@ fetch-layer extras (`accept-language`, `connection`, `sec-fetch-mode`) are
 explicitly exempted. Set `CODEX_OFFICIAL_BIN` to an official binary, or provide
 the pinned `codex-0.179.0-linux-x64.tgz` tarball; baseline single-turn and
 scripted `exec_command`/`apply_patch`/`tool_search` + RLite Code Mode scenarios
-are covered.
+are covered. `--scenario review` covers `gpt-5.5` and `gpt-6.3-astra`
+`codex exec review --uncommitted` vs `/codex-review` in a dirty git workspace;
+`--scenario compaction-auto` drives official `exec` + `exec resume --last`
+pre-turn auto compaction (fixture usage + `model_auto_compact_token_limit`)
+against the DSH two-turn pressure-compaction path with a small
+`compaction-basic` threshold; `--scenario compaction-manual` drives official
+app-server `thread/compact/start` against DSH `/compact`. Compaction scenarios
+use a non-git workspace because official compaction `workspaces` metadata is
+published asynchronously and may be absent, hash-only, or complete; the
+official resumed-process `history_initialization: "cold_resume"` value is
+normalized against the warm DSH follow-up and called out in PASS output.
+Official CLI invocations pass `-c features.plugins=false` so the background
+curated-plugin sync stays offline.

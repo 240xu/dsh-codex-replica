@@ -18,7 +18,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 328 tests passing at the time of this note.
+- `npm test` — 358 tests passing at the time of this note.
 - `npm run test:mock` — deterministic local mock-gateway E2E for both profiles plus DSH integration: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests), gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests), and `codex-mock-e2e-dsh.js` with a real stdio MCP server + project `.dsh/skills` fixture (classic deferred `tool_search` → MCP namespace call → `skills.read`, RLite nested MCP call + skills catalog/`skills.list`, 4 + 2 requests).
 - `npm run test:parity` — differential mock-gateway verification against the
   official Codex 0.179.0 CLI (`scripts/codex-official-parity.js`): baseline
@@ -28,8 +28,17 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   ID values (transport-layer host/content-length framing is consistency-checked
   and accept-language/connection/sec-fetch-mode are explicitly exempted);
   scenarios now cover baselines,
-  tool chains, follow-up turns, error paths, view_image, skills roots, and
-  Code Mode yield/notify.
+  tool chains, review (`codex exec review --uncommitted` vs `/codex-review` on
+  gpt-5.5 and gpt-6.3-astra in a dirty git workspace), follow-up turns, error
+  paths, view_image, skills roots, Code Mode yield/notify, pre-turn automatic
+  compaction (`exec` + `exec resume --last` vs two-turn DSH pressure
+  compaction), and manual compaction (official app-server
+  `thread/compact/start` vs DSH `/compact`). Compaction scenarios use a
+  non-git workspace because official compaction `workspaces` metadata is
+  filled asynchronously and is not deterministic; `history_initialization`
+  cold_resume vs warm DSH follow-up is normalized and reported in PASS output.
+  Official CLI invocations disable `features.plugins` so curated-plugin sync
+  cannot access the network.
 - `scripts/codex-official-parity.js` also preserves original view_image bytes
   and Code Mode notify outputs via `DSH_HOME/cache` sidecars for replay.
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
@@ -97,7 +106,10 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      replays them after post-compaction context and before the summary.
    - [x] Manual `/compact` runs a bundle-side full-prefix transaction via
      public session APIs (`compaction/start`/`summary`/`end` + `user/message`
-     surface replace) with carryover capture. Residual: manual errors are
+     surface replace) with carryover capture; it resolves `tokenMeter` and
+     `sessions` through `ctx.get` so it works under DSH 0.3.0-rc.3 without
+     requiring additional plugin injection, and allocates the fresh standalone
+     compaction turn id/root turn id Codex uses. Residual: manual errors are
      generic `Error` with a `code` field (cannot construct DSH's
      `ManualCompactionError` without importing `@deepseek-ai/*`), and
      media-only carryover is reduced to the text fallback.

@@ -15,6 +15,7 @@ import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, write
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { startMockGateway } from './mock-responses-gateway.js'
 
@@ -188,7 +189,7 @@ async function prepareProfile(profileDir) {
   await symlink(root, linkPath, 'dir')
 }
 
-function presetOverrideYaml() {
+function presetOverrideYaml(compactionConfig) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -197,14 +198,31 @@ function presetOverrideYaml() {
   for (let i = start + 1; i < lines.length; i += 1) {
     if (/^    - id: /.test(lines[i])) { end = i; break }
   }
-  const block = lines.slice(start, end).map((line) => (line.startsWith('    ') ? line.slice(4) : line)).join('\n')
+  let block = lines.slice(start, end).map((line) => (line.startsWith('    ') ? line.slice(4) : line)).join('\n')
   if (!block.includes('includeDshSkills: true')) fail('preset-codex row has no includeDshSkills: true')
-  return block.replace('includeDshSkills: true', 'includeDshSkills: false')
+  block = block.replace('includeDshSkills: true', 'includeDshSkills: false')
+  if (compactionConfig !== undefined) {
+    const needle = "name: '@deepseek-ai/dsh-compaction-basic'"
+    const index = block.indexOf(needle)
+    if (index === -1) fail('preset-codex row has no compaction-basic plugin')
+    const lineStart = block.lastIndexOf('\n', index) + 1
+    const indent = /^\s*/.exec(block.slice(lineStart))[0]
+    const configLines = [`${indent}config:`]
+    for (const [key, value] of Object.entries(compactionConfig)) {
+      if (typeof value !== 'number' && typeof value !== 'boolean') fail(`unsupported compaction config value for ${key}`)
+      configLines.push(`${indent}  ${key}: ${value}`)
+    }
+    const insertAt = index + needle.length
+    block = `${block.slice(0, insertAt)}\n${configLines.join('\n')}${block.slice(insertAt)}`
+  }
+  return block
 }
 
 
-function dshPatch({ gatewayUrl, model, effort }) {
-  return `${presetOverrideYaml()}
+function dshPatch({ gatewayUrl, model, effort, compactionConfig, modelConfig }) {
+  const contextWindow = modelConfig?.contextWindow ?? 1000000
+  const maxTokens = modelConfig?.maxTokens ?? 128000
+  return `${presetOverrideYaml(compactionConfig)}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
@@ -220,8 +238,8 @@ function dshPatch({ gatewayUrl, model, effort }) {
         models:
           - id: ${model}
             name: ${model}
-            contextWindow: 1000000
-            maxTokens: 128000
+            contextWindow: ${contextWindow}
+            maxTokens: ${maxTokens}
             input:
               - text
               - image
@@ -305,6 +323,44 @@ function okResponse(text = 'OK') {
       content: [{ type: 'output_text', text, annotations: [] }],
     }],
   }
+}
+
+function messageOutput(id, text) {
+  return {
+    id, type: 'message', status: 'completed', role: 'assistant',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  }
+}
+
+function runGit(args, cwd, home) {
+  execFileSync('git', args, {
+    cwd,
+    stdio: 'ignore',
+    env: {
+      ...process.env,
+      HOME: home,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  })
+}
+
+async function prepareGitWorkspace(workspace, spec, home) {
+  if (spec === undefined) return
+  await prepareTextFiles(workspace, spec.initial)
+  runGit(['init', '-q'], workspace, home)
+  runGit(['config', 'user.email', 'parity@example.invalid'], workspace, home)
+  runGit(['config', 'user.name', 'Codex Parity'], workspace, home)
+  runGit(['add', '-A'], workspace, home)
+  runGit(['commit', '-qm', spec.commitMessage ?? 'initial commit', '--no-gpg-sign'], workspace, home)
+  await prepareTextFiles(workspace, spec.dirty)
+}
+
+async function resetGitWorkspace(workspace, spec, home, { files, workspaceTextFiles, directories, modes }) {
+  runGit(['reset', '--hard', '-q', 'HEAD'], workspace, home)
+  runGit(['clean', '-fdq'], workspace, home)
+  await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes })
+  await prepareTextFiles(workspace, spec?.dirty)
 }
 
 function classicToolScenario() {
@@ -646,6 +702,7 @@ function followupScenario() {
     sandbox: 'read-only',
     prompt: 'Reply with exactly FIRST-REPLY.',
     followup: 'Reply with exactly SECOND-REPLY.',
+    normalizeColdResume: true,
     fixture: {
       maxRequests: 8,
       responses: [
@@ -828,6 +885,86 @@ function baselineScenario(model) {
     effort: model.startsWith('gpt-6') ? 'low' : 'medium',
     prompt: 'Reply with exactly OK.',
     fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function reviewScenario(model) {
+  const reviewOutput = JSON.stringify({
+    findings: [],
+    overall_correctness: 'patch is correct',
+    overall_explanation: 'Differential review fixture.',
+    overall_confidence_score: 0.9,
+  })
+  return {
+    name: 'review',
+    model,
+    review: true,
+    dshPrompt: '/codex-review',
+    fixture: { maxRequests: 8, responses: [okResponse(reviewOutput)] },
+    gitWorkspace: {
+      initial: { 'review.txt': 'original line\n' },
+      dirty: { 'review.txt': 'changed line\n', 'untracked.txt': 'new file\n' },
+    },
+  }
+}
+
+function compactionAutoScenario() {
+  const firstReply = 'FIRST-REPLY ' + 'lorem ipsum dolor sit amet '.repeat(900)
+  const bigUsage = {
+    input_tokens: 50000,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 10,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 50010,
+  }
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-auto',
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply with a long sentence.',
+    followup: 'Now reply DONE.',
+    normalizeColdResume: true,
+    officialConfigArgs: ['-c', 'model_auto_compact_token_limit=10000'],
+    compactionConfig: { thresholdRatio: 0.25, headroomTokens: 1000, retainRatio: 0.1 },
+    modelConfig: { contextWindow: 30000, maxTokens: 1000 },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: bigUsage, output: [messageOutput('msg_first', firstReply)] },
+        { usage: smallUsage, output: [messageOutput('msg_summary', 'SUMMARY-OF-EARLIER-CONTEXT')] },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionManualScenario() {
+  return {
+    name: 'compaction-manual',
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply with a long sentence.',
+    followup: 'Now reply DONE.',
+    dshFollowups: ['/compact', 'Now reply DONE.'],
+    manualCompaction: true,
+    officialConfigArgs: ['-c', 'model_auto_compact_token_limit=1000000'],
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { output: [messageOutput('msg_summary', 'SUMMARY-OF-EARLIER-CONTEXT')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
   }
 }
 
@@ -1168,8 +1305,154 @@ function normalizeMetadataRawToken(token, normalizeColdResume) {
   return normalized
 }
 
+async function runOfficialManualCompaction({ officialBin, workspace, env, providerConfig, model, prompt, followup, timeoutMs, onSpawn }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(officialBin, ['app-server', '--stdio', ...providerConfig], {
+      cwd: workspace,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    onSpawn?.(child)
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdin.on('error', () => { /* child exited while replying to a server request */ })
+    let stderr = ''
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    const rl = createInterface({ input: child.stdout })
+    const pending = new Map()
+    const notifications = []
+    let nextId = 1
+    let settled = false
+    const rejectPending = (error) => {
+      for (const waiter of pending.values()) waiter.reject(error)
+      pending.clear()
+    }
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(watchdog)
+      try { rl.close() } catch { /* ignore */ }
+      try { child.kill('SIGKILL') } catch { /* ignore */ }
+      fn(value)
+    }
+    const watchdog = setTimeout(() => {
+      finish(rejectPromise, new Error(`official app-server compaction timed out after ${timeoutMs}ms\n${stderr}`))
+    }, timeoutMs)
+    child.once('error', (error) => {
+      finish(rejectPromise, new Error(`failed to spawn official app-server: ${error.message}`))
+    })
+    child.once('exit', (code, signal) => {
+      rejectPending(new Error(`official app-server exited before completing compaction (code=${code}, signal=${signal ?? 'none'})\n${stderr}`))
+    })
+    rl.on('line', (line) => {
+      let frame
+      try { frame = JSON.parse(line) } catch { return }
+      if (frame.id !== undefined && frame.method !== undefined) {
+        try {
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: {} })}\n`)
+        } catch { /* ignore */ }
+        return
+      }
+      if (frame.id !== undefined) {
+        const waiter = pending.get(frame.id)
+        if (waiter !== undefined) {
+          pending.delete(frame.id)
+          if (frame.error) waiter.reject(new Error(JSON.stringify(frame.error)))
+          else waiter.resolve(frame.result)
+        }
+        return
+      }
+      if (typeof frame.method === 'string') notifications.push(frame)
+    })
+    const send = (method, params) => new Promise((resolve, reject) => {
+      const id = nextId++
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(new Error(`official app-server ${method} timed out\n${stderr}`))
+      }, 30000)
+      pending.set(id, {
+        resolve: (value) => { clearTimeout(timer); resolve(value) },
+        reject: (error) => { clearTimeout(timer); reject(error) },
+      })
+      try {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+      } catch (error) {
+        clearTimeout(timer)
+        pending.delete(id)
+        reject(error)
+      }
+    })
+    const waitNotification = async (predicate, label) => {
+      const start = Date.now()
+      while (Date.now() - start < 30000) {
+        for (const notification of notifications) {
+          if (predicate(notification)) return notification
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(`official app-server timed out waiting for ${label}\n${stderr}`)
+    }
+    ;(async () => {
+      try {
+        await send('initialize', { clientInfo: { name: 'codex_exec', version: '0.179.0' } })
+        const threadResult = await send('thread/start', {
+          model,
+          cwd: workspace,
+          approvalPolicy: 'on-request',
+          threadSource: 'user',
+        })
+        const threadId = threadResult?.thread?.id
+        if (typeof threadId !== 'string' || threadId.length === 0) fail('official app-server thread/start returned no thread id')
+        const firstTurn = await send('turn/start', {
+          threadId,
+          turnTrigger: 'exec',
+          input: [{ type: 'text', text: prompt }],
+        })
+        const firstTurnId = firstTurn?.turn?.id
+        await waitNotification((n) => n.method === 'turn/completed' && n.params?.turn?.id === firstTurnId, 'first turn completion')
+        await send('thread/compact/start', { threadId })
+        await waitNotification((n) => n.method === 'turn/completed' && n.params?.turn?.id !== firstTurnId, 'manual compaction completion')
+        const secondTurn = await send('turn/start', {
+          threadId,
+          turnTrigger: 'exec',
+          input: [{ type: 'text', text: followup }],
+        })
+        await waitNotification((n) => n.method === 'turn/completed' && n.params?.turn?.id === secondTurn?.turn?.id, 'post-compaction turn completion')
+        finish(resolvePromise, undefined)
+      } catch (error) {
+        finish(rejectPromise, error)
+      }
+    })()
+  })
+}
+
 async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {}) {
-  const { model, effort, prompt, followup, fixture, files, images, workspaceTextFiles, codexHomeFiles, directories, modes, symlinks, gitInit, sandbox = 'read-only' } = scenario
+  const {
+    name: scenarioName,
+    model,
+    effort,
+    prompt,
+    followup,
+    fixture,
+    files,
+    images,
+    workspaceTextFiles,
+    codexHomeFiles,
+    directories,
+    modes,
+    symlinks,
+    gitInit,
+    sandbox = 'read-only',
+    gitWorkspace,
+    compactionConfig,
+    modelConfig,
+    officialConfigArgs,
+    review,
+    manualCompaction,
+    dshPrompt,
+    dshFollowups,
+    normalizeColdResume,
+  } = scenario
   const scenarioCwd = scenario.cwd
   const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
   let activeChild
@@ -1184,6 +1467,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     await Promise.all([mkdir(home, { recursive: true }), mkdir(codexHome, { recursive: true }), mkdir(dshHome, { recursive: true }), mkdir(workspace, { recursive: true }), mkdir(runCwd, { recursive: true })])
     await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home })
     await prepareTextFiles(codexHome, codexHomeFiles)
+    await prepareGitWorkspace(workspace, gitWorkspace, home)
 
     // 1. Official Codex CLI against the mock gateway. This also installs the
     // official system skills and installation_id into the shared CODEX_HOME.
@@ -1197,34 +1481,62 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       '-c', 'model_providers.mock.env_key="MOCK_API_KEY"',
       '-c', 'model_providers.mock.wire_api="responses"',
       ...(effort !== undefined ? ['-c', `model_reasoning_effort="${effort}"`] : []),
+      ...(Array.isArray(officialConfigArgs) ? officialConfigArgs : []),
     ]
-    const officialImageArgs = (images ?? []).flatMap((image) => ['-i', image])
-    const officialArgs = [
-      'exec', '--skip-git-repo-check', '-C', runCwd, '-m', model, '-s', sandbox,
-      ...providerConfig,
-      ...officialImageArgs,
-      ...(officialImageArgs.length > 0 ? ['--'] : []),
-      prompt,
-    ]
-    await runCommand(officialBin, officialArgs, {
-      cwd: runCwd,
-      env: officialEnv,
-      timeoutMs: 120000,
-      onSpawn: (child) => { activeChild = child },
-    })
-    activeChild = undefined
-    if (followup !== undefined) {
-      await runCommand(officialBin, [
-        'exec', 'resume', '--last', '--skip-git-repo-check', '-m', model,
-        ...providerConfig,
+    if (manualCompaction) {
+      await runOfficialManualCompaction({
+        officialBin,
+        workspace: runCwd,
+        env: officialEnv,
+        providerConfig,
+        model,
+        prompt,
         followup,
-      ], {
+        timeoutMs: 120000,
+        onSpawn: (child) => { activeChild = child },
+      })
+      activeChild = undefined
+    } else if (review) {
+      const officialArgs = [
+        'exec', 'review', '--uncommitted', '--skip-git-repo-check', '-m', model,
+        ...providerConfig,
+      ]
+      await runCommand(officialBin, officialArgs, {
         cwd: runCwd,
         env: officialEnv,
         timeoutMs: 120000,
         onSpawn: (child) => { activeChild = child },
       })
       activeChild = undefined
+    } else {
+      const officialImageArgs = (images ?? []).flatMap((image) => ['-i', image])
+      const officialArgs = [
+        'exec', '--skip-git-repo-check', '-C', runCwd, '-m', model, '-s', sandbox,
+        ...providerConfig,
+        ...officialImageArgs,
+        ...(officialImageArgs.length > 0 ? ['--'] : []),
+        prompt,
+      ]
+      await runCommand(officialBin, officialArgs, {
+        cwd: runCwd,
+        env: officialEnv,
+        timeoutMs: 120000,
+        onSpawn: (child) => { activeChild = child },
+      })
+      activeChild = undefined
+      if (followup !== undefined) {
+        await runCommand(officialBin, [
+          'exec', 'resume', '--last', '--skip-git-repo-check', '-m', model,
+          ...providerConfig,
+          followup,
+        ], {
+          cwd: runCwd,
+          env: officialEnv,
+          timeoutMs: 120000,
+          onSpawn: (child) => { activeChild = child },
+        })
+        activeChild = undefined
+      }
     }
     const officialRequests = gateway.requests.map((record) => ({ headers: record.headers, body: record.body, rawBody: record.rawBody }))
     const officialBodies = officialRequests.map((record) => record.body)
@@ -1233,16 +1545,27 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     if (officialBodies.length === 0) fail('official CLI produced no captured request')
     await gateway.close()
     gateway = undefined
-    await rm(workspace, { recursive: true, force: true })
-    await mkdir(workspace, { recursive: true })
-    await mkdir(runCwd, { recursive: true })
-    await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home })
+    if (gitWorkspace !== undefined) {
+      await resetGitWorkspace(workspace, gitWorkspace, home, { files, workspaceTextFiles, directories, modes, symlinks, gitInit })
+      await mkdir(runCwd, { recursive: true })
+    } else {
+      await rm(workspace, { recursive: true, force: true })
+      await mkdir(workspace, { recursive: true })
+      await mkdir(runCwd, { recursive: true })
+      await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home })
+    }
 
     // 2. DSH Codex Replica against an identical gateway/fixture/environment.
     const profile = join(dshHome, 'profiles', 'codesdk')
     await prepareProfile(profile)
     gateway = await startMockGateway({ fixture, includeRaw: rawDump !== undefined || strictKeyOrder === true })
-    await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({ gatewayUrl: gateway.url, model, effort: effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium') }))
+    await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({
+      gatewayUrl: gateway.url,
+      model,
+      effort: effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium'),
+      compactionConfig,
+      modelConfig,
+    }))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
     dshEnv.CODEX_SDK_CWD = runCwd
@@ -1251,7 +1574,9 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     dshEnv.CODEX_SDK_EFFORT = effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium')
     dshEnv.CODEX_SDK_TIMEOUT_MS = '120000'
     dshEnv.CODEX_SDK_SETTLE_MS = '0'
-    if (followup !== undefined) dshEnv.CODEX_SDK_FOLLOWUP = followup
+    const resolvedDshFollowups = dshFollowups ?? (followup !== undefined ? [followup] : [])
+    if (resolvedDshFollowups[0] !== undefined) dshEnv.CODEX_SDK_FOLLOWUP = resolvedDshFollowups[0]
+    if (resolvedDshFollowups[1] !== undefined) dshEnv.CODEX_SDK_FOLLOWUP2 = resolvedDshFollowups[1]
     if (Array.isArray(images) && images.length > 0) {
       const contentBlocks = []
       for (const image of images) {
@@ -1268,7 +1593,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       await writeFile(blocksFile, JSON.stringify(contentBlocks))
       dshEnv.CODEX_SDK_CONTENT_BLOCKS_FILE = blocksFile
     }
-    await runCommand(process.execPath, [sdkDrive, prompt], {
+    const dshInput = dshPrompt ?? prompt
+    await runCommand(process.execPath, [sdkDrive, dshInput], {
       cwd: runCwd,
       env: dshEnv,
       timeoutMs: 150000,
@@ -1302,13 +1628,16 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       }
     }
 
+    const displayName = scenarioName ? `${model} (${scenarioName})` : model
     if (officialBodies.length !== dshBodies.length) {
-      fail(`parity request count mismatch for ${model}: official=${officialBodies.length}, dsh=${dshBodies.length}`)
+      fail(`parity request count mismatch for ${displayName}: official=${officialBodies.length}, dsh=${dshBodies.length}`)
     }
     let totalDiffs = 0
     const officialState = { placeholders: new Map() }
     const dshState = { placeholders: new Map() }
-    const canonicalOptions = { normalizeColdResume: followup !== undefined }
+    const canonicalOptions = {
+      normalizeColdResume: normalizeColdResume === true || (followup !== undefined && manualCompaction !== true),
+    }
     const canonicalOfficialBodies = officialBodies.map((body) => canonicalize(body, canonicalOptions, officialState))
     const canonicalDshBodies = dshBodies.map((body) => canonicalize(body, canonicalOptions, dshState))
     const canonicalOfficialHeaders = officialHeaders.map((headers) => canonicalizeHeaderValues(headers, officialState.placeholders, canonicalOptions))
@@ -1326,8 +1655,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
           actual: dshToken,
         })
       } else {
-        const expectedToken = normalizeMetadataRawToken(officialToken, followup !== undefined)
-        const actualToken = normalizeMetadataRawToken(dshToken, followup !== undefined)
+        const expectedToken = normalizeMetadataRawToken(officialToken, canonicalOptions.normalizeColdResume)
+        const actualToken = normalizeMetadataRawToken(dshToken, canonicalOptions.normalizeColdResume)
         if (expectedToken !== actualToken) {
           orderDiffs.push({
             path: 'client_metadata.x-codex-turn-metadata (raw)',
@@ -1412,7 +1741,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         }
       }
     }
-    process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${scenario.unorderedRequests === true ? '; concurrent request arrival order aligned by body' : ''}${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''}${strictKeyOrder ? '; key order and turn-metadata serialization exact (client_metadata map order excepted)' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
+    process.stdout.write(`codex-official-parity ${displayName}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${scenario.unorderedRequests === true ? '; concurrent request arrival order aligned by body' : ''}${canonicalOptions.normalizeColdResume ? '; resumed-process history_initialization normalized against warm DSH follow-up/compaction' : ''}${strictKeyOrder ? '; key order and turn-metadata serialization exact (client_metadata map order excepted)' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
   } finally {
     if (activeChild !== undefined && activeChild.exitCode === null) {
       try { activeChild.kill('SIGKILL') } catch { /* ignore */ }
@@ -1434,6 +1763,12 @@ function withOverrides(scenario) {
 }
 const scenarios = args.scenario === 'tools'
   ? [classicToolScenario(), rliteToolScenario()]
+  : args.scenario === 'review'
+    ? (args.model ? [reviewScenario(args.model)] : [reviewScenario('gpt-5.5'), reviewScenario('gpt-6.3-astra')])
+  : args.scenario === 'compaction-auto'
+    ? [compactionAutoScenario()]
+  : args.scenario === 'compaction-manual'
+    ? [compactionManualScenario()]
   : args.scenario === 'followup'
     ? [followupScenario()]
   : args.scenario === 'edge'

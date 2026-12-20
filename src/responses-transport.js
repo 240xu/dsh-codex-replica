@@ -2064,7 +2064,21 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       : lastUserMessage?.source?.kind === 'codex-review' ? 'review' : 'user'
     if (isCompaction) {
       const compactionPhase = sessionState.compactionMetadata?.phase ?? 'pre_turn'
-      if (!isReview && compactionPhase !== 'standalone_turn' && sessionState.preTurnCompactionTurnId === undefined) {
+      if (compactionPhase === 'standalone_turn') {
+        // Codex runs manual /compact as its own standalone turn with a fresh
+        // turn id/root turn, independent of the preceding user turn.
+        const compactionMetadata = sessionState.compactionMetadata
+        if (compactionMetadata.turnId === undefined) {
+          compactionMetadata.turnId = randomUUID()
+          sessionState.turnStartedAt = Date.now()
+          sessionState.parentTurnId = undefined
+        }
+        if (sessionState.turnId !== compactionMetadata.turnId) {
+          sessionState.previousTurnId = sessionState.turnId
+          sessionState.turnId = compactionMetadata.turnId
+          sessionState.rootTurnId = compactionMetadata.turnId
+        }
+      } else if (!isReview && sessionState.preTurnCompactionTurnId === undefined) {
         // Codex's pre-turn compaction opens the upcoming user turn with a
         // fresh turn id/root turn; the next real user turn reuses it.
         const previousTurnId = sessionState.turnId
