@@ -29,6 +29,7 @@ import {
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const sdkDrive = join(root, 'scripts', 'sdk-drive.js')
+const mockHookMcpServer = join(root, 'scripts', 'mock-hook-mcp-server.js')
 const SAFE_ENV_KEYS = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SHELL', 'TERM', 'USER', 'LOGNAME', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR']
 const IS_WINDOWS = process.platform === 'win32'
 let archiveTargetCounter = 0
@@ -310,7 +311,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, additionalWritableRoots }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, additionalWritableRoots, mcpServers = [] }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -343,7 +344,17 @@ function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, co
 ${additionalWritableRoots.map((root) => `      - ${JSON.stringify(root)}`).join('\n')}
 `
     : ''
-  return `${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig)}
+  const mcpRows = mcpServers.length === 0 ? '' : `- insert:
+    ${mcpServers.map((server) => `- id: mcp-${server.name}
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: ${server.name}
+        transport: stdio
+        command: ${JSON.stringify(server.command)}
+        args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]
+        failOnStartupError: true`).join('\n    ')}
+`
+  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig)}
 ${sandboxPolicyConfig}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
@@ -399,16 +410,20 @@ async function prepareTextFiles(root, files) {
   }
 }
 
+function resolvePlaceholderString(text, context) {
+  return String(text)
+    .replaceAll('{{CODEX_HOME}}', context.codexHome)
+    .replaceAll('{{DSH_HOME}}', context.dshHome)
+    .replaceAll('{{WORKSPACE}}', context.workspace)
+    .replaceAll('{{HOME}}', context.home)
+    .replaceAll('{{NODE}}', process.execPath)
+}
+
 function resolveTextPlaceholders(files, context) {
   if (files === undefined) return undefined
   const resolved = {}
   for (const [relativePath, text] of Object.entries(files)) {
-    resolved[relativePath] = String(text)
-      .replaceAll('{{CODEX_HOME}}', context.codexHome)
-      .replaceAll('{{DSH_HOME}}', context.dshHome)
-      .replaceAll('{{WORKSPACE}}', context.workspace)
-      .replaceAll('{{HOME}}', context.home)
-      .replaceAll('{{NODE}}', process.execPath)
+    resolved[relativePath] = resolvePlaceholderString(text, context)
   }
   return resolved
 }
@@ -440,6 +455,15 @@ function resolveScenarioImages(images, context) {
   })
 }
 
+function resolveMcpServers(servers, context) {
+  if (servers === undefined) return []
+  return servers.map((server) => ({
+    ...server,
+    command: resolvePlaceholderString(server.command, context),
+    args: (server.args ?? []).map((arg) => resolvePlaceholderString(arg, context)),
+  }))
+}
+
 async function captureWorkspaceFiles(workspace, names) {
   const captures = {}
   for (const name of names ?? []) {
@@ -457,6 +481,18 @@ function parseHookLog(captures, label) {
       return JSON.parse(line)
     } catch {
       fail(`${label}: invalid JSON in captured hook-log.jsonl line ${index + 1}`)
+    }
+  })
+}
+
+function parseCaptureJsonl(captures, file, label) {
+  const raw = captures?.[file]
+  if (raw === null || raw === undefined) return []
+  return raw.split('\n').filter((line) => line.length > 0).map((line, index) => {
+    try {
+      return JSON.parse(line)
+    } catch {
+      fail(`${label}: invalid JSON in captured ${file} line ${index + 1}`)
     }
   })
 }
@@ -520,10 +556,9 @@ function verifyHooksUntrustedCaptures({ official, dsh, label }) {
 }
 
 function verifyHooksConfigCompatCaptures({ official, dsh, label }) {
-  // Official runs both SessionStart and the configured PreModelRequest
-  // observer; the replica tolerates the observer config and runs SessionStart.
-  assertHookEvents(official, ['SessionStart', 'PreModelRequest'], `${label} official`)
-  assertHookEvents(dsh, ['SessionStart'], `${label} dsh`)
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    assertHookEvents(captures, ['SessionStart', 'PreModelRequest'], `${label} ${side}`)
+  }
 }
 
 function verifyHooksRewriteImageCaptures({ official, dsh, label }) {
@@ -563,6 +598,199 @@ function verifyHooksEnvCaptures({ official, dsh, label }) {
   }
   if (officialEntries[0]?.env?.MOCK_API_KEY !== true || dshEntries[0]?.env?.MOCK_API_KEY !== false) {
     fail(`${label}: documented hook env residual changed: official MOCK_API_KEY=${JSON.stringify(officialEntries[0]?.env?.MOCK_API_KEY)}, dsh MOCK_API_KEY=${JSON.stringify(dshEntries[0]?.env?.MOCK_API_KEY)}`)
+  }
+}
+
+function verifyHooksModelRequestCaptures({ official, dsh, fail, label, officialBodies, dshBodies }) {
+  const expectedUsage = {
+    input_tokens: 10,
+    cached_input_tokens: 0,
+    cache_write_input_tokens: 0,
+    output_tokens: 2,
+    reasoning_output_tokens: 0,
+    total_tokens: 12,
+  }
+  const projectedSides = {}
+  for (const [side, captures, bodies] of [
+    ['official', official, officialBodies],
+    ['dsh', dsh, dshBodies],
+  ]) {
+    const sideLabel = `${label} ${side}`
+    const pre = parseCaptureJsonl(captures, 'pre-model.jsonl', sideLabel)
+    const post = parseCaptureJsonl(captures, 'post-model.jsonl', sideLabel)
+    if (pre.length !== 2 || post.length !== 2) {
+      fail(`${sideLabel}: expected 2 PreModelRequest and 2 PostModelRequest hooks, got pre=${pre.length} post=${post.length}`)
+    }
+    const projected = []
+    for (let index = 0; index < 2; index += 1) {
+      const preEntry = pre[index]
+      const postEntry = post[index]
+      if (preEntry.hook_event_name !== 'PreModelRequest') {
+        fail(`${sideLabel}: pre hook ${index + 1} event=${JSON.stringify(preEntry.hook_event_name)}`)
+      }
+      if (postEntry.hook_event_name !== 'PostModelRequest') {
+        fail(`${sideLabel}: post hook ${index + 1} event=${JSON.stringify(postEntry.hook_event_name)}`)
+      }
+      for (const field of [
+        'kind', 'request_id', 'attempt_number', 'session_id', 'thread_id', 'turn_id',
+        'cwd', 'transcript_path', 'model', 'hook_event_name',
+      ]) {
+        if (!Object.hasOwn(preEntry, field)) fail(`${sideLabel}: PreModelRequest hook missing ${field}`)
+      }
+      for (const field of ['status', 'error', 'token_usage', 'response_id']) {
+        if (!Object.hasOwn(postEntry, field)) fail(`${sideLabel}: PostModelRequest hook missing ${field}`)
+      }
+      for (const [eventName, entry] of [['PreModelRequest', preEntry], ['PostModelRequest', postEntry]]) {
+        if (typeof entry.request_id !== 'string' || entry.request_id.length === 0) {
+          fail(`${sideLabel}: ${eventName} request_id must be a non-empty string`)
+        }
+        if (typeof entry.session_id !== 'string' || entry.session_id.length === 0) {
+          fail(`${sideLabel}: ${eventName} session_id must be a non-empty string`)
+        }
+        if (typeof entry.thread_id !== 'string' || entry.thread_id.length === 0) {
+          fail(`${sideLabel}: ${eventName} thread_id must be a non-empty string`)
+        }
+        if (typeof entry.turn_id !== 'string' || entry.turn_id.length === 0) {
+          fail(`${sideLabel}: ${eventName} turn_id must be a non-empty string`)
+        }
+        if (entry.transcript_path !== null && typeof entry.transcript_path !== 'string') {
+          fail(`${sideLabel}: ${eventName} transcript_path must be string or null`)
+        }
+        if (entry.kind !== 'sampling') fail(`${sideLabel}: ${eventName} kind=${JSON.stringify(entry.kind)}`)
+        if (entry.attempt_number !== 1) fail(`${sideLabel}: ${eventName} attempt_number=${JSON.stringify(entry.attempt_number)}`)
+        if (entry.model !== 'gpt-5.5') fail(`${sideLabel}: ${eventName} model=${JSON.stringify(entry.model)}`)
+      }
+      if (preEntry.request_id !== postEntry.request_id) {
+        fail(`${sideLabel}: Pre/Post request_id mismatch at request ${index + 1}`)
+      }
+      if (preEntry.turn_id !== postEntry.turn_id) {
+        fail(`${sideLabel}: Pre/Post turn_id mismatch at request ${index + 1}`)
+      }
+      if (preEntry.session_id !== pre[0].session_id || preEntry.thread_id !== pre[0].thread_id || preEntry.turn_id !== pre[0].turn_id) {
+        fail(`${sideLabel}: model request hooks within one turn must share session/thread/turn ids`)
+      }
+      if (index > 0 && preEntry.request_id === pre[index - 1].request_id) {
+        fail(`${sideLabel}: separate model requests must have distinct request_id values`)
+      }
+      if (postEntry.status !== 'completed' || postEntry.error !== null) {
+        fail(`${sideLabel}: completed PostModelRequest must report status=completed,error=null; got ${JSON.stringify({ status: postEntry.status, error: postEntry.error })}`)
+      }
+      if (JSON.stringify(postEntry.token_usage) !== JSON.stringify(expectedUsage)) {
+        fail(`${sideLabel}: PostModelRequest token_usage mismatch: ${JSON.stringify(postEntry.token_usage)}`)
+      }
+      if (postEntry.response_id !== `resp_mock_${index + 1}`) {
+        fail(`${sideLabel}: PostModelRequest response_id=${JSON.stringify(postEntry.response_id)}`)
+      }
+      if (typeof postEntry.response_id !== 'string') {
+        fail(`${sideLabel}: PostModelRequest response_id must be string`)
+      }
+      projected.push({
+        index,
+        kind: preEntry.kind,
+        attempt_number: preEntry.attempt_number,
+        model: preEntry.model,
+        pre_hook_event_name: preEntry.hook_event_name,
+        post_hook_event_name: postEntry.hook_event_name,
+        post_status: postEntry.status,
+        post_error: postEntry.error,
+        post_token_usage: postEntry.token_usage,
+        post_response_id: postEntry.response_id,
+        cwdBasename: basename(preEntry.cwd),
+      })
+    }
+    if (Array.isArray(bodies)) {
+      if (bodies.length !== 2) fail(`${sideLabel}: expected 2 model requests, got ${bodies.length}`)
+      const serialized = JSON.stringify(bodies)
+      for (const marker of ['IGNORED-CONTROL', 'SHOULD-NOT-APPEAR']) {
+        if (serialized.includes(marker)) {
+          fail(`${sideLabel}: PreModelRequest observer output leaked model-visible marker ${marker}`)
+        }
+      }
+    }
+    projectedSides[side] = projected
+  }
+  if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
+    fail(`${label}: model request hook payload mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
+  }
+}
+
+function verifyHooksPermissionCaptures({ official, dsh, fail, label }) {
+  const projectedSides = {}
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    const sideLabel = `${label} ${side}`
+    const entries = parseCaptureJsonl(captures, 'permission-log.jsonl', sideLabel)
+    if (entries.length !== 1) fail(`${sideLabel}: expected 1 PermissionRequest hook, got ${entries.length}`)
+    const entry = entries[0]
+    if (entry.hook_event_name !== 'PermissionRequest') fail(`${sideLabel}: hook event=${JSON.stringify(entry.hook_event_name)}`)
+    if (Object.hasOwn(entry, 'tool_use_id')) fail(`${sideLabel}: PermissionRequest hook must not carry tool_use_id`)
+    for (const idField of ['session_id', 'turn_id']) {
+      if (typeof entry[idField] !== 'string' || entry[idField].length === 0) {
+        fail(`${sideLabel}: PermissionRequest ${idField} must be a non-empty string`)
+      }
+    }
+    if (entry.transcript_path !== null && typeof entry.transcript_path !== 'string') {
+      fail(`${sideLabel}: PermissionRequest transcript_path must be string or null`)
+    }
+    projectedSides[side] = {
+      hook_event_name: entry.hook_event_name,
+      permission_mode: entry.permission_mode,
+      tool_name: entry.tool_name,
+      tool_input: entry.tool_input,
+      model: entry.model,
+      cwdBasename: basename(entry.cwd),
+      hasToolUseId: Object.hasOwn(entry, 'tool_use_id'),
+    }
+  }
+  if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
+    fail(`${label}: PermissionRequest hook payload mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
+  }
+  const expected = {
+    hook_event_name: 'PermissionRequest',
+    permission_mode: 'default',
+    tool_name: 'Bash',
+    tool_input: {
+      command: "printf 'PERM-OK'",
+      description: 'run printf',
+      sandbox_permissions: 'require_escalated',
+    },
+    model: 'gpt-5.5',
+    cwdBasename: 'workspace',
+    hasToolUseId: false,
+  }
+  if (JSON.stringify(projectedSides.official) !== JSON.stringify(expected)) {
+    fail(`${label}: PermissionRequest hook payload differs from expected: ${JSON.stringify(projectedSides.official)}`)
+  }
+}
+
+function verifyHooksMcpToolCaptures({ official, dsh, fail, label, officialBodies, dshBodies }) {
+  const projectedSides = {}
+  for (const [side, captures, bodies] of [
+    ['official', official, officialBodies],
+    ['dsh', dsh, dshBodies],
+  ]) {
+    const sideLabel = `${label} ${side}`
+    const entries = parseCaptureJsonl(captures, 'mcp-hook-log.jsonl', sideLabel)
+    if (entries.length !== 2) fail(`${sideLabel}: expected 2 MCP hook tool calls, got ${entries.length}`)
+    const outputs = entries.map((entry) => entry?.arguments?.output)
+    if (!outputs.every((output) => typeof output === 'string')) {
+      fail(`${sideLabel}: MCP hook tool arguments must contain string output: ${JSON.stringify(entries)}`)
+    }
+    if (!outputs[0].includes('MCP-HOOK ') || !outputs[0].includes("printf 'MCP-OK'")) {
+      fail(`${sideLabel}: UserPromptSubmit MCP hook input was not expanded: ${JSON.stringify(outputs[0])}`)
+    }
+    if (!outputs[1].includes('MCP DENIED ') || !outputs[1].includes("printf 'MCP-OK'")) {
+      fail(`${sideLabel}: PreToolUse MCP hook input was not expanded: ${JSON.stringify(outputs[1])}`)
+    }
+    if (JSON.stringify(bodies).includes('${prompt}') || JSON.stringify(bodies).includes('${tool_input.command}')) {
+      fail(`${sideLabel}: unexpanded hook input placeholder leaked into model request`)
+    }
+    if (!JSON.stringify(bodies).includes('MCP-HOOK ') || !JSON.stringify(bodies).includes('MCP DENIED ')) {
+      fail(`${sideLabel}: MCP hook output did not reach the model request`)
+    }
+    projectedSides[side] = entries
+  }
+  if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
+    fail(`${label}: MCP hook input mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
   }
 }
 
@@ -2828,6 +3056,184 @@ process.stdout.write('{}')
   }
 }
 
+function hooksModelRequestScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+process.stdout.write(JSON.stringify({
+  continue: false,
+  decision: 'block',
+  reason: 'IGNORED-CONTROL',
+  hookSpecificOutput: {
+    hookEventName: payload.hook_event_name,
+    additionalContext: 'SHOULD-NOT-APPEAR',
+  },
+}))
+`
+  const hooks = {
+    hooks: {
+      PreModelRequest: [{ hooks: [{ type: 'command', command: hooksCommand('hooks/model-hook.mjs', 'pre-model.jsonl') }] }],
+      PostModelRequest: [{ hooks: [{ type: 'command', command: hooksCommand('hooks/model-hook.mjs', 'post-model.jsonl') }] }],
+    },
+  }
+  return {
+    name: 'hooks-model-request',
+    verifyCaptures: verifyHooksModelRequestCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    captureFiles: ['pre-model.jsonl', 'post-model.jsonl'],
+    prompt: "Use exec_command to run printf 'MODEL-HOOK-OK', then reply with exactly MODEL-HOOK-DONE.",
+    codexHomeFiles: {
+      'hooks/model-hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'fc_hook_model_request',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_hook_model_request',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: "printf 'MODEL-HOOK-OK'", tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        okResponse('MODEL-HOOK-DONE'),
+      ],
+    },
+  }
+}
+
+function hooksPermissionScenario(mode) {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath, mode] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+if (mode === 'allow') {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } },
+  }))
+} else {
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PermissionRequest',
+      decision: { behavior: 'deny', message: 'PERM DENIED: nope' },
+    },
+  }))
+}
+`
+  const command = `${hooksCommand('hooks/permission-hook.mjs', 'permission-log.jsonl')} "${mode}"`
+  const hooks = {
+    hooks: {
+      PermissionRequest: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: `hooks-permission-${mode}`,
+    verifyCaptures: verifyHooksPermissionCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    bypassHookTrust: true,
+    officialConfigArgs: ['-c', 'approval_policy="on-request"'],
+    captureFiles: ['permission-log.jsonl'],
+    prompt: "Use exec_command to run printf 'PERM-OK' with sandbox_permissions require_escalated and justification 'run printf', then reply with exactly PERM-DONE.",
+    codexHomeFiles: {
+      'hooks/permission-hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'fc_hook_permission',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_hook_permission',
+            name: 'exec_command',
+            arguments: JSON.stringify({
+              cmd: "printf 'PERM-OK'",
+              justification: 'run printf',
+              sandbox_permissions: 'require_escalated',
+              tty: false,
+              yield_time_ms: 10000,
+            }),
+          }],
+        },
+        okResponse('PERM-DONE'),
+      ],
+    },
+  }
+}
+
+function hooksMcpToolScenario() {
+  const hooks = {
+    hooks: {
+      UserPromptSubmit: [{
+        hooks: [{
+          type: 'mcp_tool',
+          server: 'hookmock',
+          tool: 'hook',
+          input: {
+            output: '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"MCP-HOOK ${prompt}"}}',
+          },
+        }],
+      }],
+      PreToolUse: [{
+        matcher: 'Bash',
+        hooks: [{
+          type: 'mcp_tool',
+          server: 'hookmock',
+          tool: 'hook',
+          input: {
+            output: '{"decision":"block","reason":"MCP DENIED ${tool_input.command}"}',
+          },
+        }],
+      }],
+    },
+  }
+  return {
+    name: 'hooks-mcp-tool',
+    verifyCaptures: verifyHooksMcpToolCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    captureFiles: ['mcp-hook-log.jsonl'],
+    mcpServers: [{
+      name: 'hookmock',
+      command: process.execPath,
+      args: [mockHookMcpServer, '{{WORKSPACE}}/mcp-hook-log.jsonl'],
+    }],
+    prompt: "Use exec_command to run printf 'MCP-OK', then reply with exactly MCP-DONE.",
+    codexHomeFiles: {
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'fc_hook_mcp_tool',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_hook_mcp_tool',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: "printf 'MCP-OK'", tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        okResponse('MCP-DONE'),
+      ],
+    },
+  }
+}
+
 function baselineScenario(model) {
   return {
     model,
@@ -3599,6 +4005,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     captureFiles,
     usePrompt,
     additionalWritableRoots,
+    mcpServers,
   } = scenario
   const scenarioCwd = scenario.cwd
   const workRoot = await createIsolatedWorkRoot('codex-official-parity-')
@@ -3625,6 +4032,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       mkdir(tmpDir, { recursive: true }),
     ])
     const pathContext = { home, codexHome, dshHome, workspace }
+    const resolvedMcpServers = resolveMcpServers(mcpServers, pathContext)
     const resolvedWorkspaceTextFiles = resolveTextPlaceholders(workspaceTextFiles, pathContext)
     const resolvedCodexHomeFiles = resolveTextPlaceholders(codexHomeFiles, pathContext)
     const resolvedImages = resolveScenarioImages(images, pathContext)
@@ -3649,6 +4057,10 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       ...(effort !== undefined ? ['-c', `model_reasoning_effort="${effort}"`] : []),
       ...(Array.isArray(officialConfigArgs) ? officialConfigArgs : []),
       ...(reviewModel !== undefined ? ['-c', `review_model=${JSON.stringify(reviewModel)}`] : []),
+      ...resolvedMcpServers.flatMap((server) => [
+        '-c', `mcp_servers.${server.name}.command=${JSON.stringify(server.command)}`,
+        '-c', `mcp_servers.${server.name}.args=[${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]`,
+      ]),
     ]
     if (manualCompaction) {
       await runOfficialManualCompaction({
@@ -3761,6 +4173,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       bypassHookTrust,
       hookStates,
       additionalWritableRoots: resolvedAdditionalWritableRoots,
+      mcpServers: resolvedMcpServers,
     }))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
@@ -3888,7 +4301,14 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     }
 
     if (typeof scenario.verifyCaptures === 'function') {
-      scenario.verifyCaptures({ official: officialCaptures, dsh: dshCaptures, fail, label: displayName })
+      scenario.verifyCaptures({
+        official: officialCaptures,
+        dsh: dshCaptures,
+        fail,
+        label: displayName,
+        officialBodies,
+        dshBodies,
+      })
     }
     if (officialBodies.length !== dshBodies.length) {
       fail(`parity request count mismatch for ${displayName}: official=${officialBodies.length}, dsh=${dshBodies.length}`)
@@ -4133,6 +4553,10 @@ function hooksScenarios() {
     hooksConfigCompatScenario(),
     hooksRewriteImageScenario(),
     hooksEnvScenario(),
+    hooksModelRequestScenario(),
+    hooksPermissionScenario('allow'),
+    hooksPermissionScenario('deny'),
+    hooksMcpToolScenario(),
   ]
 }
 const scenarios = args.scenario === 'tools'
@@ -4296,6 +4720,14 @@ const scenarios = args.scenario === 'tools'
     ? [hooksRewriteImageScenario()]
   : args.scenario === 'hooks-env'
     ? [hooksEnvScenario()]
+  : args.scenario === 'hooks-model-request'
+    ? [hooksModelRequestScenario()]
+  : args.scenario === 'hooks-permission-allow'
+    ? [hooksPermissionScenario('allow')]
+  : args.scenario === 'hooks-permission-deny'
+    ? [hooksPermissionScenario('deny')]
+  : args.scenario === 'hooks-mcp-tool'
+    ? [hooksMcpToolScenario()]
   : args.scenario === 'classic-tools'
     ? [classicToolScenario()]
     : args.scenario === 'rlite-tools'

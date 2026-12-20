@@ -47,6 +47,12 @@ export function apply(ctx, config = {}) {
     updatePlanEnabled: config.enableUpdatePlan === true,
     codeModeAllToolsSchema: config.codeModeAllToolsSchema ?? config.features?.code_mode_all_tools_schema,
     reviewModel: config.reviewModel ?? config.review_model,
+    hooksEnabled: config.hooks !== false,
+    hookModel: config.hookModel,
+    hooksTrustProject: config.hooksTrustProject,
+    hooksBypassTrust: config.hooksBypassTrust,
+    hookStates: config.hookStates,
+    hookOutputDir: config.hookOutputDir,
   })
   const state = {
     startInjected: new Set(),
@@ -129,6 +135,7 @@ export function apply(ctx, config = {}) {
       trustProject: config.hooksTrustProject === true,
       bypassHookTrust: config.hooksBypassTrust,
       hookStates: config.hookStates,
+      hookOutputDir: config.hookOutputDir,
     })
   }
   // `commands` is an optional service; use the dependency-scoped child so the

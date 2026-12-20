@@ -299,15 +299,26 @@ export async function requestToolEscalation(ctx, exec, policy, options = {}) {
   if (approver === undefined || typeof approver.request !== 'function' || exec?.agent === undefined) {
     throw new Error('sandbox_permissions require_escalated was not approved')
   }
-  const outcome = await approver.request({
+  const request = {
     agent: exec.agent,
     toolName: options.toolName ?? 'exec_command',
     ...(exec.callId !== undefined ? { callId: exec.callId } : {}),
     reason: `escalate sandbox to ${requestedMode}: ${justification}`,
     ...(exec.signal !== undefined ? { signal: exec.signal } : {}),
-  })
+    ...(typeof options.hookToolName === 'string' ? { hookToolName: options.hookToolName } : {}),
+    ...(options.hookToolInput !== undefined ? { hookToolInput: options.hookToolInput } : {}),
+    ...(typeof options.hookCwd === 'string' ? { hookCwd: options.hookCwd } : {}),
+  }
+  const outcome = await approver.request(request)
   if (outcome !== 'allowed-once') {
     if (exec.signal?.aborted) throw exec.signal.reason ?? new Error('aborted')
+    if (typeof request.__codexHookDenied?.message === 'string' && request.__codexHookDenied.message.length > 0) {
+      const message = request.__codexHookDenied.message
+      if ((options.toolName ?? 'exec_command') === 'exec_command') {
+        throw new Error(`exec_command failed: CreateProcess { message: ${JSON.stringify(`Rejected(${JSON.stringify(message)})`)} }`)
+      }
+      throw new Error(message)
+    }
     throw new Error('sandbox_permissions require_escalated was not approved')
   }
   return { ...policy, mode: requestedMode }

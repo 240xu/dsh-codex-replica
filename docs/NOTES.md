@@ -43,9 +43,13 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   session IDs and `{{match.N}}` fixture matching), plus the hooks scenarios
   (`--scenario hooks`, or individually `hooks-context`, `hooks-deny`,
   `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
-  `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`) covering
+  `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,
+  `hooks-model-request`, `hooks-permission-allow`, `hooks-permission-deny`,
+  `hooks-mcp-tool`) covering
   model-visible hook context/deny/`updatedInput`/post-block/Stop-continuation
-  behavior, config compatibility, and hook cwd/environment logs. Hook scenarios
+  behavior, config compatibility, hook cwd/environment logs, Pre/PostModelRequest
+  observer payloads, PermissionRequest allow/deny, and `mcp_tool` handlers with
+  placeholder expansion. Hook scenarios
   pass official `--dangerously-bypass-hook-trust` for trusted fixtures and wire
   the replica preset's `hooksBypassTrust`/`hookStates`; `hooks-untrusted` sets
   `hooksBypassTrust: false` so both sides skip untrusted hooks. Captured
@@ -112,7 +116,8 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
    - local `SubagentStop` runs on serial `agent/turn-stopping` and steers a
      `<hook_prompt>` continuation when blocked (external subagents still use
      observe-only `subagent/end`);
-   - regression tests added for both paths; hooks suite 38/38 passing.
+   - regression tests added for both paths; hooks suite initially 38/38
+     passing (current suite 47/47; see item 16).
 2. [x] **PreCompact/PostCompact + compaction selection/carryover**:
    - [x] PreCompact/PostCompact hooks via a bundle plugin loaded inside the
      preset's isolated `compaction` group (`src/compaction-entry.js`): wraps the
@@ -332,6 +337,31 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       `list_agents`/`path_prefix`, non-fork child tool pruning, explicit
       classic `resume_agent` `pending_init`/cold-resume/completion-notice
       behavior, and order-independent unordered parity matching.
+
+16. [x] **Round 3 hook event/handler parity** — implemented bundle-only with
+    unit tests and deterministic parity scenarios:
+    - `PreModelRequest`/`PostModelRequest` observers dispatched by the
+      Responses transport around sampling/foreground-compaction requests
+      (request/attempt/response/usage/status payloads, failed-retry
+      `request_id` reuse, observer stdout ignored, auxiliary requests skipped);
+    - `PermissionRequest` via a prepended `approval/request` listener with
+      Codex payload mapping, allow/deny/multi-handler semantics, exit-2 and
+      unsupported-output fail-closed parsing, and exact `exec_command`
+      escalation-denial error text;
+    - `Interrupt` observer on root user `turn/end` aborts with strict
+      `systemMessage` output and 1 s/3 s timeout limits;
+    - `mcp_tool` handlers with `${path}` placeholder expansion, direct
+      `ctx.tools` MCP execution (no recursive hooks/approval), preserved
+      `structuredContent`, and MCP error/tool-unavailable failure handling;
+    - `updatedMCPToolOutput` and `permissionDecision:"ask"` remain rejected by
+      both official Codex and the replica, with regression tests;
+    - new parity scenarios `hooks-model-request`, `hooks-permission-allow`,
+      `hooks-permission-deny`, and `hooks-mcp-tool` plus `hooks-config-compat`
+      now expecting the executed PreModelRequest observer; hooks unit suite is
+      now 47/47 passing. Residuals (Interrupt timing/cancel harness,
+      background_compaction, rollout budget pricing, hidden MCP servers,
+      non-exec approval error text, legacy forwarding transport) are documented
+      in `docs/PARITY.md`.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

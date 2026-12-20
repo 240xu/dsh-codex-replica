@@ -22,6 +22,12 @@ export function setPresetTransportConfig(config = {}) {
   // Preserve the exact configured slug: official model lookup is case- and
   // whitespace-sensitive (longest prefix / namespaced suffix matching).
   if (typeof reviewModel === 'string') next.reviewModel = reviewModel
+  if (config.hooksEnabled !== undefined) next.hooksEnabled = config.hooksEnabled === true
+  if (typeof config.hookModel === 'string') next.hookModel = config.hookModel
+  if (config.hooksTrustProject !== undefined) next.hooksTrustProject = config.hooksTrustProject === true
+  if (config.hooksBypassTrust !== undefined) next.hooksBypassTrust = config.hooksBypassTrust
+  if (config.hookStates !== undefined) next.hookStates = config.hookStates
+  if (typeof config.hookOutputDir === 'string') next.hookOutputDir = config.hookOutputDir
   presetTransportConfig = next
   return next
 }
@@ -37,7 +43,10 @@ export function resetPresetTransportConfig() {
 export function presetConfigOverrides(config = {}) {
   const preset = getPresetTransportConfig()
   const overrides = {}
-  for (const key of ['mcpTools', 'extraTools', 'includeDshSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel']) {
+  for (const key of [
+    'mcpTools', 'extraTools', 'includeDshSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel',
+    'hooksEnabled', 'hookModel', 'hooksTrustProject', 'hooksBypassTrust', 'hookStates', 'hookOutputDir',
+  ]) {
     if (preset[key] !== undefined) overrides[key] = preset[key]
   }
   const instructions = snapshotMcpServerInstructions()

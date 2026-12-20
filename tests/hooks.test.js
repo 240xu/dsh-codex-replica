@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { waitForCondition } from './helpers/async.js'
 import {
   discoverHookFiles,
@@ -15,6 +15,7 @@ import {
   parseHooksConfig,
   registerHooks,
   runHookEvent,
+  runModelRequestHook,
 } from '../src/hooks.js'
 
 test('Codex hook matcher supports exact alternation and regex', () => {
@@ -1720,6 +1721,741 @@ test('registerHooks enforces trusted hookStates for SessionStart context and Pre
   } finally {
     if (previous === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+function shellQuote(value) {
+  return `"${String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`
+}
+
+function nodeScriptCommand(scriptPath, ...args) {
+  return [shellQuote(process.execPath), shellQuote(scriptPath), ...args.map(shellQuote)].join(' ')
+}
+
+async function writeHookHome(dir, hooks, files = {}) {
+  const home = join(dir, 'home')
+  await mkdir(home, { recursive: true })
+  for (const [relativePath, content] of Object.entries(files)) {
+    const target = join(home, relativePath)
+    await mkdir(dirname(target), { recursive: true })
+    await writeFile(target, content, 'utf8')
+  }
+  await writeFile(join(home, 'hooks.json'), JSON.stringify({ hooks }, null, 2), 'utf8')
+  return home
+}
+
+async function readJsonl(path) {
+  const raw = await readFile(path, 'utf8')
+  return raw.split('\n').filter((line) => line.length > 0).map((line) => JSON.parse(line))
+}
+
+test('hooks.json parser accepts mcp_tool handlers, skips prompt/agent handlers, and fails closed on invalid mcp_tool config', () => {
+  const parsed = parseHooksConfig({
+    hooks: {
+      UserPromptSubmit: [{
+        hooks: [
+          {
+            type: 'mcp_tool',
+            server: 'hookmock',
+            tool: 'hook',
+            input: { output: '${prompt}' },
+            timeout: 5,
+            onFailure: 'block',
+            includeWorkspaceRoots: true,
+            additionalContextLimit: 100,
+            statusMessage: 'running mcp hook',
+          },
+          { type: 'prompt' },
+          { type: 'agent' },
+        ],
+      }],
+    },
+  })
+  assert.equal(parsed.UserPromptSubmit.length, 1)
+  assert.equal(parsed.UserPromptSubmit[0].hooks.length, 1)
+  const hook = parsed.UserPromptSubmit[0].hooks[0]
+  assert.equal(hook.type, 'mcp_tool')
+  assert.equal(hook.server, 'hookmock')
+  assert.equal(hook.tool, 'hook')
+  assert.deepEqual(hook.input, { output: '${prompt}' })
+  assert.equal(hook.timeoutSec, 5)
+  assert.equal(hook.async, false)
+  assert.equal(hook.onFailure, 'block')
+  assert.equal(hook.includeWorkspaceRoots, true)
+  assert.equal(hook.additionalContextLimit, 100)
+  assert.equal(hook.statusMessage, 'running mcp hook')
+  for (const bad of [
+    { type: 'mcp_tool', server: '', tool: 'hook' },
+    { type: 'mcp_tool', server: 'hookmock', tool: '' },
+    { type: 'mcp_tool', server: 'hookmock', tool: 'hook', input: [] },
+    { type: 'mcp_tool', server: 'hookmock', tool: 'hook', async: true },
+    { type: 'mcp_tool', server: 'hookmock', tool: 'hook', timeout: -1 },
+  ]) {
+    assert.deepEqual(parseHooksConfig({ hooks: { PreToolUse: [{ hooks: [bad] }] } }), {})
+  }
+})
+
+test('mcp_tool handlers participate in trusted hookStates hash gating', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-mcp-trust-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    process.env.CODEX_HOME = await writeHookHome(dir, {
+      UserPromptSubmit: [{
+        hooks: [{ type: 'mcp_tool', server: 'srv', tool: 'hook', input: { output: '${prompt}' } }],
+      }],
+    })
+    assert.deepEqual(loadHooksConfig(dir, { bypassHookTrust: false, hookStates: {} }), {})
+    const bypassed = loadHooksConfig(dir, { bypassHookTrust: true })
+    const hook = bypassed.UserPromptSubmit[0].hooks[0]
+    assert.equal(hook.type, 'mcp_tool')
+    assert.match(hook.hash, /^sha256:/)
+    const trusted = loadHooksConfig(dir, {
+      bypassHookTrust: false,
+      hookStates: { [hook.key]: { trustedHash: hook.hash } },
+    })
+    assert.equal(trusted.UserPromptSubmit[0].hooks[0].server, 'srv')
+    assert.deepEqual(loadHooksConfig(dir, {
+      bypassHookTrust: false,
+      hookStates: { [hook.key]: { trustedHash: 'sha256:stale' } },
+    }), {})
+    assert.deepEqual(loadHooksConfig(dir, {
+      bypassHookTrust: false,
+      hookStates: { [hook.key]: { enabled: false, trustedHash: hook.hash } },
+    }), {})
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('mcp_tool hooks expand ${path} placeholders, call ctx.tools directly, and surface MCP errors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-mcp-'))
+  try {
+    const calls = []
+    const execCalls = []
+    const tool = {
+      name: 'mcp__srv__hook',
+      async execute(args, exec) {
+        execCalls.push({ args, exec })
+        return {
+          content: [{ type: 'text', text: args.output }],
+          structuredContent: { price: 7 },
+          isError: false,
+        }
+      },
+    }
+    const agent = { id: 'agent-mcp', session: { id: 'sess-mcp' } }
+    const ctx = {
+      tools: {
+        get(name, requestedAgent) {
+          calls.push({ name, requestedAgent })
+          return name === 'mcp__srv__hook' ? tool : undefined
+        },
+      },
+    }
+    const payload = {
+      hook_event_name: 'UserPromptSubmit',
+      prompt: 'hello world',
+      tool_input: { command: 'ls -la' },
+    }
+    const config = parseHooksConfig({
+      hooks: {
+        UserPromptSubmit: [{
+          hooks: [{
+            type: 'mcp_tool',
+            server: 'srv',
+            tool: 'hook',
+            input: {
+              output: '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"MCP ${prompt}"}}',
+              whole: '${prompt}',
+              embedded: 'x ${tool_input.command}',
+              object: '${tool_input}',
+              list: ['${prompt}'],
+            },
+          }],
+        }],
+      },
+    })
+    const outcome = await runHookEvent(config, 'UserPromptSubmit', payload, { cwd: dir, ctx, agent })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, 'mcp__srv__hook')
+    assert.equal(calls[0].requestedAgent, agent)
+    assert.equal(execCalls[0].exec.agent, agent)
+    assert.equal(execCalls[0].args.output, '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"MCP hello world"}}')
+    assert.equal(execCalls[0].args.whole, 'hello world')
+    assert.equal(execCalls[0].args.embedded, 'x ls -la')
+    assert.deepEqual(execCalls[0].args.object, { command: 'ls -la' })
+    assert.deepEqual(execCalls[0].args.list, ['hello world'])
+    assert.equal(outcome.results[0].parsed.invalidReason, undefined)
+    assert.deepEqual(outcome.results[0].result.structuredContent, { price: 7 })
+    assert.equal(outcome.additionalContexts.length, 1)
+    assert.equal(outcome.additionalContexts[0], 'MCP hello world')
+
+    const unavailable = parseHooksConfig({
+      hooks: {
+        UserPromptSubmit: [{ hooks: [{ type: 'mcp_tool', server: 'missing', tool: 'hook', input: {} }] }],
+      },
+    })
+    const unavailableOutcome = await runHookEvent(unavailable, 'UserPromptSubmit', payload, { cwd: dir, ctx, agent })
+    assert.match(unavailableOutcome.results[0].parsed.invalidReason, /MCP hook tool "missing\/hook" is unavailable/)
+
+    const failingCtx = {
+      tools: {
+        get() {
+          return { execute: async () => ({ content: [{ type: 'text', text: 'mcp failed' }], isError: true }) }
+        },
+      },
+    }
+    const failingConfig = parseHooksConfig({
+      hooks: {
+        UserPromptSubmit: [{ hooks: [{ type: 'mcp_tool', server: 'srv', tool: 'hook', input: {}, onFailure: 'block' }] }],
+      },
+    })
+    const failingOutcome = await runHookEvent(failingConfig, 'UserPromptSubmit', payload, { cwd: dir, ctx: failingCtx, agent })
+    assert.equal(failingOutcome.results[0].parsed.invalidReason, 'MCP tool returned an error: mcp failed')
+    assert.equal(failingOutcome.decision, 'deny')
+    assert.match(failingOutcome.reason, /UserPromptSubmit hook failed/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('PreModelRequest/PostModelRequest hooks are observers: payloads match Codex and control output is ignored', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-model-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const log = join(dir, 'model-log.jsonl')
+    const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+process.stdout.write(JSON.stringify({
+  continue: false,
+  decision: 'block',
+  reason: 'IGNORED-CONTROL',
+  hookSpecificOutput: { hookEventName: payload.hook_event_name, additionalContext: 'SHOULD-NOT-APPEAR' },
+}))
+`
+    const scriptPath = join(dir, 'model-hook.mjs')
+    await writeFile(scriptPath, script, 'utf8')
+    const command = nodeScriptCommand(scriptPath, log)
+    process.env.CODEX_HOME = await writeHookHome(dir, {
+      PreModelRequest: [{ hooks: [{ type: 'command', command }] }],
+      PostModelRequest: [{ hooks: [{ type: 'command', command }] }],
+    })
+    const base = {
+      kind: 'sampling',
+      requestId: 'req-1',
+      attemptNumber: 1,
+      sessionId: 'sess-1',
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      cwd: dir,
+      transcriptPath: null,
+      model: 'gpt-5.5',
+    }
+    const pre = await runModelRequestHook({}, { ...base, event: 'PreModelRequest' }, { enabled: true, cwd: dir })
+    assert.equal(pre.decision, undefined)
+    assert.equal(pre.stop, false)
+    assert.equal(pre.invalidReason, undefined)
+    assert.deepEqual(pre.additionalContexts, [])
+    const post = await runModelRequestHook({}, {
+      ...base,
+      event: 'PostModelRequest',
+      status: 'completed',
+      error: null,
+      tokenUsage: {
+        input_tokens: 10,
+        cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
+        output_tokens: 2,
+        reasoning_output_tokens: 0,
+        total_tokens: 12,
+      },
+      responseId: 'resp_1',
+    }, { enabled: true, cwd: dir })
+    assert.equal(post.decision, undefined)
+    assert.equal(post.stop, false)
+    assert.equal(post.invalidReason, undefined)
+    assert.deepEqual(post.additionalContexts, [])
+    const entries = await readJsonl(log)
+    assert.equal(entries.length, 2)
+    assert.deepEqual(Object.keys(entries[0]), [
+      'kind', 'request_id', 'attempt_number', 'session_id', 'thread_id', 'turn_id',
+      'cwd', 'transcript_path', 'model', 'hook_event_name',
+    ])
+    assert.deepEqual(Object.keys(entries[1]), [
+      'kind', 'request_id', 'attempt_number', 'session_id', 'thread_id', 'turn_id',
+      'cwd', 'transcript_path', 'model', 'hook_event_name', 'status', 'error', 'token_usage', 'response_id',
+    ])
+    assert.equal(entries[0].hook_event_name, 'PreModelRequest')
+    assert.equal(entries[1].hook_event_name, 'PostModelRequest')
+    assert.equal(entries[1].status, 'completed')
+    assert.equal(entries[1].error, null)
+    assert.equal(entries[1].response_id, 'resp_1')
+    assert.equal(entries[1].token_usage.total_tokens, 12)
+
+    // A failing observer is recorded but still cannot veto the model request.
+    const failCommand = nodeScriptCommand(join(dir, 'missing-script.mjs'))
+    process.env.CODEX_HOME = await writeHookHome(join(dir, 'fail-home'), {
+      PostModelRequest: [{ hooks: [{ type: 'command', command: failCommand }] }],
+    })
+    const failed = await runModelRequestHook({}, { ...base, event: 'PostModelRequest', status: 'failed', error: 'boom' }, { enabled: true, cwd: dir })
+    assert.equal(failed.decision, undefined)
+    assert.equal(failed.stop, false)
+    assert.ok(failed.results[0].parsed.invalidReason)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('PermissionRequest output parsing accepts allow/deny and fails closed on unsupported decisions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-perm-parse-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const script = `import { readFileSync } from 'node:fs'
+const mode = process.argv[2]
+if (mode === 'exit2stderr') { process.stderr.write('exit2 reason'); process.exit(2) }
+if (mode === 'exit2nostderr') process.exit(2)
+const outputs = {
+  allow: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } },
+  deny: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message: 'PERM DENIED: nope' } } },
+  denymsgless: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny' } } },
+  updated: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow', updatedInput: { command: 'x' } } } },
+  perms: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow', updatedPermissions: [] } } },
+  interrupt: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow', interrupt: true } } },
+  continue: { continue: false, hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } },
+  stopreason: { stopReason: 'x', hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } },
+  suppress: { suppressOutput: true, hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } },
+  empty: {},
+  plain: 'hello',
+  interruptextra: { systemMessage: 'WARN', continue: false },
+  interruptok: { systemMessage: 'WARN' },
+  pretoolask: { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' } },
+  postmcp: { hookSpecificOutput: { hookEventName: 'PostToolUse', updatedMCPToolOutput: {} } },
+}
+const output = outputs[mode]
+process.stdout.write(typeof output === 'string' ? output : JSON.stringify(output))
+`
+    const scriptPath = join(dir, 'hook.mjs')
+    await writeFile(scriptPath, script, 'utf8')
+    process.env.CODEX_HOME = await writeHookHome(join(dir, 'empty-home'), {})
+    const runPermission = async (mode, event = 'PermissionRequest') => {
+      const command = nodeScriptCommand(scriptPath, mode)
+      const config = parseHooksConfig({
+        hooks: { [event]: [{ hooks: [{ type: 'command', command }] }] },
+      })
+      return runHookEvent(config, event, { hook_event_name: event, tool_name: 'Bash', tool_input: { command: 'ls' } }, { cwd: dir })
+    }
+    assert.equal((await runPermission('allow')).decision, 'allow')
+    const denied = await runPermission('deny')
+    assert.equal(denied.decision, 'deny')
+    assert.equal(denied.reason, 'PERM DENIED: nope')
+    assert.equal((await runPermission('denymsgless')).reason, 'PermissionRequest hook denied approval')
+    const exit2 = await runPermission('exit2stderr')
+    assert.equal(exit2.decision, 'deny')
+    assert.equal(exit2.reason, 'exit2 reason')
+    const exit2NoStderr = await runPermission('exit2nostderr')
+    assert.equal(exit2NoStderr.decision, undefined)
+    assert.equal(exit2NoStderr.results[0].parsed.invalidReason, 'PermissionRequest hook exited with code 2 but did not write a denial reason to stderr')
+    assert.equal((await runPermission('updated')).results[0].parsed.invalidReason, 'PermissionRequest hook returned unsupported updatedInput')
+    assert.equal((await runPermission('perms')).results[0].parsed.invalidReason, 'PermissionRequest hook returned unsupported updatedPermissions')
+    assert.equal((await runPermission('interrupt')).results[0].parsed.invalidReason, 'PermissionRequest hook returned unsupported interrupt:true')
+    assert.equal((await runPermission('continue')).results[0].parsed.invalidReason, 'PermissionRequest hook returned unsupported continue:false')
+    assert.equal((await runPermission('stopreason')).results[0].parsed.invalidReason, 'PermissionRequest hook returned unsupported stopReason')
+    assert.equal((await runPermission('suppress')).results[0].parsed.invalidReason, 'PermissionRequest hook returned unsupported suppressOutput')
+    const empty = await runPermission('empty')
+    assert.equal(empty.decision, undefined)
+    assert.equal(empty.results[0].parsed.invalidReason, undefined)
+
+    const allowCommand = nodeScriptCommand(scriptPath, 'allow')
+    const denyCommand = nodeScriptCommand(scriptPath, 'deny')
+    const multi = parseHooksConfig({
+      hooks: {
+        PermissionRequest: [{
+          hooks: [
+            { type: 'command', command: allowCommand },
+            { type: 'command', command: denyCommand },
+          ],
+        }],
+      },
+    })
+    const multiOutcome = await runHookEvent(multi, 'PermissionRequest', { hook_event_name: 'PermissionRequest' }, { cwd: dir })
+    assert.equal(multiOutcome.decision, 'deny')
+    assert.equal(multiOutcome.reason, 'PERM DENIED: nope')
+
+    const plainInterrupt = await runPermission('plain', 'Interrupt')
+    assert.equal(plainInterrupt.results[0].parsed.invalidReason, 'Interrupt hook returned non-JSON stdout')
+    const extraInterrupt = await runPermission('interruptextra', 'Interrupt')
+    assert.equal(extraInterrupt.results[0].parsed.invalidReason, 'hook returned unsupported field: continue')
+    const okInterrupt = await runPermission('interruptok', 'Interrupt')
+    assert.equal(okInterrupt.results[0].parsed.invalidReason, undefined)
+    assert.equal(okInterrupt.systemMessage, 'WARN')
+    const blockingInterrupt = parseHooksConfig({
+      hooks: {
+        Interrupt: [{
+          hooks: [{ type: 'command', command: nodeScriptCommand(scriptPath, 'plain'), onFailure: 'block' }],
+        }],
+      },
+    })
+    const blockingOutcome = await runHookEvent(blockingInterrupt, 'Interrupt', { hook_event_name: 'Interrupt' }, { cwd: dir })
+    assert.equal(blockingOutcome.decision, 'deny')
+    assert.match(blockingOutcome.reason, /Interrupt hook failed/)
+    assert.equal((await runPermission('pretoolask', 'PreToolUse')).results[0].parsed.invalidReason, 'PreToolUse hook returned unsupported permissionDecision:ask')
+    assert.equal((await runPermission('postmcp', 'PostToolUse')).results[0].parsed.invalidReason, 'PostToolUse hook returned unsupported updatedMCPToolOutput')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('approval/request listener dispatches PermissionRequest hooks with prepend and deny message propagation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-perm-listener-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const log = join(dir, 'permission-log.jsonl')
+    const modePath = join(dir, 'mode.txt')
+    await writeFile(modePath, 'allow', 'utf8')
+    const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [modePath, logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+const mode = readFileSync(modePath, 'utf8').trim()
+if (mode === 'allow') {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } }))
+} else if (mode === 'deny') {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message: 'PERM DENIED: nope' } } }))
+} else {
+  process.stdout.write('{}')
+}
+`
+    const scriptPath = join(dir, 'permission-hook.mjs')
+    await writeFile(scriptPath, script, 'utf8')
+    const command = nodeScriptCommand(scriptPath, modePath, log)
+    process.env.CODEX_HOME = await writeHookHome(dir, {
+      PermissionRequest: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+    })
+    const listeners = new Map()
+    const agent = { id: 'agent-perm', session: { id: 'sess-perm', header: { cwd: dir, agentPreset: 'codex' } }, inject() {} }
+    const ctx = {
+      on(event, handler, opts) { listeners.set(event, { handler, opts }) },
+      get(name) {
+        if (name === 'agents') return { list: () => [agent], get: (id) => (id === agent.id ? agent : undefined) }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const approval = listeners.get('approval/request')
+    assert.equal(approval.opts?.prepend, true)
+    await listeners.get('tools/pre-execute').handler(
+      {
+        name: 'exec_command',
+        arguments: { cmd: 'ls', justification: 'run ls', sandbox_permissions: 'require_escalated' },
+        callId: 'call-perm-1',
+        agent,
+        signal: undefined,
+      },
+      async () => ({ kind: 'allow' }),
+    )
+    const allowedRequest = { agent, toolName: 'exec_command', callId: 'call-perm-1', reason: 'escalate' }
+    assert.equal(await approval.handler(allowedRequest, async () => 'unavailable'), 'allowed-once')
+    const entries = await readJsonl(log)
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].hook_event_name, 'PermissionRequest')
+    assert.equal(entries[0].tool_name, 'Bash')
+    assert.deepEqual(entries[0].tool_input, {
+      command: 'ls',
+      description: 'run ls',
+      sandbox_permissions: 'require_escalated',
+    })
+    assert.equal(entries[0].permission_mode, 'default')
+    assert.equal(Object.hasOwn(entries[0], 'tool_use_id'), false)
+    assert.equal(entries[0].session_id, 'sess-perm')
+
+    await writeFile(modePath, 'deny', 'utf8')
+    await listeners.get('tools/pre-execute').handler(
+      {
+        name: 'exec_command',
+        arguments: { cmd: 'ls', justification: 'run ls', sandbox_permissions: 'require_escalated' },
+        callId: 'call-perm-2',
+        agent,
+        signal: undefined,
+      },
+      async () => ({ kind: 'allow' }),
+    )
+    const deniedRequest = { agent, toolName: 'exec_command', callId: 'call-perm-2', reason: 'escalate' }
+    assert.equal(await approval.handler(deniedRequest, async () => 'unavailable'), 'rejected')
+    assert.equal(deniedRequest.__codexHookDenied?.message, 'PERM DENIED: nope')
+
+    const { requestToolEscalation } = await import('../src/policy.js')
+    const policyCtx = {
+      get(name) {
+        if (name === 'agents') return ctx.get('agents')
+        if (name === 'approval') {
+          return { request: (request) => approval.handler(request, async () => 'unavailable') }
+        }
+        return undefined
+      },
+      workingDirectory: ctx.workingDirectory,
+    }
+    await assert.rejects(
+      () => requestToolEscalation(
+        policyCtx,
+        { agent, callId: 'call-perm-3', signal: undefined },
+        { mode: 'workspace-write' },
+        {
+          requestedMode: 'danger-full-access',
+          justification: 'run ls',
+          toolName: 'exec_command',
+          hookToolName: 'Bash',
+          hookToolInput: { command: 'ls', description: 'run ls', sandbox_permissions: 'require_escalated' },
+          hookCwd: dir,
+        },
+      ),
+      (error) => {
+        assert.equal(error.message, 'exec_command failed: CreateProcess { message: "Rejected(\\"PERM DENIED: nope\\")" }')
+        return true
+      },
+    )
+
+    await writeFile(modePath, 'empty', 'utf8')
+    const fallback = await approval.handler(
+      { agent, toolName: 'exec_command', callId: 'call-perm-4', hookToolName: 'Bash', hookToolInput: { command: 'ls' } },
+      async () => 'next-outcome',
+    )
+    assert.equal(fallback, 'next-outcome')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('PermissionRequest matches apply_patch through Write/Edit matcher aliases and maps its payload', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-perm-alias-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const log = join(dir, 'permission-log.jsonl')
+    const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } }))
+`
+    const scriptPath = join(dir, 'permission-hook.mjs')
+    await writeFile(scriptPath, script, 'utf8')
+    const command = nodeScriptCommand(scriptPath, log)
+    process.env.CODEX_HOME = await writeHookHome(dir, {
+      PermissionRequest: [{ matcher: 'Write', hooks: [{ type: 'command', command }] }],
+    })
+    const listeners = new Map()
+    const agent = { id: 'agent-patch', session: { id: 'sess-patch', header: { cwd: dir, agentPreset: 'codex' } }, inject() {} }
+    const ctx = {
+      on(event, handler, opts) { listeners.set(event, { handler, opts }) },
+      get(name) {
+        if (name === 'agents') return { list: () => [agent], get: (id) => (id === agent.id ? agent : undefined) }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const patch = '*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch'
+    await listeners.get('tools/pre-execute').handler(
+      { name: 'apply_patch', arguments: { input: patch }, callId: 'call-patch-1', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    const result = await listeners.get('approval/request').handler(
+      { agent, toolName: 'apply_patch', callId: 'call-patch-1', reason: 'write outside workspace' },
+      async () => 'unavailable',
+    )
+    assert.equal(result, 'allowed-once')
+    const entries = await readJsonl(log)
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].tool_name, 'apply_patch')
+    assert.deepEqual(entries[0].tool_input, { command: patch })
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Interrupt hook runs on root user turn aborts, skips subagents and non-user aborts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-interrupt-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const log = join(dir, 'interrupt-log.jsonl')
+    const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+process.stdout.write(JSON.stringify({ systemMessage: 'INTERRUPT-WARN' }))
+`
+    const scriptPath = join(dir, 'interrupt-hook.mjs')
+    await writeFile(scriptPath, script, 'utf8')
+    const command = nodeScriptCommand(scriptPath, log)
+    process.env.CODEX_HOME = await writeHookHome(dir, {
+      Interrupt: [{ hooks: [{ type: 'command', command }] }],
+    })
+    const listeners = new Map()
+    const agent = { id: 'agent-int', session: { id: 'sess-int', header: { cwd: dir, agentPreset: 'codex' } }, inject() {} }
+    const ctx = {
+      on(event, handler, opts) { listeners.set(event, { handler, opts }) },
+      get(name) {
+        if (name === 'agents') return { list: () => [agent], get: (id) => (id === agent.id ? agent : undefined) }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const sessionEvent = listeners.get('session/event').handler
+    await sessionEvent(agent.session, {
+      type: 'turn/end',
+      data: { turn: 2, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+    })
+    const entries = await readJsonl(log)
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].hook_event_name, 'Interrupt')
+    assert.equal(entries[0].session_id, 'sess-int')
+    assert.equal(entries[0].turn_id, '2')
+    assert.equal(entries[0].cwd, dir)
+    assert.equal(entries[0].model, 'gpt-5.5')
+    assert.equal(entries[0].permission_mode, 'default')
+    assert.equal(Object.hasOwn(entries[0], 'last_assistant_message'), false)
+    assert.equal(Object.hasOwn(entries[0], 'tool_name'), false)
+
+    const subagentSession = { id: 'sess-sub', header: { cwd: dir, agentPreset: 'codex', origin: 'subagent' } }
+    await sessionEvent(subagentSession, {
+      type: 'turn/end',
+      data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } },
+    })
+    await sessionEvent(agent.session, {
+      type: 'turn/end',
+      data: { turn: 3, reason: { kind: 'aborted', reason: { kind: 'disposed' } } },
+    })
+    assert.equal((await readJsonl(log)).length, 1)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Responses transport dispatches model request observers and reuses request_id across retries', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-transport-'))
+  const previousHome = process.env.CODEX_HOME
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  try {
+    const preLog = join(dir, 'pre.jsonl')
+    const postLog = join(dir, 'post.jsonl')
+    const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+process.stdout.write(JSON.stringify({
+  continue: false,
+  decision: 'block',
+  reason: 'IGNORED-MODEL-HOOK',
+  hookSpecificOutput: { hookEventName: payload.hook_event_name, additionalContext: 'SHOULD-NOT-APPEAR' },
+}))
+`
+    const scriptPath = join(dir, 'model-hook.mjs')
+    await writeFile(scriptPath, script, 'utf8')
+    process.env.CODEX_HOME = await writeHookHome(dir, {
+      PreModelRequest: [{ hooks: [{ type: 'command', command: nodeScriptCommand(scriptPath, preLog) }] }],
+      PostModelRequest: [{ hooks: [{ type: 'command', command: nodeScriptCommand(scriptPath, postLog) }] }],
+    })
+    process.env.WBCN_API_KEY = 'test-key'
+    const { streamResponses } = await import('../src/responses-transport.js')
+    const state = { sessions: new Map() }
+    const ctx = {
+      get(name) {
+        if (name === 'sessions') return { get: () => undefined }
+        return undefined
+      },
+    }
+    const options = {
+      model: 'gpt-5.5',
+      sessionId: 'sess-model-transport',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    }
+    const sse = (events) => new Response(
+      events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''),
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    )
+    const completed = (responseId, usage) => sse([
+      { type: 'response.output_item.added', output_index: 0, item: { id: 'msg_1', type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+      { type: 'response.output_item.done', output_index: 0, item: { id: 'msg_1', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+      { type: 'response.completed', response: { id: responseId, status: 'completed', output: [], usage } },
+    ])
+    const bodies = []
+    const run = async (responseFactory) => {
+      globalThis.fetch = async (_url, init) => {
+        bodies.push(JSON.parse(init.body))
+        return responseFactory()
+      }
+      for await (const _chunk of streamResponses(ctx, options, { __state: state, hooksEnabled: true, hookModel: 'gpt-5.5' })) {
+        // drain
+      }
+    }
+    const usage = {
+      input_tokens: 3,
+      input_tokens_details: { cached_tokens: 1 },
+      output_tokens: 4,
+      output_tokens_details: { reasoning_tokens: 2 },
+      total_tokens: 7,
+    }
+    await run(() => completed('resp_unit_1', usage))
+    await run(() => sse([{ type: 'response.failed', response: { id: 'resp_fail', status: 'failed', error: { message: 'boom' } } }]))
+    await run(() => completed('resp_unit_2', usage))
+    const pre = await readJsonl(preLog)
+    const post = await readJsonl(postLog)
+    assert.equal(pre.length, 3)
+    assert.equal(post.length, 3)
+    assert.equal(pre[0].hook_event_name, 'PreModelRequest')
+    assert.equal(pre[0].kind, 'sampling')
+    assert.equal(pre[0].attempt_number, 1)
+    assert.equal(pre[0].request_id, post[0].request_id)
+    assert.equal(post[0].status, 'completed')
+    assert.equal(post[0].error, null)
+    assert.equal(post[0].response_id, 'resp_unit_1')
+    assert.deepEqual(post[0].token_usage, {
+      input_tokens: 3,
+      cached_input_tokens: 1,
+      cache_write_input_tokens: 0,
+      output_tokens: 4,
+      reasoning_output_tokens: 2,
+      total_tokens: 7,
+    })
+    assert.equal(pre[1].attempt_number, 1)
+    assert.equal(pre[1].request_id, post[1].request_id)
+    assert.equal(post[1].status, 'failed')
+    assert.equal(post[1].error, 'boom')
+    assert.equal(post[1].token_usage, null)
+    assert.equal(post[1].response_id, null)
+    assert.equal(pre[2].attempt_number, 2)
+    assert.equal(pre[2].request_id, pre[1].request_id)
+    assert.equal(post[2].status, 'completed')
+    assert.equal(post[2].response_id, 'resp_unit_2')
+    assert.equal(post[2].token_usage.total_tokens, 7)
+    assert.notEqual(pre[0].request_id, pre[1].request_id)
+    const serializedBodies = JSON.stringify(bodies)
+    assert.equal(serializedBodies.includes('IGNORED-MODEL-HOOK'), false)
+    assert.equal(serializedBodies.includes('SHOULD-NOT-APPEAR'), false)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previousHome
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
     await rm(dir, { recursive: true, force: true })
   }
 })

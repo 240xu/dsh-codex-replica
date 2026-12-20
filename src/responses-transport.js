@@ -24,6 +24,7 @@ import { getCompactionCarryover, getCompactionTriggerMetadata, getCompactionTurn
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { presetConfigOverrides } from './preset-config.js'
+import { resolveTranscriptPath, runModelRequestHook } from './hooks.js'
 import { recallImageRecord } from './image-originals.js'
 import { recallCodeModeGoalObjective, recallCodeModeNotificationRecordsForHistory } from './code-mode-notify.js'
 import { lookupChildFork, rememberRequestInput, rememberResponseToolItems } from './fork-history.js'
@@ -2716,6 +2717,64 @@ function recordStreamEvent(captureFile, event) {
   })
 }
 
+function findAgentForModelHook(ctx, sessionId) {
+  if (sessionId === undefined || sessionId === null) return undefined
+  const id = String(sessionId)
+  try {
+    const agents = ctx?.get?.('agents')
+    const direct = agents?.get?.(id)
+    if (direct !== undefined && (direct?.session?.id === id || direct?.id === id)) return direct
+    const list = agents?.list?.()
+    if (Array.isArray(list)) return list.find((agent) => agent?.session?.id === id || agent?.id === id)
+  } catch {
+    // Agent lookup is best-effort for hook dispatch.
+  }
+  return undefined
+}
+
+function rootSessionIdForModelHook(ctx, session, sessionId) {
+  let id = String(sessionId ?? '')
+  let current = session
+  const seen = new Set()
+  while (id.length > 0 && !seen.has(id)) {
+    seen.add(id)
+    const parent = current?.header?.parentSession ?? current?.parentSession
+    if (parent === undefined || parent === null || String(parent).length === 0) break
+    id = String(parent)
+    try {
+      current = ctx?.get?.('sessions')?.get?.(id)
+    } catch {
+      current = undefined
+    }
+  }
+  return id
+}
+
+function officialHookTokenUsage(usage) {
+  if (usage === null || usage === undefined || typeof usage !== 'object') return null
+  const numberOr = (value, fallback) => {
+    const numeric = Number(value)
+    return Number.isFinite(numeric) ? numeric : fallback
+  }
+  const input = numberOr(usage.input_tokens, 0)
+  const cached = numberOr(usage.input_tokens_details?.cached_tokens, 0)
+  const cacheWrite = numberOr(
+    usage.input_tokens_details?.cache_creation_tokens ?? usage.cache_write_input_tokens,
+    0,
+  )
+  const output = numberOr(usage.output_tokens, 0)
+  const reasoning = numberOr(usage.output_tokens_details?.reasoning_tokens, 0)
+  const total = numberOr(usage.total_tokens, input + output)
+  return {
+    input_tokens: input,
+    cached_input_tokens: cached,
+    cache_write_input_tokens: cacheWrite,
+    output_tokens: output,
+    reasoning_output_tokens: reasoning,
+    total_tokens: total,
+  }
+}
+
 function webSearchText(item) {
   const action = item?.action
   if (typeof action?.query === 'string' && action.query.length > 0) {
@@ -2883,8 +2942,99 @@ export async function* streamResponses(ctx, options, config = {}) {
     resolveImageLabel,
   )
   recordBody(config.captureFile, body, 'responses', options.purpose)
+  let modelHook
+  if (config.hooksEnabled === true && options.sessionId !== undefined && !isAuxiliaryRequestPurpose(options.purpose)) {
+    try {
+      const sessionKey = String(options.sessionId)
+      const sessionState = ensureSessionState(config, sessionKey)
+      const turnId = sessionState.turnId
+      const previousState = sessionState.modelRequestState
+      const reuse = previousState !== undefined && previousState.turnId === turnId && previousState.failed === true
+      const modelRequest = reuse ? previousState : { requestId: randomUUID(), turnId, attempts: 0, failed: false }
+      modelRequest.attempts = (Number.isSafeInteger(modelRequest.attempts) ? modelRequest.attempts : 0) + 1
+      modelRequest.failed = false
+      sessionState.modelRequestState = modelRequest
+      const agent = findAgentForModelHook(ctx, sessionKey)
+      const header = sessionHeader ?? session?.header
+      const subagent = header?.origin === 'subagent'
+        || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+      const rootId = rootSessionIdForModelHook(ctx, session, sessionKey)
+      const transcriptPath = await resolveTranscriptPath(ctx, sessionKey)
+      const hookCwd = typeof cwd === 'string' && cwd.length > 0 ? cwd : process.cwd()
+      const hookModel = typeof options.model === 'string' && options.model.length > 0
+        ? options.model
+        : (config.hookModel ?? '')
+      const hookOptions = {
+        enabled: true,
+        cwd: hookCwd,
+        trustProject: config.hooksTrustProject === true,
+        bypassHookTrust: config.hooksBypassTrust,
+        hookStates: config.hookStates,
+        hookOutputDir: config.hookOutputDir,
+        session,
+        agent,
+      }
+      const baseInput = {
+        kind: options.purpose === 'compaction' ? 'foreground_compaction' : 'sampling',
+        requestId: modelRequest.requestId,
+        attemptNumber: modelRequest.attempts,
+        sessionId: rootId,
+        threadId: sessionKey,
+        turnId,
+        cwd: hookCwd,
+        transcriptPath,
+        model: hookModel,
+        ...(subagent ? { agentId: sessionKey, agentType: 'default' } : {}),
+      }
+      modelHook = {
+        sessionState,
+        modelRequest,
+        hookOptions,
+        baseInput,
+        outcome: undefined,
+        dispatched: false,
+        latestResponseId: null,
+        latestUsage: undefined,
+      }
+      await runModelRequestHook(ctx, { ...baseInput, event: 'PreModelRequest' }, hookOptions)
+    } catch {
+      modelHook = undefined
+    }
+  }
+  const markModelFailure = (message) => {
+    if (modelHook === undefined || modelHook.outcome !== undefined) return
+    if (options.signal?.aborted) {
+      modelHook.outcome = { status: 'cancelled', error: null, tokenUsage: null, responseId: null }
+      return
+    }
+    modelHook.outcome = {
+      status: 'failed',
+      error: typeof message === 'string' && message.length > 0 ? message : 'model request failed',
+      tokenUsage: null,
+      responseId: null,
+    }
+  }
+  const failChunk = (message, signal, extra) => {
+    markModelFailure(message)
+    return failureChunk(message, signal, extra)
+  }
+  const finishModelRequestHook = async () => {
+    if (modelHook === undefined || modelHook.dispatched) return
+    modelHook.dispatched = true
+    const outcome = modelHook.outcome ?? (options.signal?.aborted
+      ? { status: 'cancelled', error: null, tokenUsage: null, responseId: null }
+      : { status: 'failed', error: 'model request failed', tokenUsage: null, responseId: null })
+    try {
+      await runModelRequestHook(ctx, { ...modelHook.baseInput, event: 'PostModelRequest', ...outcome }, modelHook.hookOptions)
+    } finally {
+      if (modelHook.sessionState?.modelRequestState === modelHook.modelRequest) {
+        modelHook.modelRequest.failed = outcome.status === 'failed'
+      }
+    }
+  }
+  try {
   if (options.signal?.aborted) {
-    yield failureChunk('aborted', options.signal)
+    yield failChunk('aborted', options.signal)
     return
   }
   const idleTimeoutMs = Number.isFinite(config.streamIdleTimeoutMs) && config.streamIdleTimeoutMs > 0
@@ -2933,7 +3083,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       proxy = config.__proxy ?? resolveSubscriptionProxy(config.env ?? process.env)
     } catch (error) {
       clearIdle()
-      yield failureChunk(error?.message ?? String(error), options.signal)
+      yield failChunk(error?.message ?? String(error), options.signal)
       return
     }
     requestUrl = subscriptionEndpoint(config)
@@ -2963,11 +3113,11 @@ export async function* streamResponses(ctx, options, config = {}) {
   } catch (error) {
     clearIdle()
     if (idleTimedOut) {
-      yield failureChunk('Responses request timed out', options.signal, { timeout: true })
+      yield failChunk('Responses request timed out', options.signal, { timeout: true })
     } else if (options.signal?.aborted) {
-      yield failureChunk(error?.message ?? 'aborted', options.signal)
+      yield failChunk(error?.message ?? 'aborted', options.signal)
     } else {
-      yield failureChunk(error?.message ?? String(error), options.signal, { network: true })
+      yield failChunk(error?.message ?? String(error), options.signal, { network: true })
     }
     return
   }
@@ -2991,7 +3141,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     } catch {
       // Non-JSON error body; fall back to the raw truncated text.
     }
-    yield failureChunk(`Responses error ${response.status}: ${redacted}`, options.signal, {
+    yield failChunk(`Responses error ${response.status}: ${redacted}`, options.signal, {
       status: response.status,
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       ...(upstreamCode !== undefined ? { errorCode: upstreamCode } : {}),
@@ -3207,6 +3357,14 @@ export async function* streamResponses(ctx, options, config = {}) {
   let stop = false
   const handleEvent = (event) => {
     const type = event?.type
+    if (modelHook !== undefined && event?.response !== undefined && event.response !== null) {
+      if (typeof event.response.id === 'string' && event.response.id.length > 0) {
+        modelHook.latestResponseId = event.response.id
+      }
+      if (event.response.usage !== undefined && event.response.usage !== null) {
+        modelHook.latestUsage = event.response.usage
+      }
+    }
     if (type === 'response.output_item.added') {
       const item = event.item
       if (item?.type === 'reasoning') {
@@ -3344,7 +3502,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       const usage = mapUsage(responseInfo.usage)
       if (usage !== undefined) push({ type: 'usage', usage })
       if (blocks.size === 0 && !sawToolCall) {
-        push(failureChunk('Responses stream completed without output', options.signal, { empty: true }))
+        push(failChunk('Responses stream completed without output', options.signal, { empty: true }))
         finished = true
         return
       }
@@ -3361,6 +3519,14 @@ export async function* streamResponses(ctx, options, config = {}) {
       }
       persistResponseToolItems()
       const replayState = reasoningReplayState()
+      if (modelHook !== undefined) {
+        modelHook.outcome = {
+          status: 'completed',
+          error: null,
+          tokenUsage: officialHookTokenUsage(responseInfo.usage),
+          responseId: typeof responseInfo.id === 'string' ? responseInfo.id : null,
+        }
+      }
       push({ type: 'finish', reason, ...(replayState === undefined ? {} : { replayState }) })
       finished = true
     } else if (type === 'response.failed' || type === 'error') {
@@ -3372,7 +3538,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         ?? event.error?.code
         ?? event.code
       const status = typeof event.response?.status === 'number' ? event.response.status : undefined
-      push(failureChunk(message, options.signal, {
+      push(failChunk(message, options.signal, {
         ...(typeof errorCode === 'string' ? { errorCode } : {}),
         ...(status !== undefined ? { status } : {}),
       }))
@@ -3383,7 +3549,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   const reader = response.body?.getReader()
   if (reader === undefined) {
     clearIdle()
-    yield failureChunk('Responses returned no body', options.signal, { streamClosed: true })
+    yield failChunk('Responses returned no body', options.signal, { streamClosed: true })
     return
   }
   let abortReject
@@ -3404,6 +3570,14 @@ export async function* streamResponses(ctx, options, config = {}) {
           if (options.purpose === 'compaction') advanceCompactionWindow()
           persistResponseToolItems()
           const replayState = reasoningReplayState()
+          if (modelHook !== undefined && modelHook.outcome === undefined) {
+            modelHook.outcome = {
+              status: 'completed',
+              error: null,
+              tokenUsage: officialHookTokenUsage(modelHook.latestUsage),
+              responseId: modelHook.latestResponseId ?? null,
+            }
+          }
           push({
             type: 'finish',
             reason: { kind: sawToolCall ? 'tool-calls' : 'stop' },
@@ -3411,7 +3585,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           })
           finished = true
         } else {
-          push(failureChunk('Responses stream ended with [DONE] without output', options.signal, { empty: true }))
+          push(failChunk('Responses stream ended with [DONE] without output', options.signal, { empty: true }))
           finished = true
         }
       }
@@ -3468,21 +3642,24 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     while (chunks.length > 0) yield chunks.shift()
     if (!finished) {
-      yield failureChunk('WorkBuddy Responses stream ended before response.completed', options.signal, { streamClosed: true })
+      yield failChunk('WorkBuddy Responses stream ended before response.completed', options.signal, { streamClosed: true })
     }
   } catch (error) {
     while (chunks.length > 0) yield chunks.shift()
     if (idleTimedOut) {
-      yield failureChunk('Responses stream timed out after idle', options.signal, { timeout: true })
+      yield failChunk('Responses stream timed out after idle', options.signal, { timeout: true })
     } else if (options.signal?.aborted) {
-      yield failureChunk(error?.message ?? 'aborted', options.signal)
+      yield failChunk(error?.message ?? 'aborted', options.signal)
     } else {
-      yield failureChunk(error?.message ?? String(error), options.signal, { network: true })
+      yield failChunk(error?.message ?? String(error), options.signal, { network: true })
     }
   } finally {
     clearIdle()
     combinedSignal.removeEventListener('abort', onAbort)
     await reader.cancel().catch(() => {})
+  }
+  } finally {
+    await finishModelRequestHook()
   }
 }
 

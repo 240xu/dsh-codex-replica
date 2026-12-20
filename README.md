@@ -26,11 +26,13 @@ It supplies:
   `skills.list`/`skills.read`), and explicitly opted-in plugin tools via
   `extraTools`. DSH approval/guard hooks apply to every MCP call;
 - Codex Plan/Default/Review collaboration modes, Codex compaction prompt and
-  summary framing, and a Codex `hooks.json` command-hook bridge across
-  `SessionStart`/`SessionEnd`, `UserPromptSubmit`, `PreToolUse`/`PostToolUse`,
-  `Stop`, `SubagentStart`/`SubagentStop`, and `PreCompact`/`PostCompact`
-  (trust-gated via `hooksBypassTrust`/`hookStates`, with project hooks behind
-  `hooksTrustProject`);
+  summary framing, and a Codex `hooks.json` bridge across
+  `SessionStart`/`SessionEnd`, `UserPromptSubmit`,
+  `PreToolUse`/`PermissionRequest`/`PostToolUse`, `Stop`,
+  `SubagentStart`/`SubagentStop`, `PreCompact`/`PostCompact`,
+  `PreModelRequest`/`PostModelRequest`, and `Interrupt`, supporting command and
+  `mcp_tool` handlers (trust-gated via `hooksBypassTrust`/`hookStates`, with
+  project hooks behind `hooksTrustProject`);
 - official model profiles (`assets/model-profiles.json`) and Responses Lite
   request shaping (`additional_tools`, GPT-6 multi-agent role/mode, RLite
   header, `parallel_tool_calls:false`, `reasoning.context:"all_turns"`), with
@@ -171,9 +173,12 @@ parallel sessions, including dynamic numeric session-ID/placeholder
 normalization and `{{match.N}}` fixture matching. The hooks scenarios
 (`hooks`, or individually `hooks-context`, `hooks-deny`, `hooks-rewrite`,
 `hooks-postblock`, `hooks-stop`, `hooks-untrusted`, `hooks-config-compat`,
-`hooks-rewrite-image`, `hooks-env`) cover hook additional context, deny,
-`updatedInput` rewrites, post-tool blocking, Stop continuations, config
-compatibility, image rewrites, and hook cwd/environment probes. They pair the
+`hooks-rewrite-image`, `hooks-env`, `hooks-model-request`,
+`hooks-permission-allow`, `hooks-permission-deny`, `hooks-mcp-tool`) cover hook
+additional context, deny, `updatedInput` rewrites, post-tool blocking, Stop
+continuations, config compatibility, image rewrites, hook cwd/environment
+probes, model request observer payloads, PermissionRequest approval
+allow/deny, and `mcp_tool` execution with placeholder expansion. They pair the
 official `--dangerously-bypass-hook-trust` flag with the replica preset's
 `hooksBypassTrust` (and `hookStates`), so `hooks-untrusted` verifies that both
 sides skip untrusted hooks; captured hook logs are validated and written by

@@ -794,10 +794,12 @@ provider.
    truncation uses a bundle head/tail marker approximation, and media-only
    carryover is reduced to the text fallback rather than preserving timestamped
    media.
-   The replica's own hook bridge implements the
-   Codex `hooks.json` command-hook subset across `PreToolUse`, `PostToolUse`,
-   `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `SubagentStart`,
-   `SubagentStop`, `PreCompact`, `PostCompact`, and `Stop`: discovery from
+   The replica's own hook bridge implements the Codex `hooks.json` command and
+   `mcp_tool` handler subset across `PreToolUse`, `PermissionRequest`,
+   `PostToolUse`, `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
+   `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `Stop`, and
+   the observer events `PreModelRequest`, `PostModelRequest`, and `Interrupt`:
+   discovery from
    `$CODEX_HOME/hooks.json` and (only after explicit trust via
    `config.hooksTrustProject: true` or `CODEX_REPLICA_TRUST_PROJECT_HOOKS=1`)
    the project `.codex/hooks.json`. Hook trust follows Codex's
@@ -810,10 +812,9 @@ provider.
    bypass, unlike official Codex's default-deny untrusted posture; parity
    fixtures wire the flag explicitly (`--dangerously-bypass-hook-trust` maps to
    `hooksBypassTrust: true`, and `hooks-untrusted` sets it false on both
-   sides). Config parsing accepts `description`, the observer events
-   `PreModelRequest`/`PostModelRequest`/`PermissionRequest`/`Interrupt`, and
-   ignores unknown events; the replica does not execute those observer events
-   (no DSH seam), while the executed events above have parity coverage.
+   sides). Config parsing accepts `description` and ignores unknown events;
+   prompt/agent handlers are skipped like official discovery (DSH skips them
+   silently while official logs a load warning).
    It supports regex/`Bash|apply_patch` matchers plus Codex tool aliases
    (`Write`/`Edit` for `apply_patch`, `Agent` for `spawn_agent`), snake_case
    stdin without trailing newline, `permission_mode` derived from the
@@ -848,10 +849,81 @@ provider.
    steer a user-role `<hook_prompt hook_run_id="...">` fragment via source
    kind `codex-hook-prompt` (XML-escaped; rendered as a user item by the
    transport; `hook_run_id` is `<event-label>:<displayOrder>:<hook-file>`).
+   PermissionRequest runs on DSH's `approval/request` waterfall (registered
+   with `prepend: true` so it intercepts before the SDK auto-approval
+   listener): an `allow` decision returns `allowed-once`, a `deny` returns
+   `rejected` and carries the denial message on the request, and no decision
+   delegates to `next()`. The payload carries Codex's `tool_name`/`tool_input`
+   with no `tool_use_id`: `exec_command` maps to `Bash` with
+   `{command, description?, sandbox_permissions?}`, `apply_patch` maps to
+   `apply_patch` with `{command: patch}` and matches the `Write`/`Edit`
+   aliases, MCP tools keep `mcp__<server>__<tool>` plus raw arguments, and
+   `write_stdin` uses raw arguments. Output accepts
+   `hookSpecificOutput.decision.behavior` `allow`/`deny` (deny message defaults
+   to `PermissionRequest hook denied approval`); exit 2 + stderr denies, exit
+   2 without stderr fails; `continue:false`/`stopReason`/`suppressOutput`,
+   `updatedInput`/`updatedPermissions`/`interrupt:true` fail closed; any deny
+   wins across handlers. For `exec_command` escalation denial DSH formats the
+   same model-visible `exec_command failed: CreateProcess { message:
+   "Rejected(\"<message>\")" }` error as official. Residuals: only approval
+   requests routed through DSH's approval service are covered (DSH's
+   `exec_command` escalation is fully mapped; `write_stdin` escalation and
+   official's managed/guardian checkpoints do not exist in DSH); a denied
+   non-`exec_command` approval surfaces DSH's generic tool error rather than
+   official's per-tool error text; DSH's `apply_patch` rejects out-of-policy
+   paths directly without raising an approval request, so its PermissionRequest
+   payload/alias mapping is covered at the approval seam and by unit tests
+   rather than by a live apply_patch approval.
+   PreModelRequest/PostModelRequest are dispatched by the Responses transport
+   around each sampling and foreground compaction request: Pre runs before
+   fetch, Post runs in the stream generator's `finally` (so a sync Post hook
+   completes before the next agent step/tool dispatch) and reports
+   `completed`/`failed`/`cancelled`, `error`, Codex-shaped `token_usage`
+   (`input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`,
+   `output_tokens`, `reasoning_output_tokens`, `total_tokens`), and
+   `response_id`. The same `request_id` is reused with an incremented
+   `attempt_number` when a failed attempt is retried within the same transport
+   turn; separate requests get fresh ids; `session_id` is the root session,
+   `thread_id` the issuing session, and subagent requests include
+   `agent_id`/`agent_type`. These hooks are pure observers: stdout (including
+   `continue:false`/`decision:block`/`additionalContext`) is ignored and only
+   stderr/exit status affect hook diagnostics. Auxiliary requests
+   (`session-title`, `auto-review`, `timeline-report`) skip hooks. Residuals:
+   `background_compaction` is never emitted because DSH has no background
+   consolidation request; `transcript_path` is DSH's persistence path;
+   failed-request `error` text comes from DSH's transport failure chunk and can
+   differ from official Codex's error string;
+   PostModelRequest MCP `structuredContent.extra_codex_rollout_budget_units`
+   has no DSH rollout-budget accounting; the legacy Chat Completions forwarding
+   transport is not wired to model request hooks.
+   Interrupt is dispatched from DSH's `session/event` `turn/end` listener when
+   a root session ends with `reason.kind === 'aborted'` and
+   `reason.reason.kind === 'user'`; subagents and non-user aborts skip it, and
+   its strict output schema accepts only `systemMessage` (non-JSON/extra fields
+   fail). The hook runs after DSH records `turn/end` rather than before
+   official's `TurnAborted`, and DSH's compaction-stop path is a command error
+   rather than a turn abort, so self-aborted compaction interrupts are not
+   emitted; the non-interactive SDK parity harness has no cancel RPC, so
+   Interrupt is covered by unit tests and this residual rather than a parity
+   scenario.
+   `mcp_tool` handlers (`server`, `tool`, `input`, `timeout`, `onFailure`,
+   `includeWorkspaceRoots`, `additionalContextLimit`, `statusMessage`; always
+   synchronous) are parsed with the same trust/hash gating and executed by
+   resolving `mcp__<server>__<tool>` through `ctx.tools` and calling the
+   definition's `execute` directly, bypassing DSH's hook pipeline and approval
+   flow (matching official's non-recursive MCP hook call). `input` strings
+   expand `${path}` placeholders against the hook payload (whole-string
+   placeholders preserve JSON types, embedded values serialize non-strings;
+   missing paths fail the hook); text content blocks join with `\n` as hook
+   stdout, `structuredContent` is preserved on the result, and MCP `isError`
+   fails with `MCP tool returned an error: ...`. Residuals: only MCP servers
+   registered in DSH are callable (official can start hidden/on-demand-only
+   servers); DSH MCP errors may include the host wrapper's RPC text.
    Hook commands run in their own process group with SIGTERM then SIGKILL
    after a 500 ms grace, capture stdout/stderr with `StringDecoder` up to
    1 MiB, write spill files asynchronously with private permissions, clamp
-   timeouts to at least 1 s (SessionEnd defaults to 1 s and caps at 3 s), and
+   timeouts to at least 1 s (SessionEnd and Interrupt default to 1 s and cap at
+   3 s), and
    are killed when the plugin disposes. `hook/invoked` and `hook/result` events
    are appended with DSH's published payload shape when available. Hook additional
    context is capped at Codex's 2,500-token `DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT`
@@ -864,9 +936,10 @@ provider.
    `agent/turn-stopping` seam for local subagents; `SessionEnd` runs only for
    root sessions; `PreCompact`/`PostCompact` are driven by the bundle's
    `codex-compaction` wrapper around the compaction service (manual vs auto
-   trigger). Hook `updatedMCPToolOutput` (Codex itself rejects it as
-   unsupported), `permissionDecision: "ask"`, and prompt/agent/MCP-tool hook
-   handlers remain unimplemented.
+   trigger). Codex's own output parser rejects `updatedMCPToolOutput` and
+   PreToolUse `permissionDecision: "ask"`, so the replica rejects them too
+   (covered by unit tests); prompt/agent hook handlers are unsupported by
+   official discovery and skipped.
    Host-only hook payload differences (model-visible effects are matched by
    the hooks parity scenarios): `transcript_path` (and `agent_transcript_path`)
    point at DSH session-persistence files (for example
@@ -879,9 +952,12 @@ provider.
    `MOCK_API_KEY` is absent) whereas official starts empty and replays the
    filtered session environment snapshot; and trust-state keys/hashes use DSH's
    `file:` key prefix and SHA-256 of a JSON identity rather than official
-   Codex's `<path>` key and TOML-version hash. Official's configured
-   `PreModelRequest` observer also runs on model requests while the replica
-   only tolerates the config (no model-visible output in the compat scenario).
+   Codex's `<path>` key and TOML-version hash. For PreModelRequest /
+   PostModelRequest, `turn_id` is the transport's turn UUID, `session_id` the
+   root session id, and `thread_id` the issuing session id; official rollout
+   ids differ in value while parity asserts their relationships. The
+   `hooks-config-compat` scenario now verifies that both sides run the
+   configured PreModelRequest observer.
    History tool-output pruning is aligned with Codex's live-history policy:
    gpt-5.5's `truncation_policy` is 10,000 tokens
    (models-manager/models.json), Codex multiplies it by the 1.2 serialization
@@ -1046,16 +1122,29 @@ provider.
    normalization and `{{match.N}}` fixture matching, plus the hooks scenarios
    (`--scenario hooks` or individual `hooks-context`, `hooks-deny`,
    `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
-   `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`) covering
+   `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,
+   `hooks-model-request`, `hooks-permission-allow`,
+   `hooks-permission-deny`, `hooks-mcp-tool`) covering
    model-visible hook additional context, deny, `updatedInput` rewrites
    (`exec_command` and `view_image`), post-tool blocking, Stop continuation,
-   config compatibility, and hook cwd/environment probes. Hook scenarios pass
+   config compatibility, hook cwd/environment probes, Pre/PostModelRequest
+   observer payloads (two model requests, request/turn/response IDs,
+   token usage, ignored control output), PermissionRequest approval allow and
+   deny (payload, no `tool_use_id`, model-visible tool result), and `mcp_tool`
+   hook handlers (placeholder expansion, mock MCP server call log, model-visible
+   context and block output). Hook scenarios pass
    official `--dangerously-bypass-hook-trust` for trusted fixtures and wire the
    replica preset's `hooksBypassTrust`/`hookStates` (setting
    `hooksBypassTrust: false` for `hooks-untrusted`), and also validate captured
    `hook-log.jsonl` event sequences (and `stop-count`) so a scenario cannot
    pass by skipping hooks on both sides; `hooks-env` compares hook cwd/payload/
-   environment probes and asserts the documented `MOCK_API_KEY` scrub residual.
+   environment probes and asserts the documented `MOCK_API_KEY` scrub residual;
+   `hooks-model-request` validates the Pre/Post JSONL payloads, ID relationships,
+   token usage, and observer-output isolation; `hooks-permission-*` validate
+   the PermissionRequest payload and exact model-visible allow/deny results;
+   `hooks-mcp-tool` validates the mock MCP server's expanded arguments log and
+   model-visible output. Interrupt and the remaining official-only residuals
+   are unit-tested and documented above.
    Compaction scenarios intentionally use a non-git
    workspace because official compaction `workspaces` metadata is published
    asynchronously and can be absent, hash-only, or complete; review and
@@ -1127,7 +1216,7 @@ provider.
 - `index.js` — host plugin: context + tools registration
 - `src/context.js` — Codex prompt/context injection
 - `src/modes.js` — Codex collaboration modes and `/codex-*` commands
-- `src/hooks.js` — Codex `hooks.json` command-hook bridge
+- `src/hooks.js` — Codex `hooks.json` command/MCP-tool hook bridge
 - `src/tools.js` — Codex tool definitions, Code Mode `exec`, RLite aliases
 - `src/code-mode-child.js` — isolated child-process runtime for Code Mode JS
 - `src/code-mode-watchdog.js` — parent-death watchdog for Code Mode children

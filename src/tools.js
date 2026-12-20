@@ -1117,6 +1117,17 @@ export function registerTools(ctx, config = {}) {
           requestedMode: 'danger-full-access',
           justification: effective.justification,
           toolName: 'exec_command',
+          hookToolName: 'Bash',
+          hookToolInput: {
+            command: typeof effective.cmd === 'string' ? effective.cmd : '',
+            ...(typeof effective.justification === 'string' && effective.justification.trim().length > 0
+              ? { description: effective.justification.trim() }
+              : {}),
+            ...(effective.sandbox_permissions === 'require_escalated'
+              ? { sandbox_permissions: 'require_escalated' }
+              : {}),
+          },
+          hookCwd: workdir,
         })
       }
       const sessionKey = exec?.agent?.session?.id ?? exec?.agent?.id
@@ -1550,6 +1561,17 @@ export function registerTools(ctx, config = {}) {
             requestedMode: 'danger-full-access',
             justification: inputArgs.justification,
             toolName: 'exec_command',
+            hookToolName: 'Bash',
+            hookToolInput: {
+              command: typeof inputArgs.cmd === 'string' ? inputArgs.cmd : '',
+              ...(typeof inputArgs.justification === 'string' && inputArgs.justification.trim().length > 0
+                ? { description: inputArgs.justification.trim() }
+                : {}),
+              ...(inputArgs.sandbox_permissions === 'require_escalated'
+                ? { sandbox_permissions: 'require_escalated' }
+                : {}),
+            },
+            hookCwd: workdir,
           })
         }
         const text = await execSessions.execCommand(inputArgs, workdir, signal, sessionKey, {

@@ -35,7 +35,7 @@ const HOOK_TOOL_ALIASES = new Map([
 ])
 
 const BLOCKING_EXIT2_EVENTS = new Set([
-  'PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SubagentStop',
+  'PreToolUse', 'PermissionRequest', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SubagentStop',
 ])
 
 const activeHookProcesses = new Set()
@@ -179,6 +179,22 @@ const EVENT_KEY_LABELS = {
 }
 
 function hookContentHash(event, matcher, hook) {
+  if (hook.type === 'mcp_tool') {
+    const identity = {
+      event,
+      matcher: matcher ?? null,
+      type: 'mcp_tool',
+      server: hook.server,
+      tool: hook.tool,
+      input: hook.input ?? {},
+      timeoutSec: hook.timeoutSec ?? null,
+      onFailure: hook.onFailure ?? 'continue',
+      includeWorkspaceRoots: hook.includeWorkspaceRoots === true,
+      additionalContextLimit: hook.additionalContextLimit ?? null,
+      statusMessage: hook.statusMessage ?? null,
+    }
+    return `sha256:${createHash('sha256').update(JSON.stringify(identity)).digest('hex')}`
+  }
   const identity = {
     event,
     matcher: matcher ?? null,
@@ -214,7 +230,42 @@ export function parseHooksConfig(raw) {
       const hooks = []
       for (const hook of group.hooks) {
         if (hook === null || typeof hook !== 'object' || Array.isArray(hook)) return {}
-        if (hook.type === 'prompt' || hook.type === 'agent' || hook.type === 'mcp_tool') continue
+        if (hook.type === 'prompt' || hook.type === 'agent') continue
+        if (hook.type === 'mcp_tool') {
+          const allowedMcp = new Set([
+            'type', 'server', 'tool', 'input', 'timeout', 'timeoutSec', 'onFailure',
+            'includeWorkspaceRoots', 'additionalContextLimit', 'statusMessage',
+          ])
+          if (Object.keys(hook).some((key) => !allowedMcp.has(key))) return {}
+          if (typeof hook.server !== 'string' || hook.server.length === 0) return {}
+          if (typeof hook.tool !== 'string' || hook.tool.length === 0) return {}
+          const input = hook.input === undefined ? {} : hook.input
+          if (input === null || typeof input !== 'object' || Array.isArray(input)) return {}
+          if (hook.timeout !== undefined && (typeof hook.timeout !== 'number' || !Number.isFinite(hook.timeout) || hook.timeout < 0)) return {}
+          if (hook.timeoutSec !== undefined && (typeof hook.timeoutSec !== 'number' || !Number.isFinite(hook.timeoutSec) || hook.timeoutSec < 0)) return {}
+          if (hook.onFailure !== undefined && hook.onFailure !== 'continue' && hook.onFailure !== 'block') return {}
+          if (hook.includeWorkspaceRoots !== undefined && typeof hook.includeWorkspaceRoots !== 'boolean') return {}
+          if (hook.additionalContextLimit !== undefined && (typeof hook.additionalContextLimit !== 'number' || !Number.isFinite(hook.additionalContextLimit) || hook.additionalContextLimit < 0)) return {}
+          if (hook.statusMessage !== undefined && typeof hook.statusMessage !== 'string') return {}
+          const timeout = typeof hook.timeout === 'number'
+            ? hook.timeout
+            : typeof hook.timeoutSec === 'number' ? hook.timeoutSec : undefined
+          hooks.push({
+            type: 'mcp_tool',
+            server: hook.server,
+            tool: hook.tool,
+            input,
+            timeoutSec: timeout,
+            async: false,
+            onFailure: hook.onFailure === 'block' ? 'block' : 'continue',
+            includeWorkspaceRoots: hook.includeWorkspaceRoots === true,
+            additionalContextLimit: typeof hook.additionalContextLimit === 'number'
+              ? hook.additionalContextLimit
+              : undefined,
+            statusMessage: hook.statusMessage,
+          })
+          continue
+        }
         const allowed = new Set([
           'type', 'command', 'commandWindows', 'timeout', 'timeoutSec', 'async', 'onFailure',
           'includeWorkspaceRoots', 'additionalContextLimit', 'statusMessage',
@@ -275,6 +326,16 @@ export function loadHooksConfig(cwd, options = {}) {
           const acceptedHooks = []
           for (let handlerIndex = 0; handlerIndex < group.hooks.length; handlerIndex += 1) {
             const hook = group.hooks[handlerIndex]
+            // Codex discovery rejects onFailure:block on these lifecycle
+            // events and on async handlers (recording a load warning and
+            // skipping the handler).
+            if (hook.onFailure === 'block'
+              && (hook.async === true
+                || event === 'SessionEnd'
+                || event === 'PreModelRequest'
+                || event === 'PostModelRequest')) {
+              continue
+            }
             hook.eventName = event
             hook.sourcePath = file
             hook.displayOrder = displayOrder
@@ -391,6 +452,7 @@ function hooksOptedIntoWorkspaceRoots(config, event, matcherInput) {
 const HOOK_COMMON_FIELDS = ['continue', 'stopReason', 'suppressOutput', 'systemMessage']
 const HOOK_EVENT_FIELDS = {
   PreToolUse: new Set([...HOOK_COMMON_FIELDS, 'decision', 'reason', 'hookSpecificOutput']),
+  PermissionRequest: new Set([...HOOK_COMMON_FIELDS, 'hookSpecificOutput']),
   PostToolUse: new Set([...HOOK_COMMON_FIELDS, 'decision', 'reason', 'hookSpecificOutput']),
   UserPromptSubmit: new Set([...HOOK_COMMON_FIELDS, 'decision', 'reason', 'hookSpecificOutput']),
   Stop: new Set([...HOOK_COMMON_FIELDS, 'decision', 'reason']),
@@ -400,8 +462,11 @@ const HOOK_EVENT_FIELDS = {
   PreCompact: new Set(HOOK_COMMON_FIELDS),
   PostCompact: new Set(HOOK_COMMON_FIELDS),
   SessionEnd: new Set(HOOK_COMMON_FIELDS),
+  Interrupt: new Set(['systemMessage']),
 }
-const HOOK_SPECIFIC_EVENTS = new Set(['PreToolUse', 'PostToolUse', 'UserPromptSubmit', 'SessionStart', 'SubagentStart'])
+const HOOK_SPECIFIC_EVENTS = new Set([
+  'PreToolUse', 'PermissionRequest', 'PostToolUse', 'UserPromptSubmit', 'SessionStart', 'SubagentStart',
+])
 
 function validateHookWire(wire, event) {
   const fields = HOOK_EVENT_FIELDS[event] ?? new Set(HOOK_COMMON_FIELDS)
@@ -430,6 +495,8 @@ function validateHookWire(wire, event) {
     }
     const allowed = event === 'PreToolUse'
       ? new Set(['hookEventName', 'permissionDecision', 'permissionDecisionReason', 'updatedInput', 'additionalContext'])
+      : event === 'PermissionRequest'
+        ? new Set(['hookEventName', 'decision'])
       : event === 'PostToolUse'
         ? new Set(['hookEventName', 'additionalContext', 'updatedMCPToolOutput'])
         : new Set(['hookEventName', 'additionalContext'])
@@ -451,6 +518,32 @@ function validateHookWire(wire, event) {
     if (event === 'PreToolUse' && specific.permissionDecision !== undefined
       && !['allow', 'ask', 'deny'].includes(specific.permissionDecision)) {
       return `PreToolUse hook returned unsupported permissionDecision: ${String(specific.permissionDecision)}`
+    }
+    if (event === 'PermissionRequest' && specific.decision !== undefined) {
+      const decision = specific.decision
+      if (decision === null || typeof decision !== 'object' || Array.isArray(decision)) {
+        return 'PermissionRequest hook returned non-object decision'
+      }
+      const allowedDecision = new Set(['behavior', 'updatedInput', 'updatedPermissions', 'message', 'interrupt'])
+      for (const key of Object.keys(decision)) {
+        if (!allowedDecision.has(key)) return `PermissionRequest hook returned unsupported decision field: ${key}`
+      }
+      if (decision.updatedInput !== undefined && decision.updatedInput !== null) {
+        return 'PermissionRequest hook returned unsupported updatedInput'
+      }
+      if (decision.updatedPermissions !== undefined && decision.updatedPermissions !== null) {
+        return 'PermissionRequest hook returned unsupported updatedPermissions'
+      }
+      if (decision.interrupt === true) return 'PermissionRequest hook returned unsupported interrupt:true'
+      if (decision.interrupt !== undefined && typeof decision.interrupt !== 'boolean') {
+        return 'PermissionRequest hook returned non-boolean interrupt'
+      }
+      if (decision.behavior !== 'allow' && decision.behavior !== 'deny') {
+        return 'PermissionRequest hook returned unsupported behavior'
+      }
+      if (decision.message !== undefined && decision.message !== null && typeof decision.message !== 'string') {
+        return 'PermissionRequest hook returned non-string message'
+      }
     }
   }
   return undefined
@@ -484,7 +577,9 @@ async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, optio
       }
     }
   }
-  if (exitCode !== 0 && exitCode !== 2) {
+  if (options.error !== undefined) {
+    invalidReason = String(options.error)
+  } else if (exitCode !== 0 && exitCode !== 2) {
     invalidReason = options.timedOut === true
       ? 'hook timed out'
       : options.aborted === true
@@ -495,6 +590,16 @@ async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, optio
   }
   if (wire !== undefined && invalidReason === undefined) {
     invalidReason = validateHookWire(wire, event)
+  }
+  if (wire !== undefined && invalidReason === undefined && event === 'PermissionRequest') {
+    if (wire.continue === false) invalidReason = 'PermissionRequest hook returned unsupported continue:false'
+    else if (wire.stopReason !== undefined && wire.stopReason !== null) invalidReason = 'PermissionRequest hook returned unsupported stopReason'
+    else if (wire.suppressOutput === true) invalidReason = 'PermissionRequest hook returned unsupported suppressOutput'
+  }
+  if (event === 'Interrupt' && exitCode === 0 && invalidReason === undefined && trimmed.length > 0 && wire === undefined) {
+    invalidReason = trimmed.startsWith('{') || trimmed.startsWith('[')
+      ? 'hook returned invalid interrupt hook JSON output'
+      : 'Interrupt hook returned non-JSON stdout'
   }
   const specific = wire?.hookSpecificOutput ?? {}
   const additionalContext = typeof specific.additionalContext === 'string'
@@ -529,6 +634,14 @@ async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, optio
           reason = typeof wire.reason === 'string' ? wire.reason : (trimmedReason(wire.reason) ?? reason)
         }
       }
+    } else if (event === 'PermissionRequest') {
+      const permissionDecision = specific.decision
+      if (permissionDecision?.behavior === 'allow') {
+        decision = 'allow'
+      } else if (permissionDecision?.behavior === 'deny') {
+        decision = 'deny'
+        reason = trimmedReason(permissionDecision.message) ?? 'PermissionRequest hook denied approval'
+      }
     } else if (event === 'UserPromptSubmit' || event === 'Stop' || event === 'SubagentStop') {
       if (wire.continue === false) {
         stop = true
@@ -562,6 +675,7 @@ async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, optio
         // not a block, with an event-specific diagnostic.
         const messages = {
           PreToolUse: 'PreToolUse hook exited with code 2 but did not write a blocking reason to stderr',
+          PermissionRequest: 'PermissionRequest hook exited with code 2 but did not write a denial reason to stderr',
           UserPromptSubmit: 'UserPromptSubmit hook exited with code 2 but did not write a blocking reason to stderr',
           PostToolUse: 'PostToolUse hook exited with code 2 but did not write feedback to stderr',
           Stop: 'Stop hook exited with code 2 but did not write a continuation prompt to stderr',
@@ -611,9 +725,10 @@ async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, optio
 function effectiveHookTimeoutMs(hook, event) {
   const configured = hook?.timeoutSec
   const hasConfigured = configured !== undefined && Number.isFinite(Number(configured))
-  let ms = hasConfigured ? Number(configured) * 1000 : (event === 'SessionEnd' ? 1000 : DEFAULT_TIMEOUT_MS)
+  const shortTimeout = event === 'SessionEnd' || event === 'Interrupt'
+  let ms = hasConfigured ? Number(configured) * 1000 : (shortTimeout ? 1000 : DEFAULT_TIMEOUT_MS)
   ms = Math.max(1000, Math.trunc(ms))
-  if (event === 'SessionEnd') ms = Math.min(3000, ms)
+  if (shortTimeout) ms = Math.min(3000, ms)
   return ms
 }
 
@@ -711,6 +826,181 @@ function runHookProcess(hook, payload, cwd, signal, event) {
   })
 }
 
+function resolveMcpHookPath(payload, path) {
+  let current = payload
+  for (const field of path.split('.')) {
+    if (current === null || typeof current !== 'object' || !Object.hasOwn(current, field)) return undefined
+    current = current[field]
+  }
+  return current
+}
+
+function expandMcpHookTemplate(value, payload) {
+  if (typeof value === 'string') {
+    const full = /^\$\{([^{}]+)\}$/.exec(value)
+    if (full !== null) {
+      const path = full[1].trim()
+      const resolved = resolveMcpHookPath(payload, path)
+      if (resolved === undefined) throw new Error(`hook input placeholder \`\${${path}}\` was not found`)
+      return JSON.parse(JSON.stringify(resolved))
+    }
+    return value.replace(/\$\{([^{}]+)\}/g, (_match, rawPath) => {
+      const path = rawPath.trim()
+      const resolved = resolveMcpHookPath(payload, path)
+      if (resolved === undefined) throw new Error(`hook input placeholder \`\${${path}}\` was not found`)
+      return typeof resolved === 'string' ? resolved : JSON.stringify(resolved)
+    })
+  }
+  if (Array.isArray(value)) return value.map((item) => expandMcpHookTemplate(item, payload))
+  if (value !== null && typeof value === 'object') {
+    const out = {}
+    for (const [key, item] of Object.entries(value)) out[key] = expandMcpHookTemplate(item, payload)
+    return out
+  }
+  return value
+}
+
+async function runMcpHookProcess(hook, payload, options, event) {
+  let input
+  try {
+    input = expandMcpHookTemplate(hook.input ?? {}, payload)
+  } catch (error) {
+    return {
+      exitCode: undefined,
+      stdout: '',
+      stderr: '',
+      error: String(error?.message ?? error),
+      structuredContent: undefined,
+    }
+  }
+  const toolName = `mcp__${hook.server}__${hook.tool}`
+  let definition
+  try {
+    const tools = options?.ctx?.tools ?? options?.ctx?.get?.('tools')
+    definition = tools?.get?.(toolName, options?.agent)
+  } catch {
+    definition = undefined
+  }
+  if (definition === undefined || typeof definition.execute !== 'function') {
+    return {
+      exitCode: undefined,
+      stdout: '',
+      stderr: '',
+      error: `MCP hook tool "${hook.server}/${hook.tool}" is unavailable`,
+      structuredContent: undefined,
+    }
+  }
+  const timeoutMs = effectiveHookTimeoutMs(hook, event)
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(new Error('hook timed out'))
+  }, timeoutMs)
+  const outer = options?.signal
+  const onAbort = () => controller.abort(outer?.reason ?? new Error('hook aborted'))
+  if (outer !== undefined) {
+    if (outer.aborted) controller.abort(outer.reason ?? new Error('hook aborted'))
+    else outer.addEventListener('abort', onAbort, { once: true })
+  }
+  try {
+    const result = await definition.execute(input, {
+      agent: options?.agent,
+      signal: controller.signal,
+      callId: `hook-mcp-${randomUUID()}`,
+    })
+    if (controller.signal.aborted) {
+      return {
+        exitCode: undefined,
+        stdout: '',
+        stderr: '',
+        error: timedOut ? `hook timed out after ${timeoutMs / 1000}s` : 'hook aborted',
+        timedOut,
+        aborted: outer?.aborted === true,
+        structuredContent: undefined,
+      }
+    }
+    let content
+    let structuredContent
+    let isError = false
+    if (result !== null && typeof result === 'object'
+      && (Array.isArray(result.content) || result.isError !== undefined || result.structuredContent !== undefined)) {
+      content = Array.isArray(result.content) ? result.content : []
+      structuredContent = result.structuredContent
+      isError = result.isError === true
+    } else if (typeof result === 'string') {
+      content = [{ type: 'text', text: result }]
+    } else if (result !== null && typeof result === 'object') {
+      content = [{ type: 'text', text: JSON.stringify(result) }]
+    } else {
+      content = []
+    }
+    const stdout = content
+      .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text)
+      .join('\n')
+    if (isError) {
+      return {
+        exitCode: undefined,
+        stdout: '',
+        stderr: '',
+        error: `MCP tool returned an error: ${stdout}`,
+        structuredContent,
+      }
+    }
+    return { exitCode: 0, stdout, stderr: '', error: undefined, structuredContent }
+  } catch (error) {
+    if (controller.signal.aborted) {
+      return {
+        exitCode: undefined,
+        stdout: '',
+        stderr: '',
+        error: timedOut ? `hook timed out after ${timeoutMs / 1000}s` : 'hook aborted',
+        timedOut,
+        aborted: outer?.aborted === true,
+        structuredContent: undefined,
+      }
+    }
+    return {
+      exitCode: undefined,
+      stdout: '',
+      stderr: '',
+      error: `MCP tool failed: ${error?.message ?? String(error)}`,
+      structuredContent: undefined,
+    }
+  } finally {
+    clearTimeout(timer)
+    if (outer !== undefined) outer.removeEventListener('abort', onAbort)
+  }
+}
+
+function parseModelRequestHookOutput(result) {
+  const failed = result?.error !== undefined
+    || result?.exitCode === undefined
+    || result.exitCode !== 0
+  let invalidReason
+  if (failed) {
+    invalidReason = result?.error !== undefined
+      ? String(result.error)
+      : result?.timedOut === true
+        ? 'hook timed out'
+        : result?.aborted === true
+          ? 'hook aborted'
+          : result?.exitCode === undefined
+            ? 'hook exited without a status'
+            : `hook exited with code ${result.exitCode}`
+  }
+  return {
+    decision: undefined,
+    reason: undefined,
+    additionalContext: undefined,
+    updatedInput: undefined,
+    stop: false,
+    invalidReason,
+    systemMessage: undefined,
+  }
+}
+
 function drainAsyncHookQueue() {
   if (hookRuntimeDisposed) {
     asyncHookQueue.length = 0
@@ -760,17 +1050,18 @@ export async function runHookEvent(config, event, payload, options) {
   const hookTurn = typeof options?.turn === 'number' && Number.isSafeInteger(options.turn) && options.turn >= 0
     ? options.turn
     : 0
+  const handlerIdFor = (hook) => hook.type === 'mcp_tool' ? `${hook.server}/${hook.tool}` : hook.command
   const recordInvoked = (hook) => recordHookSessionEvent(options, 'hook/invoked', {
     turn: hookTurn,
     point: event,
     dialect: 'codex',
-    handlerId: hook.command,
+    handlerId: handlerIdFor(hook),
   })
   const recordResult = (hook, parsed, result, durationMs) => {
     const data = {
       turn: hookTurn,
       point: event,
-      handlerId: hook.command,
+      handlerId: handlerIdFor(hook),
       decision: parsed.decision
         ?? (parsed.stop ? 'stop' : parsed.invalidReason !== undefined ? 'failed' : 'continue'),
       durationMs: Math.max(0, Math.round(durationMs)),
@@ -800,19 +1091,21 @@ export async function runHookEvent(config, event, payload, options) {
       scheduleAsyncHook(async () => {
         const startedAt = Date.now()
         const result = await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event)
-        const parsed = await parseHookOutput(
-          result.exitCode,
-          result.stdout,
-          result.stderr,
-          event,
-          hook.additionalContextLimit,
-          {
-            threadId: options?.threadId ?? payload?.session_id,
-            hookOutputDir: options?.hookOutputDir,
-            timedOut: result.timedOut === true,
-            aborted: result.aborted === true,
-          },
-        )
+        const parsed = event === 'PreModelRequest' || event === 'PostModelRequest'
+          ? parseModelRequestHookOutput(result)
+          : await parseHookOutput(
+            result.exitCode,
+            result.stdout,
+            result.stderr,
+            event,
+            hook.additionalContextLimit,
+            {
+              threadId: options?.threadId ?? payload?.session_id,
+              hookOutputDir: options?.hookOutputDir,
+              timedOut: result.timedOut === true,
+              aborted: result.aborted === true,
+            },
+          )
         recordResult(hook, parsed, result, Date.now() - startedAt)
         if (parsed.invalidReason === undefined && parsed.decision !== 'deny' && !parsed.stop) {
           queueAsyncHookResult(options?.threadId ?? payload?.session_id ?? options?.session?.id, parsed)
@@ -821,20 +1114,25 @@ export async function runHookEvent(config, event, payload, options) {
       continue
     }
     const startedAt = Date.now()
-    const result = await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event)
-    const parsed = await parseHookOutput(
-      result.exitCode,
-      result.stdout,
-      result.stderr,
-      event,
-      hook.additionalContextLimit,
-      {
-        threadId: options?.threadId ?? payload?.session_id,
-        hookOutputDir: options?.hookOutputDir,
-        timedOut: result.timedOut === true,
-        aborted: result.aborted === true,
-      },
-    )
+    const result = hook.type === 'mcp_tool'
+      ? await runMcpHookProcess(hook, payloadForHook, options, event)
+      : await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event)
+    const parsed = event === 'PreModelRequest' || event === 'PostModelRequest'
+      ? parseModelRequestHookOutput(result)
+      : await parseHookOutput(
+        result.exitCode,
+        result.stdout,
+        result.stderr,
+        event,
+        hook.additionalContextLimit,
+        {
+          threadId: options?.threadId ?? payload?.session_id,
+          hookOutputDir: options?.hookOutputDir,
+          timedOut: result.timedOut === true,
+          aborted: result.aborted === true,
+          ...(result.error !== undefined ? { error: result.error } : {}),
+        },
+      )
     recordResult(hook, parsed, result, Date.now() - startedAt)
     results.push({ hook, parsed, result })
     if (parsed.stop) {
@@ -843,7 +1141,12 @@ export async function runHookEvent(config, event, payload, options) {
     }
     if (parsed.systemMessage !== undefined) systemMessage = parsed.systemMessage
     if (parsed.statusMessage !== undefined) statusMessage = parsed.statusMessage
-    if (parsed.invalidReason === undefined && parsed.decision === 'deny' && decision === undefined) {
+    if (parsed.invalidReason === undefined && parsed.decision === 'allow'
+      && event === 'PermissionRequest' && decision !== 'deny') {
+      decision = 'allow'
+      reason = undefined
+    }
+    if (parsed.invalidReason === undefined && parsed.decision === 'deny' && decision !== 'deny') {
       decision = 'deny'
       reason = parsed.reason
     }
@@ -863,7 +1166,8 @@ export async function runHookEvent(config, event, payload, options) {
     const failed = parsed.invalidReason !== undefined
       || result.exitCode === undefined
       || (result.exitCode !== 0 && result.exitCode !== 2)
-    if (failed && hook.onFailure === 'block' && event !== 'SessionEnd') {
+    if (failed && hook.onFailure === 'block'
+      && event !== 'SessionEnd' && event !== 'PreModelRequest' && event !== 'PostModelRequest') {
       const failureReason = `${event} hook failed. This hook is configured to block continuation on failure.`
       decision = 'deny'
       reason = failureReason
@@ -1163,7 +1467,7 @@ function hookPermissionMode(ctx, agent, cwd) {
   }
 }
 
-async function resolveTranscriptPath(ctx, sessionId) {
+export async function resolveTranscriptPath(ctx, sessionId) {
   if (sessionId === undefined || sessionId === null || String(sessionId).length === 0) return null
   const id = String(sessionId)
   try {
@@ -1247,6 +1551,27 @@ function hookToolCwd(toolName, args, baseCwd) {
   }
 }
 
+function permissionHookToolName(rawName) {
+  if (rawName === 'exec_command') return 'Bash'
+  if (rawName === 'write_stdin') return 'write_stdin'
+  return rawName
+}
+
+function permissionHookToolInput(rawName, args) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return {}
+  if (rawName === 'exec_command') {
+    const input = { command: typeof args.cmd === 'string' ? args.cmd : '' }
+    const description = typeof args.justification === 'string' ? args.justification.trim() : ''
+    if (description.length > 0) input.description = description
+    if (args.sandbox_permissions === 'require_escalated') input.sandbox_permissions = 'require_escalated'
+    return input
+  }
+  if (rawName === 'apply_patch') {
+    return { command: typeof args.input === 'string' ? args.input : '' }
+  }
+  return args
+}
+
 /**
  * Run Codex's SubagentStart hook before a child activation starts. The child's
  * pre-step consumes the queued context or stop decision without a synthetic
@@ -1288,6 +1613,8 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     matcherInput: 'default',
     hookOutputDir: options.hookOutputDir,
     session: parentAgent?.session,
+    ctx,
+    agent: parentAgent,
   })
   const key = String(childId)
   if (outcome.stop || outcome.decision === 'deny') {
@@ -1328,7 +1655,72 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
     matcherInput: trigger,
     hookOutputDir: options.hookOutputDir,
     session: agent?.session,
+    ctx: options.ctx,
+    agent,
   })
+}
+
+function buildModelRequestHookPayload(input) {
+  const event = input.event
+  const payload = {
+    kind: input.kind ?? 'sampling',
+    request_id: String(input.requestId ?? ''),
+    attempt_number: Number.isSafeInteger(input.attemptNumber) && input.attemptNumber > 0 ? input.attemptNumber : 1,
+    session_id: String(input.sessionId ?? ''),
+    thread_id: String(input.threadId ?? input.sessionId ?? ''),
+    turn_id: String(input.turnId ?? ''),
+    cwd: input.cwd,
+    transcript_path: input.transcriptPath ?? null,
+    model: input.model ?? '',
+  }
+  if (input.agentId !== undefined) payload.agent_id = String(input.agentId)
+  if (input.agentType !== undefined) payload.agent_type = String(input.agentType)
+  payload.hook_event_name = event
+  if (event === 'PostModelRequest') {
+    payload.status = input.status ?? 'completed'
+    payload.error = input.error ?? null
+    payload.token_usage = input.tokenUsage ?? null
+    payload.response_id = input.responseId ?? null
+  }
+  return payload
+}
+
+/**
+ * Dispatch Codex's observer PreModelRequest/PostModelRequest hooks. These
+ * hooks cannot modify or block the model request; stdout is diagnostic only.
+ */
+export async function runModelRequestHook(ctx, input = {}, options = {}) {
+  const event = input.event
+  if (event !== 'PreModelRequest' && event !== 'PostModelRequest') return undefined
+  if (options.enabled === false) return undefined
+  const cwd = typeof input.cwd === 'string' && input.cwd.length > 0
+    ? input.cwd
+    : (typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : process.cwd())
+  let config
+  try {
+    config = loadHooksConfig(cwd, {
+      trustProject: options.trustProject === true,
+      bypassHookTrust: options.bypassHookTrust,
+      hookStates: options.hookStates,
+    })
+  } catch {
+    return undefined
+  }
+  if ((config?.[event]?.length ?? 0) === 0) return undefined
+  const payload = buildModelRequestHookPayload({ ...input, cwd })
+  try {
+    return await runHookEvent(config, event, payload, {
+      cwd,
+      signal: options.signal,
+      hookOutputDir: options.hookOutputDir,
+      session: options.session,
+      turn: options.turn,
+      ctx,
+      agent: options.agent,
+    })
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -1343,7 +1735,19 @@ export function registerHooks(ctx, options = {}) {
   const stopHookActive = new Map()
   const stopContinuations = new Map()
   const startBlocked = new Map()
+  const pendingPermissionInputs = new Map()
   const agentStateKey = (agent) => String(agent?.session?.id ?? agent?.id ?? '')
+  const permissionInputKey = (agent, callId) => `${agentStateKey(agent)}:${String(callId ?? '')}`
+  const rememberPermissionInput = (agent, callId, entry) => {
+    if (callId === undefined || callId === null) return
+    const key = permissionInputKey(agent, callId)
+    pendingPermissionInputs.set(key, entry)
+    while (pendingPermissionInputs.size > 1000) {
+      const oldest = pendingPermissionInputs.keys().next().value
+      if (oldest === undefined) break
+      pendingPermissionInputs.delete(oldest)
+    }
+  }
   const sessionStore = () => ctx.get?.('sessions')
   const rootSessionId = (sessionId) => {
     let id = sessionId === undefined || sessionId === null ? '' : String(sessionId)
@@ -1418,6 +1822,68 @@ export function registerHooks(ctx, options = {}) {
     return process.cwd()
   }
 
+  ctx.on('approval/request', async (request, next) => {
+    const agent = request?.agent
+    if (agent === undefined) return next()
+    const cwd = await ensureCwd(agent, request.signal)
+    const config = configFor(cwd)
+    if ((config?.PermissionRequest?.length ?? 0) === 0) return next()
+    const pendingKey = request.callId === undefined ? undefined : permissionInputKey(agent, request.callId)
+    const pending = pendingKey === undefined ? undefined : pendingPermissionInputs.get(pendingKey)
+    if (pendingKey !== undefined) pendingPermissionInputs.delete(pendingKey)
+    const rawName = typeof request.hookToolName === 'string' && request.hookToolName.length > 0
+      ? request.hookToolName
+      : (pending?.name ?? request.toolName ?? '')
+    const toolName = permissionHookToolName(rawName)
+    const args = request.hookToolInput !== undefined
+      ? request.hookToolInput
+      : (pending?.args ?? {})
+    const toolInput = request.hookToolInput !== undefined
+      ? request.hookToolInput
+      : permissionHookToolInput(rawName, args)
+    const payloadCwd = request.hookCwd
+      ?? pending?.payloadCwd
+      ?? hookToolCwd(rawName, args, cwd)
+    const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id)
+    const payload = {
+      ...hookBase(agent, 'PermissionRequest', currentModelFor(agent, model), payloadCwd, currentTurnNumber(agent), {
+        permissionMode: hookPermissionMode(ctx, agent, cwd),
+        transcriptPath,
+      }),
+      tool_name: toolName,
+      tool_input: toolInput,
+    }
+    const matcherInputs = [toolName, ...(HOOK_TOOL_ALIASES.get(rawName) ?? [])]
+    let outcome
+    try {
+      outcome = await runHookEvent(config, 'PermissionRequest', payload, {
+        cwd,
+        signal: request.signal,
+        matcherInput: matcherInputs,
+        hookOutputDir: options.hookOutputDir,
+        session: agent?.session,
+        ctx,
+        agent,
+        turn: currentTurnNumber(agent),
+      })
+    } catch {
+      return next()
+    }
+    if (outcome.decision === 'deny') {
+      const message = typeof outcome.reason === 'string' && outcome.reason.length > 0
+        ? outcome.reason
+        : 'PermissionRequest hook denied approval'
+      try {
+        request.__codexHookDenied = { message }
+      } catch {
+        // The request is normally mutable; fall through with the rejection.
+      }
+      return 'rejected'
+    }
+    if (outcome.decision === 'allow') return 'allowed-once'
+    return next()
+  }, { prepend: true })
+
   ctx.on('agent/created', async ({ agent, source, signal }) => {
     // Spawned subagents dispatch SubagentStart (from subagent/start), not
     // SessionStart; Codex skips SessionStart for subagent sessions.
@@ -1438,6 +1904,8 @@ export function registerHooks(ctx, options = {}) {
       matcherInput: payload.source,
       hookOutputDir: options.hookOutputDir,
       session: agent?.session,
+      ctx,
+      agent,
     })
     if (outcome.stop || outcome.decision === 'deny') {
       const reason = outcome.reason ?? 'Session start stopped by hook'
@@ -1462,6 +1930,36 @@ export function registerHooks(ctx, options = {}) {
       const sessionId = String(session?.id ?? '')
       stopHookActive.delete(sessionId)
       stopContinuations.delete(sessionId)
+      return
+    }
+    if (type === 'turn/end') {
+      const reason = event?.data?.reason
+      if (reason?.kind !== 'aborted' || reason?.reason?.kind !== 'user') return
+      if (isSubagentSessionHeader(session?.header)) return
+      const preset = session?.header?.agentPreset
+      if (preset !== undefined && preset !== 'codex') return
+      const agents = ctx.get?.('agents')
+      const found = agents?.list?.().find((candidate) => candidate?.session?.id === session?.id)
+      const agent = found ?? { session }
+      const cwd = found === undefined
+        ? (typeof session?.header?.cwd === 'string' && session.header.cwd.length > 0 ? session.header.cwd : process.cwd())
+        : await ensureCwd(found, undefined)
+      const config = configFor(cwd)
+      if ((config?.Interrupt?.length ?? 0) === 0) return
+      const turnId = typeof event?.data?.turn === 'number'
+        ? event.data.turn
+        : currentTurnNumber(agent)
+      const payload = hookBase(agent, 'Interrupt', currentModelFor(agent, model), cwd, turnId, {
+        permissionMode: hookPermissionMode(ctx, agent, cwd),
+        transcriptPath: await resolveTranscriptPath(ctx, session?.id),
+      })
+      await runHookEvent(config, 'Interrupt', payload, {
+        cwd,
+        hookOutputDir: options.hookOutputDir,
+        session,
+        ctx,
+        agent,
+      })
       return
     }
     if (type !== 'compaction/start' && type !== 'compaction/end') return
@@ -1490,6 +1988,8 @@ export function registerHooks(ctx, options = {}) {
       matcherInput: trigger,
       hookOutputDir: options.hookOutputDir,
       session,
+      ctx,
+      agent,
     })
   }, { global: true })
 
@@ -1531,6 +2031,8 @@ export function registerHooks(ctx, options = {}) {
         matcherInput: 'other',
         hookOutputDir: options.hookOutputDir,
         session,
+        ctx,
+        agent,
       })
     } finally {
       cleanupSpill()
@@ -1567,6 +2069,8 @@ export function registerHooks(ctx, options = {}) {
       matcherInput: 'default',
       hookOutputDir: options.hookOutputDir,
       session: agent?.session,
+      ctx,
+      agent,
     })
   })
 
@@ -1627,6 +2131,8 @@ export function registerHooks(ctx, options = {}) {
         signal: payload.signal,
         hookOutputDir: options.hookOutputDir,
         session: payload.agent?.session,
+        ctx,
+        agent: payload.agent,
       })
       // Codex's UserPromptSubmit decision:block or continue:false stops the
       // submitted prompt before the turn proceeds.
@@ -1669,6 +2175,8 @@ export function registerHooks(ctx, options = {}) {
       matcherInput: matcherInputs,
       hookOutputDir: options.hookOutputDir,
       session: exec.agent?.session,
+      ctx,
+      agent: exec.agent,
     })
     const context = hookContextMessage(outcome.additionalContexts, {
       toolUseId: exec.callId,
@@ -1677,6 +2185,7 @@ export function registerHooks(ctx, options = {}) {
     if (context !== undefined) exec.agent?.inject?.(context)
     if (outcome.decision === 'deny') {
       consumeHookInputRewrite(exec.callId, sessionId)
+      pendingPermissionInputs.delete(permissionInputKey(exec.agent, exec.callId))
       const reason = String(outcome.reason ?? 'blocked by PreToolUse hook').replace(/\.+$/, '')
       const message = toolName === 'Bash' || toolName === 'apply_patch'
         ? `Command blocked by PreToolUse hook: ${reason}`
@@ -1688,6 +2197,7 @@ export function registerHooks(ctx, options = {}) {
         const rewrite = hookInputRewriteFor(exec.name, outcome.updatedInput, exec.arguments)
         recordHookInputRewrite(exec.callId, rewrite, sessionId)
       } catch (error) {
+        pendingPermissionInputs.delete(permissionInputKey(exec.agent, exec.callId))
         return {
           kind: 'deny',
           reason: error?.message ?? String(error),
@@ -1695,10 +2205,26 @@ export function registerHooks(ctx, options = {}) {
         }
       }
     }
+    let effectiveArgs = exec.arguments ?? {}
+    try {
+      if (outcome.updatedInput !== undefined) {
+        const rewrite = hookInputRewriteFor(exec.name, outcome.updatedInput, exec.arguments)
+        effectiveArgs = applyHookInputRewrite(exec.name, exec.arguments ?? {}, rewrite)
+      }
+    } catch {
+      effectiveArgs = exec.arguments ?? {}
+    }
+    rememberPermissionInput(exec.agent, exec.callId, {
+      name: exec.name,
+      args: effectiveArgs,
+      payloadCwd: hookToolCwd(exec.name, effectiveArgs, cwd),
+      cwd,
+    })
     return next()
   })
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
+    if (exec.callId !== undefined) pendingPermissionInputs.delete(permissionInputKey(exec.agent, exec.callId))
     let effective = exec
     if (exec.name === 'write_stdin') {
       if (result?.isError === true) return next()
@@ -1711,6 +2237,7 @@ export function registerHooks(ctx, options = {}) {
         callId: origin.callId ?? exec.callId,
         ...(typeof origin.cwd === 'string' && origin.cwd.length > 0 ? { cwd: origin.cwd } : {}),
       }
+      if (effective.callId !== undefined) pendingPermissionInputs.delete(permissionInputKey(exec.agent, effective.callId))
     } else {
       consumeHookInputRewrite(exec.callId, agentStateKey(exec.agent))
       if (result?.isError === true) return next()
@@ -1740,6 +2267,8 @@ export function registerHooks(ctx, options = {}) {
       matcherInput: matcherInputs,
       hookOutputDir: options.hookOutputDir,
       session: exec.agent?.session,
+      ctx,
+      agent: exec.agent,
     })
     const context = hookContextMessage(outcome.additionalContexts, {
       toolUseId: effective.callId,
@@ -1808,6 +2337,8 @@ export function registerHooks(ctx, options = {}) {
       hookOutputDir: options.hookOutputDir,
       matcherInput: isSubagent ? 'default' : undefined,
       session: agent?.session,
+      ctx,
+      agent,
     })
     if (outcome.stop) {
       stopHookActive.set(stateKey, false)
