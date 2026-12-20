@@ -18,12 +18,14 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 551 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
-- `npm run test:parity:token-budget` — 11 deterministic differential scenarios
-  covering classic/RLite token-budget context/tools/guidance,
-  `get_context_remaining`, reminder/fallback injection, pre-turn/new_context/
-  auto/manual window resets, `body_after_prefix`, and
-  `context_window_as_tool_output` (also appended to `test:parity`).
+- `npm test` — 591 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm run test:parity:token-budget` — 17 deterministic differential scenarios
+  covering classic/RLite token-budget context/tools/guidance, model-owned
+  defaults, history-ingest metadata, `get_context_remaining` (including Code
+  Mode `{tokens_left}`), reminder/fallback ordering, pre-turn/new_context/
+  auto/manual window resets, `body_after_prefix`, `context_window_as_tool_output`
+  rollover, and RLite resets; `npm run test:parity:goal-budget` covers goal
+  budget_limit steering (both also appended to `test:parity`).
 - `npm run test:mock` — deterministic local mock-gateway E2E for both profiles plus DSH integration: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests), gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests), and `codex-mock-e2e-dsh.js` with a real stdio MCP server + project `.dsh/skills` fixture (classic deferred `tool_search` → MCP namespace call → `skills.read`, RLite nested MCP call + skills catalog/`skills.list`, 4 + 2 requests). Work roots use a `.git`-free temp base with isolated `TMPDIR`/`XDG_*`; profiles are minimal unless `CODEX_MOCK_PROFILE` explicitly supplies one.
 - `npm run test:parity` — differential mock-gateway verification against the
   official Codex 0.179.0 CLI (`scripts/codex-official-parity.js`) with
@@ -219,20 +221,31 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      plus optional guidance; reminders and fallback prompts emit one-shot
      before the next model step; `new_context`, buffered auto-limit rollover,
      cold-resume pre-turn rollover, and manual `/compact` install a fresh
-     window without summarization with PreCompact/PostCompact hooks and
-     correlated `window_number`/`context_window_id` metadata. Goal token-budget
-     automatic budget-limit steering is covered by a unit test for the active
-     turn trigger as well as the continuation/turn-stop paths; 11 token-budget
-     parity scenarios pass strict body/header/key-order diffing.
+     window without summarization with PreCompact/PostCompact hooks (direct
+     hook runs are marked so the automatic session-event listener does not
+     duplicate them; hook fixtures cover PreCompact stop and PostCompact stop)
+     and correlated `window_number`/`context_window_id` metadata.
+     Model-owned `models.json` defaults are extracted to
+     `assets/token-budget-defaults.json`: activation-only feature config on
+     gpt-6.x inherits the official guidance/reminder/fallback strings and
+     threshold/buffer, explicit settings override them, and invalid defaults
+     fall back to configured settings; `use_history_notes_extension` emits
+     `history_ingest_requested: true` in turn metadata. Goal token-budget
+     automatic budget-limit steering is covered by unit tests and the
+     deterministic `goal-budget-limit-steering` differential scenario; 17
+     token-budget scenarios pass strict body/header/key-order diffing.
    - [x] Residuals kept documented rather than faked: async/remote
      `remote_compaction_v2` (requires a backend supporting remote compaction;
-     local mock/official path stays synchronous), model-owned `models.json`
-     token-budget defaults and `use_history_notes_extension` history-notes
-     tools, DSH tokenMeter heuristic deltas near exact thresholds, and host
-     compaction lock/error semantics (post-turn failures log and preserve the
-     completed turn). Context-window token-budget automatic rollover is
-     implemented; the remaining goal residual is only DSH's host durable
-     `budget_limited` phase/UI enum (bundle simulates the status).
+     local mock/official path stays synchronous), native notes/history
+     extension tools and the legacy notes MCP `thread_hint` bridge (the
+     official 0.179 CLI parity environment exposes no notes/history tools with
+     plugins disabled; the bundle emits the metadata and has no notes bridge),
+     per-model guidance replacement diffs when custom model defaults differ,
+     DSH tokenMeter heuristic deltas near exact thresholds, and host compaction
+     lock/error semantics (post-turn failures log and preserve the completed
+     turn). Context-window token-budget automatic rollover is implemented; the
+     remaining goal residual is only DSH's host durable `budget_limited`
+     phase/UI enum (bundle simulates the status).
      `compaction-basic`'s automatic listener still drives pre-step cadence, so
      the model-switch path relies on the current host's `compactPressure`
      method; if a future host removes it, unknown/unsupported policy cases fall
@@ -284,10 +297,11 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      request_permissions is only registered under its feature in
      `codex-rs/core/src/tools/spec_plan.rs:1704-1710` and depends on the Codex
      app-server grant protocol), so emitting them by default would break
-     default gpt-5.5 parity. The explicit-config live token-budget flow
-     (tools, context/guidance/reminder/fallback injection, `new_context`/auto/
-     manual fresh window resets, and `body_after_prefix`) is implemented and
-     tested while remaining off by default; apps/plugins sections and
+     default gpt-5.5 parity. The live token-budget flow (tools,
+     context/guidance/reminder/fallback injection, model-owned defaults and
+     history-ingest metadata, `new_context`/auto/manual fresh window resets,
+     and `body_after_prefix`) is implemented and tested while remaining off by
+     default; apps/plugins sections, native notes/history extension tools, and
      `request_permissions` remain upstream-gated / host-protocol work rather
      than default-on bundle behavior.
 8. [x] **Final verification and documentation** — full tests and strict
@@ -486,7 +500,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       `hooks-subagent` (SubagentStart/Stop parent/child shadow transcript
       parity with 0600 privacy, turn-id/transcript agreement, filtered
       response items, and `CHILD-OK`); hooks unit suite now 56/56, full unit
-      suite 551/551 passing; the existing 16 hooks scenarios remain covered
+      suite 591/591 passing; the existing 16 hooks scenarios remain covered
       (19 total in `--scenario hooks`);
     - investigated host-only residuals: `Feature::RolloutBudget` and
       `Feature::AsyncCompaction` are both `under development`/default false;

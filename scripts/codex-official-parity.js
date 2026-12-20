@@ -5468,6 +5468,202 @@ function tokenBudgetManualCompactionScenario() {
   }
 }
 
+
+function tokenBudgetModelDefaultsScenario() {
+  return {
+    name: 'token-budget-model-defaults',
+    model: 'gpt-6.3-astra',
+    opaqueItemIds: true,
+    effort: 'low',
+    sandbox: 'read-only',
+    prompt: 'Cross the model default threshold.',
+    followup: 'Observe model defaults.',
+    coldResume: true,
+    officialConfigArgs: ['-c', 'features.token_budget.enabled=true', '-c', 'model_context_window=10000'],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000 },
+    tokenBudget: { enabled: true },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(9000), output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetHistoryNotesScenario() {
+  return {
+    name: 'token-budget-history-notes',
+    model: 'gpt-6.3-astra',
+    opaqueItemIds: true,
+    effort: 'low',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.use_history_notes_extension=true',
+      '-c', 'model_context_window=10000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000 },
+    tokenBudget: { enabled: true, useHistoryNotesExtension: true },
+    fixture: { maxRequests: 10, responses: [{ output: [messageOutput('msg_done', 'DONE')] }] },
+  }
+}
+
+
+function tokenBudgetRliteCodeModeScenario() {
+  return {
+    name: 'token-budget-rlite-code-mode',
+    model: 'gpt-6.3-astra',
+    opaqueItemIds: true,
+    effort: 'low',
+    sandbox: 'read-only',
+    prompt: 'Check remaining tokens from code mode.',
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.guidance_message="Use the custom RLite guidance."',
+      '-c', 'model_context_window=50000',
+    ],
+    modelConfig: { contextWindow: 50000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 50000 },
+    tokenBudget: { enabled: true, guidanceMessage: 'Use the custom RLite guidance.' },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        {
+          usage: tbUsage(10000),
+          output: [{
+            id: 'ctc_remaining',
+            type: 'custom_tool_call',
+            status: 'completed',
+            call_id: 'call_remaining',
+            name: 'exec',
+            input: 'const r = await tools.get_context_remaining({}); text(JSON.stringify(r));\n',
+          }],
+        },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetRliteNewContextScenario() {
+  return {
+    name: 'token-budget-rlite-new-context',
+    model: 'gpt-6.3-astra',
+    opaqueItemIds: true,
+    effort: 'low',
+    sandbox: 'read-only',
+    prompt: 'Start a new context window.',
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.guidance_message="Use the custom RLite guidance."',
+      '-c', 'model_context_window=10000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000 },
+    tokenBudget: { enabled: true, guidanceMessage: 'Use the custom RLite guidance.' },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(500), output: [{ id: 'fc_new_context', type: 'function_call', status: 'completed', call_id: 'call_new_context', namespace: 'functions', name: 'new_context', arguments: '{}' }] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetToolOutputRolloverScenario() {
+  return {
+    name: 'token-budget-tool-output-rollover',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Trigger a tool-output context rollover.',
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.context_window_as_tool_output=true',
+      '-c', 'model_context_window=10000',
+      '-c', 'model_auto_compact_token_limit=9000',
+    ],
+    modelConfig: { contextWindow: 10000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 10000, modelAutoCompactTokenLimit: 9000 },
+    tokenBudget: { enabled: true, contextWindowAsToolOutput: true },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(9500), output: [tbFunctionCall('remaining-call', 'get_context_remaining')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function tokenBudgetFallbackReminderScenario() {
+  return {
+    name: 'token-budget-fallback-reminder',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Cross reminder and fallback thresholds.',
+    followup: 'Observe both notices.',
+    coldResume: true,
+    officialConfigArgs: [
+      '-c', 'features.token_budget.enabled=true',
+      '-c', 'features.token_budget.context_window_as_tool_output=true',
+      '-c', 'features.token_budget.reminder_threshold_tokens=1000',
+      '-c', 'features.token_budget.reminder_message_template="Reminder: {n_remaining} left"',
+      '-c', 'features.token_budget.auto_compact_fallback_prompt="Save state now."',
+      '-c', 'features.token_budget.auto_compact_fallback_buffer_tokens=4000',
+      '-c', 'model_context_window=50000',
+      '-c', 'model_auto_compact_token_limit=9000',
+    ],
+    modelConfig: { contextWindow: 50000, maxTokens: 1000 },
+    codexCompactionConfig: { modelContextWindow: 50000, modelAutoCompactTokenLimit: 9000 },
+    tokenBudget: {
+      enabled: true,
+      contextWindowAsToolOutput: true,
+      reminderThresholdTokens: 1000,
+      reminderMessageTemplate: 'Reminder: {n_remaining} left',
+      autoCompactFallbackPrompt: 'Save state now.',
+      autoCompactFallbackBufferTokens: 4000,
+    },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: tbUsage(9500), output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+
+function goalBudgetLimitSteeringScenario() {
+  return {
+    name: 'goal-budget-limit-steering',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Create a budgeted goal and continue.',
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { output: [{ id: 'tsc_goal', type: 'tool_search_call', status: 'completed', call_id: 'call_ts_goal', execution: 'client', arguments: { query: 'goal budget token' } }] },
+        { usage: tbUsage(0), output: [{ id: 'fc_create_goal', type: 'function_call', status: 'completed', call_id: 'call_create_goal', namespace: 'goals', name: 'create_goal', arguments: JSON.stringify({ objective: 'Finish the task', token_budget: 100 }) }] },
+        { usage: tbUsage(200), output: [{ id: 'fc_models_goal', type: 'function_call', status: 'completed', call_id: 'call_models_goal', name: 'list_agent_models', arguments: '{}' }] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
 function compactionManualScenario() {
   return {
     name: 'compaction-manual',
@@ -6588,6 +6784,20 @@ const scenarios = args.scenario === 'tools'
     ? [tokenBudgetRliteScenario()]
   : args.scenario === 'token-budget-tool-output'
     ? [tokenBudgetToolOutputScenario()]
+  : args.scenario === 'token-budget-model-defaults'
+    ? [tokenBudgetModelDefaultsScenario()]
+  : args.scenario === 'token-budget-history-notes'
+    ? [tokenBudgetHistoryNotesScenario()]
+  : args.scenario === 'goal-budget-limit-steering'
+    ? [goalBudgetLimitSteeringScenario()]
+  : args.scenario === 'token-budget-rlite-code-mode'
+    ? [tokenBudgetRliteCodeModeScenario()]
+  : args.scenario === 'token-budget-rlite-new-context'
+    ? [tokenBudgetRliteNewContextScenario()]
+  : args.scenario === 'token-budget-tool-output-rollover'
+    ? [tokenBudgetToolOutputRolloverScenario()]
+  : args.scenario === 'token-budget-fallback-reminder'
+    ? [tokenBudgetFallbackReminderScenario()]
   : args.scenario === 'token-budget-manual-compaction'
     ? [tokenBudgetManualCompactionScenario()]
   : args.scenario === 'compaction-auto'

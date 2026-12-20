@@ -856,19 +856,34 @@ provider.
    per-window one-shot claims from durable session events and the token meter.
    Classic windows expose `new_context`/`get_context_remaining` in Codex's
    tool order; RLite adds `new_context` to `functions` additional_tools and
-   exposes `get_context_remaining` in Code Mode's nested catalog. Full contexts
-   inject `<context_window>` (developer blocks or
-   `context_window_as_tool_output` `agent.thread_hint` FunctionCallOutput) and
-   optional guidance before skills/permissions/tools. Reminders and fallback
-   prompts emit one-shot per window before the next model step. `new_context`,
-   buffered auto-limit rollover, cold-resume pre-turn rollover, and manual
-   `/compact` install a fresh window without summarization (PreCompact/
-   PostCompact hooks, window-number/context_window_id metadata, and previous
-   window correlation), and `body_after_prefix` feeds live reminder and
-   remaining-token calculations. Goal token-budget automatic budget-limit
-   steering is implemented and covered by unit tests. Residual differences:
-   async/remote-compaction-v2, model-owned `models.json` token-budget defaults
-   and the `use_history_notes_extension` history-notes surface, DSH token-meter
+   exposes `get_context_remaining` in Code Mode's nested catalog (returning
+   the official `{tokens_left}` object). Full contexts inject `<context_window>`
+   (developer blocks or `context_window_as_tool_output` `agent.thread_hint`
+   FunctionCallOutput) and optional guidance before skills/permissions/tools.
+   Reminders and fallback prompts emit one-shot per window before the next
+   model step (including combined reminder+fallback ordering).
+   `new_context`, buffered auto-limit rollover, cold-resume pre-turn rollover,
+   and manual `/compact` install a fresh window without summarization
+   (PreCompact/PostCompact hooks, window-number/context_window_id metadata, and
+   previous window correlation), and `body_after_prefix` feeds live reminder
+   and remaining-token calculations. Model-owned `models.json`
+   `model_messages.token_budget` defaults are extracted to
+   `assets/token-budget-defaults.json`: activation-only feature config on
+   gpt-6.x resolves the official guidance/reminder/fallback strings, while any
+   explicit prompt/threshold/buffer setting overrides them; model defaults
+   `enabled: true` can auto-enable the feature when no token-budget config is
+   present. `use_history_notes_extension` sets
+   `history_ingest_requested: true` in turn metadata (and suppresses the
+   legacy notes MCP hint bridge, which the bundle does not implement). Direct
+   compaction hooks are marked so the automatic session-event listener does
+   not run them twice; hook fixture tests cover PreCompact blocking,
+   PostCompact stop, and single-run triggers. Goal token-budget automatic
+   budget-limit steering is covered by unit tests and a deterministic
+   `goal-budget-limit-steering` differential scenario (tool_search ->
+   create_goal budget -> token usage -> budget_limit steering). Residual
+   differences: async/remote-compaction-v2, native notes/history extension
+   tools and the legacy notes MCP `thread_hint` bridge, per-model guidance
+   replacement diffs when custom model defaults differ, DSH token-meter
    heuristic deltas near thresholds, and DSH's host compaction lock/error
    semantics. After a
    compaction checkpoint the Codex context plugin re-injects the canonical
@@ -1434,8 +1449,17 @@ provider.
    body-after-prefix remaining tokens), `--scenario token-budget-rlite` (RLite
    tools, guidance, and context window), `--scenario token-budget-tool-output`
    (`context_window_as_tool_output` FunctionCallOutput), `--scenario
-   token-budget-manual-compaction` (manual `/compact` local window reset), and
-   a deterministic multi-query
+   token-budget-manual-compaction` (manual `/compact` local window reset),
+   `--scenario token-budget-model-defaults` (model-owned defaults guidance,
+   reminder, and fallback across cold resume), `--scenario
+   token-budget-history-notes` (`history_ingest_requested` metadata),
+   `--scenario token-budget-rlite-code-mode` (Code Mode
+   `get_context_remaining` object result), `--scenario
+   token-budget-rlite-new-context` (RLite `new_context` reset), `--scenario
+   token-budget-tool-output-rollover` (tool-output context rollover), `--scenario
+   token-budget-fallback-reminder` (tool-output context plus reminder+fallback
+   ordering), `--scenario goal-budget-limit-steering` (goal token-budget
+   automatic budget_limit steering), and a deterministic multi-query
    `tool_search` chain), plus the exec-environment scenarios (`tty`,
    `tty-env`, `tty-parallel`, `tty-shell-env`) covering unified-exec PTY
    sessions, env probes, parallel sessions, and login-shell snapshot env
@@ -1584,6 +1608,8 @@ provider.
   (context-window limits, post-turn threshold, comp_hash/downshift decisions)
 - `src/token-budget.js`, `src/token-budget-runtime.js` — experimental
   token-budget config/prompts/status and live window/claim runtime helpers
+- `assets/token-budget-defaults.json` — pinned model-owned token-budget
+  defaults from Codex `models-manager/models.json`
 - `src/responses-transport.js` — classical + RLite Responses transport
 - `src/codex-headers.js` — Codex functional HTTP request headers, metadata
   correlation, and derived User-Agent
@@ -1599,4 +1625,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 597 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 603 passing)

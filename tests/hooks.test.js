@@ -13,6 +13,7 @@ import {
   hookMatcherMatches,
   hookToolName,
   loadHooksConfig,
+  markCompactionHooksHandled,
   consumeHookInputRewrite,
   parseHooksConfig,
   registerHooks,
@@ -499,6 +500,45 @@ test('PostCompact is skipped when compaction/end reports an error', async () => 
     assert.equal(existsSync(marker), false)
     await sessionEvent({ id: 'sess-compact' }, { type: 'compaction/end', data: {} })
     assert.equal(existsSync(marker), true)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('direct compaction hooks suppress duplicate automatic session-event hook runs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-compact-marked-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    const markerFile = join(dir, 'compact-ran.txt')
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreCompact: [{ hooks: [{ type: 'command', command: `printf pre >> "${markerFile}"; printf '{"continue":true}'` }] }],
+        PostCompact: [{ hooks: [{ type: 'command', command: `printf post >> "${markerFile}"; printf '{"continue":true}'` }] }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      get(name) {
+        if (name === 'agents') return { list: () => [{ id: 'a', session: { id: 'sess-compact-marked', header: {} } }] }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const sessionEvent = listeners.get('session/event')
+    markCompactionHooksHandled('cid-direct')
+    await sessionEvent({ id: 'sess-compact-marked' }, { type: 'compaction/start', data: { compactionId: 'cid-direct' } })
+    await sessionEvent({ id: 'sess-compact-marked' }, { type: 'compaction/end', data: { compactionId: 'cid-direct' } })
+    assert.equal(existsSync(markerFile), false)
+    await sessionEvent({ id: 'sess-compact-marked' }, { type: 'compaction/start', data: { compactionId: 'cid-auto' } })
+    await sessionEvent({ id: 'sess-compact-marked' }, { type: 'compaction/end', data: { compactionId: 'cid-auto' } })
+    assert.equal(await readFile(markerFile, 'utf8'), 'prepost')
   } finally {
     if (previous === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = previous

@@ -28,6 +28,182 @@ function nonEmptyString(value, name) {
   return value
 }
 
+const ACTIVATION_ONLY_KEYS = new Set([
+  'enabled',
+  'useHistoryNotesExtension',
+  'use_history_notes_extension',
+  'contextWindowAsToolOutput',
+  'context_window_as_tool_output',
+])
+
+const MODEL_DEFAULTS_MAX_STRING_LENGTH = 2000
+
+function nonNegativeInteger(value, name) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    throw new Error(`token budget: ${name} must be a non-negative integer`)
+  }
+  return value
+}
+
+function boundedModelDefaultString(value, name) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MODEL_DEFAULTS_MAX_STRING_LENGTH) {
+    throw new Error(`token budget: ${name} must be a non-empty string of at most ${MODEL_DEFAULTS_MAX_STRING_LENGTH} characters`)
+  }
+  return value
+}
+
+function rawTokenBudgetSources(config) {
+  const sources = []
+  if (config === null || typeof config !== 'object') return sources
+  const direct = firstDefined(config.tokenBudget, config.token_budget)
+  if (direct !== undefined && direct !== null) sources.push(direct)
+  const feature = config.features?.token_budget ?? config.features?.tokenBudget
+  if (feature !== undefined && feature !== null) sources.push(feature)
+  return sources
+}
+
+/**
+ * Inspect the raw token-budget config shape, mirroring Codex's
+ * `has_explicit_settings`: `enabled`, `use_history_notes_extension`, and
+ * `context_window_as_tool_output` are activation-only; any other key counts
+ * as an explicit setting that overrides model-owned defaults.
+ * @param {Record<string, any>} [config]
+ */
+export function tokenBudgetConfigInfo(config = {}) {
+  const sources = rawTokenBudgetSources(config)
+  if (sources.length === 0) {
+    return {
+      present: false,
+      enabled: false,
+      explicitSettings: false,
+      contextWindowAsToolOutput: false,
+      useHistoryNotesExtension: false,
+      configured: undefined,
+    }
+  }
+  let disabled = false
+  let explicitSettings = false
+  let contextWindowAsToolOutput = false
+  let useHistoryNotesExtension = false
+  const merged = {}
+  for (const source of sources) {
+    if (source === false) {
+      disabled = true
+      continue
+    }
+    if (source === true) continue
+    if (source === null || typeof source !== 'object' || Array.isArray(source)) continue
+    if (firstDefined(source.enabled, true) === false) {
+      disabled = true
+      continue
+    }
+    Object.assign(merged, source)
+    for (const key of Object.keys(source)) {
+      if (!ACTIVATION_ONLY_KEYS.has(key)) explicitSettings = true
+    }
+    if (firstDefined(source.contextWindowAsToolOutput, source.context_window_as_tool_output) === true) {
+      contextWindowAsToolOutput = true
+    }
+    if (firstDefined(source.useHistoryNotesExtension, source.use_history_notes_extension) === true) {
+      useHistoryNotesExtension = true
+    }
+  }
+  if (disabled) {
+    return {
+      present: true,
+      enabled: false,
+      explicitSettings,
+      contextWindowAsToolOutput,
+      useHistoryNotesExtension,
+      configured: undefined,
+    }
+  }
+  const configured = normalizeTokenBudgetConfig({ ...merged, enabled: true })
+  return {
+    present: true,
+    enabled: configured !== undefined,
+    explicitSettings,
+    contextWindowAsToolOutput,
+    useHistoryNotesExtension,
+    configured,
+  }
+}
+
+export function hasTokenBudgetConfigSource(config = {}) {
+  return rawTokenBudgetSources(config).length > 0
+}
+
+function modelDefaultsTokenBudgetConfig(defaults, overrides = {}) {
+  if (defaults === null || typeof defaults !== 'object') return undefined
+  try {
+    const reminderThreshold = positiveInteger(
+      firstDefined(defaults.reminderThresholdTokens, defaults.reminder_threshold_tokens),
+      'reminder_threshold_tokens',
+    )
+    const reminderMessageTemplate = boundedModelDefaultString(
+      firstDefined(defaults.reminderMessageTemplate, defaults.reminder_message_template),
+      'reminder_message_template',
+    )
+    const guidanceMessage = boundedModelDefaultString(
+      firstDefined(defaults.guidanceMessage, defaults.guidance_message),
+      'guidance_message',
+    )
+    const autoCompactFallbackPrompt = boundedModelDefaultString(
+      firstDefined(defaults.autoCompactFallbackPrompt, defaults.auto_compact_fallback_prompt),
+      'auto_compact_fallback_prompt',
+    )
+    const autoCompactFallbackBufferTokens = nonNegativeInteger(
+      firstDefined(defaults.autoCompactFallbackBufferTokens, defaults.auto_compact_fallback_buffer_tokens),
+      'auto_compact_fallback_buffer_tokens',
+    )
+    return {
+      enabled: true,
+      contextWindowAsToolOutput: overrides.contextWindowAsToolOutput === true,
+      useHistoryNotesExtension: overrides.useHistoryNotesExtension === true,
+      reminderThresholdTokens: reminderThreshold,
+      reminderMessageTemplate,
+      guidanceMessage,
+      autoCompactFallbackPrompt,
+      autoCompactFallbackBufferTokens,
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Resolve the effective token-budget config for a model, mirroring Codex's
+ * `apply_model_defaults` + `resolve_token_budget`:
+ * - no config at all + model defaults `enabled: true` auto-enables the feature;
+ * - explicit activation-only settings inherit model-owned defaults;
+ * - any explicit prompt/threshold/buffer setting disables model defaults;
+ * - invalid model defaults are ignored and fall back to configured settings.
+ * @param {{ config?: Record<string, any>, modelDefaults?: Record<string, any> }} input
+ */
+export function resolveTokenBudgetConfigForModel(input = {}) {
+  const info = tokenBudgetConfigInfo(input.config ?? {})
+  const modelDefaults = input.modelDefaults
+  if (!info.present) {
+    if (modelDefaults?.enabled === true) {
+      return modelDefaultsTokenBudgetConfig(modelDefaults, {
+        contextWindowAsToolOutput: false,
+        useHistoryNotesExtension: modelDefaults.use_history_notes_extension === true
+          || modelDefaults.useHistoryNotesExtension === true,
+      })
+    }
+    return undefined
+  }
+  if (!info.enabled) return undefined
+  if (!info.explicitSettings && modelDefaults !== undefined && modelDefaults !== null) {
+    const resolved = modelDefaultsTokenBudgetConfig(modelDefaults, {
+      contextWindowAsToolOutput: info.contextWindowAsToolOutput,
+      useHistoryNotesExtension: info.useHistoryNotesExtension,
+    })
+    if (resolved !== undefined) return resolved
+  }
+  return info.configured
+}
+
 /**
  * Normalize an experimental token-budget config. Accepts the official
  * snake_case TokenBudgetConfigToml names, camelCase bundle names, and the
@@ -93,13 +269,8 @@ export function normalizeTokenBudgetConfig(raw) {
  * @param {Record<string, any>} [config]
  */
 export function tokenBudgetFromConfig(config = {}) {
-  const direct = firstDefined(config.tokenBudget, config.token_budget)
-  if (direct !== undefined && direct !== null) return normalizeTokenBudgetConfig(direct)
-  const feature = config.features?.token_budget ?? config.features?.tokenBudget
-  if (feature === true || (feature !== undefined && feature !== null && typeof feature === 'object')) {
-    return normalizeTokenBudgetConfig(feature)
-  }
-  return undefined
+  const info = tokenBudgetConfigInfo(config)
+  return info.enabled ? info.configured : undefined
 }
 
 /**

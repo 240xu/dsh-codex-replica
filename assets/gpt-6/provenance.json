@@ -197,6 +197,11 @@
       "sha256": "abb9ce05273cfc95c5393db7adfd9beeba3c60814b2f949b1e789ec9d4253e4f",
       "source": "codex-rs/models-manager/models.json fields: useResponsesLite, supportsImageDetailOriginal, inputModalities, toolMode, multiAgentVersion, includeSkillsUsageInstructions, defaultReasoningLevel, defaultReasoningSummary, defaultVerbosity, applyPatchToolType, webSearchToolType, truncationPolicy, contextWindow, maxContextWindow, compHash, visibility, nodeReplAutoReviewRequired, nodeReplDisabled, supportsReasoningEffortUpdates, supportedReasoningLevels, supportedReasoningEfforts, displayName, description, priority, showInPicker, defaultServiceTier, serviceTiers",
       "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/token-budget-defaults.json": {
+      "sha256": "5f4aed8b5cfbd01be3972f634c60a63996d0ca779519d4244a2489809649570c",
+      "source": "codex-rs/models-manager/models.json models[].model_messages.token_budget",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
     }
   }
 }

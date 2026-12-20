@@ -92,6 +92,59 @@ export function getModelProfile(model) {
   return matchModelProfile(model)
 }
 
+const TOKEN_BUDGET_DEFAULTS_URL = new URL('../assets/token-budget-defaults.json', import.meta.url)
+let tokenBudgetDefaultsAsset
+function loadTokenBudgetDefaultsAsset() {
+  if (tokenBudgetDefaultsAsset !== undefined) return tokenBudgetDefaultsAsset
+  try {
+    tokenBudgetDefaultsAsset = JSON.parse(readFileSync(fileURLToPath(TOKEN_BUDGET_DEFAULTS_URL), 'utf8'))
+  } catch {
+    tokenBudgetDefaultsAsset = null
+  }
+  return tokenBudgetDefaultsAsset
+}
+
+function matchTokenBudgetDefaultSlug(models, model) {
+  const keys = Object.keys(models)
+  const longest = (value) => {
+    let best
+    for (const slug of keys) {
+      if (!value.startsWith(slug)) continue
+      if (best === undefined || slug.length > best.length) best = slug
+    }
+    return best
+  }
+  const direct = longest(model)
+  if (direct !== undefined) return direct
+  const slash = model.indexOf('/')
+  if (slash <= 0) return undefined
+  const namespace = model.slice(0, slash)
+  const suffix = model.slice(slash + 1)
+  if (suffix.length === 0 || suffix.includes('/') || !/^[A-Za-z0-9_-]+$/.test(namespace)) return undefined
+  return longest(suffix)
+}
+
+/**
+ * Model-owned `model_messages.token_budget` defaults from Codex's
+ * models-manager/models.json (extracted to assets/token-budget-defaults.json).
+ * Returns undefined for models without token-budget defaults (for example
+ * gpt-5.5).
+ * @param {string} model
+ */
+export function tokenBudgetDefaultsFor(model) {
+  if (typeof model !== 'string' || model.length === 0) return undefined
+  const asset = loadTokenBudgetDefaultsAsset()
+  if (asset === null || typeof asset !== 'object') return undefined
+  const slug = matchTokenBudgetDefaultSlug(asset.models ?? {}, model)
+  if (slug === undefined) return undefined
+  const flags = asset.models[slug] ?? {}
+  return {
+    ...(asset.defaults ?? {}),
+    enabled: flags.enabled === true,
+    use_history_notes_extension: flags.use_history_notes_extension === true,
+  }
+}
+
 function longestPrefixProfile(model) {
   let bestSlug
   for (const slug of Object.keys(MODEL_PROFILES)) {

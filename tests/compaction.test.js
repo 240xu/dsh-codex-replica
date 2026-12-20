@@ -402,3 +402,137 @@ test('manual compact resolves tokenMeter/sessions through ctx.get when direct se
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('token-budget window reset runs PreCompact/PostCompact hooks once with trigger metadata', async () => {
+  const { performTokenBudgetReset } = await import('../src/context.js')
+  const { normalizeTokenBudgetConfig } = await import('../src/token-budget.js')
+  const { resetTokenBudgetRuntime } = await import('../src/token-budget-runtime.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-tb-hooks-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    const logFile = join(dir, 'hook-log.jsonl')
+    const command = `node -e "const fs=require('node:fs');const p=JSON.parse(fs.readFileSync(0,'utf8'));fs.appendFileSync(process.argv[1],JSON.stringify(p)+'\\n');process.stdout.write(JSON.stringify({continue:true}))" "${logFile}"`
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreCompact: [{ hooks: [{ type: 'command', command }] }],
+        PostCompact: [{ hooks: [{ type: 'command', command }] }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    resetTokenBudgetRuntime()
+    const appended = []
+    const agent = {
+      id: 'sess-tb',
+      session: {
+        id: 'sess-tb',
+        header: { id: 'sess-tb', cwd: dir },
+        snapshotEvents: () => appended.slice(),
+        surface: { nodes: [] },
+        eventAt: () => undefined,
+        append(type, data, options = {}) {
+          const event = { type, data, seq: appended.length, ...options }
+          appended.push(event)
+          return event
+        },
+      },
+    }
+    const ctx = {
+      get() { return undefined },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const result = await performTokenBudgetReset(agent, ctx, {
+      trigger: 'auto',
+      tokenBudget: normalizeTokenBudgetConfig({ enabled: true }),
+      hookOptions: { enabled: true, bypassHookTrust: true },
+      model: 'gpt-5.5',
+    })
+    assert.equal(result.windowNumber, 1)
+    assert.equal(appended.some((event) => event.type === 'compaction/start'), true)
+    assert.equal(appended.some((event) => event.type === 'compaction/end' && event.data.error === undefined), true)
+    assert.equal(appended.filter((event) => event.type === 'user/message').length, 2)
+    const payloads = (await readFile(logFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.deepEqual(payloads.map((payload) => payload.hook_event_name), ['PreCompact', 'PostCompact'])
+    assert.deepEqual(payloads.map((payload) => payload.trigger), ['auto', 'auto'])
+    assert.equal(payloads[0].session_id, 'sess-tb')
+    resetTokenBudgetRuntime()
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('token-budget PreCompact stop blocks reset and PostCompact stop rejects after installing the window', async () => {
+  const { performTokenBudgetReset } = await import('../src/context.js')
+  const { normalizeTokenBudgetConfig } = await import('../src/token-budget.js')
+  const { resetTokenBudgetRuntime } = await import('../src/token-budget-runtime.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-tb-hooks-stop-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    const makeAgent = () => {
+      const appended = []
+      return {
+        appended,
+        agent: {
+          id: 'sess-tb-stop',
+          session: {
+            id: 'sess-tb-stop',
+            header: { id: 'sess-tb-stop', cwd: dir },
+            snapshotEvents: () => appended.slice(),
+            surface: { nodes: [] },
+            eventAt: () => undefined,
+            append(type, data, options = {}) {
+              const event = { type, data, seq: appended.length, ...options }
+              appended.push(event)
+              return event
+            },
+          },
+        },
+      }
+    }
+    const ctx = { get() { return undefined }, workingDirectory: { async ensure() { return dir } } }
+    const tokenBudget = normalizeTokenBudgetConfig({ enabled: true })
+    resetTokenBudgetRuntime()
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: { PreCompact: [{ hooks: [{ type: 'command', command: `printf '{"continue":false,"stopReason":"pre-stop"}'` }] }] },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const preCase = makeAgent()
+    await assert.rejects(() => performTokenBudgetReset(preCase.agent, ctx, {
+      trigger: 'manual',
+      sourceCommandId: 'cmd-1',
+      tokenBudget,
+      hookOptions: { enabled: true, bypassHookTrust: true },
+      model: 'gpt-5.5',
+    }), /pre-stop/)
+    assert.equal(preCase.appended.some((event) => event.type === 'compaction/start'), false)
+    assert.equal(preCase.appended.some((event) => event.type === 'user/message'), false)
+
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreCompact: [{ hooks: [{ type: 'command', command: `printf '{"continue":true}'` }] }],
+        PostCompact: [{ hooks: [{ type: 'command', command: `printf '{"continue":false,"stopReason":"post-stop"}'` }] }],
+      },
+    }), 'utf8')
+    const postCase = makeAgent()
+    await assert.rejects(() => performTokenBudgetReset(postCase.agent, ctx, {
+      trigger: 'manual',
+      sourceCommandId: 'cmd-2',
+      tokenBudget,
+      hookOptions: { enabled: true, bypassHookTrust: true },
+      model: 'gpt-5.5',
+    }), /post-stop/)
+    assert.equal(postCase.appended.filter((event) => event.type === 'compaction/end').length, 1)
+    assert.equal(postCase.appended.some((event) => event.type === 'compaction/end' && event.data.error !== undefined), false)
+    assert.equal(postCase.appended.filter((event) => event.type === 'user/message').length, 2)
+    resetTokenBudgetRuntime()
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})

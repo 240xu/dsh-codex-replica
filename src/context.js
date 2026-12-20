@@ -23,7 +23,7 @@ import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } f
 import { ensureCompactionCarryover } from './compaction-state.js'
 import { buildModelSwitchBlocks, makeModelSwitchMessage } from './model-switch.js'
 import { defaultReasoningLevelFor } from './model-profiles.js'
-import { runCompactionHook } from './hooks.js'
+import { markCompactionHooksHandled, runCompactionHook } from './hooks.js'
 import {
   renderAutoCompactFallbackPrompt,
   renderContextWindowBlocks,
@@ -36,7 +36,9 @@ import {
   contextWindowIdsFor,
   getTokenBudgetRuntimeConfig,
   getTokenBudgetRuntimePolicy,
+  getTokenBudgetRuntimeRawConfig,
   hasAssistantResponseInCurrentWindow,
+  resolveTokenBudgetForModel,
   resetTokenBudgetWindowClaims,
   resolveTokenBudgetSessionStatus,
   sessionEventsFor,
@@ -766,13 +768,15 @@ function hookStopReason(outcome) {
 export async function performTokenBudgetReset(agent, ctx, options = {}) {
   const session = agent?.session
   if (session === undefined) return undefined
-  const tokenBudget = options.tokenBudget ?? getTokenBudgetRuntimeConfig()
+  const model = options.model ?? currentModelForAgent(agent)
+  const tokenBudget = options.tokenBudget
+    ?? resolveTokenBudgetForModel(model, { config: options.rawConfig ?? getTokenBudgetRuntimeRawConfig() })
+    ?? getTokenBudgetRuntimeConfig()
   if (tokenBudget === undefined) return undefined
   const trigger = options.trigger === 'manual' ? 'manual' : 'auto'
   const sessionId = sessionIdFor(agent)
   const events = sessionEventsFor(agent)
   const windowNumber = completedWindowCount(events) + 1
-  const model = options.model ?? currentModelForAgent(agent)
   const policy = getTokenBudgetRuntimePolicy()
   const profile = resolveModelCompactionProfile(model, policy)
   const contextEnabled = tokenBudgetContextAvailable(profile)
@@ -804,6 +808,7 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   }
   fresh.push(makeCodexContextMessage(cwd, resolvedPolicy))
   const compactionId = randomUUID()
+  markCompactionHooksHandled(compactionId)
   const lifecycle = {
     compactionId,
     ...(options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId }),
@@ -1016,7 +1021,10 @@ export function registerContext(ctx, state = {
       })
     }))
 
-    const tokenBudgetConfig = options.tokenBudget ?? getTokenBudgetRuntimeConfig()
+    const budgetModel = currentModelForAgent(payload.agent, payload.modelSelection)
+    const tokenBudgetConfig = options.tokenBudget ?? resolveTokenBudgetForModel(budgetModel, {
+      config: options.rawConfig ?? getTokenBudgetRuntimeRawConfig(),
+    })
     let tokenBudgetContextMessage
     let tokenBudgetStatus
     let tokenBudgetPriorResponse = false
@@ -1028,7 +1036,7 @@ export function registerContext(ctx, state = {
       const previousWindowState = tokenBudgetSessionState(tokenBudgetSessionId)
       const hadExplicitRequest = previousWindowState.newContextRequested === true
       syncTokenBudgetWindowState(tokenBudgetSessionId, currentWindow)
-      const model = currentModelForAgent(payload.agent, payload.modelSelection)
+      const model = budgetModel
       const policy = getTokenBudgetRuntimePolicy()
       const profile = resolveModelCompactionProfile(model, policy)
       const contextAvailable = tokenBudgetContextAvailable(profile)

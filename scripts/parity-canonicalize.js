@@ -12,6 +12,7 @@ const SESSION_ID_RE = new RegExp(`^(?:codex-)?${UUID_PATTERN}$`, 'i')
 const SESSION_WINDOW_RE = new RegExp(`^(?:codex-)?${UUID_PATTERN}:\\d+$`, 'i')
 const GENERATED_ITEM_ID_RE = new RegExp(`^(msg|at|fc|fco|ctc|ctco|tsc|tso|amsg)_(${UUID_PATTERN})$`, 'i')
 const TOOL_OUTPUT_ITEM_TYPES = new Set(['function_call_output', 'custom_tool_call_output'])
+const GOAL_TOOL_NAMES = new Set(['get_goal', 'create_goal', 'update_goal'])
 const MULTI_AGENT_TOOL_NAMES = new Set([
   'spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent',
   'send_message', 'followup_task', 'interrupt_agent', 'list_agents',
@@ -156,6 +157,23 @@ export function normalizeMultiAgentJson(value, state, options = {}) {
     out[key] = normalizeMultiAgentJson(entry, state, options)
   }
   return out
+}
+
+export function normalizeGoalOutput(output, state) {
+  if (typeof output !== 'string') return output
+  try {
+    const parsed = JSON.parse(output)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return output
+    const goal = parsed.goal
+    if (goal !== null && typeof goal === 'object' && !Array.isArray(goal)) {
+      if (typeof goal.threadId === 'string') goal.threadId = placeholderFor(goal.threadId, state.placeholders)
+      if (typeof goal.createdAt === 'number') goal.createdAt = '<seconds>'
+      if (typeof goal.updatedAt === 'number') goal.updatedAt = '<seconds>'
+    }
+    return JSON.stringify(parsed)
+  } catch {
+    return output
+  }
 }
 
 export function normalizeMultiAgentOutput(output, state) {
@@ -360,7 +378,9 @@ export function canonicalize(body, options = {}, stateInput = undefined) {
       }
       if (item && typeof item.output === 'string') {
         const callName = typeof item.call_id === 'string' ? callNames.get(item.call_id) : undefined
-        if (callName !== undefined && MULTI_AGENT_TOOL_NAMES.has(callName)) {
+        if (callName !== undefined && GOAL_TOOL_NAMES.has(callName)) {
+          item.output = normalizeGoalOutput(item.output, state)
+        } else if (callName !== undefined && MULTI_AGENT_TOOL_NAMES.has(callName)) {
           item.output = normalizeMultiAgentOutput(item.output, state)
         } else if (TOOL_OUTPUT_ITEM_TYPES.has(item.type)) {
           item.output = normalizeRuntimeText(item.output, sessionMap, placeholders)

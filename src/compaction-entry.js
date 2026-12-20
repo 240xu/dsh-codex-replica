@@ -14,8 +14,8 @@
 
 import { randomUUID } from 'node:crypto'
 import { performTokenBudgetReset } from './context.js'
-import { getTokenBudgetRuntimeConfig, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
-import { runCompactionHook } from './hooks.js'
+import { getTokenBudgetRuntimeConfig, getTokenBudgetRuntimeRawConfig, resolveTokenBudgetForModel, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
+import { markCompactionHooksHandled, runCompactionHook } from './hooks.js'
 import {
   clearCompactionEffort,
   clearCompactionTriggerMetadata,
@@ -645,14 +645,18 @@ export function apply(ctx, config = {}) {
       const cwd = cwdFor(agent)
       if (getTokenBudgetRuntimeConfig() !== undefined) {
         let task
+        const budgetModel = currentModelFor(agent) ?? previousModelFor(agent)
+        const effectiveTokenBudget = resolveTokenBudgetForModel(budgetModel, {
+          config: getTokenBudgetRuntimeRawConfig(),
+        }) ?? getTokenBudgetRuntimeConfig()
         try {
           const reset = () => performTokenBudgetReset(agent, ctx, {
             trigger: 'manual',
             sourceCommandId,
             signal,
-            tokenBudget: getTokenBudgetRuntimeConfig(),
+            tokenBudget: effectiveTokenBudget,
             hookOptions,
-            model: currentModelFor(agent) ?? previousModelFor(agent),
+            model: budgetModel,
             flush: true,
           })
           if (typeof agent?.runMaintenance === 'function') {
@@ -664,9 +668,9 @@ export function apply(ctx, config = {}) {
                   trigger: 'manual',
                   sourceCommandId,
                   signal: operationSignal,
-                  tokenBudget: getTokenBudgetRuntimeConfig(),
+                  tokenBudget: effectiveTokenBudget,
                   hookOptions,
-                  model: currentModelFor(agent) ?? previousModelFor(agent),
+                  model: budgetModel,
                   flush: true,
                 })
               } catch (error) {
@@ -732,6 +736,7 @@ export function apply(ctx, config = {}) {
               const shadowedTokenCount = selectedNodes.reduce((total, node) => total + (node.heuristicTokens ?? node.tokens ?? 0), 0)
               const shadowedRouteTokenCount = selectedNodes.reduce((total, node) => total + (node.tokens ?? node.heuristicTokens ?? 0), 0)
               const compactionId = randomUUID()
+              markCompactionHooksHandled(compactionId)
               const lifecycle = {
                 compactionId,
                 ...(sourceCommandId === undefined ? {} : { sourceCommandId }),

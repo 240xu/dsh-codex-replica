@@ -127,6 +127,8 @@ def main(argv: list[str]) -> int:
 
     profiles = {}
     provenance_assets = {}
+    token_budget_defaults = None
+    token_budget_models = {}
     gpt6_root = ROOT / "assets" / "gpt-6"
     for model in models:
         slug = model.get("slug")
@@ -134,6 +136,18 @@ def main(argv: list[str]) -> int:
             continue
         profile = profile_for(model)
         profiles[slug] = profile
+        token_budget = (model.get("model_messages") or {}).get("token_budget")
+        if isinstance(token_budget, dict):
+            defaults = {
+                key: value for key, value in token_budget.items()
+                if key not in ("enabled", "use_history_notes_extension")
+            }
+            if token_budget_defaults is None:
+                token_budget_defaults = defaults
+            token_budget_models[slug] = {
+                "enabled": bool(token_budget.get("enabled", False)),
+                "use_history_notes_extension": bool(token_budget.get("use_history_notes_extension", False)),
+            }
         template = (model.get("model_messages") or {}).get("instructions_template")
         if profile["useResponsesLite"] and isinstance(template, str):
             target = gpt6_root / slug / "instructions.md"
@@ -157,6 +171,21 @@ def main(argv: list[str]) -> int:
                     "source": f"codex-rs/models-manager/models.json models[slug={slug}].model_messages.multi_agent.role.{role_name}",
                     "upstreamCommit": UPSTREAM_COMMIT,
                 }
+
+    if token_budget_defaults is not None:
+        token_budget_path = ROOT / "assets" / "token-budget-defaults.json"
+        token_budget_doc = {
+            "source": "codex-rs/models-manager/models.json",
+            "upstreamCommit": UPSTREAM_COMMIT,
+            "defaults": token_budget_defaults,
+            "models": token_budget_models,
+        }
+        token_budget_path.write_text(json.dumps(token_budget_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        provenance_assets["assets/token-budget-defaults.json"] = {
+            "sha256": sha256_file(token_budget_path),
+            "source": "codex-rs/models-manager/models.json models[].model_messages.token_budget",
+            "upstreamCommit": UPSTREAM_COMMIT,
+        }
 
     profiles_path = ROOT / "assets" / "model-profiles.json"
     profiles_doc = {

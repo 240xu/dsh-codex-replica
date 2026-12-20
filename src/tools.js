@@ -52,6 +52,7 @@ import {
   getTokenBudgetRuntimeConfig,
   getTokenBudgetRuntimePolicy,
   requestNewContextWindow,
+  resolveTokenBudgetForModel,
   resolveTokenBudgetSessionStatus,
 } from './token-budget-runtime.js'
 
@@ -1234,11 +1235,12 @@ export function registerTools(ctx, config = {}) {
             model = undefined
           }
         }
+        const effectiveTokenBudget = resolveTokenBudgetForModel(model, { config }) ?? tokenBudgetConfig
         const status = resolveTokenBudgetSessionStatus({
           ctx,
           agent,
           model,
-          tokenBudgetConfig,
+          tokenBudgetConfig: effectiveTokenBudget,
           policy: getTokenBudgetRuntimePolicy(),
         })
         const tokensLeft = typeof status?.baseWindowTokensRemaining === 'number'

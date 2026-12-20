@@ -75,6 +75,20 @@ function queueAsyncHookResult(threadId, parsed) {
   entry.push(...texts)
 }
 
+const directCompactionHookIds = new Set()
+
+/**
+ * Record that the caller already ran PreCompact/PostCompact hooks directly
+ * for this compaction lifecycle. The automatic session-event listener skips
+ * the matching markers so hooks never run twice in a real composition.
+ * @param {string} compactionId
+ */
+export function markCompactionHooksHandled(compactionId) {
+  if (typeof compactionId === 'string' && compactionId.length > 0) {
+    directCompactionHookIds.add(compactionId)
+  }
+}
+
 export function drainAsyncHookResults(threadId) {
   const key = String(threadId ?? '')
   const entry = pendingAsyncHookResults.get(key)
@@ -2752,6 +2766,11 @@ export function registerHooks(ctx, options = {}) {
       return
     }
     if (type !== 'compaction/start' && type !== 'compaction/end') return
+    const directCompactionId = event?.data?.compactionId
+    if (typeof directCompactionId === 'string' && directCompactionHookIds.has(directCompactionId)) {
+      if (type === 'compaction/end') directCompactionHookIds.delete(directCompactionId)
+      return
+    }
     if (type === 'compaction/end' && event?.data?.error !== undefined) return
     const agents = ctx.get?.('agents')
     const agent = agents?.list?.().find((candidate) => candidate?.session?.id === session?.id)

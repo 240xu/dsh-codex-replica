@@ -32,11 +32,11 @@ import { MODEL_SWITCH_SOURCE_KIND } from './model-switch.js'
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { presetConfigOverrides } from './preset-config.js'
-import { renderContextWindowGuidance, tokenBudgetFromConfig } from './token-budget.js'
+import { renderContextWindowGuidance } from './token-budget.js'
 import {
   completedWindowCount,
-  getTokenBudgetRuntimeConfig,
   getTokenBudgetRuntimePolicy,
+  resolveTokenBudgetForModel,
   uuidFrom,
 } from './token-budget-runtime.js'
 import { resolveModelCompactionProfile } from './compaction-policy.js'
@@ -1247,7 +1247,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const modelProfile = config.__modelProfile !== undefined && reviewModel === undefined
     ? config.__modelProfile
     : (reviewProfile?.profile ?? profileFor(effectiveModel))
-  const tokenBudgetConfig = tokenBudgetFromConfig(config) ?? getTokenBudgetRuntimeConfig()
+  const tokenBudgetConfig = resolveTokenBudgetForModel(effectiveModel, { config })
   const tokenBudgetProfile = tokenBudgetConfig === undefined
     ? undefined
     : resolveModelCompactionProfile(effectiveModel, getTokenBudgetRuntimePolicy())
@@ -2709,6 +2709,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     metadata.node_repl_disabled = metadataProfile?.nodeReplDisabled === true
     if (workspaces !== undefined) metadata.workspaces = workspaces
     metadata.turn_started_at_unix_ms = sessionState.turnStartedAt ?? Date.now()
+    if (tokenBudgetConfig?.useHistoryNotesExtension === true) {
+      metadata.history_ingest_requested = true
+    }
     metadata.analytics_enabled = true
     if (isCompaction) {
       const compaction = sessionState.compactionMetadata ?? {

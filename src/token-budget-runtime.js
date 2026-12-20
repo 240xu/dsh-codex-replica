@@ -5,8 +5,9 @@
 // plugins.
 
 import { createHash } from 'node:crypto'
-import { evaluateTokenBudgetStatus } from './token-budget.js'
+import { evaluateTokenBudgetStatus, hasTokenBudgetConfigSource, resolveTokenBudgetConfigForModel } from './token-budget.js'
 import { normalizeCompactionPolicyConfig, resolveModelCompactionProfile } from './compaction-policy.js'
+import { tokenBudgetDefaultsFor } from './model-profiles.js'
 
 export const TOKEN_BUDGET_SOURCE_KINDS = Object.freeze({
   contextWindow: 'codex-token-budget',
@@ -15,6 +16,7 @@ export const TOKEN_BUDGET_SOURCE_KINDS = Object.freeze({
 })
 
 let runtimeTokenBudgetConfig
+let runtimeTokenBudgetRawConfig
 let runtimeCompactionPolicy = normalizeCompactionPolicyConfig({})
 const sessionStates = new Map()
 
@@ -51,6 +53,32 @@ export function getTokenBudgetRuntimeConfig() {
   return runtimeTokenBudgetConfig
 }
 
+export function setTokenBudgetRuntimeRawConfig(config) {
+  runtimeTokenBudgetRawConfig = config
+}
+
+export function getTokenBudgetRuntimeRawConfig() {
+  return runtimeTokenBudgetRawConfig
+}
+
+/**
+ * Resolve the effective token-budget config for a model from explicit plugin
+ * config (or the runtime raw preset config) plus model-owned models.json
+ * defaults.
+ * @param {string | undefined} model
+ * @param {{ config?: Record<string, any>, modelDefaults?: Record<string, any> }} [options]
+ */
+export function resolveTokenBudgetForModel(model, options = {}) {
+  const provided = options.config
+  const config = provided !== undefined && hasTokenBudgetConfigSource(provided)
+    ? provided
+    : getTokenBudgetRuntimeRawConfig()
+  const modelDefaults = options.modelDefaults !== undefined
+    ? options.modelDefaults
+    : tokenBudgetDefaultsFor(model)
+  return resolveTokenBudgetConfigForModel({ config, modelDefaults })
+}
+
 export function setTokenBudgetRuntimePolicy(policy) {
   runtimeCompactionPolicy = policy ?? normalizeCompactionPolicyConfig({})
 }
@@ -61,6 +89,7 @@ export function getTokenBudgetRuntimePolicy() {
 
 export function resetTokenBudgetRuntime() {
   runtimeTokenBudgetConfig = undefined
+  runtimeTokenBudgetRawConfig = undefined
   runtimeCompactionPolicy = normalizeCompactionPolicyConfig({})
   sessionStates.clear()
 }
