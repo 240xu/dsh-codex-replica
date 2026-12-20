@@ -2219,6 +2219,20 @@ test('Code Mode output preserves one rendered block per text() call', async () =
   await dispose()
 })
 
+test('Code Mode notify validates non-empty text and stringifies undefined/null like official', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const execTool = tools.get('exec')
+  const agent = { id: 'notify-semantics-agent', session: { id: 'notify-semantics-session' } }
+  const empty = await execTool.execute({ input: 'notify("   "); text("AFTER")' }, { agent, callId: 'c-notify-empty', signal: undefined })
+  assert.match(empty, /Script failed/)
+  assert.match(empty, /TypeError: notify expects non-empty text/)
+  assert.doesNotMatch(empty, /AFTER/)
+  const omitted = await execTool.execute({ input: 'notify(); notify(null); notify(0); notify(false); text("TAIL")' }, { agent, callId: 'c-notify-values', signal: undefined })
+  assert.match(omitted, /Script completed/)
+  assert.deepEqual(recallCodeModeNotifications('notify-semantics-session', 'c-notify-values'), ['undefined', 'null', '0', 'false'])
+  await dispose()
+})
+
 test('Code Mode cells are keyed by session so equal cell ids do not collide', async () => {
   const { tools, dispose } = makeExecHarness()
   const execTool = tools.get('exec')

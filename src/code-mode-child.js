@@ -143,7 +143,8 @@ const BOOTSTRAP_SOURCE = String.raw`
   Object.freeze(tools);
 
   function formatValue(value) {
-    if (value === undefined || value === null) return undefined;
+    if (value === undefined) return 'undefined';
+    if (value === null) return 'null';
     if (typeof value === 'string') return value;
     try {
       const json = JSON.stringify(value);
@@ -160,7 +161,8 @@ const BOOTSTRAP_SOURCE = String.raw`
 
   function notifyOutput(value) {
     const text = formatValue(value);
-    if (text !== undefined) sendNotifyHost(text);
+    if (text.trim().length === 0) throw new TypeError('notify expects non-empty text');
+    sendNotifyHost(text);
   }
 
   function mediaUrl(value, directKey, mimePrefix) {
@@ -183,18 +185,21 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
 
   function appendImage(value) {
+    if (value === undefined || value === null) return;
     const url = mediaUrl(value, 'image_url');
     if (url !== undefined) sendOutputHost(url);
     else appendOutput(value);
   }
 
   function appendAudio(value) {
+    if (value === undefined || value === null) return;
     const url = mediaUrl(value, 'audio_url');
     if (url !== undefined) sendOutputHost(url);
     else appendOutput(value);
   }
 
   function appendGeneratedImage(value) {
+    if (value === undefined || value === null) return;
     const url = mediaUrl(value, 'image_url');
     if (url === undefined) {
       appendOutput(value);

@@ -2797,6 +2797,34 @@ test('Code Mode notifications replay after the exec or wait output that produced
   assert.ok(notifications.every(({ item }) => item.call_id === 'call_exec_nw'))
 })
 
+test('Code Mode notifications use the same history output truncation budget as official', async () => {
+  const { rememberCodeModeNotification } = await import('../src/code-mode-notify.js')
+  const huge = 'X'.repeat(100000)
+  rememberCodeModeNotification('sess-notify-big-history', 'call_notify_big', huge, 'call_notify_big')
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: 'sess-notify-big-history',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_notify_big', name: 'exec', arguments: '{"input":"notify(\\"X\\")"}' }],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_notify_big' },
+        toolCallId: 'call_notify_big',
+        content: [{ type: 'text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' }],
+      },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true, toolSearchCall: true })
+  const notification = body.input.find((item) => item.type === 'custom_tool_call_output' && item.name === 'exec')
+  assert.equal(notification.output.length, 48024)
+  assert.match(notification.output, /…13000 tokens truncated…/)
+})
+
 test('review requests force Codex approval-policy-never permissions instructions', () => {
   const body = buildResponsesRequest({
     model: 'gpt-5.5',

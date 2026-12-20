@@ -1732,7 +1732,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             id: stableId('ctco', `${notification.callId}:notify:${callId}:${index}:${notification.output}`),
             call_id: notification.callId,
             name: 'exec',
-            output: notification.output,
+            output: truncateHistoryOutput(notification.output),
           })
         }
         if (name === 'exec') {
