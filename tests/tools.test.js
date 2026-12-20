@@ -760,6 +760,60 @@ test('view_image validates file type, size and reports Codex errors', async () =
   }
 })
 
+test('view_image only remembers original bytes when Codex would preserve them', async () => {
+  const tools = new Map()
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { recallImageOriginal } = await import('../src/image-originals.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-view-image-original-'))
+  const refsByName = {
+    'tiny.png': { width: 1, height: 1 },
+    'wide.png': { width: 6001, height: 1 },
+    'anim.gif': { width: 4, height: 4 },
+  }
+  const ctx = {
+    tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+    get(name) {
+      if (name === 'attachments') {
+        return {
+          async saveImage(input) {
+            const dims = refsByName[input.name] ?? { width: 1, height: 1 }
+            return {
+              attachmentId: `sha256:${Buffer.from(input.name).toString('hex').padEnd(64, '0').slice(0, 64)}`,
+              mediaType: input.mediaType,
+              bytes: input.data.length,
+              ...dims,
+              name: input.name,
+            }
+          },
+        }
+      }
+      if (name === 'workingDirectory') return { async ensure() { return dir } }
+      return undefined
+    },
+    workingDirectory: { async ensure() { return dir } },
+    effect() {},
+  }
+  registerTools(ctx, {})
+  const view = tools.get('view_image')
+  try {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    const gif = Buffer.from('GIF89a\x04\x00\x04\x00\x00\x00\x00;', 'latin1')
+    await writeFile(join(dir, 'tiny.png'), png)
+    await writeFile(join(dir, 'wide.png'), png)
+    await writeFile(join(dir, 'anim.gif'), gif)
+    const tiny = await view.execute({ path: 'tiny.png' }, { agent: { id: 'a' }, signal: undefined })
+    const wide = await view.execute({ path: 'wide.png' }, { agent: { id: 'a' }, signal: undefined })
+    const anim = await view.execute({ path: 'anim.gif' }, { agent: { id: 'a' }, signal: undefined })
+    assert.equal(recallImageOriginal(tiny).data.compare(png), 0)
+    assert.equal(recallImageOriginal(wide), undefined)
+    assert.equal(recallImageOriginal(anim), undefined)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('tool_search returns deterministic golden matches for Codex queries', async () => {
   const tools = new Map()
   const ctx = {

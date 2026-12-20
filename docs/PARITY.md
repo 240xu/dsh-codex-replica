@@ -375,18 +375,22 @@ provider.
    defaults now use Codex-native shapes):
    - `view_image` tool results and user image blocks are sent as Codex's
      `input_image` content items with the stored attachment bytes as a
-     `data:image/...;base64,...` URL and `detail: "original"` (verified with
-     WorkBuddy end-to-end and against the official view_image capture in
-     `docs/evidence/codex-golden-viewimage-requests.jsonl`). Codex wraps
-     user-supplied local images in `<image name=[Image #N] path="...">` /
-     `</image>` text tags in user messages (captured in
-     `docs/evidence/codex-golden-userimage-requests.jsonl`); the replica now
-     emits the same tag pair around a user `input_image` item, using the
-     attachment's display name for `path` because DSH's stored attachment ref
-     drops the original absolute path; `view_image` tool results stay a bare
-     `input_image` item and preserve the original file bytes/media type via a
-     small `DSH_HOME/cache/codex-replica-image-originals` sidecar so alpha PNGs
-     are not replaced by DSH's normalized WebP projection;
+     `data:image/...;base64,...` URL and model-normalized `detail` (omitted for
+     Responses Lite; `high` when the model profile has
+     `supportsImageDetailOriginal: false`; otherwise `original`), verified
+     against the official captures and CLI probes. Codex wraps user-supplied
+     local images in `<image name=[Image #N] path="...">` / `</image>` text tags
+     in user messages; the replica emits the same tag pair, preferring the raw
+     path captured before DSH's display-name sanitization (via the
+     `DSH_HOME/cache/codex-replica-image-originals` sidecar), then the display
+     name, then `attachments.imageHostPath(ref)`. `view_image` results stay a
+     bare `input_image` item and preserve original bytes/media type within
+     Codex's 6000px / 10.24 MP preserve limits. The provider wrapper also
+     corrects byte-sniffed MIME mismatches, chunks batches beyond DSH's
+     per-message image count, and turns unprocessable images into the official
+     tagged placeholder instead of an admission error. Large-image resizing,
+     GIF first-frame PNG encoding, and host-only admission/base64/schema limits
+     remain documented in `docs/USERIMAGE-PARITY.md`;
    - Codex's review sub-agent spawns a separate review thread with its own
      thread id, while the replica keeps the same DSH session id and derives a
      review thread id for metadata; each new non-review user turn clears the
@@ -437,10 +441,12 @@ provider.
      vs `unicode_words` edge behavior on exotic Unicode punctuation is not
      exhaustively cross-verified. `tool_search_output` history expansion still
      uses the full tool table.
-   - User image tag paths now prefer DSH's resolvable `attachments.imageHostPath(ref)`
-     over the display name, so the prompt no longer points at a nonexistent
-     filename; the original client absolute path is still not retained by DSH's
-     attachment reference and remains a host-level difference.
+   - User image tag paths use the raw client path captured by the bundle
+     sidecar when available, then the sanitized display name, then the host
+     attachment path. DSH's durable attachment reference still does not retain
+     the original path, so refs without sidecar metadata (including browser
+     uploads that only know a basename) remain a host-level difference; see
+     `docs/USERIMAGE-PARITY.md` for the precise residual list.
    - `request_user_input` passes `wait: { callId }` so DSH can mark continued
      questions; it rejects non-root/delegated callers and maps cancellation to
      Codex's message, but DSH's UI question projection is the source of truth.

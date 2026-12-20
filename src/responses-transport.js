@@ -24,7 +24,7 @@ import { getCompactionCarryover, getCompactionTriggerMetadata, getCompactionTurn
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { presetConfigOverrides } from './preset-config.js'
-import { recallImageOriginal } from './image-originals.js'
+import { recallImageRecord } from './image-originals.js'
 import { recallCodeModeGoalObjective, recallCodeModeNotificationRecordsForHistory } from './code-mode-notify.js'
 import { lookupChildFork, rememberRequestInput, rememberResponseToolItems } from './fork-history.js'
 import {
@@ -890,12 +890,14 @@ function decodeAudioSentinel(text) {
   return undefined
 }
 
-function userImageLabel(attachment, imageNumber, resolveImagePath) {
+function userImageLabel(attachment, imageNumber, resolveImagePath, resolveImageLabel) {
   // Codex labels each user image with the path string supplied on the CLI.
   // DSH only retains the sanitized display name (basename) and a host cache
-  // path for the normalized object; prefer the client display name because it
-  // matches the original filename/relative path, falling back to the host path
-  // when the upload carried no name.
+  // path for the normalized object. The bundle sidecar recovers the raw name
+  // passed into admission (which may be a relative or absolute path); prefer
+  // it, then the display name, then the host path.
+  const label = resolveImageLabel?.(attachment)
+  if (typeof label === 'string' && label.length > 0) return label
   const name = typeof attachment?.name === 'string' && attachment.name.length > 0 ? attachment.name : undefined
   return name || resolveImagePath?.(attachment) || `image-${imageNumber}`
 }
@@ -906,7 +908,7 @@ function inputImageItem(imageUrl, detail) {
     : { type: 'input_image', image_url: imageUrl, detail }
 }
 
-function convertUserContent(content, resolveImage, resolveImagePath = undefined, imageDetail) {
+function convertUserContent(content, resolveImage, resolveImagePath = undefined, imageDetail, resolveImageLabel = undefined) {
   if (typeof content === 'string') {
     return [{ type: 'input_text', text: content }]
   }
@@ -925,14 +927,14 @@ function convertUserContent(content, resolveImage, resolveImagePath = undefined,
       imageNumber += 1
       const resolved = resolveImage?.(block.attachment)
       if (resolved !== undefined) {
-        const label = userImageLabel(block.attachment, imageNumber, resolveImagePath)
+        const label = userImageLabel(block.attachment, imageNumber, resolveImagePath, resolveImageLabel)
         out.push({ type: 'input_text', text: `<image name=[Image #${imageNumber}] path="${label}">` })
         out.push(inputImageItem(resolved, imageDetail))
         out.push({ type: 'input_text', text: '</image>' })
       } else if (resolveImage !== undefined && block.attachment?.attachmentId !== undefined) {
         // Codex keeps an unreadable/unprocessable image in the message as a
         // labelled placeholder and still counts it in [Image #N] numbering.
-        const label = userImageLabel(block.attachment, imageNumber, resolveImagePath)
+        const label = userImageLabel(block.attachment, imageNumber, resolveImagePath, resolveImageLabel)
         out.push({ type: 'input_text', text: `<image name=[Image #${imageNumber}] path="${label}">` })
         out.push({ type: 'input_text', text: 'image content omitted because it could not be processed' })
         out.push({ type: 'input_text', text: '</image>' })
@@ -1118,7 +1120,7 @@ function isReviewTurn(messages) {
   return lastUserMessage?.source?.kind === 'codex-review'
 }
 
-export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined) {
+export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined, resolveImageLabel = undefined) {
   if (isAuxiliaryRequestPurpose(options.purpose)) return buildAuxiliaryResponsesRequest(options)
   const isReview = isReviewTurn(options.messages)
   const reviewModel = isReview ? resolveReviewModel(config) : undefined
@@ -1140,10 +1142,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     ?? (profileFor(effectiveModel)?.multiAgentVersion === 'v2' ? 'v2' : 'v1')
   const legacyRliteSurface = rlite !== undefined && !isReview
     && pinnedMultiAgentVersion === 'v1' && modelProfile?.multiAgentVersion === 'v2'
-  // Codex normalizes original-detail images away for Responses Lite models.
-  const imageDetail = modelProfile?.supportsImageDetailOriginal === false || rlite !== undefined
+  // Official normalize_image_detail: Responses Lite omits detail; classic
+  // models without supports_image_detail_original downgrade original to high.
+  const imageDetail = rlite !== undefined
     ? undefined
-    : 'original'
+    : (modelProfile?.supportsImageDetailOriginal === false ? 'high' : 'original')
   const supportsAudio = Array.isArray(modelProfile?.inputModalities)
     && modelProfile.inputModalities.includes('audio')
   const dshSkills = config.includeDshSkills === false ? [] : dshSkillsFromMessages(options.messages)
@@ -1666,7 +1669,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const originalText = textOfContent(message.content)
       const rewritten = codexCompactionText(message, options.purpose)
       const content = rewritten === originalText
-        ? convertUserContent(message.content, resolveImage, resolveImagePath, imageDetail)
+        ? convertUserContent(message.content, resolveImage, resolveImagePath, imageDetail, resolveImageLabel)
         : [{ type: 'input_text', text: rewritten }]
       if (content.length > 0) {
         const compactionPrompt = isCompaction && originalText.includes(DSH_COMPACT_INSTRUCTION)
@@ -2754,6 +2757,8 @@ export async function* streamResponses(ctx, options, config = {}) {
     : { ...options, messages: filterCodexMessages(options.messages, { keepCodexSkills: true }) }
   const attachments = ctx.get('attachments')
   const imageCache = new Map()
+  const imageLabelCache = new Map()
+  const imageLabelKey = (attachment) => `${attachment?.attachmentId ?? ''}\0${typeof attachment?.name === 'string' ? attachment.name : ''}`
   const resolveImage = (attachment) => {
     if (attachments === undefined || attachment?.attachmentId === undefined) return undefined
     return imageCache.get(attachment.attachmentId)
@@ -2766,6 +2771,10 @@ export async function* streamResponses(ctx, options, config = {}) {
       return undefined
     }
   }
+  const resolveImageLabel = (attachment) => {
+    if (attachment?.attachmentId === undefined) return undefined
+    return imageLabelCache.get(imageLabelKey(attachment))
+  }
   if (attachments !== undefined) {
     const refs = []
     for (const message of filteredOptions.messages ?? []) {
@@ -2775,11 +2784,22 @@ export async function* streamResponses(ctx, options, config = {}) {
         }
       }
     }
+    const seenLabels = new Set()
     for (const ref of refs) {
+      const labelKey = imageLabelKey(ref)
+      if (seenLabels.has(labelKey)) continue
+      seenLabels.add(labelKey)
+      const record = recallImageRecord(ref)
+      if (record !== undefined && typeof record.name === 'string' && record.name.length > 0) {
+        imageLabelCache.set(labelKey, record.name)
+      }
       if (imageCache.has(ref.attachmentId)) continue
-      const original = recallImageOriginal(ref)
-      if (original !== undefined) {
-        imageCache.set(ref.attachmentId, imageDataUrl(original.mediaType, original.data))
+      if (record?.unprocessable === true) {
+        imageCache.set(ref.attachmentId, undefined)
+        continue
+      }
+      if (record?.data !== undefined) {
+        imageCache.set(ref.attachmentId, imageDataUrl(record.mediaType ?? ref.mediaType, record.data))
         continue
       }
       try {
@@ -2860,6 +2880,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     },
     resolveImage,
     resolveImagePath,
+    resolveImageLabel,
   )
   recordBody(config.captureFile, body, 'responses', options.purpose)
   if (options.signal?.aborted) {

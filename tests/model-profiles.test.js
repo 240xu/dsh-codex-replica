@@ -8,6 +8,7 @@ import { getModelProfile, profileFor, requiresResponsesLite, loadGpt6Assets } fr
 test('official model profiles distinguish classic gpt-5.5 from gpt-6 Responses Lite models', () => {
   const gpt6 = getModelProfile('gpt-6.3-astra')
   assert.equal(gpt6.useResponsesLite, true)
+  assert.equal(gpt6.supportsImageDetailOriginal, true)
   assert.equal(gpt6.toolMode, 'code_mode_only')
   assert.equal(gpt6.multiAgentVersion, 'v2')
   assert.equal(gpt6.includeSkillsUsageInstructions, false)
@@ -24,6 +25,7 @@ test('official model profiles distinguish classic gpt-5.5 from gpt-6 Responses L
 
   const gpt55 = getModelProfile('gpt-5.5')
   assert.equal(gpt55.useResponsesLite, false)
+  assert.equal(gpt55.supportsImageDetailOriginal, true)
   assert.equal(gpt55.toolMode, null)
   assert.equal(gpt55.defaultReasoningLevel, 'medium')
   assert.equal(gpt55.displayName, 'GPT-5.5')
@@ -34,6 +36,20 @@ test('official model profiles distinguish classic gpt-5.5 from gpt-6 Responses L
 
   assert.equal(getModelProfile('unknown-model'), null)
   assert.equal(profileFor('unknown-model').useResponsesLite, false)
+  assert.equal(profileFor('unknown-model').supportsImageDetailOriginal, false)
+})
+
+test('model profile lookup matches official longest-prefix and single-namespace rules', () => {
+  assert.equal(getModelProfile('gpt-5.5-2026')?.displayName, 'GPT-5.5')
+  assert.equal(getModelProfile('gpt-6.3-astra-preview')?.useResponsesLite, true)
+  assert.equal(getModelProfile('custom/gpt-5.5')?.displayName, 'GPT-5.5')
+  assert.equal(getModelProfile('openai-codex/gpt-6.3-astra')?.useResponsesLite, true)
+  assert.equal(getModelProfile('foo/bar/gpt-5.5'), null)
+  assert.equal(getModelProfile('GPT-5.5'), null)
+  assert.equal(getModelProfile('/gpt-5.5'), null)
+  assert.equal(getModelProfile('custom/'), null)
+  assert.equal(profileFor('foo/bar/gpt-5.5').supportsImageDetailOriginal, false)
+  assert.equal(profileFor('custom/gpt-5.5').supportsImageDetailOriginal, true)
 })
 
 test('pinned GPT-6 assets carry the official instructions, multi-agent blocks, and RLite tool namespaces', () => {

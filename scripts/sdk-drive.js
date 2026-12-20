@@ -49,6 +49,7 @@ const pending = new Map()
 let nextId = 1
 const activeSessionId = process.env.CODEX_SDK_SESSION_ID || `codex-${randomUUID()}`
 const shouldResume = process.env.CODEX_SDK_RESUME === '1' || process.env.CODEX_SDK_RESUME === 'true'
+const usePromptMethod = process.env.CODEX_SDK_USE_PROMPT === '1'
 const events = []
 let exited = false
 let exitInfo
@@ -275,20 +276,33 @@ async function finish() {
 }
 
 
-async function initialContentBlocks(task) {
-  const file = process.env.CODEX_SDK_CONTENT_BLOCKS_FILE
+async function contentBlocksFromEnv(task, fileEnv, rawEnv) {
+  const file = process.env[fileEnv]
   if (file !== undefined && file !== '') {
     const parsed = JSON.parse(await readFile(file, 'utf8'))
-    if (!Array.isArray(parsed) || parsed.length === 0) throw new Error('CODEX_SDK_CONTENT_BLOCKS_FILE must contain a non-empty JSON array')
+    if (!Array.isArray(parsed) || parsed.length === 0) throw new Error(`${fileEnv} must contain a non-empty JSON array`)
     return parsed
   }
-  const raw = process.env.CODEX_SDK_CONTENT_BLOCKS
+  const raw = process.env[rawEnv]
   if (raw !== undefined && raw !== '') {
     const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed) || parsed.length === 0) throw new Error('CODEX_SDK_CONTENT_BLOCKS must be a non-empty JSON array')
+    if (!Array.isArray(parsed) || parsed.length === 0) throw new Error(`${rawEnv} must contain a non-empty JSON array`)
     return parsed
   }
-  return [{ type: 'text', text: task }]
+  return undefined
+}
+
+async function initialContentBlocks(task) {
+  if (shouldResume) {
+    const resumed = await contentBlocksFromEnv(
+      task,
+      'CODEX_SDK_RESUME_CONTENT_BLOCKS_FILE',
+      'CODEX_SDK_RESUME_CONTENT_BLOCKS',
+    )
+    if (resumed !== undefined) return resumed
+  }
+  return await contentBlocksFromEnv(task, 'CODEX_SDK_CONTENT_BLOCKS_FILE', 'CODEX_SDK_CONTENT_BLOCKS')
+    ?? [{ type: 'text', text: task }]
 }
 
 async function main() {
@@ -306,10 +320,11 @@ async function main() {
   // `session/query` dispatches slash commands to the native command registry
   // and ordinary text to the model; `session/prompt` always prompts the model.
   const contentBlocks = await initialContentBlocks(task)
-  const result = await request('session/query', {
+  const dispatch = (blocks) => request(usePromptMethod ? 'session/prompt' : 'session/query', {
     sessionId: activeSessionId,
-    contentBlocks,
+    contentBlocks: blocks,
   })
+  const result = await dispatch(contentBlocks)
   if (result?.kind === 'command') {
     process.stdout.write(`[session] ${activeSessionId} command=${result.execution?.result?.kind}:${result.execution?.result?.text ?? ''}\n`)
   } else {
@@ -318,13 +333,21 @@ async function main() {
   await request('session/wait', { sessionId: activeSessionId })
   const settleMs = Number(process.env.CODEX_SDK_SETTLE_MS || 0)
   if (settleMs > 0) await new Promise((resolve) => setTimeout(resolve, settleMs))
-  const followups = [process.env.CODEX_SDK_FOLLOWUP, process.env.CODEX_SDK_FOLLOWUP2]
-    .filter((text) => text !== undefined && text.length > 0)
-  for (const followup of followups) {
-    const second = await request('session/query', {
-      sessionId: activeSessionId,
-      contentBlocks: [{ type: 'text', text: followup }],
-    })
+  const followupBlocks = await contentBlocksFromEnv(
+    undefined,
+    'CODEX_SDK_FOLLOWUP_CONTENT_BLOCKS_FILE',
+    'CODEX_SDK_FOLLOWUP_CONTENT_BLOCKS',
+  )
+  const followups = [
+    followupBlocks === undefined ? process.env.CODEX_SDK_FOLLOWUP : undefined,
+    process.env.CODEX_SDK_FOLLOWUP2,
+  ].filter((text) => text !== undefined && text.length > 0)
+  const followupInputs = [
+    ...(followupBlocks === undefined ? [] : [followupBlocks]),
+    ...followups.map((text) => [{ type: 'text', text }]),
+  ]
+  for (const blocks of followupInputs) {
+    const second = await dispatch(blocks)
     if (second?.kind === 'command') {
       process.stdout.write(`[session] ${activeSessionId} command=${second.execution?.result?.kind}:${second.execution?.result?.text ?? ''}\n`)
     } else {

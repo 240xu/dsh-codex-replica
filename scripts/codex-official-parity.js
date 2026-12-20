@@ -402,6 +402,33 @@ function resolveTextPlaceholders(files, context) {
   return resolved
 }
 
+function resolveScenarioImages(images, context) {
+  if (images === undefined) return []
+  if (!Array.isArray(images)) fail('scenario images must be an array')
+  const resolve = (value) => String(value)
+    .replaceAll('{{CODEX_HOME}}', context.codexHome)
+    .replaceAll('{{DSH_HOME}}', context.dshHome)
+    .replaceAll('{{WORKSPACE}}', context.workspace)
+    .replaceAll('{{HOME}}', context.home)
+    .replaceAll('{{NODE}}', process.execPath)
+  return images.map((entry) => {
+    if (typeof entry === 'string') {
+      return { file: entry, arg: entry, name: basename(entry) }
+    }
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)
+      || typeof entry.file !== 'string' || entry.file.length === 0) {
+      fail('scenario image entries must be path strings or {file, arg?, name?, mimeType?} objects')
+    }
+    const arg = resolve(entry.arg ?? entry.file)
+    return {
+      file: entry.file,
+      arg,
+      name: resolve(entry.name ?? basename(arg)),
+      ...(typeof entry.mimeType === 'string' ? { mimeType: entry.mimeType } : {}),
+    }
+  })
+}
+
 async function captureWorkspaceFiles(workspace, names) {
   const captures = {}
   for (const name of names ?? []) {
@@ -863,6 +890,165 @@ function userImageScenario() {
       'pic.webp': 'UklGRjoAAABXRUJQVlA4IC4AAAAQAgCdASoIAAgAAUAmJaACdLoB+AH4AAPIAP7Lt//TRRhTH3Jv/u82AMJf8IAA',
     },
     fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function userImagePathsScenario() {
+  const base = userImageScenario().files
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Describe these images.',
+    directories: ['sub'],
+    images: [
+      { file: 'red.png', arg: './red.png', name: './red.png' },
+      { file: 'alpha.png', arg: 'sub/../alpha.png', name: 'sub/../alpha.png' },
+      { file: 'photo.jpg', arg: '{{WORKSPACE}}/photo.jpg', name: '{{WORKSPACE}}/photo.jpg' },
+      { file: 'a&"<b>.webp', arg: 'a&"<b>.webp', name: 'a&"<b>.webp' },
+    ],
+    files: {
+      ...base,
+      'a&"<b>.webp': base['pic.webp'],
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function userImageMimeScenario() {
+  const base = userImageScenario().files
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Describe these images.',
+    images: [
+      { file: 'png_as.jpg', arg: 'png_as.jpg', name: 'png_as.jpg', mimeType: 'image/jpeg' },
+      { file: 'jpg_as.png', arg: 'jpg_as.png', name: 'jpg_as.png', mimeType: 'image/png' },
+      { file: 'noext', arg: 'noext', name: 'noext', mimeType: 'image/jpeg' },
+    ],
+    files: {
+      ...base,
+      'png_as.jpg': base['red.png'],
+      'jpg_as.png': base['photo.jpg'],
+      noext: base['alpha.png'],
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function userImageInvalidScenario() {
+  const base = userImageScenario().files
+  const red = Buffer.from(base['red.png'], 'base64')
+  const bmp = Buffer.from([0x42, 0x4d, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00])
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Describe these images.',
+    images: [
+      { file: 'red.png', arg: 'red.png', name: 'red.png' },
+      { file: 'text.png', arg: 'text.png', name: 'text.png', mimeType: 'image/png' },
+      { file: 'trunc.png', arg: 'trunc.png', name: 'trunc.png', mimeType: 'image/png' },
+      { file: 'bmp.png', arg: 'bmp.png', name: 'bmp.png', mimeType: 'image/png' },
+      { file: 'alpha.png', arg: 'alpha.png', name: 'alpha.png' },
+    ],
+    files: {
+      ...base,
+      'text.png': Buffer.from('not an image\n').toString('base64'),
+      'trunc.png': red.subarray(0, 30).toString('base64'),
+      'bmp.png': bmp.toString('base64'),
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function userImageUnsupportedMimeScenario() {
+  const base = userImageScenario().files
+  const bmp = Buffer.from([0x42, 0x4d, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00])
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Describe these images.',
+    usePrompt: true,
+    images: [
+      { file: 'bmp.png', arg: 'bmp.png', name: 'bmp.png', mimeType: 'image/bmp' },
+      { file: 'text.png', arg: 'text.png', name: 'text.png', mimeType: 'text/plain' },
+      { file: 'red.png', arg: 'red.png', name: 'red.png' },
+    ],
+    files: {
+      ...base,
+      'bmp.png': bmp.toString('base64'),
+      'text.png': Buffer.from('not an image\n').toString('base64'),
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function userImageManyScenario() {
+  const base = userImageScenario().files
+  const names = Array.from({ length: 21 }, (_, index) => `img${String(index + 1).padStart(2, '0')}.png`)
+  const files = { ...base }
+  for (const name of names) files[name] = base['red.png']
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Describe these images.',
+    images: names,
+    files,
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function userImageHistoryScenario() {
+  const base = userImageScenario().files
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'First image turn.',
+    followup: 'Second image turn.',
+    images: [
+      { file: 'red.png', arg: './red.png', name: './red.png' },
+      { file: 'text.png', arg: 'text.png', name: 'text.png', mimeType: 'image/png' },
+      { file: 'alpha.png', arg: '{{WORKSPACE}}/alpha.png', name: '{{WORKSPACE}}/alpha.png' },
+    ],
+    followupImages: ['photo.jpg'],
+    files: {
+      ...base,
+      'text.png': Buffer.from('not an image\n').toString('base64'),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [okResponse('OK1'), okResponse('OK2')],
+    },
+  }
+}
+
+function userImageColdResumeScenario() {
+  const base = userImageScenario().files
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'First image turn.',
+    followup: 'Second image turn.',
+    coldResume: true,
+    images: [
+      { file: 'red.png', arg: '{{WORKSPACE}}/red.png', name: '{{WORKSPACE}}/red.png' },
+      { file: 'text.png', arg: 'text.png', name: 'text.png', mimeType: 'image/png' },
+    ],
+    followupImages: ['photo.jpg'],
+    files: {
+      ...base,
+      'text.png': Buffer.from('not an image\n').toString('base64'),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [okResponse('OK1'), okResponse('OK2')],
+    },
   }
 }
 
@@ -3242,6 +3428,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     fixture,
     files,
     images,
+    followupImages,
     workspaceTextFiles,
     codexHomeFiles,
     directories,
@@ -3265,6 +3452,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     bypassHookTrust = false,
     hookStates,
     captureFiles,
+    usePrompt,
   } = scenario
   const scenarioCwd = scenario.cwd
   const workRoot = await createIsolatedWorkRoot('codex-official-parity-')
@@ -3291,6 +3479,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const pathContext = { home, codexHome, dshHome, workspace }
     const resolvedWorkspaceTextFiles = resolveTextPlaceholders(workspaceTextFiles, pathContext)
     const resolvedCodexHomeFiles = resolveTextPlaceholders(codexHomeFiles, pathContext)
+    const resolvedImages = resolveScenarioImages(images, pathContext)
+    const resolvedFollowupImages = resolveScenarioImages(followupImages, pathContext)
     await prepareWorkspace(workspace, { files, workspaceTextFiles: resolvedWorkspaceTextFiles, directories, modes, symlinks, gitInit, home })
     await prepareTextFiles(codexHome, resolvedCodexHomeFiles)
     const repoRefs = await prepareGitWorkspace(workspace, gitWorkspace, home)
@@ -3339,7 +3529,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       })
       activeChild = undefined
     } else {
-      const officialImageArgs = (images ?? []).flatMap((image) => ['-i', image])
+      const officialImageArgs = resolvedImages.flatMap((image) => ['-i', image.arg])
       const officialArgs = [
         'exec', '--skip-git-repo-check', '-C', runCwd, '-m', model, '-s', sandbox,
         ...(bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
@@ -3359,6 +3549,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         await runCommand(officialBin, [
           'exec', 'resume', '--last', '--skip-git-repo-check', '-m', resumeModel ?? model,
           ...providerConfig,
+          ...resolvedFollowupImages.flatMap((image) => ['-i', image.arg]),
+          ...(resolvedFollowupImages.length > 0 ? ['--'] : []),
           followup,
         ], {
           cwd: runCwd,
@@ -3428,26 +3620,48 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     dshEnv.CODEX_SDK_EFFORT = dshEffort ?? ''
     dshEnv.CODEX_SDK_TIMEOUT_MS = '120000'
     dshEnv.CODEX_SDK_SETTLE_MS = '0'
+    if (usePrompt === true) dshEnv.CODEX_SDK_USE_PROMPT = '1'
     const resolvedDshFollowups = dshFollowups ?? (followup !== undefined ? [followup] : [])
     if (!coldResume) {
       if (resolvedDshFollowups[0] !== undefined) dshEnv.CODEX_SDK_FOLLOWUP = resolvedDshFollowups[0]
       if (resolvedDshFollowups[1] !== undefined) dshEnv.CODEX_SDK_FOLLOWUP2 = resolvedDshFollowups[1]
     }
-    if (Array.isArray(images) && images.length > 0) {
+    if (resolvedImages.length > 0) {
       const contentBlocks = []
-      for (const image of images) {
-        const bytes = await readFile(join(workspace, image))
+      for (const image of resolvedImages) {
+        const bytes = await readFile(join(workspace, image.file))
         contentBlocks.push({
           type: 'image',
           data: bytes.toString('base64'),
-          mimeType: imageMimeType(bytes),
-          name: basename(image),
+          mimeType: image.mimeType ?? imageMimeType(bytes),
+          name: image.name,
         })
       }
       contentBlocks.push({ type: 'text', text: prompt })
       const blocksFile = join(workRoot, 'sdk-content-blocks.json')
       await writeFile(blocksFile, JSON.stringify(contentBlocks))
       dshEnv.CODEX_SDK_CONTENT_BLOCKS_FILE = blocksFile
+    }
+    if (resolvedFollowupImages.length > 0 && followup !== undefined) {
+      const contentBlocks = []
+      for (const image of resolvedFollowupImages) {
+        const bytes = await readFile(join(workspace, image.file))
+        contentBlocks.push({
+          type: 'image',
+          data: bytes.toString('base64'),
+          mimeType: image.mimeType ?? imageMimeType(bytes),
+          name: image.name,
+        })
+      }
+      contentBlocks.push({ type: 'text', text: resolvedDshFollowups[0] ?? followup })
+      const blocksFile = join(workRoot, coldResume ? 'sdk-resume-content-blocks.json' : 'sdk-followup-content-blocks.json')
+      await writeFile(blocksFile, JSON.stringify(contentBlocks))
+      if (coldResume) {
+        dshEnv.CODEX_SDK_RESUME_CONTENT_BLOCKS_FILE = blocksFile
+      } else {
+        dshEnv.CODEX_SDK_FOLLOWUP_CONTENT_BLOCKS_FILE = blocksFile
+        delete dshEnv.CODEX_SDK_FOLLOWUP
+      }
     }
     const dshInput = resolveReviewValue(dshPrompt) ?? prompt
     if (coldResume) {
@@ -3825,6 +4039,20 @@ const scenarios = args.scenario === 'tools'
     ? [viewImageScenario()]
   : args.scenario === 'userimage'
     ? [userImageScenario()]
+  : args.scenario === 'userimage-paths'
+    ? [userImagePathsScenario()]
+  : args.scenario === 'userimage-mime'
+    ? [userImageMimeScenario()]
+  : args.scenario === 'userimage-invalid'
+    ? [userImageInvalidScenario()]
+  : args.scenario === 'userimage-unsupported-mime'
+    ? [userImageUnsupportedMimeScenario()]
+  : args.scenario === 'userimage-many'
+    ? [userImageManyScenario()]
+  : args.scenario === 'userimage-history'
+    ? [userImageHistoryScenario()]
+  : args.scenario === 'userimage-cold-resume'
+    ? [userImageColdResumeScenario()]
   : args.scenario === 'skills'
     ? [skillsScenario()]
   : args.scenario === 'system-skills'

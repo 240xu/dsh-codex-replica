@@ -10,6 +10,9 @@ export const MODEL_PROFILES = Object.freeze(profiled.models)
 
 export const CLASSIC_MODEL_PROFILE = Object.freeze({
   useResponsesLite: false,
+  // Official model_info_from_slug (unknown/fallback models) defaults this to
+  // false; shipped catalog profiles carry their own catalog value.
+  supportsImageDetailOriginal: false,
   inputModalities: ['text', 'image'],
   toolMode: null,
   multiAgentVersion: null,
@@ -86,7 +89,31 @@ export function resolveReviewModelProfile(model) {
 
 export function getModelProfile(model) {
   if (typeof model !== 'string' || model.length === 0) return null
-  return Object.prototype.hasOwnProperty.call(MODEL_PROFILES, model) ? MODEL_PROFILES[model] : null
+  return matchModelProfile(model)
+}
+
+function longestPrefixProfile(model) {
+  let bestSlug
+  for (const slug of Object.keys(MODEL_PROFILES)) {
+    if (!model.startsWith(slug)) continue
+    if (bestSlug === undefined || slug.length > bestSlug.length) bestSlug = slug
+  }
+  return bestSlug === undefined ? null : MODEL_PROFILES[bestSlug]
+}
+
+// Matches official models-manager lookup: longest prefix over catalog slugs,
+// then a single leading provider namespace like `custom/gpt-5.5` when the
+// namespace is a simple provider id and the suffix has no further slash.
+function matchModelProfile(model) {
+  const direct = longestPrefixProfile(model)
+  if (direct !== null) return direct
+  const slash = model.indexOf('/')
+  if (slash <= 0) return null
+  const namespace = model.slice(0, slash)
+  const suffix = model.slice(slash + 1)
+  if (suffix.length === 0 || suffix.includes('/')) return null
+  if (!/^[A-Za-z0-9_-]+$/.test(namespace)) return null
+  return longestPrefixProfile(suffix)
 }
 
 export function profileFor(model) {

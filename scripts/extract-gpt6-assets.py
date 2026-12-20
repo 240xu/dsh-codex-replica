@@ -23,6 +23,7 @@ DEFAULT_SOURCE = pathlib.Path("/home/dsh/codex/codex-rs/models-manager/models.js
 GOLDEN = ROOT / "docs/evidence/codex-golden-gpt63-astra-requests.jsonl"
 MODEL_FIELDS = [
     "useResponsesLite",
+    "supportsImageDetailOriginal",
     "inputModalities",
     "toolMode",
     "multiAgentVersion",
@@ -62,6 +63,7 @@ def sha256_file(path: pathlib.Path) -> str:
 def profile_for(model: dict) -> dict:
     return {
         "useResponsesLite": bool(model.get("use_responses_lite")),
+        "supportsImageDetailOriginal": bool(model.get("supports_image_detail_original")),
         "inputModalities": list(model.get("input_modalities") or []),
         "toolMode": model.get("tool_mode"),
         "multiAgentVersion": model.get("multi_agent_version"),

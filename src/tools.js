@@ -29,7 +29,7 @@ import {
 } from './all-tools.js'
 import { applyCodexPatch, formatApplyPatchExecOutput } from './apply-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
-import { rememberImageOriginal } from './image-originals.js'
+import { isImageOriginalPreservable, rememberImageOriginal } from './image-originals.js'
 import { rememberCodeModeGoalObjective, rememberCodeModeNotification } from './code-mode-notify.js'
 import { readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
@@ -285,7 +285,7 @@ async function readViewImageFile(ctx, exec, requestedPath, cwd, options = {}) {
       mediaType,
       name: basename(target),
     })
-    rememberImageOriginal(ref, data, mediaType)
+    if (isImageOriginalPreservable(ref, mediaType)) rememberImageOriginal(ref, data, mediaType)
     return { target, data, mediaType, ref }
   }
   return { target, data, mediaType }

@@ -1323,7 +1323,7 @@ test('view_image results and user images serialize as Codex input_image items', 
     ? 'data:image/png;base64,AQID'
     : undefined
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     messages: [
       { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'see' }, { type: 'image', attachment: ref }] },
       { role: 'assistant', content: [{ type: 'tool-call', id: 'call_v', name: 'view_image', arguments: '{"path":"a.png"}' }] },
@@ -1713,6 +1713,27 @@ test('user image tag uses the attachment display name and falls back to the host
   assert.equal(unnamed.input[0].content[0].text, '<image name=[Image #1] path="/host/attachments/att-1">')
 })
 
+test('user image tag prefers the raw client path label over display name and host path', () => {
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', name: 'pic.png' } }],
+    }],
+  }, {}, (attachment) => `data:${attachment.mediaType};base64,AA==`, () => '/host/attachments/att-1', () => '/tmp/raw/../pic.png')
+  assert.equal(body.input[0].content[0].text, '<image name=[Image #1] path="/tmp/raw/../pic.png">')
+  const fallback = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', name: 'pic.png' } }],
+    }],
+  }, {}, (attachment) => `data:${attachment.mediaType};base64,AA==`, () => '/host/attachments/att-1', () => undefined)
+  assert.equal(fallback.input[0].content[0].text, '<image name=[Image #1] path="pic.png">')
+})
+
 test('responses-lite omits input_image detail while classic keeps original', () => {
   const options = {
     messages: [{
@@ -1729,6 +1750,37 @@ test('responses-lite omits input_image detail while classic keeps original', () 
   const classic = buildResponsesRequest({ ...options, model: 'gpt-5.5' }, {}, resolve)
   const classicImage = classic.input.find((item) => item.role === 'user').content.find((part) => part.type === 'input_image')
   assert.deepEqual(classicImage, { type: 'input_image', image_url: 'data:image/png;base64,AA==', detail: 'original' })
+})
+
+test('models without supports_image_detail_original downgrade original detail to high', () => {
+  const options = {
+    messages: [
+      {
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', name: 'pic.png' } }],
+      },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_v', name: 'view_image', arguments: '{"path":"pic.png"}' }] },
+      { role: 'tool', toolCallId: 'call_v', name: 'view_image', content: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', name: 'pic.png' } }] },
+    ],
+    tools: [],
+  }
+  const resolve = (attachment) => `data:${attachment.mediaType};base64,AA==`
+  for (const model of ['unknown-model', 'foo/bar/gpt-5.5']) {
+    const body = buildResponsesRequest({ ...options, model }, {}, resolve)
+    const userImage = body.input.find((item) => item.role === 'user').content.find((part) => part.type === 'input_image')
+    assert.deepEqual(userImage, { type: 'input_image', image_url: 'data:image/png;base64,AA==', detail: 'high' })
+    const toolOutput = body.input.find((item) => item.type === 'function_call_output').output
+    assert.deepEqual(toolOutput, [{ type: 'input_image', image_url: 'data:image/png;base64,AA==', detail: 'high' }])
+  }
+  for (const model of ['gpt-5.5', 'gpt-5.5-2026', 'custom/gpt-5.5']) {
+    const body = buildResponsesRequest({ ...options, model }, {}, resolve)
+    const userImage = body.input.find((item) => item.role === 'user').content.find((part) => part.type === 'input_image')
+    assert.equal(userImage.detail, 'original')
+  }
+  const rliteNamespaced = buildResponsesRequest({ ...options, model: 'custom/gpt-6.3-astra' }, {}, resolve)
+  const rliteImage = rliteNamespaced.input.find((item) => item.role === 'user').content.find((part) => part.type === 'input_image')
+  assert.deepEqual(rliteImage, { type: 'input_image', image_url: 'data:image/png;base64,AA==' })
 })
 
 test('unresolved user image attachments keep Codex placeholder shape and numbering', () => {

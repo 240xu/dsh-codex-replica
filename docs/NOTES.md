@@ -57,8 +57,12 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   model so multi-model runs do not overwrite each other. The official binary
   must be Codex 0.179.0 (verified via `--version`);
   profiles are hermetic by default.
-- `scripts/codex-official-parity.js` also preserves original view_image bytes
-  and Code Mode notify outputs via `DSH_HOME/cache` sidecars for replay.
+- `scripts/codex-official-parity.js` also preserves original user/view_image
+  bytes, raw upload paths, unprocessable-image markers, and Code Mode notify
+  outputs via `DSH_HOME/cache` sidecars for replay. User-image scenarios cover
+  paths, MIME sniffing, invalid placeholders, unsupported declared MIME,
+  21-image batches, warm history replay, and cold resume (`npm run
+  test:parity:userimage`; see `docs/USERIMAGE-PARITY.md`).
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -185,10 +189,16 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
    - [x] world-state snapshots rebuild on resume from the durable transcript's
      codex-context messages (no sidecar needed), so AGENTS/environment changes
      across process restarts still produce Codex diffs.
-6. [x] **Image path tag** — `buildResponsesRequest` accepts a host-path resolver
-   and the Responses adapter passes `attachments.imageHostPath(ref)`; the tag
-   prefers the resolvable read-only path, falling back to the display name. The
-   original client absolute path remains a host-only difference.
+6. [x] **Image path/detail/admission parity** — `buildResponsesRequest` accepts
+   label/path resolvers; the Responses adapter prefers the sidecar raw upload
+   path, then display name, then `attachments.imageHostPath(ref)`. Model
+   profiles carry official `supportsImageDetailOriginal` and longest-prefix /
+   single-namespace matching; RLite omits `detail`, false profiles downgrade
+   `original` to `high`. The provider wrapper chunks >20 image batches, corrects
+   sniffed MIME, captures raw paths, and turns unprocessable images into the
+   official tagged placeholder. DSH refs still lack an original-path field, and
+   large-image/GIF re-encoding plus pre-wrapper base64/schema/admission limits
+   remain documented residuals in `docs/USERIMAGE-PARITY.md`.
 7. [x] **Remaining Codex loop features** — verified against upstream defaults:
    - [x] tool-output pruning: gpt-5.5 `truncation_policy` = 10,000 tokens;
      live history applies the 1.2 serialization allowance = 12,000 tokens
@@ -327,8 +337,11 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 - Goal durable `budget_limited` phase/UI enum (model-facing responses are
   simulated in bundle).
-- Original absolute path in user image `<image path="...">` (DSH attachment ref
-  stores only display metadata; bundle can use normalized path).
+- Original absolute path in user image `<image path="...">` when no sidecar
+  metadata exists (DSH attachment ref stores only display metadata; the bundle
+  sidecar recovers raw names passed through its admission wrapper, but browser
+  uploads expose only basenames and pre-existing refs/other admission paths
+  cannot recover paths).
 - `close_agent` dispose-by-id after plugin reload / for unregistered live
   children (plugin-tracked handles are disposed recursively).
 - DSH `request_user_input` UI projection (protocol/response shape aligned).

@@ -4,6 +4,7 @@
   "models": {
     "gpt-6.3-astra": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image",
@@ -82,6 +83,7 @@
     },
     "gpt-6.2-sol": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -154,6 +156,7 @@
     },
     "gpt-6.2-astra": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -226,6 +229,7 @@
     },
     "gpt-6-astra": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -298,6 +302,7 @@
     },
     "gpt-6.1-sol": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -370,6 +375,7 @@
     },
     "gpt-6.1-terra": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -442,6 +448,7 @@
     },
     "gpt-6-sol": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -514,6 +521,7 @@
     },
     "gpt-6-luna": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -581,6 +589,7 @@
     },
     "gpt-5.6-sol": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -653,6 +662,7 @@
     },
     "gpt-5.6-terra": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -725,6 +735,7 @@
     },
     "gpt-5.6-luna": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -792,6 +803,7 @@
     },
     "gpt-daybreak-blue-latest": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -858,6 +870,7 @@
     },
     "gpt-daybreak-red-latest": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -924,6 +937,7 @@
     },
     "gpt-5.5": {
       "useResponsesLite": false,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"
@@ -986,6 +1000,7 @@
     },
     "codex-auto-review": {
       "useResponsesLite": true,
+      "supportsImageDetailOriginal": true,
       "inputModalities": [
         "text",
         "image"

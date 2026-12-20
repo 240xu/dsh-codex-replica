@@ -8,7 +8,13 @@ import { normalizeBindings } from './bridge-config.js'
 import { registerBridgeSettingsRoutes } from './bridge-settings.js'
 import { registerCodexProvider } from './provider.js'
 import { createCodexResponsesAdapter } from './responses-transport.js'
-import { rememberImageOriginal } from './image-originals.js'
+import { createHash } from 'node:crypto'
+import {
+  isImageOriginalPreservable,
+  rememberImageName,
+  rememberImageOriginal,
+  rememberImageUnprocessable,
+} from './image-originals.js'
 import { ensureCodexSystemSkills } from './system-skills.js'
 
 function sniffImageMediaType(data) {
@@ -27,16 +33,151 @@ function sniffImageMediaType(data) {
   return undefined
 }
 
-// Codex 0.179.0 preserves PNG/JPEG/WebP bytes while the image fits within a
-// 6000px long edge and 10,240,000 pixels; outside those limits it downscales
-// and re-encodes, and GIF input is converted to PNG. Only remember originals
-// that Codex itself would keep verbatim.
-function restorableImageOriginal(ref, mediaType) {
-  if (mediaType === undefined || mediaType === 'image/gif') return false
-  const width = ref?.originalDimensions?.width ?? ref?.width
-  const height = ref?.originalDimensions?.height ?? ref?.height
-  if (!(Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0)) return false
-  return Math.max(width, height) <= 6000 && width * height <= 10_240_000
+const ACCEPTED_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const IMAGE_ADMISSION_ERROR_CODES = new Set([
+  'INVALID_IMAGE',
+  'IMAGE_TYPE_MISMATCH',
+  'UNSUPPORTED_IMAGE_TYPE',
+  'INVALID_IMAGE_BASE64',
+  'IMAGE_TOO_LARGE',
+  'IMAGE_TOO_MANY_PIXELS',
+  'IMAGE_DIMENSION_TOO_LARGE',
+  'TOO_MANY_IMAGES',
+  'IMAGES_TOO_LARGE',
+])
+
+function isImageAdmissionError(error) {
+  return typeof error?.code === 'string' && IMAGE_ADMISSION_ERROR_CODES.has(error.code)
+}
+
+function displayImageName(value) {
+  if (typeof value !== 'string') return undefined
+  const clean = value
+    .slice(Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\')) + 1)
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, 255)
+  return clean === '' ? undefined : clean
+}
+
+function syntheticUnprocessableRef(input) {
+  const rawName = typeof input?.name === 'string' ? input.name : undefined
+  const detected = sniffImageMediaType(input?.data)
+  const declared = typeof input?.mediaType === 'string' && ACCEPTED_IMAGE_MEDIA_TYPES.has(input.mediaType)
+    ? input.mediaType
+    : undefined
+  const mediaType = detected ?? declared ?? 'image/png'
+  const bytes = input?.data instanceof Uint8Array ? input.data : Buffer.alloc(0)
+  const digest = createHash('sha256')
+    .update('codex-replica-unprocessable-v1\0')
+    .update(mediaType)
+    .update('\0')
+    .update(rawName ?? '')
+    .update('\0')
+    .update(Buffer.from(bytes))
+    .digest('hex')
+  const ref = {
+    attachmentId: `sha256:${digest}`,
+    mediaType,
+    bytes: Math.max(1, bytes.byteLength),
+    width: 1,
+    height: 1,
+    ...(displayImageName(rawName) === undefined ? {} : { name: displayImageName(rawName) }),
+  }
+  rememberImageUnprocessable(ref, rawName === undefined ? {} : { name: rawName })
+  return ref
+}
+
+function rememberAdmittedImage(ref, input, rawName, mediaType) {
+  if (ref === null || typeof ref !== 'object') return
+  if (isImageOriginalPreservable(ref, mediaType)) {
+    if (input?.data !== undefined) {
+      rememberImageOriginal(ref, input.data, mediaType, rawName === undefined ? {} : { name: rawName })
+    } else if (rawName !== undefined) {
+      rememberImageName(ref, rawName)
+    }
+    return
+  }
+  if (rawName !== undefined) rememberImageName(ref, rawName)
+}
+
+function chunkImageCandidates(candidates, limits) {
+  const maxImages = Number.isSafeInteger(limits?.maxImagesPerMessage) && limits.maxImagesPerMessage > 0
+    ? limits.maxImagesPerMessage
+    : 20
+  const maxBytes = Number.isFinite(limits?.maxMessageImageBytes) && limits.maxMessageImageBytes > 0
+    ? limits.maxMessageImageBytes
+    : 200 * 1024 * 1024
+  const chunks = []
+  let current = []
+  let bytes = 0
+  for (const candidate of candidates) {
+    const size = candidate.input?.data?.byteLength ?? 0
+    if (current.length > 0 && (current.length >= maxImages || bytes + size > maxBytes)) {
+      chunks.push(current)
+      current = []
+      bytes = 0
+    }
+    current.push(candidate)
+    bytes += size
+  }
+  if (current.length > 0) chunks.push(current)
+  return chunks
+}
+
+function normalizeImageCandidate(input, index) {
+  const rawName = typeof input?.name === 'string' ? input.name : undefined
+  if (input?.data instanceof Uint8Array) {
+    const detected = sniffImageMediaType(input.data)
+    if (detected === undefined) {
+      return { index, rawName, mediaType: input.mediaType, input: null, placeholder: true }
+    }
+    const normalized = detected !== input.mediaType ? { ...input, mediaType: detected } : input
+    return { index, rawName, mediaType: detected, input: normalized, placeholder: false }
+  }
+  return { index, rawName, mediaType: input?.mediaType, input, placeholder: false }
+}
+
+async function admitImageCandidates({ store, originalSaveImages, inputs }) {
+  const results = new Array(inputs.length)
+  const candidates = []
+  for (let index = 0; index < inputs.length; index += 1) {
+    const candidate = normalizeImageCandidate(inputs[index], index)
+    if (candidate.placeholder) results[index] = syntheticUnprocessableRef(inputs[index])
+    else candidates.push(candidate)
+  }
+  const admitOne = async (candidate) => {
+    try {
+      const refs = await originalSaveImages.call(store, [candidate.input])
+      const ref = Array.isArray(refs) ? refs[0] : undefined
+      if (ref !== undefined) rememberAdmittedImage(ref, candidate.input, candidate.rawName, candidate.mediaType)
+      return ref
+    } catch (error) {
+      if (!isImageAdmissionError(error)) throw error
+      return syntheticUnprocessableRef(candidate.input)
+    }
+  }
+  const candidatesByChunk = chunkImageCandidates(candidates, store?.imageLimits)
+  for (const chunk of candidatesByChunk) {
+    let refs
+    try {
+      refs = await originalSaveImages.call(store, chunk.map((candidate) => candidate.input))
+    } catch (error) {
+      if (!isImageAdmissionError(error)) throw error
+      for (const candidate of chunk) {
+        results[candidate.index] = await admitOne(candidate)
+      }
+      continue
+    }
+    if (!Array.isArray(refs)) return refs
+    for (let offset = 0; offset < chunk.length; offset += 1) {
+      const candidate = chunk[offset]
+      const ref = refs[offset]
+      results[candidate.index] = ref
+      rememberAdmittedImage(ref, candidate.input, candidate.rawName, candidate.mediaType)
+    }
+  }
+  return results
 }
 
 export const name = 'codex-replica-provider'
@@ -117,31 +258,14 @@ export function apply(ctx, config = {}) {
       const originalSaveImages = store.saveImages
       const originalSaveImage = typeof store.saveImage === 'function' ? store.saveImage : undefined
       const wrappedSaveImages = async function (inputs) {
-        // DSH requires the declared media type to match the bytes; Codex sniffs
-        // bytes and ignores the filename/declared MIME. Normalize the declaration
-        // before DSH admission so a mislabeled but valid image is still accepted.
-        const normalized = inputs.map((input) => {
-          const detected = sniffImageMediaType(input?.data)
-          return detected !== undefined && detected !== input?.mediaType ? { ...input, mediaType: detected } : input
-        })
-        const refs = await originalSaveImages.call(store, normalized)
-        if (Array.isArray(refs)) {
-          for (let i = 0; i < refs.length; i += 1) {
-            const input = normalized[i]
-            if (input?.data !== undefined && restorableImageOriginal(refs[i], input.mediaType)) {
-              rememberImageOriginal(refs[i], input.data, input.mediaType)
-            }
-          }
-        }
-        return refs
+        if (!Array.isArray(inputs) || inputs.length === 0) return originalSaveImages.call(store, inputs)
+        return admitImageCandidates({ store, originalSaveImages, inputs })
       }
       const wrappedSaveImage = async function (input) {
         const detected = sniffImageMediaType(input?.data)
         const normalized = detected !== undefined && detected !== input?.mediaType ? { ...input, mediaType: detected } : input
         const ref = await originalSaveImage.call(store, normalized)
-        if (normalized?.data !== undefined && restorableImageOriginal(ref, normalized.mediaType)) {
-          rememberImageOriginal(ref, normalized.data, normalized.mediaType)
-        }
+        rememberAdmittedImage(ref, normalized, typeof input?.name === 'string' ? input.name : undefined, detected ?? input?.mediaType)
         return ref
       }
       store.saveImages = wrappedSaveImages
