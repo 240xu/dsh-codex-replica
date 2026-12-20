@@ -355,25 +355,30 @@ const BOOTSTRAP_SOURCE = String.raw`
   const activeTimers = new Set();
   function setTimeoutInContext(callback, delayMs) {
     if (typeof callback !== 'function') {
-      throw new TypeError('setTimeout callback must be a function');
+      throw 'setTimeout expects a function callback';
     }
     let delay = Number(delayMs);
     if (!Number.isFinite(delay) || delay < 0) delay = 0;
+    delay = Math.trunc(delay);
     const id = setTimerHost(() => {
       activeTimers.delete(id);
-      try {
-        callback();
-      } catch {
-        // A throwing timeout callback must not tear down the child process.
-      }
+      callback();
     }, delay);
     activeTimers.add(id);
     return id;
   }
   function clearTimeoutInContext(timeoutId) {
     if (timeoutId === undefined || timeoutId === null) return;
-    activeTimers.delete(timeoutId);
-    clearTimerHost(timeoutId);
+    let numeric;
+    try {
+      numeric = Number(timeoutId);
+    } catch {
+      throw 'clearTimeout expects a numeric timeout id';
+    }
+    if (!Number.isFinite(numeric) || numeric <= 0) return;
+    const id = Math.trunc(numeric);
+    activeTimers.delete(id);
+    clearTimerHost(id);
   }
 
   function exitNow() {
@@ -512,7 +517,11 @@ function handleStart(message) {
     const handle = setTimeout(() => {
       activeHostTimers.delete(id)
       if (finished) return
-      try { callback() } catch { /* ignore callback failure */ }
+      try {
+        callback()
+      } catch (error) {
+        if (!finished) finish({ type: 'done', ok: false, error: renderScriptError(error) })
+      }
     }, safeDelay)
     activeHostTimers.set(id, handle)
     return id

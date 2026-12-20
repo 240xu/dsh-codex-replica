@@ -2823,6 +2823,39 @@ test('Code Mode exposes official as_settled and stream_settled helpers', async (
   await dispose()
 })
 
+test('Code Mode timer errors match official raw and callback failure semantics', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const invalid = await tools.get('exec').execute({
+    input: 'setTimeout(123); text("AFTER")',
+  }, {
+    agent: { id: 'timer-agent', session: { id: 'timer-session' } },
+    callId: 'c-timer-invalid',
+    signal: undefined,
+  })
+  assert.match(invalid, /Script failed/)
+  assert.match(invalid, /Script error:\nsetTimeout expects a function callback/)
+  const callbackError = await tools.get('exec').execute({
+    input: 'setTimeout(() => { throw new Error("TIMER-BOOM") }, 10); await new Promise(() => {})',
+  }, {
+    agent: { id: 'timer-agent', session: { id: 'timer-session' } },
+    callId: 'c-timer-throw',
+    signal: undefined,
+  })
+  assert.match(callbackError, /Script failed/)
+  assert.match(callbackError, /Script error:\nError: TIMER-BOOM/)
+  assert.match(callbackError, /at exec_main\.mjs:1:/)
+  const clearError = await tools.get('exec').execute({
+    input: 'clearTimeout({ toString() { throw new Error("bad-id") } }); text("AFTER")',
+  }, {
+    agent: { id: 'timer-agent', session: { id: 'timer-session' } },
+    callId: 'c-timer-clear',
+    signal: undefined,
+  })
+  assert.match(clearError, /Script failed/)
+  assert.match(clearError, /Script error:\nclearTimeout expects a numeric timeout id/)
+  await dispose()
+})
+
 test('Code Mode image() and audio() render typed media blocks in output order', async () => {
   const { tools, dispose } = makeExecHarness()
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='

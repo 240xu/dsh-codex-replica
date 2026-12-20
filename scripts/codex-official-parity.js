@@ -1821,6 +1821,23 @@ function rliteSettledHelpersScenario() {
   }
 }
 
+function rliteTimerErrorsScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Exercise timer validation and callback failures.',
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { output: [{ id: 'ctc_timer_1', type: 'custom_tool_call', status: 'completed', call_id: 'call_timer_1', name: 'exec', input: 'setTimeout(123); text("AFTER")\n' }] },
+        { output: [{ id: 'ctc_timer_2', type: 'custom_tool_call', status: 'completed', call_id: 'call_timer_2', name: 'exec', input: 'setTimeout(() => { throw new Error("TIMER-BOOM") }, 10); await new Promise(() => {})\n' }] },
+        okResponse('TIMER-DONE'),
+      ],
+    },
+  }
+}
+
 function toolSearchScenario() {
   const queries = ['spawn_agent', 'goal budget token', 'user question ask', 'message', 'web search']
   const responses = queries.map((query, index) => ({
@@ -5476,6 +5493,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteExitScenario()]
   : args.scenario === 'rlite-settled-helpers'
     ? [rliteSettledHelpersScenario()]
+  : args.scenario === 'rlite-timer-errors'
+    ? [rliteTimerErrorsScenario()]
   : args.scenario === 'rlite-alltools-skills'
     ? [rliteAllToolsSkillsScenario()]
   : args.scenario === 'classic-multiagent'
