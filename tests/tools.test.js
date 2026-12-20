@@ -742,10 +742,10 @@ test('tool_search returns deterministic golden matches for Codex queries', async
   assert.deepEqual(await names({ query: 'goal budget token', limit: 8 }), ['get_goal', 'create_goal', 'update_goal'])
   assert.deepEqual(await names({ query: 'user question ask', limit: 8 }), ['request_user_input', 'update_goal', 'create_goal'])
   assert.deepEqual(await names({ query: 'agent', limit: 8 }), ['spawn_agent', 'resume_agent', 'close_agent', 'wait_agent', 'send_input', 'update_goal'])
-  // Not present in the official golden fixtures; bm25 2.3.2 scoring over
-  // default_tool_search_text ranks create_goal, update_goal ahead of get_goal
-  // for the single token `goal` (verified with Snowball/stop-words pipeline).
-  assert.deepEqual(await names({ query: 'goal', limit: 2 }), ['create_goal', 'update_goal'])
+  // Official golden codex-golden-goals-requests.jsonl (query `goal`) ranks
+  // create_goal, get_goal, update_goal; namespace prefix text is part of
+  // Codex's default_tool_search_text for namespaced tools.
+  assert.deepEqual(await names({ query: 'goal', limit: 2 }), ['create_goal', 'get_goal'])
 })
 
 test('tool_search validates query and positive limit', async () => {

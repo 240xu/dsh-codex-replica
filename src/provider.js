@@ -14,6 +14,7 @@ import { buildSkillsInstructions, isAuxiliaryRequestPurpose, resolveWorkspaceCwd
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
   'write_stdin',
+  'update_plan',
   'apply_patch',
   'view_image',
   'list_agent_models',
@@ -25,7 +26,6 @@ export const CODEX_TOOL_ORDER = Object.freeze([
   'wait_agent',
   'close_agent',
   'resume_agent',
-  'update_plan',
 ])
 
 // Tools that only exist in the GPT-6 Responses Lite surface. Classic

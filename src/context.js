@@ -372,13 +372,19 @@ const GOAL_CONTINUATION_PATH = fileURLToPath(
 )
 let goalContinuationTemplate
 
-function goalContinuationBody(tokensUsed, tokenBudget) {
+function goalContinuationBody(tokensUsed, tokenBudget, updatePlanEnabled = false) {
   if (goalContinuationTemplate === undefined) {
     goalContinuationTemplate = readFileSync(GOAL_CONTINUATION_PATH, 'utf8')
   }
   const used = String(tokensUsed)
   const budget = tokenBudget === undefined ? 'none' : String(tokenBudget)
   const remaining = tokenBudget === undefined ? 'unbounded' : String(Math.max(0, tokenBudget - tokensUsed))
+  if (updatePlanEnabled === true) {
+    return goalContinuationTemplate
+      .replaceAll('{{ tokens_used }}', () => used)
+      .replaceAll('{{ token_budget }}', () => budget)
+      .replaceAll('{{ remaining_tokens }}', () => remaining)
+  }
   // Port of Codex's without_update_plan_instructions for the goal
   // continuation template: update_plan is disabled in the gpt-5.5 profile.
   const lines = goalContinuationTemplate
@@ -401,8 +407,8 @@ function goalContinuationBody(tokensUsed, tokenBudget) {
   return out.join('')
 }
 
-function goalContinuationText(tokensUsed, tokenBudget) {
-  return `<codex_internal_context source="goal">\n${goalContinuationBody(tokensUsed, tokenBudget)}\n</codex_internal_context>`
+function goalContinuationText(tokensUsed, tokenBudget, updatePlanEnabled = false) {
+  return `<codex_internal_context source="goal">\n${goalContinuationBody(tokensUsed, tokenBudget, updatePlanEnabled)}\n</codex_internal_context>`
 }
 
 const GOAL_BUDGET_LIMIT_PATH = fileURLToPath(
@@ -713,7 +719,7 @@ export function registerContext(ctx, state = {
         )
         markGoalBudgetLimited(payload.agent, current.id)
       } else {
-        text = goalContinuationText(tokensUsed, tokenBudget)
+        text = goalContinuationText(tokensUsed, tokenBudget, options.updatePlanEnabled === true)
       }
       return deepFreeze({
         ...message,
@@ -831,6 +837,36 @@ export function registerContext(ctx, state = {
         // Skill discovery is best-effort; do not fail the user turn.
       }
     }
+    // Codex accounts goal progress when a tool finishes and, if that crosses
+    // the token budget, injects the budget_limit context into the active turn
+    // before the next model step. Mirror that timing in the next pre-step for
+    // the active turn; turn-stopping only stops continuation.
+    try {
+      const current = ctx.get?.('goals')?.get?.(payload.agent)
+      if (current !== undefined && current.phase === 'active') {
+        const tokenBudget = getGoalTokenBudget(payload.agent, current.id)
+        if (tokenBudget !== undefined && !isGoalBudgetLimited(payload.agent, current.id)) {
+          const tokensUsed = await goalTokensUsedIncludingPersisted(payload.agent, ctx, payload.signal)
+          if (tokensUsed >= tokenBudget) {
+            markGoalBudgetLimited(payload.agent, current.id)
+            const text = goalBudgetLimitText(
+              current.objective,
+              goalTimeUsedSeconds(payload.agent, current),
+              tokensUsed,
+              tokenBudget,
+            )
+            messages = [...messages, deepFreeze({
+              role: 'user',
+              source: { kind: 'codex-goal-budget', form: 'notice' },
+              content: [{ type: 'text', text }],
+              id: randomUUID(),
+            })]
+          }
+        }
+      }
+    } catch {
+      // Budget steering is best effort on adapters without goal services.
+    }
     return { ...decision, messages }
   })
 
@@ -855,27 +891,6 @@ export function registerContext(ctx, state = {
       ctx.get?.('goals')?.pause?.(agent, { id: current.id, revision: current.revision })
     } catch {
       // The goal may have changed in another path.
-    }
-    // Codex injects the budget_limit steering fragment into the active turn
-    // after the tool finish that crossed the budget. Steering the same
-    // internal-context message here gives the model one wrap-up step in this
-    // turn; the pre-step reframer renders it as the pinned budget_limit
-    // template.
-    try {
-      const text = goalBudgetLimitText(
-        current.objective,
-        goalTimeUsedSeconds(agent, current),
-        await goalTokensUsedIncludingPersisted(agent, ctx),
-        tokenBudget,
-      )
-      agent.steer?.(deepFreeze({
-        role: 'user',
-        source: { kind: 'codex-goal-budget', form: 'notice' },
-        content: [{ type: 'text', text }],
-        id: randomUUID(),
-      }))
-    } catch {
-      // Steering is best effort on adapters without a steer seam.
     }
   })
 

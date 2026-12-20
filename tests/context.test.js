@@ -425,12 +425,9 @@ test('goal round prompts reframe as Codex continuation and budget_limit steering
   const stopping = listeners.get('agent/turn-stopping')
   await stopping({ agent })
   assert.equal(paused, true)
-  assert.equal(steered.length, 1)
-  assert.equal(steered[0].source.kind, 'codex-goal-budget')
-  assert.equal('goalId' in steered[0].source, false)
-  assert.equal('revision' in steered[0].source, false)
-  assert.equal('round' in steered[0].source, false)
-  assert.match(steered[0].content[0].text, /^<codex_internal_context source="goal">/)
+  // Codex injects budget_limit on tool finish or as the replacement for a
+  // queued continuation; turn-stopping itself does not steer an extra step.
+  assert.equal(steered.length, 0)
   clearGoalTokenBudget('goal-ctx-1')
 })
 

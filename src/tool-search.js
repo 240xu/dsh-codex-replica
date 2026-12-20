@@ -59,6 +59,15 @@ export const DEFERRED_TOOL_ORDER = [
 
 export const DEFERRED_TOOL_NAMES = new Set(DEFERRED_TOOL_ORDER)
 
+// Tools exposed in a named Responses API namespace use the namespace's name
+// and description as the leading default_tool_search_text parts upstream.
+export const BUILTIN_TOOL_NAMESPACES = new Map([
+  ['request_user_input', { name: 'message_user', description: 'Ask the user questions.' }],
+  ['get_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
+  ['create_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
+  ['update_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
+])
+
 // Custom search_text values from upstream
 // codex-rs/core/src/tools/handlers/multi_agents/*.rs search_info().
 export const CUSTOM_TOOL_SEARCH_TEXTS = Object.freeze({
@@ -364,8 +373,13 @@ export function searchDeferredTools(tools, query, limit = 8) {
   }
   const deferred = [...names, ...mcpNames]
   if (deferred.length === 0) return []
-  const texts = deferred.map((name) => CUSTOM_TOOL_SEARCH_TEXTS[name]
-    ?? (isMcpToolName(name) ? mcpToolSearchText(registered.get(name)) : toolSearchText(registered.get(name))))
+  const texts = deferred.map((name) => {
+    if (CUSTOM_TOOL_SEARCH_TEXTS[name] !== undefined) return CUSTOM_TOOL_SEARCH_TEXTS[name]
+    if (isMcpToolName(name)) return mcpToolSearchText(registered.get(name))
+    const namespace = BUILTIN_TOOL_NAMESPACES.get(name)
+    const text = toolSearchText(registered.get(name))
+    return namespace === undefined ? text : `${namespace.name} ${namespace.description} ${text}`
+  })
   const matches = bm25SearchTexts(texts, lower)
   const ranked = matches.length > 0
     ? matches.map((entry) => deferred[entry.index])

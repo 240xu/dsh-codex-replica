@@ -13,7 +13,7 @@ import { consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
 import { searchDeferredTools } from './tool-search.js'
 import { applyCodexPatch, formatApplyPatchExecOutput } from './apply-patch.js'
 import { rememberImageOriginal } from './image-originals.js'
-import { rememberCodeModeNotification } from './code-mode-notify.js'
+import { rememberCodeModeGoalObjective, rememberCodeModeNotification } from './code-mode-notify.js'
 import { readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -974,7 +974,10 @@ export function registerTools(ctx, config = {}) {
         },
       }, ['plan']),
       output: textOutput(),
-      async execute() {
+      async execute(_args, exec) {
+        if (modeOf(exec?.agent) === 'plan') {
+          throw new Error('update_plan is a TODO/checklist tool and is not allowed in Plan mode')
+        }
         return 'Plan updated'
       },
     })
@@ -1097,6 +1100,12 @@ export function registerTools(ctx, config = {}) {
       { name: 'list_mcp_resource_templates', description: 'List MCP resource templates from connected servers.' },
       { name: 'read_mcp_resource', description: 'Read one MCP resource from a connected server.' },
     ]
+    const nestedToolDescriptionSuffixes = new Map([
+      ['create_goal', 'Tools in the goals namespace.\n\nexec tool declaration:\n```ts\ndeclare const tools: { goals__create_goal(args: {\n  // Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete.\n  objective: string;\n  // Positive token budget for the new goal. Omit unless explicitly requested.\n  token_budget?: number;\n}): Promise<unknown>; };```'],
+      ['get_goal', 'Tools in the goals namespace.\n\nexec tool declaration:\n```ts\ndeclare const tools: { goals__get_goal(args: {}): Promise<unknown>; };```'],
+      ['update_goal', 'Tools in the goals namespace.\n\nexec tool declaration:\n```ts\ndeclare const tools: { goals__update_goal(args: {\n  // Required. `paused` requires an explicit user request. Set to `complete` only when the objective is achieved and no required work remains. Set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. After a previously blocked goal is resumed, the resumed run starts a fresh blocked audit.\n  status: "complete" | "blocked" | "paused";\n}): Promise<unknown>; };```'],
+      ['request_user_input', 'Ask the user questions.\n\nexec tool declaration:\n```ts\ndeclare const tools: { message_user__request_user_input(args: {\n  // Questions to show the user. Prefer 1 and do not exceed 3\n  questions: Array<{\n  // Short header label shown in the UI (12 or fewer chars).\n  header: string;\n  // Stable identifier for mapping answers (snake_case).\n  id: string;\n  // Provide 2-3 mutually exclusive choices. Put the recommended option first and suffix its label with "(Recommended)". Do not include an "Other" option in this list; the client will add a free-form "Other" option automatically.\n  options: Array<{\n  // One short sentence explaining impact/tradeoff if selected.\n  description: string;\n  // User-facing label (1-5 words).\n  label: string;\n}>;\n  // Single-sentence prompt shown to the user.\n  question: string;\n}>;\n}): Promise<unknown>; };```'],
+    ])
     const nestedRegisteredNames = (exec) => {
       try {
         const found = exec?.agent !== undefined ? ctx.tools.getAll?.(exec.agent) : ctx.tools.getAll?.()
@@ -1122,7 +1131,12 @@ export function registerTools(ctx, config = {}) {
         const exposedName = nestedToolNameMap.get(name) ?? name
         if (seen.has(exposedName)) return
         seen.add(exposedName)
-        list.push({ name: exposedName, description: String(description ?? '') })
+        const rawDescription = String(description ?? '')
+        const suffix = nestedToolDescriptionSuffixes.get(name)
+        const exposedDescription = suffix !== undefined && rawDescription.length > 0
+          ? `${rawDescription.trimEnd()}\n\n${suffix}`
+          : rawDescription
+        list.push({ name: exposedName, description: exposedDescription })
       }
       let tools = []
       let listed = false
@@ -1230,6 +1244,14 @@ export function registerTools(ctx, config = {}) {
           return parseExecResult(typeof value === 'string' ? value : contentText(result.content))
         }
         if (dshName === 'view_image') return await nestedImageValue(exec, args, result, signal)
+        if (typeof value === 'string' && (dshName === 'get_goal' || dshName === 'create_goal' || dshName === 'update_goal')) {
+          try {
+            const parsed = JSON.parse(value)
+            if (parsed !== null && typeof parsed === 'object') return parsed
+          } catch {
+            // Keep the raw text when the tool did not return JSON.
+          }
+        }
         return value
       }
       // Explicit legacy fallback for compositions/tests without ctx.tools.execute.
@@ -2794,6 +2816,15 @@ export function registerTools(ctx, config = {}) {
           throw error
         }
         if (args.token_budget !== undefined) setGoalTokenBudget(agent, view.id, args.token_budget)
+        try {
+          const callId = String(exec?.callId ?? '')
+          if (callId.includes(':exec:')) {
+            const outerCallId = callId.replace(/:exec:\d+$/, '')
+            rememberCodeModeGoalObjective(sessionKeyOf(exec), outerCallId, objective)
+          }
+        } catch {
+          // Best effort: classic tool calls replay from function_call_output.
+        }
         return goalResponse(view, goalThreadId(agent), 'omit', 0, agent)
       },
     })

@@ -349,7 +349,12 @@ export function goalTokensUsed(agent, ctxOrOptions) {
   if (Array.isArray(ctxOrOptions)) {
     descendants = ctxOrOptions
   } else if (ctxOrOptions !== null && typeof ctxOrOptions === 'object') {
-    if (Array.isArray(ctxOrOptions.descendants)) descendants = ctxOrOptions.descendants
+    // Cordis contexts throw on unknown property access; read the options-only
+    // `descendants` field only when it is an own property of a plain object.
+    const explicit = Object.prototype.hasOwnProperty.call(ctxOrOptions, 'descendants')
+      ? ctxOrOptions.descendants
+      : undefined
+    if (Array.isArray(explicit)) descendants = explicit
     else descendants = descendantEvents(ctxOrOptions, agent)
   }
   return rootGoalTokensUsed(agent, events) + descendantGoalTokensUsed(agent, events, descendants)

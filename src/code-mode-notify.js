@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
 
 const memory = new Map()
+const objectiveMemory = new Map()
 
 function cacheKey(sessionId, callId) {
   return `${String(sessionId ?? '')}\u0000${String(callId ?? '')}`
@@ -59,4 +60,48 @@ export function recallCodeModeNotifications(sessionId, callId) {
     }
   }
   return Array.isArray(list) ? [...list] : []
+}
+
+function objectiveSidecarFile(sessionId, callId) {
+  const base = process.env.DSH_HOME || process.env.CODEX_HOME
+  if (typeof base !== 'string' || base.length === 0) return undefined
+  const name = createHash('sha256').update(cacheKey(sessionId, callId)).digest('hex')
+  return join(base, 'cache', 'codex-replica-code-mode-goal', `${name}.json`)
+}
+
+export function rememberCodeModeGoalObjective(sessionId, callId, objective) {
+  if (typeof callId !== 'string' || callId.length === 0) return
+  if (typeof objective !== 'string' || objective.length === 0) return
+  const key = cacheKey(sessionId, callId)
+  objectiveMemory.set(key, objective)
+  const file = objectiveSidecarFile(sessionId, callId)
+  if (file === undefined) return
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(objective), { mode: 0o600 })
+    try { chmodSync(file, 0o600) } catch { /* best effort */ }
+  } catch {
+    // Keep the in-memory objective when the sidecar is unavailable.
+  }
+}
+
+export function recallCodeModeGoalObjective(sessionId, callId) {
+  if (typeof callId !== 'string' || callId.length === 0) return undefined
+  const key = cacheKey(sessionId, callId)
+  let objective = objectiveMemory.get(key)
+  if (objective === undefined) {
+    const file = objectiveSidecarFile(sessionId, callId)
+    if (file !== undefined && existsSync(file)) {
+      try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'))
+        if (typeof parsed === 'string' && parsed.length > 0) {
+          objective = parsed
+          objectiveMemory.set(key, objective)
+        }
+      } catch {
+        // Ignore an unreadable sidecar.
+      }
+    }
+  }
+  return objective
 }

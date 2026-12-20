@@ -11,6 +11,7 @@ export function setPresetTransportConfig(config = {}) {
   if (config.mcpTools !== undefined) next.mcpTools = config.mcpTools
   if (config.extraTools !== undefined) next.extraTools = Array.isArray(config.extraTools) ? [...config.extraTools] : []
   if (config.includeDshSkills !== undefined) next.includeDshSkills = config.includeDshSkills !== false
+  if (config.updatePlanEnabled !== undefined) next.updatePlanEnabled = config.updatePlanEnabled === true
   presetTransportConfig = next
   return next
 }
@@ -26,7 +27,7 @@ export function resetPresetTransportConfig() {
 export function presetConfigOverrides(config = {}) {
   const preset = getPresetTransportConfig()
   const overrides = {}
-  for (const key of ['mcpTools', 'extraTools', 'includeDshSkills']) {
+  for (const key of ['mcpTools', 'extraTools', 'includeDshSkills', 'updatePlanEnabled']) {
     if (preset[key] !== undefined) overrides[key] = preset[key]
   }
   return { ...config, ...overrides }

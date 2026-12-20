@@ -21,7 +21,7 @@ import { getCompactionCarryover } from './compaction-state.js'
 import { findSubagentPathByName, lookupSubagentPath } from './subagent-paths.js'
 import { presetConfigOverrides } from './preset-config.js'
 import { recallImageOriginal } from './image-originals.js'
-import { recallCodeModeNotifications } from './code-mode-notify.js'
+import { recallCodeModeGoalObjective, recallCodeModeNotifications } from './code-mode-notify.js'
 import { loadGpt6Assets, profileFor, requiresResponsesLite } from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import {
@@ -48,7 +48,10 @@ const INSTRUCTIONS_PATH = fileURLToPath(
 const APPLY_PATCH_GRAMMAR = readFileSync(APPLY_PATCH_GRAMMAR_PATH, 'utf8')
 let pinnedInstructions
 
-function normalizeBasePrompt(base) {
+const UPDATE_PLAN_CHECKLIST_LINE =
+  '- If you create a checklist or task list, you update item statuses incrementally as each item is completed rather than marking every item done only at the end.'
+
+function normalizeBasePrompt(base, updatePlanEnabled = false) {
   if (pinnedInstructions === undefined) {
     try {
       pinnedInstructions = readFileSync(INSTRUCTIONS_PATH, 'utf8')
@@ -57,7 +60,12 @@ function normalizeBasePrompt(base) {
     }
   }
   if (pinnedInstructions === null) return base
-  return base.trimEnd() === pinnedInstructions.trimEnd() ? pinnedInstructions : base
+  const pinned = base.trimEnd() === pinnedInstructions.trimEnd() ? pinnedInstructions : base
+  if (updatePlanEnabled === true && !pinned.includes(UPDATE_PLAN_CHECKLIST_LINE)) {
+    const anchor = '- Once you have enough context, and if the work is substantial, you offer a longer plan. This is the only user update that may run past two sentences and include formatting.\n'
+    if (pinned.includes(anchor)) return pinned.replace(anchor, `${anchor}${UPDATE_PLAN_CHECKLIST_LINE}\n`)
+  }
+  return pinned
 }
 const APPLY_PATCH_FREEFORM_DESCRIPTION =
   'The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.'
@@ -991,7 +999,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   if (systemText.length > 0) {
     const parts = splitBaseAndPermissions(systemText)
     if (parts.length > 0) {
-      const base = isReview ? reviewRubricText() : rlite ? rlite.instructions : normalizeBasePrompt(parts[0])
+      const base = isReview ? reviewRubricText() : rlite ? rlite.instructions : normalizeBasePrompt(parts[0], config.updatePlanEnabled === true)
       input.push({
         type: 'message',
         id: stableId('msg', base),
@@ -1444,6 +1452,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               call_id: callId,
               name: 'exec',
               output: notification,
+            })
+          }
+          const goalObjective = recallCodeModeGoalObjective(options.sessionId, callId)
+          if (goalObjective !== undefined && config.goalObjectiveContext === true) {
+            input.push({
+              type: 'function_call_output',
+              id: stableId('fco', `goal_objective:${goalObjective}`),
+              name: 'goal_objective',
+              namespace: 'agent',
+              output: goalObjective,
             })
           }
         }

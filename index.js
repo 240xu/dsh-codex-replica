@@ -34,6 +34,7 @@ export function apply(ctx, config = {}) {
     mcpTools: config.mcpTools,
     extraTools: config.extraTools,
     includeDshSkills: config.includeDshSkills,
+    updatePlanEnabled: config.enableUpdatePlan === true,
   })
   const state = {
     startInjected: new Set(),
