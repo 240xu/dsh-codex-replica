@@ -5,6 +5,15 @@
 const SENSITIVE = /KEY|PASSWORD|SECRET|TOKEN/i
 // Codex replica pinned version injected as CODEX_VERSION.
 const CODEX_VERSION = '0.179.0'
+// Codex filters these harness-internal names from every hook child env
+// (`codex_protocol::shell_environment::is_non_inheritable_env_var`).
+const OFFICIAL_NON_INHERITABLE_ENV_VARS = new Set([
+  'CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN',
+])
+
+export function isOfficialNonInheritableEnvVar(name) {
+  return OFFICIAL_NON_INHERITABLE_ENV_VARS.has(String(name).toUpperCase())
+}
 
 // Codex's unified_exec UNIFIED_EXEC_ENV defaults (v0.179.0). These are
 // inserted after the inherited environment so host values never leak through.
@@ -37,6 +46,30 @@ export function scrubbedChildEnv(extra = {}) {
   const env = {}
   for (const [key, value] of Object.entries({ ...process.env, ...extra })) {
     if (SENSITIVE.test(key) || key.toUpperCase().startsWith('DSH_')) continue
+    env[key] = value
+  }
+  return env
+}
+
+/**
+ * Build the environment for a hook child process.
+ *
+ * `mode: 'scrubbed'` (default) keeps DSH's credential/DSH_* hygiene while
+ * replaying the session-start snapshot and official non-inheritable filtering.
+ * `mode: 'official'` replays the snapshot exactly like Codex (all credentials
+ * and DSH_* variables included; only official non-inheritable names are
+ * filtered). Callers must opt into `'official'` explicitly.
+ */
+export function hookChildEnv({ snapshot, mode = 'scrubbed', extra = {} } = {}) {
+  const source = snapshot !== null && snapshot !== undefined && typeof snapshot === 'object'
+    ? snapshot
+    : process.env
+  const env = {}
+  const official = mode === 'official'
+  for (const [key, value] of Object.entries({ ...source, ...extra })) {
+    if (value === undefined) continue
+    if (isOfficialNonInheritableEnvVar(key)) continue
+    if (!official && (SENSITIVE.test(key) || key.toUpperCase().startsWith('DSH_'))) continue
     env[key] = value
   }
   return env

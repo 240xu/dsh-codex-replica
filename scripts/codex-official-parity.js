@@ -10,7 +10,7 @@
 // connection, sec-fetch-mode) are explicitly exempted.
 
 import { execFileSync, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { chmod, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -258,7 +258,7 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
   })
 }
 
-function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, hooksEnvMode) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -277,6 +277,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
   if (pathlessHostSkills === true) trustConfig.push('          pathlessHostSkills: true')
   if (hookStates !== undefined) trustConfig.push(`          hookStates: ${JSON.stringify(hookStates)}`)
   if (reviewModel !== undefined) trustConfig.push(`          reviewModel: ${JSON.stringify(reviewModel)}`)
+  if (hooksEnvMode !== undefined) trustConfig.push(`          hooksEnvMode: ${JSON.stringify(hooksEnvMode)}`)
   block = block.replace('includeDshSkills: true', trustConfig.join('\n'))
   if (compactionConfig !== undefined) {
     const needle = "name: '@deepseek-ai/dsh-compaction-basic'"
@@ -313,7 +314,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -356,7 +357,7 @@ ${additionalWritableRoots.map((root) => `      - ${JSON.stringify(root)}`).join(
         args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]
         failOnStartupError: true`).join('\n    ')}
 `
-  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills)}
+  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, hooksEnvMode)}
 ${sandboxPolicyConfig}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
@@ -793,6 +794,130 @@ function verifyHooksMcpToolCaptures({ official, dsh, fail, label, officialBodies
   }
   if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
     fail(`${label}: MCP hook input mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function assertEventOrder(actual, expected, label) {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    fail(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+  }
+}
+
+function verifyHooksTranscriptCaptures({ official, dsh, fail, label }) {
+  const projectedSides = {}
+  const expectedEvents = [
+    'SessionStart', 'UserPromptSubmit',
+    'PreModelRequest', 'PostModelRequest', 'PreToolUse', 'PostToolUse',
+    'PreModelRequest', 'PostModelRequest', 'PreToolUse', 'PostToolUse',
+    'PreModelRequest', 'PostModelRequest', 'Stop', 'SessionEnd',
+  ]
+  const expectedCounts = new Map()
+  for (const event of expectedEvents) expectedCounts.set(event, (expectedCounts.get(event) ?? 0) + 1)
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    const sideLabel = `${label} ${side}`
+    const entries = parseCaptureJsonl(captures, 'transcript-log.jsonl', sideLabel)
+    if (entries.length !== expectedEvents.length) {
+      fail(`${sideLabel}: expected ${expectedEvents.length} transcript hook snapshots, got ${entries.length}: ${JSON.stringify(entries.map((entry) => entry.event))}`)
+    }
+    const actualCounts = new Map()
+    for (const entry of entries) actualCounts.set(entry.event, (actualCounts.get(entry.event) ?? 0) + 1)
+    for (const [event, count] of expectedCounts) {
+      if (actualCounts.get(event) !== count) {
+        fail(`${sideLabel}: expected ${count} ${event} transcript hook snapshots, got ${actualCounts.get(event) ?? 0}: ${JSON.stringify(entries.map((entry) => entry.event))}`)
+      }
+    }
+    if (entries[0]?.event !== 'SessionStart' || entries[entries.length - 1]?.event !== 'SessionEnd') {
+      fail(`${sideLabel}: transcript hook sequence must start at SessionStart and end at SessionEnd: ${JSON.stringify(entries.map((entry) => entry.event))}`)
+    }
+    const indicesFor = (event) => entries.map((entry, index) => entry.event === event ? index : -1).filter((index) => index >= 0)
+    for (const [before, after] of [['PreModelRequest', 'PostModelRequest'], ['PreToolUse', 'PostToolUse']]) {
+      const beforeIndices = indicesFor(before)
+      const afterIndices = indicesFor(after)
+      if (beforeIndices.length !== afterIndices.length || beforeIndices.some((index, pair) => index >= afterIndices[pair])) {
+        fail(`${sideLabel}: ${before}/${after} pairing order invalid: ${JSON.stringify(entries.map((entry) => entry.event))}`)
+      }
+    }
+    const lastPostModel = Math.max(...indicesFor('PostModelRequest'))
+    const stopIndex = indicesFor('Stop')[0]
+    if (stopIndex < lastPostModel || indicesFor('SessionEnd')[0] < stopIndex) {
+      fail(`${sideLabel}: Stop/SessionEnd ordering invalid: ${JSON.stringify(entries.map((entry) => entry.event))}`)
+    }
+    const byEvent = new Map()
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]
+      if (entry.transcript_exists !== true) fail(`${sideLabel}: ${entry.event} snapshot could not read transcript_path`)
+      if (entry.transcript_path_kind !== 'rollout') {
+        fail(`${sideLabel}: ${entry.event} transcript_path is not rollout-shaped: ${JSON.stringify(entry.transcript_path_kind)}`)
+      }
+      if (side === 'dsh' && entry.transcript_private_mode !== true) {
+        fail(`${sideLabel}: ${entry.event} shadow transcript is not mode 0600`)
+      }
+      const hookTurn = entry.hook_turn_id
+      if (hookTurn !== null && !UUID_RE.test(String(hookTurn))) {
+        fail(`${sideLabel}: ${entry.event} hook turn_id is not a UUID: ${JSON.stringify(hookTurn)}`)
+      }
+      if (entry.turn_matches_transcript === false) {
+        fail(`${sideLabel}: ${entry.event} hook turn_id ${JSON.stringify(hookTurn)} does not match transcript turn_context ${JSON.stringify(entry.last_turn_context_turn_id)}`)
+      }
+      if (entry.has_task_complete !== (entry.event === 'SessionEnd')) {
+        fail(`${sideLabel}: ${entry.event} task_complete timing mismatch: ${entry.has_task_complete}`)
+      }
+      if ((entry.response_item_types ?? []).includes('function_call') && entry.response_item_types.filter((type) => type === 'function_call').length > 1) {
+        fail(`${sideLabel}: ${entry.event} transcript has duplicate function_call items: ${JSON.stringify(entry.response_item_types)}`)
+      }
+      const projected = {
+        event: entry.event,
+        turn_id_kind: hookTurn === null ? 'absent' : 'uuid',
+        turn_matches_transcript: entry.turn_matches_transcript,
+        has_task_complete: entry.has_task_complete,
+        response_items: entry.response_items,
+      }
+      if (!byEvent.has(entry.event)) byEvent.set(entry.event, [])
+      byEvent.get(entry.event).push(projected)
+    }
+    projectedSides[side] = Object.fromEntries([...byEvent.entries()].sort(([left], [right]) => left.localeCompare(right)))
+  }
+  if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
+    fail(`${label}: transcript shadow semantics mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
+  }
+}
+
+function verifyHooksEnvExactCaptures({ official, dsh, fail, label }) {
+  const projectedSides = {}
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    const entries = parseCaptureJsonl(captures, 'env-exact-log.jsonl', `${label} ${side}`)
+    if (entries.length !== 1) fail(`${label} ${side}: expected 1 env hook, got ${entries.length}`)
+    const env = entries[0].env ?? {}
+    const normalizePath = (value) => String(value ?? '').split(':').filter((part) => part.length > 0 && !part.includes('codex-arg0') && !part.endsWith('/codex-path')).join(':')
+    const projected = { ...env }
+    projected.PATH = normalizePath(env.PATH)
+    // DSH_HOME intentionally points at each side's isolated profile home.
+    projected.DSH_HOME = env.DSH_HOME === null || env.DSH_HOME === undefined ? null : 'present'
+    projectedSides[side] = projected
+  }
+  if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
+    fail(`${label}: official-mode hook env mismatch\n- official: ${JSON.stringify(projectedSides.official)}\n- dsh: ${JSON.stringify(projectedSides.dsh)}`)
+  }
+  if (projectedSides.official.MOCK_API_KEY !== 'mock-key' || projectedSides.dsh.MOCK_API_KEY !== 'mock-key') {
+    fail(`${label}: official-mode hook env did not replay MOCK_API_KEY`)
+  }
+  if (projectedSides.official.DSH_HOME !== 'present' || projectedSides.dsh.DSH_HOME !== 'present') {
+    fail(`${label}: official-mode hook env did not replay DSH_HOME`)
+  }
+}
+
+function verifyHooksTrustConfigCaptures({ officialBodies, dshBodies, label, fail }) {
+  for (const [side, bodies] of [['official', officialBodies], ['dsh', dshBodies]]) {
+    if (!Array.isArray(bodies) || bodies.length === 0) fail(`${label} ${side}: no captured requests`)
+    const serialized = JSON.stringify(bodies)
+    if (!serialized.includes('TRUST-CONFIG-CTX')) {
+      fail(`${label} ${side}: config.toml [hooks.state] trusted hash did not enable the hook`)
+    }
+    if (serialized.includes('UNTRUSTED-CONFIG-CTX')) {
+      fail(`${label} ${side}: untrusted sibling hook unexpectedly ran`)
+    }
   }
 }
 
@@ -2699,6 +2824,22 @@ function hooksCommand(scriptPath, logPath) {
   return `"{{NODE}}" "{{CODEX_HOME}}/${scriptPath}" "{{WORKSPACE}}/${logPath}"`
 }
 
+function officialCommandHookHash(eventLabel, command, { matcher, timeout = 600, async = false } = {}) {
+  const sortDeep = (value) => {
+    if (Array.isArray(value)) return value.map(sortDeep)
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortDeep(value[key])]))
+    }
+    return value
+  }
+  const identity = {
+    event_name: eventLabel,
+    hooks: [{ type: 'command', command, timeout, async }],
+    ...(matcher === undefined ? {} : { matcher }),
+  }
+  return `sha256:${createHash('sha256').update(JSON.stringify(sortDeep(identity))).digest('hex')}`
+}
+
 function hooksContextScenario() {
   const script = `import { appendFileSync, readFileSync } from 'node:fs'
 const [logPath] = process.argv.slice(2)
@@ -3286,6 +3427,193 @@ function hooksMcpToolScenario() {
         okResponse('MCP-DONE'),
       ],
     },
+  }
+}
+
+function hooksTranscriptScenario() {
+  const script = `import { appendFileSync, readFileSync, statSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+const normalizeOutput = (output) => String(output ?? '')
+  .replace(/Chunk ID: [0-9a-f]+/g, 'Chunk ID: <id>')
+  .replace(/Wall time: [0-9.]+ seconds/g, 'Wall time: <time>')
+  .replace(/Original token count: [0-9]+/g, 'Original token count: <n>')
+const summary = {
+  event: payload.hook_event_name,
+  hook_turn_id: payload.turn_id ?? null,
+  transcript_exists: false,
+  transcript_path_kind: null,
+  transcript_private_mode: null,
+  response_items: [],
+  response_item_types: [],
+  last_turn_context_turn_id: null,
+  turn_matches_transcript: null,
+  has_task_complete: false,
+}
+const transcript = payload.transcript_path
+if (typeof transcript === 'string' && transcript.length > 0) {
+  let text
+  try { text = readFileSync(transcript, 'utf8'); summary.transcript_exists = true } catch {}
+  if (text !== undefined) {
+    summary.transcript_path_kind = /\\/sessions\\/[0-9]{4}\\/[0-9]{2}\\/[0-9]{2}\\/rollout-.*\\.jsonl$/.test(transcript) ? 'rollout' : 'other'
+    try { summary.transcript_private_mode = (statSync(transcript).mode & 0o777) === 0o600 } catch {}
+    const lines = text.split('\\n').filter((line) => line.length > 0).map((line) => JSON.parse(line))
+    for (const line of lines) {
+      if (line.type === 'turn_context') summary.last_turn_context_turn_id = line.payload?.turn_id ?? null
+      if (line.type === 'event_msg' && line.payload?.type === 'task_complete') summary.has_task_complete = true
+      if (line.type !== 'response_item') continue
+      const item = line.payload ?? {}
+      summary.response_item_types.push(item.type)
+      if (item.type === 'message') {
+        const textContent = (item.content ?? [])
+          .filter((part) => part?.type === 'input_text' || part?.type === 'output_text')
+          .map((part) => part.text)
+          .join('\\n')
+        if (item.role !== 'user' && item.role !== 'assistant') continue
+        if (textContent.startsWith('<environment_context>') || textContent.startsWith('<skills_instructions>') || textContent.startsWith('<permissions')) continue
+        summary.response_items.push({ type: 'message', role: item.role, text: textContent })
+      } else if (item.type === 'reasoning') {
+        summary.response_items.push({ type: 'reasoning', summary: (item.summary ?? []).map((part) => part?.text ?? '') })
+      } else if (item.type === 'function_call') {
+        summary.response_items.push({ type: 'function_call', name: item.name, arguments: item.arguments, call_id: item.call_id })
+      } else if (item.type === 'custom_tool_call') {
+        summary.response_items.push({ type: 'custom_tool_call', name: item.name, input: item.input, call_id: item.call_id })
+      } else if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
+        summary.response_items.push({ type: item.type, call_id: item.call_id, output: normalizeOutput(item.output) })
+      }
+    }
+    if (summary.hook_turn_id !== null && summary.last_turn_context_turn_id !== null) {
+      summary.turn_matches_transcript = summary.hook_turn_id === summary.last_turn_context_turn_id
+    }
+  }
+}
+appendFileSync(logPath, JSON.stringify(summary) + String.fromCharCode(10))
+process.stdout.write('{}')
+`
+  const command = hooksCommand('hooks/transcript-hook.mjs', 'transcript-log.jsonl')
+  const hooks = {
+    hooks: Object.fromEntries(
+      ['SessionStart', 'UserPromptSubmit', 'PreModelRequest', 'PostModelRequest', 'PreToolUse', 'PostToolUse', 'Stop', 'SessionEnd']
+        .map((event) => [event, [{ hooks: [{ type: 'command', command }] }]]),
+    ),
+  }
+  const patch = '*** Begin Patch\n*** Add File: trans.txt\n+TRANS-PATCH\n*** End Patch'
+  return {
+    name: 'hooks-transcript',
+    verifyCaptures: verifyHooksTranscriptCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    captureFiles: ['transcript-log.jsonl'],
+    prompt: "Use exec_command to run printf 'TRANS-OK', then apply_patch to create trans.txt with TRANS-PATCH, then reply with exactly TRANS-DONE.",
+    codexHomeFiles: {
+      'hooks/transcript-hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        {
+          output: [
+            { id: 'rs_trans', type: 'reasoning', summary: [{ type: 'summary_text', text: 'THINK-TRANS' }], encrypted_content: 'ENC' },
+            {
+              id: 'fc_trans_exec',
+              type: 'function_call',
+              status: 'completed',
+              call_id: 'call_trans_exec',
+              name: 'exec_command',
+              arguments: JSON.stringify({ cmd: "printf 'TRANS-OK'", tty: false, yield_time_ms: 10000 }),
+            },
+          ],
+        },
+        {
+          output: [{
+            id: 'ctc_trans_patch',
+            type: 'custom_tool_call',
+            status: 'completed',
+            call_id: 'call_trans_patch',
+            name: 'apply_patch',
+            input: patch,
+          }],
+        },
+        okResponse('TRANS-DONE'),
+      ],
+    },
+  }
+}
+
+function hooksEnvExactScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+const keys = [
+  'HOME', 'CODEX_HOME', 'DSH_HOME', 'TMPDIR',
+  'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
+  'TZ', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'NO_COLOR', 'COLORTERM',
+  'MOCK_API_KEY', 'GIT_ALLOW_PROTOCOL', 'GIT_TERMINAL_PROMPT', 'NO_PROXY', 'no_proxy', 'PATH', 'PWD',
+  'CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID', 'CODEX_VERSION',
+  'CODEX_PERMISSION_PROFILE', 'CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS',
+  'CODEX_SANDBOX_NETWORK_DISABLED', 'CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN',
+]
+const env = {}
+for (const key of keys) env[key] = process.env[key] ?? null
+appendFileSync(logPath, JSON.stringify({ event: payload.hook_event_name, env }) + String.fromCharCode(10))
+process.stdout.write('{}')
+`
+  const command = hooksCommand('hooks/env-exact-hook.mjs', 'env-exact-log.jsonl')
+  const hooks = {
+    hooks: {
+      SessionStart: [{ hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: 'hooks-env-exact',
+    verifyCaptures: verifyHooksEnvExactCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    hooksEnvMode: 'official',
+    captureFiles: ['env-exact-log.jsonl'],
+    prompt: 'Reply with exactly ENV-EXACT-DONE.',
+    codexHomeFiles: {
+      'hooks/env-exact-hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: { maxRequests: 4, responses: [okResponse('ENV-EXACT-DONE')] },
+  }
+}
+
+function hooksTrustConfigScenario() {
+  const trustedCommand = `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"TRUST-CONFIG-CTX"}}'`
+  const untrustedCommand = `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"UNTRUSTED-CONFIG-CTX"}}'`
+  const trustedHash = officialCommandHookHash('session_start', trustedCommand)
+  const hooks = {
+    hooks: {
+      SessionStart: [
+        { hooks: [{ type: 'command', command: trustedCommand }] },
+        { hooks: [{ type: 'command', command: untrustedCommand }] },
+      ],
+    },
+  }
+  return {
+    name: 'hooks-trust-config',
+    verifyCaptures: verifyHooksTrustConfigCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    bypassHookTrust: false,
+    prompt: 'Reply with exactly TRUST-DONE.',
+    codexHomeFiles: {
+      'hooks.json': JSON.stringify(hooks, null, 2),
+      'config.toml': [
+        `[hooks.state.${JSON.stringify('{{CODEX_HOME}}/hooks.json:session_start:0:0')}]`,
+        `trusted_hash = ${JSON.stringify(trustedHash)}`,
+        '',
+      ].join('\n'),
+    },
+    fixture: { maxRequests: 4, responses: [okResponse('TRUST-DONE')] },
   }
 }
 
@@ -4057,6 +4385,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     normalizeColdResume,
     bypassHookTrust = false,
     hookStates,
+    hooksEnvMode,
     captureFiles,
     usePrompt,
     additionalWritableRoots,
@@ -4231,6 +4560,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       reviewModel,
       bypassHookTrust,
       hookStates,
+      hooksEnvMode,
       additionalWritableRoots: resolvedAdditionalWritableRoots,
       mcpServers: resolvedMcpServers,
       hostSkillsRead,
@@ -4618,6 +4948,9 @@ function hooksScenarios() {
     hooksPermissionScenario('allow'),
     hooksPermissionScenario('deny'),
     hooksMcpToolScenario(),
+    hooksTranscriptScenario(),
+    hooksEnvExactScenario(),
+    hooksTrustConfigScenario(),
   ]
 }
 const scenarios = args.scenario === 'tools'
@@ -4795,6 +5128,12 @@ const scenarios = args.scenario === 'tools'
     ? [hooksPermissionScenario('deny')]
   : args.scenario === 'hooks-mcp-tool'
     ? [hooksMcpToolScenario()]
+  : args.scenario === 'hooks-transcript'
+    ? [hooksTranscriptScenario()]
+  : args.scenario === 'hooks-env-exact'
+    ? [hooksEnvExactScenario()]
+  : args.scenario === 'hooks-trust-config'
+    ? [hooksTrustConfigScenario()]
   : args.scenario === 'classic-tools'
     ? [classicToolScenario()]
     : args.scenario === 'rlite-tools'

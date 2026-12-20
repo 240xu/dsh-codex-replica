@@ -15,9 +15,16 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
-import { scrubbedChildEnv } from './env.js'
+import { hookChildEnv } from './env.js'
 import { takeCompletedExecOrigin } from './exec-sessions.js'
 import { resolvePolicy } from './policy.js'
+import {
+  clearHookTurnOverrides,
+  disposeShadowTranscripts,
+  ensureShadowTranscript,
+  forgetShadowTranscript,
+  hookTurnIdForSession,
+} from './hook-rollout.js'
 
 const DEFAULT_TIMEOUT_MS = 600_000
 const MAX_CAPTURE_BYTES = 1_000_000
@@ -178,7 +185,83 @@ const EVENT_KEY_LABELS = {
   Interrupt: 'interrupt',
 }
 
+const CONTEXT_LIMIT_EVENTS = new Set([
+  'PreToolUse', 'PostToolUse', 'SessionStart', 'UserPromptSubmit', 'SubagentStart',
+])
+const MAX_MCP_HOOK_CONTEXT_TOKENS = 10_000
+
+let runtimeHookEnv = null
+
+function sortDeep(value) {
+  if (Array.isArray(value)) return value.map(sortDeep)
+  if (value !== null && typeof value === 'object') {
+    const out = {}
+    for (const key of Object.keys(value).sort()) out[key] = sortDeep(value[key])
+    return out
+  }
+  return value
+}
+
+function normalizedHookTimeoutSec(event, timeoutSec) {
+  const raw = timeoutSec === undefined || timeoutSec === null || !Number.isFinite(Number(timeoutSec))
+    ? undefined
+    : Math.trunc(Number(timeoutSec))
+  if (event === 'SessionEnd' || event === 'Interrupt') {
+    return Math.max(1, Math.min(3, raw ?? 1))
+  }
+  return Math.max(1, raw ?? 600)
+}
+
+function normalizedAdditionalContextLimit(event, hook) {
+  if (hook.additionalContextLimit === undefined || hook.additionalContextLimit === null) return undefined
+  if (!CONTEXT_LIMIT_EVENTS.has(event)) return undefined
+  const raw = Math.trunc(Number(hook.additionalContextLimit))
+  if (!Number.isFinite(raw)) return undefined
+  let limit = raw
+  if (hook.type === 'mcp_tool' && (limit < 1 || limit > MAX_MCP_HOOK_CONTEXT_TOKENS)) {
+    limit = MAX_MCP_HOOK_CONTEXT_TOKENS
+  }
+  if (limit === DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT) return undefined
+  return limit
+}
+
+function officialHookIdentity(event, matcher, hook) {
+  const timeout = normalizedHookTimeoutSec(event, hook.timeoutSec)
+  const limit = normalizedAdditionalContextLimit(event, hook)
+  let handler
+  if (hook.type === 'mcp_tool') {
+    handler = {
+      type: 'mcp_tool',
+      server: hook.server,
+      tool: hook.tool,
+      input: hook.input ?? {},
+      timeout,
+    }
+  } else {
+    handler = {
+      type: 'command',
+      command: hook.command,
+      timeout,
+      async: hook.async === true,
+    }
+  }
+  if (hook.statusMessage !== undefined) handler.statusMessage = hook.statusMessage
+  if (hook.onFailureSet === true) {
+    handler.onFailure = hook.onFailure === 'block' ? 'block' : 'continue'
+  }
+  if (hook.includeWorkspaceRoots === true) handler.includeWorkspaceRoots = true
+  if (limit !== undefined) handler.additionalContextLimit = limit
+  const identity = { event_name: EVENT_KEY_LABELS[event] }
+  if (matcher !== undefined && matcher !== null) identity.matcher = matcher
+  identity.hooks = [handler]
+  return identity
+}
+
 function hookContentHash(event, matcher, hook) {
+  return `sha256:${createHash('sha256').update(JSON.stringify(sortDeep(officialHookIdentity(event, matcher, hook)))).digest('hex')}`
+}
+
+function legacyHookContentHash(event, matcher, hook) {
   if (hook.type === 'mcp_tool') {
     const identity = {
       event,
@@ -232,6 +315,7 @@ export function parseHooksConfig(raw) {
         if (hook === null || typeof hook !== 'object' || Array.isArray(hook)) return {}
         if (hook.type === 'prompt' || hook.type === 'agent') continue
         if (hook.type === 'mcp_tool') {
+          if (event === 'SessionEnd') continue
           const allowedMcp = new Set([
             'type', 'server', 'tool', 'input', 'timeout', 'timeoutSec', 'onFailure',
             'includeWorkspaceRoots', 'additionalContextLimit', 'statusMessage',
@@ -258,6 +342,7 @@ export function parseHooksConfig(raw) {
             timeoutSec: timeout,
             async: false,
             onFailure: hook.onFailure === 'block' ? 'block' : 'continue',
+            onFailureSet: hook.onFailure !== undefined,
             includeWorkspaceRoots: hook.includeWorkspaceRoots === true,
             additionalContextLimit: typeof hook.additionalContextLimit === 'number'
               ? hook.additionalContextLimit
@@ -287,6 +372,7 @@ export function parseHooksConfig(raw) {
           timeoutSec: timeout,
           async: hook.async === true,
           onFailure: hook.onFailure === 'block' ? 'block' : 'continue',
+          onFailureSet: hook.onFailure !== undefined,
           includeWorkspaceRoots: hook.includeWorkspaceRoots === true,
           additionalContextLimit: typeof hook.additionalContextLimit === 'number'
             ? hook.additionalContextLimit
@@ -306,6 +392,228 @@ export function parseHooksConfig(raw) {
   return config
 }
 
+function stripTomlComment(line) {
+  let quote = null
+  let escaped = false
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]
+    if (quote !== null) {
+      if (escaped) escaped = false
+      else if (char === '\\' && quote === '"') escaped = true
+      else if (char === quote) quote = null
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      continue
+    }
+    if (char === '#') return line.slice(0, index)
+  }
+  return line
+}
+
+function parseTomlKeyText(raw) {
+  const text = String(raw ?? '').trim()
+  if (text.startsWith('"') && text.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(text)
+      return typeof parsed === 'string' ? parsed : text.slice(1, -1)
+    } catch {
+      return text.slice(1, -1)
+    }
+  }
+  if (text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1)
+  return text
+}
+
+function parseTomlScalar(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === 'true') return { ok: true, value: true }
+  if (text === 'false') return { ok: true, value: false }
+  if (text.startsWith('"') && text.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(text)
+      return typeof parsed === 'string' ? { ok: true, value: parsed } : { ok: false }
+    } catch {
+      return { ok: false }
+    }
+  }
+  if (text.startsWith("'") && text.endsWith("'")) return { ok: true, value: text.slice(1, -1) }
+  return { ok: false }
+}
+
+function parseInlineHookState(body) {
+  const state = {}
+  const parts = []
+  let current = ''
+  let quote = null
+  let escaped = false
+  for (const char of String(body ?? '')) {
+    if (quote !== null) {
+      current += char
+      if (escaped) escaped = false
+      else if (char === '\\' && quote === '"') escaped = true
+      else if (char === quote) quote = null
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      current += char
+      continue
+    }
+    if (char === ',') {
+      parts.push(current)
+      current = ''
+      continue
+    }
+    current += char
+  }
+  if (quote !== null) return undefined
+  parts.push(current)
+  for (const part of parts) {
+    if (part.trim().length === 0) continue
+    const parsed = parseTomlAssignment(part, state)
+    if (!parsed) return undefined
+  }
+  return state
+}
+
+function parseTomlAssignment(rawLine, state) {
+  const line = String(rawLine ?? '').trim()
+  if (line.length === 0) return true
+  const eq = line.indexOf('=')
+  if (eq === -1) return false
+  const key = line.slice(0, eq).trim()
+  const rawValue = line.slice(eq + 1).trim()
+  if (key === 'enabled' || key === 'trusted_hash' || key === 'trusted_content_hash') {
+    const scalar = parseTomlScalar(rawValue)
+    if (!scalar.ok) return false
+    if (key === 'enabled') {
+      if (typeof scalar.value !== 'boolean') return false
+      state.enabled = scalar.value
+    } else if (key === 'trusted_hash') {
+      if (typeof scalar.value !== 'string') return false
+      state.trustedHash = scalar.value
+    }
+    return true
+  }
+  return false
+}
+
+/**
+ * Minimal TOML reader for the user config's `[hooks.state."<key>"]` tables
+ * (and `[hooks.state]` inline tables). Malformed leftover state entries are
+ * ignored like official Codex's hook_states_from_stack.
+ */
+export function parseOfficialHookStatesToml(text) {
+  const states = {}
+  let section = null
+  let currentKey = null
+  let current = null
+  let currentValid = true
+  const flush = () => {
+    if (currentKey !== null && currentValid && current !== null) {
+      states[currentKey] = { ...current, ...(states[currentKey] ?? {}) }
+    }
+    currentKey = null
+    current = null
+    currentValid = true
+  }
+  for (const rawLine of String(text ?? '').split('\n')) {
+    const line = stripTomlComment(rawLine).trim()
+    if (line.length === 0) continue
+    const header = /^\[(.+)\]$/.exec(line)
+    if (header !== null) {
+      flush()
+      const path = header[1].trim()
+      const stateMatch = /^hooks\.state\.(.+)$/.exec(path)
+      if (stateMatch !== null) {
+        section = 'state'
+        currentKey = parseTomlKeyText(stateMatch[1])
+        current = {}
+        currentValid = true
+      } else if (path === 'hooks.state') {
+        section = 'state'
+        currentKey = null
+        current = null
+      } else if (path === 'hooks') {
+        section = 'hooks'
+        currentKey = null
+        current = null
+      } else {
+        section = null
+        currentKey = null
+        current = null
+      }
+      continue
+    }
+    if (currentKey !== null && current !== null) {
+      if (!parseTomlAssignment(line, current)) currentValid = false
+      continue
+    }
+    if (section === 'state') {
+      const inline = /^("(?:[^"\\]|\\.)*"|'[^']*'|[^=]+?)\s*=\s*\{(.*)\}$/.exec(line)
+      if (inline === null) continue
+      const key = parseTomlKeyText(inline[1])
+      const parsed = parseInlineHookState(inline[2])
+      if (typeof key === 'string' && key.length > 0 && parsed !== undefined) {
+        states[key] = { ...parsed, ...(states[key] ?? {}) }
+      }
+      continue
+    }
+    if (section === 'hooks') {
+      const dotted = /^state\.("(?:[^"\\]|\\.)*"|'[^']*'|[^=]+?)\s*=\s*\{(.*)\}$/.exec(line)
+      if (dotted === null) continue
+      const key = parseTomlKeyText(dotted[1])
+      const parsed = parseInlineHookState(dotted[2])
+      if (typeof key === 'string' && key.length > 0 && parsed !== undefined) {
+        states[key] = { ...parsed, ...(states[key] ?? {}) }
+      }
+    }
+  }
+  flush()
+  return states
+}
+
+function officialConfigTomlPath() {
+  const home = process.env.CODEX_HOME || join(homedir(), '.codex')
+  return join(home, 'config.toml')
+}
+
+function readOfficialHookStates() {
+  try {
+    const path = officialConfigTomlPath()
+    if (!existsSync(path)) return {}
+    return parseOfficialHookStatesToml(readFileSync(path, 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+function normalizeHookState(state) {
+  if (typeof state === 'string') return { trustedHash: state }
+  if (state === null || typeof state !== 'object' || Array.isArray(state)) return {}
+  const normalized = {}
+  if (typeof state.enabled === 'boolean') normalized.enabled = state.enabled
+  const trustedHash = state.trustedHash ?? state.trusted_hash
+  if (typeof trustedHash === 'string') normalized.trustedHash = trustedHash
+  return normalized
+}
+
+function resolveHookState(configStates, optionStates, hook) {
+  const state = {}
+  for (const source of [configStates, optionStates]) {
+    if (source === null || typeof source !== 'object') continue
+    for (const key of [hook.officialKey, hook.key]) {
+      if (source[key] === undefined) continue
+      const normalized = normalizeHookState(source[key])
+      if (normalized.enabled !== undefined) state.enabled = normalized.enabled
+      if (normalized.trustedHash !== undefined) state.trustedHash = normalized.trustedHash
+    }
+  }
+  return state
+}
+
 export function loadHooksConfig(cwd, options = {}) {
   const merged = {}
   let displayOrder = 0
@@ -314,6 +622,7 @@ export function loadHooksConfig(cwd, options = {}) {
   const hookStates = options.hookStates !== null && typeof options.hookStates === 'object'
     ? options.hookStates
     : {}
+  const officialStates = readOfficialHookStates()
   for (const file of discoverHookFiles(cwd, options)) {
     try {
       const parsed = parseHooksConfig(JSON.parse(readFileSync(file, 'utf8')))
@@ -341,15 +650,16 @@ export function loadHooksConfig(cwd, options = {}) {
             hook.displayOrder = displayOrder
             hook.runId = `${EVENT_RUN_ID_LABELS[event]}:${displayOrder}:${file}`
             hook.key = `file:${file}:${EVENT_KEY_LABELS[event]}:${groupIndex}:${handlerIndex}`
+            hook.officialKey = `${file}:${EVENT_KEY_LABELS[event]}:${groupIndex}:${handlerIndex}`
             hook.hash = hookContentHash(event, group.matcher, hook)
+            hook.legacyHash = legacyHookContentHash(event, group.matcher, hook)
             displayOrder += 1
+            const state = resolveHookState(officialStates, hookStates, hook)
+            if (state.enabled === false) continue
             if (!bypassHookTrust) {
-              const state = hookStates[hook.key]
-              const trustedHash = typeof state === 'string'
-                ? state
-                : (state !== null && typeof state === 'object' ? state.trustedHash : undefined)
-              const enabled = !(state !== null && typeof state === 'object' && state.enabled === false)
-              if (!enabled || typeof trustedHash !== 'string' || trustedHash !== hook.hash) continue
+              const trustedHash = state.trustedHash
+              if (typeof trustedHash !== 'string'
+                || (trustedHash !== hook.hash && trustedHash !== hook.legacyHash)) continue
             }
             acceptedHooks.push(hook)
           }
@@ -732,9 +1042,11 @@ function effectiveHookTimeoutMs(hook, event) {
   return ms
 }
 
-function runHookProcess(hook, payload, cwd, signal, event) {
+function runHookProcess(hook, payload, cwd, signal, event, envOptions = {}) {
   return new Promise((resolve) => {
     const timeoutMs = effectiveHookTimeoutMs(hook, event)
+    const envSnapshot = envOptions.envSnapshot ?? runtimeHookEnv?.snapshot
+    const envMode = envOptions.envMode ?? runtimeHookEnv?.mode ?? 'scrubbed'
     const stdoutDecoder = new StringDecoder('utf8')
     const stderrDecoder = new StringDecoder('utf8')
     let stdout = ''
@@ -752,7 +1064,7 @@ function runHookProcess(hook, payload, cwd, signal, event) {
       child = spawn(hook.command, {
         shell: true,
         cwd,
-        env: scrubbedChildEnv(),
+        env: hookChildEnv({ snapshot: envSnapshot, mode: envMode }),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: true,
         windowsHide: true,
@@ -1090,7 +1402,10 @@ export async function runHookEvent(config, event, payload, options) {
       const asyncKey = String(options?.threadId ?? payload?.session_id ?? options?.session?.id ?? 'global')
       scheduleAsyncHook(async () => {
         const startedAt = Date.now()
-        const result = await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event)
+        const result = await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event, {
+          envSnapshot: options?.envSnapshot,
+          envMode: options?.envMode,
+        })
         const parsed = event === 'PreModelRequest' || event === 'PostModelRequest'
           ? parseModelRequestHookOutput(result)
           : await parseHookOutput(
@@ -1116,7 +1431,10 @@ export async function runHookEvent(config, event, payload, options) {
     const startedAt = Date.now()
     const result = hook.type === 'mcp_tool'
       ? await runMcpHookProcess(hook, payloadForHook, options, event)
-      : await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event)
+      : await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event, {
+        envSnapshot: options?.envSnapshot,
+        envMode: options?.envMode,
+      })
     const parsed = event === 'PreModelRequest' || event === 'PostModelRequest'
       ? parseModelRequestHookOutput(result)
       : await parseHookOutput(
@@ -1467,9 +1785,34 @@ function hookPermissionMode(ctx, agent, cwd) {
   }
 }
 
-export async function resolveTranscriptPath(ctx, sessionId) {
+export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
   if (sessionId === undefined || sessionId === null || String(sessionId).length === 0) return null
   const id = String(sessionId)
+  let session = options.session
+  if (session === undefined) {
+    try {
+      session = ctx?.get?.('sessions')?.get?.(id)
+    } catch {
+      session = undefined
+    }
+  }
+  if (session !== undefined && session !== null) {
+    try {
+      return ensureShadowTranscript(session, { ...options, sessionId: id })
+    } catch {
+      // Fall through to the persistence path if shadow materialization fails.
+    }
+  }
+  if (typeof options.cwd === 'string' && options.cwd.length > 0) {
+    try {
+      return ensureShadowTranscript(
+        { id, header: { id, cwd: options.cwd }, snapshotEvents: () => [] },
+        { ...options, sessionId: id },
+      )
+    } catch {
+      // Fall through to the persistence path.
+    }
+  }
   try {
     const persistence = ctx?.get?.('sessionPersistence')
     if (persistence !== undefined && typeof persistence.stat === 'function') {
@@ -1499,7 +1842,7 @@ function hookBase(agent, event, model, cwd, turnId, options = {}) {
   const header = agent?.session?.header
   return {
     session_id: String(agent?.session?.id ?? agent?.id ?? ''),
-    ...(turnId !== undefined ? { turn_id: String(turnId) } : {}),
+    ...(turnId !== undefined ? { turn_id: resolveHookTurnId(agent, turnId) } : {}),
     transcript_path: options.transcriptPath ?? null,
     cwd,
     hook_event_name: event,
@@ -1514,6 +1857,17 @@ function hookBase(agent, event, model, cwd, turnId, options = {}) {
         }
       : {}),
   }
+}
+
+function resolveHookTurnId(agent, turnId) {
+  if (turnId === undefined || turnId === null) return undefined
+  const sessionId = String(agent?.session?.id ?? agent?.id ?? '')
+  if (sessionId.length === 0) return String(turnId)
+  const numeric = Number(turnId)
+  if (String(turnId).trim().length > 0 && Number.isFinite(numeric) && numeric >= 1) {
+    return hookTurnIdForSession(sessionId, Math.trunc(numeric))
+  }
+  return hookTurnIdForSession(sessionId, currentTurnNumber(agent) ?? 1)
 }
 
 function resultText(result) {
@@ -1601,7 +1955,11 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
   const payload = {
     ...hookBase(parentAgent, 'SubagentStart', currentModelFor(parentAgent, model), cwd, currentTurnNumber(parentAgent), {
       permissionMode: hookPermissionMode(ctx, parentAgent, cwd),
-      transcriptPath: await resolveTranscriptPath(ctx, childId),
+      transcriptPath: await resolveTranscriptPath(ctx, childId, {
+        hookOutputDir: options.hookOutputDir,
+        cwd,
+        model: currentModelFor(parentAgent, model),
+      }),
     }),
     session_id: rootId,
     agent_id: String(childId),
@@ -1645,7 +2003,12 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
   const payload = {
     ...hookBase(agent, event, model, cwd, currentTurnNumber(agent), {
       includePermissionMode: false,
-      transcriptPath: await resolveTranscriptPath(options.ctx, agent?.session?.id ?? agent?.id),
+      transcriptPath: await resolveTranscriptPath(options.ctx, agent?.session?.id ?? agent?.id, {
+        hookOutputDir: options.hookOutputDir,
+        cwd,
+        model,
+        session: agent?.session,
+      }),
     }),
     trigger,
   }
@@ -1686,6 +2049,48 @@ function buildModelRequestHookPayload(input) {
 }
 
 /**
+ * Validate PostModelRequest MCP `structuredContent.extra_codex_rollout_budget_units`
+ * using Codex's rules. DSH has no rollout-budget host accounting, so this
+ * preserves the hook-side charge/validation contract without spending units.
+ */
+export function modelRequestHookCharge(outcome, input = {}) {
+  const billable = input.event === 'PostModelRequest'
+    && (input.status === 'completed'
+      || (input.status === 'failed' && input.tokenUsage !== null && input.tokenUsage !== undefined))
+  let units = 0
+  let overflow = false
+  let invalidPrice = null
+  if (billable) {
+    for (const entry of outcome?.results ?? []) {
+      if (entry?.parsed?.invalidReason !== undefined) continue
+      const result = entry?.result
+      if (result?.exitCode !== 0) continue
+      const structured = result?.structuredContent
+      if (structured === undefined || structured === null) continue
+      if (typeof structured !== 'object' || Array.isArray(structured)) {
+        invalidPrice = 'post-hook structuredContent must be an object or null'
+        continue
+      }
+      const value = structured.extra_codex_rollout_budget_units
+      if (value === undefined) continue
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        invalidPrice = typeof value === 'number'
+          ? 'hook extra_codex_rollout_budget_units must be finite and nonnegative'
+          : 'invalid post-hook structuredContent.extra_codex_rollout_budget_units'
+        continue
+      }
+      units += value
+      if (!Number.isFinite(units)) overflow = true
+    }
+  }
+  return {
+    billable,
+    charge: overflow ? 'overflow' : { units },
+    invalidPrice,
+  }
+}
+
+/**
  * Dispatch Codex's observer PreModelRequest/PostModelRequest hooks. These
  * hooks cannot modify or block the model request; stdout is diagnostic only.
  */
@@ -1709,7 +2114,7 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
   if ((config?.[event]?.length ?? 0) === 0) return undefined
   const payload = buildModelRequestHookPayload({ ...input, cwd })
   try {
-    return await runHookEvent(config, event, payload, {
+    const outcome = await runHookEvent(config, event, payload, {
       cwd,
       signal: options.signal,
       hookOutputDir: options.hookOutputDir,
@@ -1718,6 +2123,10 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
       ctx,
       agent: options.agent,
     })
+    if (event === 'PostModelRequest') {
+      outcome.hookCharge = modelRequestHookCharge(outcome, input)
+    }
+    return outcome
   } catch {
     return undefined
   }
@@ -1730,6 +2139,10 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
  */
 export function registerHooks(ctx, options = {}) {
   const model = options.model ?? 'gpt-5.5'
+  runtimeHookEnv = {
+    snapshot: { ...process.env },
+    mode: (options.hooksEnvMode ?? options.envMode) === 'official' ? 'official' : 'scrubbed',
+  }
   let cachedConfig
   let cachedCwd
   const stopHookActive = new Map()
@@ -1770,6 +2183,8 @@ export function registerHooks(ctx, options = {}) {
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
       hookRuntimeDisposed = true
+      runtimeHookEnv = null
+      disposeShadowTranscripts()
       asyncHookQueue.length = 0
       for (const child of activeHookProcesses) {
         try {
@@ -1786,14 +2201,23 @@ export function registerHooks(ctx, options = {}) {
   const configSignature = (cwd) => {
     try {
       const files = discoverHookFiles(cwd, { trustProject: options.trustProject === true })
-      return files.map((file) => {
+      const hookFiles = files.map((file) => {
         try {
           const stats = statSync(file)
           return `${file}:${stats.mtimeMs}:${stats.size}`
         } catch {
           return `${file}:missing`
         }
-      }).join('|')
+      })
+      const configToml = officialConfigTomlPath()
+      let configTomlSignature
+      try {
+        const stats = statSync(configToml)
+        configTomlSignature = `${configToml}:${stats.mtimeMs}:${stats.size}`
+      } catch {
+        configTomlSignature = `${configToml}:missing`
+      }
+      return [...hookFiles, configTomlSignature].join('|')
     } catch {
       return 'error'
     }
@@ -1844,7 +2268,13 @@ export function registerHooks(ctx, options = {}) {
     const payloadCwd = request.hookCwd
       ?? pending?.payloadCwd
       ?? hookToolCwd(rawName, args, cwd)
-    const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id)
+    const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id, {
+      hookOutputDir: options.hookOutputDir,
+      cwd,
+      model: currentModelFor(agent, model),
+      session: agent?.session,
+      permissionMode: hookPermissionMode(ctx, agent, cwd),
+    })
     const payload = {
       ...hookBase(agent, 'PermissionRequest', currentModelFor(agent, model), payloadCwd, currentTurnNumber(agent), {
         permissionMode: hookPermissionMode(ctx, agent, cwd),
@@ -1890,7 +2320,13 @@ export function registerHooks(ctx, options = {}) {
     if (isSubagentSessionHeader(agent?.session?.header)) return
     const cwd = await ensureCwd(agent, signal)
     const config = configFor(cwd)
-    const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id)
+    const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id, {
+      hookOutputDir: options.hookOutputDir,
+      cwd,
+      model: currentModelFor(agent, model),
+      session: agent?.session,
+      permissionMode: hookPermissionMode(ctx, agent, cwd),
+    })
     const payload = {
       ...hookBase(agent, 'SessionStart', currentModelFor(agent, model), cwd, undefined, {
         permissionMode: hookPermissionMode(ctx, agent, cwd),
@@ -1951,7 +2387,13 @@ export function registerHooks(ctx, options = {}) {
         : currentTurnNumber(agent)
       const payload = hookBase(agent, 'Interrupt', currentModelFor(agent, model), cwd, turnId, {
         permissionMode: hookPermissionMode(ctx, agent, cwd),
-        transcriptPath: await resolveTranscriptPath(ctx, session?.id),
+        transcriptPath: await resolveTranscriptPath(ctx, session?.id, {
+          hookOutputDir: options.hookOutputDir,
+          cwd,
+          model: currentModelFor(agent, model),
+          session,
+          permissionMode: hookPermissionMode(ctx, agent, cwd),
+        }),
       })
       await runHookEvent(config, 'Interrupt', payload, {
         cwd,
@@ -1978,7 +2420,12 @@ export function registerHooks(ctx, options = {}) {
     const payload = {
       ...hookBase(agent, eventName, currentModelFor(agent, model), cwd, turnId, {
         includePermissionMode: false,
-        transcriptPath: await resolveTranscriptPath(ctx, session?.id),
+        transcriptPath: await resolveTranscriptPath(ctx, session?.id, {
+          hookOutputDir: options.hookOutputDir,
+          cwd,
+          model: currentModelFor(agent, model),
+          session,
+        }),
       }),
       session_id: String(session?.id ?? ''),
       trigger,
@@ -2011,6 +2458,8 @@ export function registerHooks(ctx, options = {}) {
       } catch {
         // Best effort cleanup of this session's spill directory.
       }
+      forgetShadowTranscript(sessionId)
+      clearHookTurnOverrides(sessionId)
     }
     if (isSubagentSessionHeader(session?.header)) {
       cleanupSpill()
@@ -2020,7 +2469,12 @@ export function registerHooks(ctx, options = {}) {
     const config = configFor(cwd)
     const payload = {
       session_id: sessionId,
-      transcript_path: await resolveTranscriptPath(ctx, sessionId),
+      transcript_path: await resolveTranscriptPath(ctx, sessionId, {
+        hookOutputDir: options.hookOutputDir,
+        cwd,
+        model: currentModelFor(agent, model),
+        session,
+      }),
       cwd,
       hook_event_name: 'SessionEnd',
       reason: 'other',
@@ -2049,8 +2503,18 @@ export function registerHooks(ctx, options = {}) {
     const agent = agents?.get?.(info.id)
     const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
     const config = configFor(cwd)
-    const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId)
-    const agentTranscript = await resolveTranscriptPath(ctx, info.id)
+    const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId, {
+      hookOutputDir: options.hookOutputDir,
+      cwd,
+      model: currentModelFor(agent, model),
+      session: ctx.get?.('sessions')?.get?.(String(info.parentSessionId)),
+    })
+    const agentTranscript = await resolveTranscriptPath(ctx, info.id, {
+      hookOutputDir: options.hookOutputDir,
+      cwd,
+      model: currentModelFor(agent, model),
+      session: agent?.session,
+    })
     const payload = {
       ...hookBase(agent, 'SubagentStop', currentModelFor(agent, model), cwd, currentTurnNumber(agent), {
         permissionMode: hookPermissionMode(ctx, agent, cwd),
@@ -2111,7 +2575,13 @@ export function registerHooks(ctx, options = {}) {
       .map((part) => part.text)
       .join('\n')
     if (promptText.trim().length > 0) {
-      const transcriptPath = await resolveTranscriptPath(ctx, payload.agent?.session?.id ?? payload.agent?.id)
+      const transcriptPath = await resolveTranscriptPath(ctx, payload.agent?.session?.id ?? payload.agent?.id, {
+        hookOutputDir: options.hookOutputDir,
+        cwd,
+        model: currentModelFor(payload.agent, model, payload.modelSelection),
+        session: payload.agent?.session,
+        permissionMode: hookPermissionMode(ctx, payload.agent, cwd),
+      })
       const hookPayload = {
         ...hookBase(
           payload.agent,
@@ -2158,7 +2628,13 @@ export function registerHooks(ctx, options = {}) {
     const matcherInputs = [toolName, ...(HOOK_TOOL_ALIASES.get(exec.name) ?? [])]
     const sessionId = agentStateKey(exec.agent)
     const payloadCwd = hookToolCwd(exec.name, exec.arguments, cwd)
-    const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id)
+    const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
+      hookOutputDir: options.hookOutputDir,
+      cwd,
+      model: currentModelFor(exec.agent, model),
+      session: exec.agent?.session,
+      permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
+    })
     const hookPayload = {
       ...hookBase(exec.agent, 'PreToolUse', currentModelFor(exec.agent, model), payloadCwd, currentTurnNumber(exec.agent), {
         permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
@@ -2249,7 +2725,13 @@ export function registerHooks(ctx, options = {}) {
     const payloadCwd = effective.name === 'exec_command'
       ? hookToolCwd(effective.name, effective.arguments, cwd)
       : (typeof effective.cwd === 'string' && effective.cwd.length > 0 ? effective.cwd : cwd)
-    const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id)
+    const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
+      hookOutputDir: options.hookOutputDir,
+      cwd,
+      model: currentModelFor(exec.agent, model),
+      session: exec.agent?.session,
+      permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
+    })
     const hookPayload = {
       ...hookBase(exec.agent, 'PostToolUse', currentModelFor(exec.agent, model), payloadCwd, currentTurnNumber(exec.agent), {
         permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
@@ -2306,8 +2788,25 @@ export function registerHooks(ctx, options = {}) {
     const transcriptPath = await resolveTranscriptPath(
       ctx,
       isSubagent ? parentSessionId : agentSessionId,
+      {
+        hookOutputDir: options.hookOutputDir,
+        cwd,
+        model: currentModelFor(agent, model),
+        session: isSubagent
+          ? ctx.get?.('sessions')?.get?.(String(parentSessionId))
+          : agent?.session,
+        permissionMode: hookPermissionMode(ctx, agent, cwd),
+      },
     )
-    const agentTranscriptPath = isSubagent ? await resolveTranscriptPath(ctx, agentSessionId) : null
+    const agentTranscriptPath = isSubagent
+      ? await resolveTranscriptPath(ctx, agentSessionId, {
+        hookOutputDir: options.hookOutputDir,
+        cwd,
+        model: currentModelFor(agent, model),
+        session: agent?.session,
+        permissionMode: hookPermissionMode(ctx, agent, cwd),
+      })
+      : null
     const hookPayload = isSubagent
       ? {
           ...hookBase(agent, 'SubagentStop', currentModelFor(agent, model), cwd, turn, {

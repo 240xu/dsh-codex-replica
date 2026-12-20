@@ -145,6 +145,7 @@ export function apply(ctx, config = {}) {
       bypassHookTrust: config.hooksBypassTrust,
       hookStates: config.hookStates,
       hookOutputDir: config.hookOutputDir,
+      hooksEnvMode: config.hooksEnvMode,
     })
   }
   // `commands` is an optional service; use the dependency-scoped child so the

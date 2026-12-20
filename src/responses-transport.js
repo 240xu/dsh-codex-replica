@@ -32,6 +32,7 @@ import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from 
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { presetConfigOverrides } from './preset-config.js'
 import { resolveTranscriptPath, runModelRequestHook } from './hooks.js'
+import { currentTurnNumber as currentHookTurnNumber, hookTurnIdForSession } from './hook-rollout.js'
 import { recallImageRecord } from './image-originals.js'
 import { recallCodeModeGoalObjective, recallCodeModeNotificationRecordsForHistory } from './code-mode-notify.js'
 import { lookupChildFork, rememberRequestInput, rememberResponseToolItems } from './fork-history.js'
@@ -2347,6 +2348,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     const sessionId = String(options.sessionId)
     const state = config.__state
     const sessionState = ensureSessionState(config, sessionId)
+    const hookTurnId = typeof config.__hookTurnId === 'string' && config.__hookTurnId.length > 0
+      ? config.__hookTurnId
+      : undefined
     const lastUserMessage = [...(options.messages ?? [])].reverse().find((message) =>
       message?.role === 'user'
       && message?.source?.kind !== 'codex-context'
@@ -2388,7 +2392,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         // and post-turn compactions stay inside the current turn.
         const previousTurnId = sessionState.turnId
         sessionState.previousTurnId = previousTurnId
-        sessionState.turnId = randomUUID()
+        sessionState.turnId = hookTurnId ?? randomUUID()
         sessionState.rootTurnId = sessionState.turnId
         sessionState.turnStartedAt = Date.now()
         sessionState.turnTrigger = 'exec'
@@ -2396,6 +2400,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         sessionState.preTurnCompactionTurnId = sessionState.turnId
       }
     } else if (userKey !== undefined) {
+      if (sessionState.lastUserKey === undefined && hookTurnId !== undefined && sessionState.turnId !== hookTurnId) {
+        sessionState.turnId = hookTurnId
+        sessionState.rootTurnId = hookTurnId
+      }
       if (sessionState.preTurnCompactionTurnId !== undefined) {
         const isNewUserTurn = userKey !== sessionState.lastUserKey
         sessionState.preTurnCompactionTurnId = undefined
@@ -2417,7 +2425,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           // the turn id of the user message that opened it, like Codex.
           const previousTurnId = sessionState.turnId
           sessionState.previousTurnId = previousTurnId
-          sessionState.turnId = randomUUID()
+          sessionState.turnId = hookTurnId ?? randomUUID()
           sessionState.turnStartedAt = Date.now()
           if (messageKind === 'goal') {
             // Codex goal continuations open a goal-triggered turn that keeps
@@ -2984,6 +2992,11 @@ export async function* streamResponses(ctx, options, config = {}) {
       // Best effort: request shaping falls back to the current model profile.
     }
   }
+  const hookTurnId = config.hooksEnabled === true
+    && options.sessionId !== undefined
+    && !isAuxiliaryRequestPurpose(options.purpose)
+    ? hookTurnIdForSession(String(options.sessionId), currentHookTurnNumber(session))
+    : undefined
   const body = buildResponsesRequest(
     filteredOptions,
     {
@@ -2991,6 +3004,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       ...(cwd === undefined ? {} : { __cwd: cwd }),
       ...(sessionHeader === undefined ? {} : { __sessionHeader: sessionHeader }),
       ...(reasoningEffortDefaulted ? { __reasoningEffortDefaulted: true } : {}),
+      ...(hookTurnId === undefined ? {} : { __hookTurnId: hookTurnId }),
       __permissionText: permissionTextFor(promptPolicy),
       __policy: policy,
     },
@@ -3016,11 +3030,17 @@ export async function* streamResponses(ctx, options, config = {}) {
       const subagent = header?.origin === 'subagent'
         || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
       const rootId = rootSessionIdForModelHook(ctx, session, sessionKey)
-      const transcriptPath = await resolveTranscriptPath(ctx, sessionKey)
       const hookCwd = typeof cwd === 'string' && cwd.length > 0 ? cwd : process.cwd()
       const hookModel = typeof options.model === 'string' && options.model.length > 0
         ? options.model
         : (config.hookModel ?? '')
+      const transcriptPath = await resolveTranscriptPath(ctx, sessionKey, {
+        hookOutputDir: config.hookOutputDir,
+        cwd: hookCwd,
+        model: hookModel,
+        session,
+        permissionMode: policy?.approval === 'never' ? 'bypassPermissions' : 'default',
+      })
       const hookOptions = {
         enabled: true,
         cwd: hookCwd,
@@ -3052,6 +3072,8 @@ export async function* streamResponses(ctx, options, config = {}) {
         dispatched: false,
         latestResponseId: null,
         latestUsage: undefined,
+        responseOutput: undefined,
+        session,
       }
       await runModelRequestHook(ctx, { ...baseInput, event: 'PreModelRequest' }, hookOptions)
     } catch {
@@ -3082,7 +3104,25 @@ export async function* streamResponses(ctx, options, config = {}) {
       ? { status: 'cancelled', error: null, tokenUsage: null, responseId: null }
       : { status: 'failed', error: 'model request failed', tokenUsage: null, responseId: null })
     try {
-      await runModelRequestHook(ctx, { ...modelHook.baseInput, event: 'PostModelRequest', ...outcome }, modelHook.hookOptions)
+      let postTranscriptPath = modelHook.baseInput.transcriptPath
+      try {
+        postTranscriptPath = await resolveTranscriptPath(ctx, modelHook.baseInput.threadId, {
+          hookOutputDir: config.hookOutputDir,
+          cwd: modelHook.baseInput.cwd,
+          model: modelHook.baseInput.model,
+          session: modelHook.hookOptions.session,
+          pendingResponseItems: outcome.status === 'completed' ? modelHook.responseOutput : undefined,
+          responseId: outcome.responseId ?? undefined,
+        })
+      } catch {
+        // Keep the PreModelRequest path if rematerialization fails.
+      }
+      await runModelRequestHook(ctx, {
+        ...modelHook.baseInput,
+        event: 'PostModelRequest',
+        ...outcome,
+        transcriptPath: postTranscriptPath,
+      }, modelHook.hookOptions)
     } finally {
       if (modelHook.sessionState?.modelRequestState === modelHook.modelRequest) {
         modelHook.modelRequest.failed = outcome.status === 'failed'
@@ -3583,6 +3623,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           tokenUsage: officialHookTokenUsage(responseInfo.usage),
           responseId: typeof responseInfo.id === 'string' ? responseInfo.id : null,
         }
+        modelHook.responseOutput = Array.isArray(responseInfo.output) ? responseInfo.output : undefined
       }
       push({ type: 'finish', reason, ...(replayState === undefined ? {} : { replayState }) })
       finished = true

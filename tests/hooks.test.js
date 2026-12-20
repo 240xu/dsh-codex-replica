@@ -1,7 +1,8 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { waitForCondition } from './helpers/async.js'
@@ -16,7 +17,10 @@ import {
   registerHooks,
   runHookEvent,
   runModelRequestHook,
+  modelRequestHookCharge,
 } from '../src/hooks.js'
+import { ensureShadowTranscript, hookTurnUuid } from '../src/hook-rollout.js'
+import { hookChildEnv } from '../src/env.js'
 
 test('Codex hook matcher supports exact alternation and regex', () => {
   assert.equal(hookMatcherMatches(undefined, 'Bash'), true)
@@ -1242,10 +1246,23 @@ test('hook stdin payload carries approval policy, current model, turn id, transc
     )
     assert.equal(pre.kind, 'allow')
     const prePayload = JSON.parse((await readFile(preLog, 'utf8')).trim().split('\n').at(-1))
+    const expectedTurnId = hookTurnUuid('sess-payload', 4)
     assert.equal(prePayload.permission_mode, 'bypassPermissions')
     assert.equal(prePayload.model, 'gpt-5.5-current')
-    assert.equal(prePayload.turn_id, '4')
-    assert.equal(prePayload.transcript_path, transcriptPath)
+    assert.equal(prePayload.turn_id, expectedTurnId)
+    assert.match(
+      prePayload.transcript_path,
+      new RegExp(`${join(dir, 'outputs', 'sess-payload', 'sessions').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/\\d{4}/\\d{2}/\\d{2}/rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-sess-payload\\.jsonl$`),
+    )
+    assert.notEqual(prePayload.transcript_path, transcriptPath)
+    assert.equal(existsSync(prePayload.transcript_path), true)
+    assert.equal((await stat(prePayload.transcript_path)).mode & 0o777, 0o600)
+    const preRollout = (await readFile(prePayload.transcript_path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(preRollout[0].type, 'session_meta')
+    assert.equal(preRollout[0].payload.id, 'sess-payload')
+    assert.equal(preRollout[0].payload.cwd, dir)
+    assert.equal(preRollout.find((entry) => entry.type === 'turn_context').payload.turn_id, expectedTurnId)
+    assert.equal(preRollout.some((entry) => entry.type === 'response_item' && entry.payload.role === 'user'), true)
     assert.equal(prePayload.cwd, join(dir, 'sub'))
     assert.equal(prePayload.tool_use_id, 'call-1')
     assert.deepEqual(prePayload.tool_input, { command: 'pwd' })
@@ -1268,8 +1285,8 @@ test('hook stdin payload carries approval policy, current model, turn id, transc
     assert.equal(postPayload.tool_response, 'RAW-OUT\n')
     assert.equal(postPayload.cwd, join(dir, 'sub'))
     assert.equal(postPayload.permission_mode, 'default')
-    assert.equal(postPayload.turn_id, '4')
-    assert.equal(postPayload.transcript_path, transcriptPath)
+    assert.equal(postPayload.turn_id, expectedTurnId)
+    assert.equal(postPayload.transcript_path, prePayload.transcript_path)
     assert.equal(postPayload.tool_use_id, 'call-1')
 
     const running = 'Chunk ID: def456\nWall time: 0.1234 seconds\nProcess running with session ID 42\nOriginal token count: 2\nOutput:\nrun\n'
@@ -1366,7 +1383,13 @@ test('SubagentStart continue:false stays non-blocking and SubagentStart/Stop use
     assert.equal(startPayload.agent_type, 'default')
     assert.equal(startPayload.cwd, dir)
     assert.equal(startPayload.permission_mode, 'default')
-    assert.equal(startPayload.transcript_path, childTranscript)
+    assert.equal(startPayload.turn_id, hookTurnUuid('root-session', 2))
+    assert.match(startPayload.transcript_path, /outputs[/\\]child-session[/\\]sessions[/\\]\d{4}[/\\]\d{2}[/\\]\d{2}[/\\]rollout-.*-child-session\.jsonl$/)
+    assert.equal(existsSync(startPayload.transcript_path), true)
+    const startRollout = (await readFile(startPayload.transcript_path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(startRollout[0].type, 'session_meta')
+    assert.equal(startRollout[0].payload.id, 'child-session')
+    assert.equal(startRollout[0].payload.cwd, dir)
 
     const child = {
       id: 'child-session',
@@ -1396,8 +1419,16 @@ test('SubagentStart continue:false stays non-blocking and SubagentStart/Stop use
     assert.equal(stopPayload.session_id, 'root-session')
     assert.equal(stopPayload.agent_id, 'child-session')
     assert.equal(stopPayload.agent_type, 'default')
-    assert.equal(stopPayload.transcript_path, rootTranscript)
-    assert.equal(stopPayload.agent_transcript_path, childTranscript)
+    assert.equal(stopPayload.turn_id, hookTurnUuid('child-session', 2))
+    assert.match(stopPayload.transcript_path, /outputs[/\\]root-session[/\\]sessions[/\\].*rollout-.*-root-session\.jsonl$/)
+    assert.match(stopPayload.agent_transcript_path, /outputs[/\\]child-session[/\\]sessions[/\\].*rollout-.*-child-session\.jsonl$/)
+    assert.equal(existsSync(stopPayload.transcript_path), true)
+    assert.equal(existsSync(stopPayload.agent_transcript_path), true)
+    const agentRollout = (await readFile(stopPayload.agent_transcript_path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    const childAssistant = agentRollout.find((entry) => entry.type === 'response_item' && entry.payload.type === 'message' && entry.payload.role === 'assistant')
+    assert.equal(childAssistant?.payload.content?.[0]?.text, 'partial work')
+    const rootRollout = (await readFile(stopPayload.transcript_path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(rootRollout[0].payload.id, 'root-session')
     assert.equal(stopPayload.last_assistant_message, 'partial work')
     assert.equal(stopPayload.permission_mode, 'default')
     assert.equal(stopPayload.model, 'gpt-5.5-child')
@@ -1524,7 +1555,7 @@ test('compaction hooks use trigger matcher and omit permission_mode from stdin',
     assert.equal(lines.length, 2)
     assert.equal(lines[0].hook_event_name, 'PreCompact')
     assert.equal(lines[0].trigger, 'manual')
-    assert.equal(lines[0].turn_id, '3')
+    assert.equal(lines[0].turn_id, hookTurnUuid('sess-compact', 3))
     assert.equal(lines[0].model, 'gpt-5.5-compact')
     assert.equal(Object.hasOwn(lines[0], 'permission_mode'), false)
     assert.equal(lines[1].hook_event_name, 'PostCompact')
@@ -2304,7 +2335,19 @@ process.stdout.write(JSON.stringify({ systemMessage: 'INTERRUPT-WARN' }))
       Interrupt: [{ hooks: [{ type: 'command', command }] }],
     })
     const listeners = new Map()
-    const agent = { id: 'agent-int', session: { id: 'sess-int', header: { cwd: dir, agentPreset: 'codex' } }, inject() {} }
+    const agent = {
+      id: 'agent-int',
+      session: {
+        id: 'sess-int',
+        header: { cwd: dir, agentPreset: 'codex' },
+        snapshotEvents: () => [
+          { seq: 0, time: Date.now() - 1000, type: 'turn/start', data: { turn: 2 } },
+          { seq: 1, time: Date.now() - 900, type: 'user/message', data: { id: 'u-int', role: 'user', content: [{ type: 'text', text: 'stop me' }] } },
+          { seq: 2, time: Date.now() - 800, type: 'assistant/message', data: { message: { id: 'a-int', content: [{ type: 'text', text: 'working' }] } } },
+        ],
+      },
+      inject() {},
+    }
     const ctx = {
       on(event, handler, opts) { listeners.set(event, { handler, opts }) },
       get(name) {
@@ -2323,12 +2366,19 @@ process.stdout.write(JSON.stringify({ systemMessage: 'INTERRUPT-WARN' }))
     assert.equal(entries.length, 1)
     assert.equal(entries[0].hook_event_name, 'Interrupt')
     assert.equal(entries[0].session_id, 'sess-int')
-    assert.equal(entries[0].turn_id, '2')
+    assert.equal(entries[0].turn_id, hookTurnUuid('sess-int', 2))
     assert.equal(entries[0].cwd, dir)
     assert.equal(entries[0].model, 'gpt-5.5')
     assert.equal(entries[0].permission_mode, 'default')
     assert.equal(Object.hasOwn(entries[0], 'last_assistant_message'), false)
     assert.equal(Object.hasOwn(entries[0], 'tool_name'), false)
+    assert.equal(existsSync(entries[0].transcript_path), true)
+    assert.match(entries[0].transcript_path, /outputs[/\\]sess-int[/\\]sessions[/\\].*rollout-.*-sess-int\.jsonl$/)
+    const rollout = (await readFile(entries[0].transcript_path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(rollout[0].payload.id, 'sess-int')
+    assert.equal(rollout.find((entry) => entry.type === 'turn_context').payload.turn_id, hookTurnUuid('sess-int', 2))
+    assert.equal(rollout.some((entry) => entry.type === 'response_item' && entry.payload.role === 'user'), true)
+    assert.equal(rollout.some((entry) => entry.type === 'response_item' && entry.payload.role === 'assistant'), true)
 
     const subagentSession = { id: 'sess-sub', header: { cwd: dir, agentPreset: 'codex', origin: 'subagent' } }
     await sessionEvent(subagentSession, {
@@ -2402,7 +2452,12 @@ process.stdout.write(JSON.stringify({
         bodies.push(JSON.parse(init.body))
         return responseFactory()
       }
-      for await (const _chunk of streamResponses(ctx, options, { __state: state, hooksEnabled: true, hookModel: 'gpt-5.5' })) {
+      for await (const _chunk of streamResponses(ctx, options, {
+        __state: state,
+        hooksEnabled: true,
+        hookModel: 'gpt-5.5',
+        hookOutputDir: join(dir, 'outputs'),
+      })) {
         // drain
       }
     }
@@ -2447,6 +2502,12 @@ process.stdout.write(JSON.stringify({
     assert.equal(post[2].response_id, 'resp_unit_2')
     assert.equal(post[2].token_usage.total_tokens, 7)
     assert.notEqual(pre[0].request_id, pre[1].request_id)
+    const expectedTurnId = hookTurnUuid('sess-model-transport', 1)
+    assert.equal(pre[0].turn_id, expectedTurnId)
+    assert.equal(pre[1].turn_id, expectedTurnId)
+    assert.equal(pre[2].turn_id, expectedTurnId)
+    assert.equal(pre[0].transcript_path, pre[1].transcript_path)
+    assert.equal(existsSync(pre[0].transcript_path), true)
     const serializedBodies = JSON.stringify(bodies)
     assert.equal(serializedBodies.includes('IGNORED-MODEL-HOOK'), false)
     assert.equal(serializedBodies.includes('SHOULD-NOT-APPEAR'), false)
@@ -2456,6 +2517,417 @@ process.stdout.write(JSON.stringify({
     else process.env.CODEX_HOME = previousHome
     if (previousKey === undefined) delete process.env.WBCN_API_KEY
     else process.env.WBCN_API_KEY = previousKey
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('shadow rollout transcript maps DSH session events to official response items and cleans up', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-rollout-'))
+  try {
+    const t0 = Date.now() - 5000
+    const events = [
+      { seq: 0, time: t0, type: 'system/message', data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS-PROMPT' }] } } },
+      { seq: 1, time: t0 + 10, type: 'turn/start', data: { turn: 1 } },
+      { seq: 2, time: t0 + 20, type: 'user/message', data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hello shadow' }] } },
+      {
+        seq: 3,
+        time: t0 + 30,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            id: 'a1',
+            content: [
+              { type: 'reasoning', text: 'think' },
+              { type: 'text', text: 'running' },
+              { type: 'tool-call', id: 'call_1', name: 'exec_command', arguments: '{"cmd":"echo hi"}' },
+              { type: 'tool-call', id: 'call_2', name: 'apply_patch', arguments: JSON.stringify({ input: '*** Begin Patch\n*** End Patch' }) },
+            ],
+          },
+          usage: { inputTokens: 10, cacheReadTokens: 1, outputTokens: 2, reasoningTokens: 1, totalTokens: 12 },
+        },
+      },
+      { seq: 4, time: t0 + 40, type: 'tool/call', data: { turn: 1, step: 1, callId: 'call_1', name: 'exec_command', arguments: '{"cmd":"echo hi"}' } },
+      { seq: 5, time: t0 + 50, type: 'tool/result', data: { turn: 1, step: 1, message: { id: 't1', role: 'tool', toolCallId: 'call_1', content: [{ type: 'text', text: 'OUT1' }] } } },
+      { seq: 6, time: t0 + 60, type: 'tool/call', data: { turn: 1, step: 1, callId: 'call_2', name: 'apply_patch', arguments: JSON.stringify({ input: '*** Begin Patch\n*** End Patch' }) } },
+      { seq: 7, time: t0 + 70, type: 'tool/result', data: { turn: 1, step: 1, message: { id: 't2', role: 'tool', toolCallId: 'call_2', content: [{ type: 'text', text: 'PATCHED' }] } } },
+      { seq: 8, time: t0 + 80, type: 'assistant/message', data: { turn: 1, step: 2, message: { id: 'a2', content: [{ type: 'text', text: 'done shadow' }] } } },
+      { seq: 9, time: t0 + 90, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    const session = {
+      id: 'sess-shadow',
+      header: { id: 'sess-shadow', cwd: dir },
+      requestContext: () => ({ model: 'gpt-5.5', provider: 'mock' }),
+      snapshotEvents: () => events,
+    }
+    const outputs = join(dir, 'outputs')
+    const path = ensureShadowTranscript(session, { hookOutputDir: outputs, cwd: dir, model: 'gpt-5.5' })
+    assert.match(path, /outputs[/\\]sess-shadow[/\\]sessions[/\\]\d{4}[/\\]\d{2}[/\\]\d{2}[/\\]rollout-.*-sess-shadow\.jsonl$/)
+    assert.equal((await stat(path)).mode & 0o777, 0o600)
+    assert.equal((await stat(dirname(path))).mode & 0o077, 0)
+    const entries = (await readFile(path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    const meta = entries.find((entry) => entry.type === 'session_meta')
+    assert.equal(meta.payload.id, 'sess-shadow')
+    assert.equal(meta.payload.cwd, dir)
+    assert.equal(meta.payload.model_provider, 'mock')
+    assert.equal(meta.payload.base_instructions.text, 'SYS-PROMPT')
+    const turnContext = entries.find((entry) => entry.type === 'turn_context')
+    assert.equal(turnContext.payload.turn_id, hookTurnUuid('sess-shadow', 1))
+    const items = entries.filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
+    const user = items.find((item) => item.type === 'message' && item.role === 'user')
+    assert.equal(user.content[0].text, 'hello shadow')
+    const assistantTexts = items
+      .filter((item) => item.type === 'message' && item.role === 'assistant')
+      .map((item) => item.content[0].text)
+    assert.deepEqual(assistantTexts, ['running', 'done shadow'])
+    assert.equal(items.filter((item) => item.type === 'reasoning').length, 1)
+    assert.equal(items.find((item) => item.type === 'reasoning').summary[0].text, 'think')
+    const functionCalls = items.filter((item) => item.type === 'function_call')
+    assert.equal(functionCalls.length, 1)
+    assert.equal(functionCalls[0].call_id, 'call_1')
+    assert.equal(functionCalls[0].arguments, '{"cmd":"echo hi"}')
+    const customCalls = items.filter((item) => item.type === 'custom_tool_call')
+    assert.equal(customCalls.length, 1)
+    assert.equal(customCalls[0].call_id, 'call_2')
+    assert.equal(customCalls[0].input, '*** Begin Patch\n*** End Patch')
+    assert.equal(items.find((item) => item.type === 'function_call_output').output, 'OUT1')
+    assert.equal(items.find((item) => item.type === 'custom_tool_call_output').output, 'PATCHED')
+    const usage = entries.find((entry) => entry.type === 'token_usage_record')
+    assert.equal(usage.payload.usage.total_tokens, 12)
+    assert.equal(usage.payload.turn_token_usage.input_tokens, 10)
+    assert.equal(entries.at(-1).type, 'event_msg')
+    assert.equal(entries.at(-1).payload.type, 'task_complete')
+
+    const pending = ensureShadowTranscript(session, {
+      hookOutputDir: outputs,
+      cwd: dir,
+      model: 'gpt-5.5',
+      pendingResponseItems: [
+        { type: 'message', id: 'pending_msg', role: 'assistant', content: [{ type: 'output_text', text: 'PENDING-TEXT' }] },
+        { type: 'custom_tool_call', id: 'ctc_p', call_id: 'call_p', name: 'apply_patch', input: 'PATCH-PENDING' },
+      ],
+    })
+    assert.equal(pending, path)
+    const pendingItems = (await readFile(path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+      .filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
+    assert.equal(pendingItems.some((item) => item.type === 'message' && item.content?.[0]?.text === 'PENDING-TEXT'), true)
+    assert.equal(pendingItems.some((item) => item.type === 'custom_tool_call' && item.input === 'PATCH-PENDING'), true)
+    ensureShadowTranscript(session, { hookOutputDir: outputs, cwd: dir, model: 'gpt-5.5' })
+    assert.equal((await readFile(path, 'utf8')).includes('PENDING-TEXT'), false)
+
+    const listeners = new Map()
+    const agent = { id: 'a-shadow', session, inject() {} }
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      get(name) {
+        if (name === 'sessions') return { get: (id) => (id === 'sess-shadow' ? session : undefined) }
+        if (name === 'agents') return { list: () => [agent], get: () => agent }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: outputs })
+    ensureShadowTranscript(session, { hookOutputDir: outputs, cwd: dir, model: 'gpt-5.5' })
+    assert.equal(existsSync(path), true)
+    await listeners.get('agent/disposed')({ agent })
+    assert.equal(existsSync(path), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('hook child env keeps DSH scrubbing by default and reproduces the official snapshot when configured', async () => {
+  const snapshot = {
+    PATH: '/bin',
+    HOME: '/home/h',
+    CODEX_HOME: '/codex-home',
+    CODEX_THREAD_ID: 'thread-1',
+    MOCK_API_KEY: 'mock-secret',
+    WBCN_API_KEY: 'wbcn-secret',
+    DSH_HOME: '/dsh-home',
+    DSH_CUSTOM: 'dsh-custom',
+    CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN: 'noise-secret',
+    R4_CUSTOM: 'r4-value',
+  }
+  const scrubbed = hookChildEnv({ snapshot, mode: 'scrubbed' })
+  assert.equal(scrubbed.PATH, '/bin')
+  assert.equal(scrubbed.HOME, '/home/h')
+  assert.equal(scrubbed.CODEX_HOME, '/codex-home')
+  assert.equal(scrubbed.CODEX_THREAD_ID, 'thread-1')
+  assert.equal(scrubbed.R4_CUSTOM, 'r4-value')
+  assert.equal(scrubbed.MOCK_API_KEY, undefined)
+  assert.equal(scrubbed.WBCN_API_KEY, undefined)
+  assert.equal(scrubbed.DSH_HOME, undefined)
+  assert.equal(scrubbed.DSH_CUSTOM, undefined)
+  assert.equal(scrubbed.CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN, undefined)
+  const official = hookChildEnv({ snapshot, mode: 'official' })
+  assert.equal(official.MOCK_API_KEY, 'mock-secret')
+  assert.equal(official.WBCN_API_KEY, 'wbcn-secret')
+  assert.equal(official.DSH_HOME, '/dsh-home')
+  assert.equal(official.DSH_CUSTOM, 'dsh-custom')
+  assert.equal(official.CODEX_THREAD_ID, 'thread-1')
+  assert.equal(official.CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN, undefined)
+
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-env-mode-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const log = join(dir, 'env.json')
+    const script = `import { writeFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+JSON.parse(readFileSync(0, 'utf8'))
+writeFileSync(logPath, JSON.stringify({
+  MOCK_API_KEY: process.env.MOCK_API_KEY ?? null,
+  DSH_HOME: process.env.DSH_HOME ?? null,
+  CODEX_HOME: process.env.CODEX_HOME ?? null,
+  CODEX_THREAD_ID: process.env.CODEX_THREAD_ID ?? null,
+  NOISE: process.env.CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN ?? null,
+  SNAPSHOT: process.env.CODEX_HOOK_SNAPSHOT ?? null,
+}))
+process.stdout.write('{}')
+`
+    const scriptPath = join(dir, 'env-hook.mjs')
+    await writeFile(scriptPath, script, 'utf8')
+    const config = parseHooksConfig({
+      hooks: { SessionStart: [{ hooks: [{ type: 'command', command: nodeScriptCommand(scriptPath, log) }] }] },
+    })
+    await runHookEvent(config, 'SessionStart', { hook_event_name: 'SessionStart' }, {
+      cwd: dir,
+      hookOutputDir: join(dir, 'outputs'),
+      envSnapshot: snapshot,
+      envMode: 'scrubbed',
+    })
+    const scrubbedEnv = JSON.parse(await readFile(log, 'utf8'))
+    assert.deepEqual(scrubbedEnv, {
+      MOCK_API_KEY: null,
+      DSH_HOME: null,
+      CODEX_HOME: '/codex-home',
+      CODEX_THREAD_ID: 'thread-1',
+      NOISE: null,
+      SNAPSHOT: null,
+    })
+    await runHookEvent(config, 'SessionStart', { hook_event_name: 'SessionStart' }, {
+      cwd: dir,
+      hookOutputDir: join(dir, 'outputs'),
+      envSnapshot: snapshot,
+      envMode: 'official',
+    })
+    const officialEnv = JSON.parse(await readFile(log, 'utf8'))
+    assert.deepEqual(officialEnv, {
+      MOCK_API_KEY: 'mock-secret',
+      DSH_HOME: '/dsh-home',
+      CODEX_HOME: '/codex-home',
+      CODEX_THREAD_ID: 'thread-1',
+      NOISE: null,
+      SNAPSHOT: null,
+    })
+
+    // registerHooks captures a session-start environment snapshot like Codex.
+    const home = await writeHookHome(dir, {
+      PreToolUse: [{
+        matcher: 'Bash',
+        hooks: [{
+          type: 'command',
+          command: nodeScriptCommand(scriptPath, join(dir, 'snapshot-env.json')),
+        }],
+      }],
+    })
+    process.env.CODEX_HOME = home
+    const previousSnapshot = process.env.CODEX_HOOK_SNAPSHOT
+    const previousMockKey = process.env.MOCK_API_KEY
+    const previousDshHome = process.env.DSH_HOME
+    const previousThreadId = process.env.CODEX_THREAD_ID
+    process.env.MOCK_API_KEY = 'mock-secret'
+    process.env.DSH_HOME = '/dsh-home'
+    process.env.CODEX_THREAD_ID = 'thread-1'
+    process.env.CODEX_HOOK_SNAPSHOT = 'before'
+    const listeners = new Map()
+    const agent = { id: 'a-env', session: { id: 's-env', header: { cwd: dir } }, inject() {} }
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      get(name) {
+        if (name === 'agents') return { list: () => [agent], get: () => agent }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs'), hooksEnvMode: 'official' })
+    process.env.CODEX_HOOK_SNAPSHOT = 'after'
+    await listeners.get('tools/pre-execute')(
+      { name: 'exec_command', arguments: { cmd: 'ls' }, callId: 'call-env', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    const snapshotEnv = JSON.parse(await readFile(join(dir, 'snapshot-env.json'), 'utf8'))
+    assert.equal(snapshotEnv.MOCK_API_KEY, snapshot.MOCK_API_KEY)
+    assert.equal(snapshotEnv.SNAPSHOT, 'before')
+    assert.equal(snapshotEnv.DSH_HOME, snapshot.DSH_HOME)
+    if (previousMockKey === undefined) delete process.env.MOCK_API_KEY
+    else process.env.MOCK_API_KEY = previousMockKey
+    if (previousDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousDshHome
+    if (previousThreadId === undefined) delete process.env.CODEX_THREAD_ID
+    else process.env.CODEX_THREAD_ID = previousThreadId
+    if (previousSnapshot === undefined) delete process.env.CODEX_HOOK_SNAPSHOT
+    else process.env.CODEX_HOOK_SNAPSHOT = previousSnapshot
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('official hook hash and config.toml [hooks.state] trusted_hash are compatible', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-state-toml-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home, { recursive: true })
+    const workspace = join(dir, 'workspace')
+    await mkdir(workspace, { recursive: true })
+    const hooks = {
+      hooks: {
+        SessionStart: [{
+          matcher: 'startup',
+          hooks: [{ type: 'command', command: `printf '{}'`, timeout: 5, statusMessage: 'st', onFailure: 'block', includeWorkspaceRoots: true, additionalContextLimit: 100 }],
+        }],
+        PreToolUse: [{
+          matcher: 'Bash',
+          hooks: [{ type: 'mcp_tool', server: 'srv', tool: 'hook', input: { output: 'x' }, timeout: 7, statusMessage: 'st2', onFailure: 'block', includeWorkspaceRoots: true, additionalContextLimit: 0 }],
+        }],
+        PreModelRequest: [{ hooks: [{ type: 'command', command: `printf '{}'`, additionalContextLimit: 100 }] }],
+        SessionEnd: [{ hooks: [{ type: 'command', command: `printf '{}'` }] }],
+        Stop: [{ matcher: 'ignored', hooks: [{ type: 'command', command: `printf '{}'`, async: true }] }],
+      },
+    }
+    await writeFile(join(home, 'hooks.json'), JSON.stringify(hooks, null, 2), 'utf8')
+    process.env.CODEX_HOME = home
+    const bypassed = loadHooksConfig(workspace, { bypassHookTrust: true })
+    assert.equal(bypassed.SessionStart[0].hooks[0].hash, 'sha256:0e0da279c3ddc42a153ab9a5659f82b2fecdb7c7b58c4b198be49b559dcc8579')
+    assert.equal(bypassed.PreToolUse[0].hooks[0].hash, 'sha256:475217a8add59fd7690df1e9b28360c1bc4d4fa4fcae6069e496d8164c2e5bb0')
+    assert.equal(bypassed.PreModelRequest[0].hooks[0].hash, 'sha256:320af301a2b9e3790f656e8ac3724d06d1353bc8e736627c83c6b6cf4ba0052b')
+    assert.equal(bypassed.SessionEnd[0].hooks[0].hash, 'sha256:8b7777022032d193e0bfde8ab6a686e180f9ec9ba12c00c202aad8d0433777e9')
+    assert.equal(bypassed.Stop[0].hooks[0].hash, 'sha256:540dd857fa1fb2d666027424f3ec625fab5a5c3d4c646253b810656e6301e2e5')
+    const sessionStart = bypassed.SessionStart[0].hooks[0]
+    const preToolUse = bypassed.PreToolUse[0].hooks[0]
+    const preModelRequest = bypassed.PreModelRequest[0].hooks[0]
+    const sessionEnd = bypassed.SessionEnd[0].hooks[0]
+    const stop = bypassed.Stop[0].hooks[0]
+    assert.equal(sessionEnd.officialKey, `${join(home, 'hooks.json')}:session_end:0:0`)
+    await writeFile(join(home, 'config.toml'), [
+      `[hooks.state.${JSON.stringify(sessionStart.officialKey)}]`,
+      'enabled = true',
+      `trusted_hash = ${JSON.stringify(sessionStart.hash)}`,
+      '',
+      `[hooks.state.${JSON.stringify(preToolUse.officialKey)}]`,
+      `trusted_hash = ${JSON.stringify(preToolUse.hash)}`,
+      '',
+      `[hooks.state.${JSON.stringify(sessionEnd.officialKey)}]`,
+      `trusted_hash = ${JSON.stringify(sessionEnd.hash)}`,
+      '',
+      `[hooks.state.${JSON.stringify(stop.officialKey)}]`,
+      'enabled = false',
+      `trusted_hash = ${JSON.stringify(stop.hash)}`,
+      '',
+      `[hooks.state.${JSON.stringify(preModelRequest.officialKey)}]`,
+      'trusted_hash = "sha256:stale"',
+      'unknown_field = true',
+      '',
+    ].join('\n'), 'utf8')
+    const trusted = loadHooksConfig(workspace, { bypassHookTrust: false })
+    assert.equal(trusted.SessionStart?.[0]?.hooks?.[0]?.command, `printf '{}'`)
+    assert.equal(trusted.PreToolUse?.[0]?.hooks?.[0]?.server, 'srv')
+    assert.equal(trusted.SessionEnd?.[0]?.hooks?.[0]?.command, `printf '{}'`)
+    assert.equal(trusted.PreModelRequest, undefined)
+    assert.equal(trusted.Stop, undefined)
+    // enabled=false disables the handler even with bypass trust.
+    assert.equal(loadHooksConfig(workspace, { bypassHookTrust: true }).Stop, undefined)
+    // Legacy DSH hookStates keys and the previous JSON hash remain accepted.
+    assert.equal(
+      loadHooksConfig(workspace, { bypassHookTrust: false, hookStates: { [sessionEnd.key]: { trustedHash: sessionEnd.legacyHash } } }).SessionEnd?.[0]?.hooks?.[0]?.command,
+      `printf '{}'`,
+    )
+    // Inline [hooks.state] tables are accepted too.
+    await writeFile(join(home, 'config.toml'), [
+      '[hooks.state]',
+      `${JSON.stringify(sessionEnd.officialKey)} = { enabled = true, trusted_hash = ${JSON.stringify(sessionEnd.hash)} }`,
+      '',
+    ].join('\n'), 'utf8')
+    const inlineTrusted = loadHooksConfig(workspace, { bypassHookTrust: false })
+    assert.equal(inlineTrusted.SessionEnd?.[0]?.hooks?.[0]?.command, `printf '{}'`)
+    assert.equal(inlineTrusted.SessionStart, undefined)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('PostModelRequest MCP hook budget units follow official validation rules', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-charge-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    process.env.CODEX_HOME = await writeHookHome(dir, {
+      PostModelRequest: [{ hooks: [{ type: 'mcp_tool', server: 'srv', tool: 'hook', input: {} }] }],
+    })
+    const run = async (structuredContent) => {
+      const ctx = {
+        tools: {
+          get() {
+            return { execute: async () => ({ content: [], structuredContent, isError: false }) }
+          },
+        },
+      }
+      return runModelRequestHook(ctx, {
+        event: 'PostModelRequest',
+        kind: 'sampling',
+        requestId: 'req-charge',
+        attemptNumber: 1,
+        sessionId: 'sess-charge',
+        threadId: 'sess-charge',
+        turnId: 'turn-charge',
+        cwd: dir,
+        transcriptPath: null,
+        model: 'gpt-5.5',
+        status: 'completed',
+        error: null,
+        tokenUsage: { input_tokens: 1, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0, total_tokens: 2 },
+        responseId: 'resp-charge',
+      }, { enabled: true, cwd: dir, hookOutputDir: join(dir, 'outputs') })
+    }
+    const valid = await run({ extra_codex_rollout_budget_units: 3 })
+    assert.deepEqual(valid.hookCharge, { billable: true, charge: { units: 3 }, invalidPrice: null })
+    const negative = await run({ extra_codex_rollout_budget_units: -1 })
+    assert.equal(negative.hookCharge.invalidPrice, 'hook extra_codex_rollout_budget_units must be finite and nonnegative')
+    const nonNumber = await run({ extra_codex_rollout_budget_units: '3' })
+    assert.equal(nonNumber.hookCharge.invalidPrice, 'invalid post-hook structuredContent.extra_codex_rollout_budget_units')
+    const nonObject = await run(['not', 'an', 'object'])
+    assert.equal(nonObject.hookCharge.invalidPrice, 'post-hook structuredContent must be an object or null')
+    const failedInput = modelRequestHookCharge(
+      { results: [{ parsed: {}, result: { exitCode: 0, structuredContent: { extra_codex_rollout_budget_units: 99 } } }] },
+      { event: 'PostModelRequest', status: 'failed', tokenUsage: null },
+    )
+    assert.deepEqual(failedInput, { billable: false, charge: { units: 0 }, invalidPrice: null })
+    const failedBillable = modelRequestHookCharge(
+      { results: [{ parsed: {}, result: { exitCode: 0, structuredContent: { extra_codex_rollout_budget_units: 4 } } }] },
+      { event: 'PostModelRequest', status: 'failed', tokenUsage: { total_tokens: 1 } },
+    )
+    assert.deepEqual(failedBillable, { billable: true, charge: { units: 4 }, invalidPrice: null })
+    const failedHookIgnored = modelRequestHookCharge(
+      { results: [{ parsed: { invalidReason: 'boom' }, result: { exitCode: 0, structuredContent: { extra_codex_rollout_budget_units: 99 } } }] },
+      { event: 'PostModelRequest', status: 'completed', tokenUsage: { total_tokens: 1 } },
+    )
+    assert.deepEqual(failedHookIgnored, { billable: true, charge: { units: 0 }, invalidPrice: null })
+    const overflow = modelRequestHookCharge(
+      { results: [
+        { parsed: {}, result: { exitCode: 0, structuredContent: { extra_codex_rollout_budget_units: 1e308 } } },
+        { parsed: {}, result: { exitCode: 0, structuredContent: { extra_codex_rollout_budget_units: 1e308 } } },
+      ] },
+      { event: 'PostModelRequest', status: 'completed', tokenUsage: { total_tokens: 1 } },
+    )
+    assert.equal(overflow.charge, 'overflow')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
     await rm(dir, { recursive: true, force: true })
   }
 })

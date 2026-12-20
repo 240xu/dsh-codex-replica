@@ -31,8 +31,13 @@ It supplies:
   `PreToolUse`/`PermissionRequest`/`PostToolUse`, `Stop`,
   `SubagentStart`/`SubagentStop`, `PreCompact`/`PostCompact`,
   `PreModelRequest`/`PostModelRequest`, and `Interrupt`, supporting command and
-  `mcp_tool` handlers (trust-gated via `hooksBypassTrust`/`hookStates`, with
-  project hooks behind `hooksTrustProject`);
+  `mcp_tool` handlers, official-shaped shadow rollout JSONL transcripts
+  (`transcript_path`/`agent_transcript_path`), per-turn UUID `turn_id` shared
+  with model requests, session-snapshot hook environments (scrubbed by default,
+  `hooksEnvMode: "official"` for exact replay), and official trust key/hash &
+  `$CODEX_HOME/config.toml` `[hooks.state]` reading (plus
+  `hooksBypassTrust`/`hookStates`, with project hooks behind
+  `hooksTrustProject`);
 - official model profiles (`assets/model-profiles.json`) and Responses Lite
   request shaping (`additional_tools`, GPT-6 multi-agent role/mode, RLite
   header, `parallel_tool_calls:false`, `reasoning.context:"all_turns"`), with
@@ -174,11 +179,14 @@ normalization and `{{match.N}}` fixture matching. The hooks scenarios
 (`hooks`, or individually `hooks-context`, `hooks-deny`, `hooks-rewrite`,
 `hooks-postblock`, `hooks-stop`, `hooks-untrusted`, `hooks-config-compat`,
 `hooks-rewrite-image`, `hooks-env`, `hooks-model-request`,
-`hooks-permission-allow`, `hooks-permission-deny`, `hooks-mcp-tool`) cover hook
+`hooks-permission-allow`, `hooks-permission-deny`, `hooks-mcp-tool`,
+`hooks-transcript`, `hooks-env-exact`, `hooks-trust-config`) cover hook
 additional context, deny, `updatedInput` rewrites, post-tool blocking, Stop
 continuations, config compatibility, image rewrites, hook cwd/environment
 probes, model request observer payloads, PermissionRequest approval
-allow/deny, and `mcp_tool` execution with placeholder expansion. They pair the
+allow/deny, `mcp_tool` execution with placeholder expansion, shadow rollout
+transcript semantics/timing/turn IDs, official-mode hook environments, and
+`config.toml` `[hooks.state]` trust. They pair the
 official `--dangerously-bypass-hook-trust` flag with the replica preset's
 `hooksBypassTrust` (and `hookStates`), so `hooks-untrusted` verifies that both
 sides skip untrusted hooks; captured hook logs are validated and written by

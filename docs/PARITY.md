@@ -966,24 +966,93 @@ provider.
    PreToolUse `permissionDecision: "ask"`, so the replica rejects them too
    (covered by unit tests); prompt/agent hook handlers are unsupported by
    official discovery and skipped.
-   Host-only hook payload differences (model-visible effects are matched by
-   the hooks parity scenarios): `transcript_path` (and `agent_transcript_path`)
-   point at DSH session-persistence files (for example
-   `session.v4.jsonl.zstd`, or null when persistence is unavailable) rather
-   than official Codex rollout JSONL; `turn_id` stringifies DSH's numeric turn
-   (or a session-id fallback in the compaction seam) rather than a Codex turn
-   UUID (SessionStart omits `turn_id` on both sides); hook child processes use
-   DSH's `scrubbedChildEnv` from the host process environment, which strips
-   `KEY`/`PASSWORD`/`SECRET`/`TOKEN` names and `DSH_*` variables (for example
-   `MOCK_API_KEY` is absent) whereas official starts empty and replays the
-   filtered session environment snapshot; and trust-state keys/hashes use DSH's
-   `file:` key prefix and SHA-256 of a JSON identity rather than official
-   Codex's `<path>` key and TOML-version hash. For PreModelRequest /
-   PostModelRequest, `turn_id` is the transport's turn UUID, `session_id` the
-   root session id, and `thread_id` the issuing session id; official rollout
-   ids differ in value while parity asserts their relationships. The
-   `hooks-config-compat` scenario now verifies that both sides run the
-   configured PreModelRequest observer.
+   Hook payloads now carry Codex-shaped shadow rollout transcripts, per-turn
+   UUIDs, session-snapshot environments, and official trust state:
+   - `transcript_path` (and `agent_transcript_path` for `SubagentStop`, where
+     `transcript_path` is the parent and `agent_transcript_path` the child)
+     points at a private shadow JSONL under
+     `<hookOutputDir>/<session>/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<session>.jsonl`
+     (default `<tmp>/hook_outputs`; directories 0700, file 0600, removed on
+     `agent/disposed` and plugin dispose). The shadow is rebuilt from DSH's
+     live session events (`system/message` -> `session_meta.base_instructions`,
+     `turn/start` -> `task_started`/`turn_context`/`thread_settings_applied`,
+     `user/message`/`assistant/message`/`tool/result` -> official
+     `response_item` message/reasoning/function_call/custom_tool_call and
+     function/custom_tool_call_output entries, `assistant/message` usage ->
+     `token_usage_record`/`token_count`, `turn/end` -> `task_complete`) plus
+     the just-completed response output at `PostModelRequest` time (because DSH
+     appends `assistant/message` only after the stream generator returns). This
+     reproduces official snapshot timing: `UserPromptSubmit` lacks the user
+     prompt, `PreModelRequest` includes it, `PostToolUse` lacks the current
+     tool output, `Stop` lacks `task_complete`, and `SessionEnd` includes it;
+     `hooks-transcript` compares filtered response items, task-complete timing,
+     turn-id relationships, rollout path shape, and 0600 privacy across
+     exec_command + apply_patch + reasoning + final message. Residuals: the
+     shadow is schema/conversation-equivalent, not byte-identical (official
+     `world_state`, item-completed metadata passthrough, developer/skills
+     message, compaction records, and some token metadata are omitted or
+     simplified; `base_instructions.text` is empty until a system/message event
+     exists; `token_usage_record.response_id` may be null; the host-private path
+     prefix differs; official rollout files persist while the shadow is cleaned
+     up; `SubagentStart`'s child shadow starts with only `session_meta` until
+     child events exist; standalone manual-compaction shadow history uses the
+     current DSH turn).
+   - `turn_id` is a deterministic UUID (SHA-256 of session id + DSH numeric
+     turn, formatted as UUID v4) shared by lifecycle/tool/model-request hooks
+     and the transcript's `turn_context`; the Responses transport adopts the
+     same UUID when opening or switching a turn (including pre-turn compaction)
+     so `PreModelRequest`/`PostModelRequest`, tool hooks, `Stop`, `Interrupt`,
+     and transcript `turn_context.turn_id` agree within a turn and remain
+     stable across resume. `SubagentStart` uses the parent turn UUID and
+     `SubagentStop` the child turn UUID; `SessionStart`/`SessionEnd` omit
+     `turn_id` on both sides. Residuals: the value differs from official's
+     time-ordered UUIDv7; standalone manual compaction's `PreCompact`/
+     `PostCompact` hooks use the current DSH turn UUID while the compaction
+     model request opens a fresh standalone transport UUID (no DSH turn/start
+     exists for it).
+   - Hook child environments are captured from a session-start snapshot at
+     `registerHooks` (like official `Hooks::new`) and replay official's
+     non-inheritable filter (`CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN`). The default
+     `hooksEnvMode: "scrubbed"` keeps DSH's security boundary: names matching
+     `KEY`/`PASSWORD`/`SECRET`/`TOKEN` and `DSH_*` variables are omitted
+     (so `hooks-env` still asserts the documented `MOCK_API_KEY` residual)
+     while non-sensitive `CODEX_*`, `PATH`, `HOME`, locale, proxy, and git
+     variables match official. `hooksEnvMode: "official"` opts into official
+     exact replay (all snapshot credentials and `DSH_*` included, only
+     non-inheritable names filtered); `hooks-env-exact` verifies selected
+     environment keys including `MOCK_API_KEY`, `DSH_HOME`, locale, proxy, and
+     normalized `PATH` against official. Residuals: shell-generated
+     `PWD`/`SHLVL`/`_` and official CLI helper entries in `PATH` are host/shell
+     artifacts; official may add a few host variables (for example
+     `DEBUGINFOD_URLS`, `XDG_DATA_DIRS`) absent from the DSH snapshot.
+   - Hook trust keys/hashes now match official Codex: key
+     `<absolute hooks.json>:<event_snake>:<group>:<handler>` and hash
+     `sha256` of sorted-JSON normalized identity
+     `{event_name, matcher?, hooks:[{type,command|server/tool/input,timeout,
+     async?,statusMessage?,onFailure?,includeWorkspaceRoots?,
+     additionalContextLimit?}]}` with official timeout/limit normalization
+     (validated against official `app-server` `hooks/list` current hashes).
+     `loadHooksConfig` reads `$CODEX_HOME/config.toml` `[hooks.state."<key>"]`
+     (nested table or `[hooks.state]` inline table) `enabled` and
+     `trusted_hash`; malformed entries are ignored, `enabled:false` disables
+     even under bypass trust, and config.toml changes invalidate the
+     registerHooks cache. Legacy DSH `file:` keys and the previous DSH JSON
+     identity hash are still accepted via `hookStates`/`hook.key`/
+     `hook.legacyHash`. `hooks-trust-config` runs both sides with
+     `hooksBypassTrust: false` and a trusted `config.toml` entry, verifying the
+     trusted hook injects context while an untrusted sibling does not.
+     Residuals: only `$CODEX_HOME/config.toml` user state is read (no TOML
+     hook-event declarations, managed/plugin hook layers, or official
+     config-layer origin tracking); legacy `hookStates` is merged field-wise
+     like a higher-precedence session layer.
+   - `PreModelRequest`/`PostModelRequest` MCP `structuredContent.
+     extra_codex_rollout_budget_units` is validated and summed per official
+     rules (billable only for completed or failed-with-usage Post hooks;
+     successful hooks only; invalid non-object/non-number/negative/NaN values
+     reported; overflow detected) and exposed as `outcome.hookCharge`; DSH has
+     no rollout-budget host account, so usage accounting/tool-dispatch gating
+     remains unimplemented. `background_compaction` model-request hooks are
+     still never emitted because DSH has no background consolidation request.
    History tool-output pruning is aligned with Codex's live-history policy:
    gpt-5.5's `truncation_policy` is 10,000 tokens
    (models-manager/models.json), Codex multiplies it by the 1.2 serialization
@@ -1153,7 +1222,8 @@ provider.
    `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
    `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,
    `hooks-model-request`, `hooks-permission-allow`,
-   `hooks-permission-deny`, `hooks-mcp-tool`) covering
+   `hooks-permission-deny`, `hooks-mcp-tool`, `hooks-transcript`,
+   `hooks-env-exact`, `hooks-trust-config`) covering
    model-visible hook additional context, deny, `updatedInput` rewrites
    (`exec_command` and `view_image`), post-tool blocking, Stop continuation,
    config compatibility, hook cwd/environment probes, Pre/PostModelRequest
@@ -1161,13 +1231,22 @@ provider.
    token usage, ignored control output), PermissionRequest approval allow and
    deny (payload, no `tool_use_id`, model-visible tool result), and `mcp_tool`
    hook handlers (placeholder expansion, mock MCP server call log, model-visible
-   context and block output). Hook scenarios pass
+   context and block output), shadow rollout transcript semantics/timing/turn
+   IDs/0600 privacy, official-mode hook environment replay, and
+   `config.toml` `[hooks.state]` trusted-hash execution. Hook scenarios pass
    official `--dangerously-bypass-hook-trust` for trusted fixtures and wire the
    replica preset's `hooksBypassTrust`/`hookStates` (setting
    `hooksBypassTrust: false` for `hooks-untrusted`), and also validate captured
    `hook-log.jsonl` event sequences (and `stop-count`) so a scenario cannot
    pass by skipping hooks on both sides; `hooks-env` compares hook cwd/payload/
    environment probes and asserts the documented `MOCK_API_KEY` scrub residual;
+   `hooks-env-exact` sets `hooksEnvMode: "official"` and compares selected
+   snapshot keys (including `MOCK_API_KEY`, `DSH_HOME`, locale/proxy, and
+   normalized `PATH`); `hooks-transcript` compares filtered rollout
+   `response_item` sequences, `task_complete` timing, UUID `turn_id`/transcript
+   `turn_context` agreement, and transcript privacy; `hooks-trust-config` runs
+   without bypass trust and validates `config.toml` `[hooks.state]` trusted
+   hash injection and untrusted-sibling skip on both sides;
    `hooks-model-request` validates the Pre/Post JSONL payloads, ID relationships,
    token usage, and observer-output isolation; `hooks-permission-*` validate
    the PermissionRequest payload and exact model-visible allow/deny results;
@@ -1275,4 +1354,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 510 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 514 passing)

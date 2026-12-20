@@ -45,19 +45,23 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
   `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,
   `hooks-model-request`, `hooks-permission-allow`, `hooks-permission-deny`,
-  `hooks-mcp-tool`) covering
+  `hooks-mcp-tool`, `hooks-transcript`, `hooks-env-exact`,
+  `hooks-trust-config`) covering
   model-visible hook context/deny/`updatedInput`/post-block/Stop-continuation
   behavior, config compatibility, hook cwd/environment logs, Pre/PostModelRequest
-  observer payloads, PermissionRequest allow/deny, and `mcp_tool` handlers with
-  placeholder expansion. Hook scenarios
+  observer payloads, PermissionRequest allow/deny, `mcp_tool` handlers with
+  placeholder expansion, shadow rollout transcript semantics/timing/turn IDs,
+  official-mode hook environment replay, and `config.toml` `[hooks.state]`
+  trusted-hash execution. Hook scenarios
   pass official `--dangerously-bypass-hook-trust` for trusted fixtures and wire
   the replica preset's `hooksBypassTrust`/`hookStates`; `hooks-untrusted` sets
   `hooksBypassTrust: false` so both sides skip untrusted hooks. Captured
   `hook-log.jsonl` event sequences and `stop-count` are validated on every run,
-  and `--dump` writes request/header dumps plus captured hook files; hook
-  payload host-only residuals (transcript path format, `turn_id`, hook child
-  environment scrubbing, and the trust-state key/hash model) are documented in
-  `docs/PARITY.md`. `--dump` names include the
+  and `--dump` writes request/header dumps plus captured hook files; the
+  remaining hook residuals (shadow rollout simplifications, standalone-manual-
+  compaction turn IDs, default env scrubbing vs opt-in official mode, user-only
+  `config.toml` state reading, rollout-budget host accounting, and
+  `background_compaction`) are documented in `docs/PARITY.md`. `--dump` names include the
   model so multi-model runs do not overwrite each other. The official binary
   must be Codex 0.179.0 (verified via `--version`);
   profiles are hermetic by default.
@@ -117,7 +121,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      `<hook_prompt>` continuation when blocked (external subagents still use
      observe-only `subagent/end`);
    - regression tests added for both paths; hooks suite initially 38/38
-     passing (current suite 47/47; see item 16).
+     passing (current suite 51/51; see item 17).
 2. [x] **PreCompact/PostCompact + compaction selection/carryover**:
    - [x] PreCompact/PostCompact hooks via a bundle plugin loaded inside the
      preset's isolated `compaction` group (`src/compaction-entry.js`): wraps the
@@ -358,10 +362,37 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     - new parity scenarios `hooks-model-request`, `hooks-permission-allow`,
       `hooks-permission-deny`, and `hooks-mcp-tool` plus `hooks-config-compat`
       now expecting the executed PreModelRequest observer; hooks unit suite is
-      now 47/47 passing. Residuals (Interrupt timing/cancel harness,
+      was 47/47 passing at that step (current suite 51/51; see item 17). Residuals (Interrupt timing/cancel harness,
       background_compaction, rollout budget pricing, hidden MCP servers,
       non-exec approval error text, legacy forwarding transport) are documented
       in `docs/PARITY.md`.
+
+17. [x] **Round 4 hook residual convergence** — implemented bundle-only with
+    unit tests and deterministic parity scenarios:
+    - official-shaped shadow rollout JSONL transcripts (`src/hook-rollout.js`)
+      for `transcript_path`/`agent_transcript_path`, rebuilt from DSH session
+      events plus pending PostModelRequest response items, stored privately
+      under the hook output root (`sessions/YYYY/MM/DD/rollout-...jsonl`,
+      mode 0600), and cleaned on agent disposal/plugin dispose;
+    - deterministic per-(session, turn) UUID `turn_id` shared between
+      lifecycle/tool/model-request hooks, the transcript `turn_context`, and
+      the Responses transport's turn metadata (including pre-turn compaction);
+    - session-snapshot hook environments with default DSH scrubbing plus
+      `hooksEnvMode: "official"` for exact official replay (official
+      non-inheritable filtering applied);
+    - official trust `key`/`hash` compatibility (`<path>:<event>:<group>:<handler>`
+      and sorted-JSON/Toml-version SHA-256 identity validated against official
+      `app-server` `hooks/list`), `$CODEX_HOME/config.toml` `[hooks.state]`
+      `enabled`/`trusted_hash` reading (nested and inline tables), while
+      retaining legacy `file:` keys and previous hashes;
+    - PostModelRequest MCP `structuredContent.extra_codex_rollout_budget_units`
+      validation/summing (`modelRequestHookCharge`) mirroring Codex's billable/
+      invalid/overflow rules; host rollout-budget accounting remains a DSH
+      residual, as does `background_compaction`;
+    - new parity scenarios `hooks-transcript`, `hooks-env-exact`, and
+      `hooks-trust-config`; hooks unit suite is now 51/51 passing. Existing 13
+      hooks scenarios remain covered and strict headers/key-order/body checks
+      are unchanged.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
