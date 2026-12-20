@@ -562,6 +562,7 @@ function aliasForLocator(locator, aliasRoots) {
 
 export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
+  const pathlessHostSkills = options.pathlessHostSkills === true
   const { roots, projectRoot } = discoverSkillRoots(codexHome, cwd)
   const hostSkills = []
   const seenCanonicalPaths = new Set()
@@ -678,7 +679,7 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   }
   const hostRootsByOrder = new Map()
   for (const row of fileRows) {
-    if (row.kind !== 'host') continue
+    if (row.kind !== 'host' || pathlessHostSkills) continue
     if (!hostRootsByOrder.has(row.rootPath) || hostRootsByOrder.get(row.rootPath) > row.rootOrder) {
       hostRootsByOrder.set(row.rootPath, row.rootOrder)
     }
@@ -697,6 +698,10 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   const lines = []
   const usedRoots = new Set()
   for (const row of fileRows) {
+    if (row.kind === 'host' && pathlessHostSkills) {
+      lines.push(`- ${row.name}`)
+      continue
+    }
     let locator
     if (row.kind === 'host') {
       const alias = aliasForLocator(row.displayPath, rootPlan)
@@ -718,7 +723,7 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   let rootLines = rootPlan
     .filter((root) => usedRoots.has(root.name))
     .map((root) => `- \`${root.name}\` = \`${root.value}\``)
-  if (rootLines.length === 0) {
+  if (rootLines.length === 0 && !pathlessHostSkills) {
     const systemRoot = join(codexHome, 'skills', '.system')
     rootLines = [`- \`r0\` = \`${systemRoot}\``]
   }

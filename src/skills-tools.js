@@ -5,21 +5,178 @@
 
 import { open, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { renderCodeModeSignature } from './all-tools.js'
 
 const PAGE_SKILLS = 20
 const PAGE_CONTENT_CHARS = 32_000
 const MAX_RESOURCE_BYTES = 1024 * 1024
 const MAX_DESCRIPTION_CHARS = 1024
 
-function textOutput() {
+function jsonOutput(schema) {
   return {
-    schema: { type: 'string' },
+    schema,
     render: (_args, value) => [{
       type: 'text',
       text: typeof value === 'string' ? value : JSON.stringify(value ?? null),
     }],
   }
 }
+
+const AUTHORITY_SCHEMA = {
+  oneOf: [
+    {
+      type: 'object',
+      properties: { kind: { type: 'string', enum: ['host'] } },
+      required: ['kind'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      properties: { kind: { type: 'string', enum: ['cloud'] } },
+      required: ['kind'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      properties: { id: { type: 'string' }, kind: { type: 'string', enum: ['executor'] } },
+      required: ['id', 'kind'],
+      additionalProperties: false,
+    },
+  ],
+}
+
+const LIST_INPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    authority: {
+      anyOf: [
+        {
+          oneOf: [{
+            type: 'object',
+            properties: { kind: { type: 'string', enum: ['host'] } },
+            required: ['kind'],
+            additionalProperties: false,
+          }],
+        },
+        {
+          oneOf: [
+            {
+              type: 'object',
+              properties: { kind: { type: 'string', enum: ['cloud'] } },
+              required: ['kind'],
+              additionalProperties: false,
+            },
+            {
+              type: 'object',
+              properties: { kind: { type: 'string', enum: ['executor'] } },
+              required: ['kind'],
+              additionalProperties: false,
+            },
+          ],
+        },
+      ],
+    },
+    cursor: { type: 'string' },
+    plugin: { type: 'string' },
+  },
+  additionalProperties: false,
+}
+
+const READ_INPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    cursor: { type: 'string' },
+    package: { type: 'string' },
+    resource: { type: 'string' },
+    source: {
+      oneOf: [
+        {
+          type: 'object',
+          properties: { kind: { type: 'string', enum: ['cloud'] } },
+          required: ['kind'],
+          additionalProperties: false,
+        },
+        {
+          type: 'object',
+          properties: {
+            environment_id: { type: 'string' },
+            kind: { type: 'string', enum: ['executor'] },
+          },
+          required: ['environment_id', 'kind'],
+          additionalProperties: false,
+        },
+      ],
+    },
+  },
+  required: ['package'],
+}
+
+// DSH's enforced output-schema subset has no `type: ["string", "null"]`; a
+// oneOf renders identically through Code Mode's TypeScript declaration
+// renderer while validating the canonical JSON value returned by execute().
+const NULLABLE_STRING_SCHEMA = {
+  oneOf: [{ type: 'string' }, { type: 'null' }],
+}
+
+const LIST_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    next_cursor: NULLABLE_STRING_SCHEMA,
+    skills: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          authority: AUTHORITY_SCHEMA,
+          description: { type: 'string' },
+          main_resource: { type: 'string' },
+          name: { type: 'string' },
+          package: { type: 'string' },
+        },
+        required: ['authority', 'description', 'main_resource', 'name', 'package'],
+        additionalProperties: false,
+      },
+    },
+    warnings: { type: 'array', items: { type: 'string' } },
+  },
+  required: ['skills', 'warnings'],
+  additionalProperties: false,
+}
+
+const READ_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    contents: { type: 'string' },
+    installations: {
+      type: 'array',
+      items: {
+        oneOf: [
+          {
+            type: 'object',
+            properties: { package: { type: 'string' }, resource: { type: 'string' } },
+            required: ['package', 'resource'],
+            additionalProperties: false,
+          },
+          {
+            type: 'object',
+            properties: { environment_id: { type: 'string' }, skill_root: { type: 'string' } },
+            required: ['environment_id', 'skill_root'],
+            additionalProperties: false,
+          },
+        ],
+      },
+    },
+    installations_truncated: { type: 'boolean' },
+    next_cursor: NULLABLE_STRING_SCHEMA,
+    resource: { type: 'string' },
+    skill_root: NULLABLE_STRING_SCHEMA,
+  },
+  required: ['contents', 'resource'],
+  additionalProperties: false,
+}
+
+const SKILLS_LIST_DESCRIPTION = 'List skills, optionally filtered by plugin name or authority. Returns each skill\'s authority, package, and main_resource. Pass the package to skills.read, and pass next_cursor back as cursor to continue.'
+const SKILLS_READ_DESCRIPTION = 'Read a skill\'s instructions by passing its name as `package`. Cloud and executor skills also accept package IDs and aliases. To read a supporting file, also pass its relative path as `resource`.'
 
 function pageCursor(offset) {
   return Buffer.from(JSON.stringify({ offset }), 'utf8').toString('base64url')
@@ -52,6 +209,25 @@ function skillDirectory(skill, lookup) {
   return undefined
 }
 
+export const OFFICIAL_SKILLS_CODE_MODE_METADATA = Object.freeze({
+  skills__list: Object.freeze({
+    description: SKILLS_LIST_DESCRIPTION,
+    namespaceDescription: 'Tools in the skills namespace.',
+    signature: renderCodeModeSignature('skills__list', {
+      inputSchema: LIST_INPUT_SCHEMA,
+      outputSchema: LIST_OUTPUT_SCHEMA,
+    }),
+  }),
+  skills__read: Object.freeze({
+    description: SKILLS_READ_DESCRIPTION,
+    namespaceDescription: 'Tools in the skills namespace.',
+    signature: renderCodeModeSignature('skills__read', {
+      inputSchema: READ_INPUT_SCHEMA,
+      outputSchema: READ_OUTPUT_SCHEMA,
+    }),
+  }),
+})
+
 export function registerSkillsTools(ctx) {
   const skills = () => ctx.get('skills')
   const lookupFor = async (agent, signal) => {
@@ -72,23 +248,10 @@ export function registerSkillsTools(ctx) {
 
   ctx.tools.register({
     name: 'skills__list',
-    description: 'List skills, optionally filtered by plugin name or authority. Returns each skill\'s authority, package, and main_resource. Pass the package to skills.read, and pass next_cursor back as cursor to continue.',
-    parameters: {
-      type: 'object',
-      properties: {
-        authority: {
-          type: 'object',
-          properties: { kind: { type: 'string', enum: ['host'] } },
-          required: ['kind'],
-          additionalProperties: false,
-        },
-        plugin: { type: 'string' },
-        cursor: { type: 'string' },
-      },
-      additionalProperties: false,
-    },
+    description: SKILLS_LIST_DESCRIPTION,
+    parameters: LIST_INPUT_SCHEMA,
     isConcurrencySafe: () => true,
-    output: textOutput(),
+    output: jsonOutput(LIST_OUTPUT_SCHEMA),
     async execute(args, exec) {
       const service = skills()
       if (service === undefined) throw new Error('skills service is unavailable')
@@ -121,29 +284,20 @@ export function registerSkillsTools(ctx) {
           : `skill://${skill.name}/SKILL.md`,
       }))
       const nextOffset = offset + page.length
-      return JSON.stringify({
+      return {
         skills: listed,
         warnings,
         next_cursor: nextOffset < visible.length ? pageCursor(nextOffset) : null,
-      })
+      }
     },
   })
 
   ctx.tools.register({
     name: 'skills__read',
-    description: 'Read one page from a skill. Pass its provided package directly; root aliases are resolved automatically. Omit resource to read SKILL.md; to read another file, use the same package and pass the file\'s relative path as resource. For local skills, skill_root is the skill\'s absolute directory and can be used to locate bundled scripts. Pass next_cursor back as cursor to continue the same snapshot while it is cached; omit cursor to read again.',
-    parameters: {
-      type: 'object',
-      properties: {
-        package: { type: 'string' },
-        resource: { type: 'string' },
-        cursor: { type: 'string' },
-      },
-      required: ['package'],
-      additionalProperties: false,
-    },
+    description: SKILLS_READ_DESCRIPTION,
+    parameters: READ_INPUT_SCHEMA,
     isConcurrencySafe: () => true,
-    output: textOutput(),
+    output: jsonOutput(READ_OUTPUT_SCHEMA),
     async execute(args, exec) {
       const service = skills()
       if (service === undefined) throw new Error('skills service is unavailable')
@@ -240,7 +394,7 @@ export function registerSkillsTools(ctx) {
         ...(root === undefined ? {} : { skill_root: root }),
         next_cursor: end < contents.length ? pageCursor(end) : null,
       }
-      return JSON.stringify(result)
+      return result
     },
   })
 }

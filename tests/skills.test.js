@@ -2,6 +2,7 @@ import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildResponsesRequest, buildSkillsInstructions } from '../src/responses-transport.js'
@@ -40,6 +41,49 @@ test('DSH skills merge into Codex skills instructions with roots and package ent
     ])
     assert.doesNotMatch(noPackages, /skills\.read/)
     assert.doesNotMatch(noPackages, /How to use skills/)
+  })
+})
+
+test('hostSkillsRead exposes official Code Mode skills declarations and exec section', async () => {
+  await withCodexHome(async (root) => {
+    const { registerSkillsTools, OFFICIAL_SKILLS_CODE_MODE_METADATA } = await import('../src/skills-tools.js')
+    const { renderCodeModeSignature } = await import('../src/all-tools.js')
+    const toolMap = new Map()
+    registerSkillsTools({
+      tools: { register(definition) { toolMap.set(definition.name, definition); return () => {} } },
+      get: () => undefined,
+      workingDirectory: { async ensure() { return root } },
+    })
+    for (const name of ['skills__list', 'skills__read']) {
+      const definition = toolMap.get(name)
+      assert.equal(renderCodeModeSignature(name, {
+        inputSchema: definition.parameters,
+        outputSchema: definition.output.schema,
+      }), OFFICIAL_SKILLS_CODE_MODE_METADATA[name].signature)
+    }
+    const asset = JSON.parse(readFileSync(new URL('../assets/gpt-6.3-astra/additional_tools.json', import.meta.url), 'utf8'))
+    const assetExec = asset.flatMap((namespace) => namespace.tools ?? []).find((tool) => tool.name === 'exec')
+    const skillsSection = readFileSync(new URL('./fixtures/official-gpt-6.3-exec-skills-section.txt', import.meta.url), 'utf8')
+    const body = buildResponsesRequest({
+      model: 'gpt-6.3-astra',
+      system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+      messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+      tools: [assetExec, ...toolMap.values()],
+    }, {
+      ...applyCodexTransportDefaults({}),
+      skillsInstructions: true,
+      codexHome: root,
+      __permissionText: PERMISSIONS,
+      toolsContext: false,
+      includeDshSkills: false,
+      hostSkillsRead: true,
+    })
+    const additional = body.input.find((item) => item.type === 'additional_tools')
+    assert.equal(additional.tools.some((namespace) => namespace.name === 'skills'), false)
+    const execTool = additional.tools.find((namespace) => namespace.name === 'functions').tools.find((tool) => tool.name === 'exec')
+    assert.equal(execTool.description, `${assetExec.description}${skillsSection}`)
+    const skillsTools = toolMap.get('skills__list')
+    assert.equal(skillsTools.description, OFFICIAL_SKILLS_CODE_MODE_METADATA.skills__list.description)
   })
 })
 
@@ -122,9 +166,7 @@ test('classic and RLite expose the skills namespace only when pathless DSH skill
       tools: [{ name: 'exec', description: 'exec', parameters: { type: 'object', properties: {} } }, ...tools.slice(2)],
     }, config)
     const rliteAdditional = rlitePathless.input.find((item) => item.type === 'additional_tools')
-    const skillsNamespaceRlite = rliteAdditional.tools.find((namespace) => namespace.name === 'skills')
-    assert.ok(skillsNamespaceRlite)
-    assert.deepEqual(skillsNamespaceRlite.tools.map((tool) => tool.name), ['list', 'read'])
+    assert.equal(rliteAdditional.tools.some((namespace) => namespace.name === 'skills'), false)
   })
 })
 
@@ -347,7 +389,7 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
     const agent = { id: 'skills-agent', session: { id: 'skills-session' } }
     assert.ok(harness.tools.has('skills__list'))
     assert.ok(harness.tools.has('skills__read'))
-    const listed = JSON.parse(await harness.tools.get('skills__list').execute({}, { agent, signal: undefined }))
+    const listed = await harness.tools.get('skills__list').execute({}, { agent, signal: undefined })
     assert.equal(listed.warnings.length, 0)
     assert.equal(listed.next_cursor, null)
     assert.deepEqual(listed.skills.map((skill) => skill.name), ['big', 'demo', 'runtime'])
@@ -359,33 +401,33 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
     const runtimeEntry = listed.skills.find((skill) => skill.name === 'runtime')
     assert.equal(runtimeEntry.main_resource, 'skill://runtime/SKILL.md')
 
-    const hostOnly = JSON.parse(await harness.tools.get('skills__list').execute({ authority: { kind: 'host' } }, { agent, signal: undefined }))
+    const hostOnly = await harness.tools.get('skills__list').execute({ authority: { kind: 'host' } }, { agent, signal: undefined })
     assert.deepEqual(hostOnly.skills.map((skill) => skill.name), ['big', 'demo', 'runtime'])
     await assert.rejects(
       () => harness.tools.get('skills__list').execute({ authority: { kind: 'cloud' } }, { agent, signal: undefined }),
       /skill authority is not available/,
     )
 
-    const demoRead = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'demo' }, { agent, signal: undefined }))
+    const demoRead = await harness.tools.get('skills__read').execute({ package: 'demo' }, { agent, signal: undefined })
     assert.equal(demoRead.resource, 'SKILL.md')
     assert.equal(demoRead.contents, 'DEMO BODY')
     assert.equal(demoRead.skill_root, demoDir)
     assert.equal(demoRead.next_cursor, null)
-    const guide = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'demo', resource: 'references/guide.md' }, { agent, signal: undefined }))
+    const guide = await harness.tools.get('skills__read').execute({ package: 'demo', resource: 'references/guide.md' }, { agent, signal: undefined })
     assert.equal(guide.contents, 'GUIDE BODY')
     assert.equal(guide.resource, 'references/guide.md')
-    const runtimeRead = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'runtime' }, { agent, signal: undefined }))
+    const runtimeRead = await harness.tools.get('skills__read').execute({ package: 'runtime' }, { agent, signal: undefined })
     assert.equal(runtimeRead.contents, 'RUNTIME BODY')
     assert.equal(runtimeRead.skill_root, undefined)
-    const runtimeByUri = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'runtime', resource: 'skill://runtime/SKILL.md' }, { agent, signal: undefined }))
+    const runtimeByUri = await harness.tools.get('skills__read').execute({ package: 'runtime', resource: 'skill://runtime/SKILL.md' }, { agent, signal: undefined })
     assert.equal(runtimeByUri.resource, 'SKILL.md')
     assert.equal(runtimeByUri.contents, 'RUNTIME BODY')
     assert.equal(runtimeByUri.skill_root, undefined)
-    const runtimeBareUri = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'runtime', resource: 'skill://runtime' }, { agent, signal: undefined }))
+    const runtimeBareUri = await harness.tools.get('skills__read').execute({ package: 'runtime', resource: 'skill://runtime' }, { agent, signal: undefined })
     assert.equal(runtimeBareUri.contents, 'RUNTIME BODY')
-    const demoUri = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'demo', resource: 'skill://demo/SKILL.md' }, { agent, signal: undefined }))
+    const demoUri = await harness.tools.get('skills__read').execute({ package: 'demo', resource: 'skill://demo/SKILL.md' }, { agent, signal: undefined })
     assert.equal(demoUri.contents, 'DEMO BODY')
-    const demoUriResource = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'demo', resource: 'skill://demo/references/guide.md' }, { agent, signal: undefined }))
+    const demoUriResource = await harness.tools.get('skills__read').execute({ package: 'demo', resource: 'skill://demo/references/guide.md' }, { agent, signal: undefined })
     assert.equal(demoUriResource.contents, 'GUIDE BODY')
     for (const resource of ['skill://other/SKILL.md', 'skill://other', 'skill://../outside.txt', 'skill:///etc/passwd', 'skill://demo/../../outside.txt']) {
       await assert.rejects(
@@ -408,9 +450,9 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
       /exceeds the size limit/,
     )
 
-    const firstPage = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'big' }, { agent, signal: undefined }))
+    const firstPage = await harness.tools.get('skills__read').execute({ package: 'big' }, { agent, signal: undefined })
     assert.ok(firstPage.next_cursor, 'long skill body must page')
-    const secondPage = JSON.parse(await harness.tools.get('skills__read').execute({ package: 'big', cursor: firstPage.next_cursor }, { agent, signal: undefined }))
+    const secondPage = await harness.tools.get('skills__read').execute({ package: 'big', cursor: firstPage.next_cursor }, { agent, signal: undefined })
     assert.equal(firstPage.contents + secondPage.contents, bigContent)
     assert.equal(secondPage.next_cursor, null)
 

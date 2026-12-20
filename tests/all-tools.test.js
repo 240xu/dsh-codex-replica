@@ -138,3 +138,23 @@ test('preset config propagates the structured catalog opt-in', async () => {
     resetPresetTransportConfig()
   }
 })
+
+test('preset config propagates host skills and Code Mode description prefix options', async () => {
+  const { presetConfigOverrides, resetPresetTransportConfig, setPresetTransportConfig } = await import('../src/preset-config.js')
+  try {
+    setPresetTransportConfig({
+      features: { pathless_host_skills: true, host_skills_read: false },
+      indirect_description_prefixes: { namespaces: { skills: 'Skills guidance.' } },
+      functions_namespace_functions_description_prefixes: { plugin_tool: 'Plugin guidance.' },
+      namespace_descriptions: { editor: 'Editor tools.' },
+    })
+    const overrides = presetConfigOverrides({})
+    assert.equal(overrides.pathlessHostSkills, true)
+    assert.equal(overrides.hostSkillsRead, false)
+    assert.deepEqual(overrides.indirectDescriptionPrefixes, { namespaces: { skills: 'Skills guidance.' } })
+    assert.deepEqual(overrides.functionsNamespaceFunctionPrefixes, { plugin_tool: 'Plugin guidance.' })
+    assert.deepEqual(overrides.namespaceDescriptions, { editor: 'Editor tools.' })
+  } finally {
+    resetPresetTransportConfig()
+  }
+})

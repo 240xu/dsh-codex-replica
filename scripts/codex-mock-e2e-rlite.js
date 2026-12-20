@@ -268,12 +268,21 @@ async function run() {
     if (first.input[0]?.type !== 'additional_tools') fail('additional_tools must be the first input item')
     const assetNamespaces = new Set(assets.additionalTools.map((namespace) => namespace.name))
     const assetPart = first.input[0].tools.filter((namespace) => assetNamespaces.has(namespace.name))
-    if (JSON.stringify(assetPart) !== JSON.stringify(assets.additionalTools)) fail('additional_tools do not match the pinned GPT-6 asset')
-    for (const namespace of first.input[0].tools.filter((entry) => !assetNamespaces.has(entry.name))) {
-      if (namespace.name !== 'skills' || JSON.stringify(namespace.tools.map((tool) => tool.name)) !== JSON.stringify(['list', 'read'])) {
-        fail(`unexpected dynamic additional_tools namespace: ${JSON.stringify(namespace)}`)
-      }
+    const skillsExecSection = await readFile(join(root, 'tests', 'fixtures', 'official-gpt-6.3-exec-skills-section.txt'), 'utf8')
+    const assetExec = assets.additionalTools.find((namespace) => namespace.name === 'functions')?.tools?.find((tool) => tool.name === 'exec')?.description
+    const actualFunctions = assetPart.find((namespace) => namespace.name === 'functions')
+    const actualExec = actualFunctions?.tools?.find((tool) => tool.name === 'exec')?.description
+    if (assetExec === undefined || actualExec === undefined || !String(actualExec).startsWith(String(assetExec))) {
+      fail('functions exec description does not start from the pinned GPT-6 asset')
     }
+    if (!String(actualExec).endsWith(skillsExecSection)) fail('functions exec description missing the official skills section')
+    const normalizedAssetPart = JSON.parse(JSON.stringify(assetPart))
+    const normalizedFunctions = normalizedAssetPart.find((namespace) => namespace.name === 'functions')
+    const normalizedExec = normalizedFunctions?.tools?.find((tool) => tool.name === 'exec')
+    if (normalizedExec !== undefined) normalizedExec.description = assetExec
+    if (JSON.stringify(normalizedAssetPart) !== JSON.stringify(assets.additionalTools)) fail('additional_tools do not match the pinned GPT-6 asset')
+    const dynamicNamespaces = first.input[0].tools.filter((entry) => !assetNamespaces.has(entry.name))
+    if (dynamicNamespaces.length > 0) fail(`unexpected dynamic additional_tools namespaces: ${JSON.stringify(dynamicNamespaces.map((namespace) => namespace.name))}`)
     if (first.input[1]?.content?.[0]?.text !== assets.instructions) fail('GPT-6 base instructions were not used')
     if (first.input[2]?.content?.some((part) => String(part.text).startsWith('<permissions instructions>')) !== true) fail('permissions developer block missing')
     if (first.input[3]?.content?.[0]?.text !== assets.multiAgentRole) fail('multi_agent_role block missing')

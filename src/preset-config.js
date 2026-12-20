@@ -14,7 +14,23 @@ export function setPresetTransportConfig(config = {}) {
   if (config.mcpTools !== undefined) next.mcpTools = config.mcpTools
   if (config.extraTools !== undefined) next.extraTools = Array.isArray(config.extraTools) ? [...config.extraTools] : []
   if (config.includeDshSkills !== undefined) next.includeDshSkills = config.includeDshSkills !== false
+  if (config.hostSkillsRead !== undefined || config.features?.host_skills_read !== undefined) {
+    next.hostSkillsRead = config.hostSkillsRead === true || config.features?.host_skills_read === true
+  }
+  if (config.pathlessHostSkills !== undefined || config.features?.pathless_host_skills !== undefined) {
+    next.pathlessHostSkills = config.pathlessHostSkills === true || config.features?.pathless_host_skills === true
+  }
   if (config.updatePlanEnabled !== undefined) next.updatePlanEnabled = config.updatePlanEnabled === true
+  const indirect = config.indirectDescriptionPrefixes !== undefined
+    ? config.indirectDescriptionPrefixes
+    : (config.indirect_description_prefixes ?? config.modelMessages?.tools?.indirect_description_prefixes)
+  if (indirect !== undefined) next.indirectDescriptionPrefixes = indirect
+  const functionPrefixes = config.functionsNamespaceFunctionPrefixes
+    ?? config.functions_namespace_functions_description_prefixes
+    ?? config.modelMessages?.tools?.functions_namespace_functions_description_prefixes
+  if (functionPrefixes !== undefined) next.functionsNamespaceFunctionPrefixes = functionPrefixes
+  const namespaceDescriptions = config.namespaceDescriptions ?? config.namespace_descriptions
+  if (namespaceDescriptions !== undefined) next.namespaceDescriptions = namespaceDescriptions
   if (config.codeModeAllToolsSchema !== undefined || config.features?.code_mode_all_tools_schema !== undefined) {
     next.codeModeAllToolsSchema = codeModeAllToolsSchemaEnabled(config)
   }
@@ -44,7 +60,7 @@ export function presetConfigOverrides(config = {}) {
   const preset = getPresetTransportConfig()
   const overrides = {}
   for (const key of [
-    'mcpTools', 'extraTools', 'includeDshSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel',
+    'mcpTools', 'extraTools', 'includeDshSkills', 'hostSkillsRead', 'pathlessHostSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel', 'indirectDescriptionPrefixes', 'functionsNamespaceFunctionPrefixes', 'namespaceDescriptions',
     'hooksEnabled', 'hookModel', 'hooksTrustProject', 'hooksBypassTrust', 'hookStates', 'hookOutputDir',
   ]) {
     if (preset[key] !== undefined) overrides[key] = preset[key]

@@ -381,3 +381,28 @@ test('includeUsage=false still explains package entries when pathless skills exi
     await rm(root, { recursive: true, force: true })
   }
 })
+
+
+test('pathlessHostSkills renders official bare host names without skill roots or usage block', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-pathless-skills-'))
+  try {
+    await mkdir(join(root, 'skills', '.system', 'builtin'), { recursive: true })
+    await writeFile(join(root, 'skills', '.system', 'builtin', 'SKILL.md'), '---\nname: builtin\ndescription: Built in\n---\n', 'utf8')
+    await mkdir(join(root, 'skills', 'custom-skill'), { recursive: true })
+    await writeFile(join(root, 'skills', 'custom-skill', 'SKILL.md'), '---\nname: custom-skill\ndescription: Custom\n---\n', 'utf8')
+    const noUsage = buildSkillsInstructions(root, false, [], { pathlessHostSkills: true })
+    assert.equal(noUsage, `<skills_instructions>
+## Skills
+A skill is a set of local instructions to follow that is stored in a \`SKILL.md\` file. Below is the list of skills that can be used. Each entry includes a name. Pass the listed name as \`package\` to \`skills.read\`.
+### Available skills
+- builtin
+- custom-skill
+</skills_instructions>`)
+    const withUsage = buildSkillsInstructions(root, true, [], { pathlessHostSkills: true })
+    assert.match(withUsage, /- Discovery: The list above is the skills available in this session \(name\)\. Skill bodies live on disk\./)
+    assert.match(withUsage, /pass the listed name as `package` to `skills\.read`/)
+    assert.equal(withUsage.includes('### Skill roots'), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

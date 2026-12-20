@@ -258,7 +258,7 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
   })
 }
 
-function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -273,6 +273,8 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
     'includeDshSkills: false',
     `          hooksBypassTrust: ${bypassHookTrust === true}`,
   ]
+  if (hostSkillsRead === true) trustConfig.push('          hostSkillsRead: true')
+  if (pathlessHostSkills === true) trustConfig.push('          pathlessHostSkills: true')
   if (hookStates !== undefined) trustConfig.push(`          hookStates: ${JSON.stringify(hookStates)}`)
   if (reviewModel !== undefined) trustConfig.push(`          reviewModel: ${JSON.stringify(reviewModel)}`)
   block = block.replace('includeDshSkills: true', trustConfig.join('\n'))
@@ -311,7 +313,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, additionalWritableRoots, mcpServers = [] }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -354,7 +356,7 @@ ${additionalWritableRoots.map((root) => `      - ${JSON.stringify(root)}`).join(
         args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]
         failOnStartupError: true`).join('\n    ')}
 `
-  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig)}
+  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills)}
 ${sandboxPolicyConfig}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
@@ -1597,6 +1599,24 @@ function rliteStoreErrorScenario() {
       responses: [
         { output: [{ id: 'ctc_store_error', type: 'custom_tool_call', status: 'completed', call_id: 'call_store_error', name: 'exec', input: source }] },
         okResponse('STORE-ERROR-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteAllToolsSkillsScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Print ALL_TOOLS from code mode and report.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_alltools_skills', type: 'custom_tool_call', status: 'completed', call_id: 'call_alltools_skills', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS))\n' }] },
+        okResponse('ALLTOOLS-SKILLS-DONE'),
       ],
     },
   }
@@ -4041,6 +4061,9 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     usePrompt,
     additionalWritableRoots,
     mcpServers,
+    officialEnable,
+    hostSkillsRead,
+    pathlessHostSkills,
   } = scenario
   const scenarioCwd = scenario.cwd
   const workRoot = await createIsolatedWorkRoot('codex-official-parity-')
@@ -4128,6 +4151,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       const officialArgs = [
         'exec', '--skip-git-repo-check', '-C', runCwd, '-m', model, '-s', sandbox,
         ...resolvedAdditionalWritableRoots.flatMap((root) => ['--add-dir', root]),
+        ...(Array.isArray(officialEnable) ? officialEnable.flatMap((feature) => ['--enable', feature]) : []),
         ...(bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
         ...providerConfig,
         ...officialImageArgs,
@@ -4209,6 +4233,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       hookStates,
       additionalWritableRoots: resolvedAdditionalWritableRoots,
       mcpServers: resolvedMcpServers,
+      hostSkillsRead,
+      pathlessHostSkills,
     }))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
@@ -4694,6 +4720,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteContentHelperScenario()]
   : args.scenario === 'rlite-exit'
     ? [rliteExitScenario()]
+  : args.scenario === 'rlite-alltools-skills'
+    ? [rliteAllToolsSkillsScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'

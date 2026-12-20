@@ -404,17 +404,27 @@ export function parseNamespaceDeclarationSuffix(suffix) {
   }
 }
 
+function prependParagraph(prefix, text) {
+  if (typeof prefix !== 'string' || prefix.length === 0) return text
+  return text.length === 0 ? prefix : `${prefix}\n\n${text}`
+}
+
 export function composeCodeModeDescription(metadata = {}, catalogFormat = 'legacy') {
   let description = String(metadata.description ?? '')
+  if (typeof metadata.functionPrefix === 'string' && metadata.functionPrefix.length > 0) {
+    description = prependParagraph(metadata.functionPrefix, description)
+  }
   const namespace = typeof metadata.namespaceDescription === 'string'
     ? metadata.namespaceDescription.trim()
     : ''
   if (namespace.length > 0) description += `\n\n${namespace}`
-  if (catalogFormat === 'structured') return description
+  if (catalogFormat === 'structured') {
+    return typeof metadata.prefix === 'string' ? prependParagraph(metadata.prefix, description) : description
+  }
   if (typeof metadata.signature === 'string') {
     description += `${EXEC_TOOL_DECLARATION_MARKER}${metadata.signature}${EXEC_TOOL_DECLARATION_SUFFIX}`
   }
-  return description
+  return typeof metadata.prefix === 'string' ? prependParagraph(metadata.prefix, description) : description
 }
 
 export function codeModeToolEntry({ name, metadata, catalogFormat = 'legacy' }) {

@@ -1,0 +1,20 @@
+
+
+## skills
+Tools in the skills namespace.
+
+### `skills__list`
+List skills, optionally filtered by plugin name or authority. Returns each skill's authority, package, and main_resource. Pass the package to skills.read, and pass next_cursor back as cursor to continue.
+
+exec tool declaration:
+```ts
+declare const tools: { skills__list(args: { authority?: { kind: "host"; } | { kind: "cloud"; } | { kind: "executor"; }; cursor?: string; plugin?: string; }): Promise<{ next_cursor?: string | null; skills: Array<{ authority: { kind: "host"; } | { kind: "cloud"; } | { id: string; kind: "executor"; }; description: string; main_resource: string; name: string; package: string; }>; warnings: Array<string>; }>; };
+```
+
+### `skills__read`
+Read a skill's instructions by passing its name as `package`. Cloud and executor skills also accept package IDs and aliases. To read a supporting file, also pass its relative path as `resource`.
+
+exec tool declaration:
+```ts
+declare const tools: { skills__read(args: { cursor?: string; package: string; resource?: string; source?: { kind: "cloud"; } | { environment_id: string; kind: "executor"; }; }): Promise<{ contents: string; installations?: Array<{ package: string; resource: string; } | { environment_id: string; skill_root: string; }>; installations_truncated?: boolean; next_cursor?: string | null; resource: string; skill_root?: string | null; }>; };
+```

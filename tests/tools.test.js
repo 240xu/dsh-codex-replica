@@ -2468,11 +2468,11 @@ test('Code Mode ALL_TOOLS generates MCP, skills, and unknown tool declarations',
     assert.equal(entries.get('skills__list'),
       'List skills, optionally filtered by plugin name or authority. Returns each skill\'s authority, package, and main_resource. Pass the package to skills.read, and pass next_cursor back as cursor to continue.\n\n'
       + 'Tools in the skills namespace.\n\n'
-      + 'exec tool declaration:\n```ts\ndeclare const tools: { skills__list(args: { authority?: { kind: "host"; }; cursor?: string; plugin?: string; }): Promise<string>; };\n```')
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { skills__list(args: { authority?: { kind: "host"; } | { kind: "cloud"; } | { kind: "executor"; }; cursor?: string; plugin?: string; }): Promise<{ next_cursor?: string | null; skills: Array<{ authority: { kind: "host"; } | { kind: "cloud"; } | { id: string; kind: "executor"; }; description: string; main_resource: string; name: string; package: string; }>; warnings: Array<string>; }>; };\n```')
     assert.equal(entries.get('skills__read'),
-      'Read one page from a skill. Pass its provided package directly; root aliases are resolved automatically. Omit resource to read SKILL.md; to read another file, use the same package and pass the file\'s relative path as resource. For local skills, skill_root is the skill\'s absolute directory and can be used to locate bundled scripts. Pass next_cursor back as cursor to continue the same snapshot while it is cached; omit cursor to read again.\n\n'
+      'Read a skill\'s instructions by passing its name as `package`. Cloud and executor skills also accept package IDs and aliases. To read a supporting file, also pass its relative path as `resource`.\n\n'
       + 'Tools in the skills namespace.\n\n'
-      + 'exec tool declaration:\n```ts\ndeclare const tools: { skills__read(args: { cursor?: string; package: string; resource?: string; }): Promise<string>; };\n```')
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { skills__read(args: { cursor?: string; package: string; resource?: string; source?: { kind: "cloud"; } | { environment_id: string; kind: "executor"; }; }): Promise<{ contents: string; installations?: Array<{ package: string; resource: string; } | { environment_id: string; skill_root: string; }>; installations_truncated?: boolean; next_cursor?: string | null; resource: string; skill_root?: string | null; }>; };\n```')
 
     assert.equal(entries.get('plugin_tool'),
       'Plugin fallback.\n\n'
@@ -2483,6 +2483,158 @@ test('Code Mode ALL_TOOLS generates MCP, skills, and unknown tool declarations',
   } finally {
     await dispose()
     resetMcpServerInstructions()
+  }
+})
+
+test('Code Mode ALL_TOOLS exposes official update_plan metadata when enabled', async () => {
+  const { tools, dispose } = makeExecHarness({ config: { enableUpdatePlan: true } })
+  try {
+    const result = await tools.get('exec').execute({
+      input: 'text(JSON.stringify(ALL_TOOLS))',
+    }, {
+      agent: { id: 'alltools-update-plan', session: { id: 'alltools-update-plan-session' } },
+      callId: 'call-alltools-update-plan',
+      signal: undefined,
+    })
+    const entries = new Map(JSON.parse(/Output:\n(\[.*\])/.exec(result)[1]).map((entry) => [entry.name, entry.description]))
+    assert.equal(entries.get('update_plan'),
+      'Updates the task plan.\n'
+      + 'Provide an optional explanation and a list of plan items, each with a step and status.\n'
+      + 'At most one step can be in_progress at a time.\n'
+      + '\n\nexec tool declaration:\n```ts\ndeclare const tools: { update_plan(args: {\n'
+      + '  // Optional explanation for this plan update.\n'
+      + '  explanation?: string;\n'
+      + '  // The list of steps\n'
+      + '  plan: Array<{\n'
+      + '  // Step status.\n'
+      + '  status: "pending" | "in_progress" | "completed";\n'
+      + '  // Task step text.\n'
+      + '  step: string;\n'
+      + '}>;\n'
+      + '}): Promise<unknown>; };\n```')
+  } finally {
+    await dispose()
+  }
+})
+
+test('Code Mode ALL_TOOLS applies indirect description prefixes and custom namespace descriptions', async () => {
+  const { setMcpServerInstructions, resetMcpServerInstructions } = await import('../src/mcp-state.js')
+  setMcpServerInstructions('open-design', 'Design server instructions.')
+  const { tools, dispose } = makeExecHarness({
+    services: { skills: {} },
+    config: {
+      indirectDescriptionPrefixes: {
+        namespaces: {
+          skills: 'Skill namespace guidance.',
+          editor: 'Editor namespace prefix.',
+          functions: 'Functions namespace prefix.',
+        },
+        mcp_servers: { 'open-design': 'Design server prefix.' },
+        builtin_tool_namespaces: { clock: 'Clock header only.' },
+      },
+      functionsNamespaceFunctionPrefixes: { plugin_tool: 'Plugin function guidance.' },
+      namespaceDescriptions: { editor: 'Configured editor tools.' },
+    },
+  })
+  try {
+    tools.set('mcp__open-design__get_file', {
+      name: 'mcp__open-design__get_file',
+      description: 'Read a design file',
+      parameters: { type: 'object', properties: { file_id: { type: 'string' } }, required: ['file_id'], additionalProperties: false },
+      execute: async () => 'x',
+    })
+    tools.set('editor__apply_patch', {
+      name: 'editor__apply_patch',
+      description: 'Apply an editor patch.',
+      parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'], additionalProperties: false },
+      execute: async () => 'x',
+    })
+    tools.set('plugin_tool', {
+      name: 'plugin_tool',
+      description: 'Plugin fallback.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => 'x',
+    })
+    const result = await tools.get('exec').execute({
+      input: 'text(JSON.stringify(ALL_TOOLS))',
+    }, {
+      agent: { id: 'alltools-prefixes', session: { id: 'alltools-prefixes-session' } },
+      callId: 'call-alltools-prefixes',
+      signal: undefined,
+    })
+    const entries = new Map(JSON.parse(/Output:\n(\[.*\])/.exec(result)[1]).map((entry) => [entry.name, entry.description]))
+    assert.match(entries.get('skills__list'), /^Skill namespace guidance\.\n\nList skills,/)
+    assert.match(entries.get('skills__read'), /^Skill namespace guidance\.\n\nRead a skill's instructions/)
+    assert.match(entries.get('mcp__open_design__get_file'),
+      /^Design server prefix\.\n\nRead a design file\n\nDesign server instructions\.\n\nexec tool declaration:/)
+    assert.equal(entries.get('editor__apply_patch'),
+      'Editor namespace prefix.\n\nApply an editor patch.\n\nConfigured editor tools.\n\n'
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { editor__apply_patch(args: { input: string; }): Promise<unknown>; };\n```')
+    assert.equal(entries.get('plugin_tool'),
+      'Functions namespace prefix.\n\nPlugin function guidance.\n\nPlugin fallback.\n\n'
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { plugin_tool(args: {}): Promise<unknown>; };\n```')
+    // builtin_tool_namespaces annotates namespace headers only, not flat ALL_TOOLS entries.
+    assert.equal(entries.get('clock__curr_time').startsWith('Clock header only.'), false)
+    assert.equal(entries.get('clock__curr_time').startsWith('Functions namespace prefix.'), false)
+  } finally {
+    await dispose()
+    resetMcpServerInstructions()
+  }
+})
+
+test('Code Mode ALL_TOOLS defaults custom namespaces and rejects conflicting indirect prefixes', async () => {
+  const { tools, dispose } = makeExecHarness({
+    config: {
+      indirectDescriptionPrefixes: {
+        namespaces: { demo: 'Demo guidance.' },
+        builtin_tool_namespaces: { demo: 'Different guidance.' },
+      },
+    },
+  })
+  try {
+    tools.set('demo__tool', {
+      name: 'demo__tool',
+      description: 'Demo tool.',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => 'x',
+    })
+    await assert.rejects(
+      () => tools.get('exec').execute({
+        input: 'text(JSON.stringify(ALL_TOOLS))',
+      }, {
+        agent: { id: 'alltools-conflict', session: { id: 'alltools-conflict-session' } },
+        callId: 'call-alltools-conflict',
+        signal: undefined,
+      }),
+      /Conflicting indirect description prefixes for namespace `demo`/,
+    )
+  } finally {
+    await dispose()
+  }
+})
+
+test('Code Mode ALL_TOOLS gives unknown custom namespaces the official default namespace description', async () => {
+  const { tools, dispose } = makeExecHarness()
+  try {
+    tools.set('demo__tool', {
+      name: 'demo__tool',
+      description: 'Demo tool.',
+      parameters: { type: 'object', properties: {}, additionalProperties: false },
+      execute: async () => 'x',
+    })
+    const result = await tools.get('exec').execute({
+      input: 'text(JSON.stringify(ALL_TOOLS))',
+    }, {
+      agent: { id: 'alltools-custom-ns', session: { id: 'alltools-custom-ns-session' } },
+      callId: 'call-alltools-custom-ns',
+      signal: undefined,
+    })
+    const entries = new Map(JSON.parse(/Output:\n(\[.*\])/.exec(result)[1]).map((entry) => [entry.name, entry.description]))
+    assert.equal(entries.get('demo__tool'),
+      'Demo tool.\n\nTools in the demo namespace.\n\n'
+      + 'exec tool declaration:\n```ts\ndeclare const tools: { demo__tool(args: {}): Promise<unknown>; };\n```')
+  } finally {
+    await dispose()
   }
 })
 

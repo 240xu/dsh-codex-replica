@@ -44,8 +44,13 @@ export function apply(ctx, config = {}) {
     mcpTools: config.mcpTools,
     extraTools: config.extraTools,
     includeDshSkills: config.includeDshSkills,
+    hostSkillsRead: config.hostSkillsRead ?? config.features?.host_skills_read,
+    pathlessHostSkills: config.pathlessHostSkills ?? config.features?.pathless_host_skills,
     updatePlanEnabled: config.enableUpdatePlan === true,
     codeModeAllToolsSchema: config.codeModeAllToolsSchema ?? config.features?.code_mode_all_tools_schema,
+    indirectDescriptionPrefixes: config.indirectDescriptionPrefixes ?? config.indirect_description_prefixes,
+    functionsNamespaceFunctionPrefixes: config.functionsNamespaceFunctionPrefixes ?? config.functions_namespace_functions_description_prefixes,
+    namespaceDescriptions: config.namespaceDescriptions ?? config.namespace_descriptions,
     reviewModel: config.reviewModel ?? config.review_model,
     hooksEnabled: config.hooks !== false,
     hookModel: config.hookModel,
@@ -105,8 +110,12 @@ export function apply(ctx, config = {}) {
       return next()
     })
   }
+  const hostSkillsRead = config.hostSkillsRead ?? config.features?.host_skills_read
+  const pathlessHostSkills = config.pathlessHostSkills ?? config.features?.pathless_host_skills
   const disposeTools = registerTools(ctx, {
     ...config,
+    ...(hostSkillsRead === undefined ? {} : { hostSkillsRead: hostSkillsRead === true }),
+    ...(pathlessHostSkills === undefined ? {} : { pathlessHostSkills: pathlessHostSkills === true }),
     modeOf: (agent) => resolveMode(agent, state),
   })
   ctx.effect(() => disposeTools, 'codex-replica tools')

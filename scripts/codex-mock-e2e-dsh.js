@@ -374,9 +374,13 @@ async function runRliteScenario() {
     if (!additional) fail('RLite DSH additional_tools missing')
     const functionNames = additional.tools.find((namespace) => namespace.name === 'functions')?.tools.map((tool) => tool.name) ?? []
     if (functionNames.some((name) => name.startsWith('mcp__'))) fail(`RLite MCP tool leaked into additional_tools: ${JSON.stringify(functionNames)}`)
-    const rliteSkills = additional.tools.find((namespace) => namespace.name === 'skills')
-    if (!rliteSkills || JSON.stringify(rliteSkills.tools.map((tool) => tool.name)) !== JSON.stringify(['list', 'read'])) {
-      fail(`RLite additional_tools missing skills namespace: ${JSON.stringify(additional.tools.map((namespace) => namespace.name))}`)
+    if (additional.tools.some((namespace) => namespace.name === 'skills')) {
+      fail(`RLite CodeModeOnly additional_tools must not expose the skills namespace: ${JSON.stringify(additional.tools.map((namespace) => namespace.name))}`)
+    }
+    const rliteExec = additional.tools.find((namespace) => namespace.name === 'functions')?.tools.find((tool) => tool.name === 'exec')
+    const rliteExecDescription = String(rliteExec?.description ?? '')
+    for (const expected of ['## skills', '### `skills__list`', '### `skills__read`', 'Tools in the skills namespace.']) {
+      if (!rliteExecDescription.includes(expected)) fail(`RLite exec description missing ${expected}`)
     }
     const toolsText = findToolsText(first)
     if (!String(toolsText).includes('- mcp__mock: Mock MCP server for Codex Replica integration tests.')) fail(`RLite deferred context missing MCP namespace: ${JSON.stringify(toolsText)}`)

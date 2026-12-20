@@ -20,6 +20,13 @@ import { buildSkillsCatalog, PACKAGE_GUIDANCE } from './skills-discovery.js'
 import { reviewRubricText } from './modes.js'
 import { adjustReviewEffort, resolveReviewModel } from './review.js'
 import { applyStructuredExecDescription, codeModeAllToolsSchemaEnabled } from './all-tools.js'
+import {
+  CODEX_NESTED_BLOCKED_TOOLS,
+  CODEX_NESTED_TOOL_NAME_MAP,
+  augmentCodeModeExecDescription,
+  resolveCodeModeToolMeta,
+  resolveDescriptionPrefixes,
+} from './code-mode-meta.js'
 import { getCompactionCarryover, getCompactionTriggerMetadata, getCompactionTurnModel } from './compaction-state.js'
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
@@ -366,6 +373,33 @@ function filterRliteAdditionalTools(additionalTools, options, isReview, isSubage
   return filtered
 }
 
+function codeModeExecEntries(tools, config, skillsToolsVisible) {
+  const entries = []
+  const seen = new Set()
+  const prefixes = resolveDescriptionPrefixes(config)
+  const deferredMcp = mcpToolMode(config) !== 'direct'
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const dshName = tool?.name
+    if (typeof dshName !== 'string' || dshName.length === 0) continue
+    if (CODEX_NESTED_BLOCKED_TOOLS.has(dshName)) continue
+    if ((dshName === 'skills__list' || dshName === 'skills__read') && !skillsToolsVisible) continue
+    if (dshName.startsWith('mcp__') && deferredMcp) continue
+    const resolved = resolveCodeModeToolMeta({
+      dshName,
+      description: tool.description,
+      tool,
+      config,
+      prefixes,
+    })
+    if (resolved.namespace === 'goals' || resolved.namespace === 'message_user') continue
+    const exposedName = CODEX_NESTED_TOOL_NAME_MAP.get(dshName) ?? dshName
+    if (seen.has(exposedName)) continue
+    seen.add(exposedName)
+    entries.push({ ...resolved, exposedName })
+  }
+  return entries
+}
+
 // Codex's V1 multi-agent surface exposes list_agent_models as a nested code
 // mode tool inside exec (not as a direct RLite additional tool). Port the
 // missing exec description section for classic-session -> RLite switches.
@@ -506,7 +540,8 @@ export function dshSkillsFromMessages(messages) {
 export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkills = [], options = {}) {
   const codexHome = skillRoot
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
-  const { rootLines, available, hasPackages } = buildSkillsCatalog(codexHome, dshSkills, { cwd })
+  const pathlessHostSkills = options.pathlessHostSkills === true
+  const { rootLines, available, hasPackages } = buildSkillsCatalog(codexHome, dshSkills, { cwd, pathlessHostSkills })
   const skillRoots = rootLines.join('\n')
   const packageUsage = hasPackages
     ? `\n${PACKAGE_GUIDANCE}`
@@ -514,14 +549,32 @@ export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkill
   const packageNote = hasPackages && !includeUsage
     ? `${PACKAGE_GUIDANCE.replace(/^- /u, '')}\n`
     : ''
-  const instructions = `<skills_instructions>
-## Skills
-A skill is a set of local instructions to follow that is stored in a \`SKILL.md\` file. Below is the list of skills that can be used. Each entry includes a name and a short path that can be expanded into an absolute path using the skill roots table.
-### Skill roots
-${skillRoots}
-${packageNote}### Available skills
-${available}
-### How to use skills
+  const intro = pathlessHostSkills
+    ? 'A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name. Pass the listed name as `package` to `skills.read`.'
+    : 'A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name and a short path that can be expanded into an absolute path using the skill roots table.'
+  const rootsSection = rootLines.length > 0
+    ? `### Skill roots\n${skillRoots}\n`
+    : ''
+  const howToUse = pathlessHostSkills
+    ? `### How to use skills
+- Discovery: The list above is the skills available in this session (name). Skill bodies live on disk.
+- Trigger rules: If the user names a skill (with \`$SkillName\` or plain text) OR the task clearly matches a skill's name shown above, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.
+- Missing/blocked: If a named skill isn't in the list or its \`SKILL.md\` can't be read, say so briefly and continue with the best fallback.${packageUsage}
+- How to use a skill (progressive disclosure):
+  1) After deciding to use a skill, the main agent must pass the listed name as \`package\` to \`skills.read\` and read its \`SKILL.md\` completely before taking task actions. If a read is truncated or paginated, continue until EOF.
+  2) When \`SKILL.md\` references relative paths (e.g., \`scripts/foo.py\`), resolve them relative to the directory containing that \`SKILL.md\` first, and only consider other paths if needed.
+  3) If \`SKILL.md\` points to extra folders such as \`references/\`, use its routing instructions to identify the files required for the task. The main agent must read each required instruction or reference file itself before acting on it. Do not delegate reading, summarizing, or interpreting skill instructions to a subagent. Subagents may still perform task work when the selected skill allows it.
+  4) If \`scripts/\` exist, prefer running or patching them instead of retyping large code blocks.
+  5) If \`assets/\` or templates exist, reuse them instead of recreating from scratch.
+- Coordination and sequencing:
+  - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.
+  - Announce which skill(s) you're using and why (one short line). If you skip an obvious skill, say why.
+- Context hygiene:
+  - Progressive disclosure applies to selecting relevant files, not partially reading a selected instruction file. Do not load unrelated references, scripts, or assets.
+  - Avoid deep reference-chasing: prefer opening only files directly linked from \`SKILL.md\` unless you're blocked.
+  - When variants exist (frameworks, providers, domains), pick only the relevant reference file(s) and note that choice.
+- Safety and fallback: If a skill can't be applied cleanly (missing files, unclear instructions), state the issue, pick the next-best approach, and continue.`
+    : `### How to use skills
 - Discovery: The list above is the skills available in this session (name + short path). Skill bodies live on disk at the listed paths after expanding the matching alias from \`### Skill roots\`.
 - Trigger rules: If the user names a skill (with \`$SkillName\` or plain text) OR the task clearly matches a skill's name shown above, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.
 - Missing/blocked: If a named skill isn't in the list or the path can't be read, say so briefly and continue with the best fallback.${packageUsage}
@@ -538,7 +591,13 @@ ${available}
   - Progressive disclosure applies to selecting relevant files, not partially reading a selected instruction file. Do not load unrelated references, scripts, or assets.
   - Avoid deep reference-chasing: prefer opening only files directly linked from \`SKILL.md\` unless you're blocked.
   - When variants exist (frameworks, providers, domains), pick only the relevant reference file(s) and note that choice.
-- Safety and fallback: If a skill can't be applied cleanly (missing files, unclear instructions), state the issue, pick the next-best approach, and continue.
+- Safety and fallback: If a skill can't be applied cleanly (missing files, unclear instructions), state the issue, pick the next-best approach, and continue.`
+  const instructions = `<skills_instructions>
+## Skills
+${intro}
+${rootsSection}${packageNote}### Available skills
+${available}
+${howToUse}
 </skills_instructions>`
   if (includeUsage) return instructions
   const usageStart = instructions.indexOf('\n### How to use skills')
@@ -1152,7 +1211,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     && modelProfile.inputModalities.includes('audio')
   const dshSkills = config.includeDshSkills === false ? [] : dshSkillsFromMessages(options.messages)
   const pathlessSkills = dshSkills.some((skill) => skill.filePath === undefined)
-  const skillsToolsVisible = pathlessSkills && config.skillsInstructions !== false
+  const pathlessHostSkills = config.pathlessHostSkills === true
+  const hostSkillsRead = config.hostSkillsRead === true || pathlessHostSkills
+  const skillsToolsVisible = (pathlessSkills || hostSkillsRead) && config.skillsInstructions !== false
   const input = []
   const leadingSystem = []
   let sawRealUserItem = false
@@ -1220,7 +1281,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'),
             modelProfile?.includeSkillsUsageInstructions !== false,
             dshSkills,
-            { cwd: config.__cwd || config.cwd },
+            { cwd: config.__cwd || config.cwd, pathlessHostSkills: config.pathlessHostSkills === true },
           )
           : ''
       if (skills.trim().length > 0) {
@@ -2022,25 +2083,6 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       })
     }
     const availableTools = new Map((options.tools ?? []).map((tool) => [tool?.name, tool]))
-    if (skillsToolsVisible) {
-      const members = [['skills__list', 'list'], ['skills__read', 'read']]
-        .filter(([name]) => availableTools.has(name))
-        .map(([name, member]) => ({
-          type: 'function',
-          name: member,
-          description: availableTools.get(name).description,
-          strict: false,
-          parameters: availableTools.get(name).parameters,
-        }))
-      if (members.length > 0 && !additionalTools.some((namespace) => namespace.name === 'skills')) {
-        additionalTools = [...additionalTools, {
-          type: 'namespace',
-          name: 'skills',
-          description: 'Tools in the skills namespace.',
-          tools: members,
-        }]
-      }
-    }
     const directNames = new Set()
     for (const name of Array.isArray(config.extraTools) ? config.extraTools : []) {
       if (typeof name === 'string' && name.length > 0) directNames.add(name)
@@ -2071,6 +2113,21 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         additionalTools = additionalTools.map((namespace, index) => index === functionsIndex
           ? { ...namespace, tools: [...namespace.tools, ...directTools] }
           : namespace)
+      }
+    }
+    if (skillsToolsVisible || additionalTools.some((namespace) => namespace.name === 'functions')) {
+      const entries = codeModeExecEntries(options.tools, config, skillsToolsVisible)
+      if (entries.length > 0) {
+        const prefixes = resolveDescriptionPrefixes(config)
+        additionalTools = additionalTools.map((namespace) => {
+          if (namespace.name !== 'functions') return namespace
+          return {
+            ...namespace,
+            tools: (namespace.tools ?? []).map((tool) => (tool.name === 'exec'
+              ? { ...tool, description: augmentCodeModeExecDescription(tool.description, entries, config, prefixes) }
+              : tool)),
+          }
+        })
       }
     }
     additionalTools = additionalTools.map(canonicalizeToolSpec)

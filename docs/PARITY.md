@@ -264,18 +264,44 @@ execution:
   `exec tool declaration` TypeScript signature appended; built-in declarations
   are parsed from `assets/gpt-6.3-astra/additional_tools.json`, goals and
   message_user retain their official declarations, MCP tools include server
-  instructions and normalized identifiers, and skills tools use the `skills`
-  namespace with generated declarations. Unknown dynamic tools fall back to
-  their own description/schema (`unknown` when absent). Setting
-  `codeModeAllToolsSchema: true` (or `features.code_mode_all_tools_schema`)
-  selects the official structured catalog (`{ name, description, signature }`
-  with declarations removed from descriptions and the two matching `exec`
-  prompt lines switched); it defaults to legacy because the upstream feature is
-  under-development with a `null` model override. Official `gpt-6.3-astra`
-  `ALL_TOOLS` is identical across `low`/`medium`/`high`/`xhigh`/`max` and
-  `gpt-6.1-sol`; classic `gpt-5.5` has no Code Mode `exec`. The
-  `--scenario rlite-alltools` differential fixture prints full
-  `JSON.stringify(ALL_TOOLS)` for strict body/header/key-order comparison.
+  instructions and normalized identifiers, and skills tools use the official
+  `ext/skills` host-read schemas/descriptions (`skills__list` authority
+  host/cloud/executor and `skills__read` `source` plus object responses; DSH's
+  enforced output-schema subset uses `oneOf` nullables that render the exact
+  official signatures). The Responses Lite `exec` description is dynamically
+  augmented from the available tool metadata with official namespace sections
+  (for example `## skills`), indirect namespace prefixes
+  (`indirect_description_prefixes`/`indirectDescriptionPrefixes`, including
+  `mcp_servers` and `builtin_tool_namespaces`), per-function
+  `functions_namespace_functions_description_prefixes`, and custom namespace
+  descriptions (`namespaceDescriptions`/`namespace_descriptions` or tool
+  `namespaceDescription`; unknown namespaced tools default to `Tools in the
+  <namespace> namespace.`). Unknown dynamic tools fall back to their own
+  description/schema (`unknown` when absent). Official pathless host skills
+  (`--enable pathless_host_skills`) and `host_skills_read` expose identical
+  skills tool metadata; DSH mirrors them with the `pathlessHostSkills` /
+  `hostSkillsRead` preset switches, including the pathless host catalog
+  (`- name` entries with no skill roots) and the CodeModeOnly rule that skills
+  are nested in `exec` rather than emitted as an RLite `additional_tools`
+  namespace. Setting `codeModeAllToolsSchema: true` (or
+  `features.code_mode_all_tools_schema`) selects the official structured
+  catalog (`{ name, description, signature }` with declarations removed from
+  descriptions and the two matching `exec` prompt lines switched); it defaults
+  to legacy because the upstream feature is under-development with a `null`
+  model override. Official `gpt-6.3-astra` `ALL_TOOLS` is identical across
+  `low`/`medium`/`high`/`xhigh`/`max` and `gpt-6.1-sol`; classic `gpt-5.5` has
+  no Code Mode `exec`. The `--scenario rlite-alltools` differential fixture
+  prints full `JSON.stringify(ALL_TOOLS)` for strict body/header/key-order
+  comparison, and `--scenario rlite-alltools-skills` enables official
+  `pathless_host_skills` against DSH `pathlessHostSkills` to compare the
+  dynamic exec description, pathless skills catalog and ALL_TOOLS entries
+  byte-for-byte. `update_plan` is supported with its official declaration when
+  enabled; goals/message_user remain deferred nested tools omitted from the
+  exec prompt like official CodeModeOnly. Residual: DSH flat tool names do not
+  carry official namespace-spec metadata, so custom namespace descriptions not
+  supplied via `namespaceDescriptions`/tool `namespaceDescription` fall back to
+  the dynamic-namespace default; MCP tools stay omitted from the exec prompt
+  while DSH defers them through tool search.
 - **Plugin tools**: `extraTools` is an explicit allowlist for DSH plugin tool
   names; it does not auto-expose other host tools. DSH plugins can still supply
   skills through `ctx.skills` or services consumed by Codex tools. Because the
@@ -1095,7 +1121,10 @@ provider.
    only `installation_id`, so DSH must install the bundled system skills itself
    before rendering `<skills_instructions>`), Code Mode
    yield_control cells, `notify`, `--scenario rlite-alltools` (full
-   `JSON.stringify(ALL_TOOLS)` metadata), multi-agent lifecycle/notification flows
+   `JSON.stringify(ALL_TOOLS)` metadata), `--scenario rlite-alltools-skills`
+   (official `pathless_host_skills` vs DSH `pathlessHostSkills`: dynamic exec
+   description, pathless host skills catalog and ALL_TOOLS entries),
+   multi-agent lifecycle/notification flows
    (including V2 `list_agents`, queue-only `send_message`/`followup_task`
    MESSAGE/NEW_TASK flows, encrypted vs plaintext `encrypted_function_args`,
    `fork_turns: "none"` child tool pruning, `interrupt_agent` + post-interrupt
