@@ -688,10 +688,25 @@ provider.
    `SubagentStop`, `PreCompact`, `PostCompact`, and `Stop`: discovery from
    `$CODEX_HOME/hooks.json` and (only after explicit trust via
    `config.hooksTrustProject: true` or `CODEX_REPLICA_TRUST_PROJECT_HOOKS=1`)
-   the project `.codex/hooks.json`,
-   regex/`Bash|apply_patch` matchers plus Codex tool aliases (`Write`/`Edit`
-   for `apply_patch`, `Agent` for `spawn_agent`), snake_case stdin without
-   trailing newline, `bypassPermissions` permission mode, `Bash` naming for
+   the project `.codex/hooks.json`. Hook trust follows Codex's
+   bypass/trusted-hash split: `hooksBypassTrust: true` (or
+   `CODEX_REPLICA_BYPASS_HOOK_TRUST=1`) loads every enabled handler; with
+   `hooksBypassTrust: false`, a handler runs only when
+   `hookStates[hook.key]` (key `file:<path>:<event_label>:<group>:<handler>`)
+   carries a matching `trustedHash` (or string value) and is not
+   `enabled: false`. When `hooksBypassTrust` is unset the replica defaults to
+   bypass, unlike official Codex's default-deny untrusted posture; parity
+   fixtures wire the flag explicitly (`--dangerously-bypass-hook-trust` maps to
+   `hooksBypassTrust: true`, and `hooks-untrusted` sets it false on both
+   sides). Config parsing accepts `description`, the observer events
+   `PreModelRequest`/`PostModelRequest`/`PermissionRequest`/`Interrupt`, and
+   ignores unknown events; the replica does not execute those observer events
+   (no DSH seam), while the executed events above have parity coverage.
+   It supports regex/`Bash|apply_patch` matchers plus Codex tool aliases
+   (`Write`/`Edit` for `apply_patch`, `Agent` for `spawn_agent`), snake_case
+   stdin without trailing newline, `permission_mode` derived from the
+   approval policy (`never` -> `bypassPermissions`, otherwise `default`; omitted for
+   `PreCompact`/`PostCompact`), `Bash` naming for
    `exec_command`/`write_stdin`, Codex's
    `Command blocked by PreToolUse hook: ...` / `Tool call blocked by ...`
    messages, developer-role hook additional context, `async` hooks that run
@@ -703,8 +718,11 @@ provider.
    (blocking only for PreToolUse/PostToolUse/UserPromptSubmit/Stop/SubagentStop),
    `includeWorkspaceRoots` workspace roots, and `PreToolUse` `updatedInput`
    argument rewrites validated like Codex's output parser (only with
-   `permissionDecision: "allow"`; `exec_command` `command` and `apply_patch`
-   `command` are rewritable; missing string `command` denies with an explicit
+   `permissionDecision: "allow"`; `exec_command` rewrites `command` to `cmd`,
+   `apply_patch` rewrites `command` to `input`, and generic tools accept an
+   object `updatedInput` that replaces the arguments; environment selectors
+   `environment_id`/`environmentId` must stay unchanged or the call is denied;
+   `exec_command`/`apply_patch` missing string `command` deny with an explicit
    message; rewrites are session-keyed `${sessionId}:${callId}`, TTL 5 min,
    capped at 1000, and cleared on deny/post/plumbing paths). `write_stdin`
    skips PreToolUse hooks; completing the original session triggers PostToolUse
@@ -713,9 +731,11 @@ provider.
    UserPromptSubmit runs only for real user messages (no hook/context/source
    messages) and blocks with `{kind:'reject', reason}` in DSH. Stop hooks
    track per-agent `stop_hook_active`, honor `continue:false` (stop), reset
-   normally, cap continuations at 8, and steer a user-role
-   `<hook_prompt hook_run_id="...">` fragment via source kind
-   `codex-hook-prompt` (XML-escaped; rendered as a user item by the transport).
+   normally, do not cap repeated blocking continuations (each blocking hook
+   contributes one continuation prompt, aggregated into a single steer), and
+   steer a user-role `<hook_prompt hook_run_id="...">` fragment via source
+   kind `codex-hook-prompt` (XML-escaped; rendered as a user item by the
+   transport; `hook_run_id` is `<event-label>:<displayOrder>:<hook-file>`).
    Hook commands run in their own process group with SIGTERM then SIGKILL
    after a 500 ms grace, capture stdout/stderr with `StringDecoder` up to
    1 MiB, write spill files asynchronously with private permissions, clamp
@@ -733,9 +753,23 @@ provider.
    root sessions; `PreCompact`/`PostCompact` are driven by the bundle's
    `codex-compaction` wrapper around the compaction service (manual vs auto
    trigger). Hook `updatedMCPToolOutput` (Codex itself rejects it as
-   unsupported), `permissionDecision: "ask"`, prompt/agent/MCP hook handlers,
-   and `updatedInput` for tools other than `exec_command`/`apply_patch` remain
-   unimplemented.
+   unsupported), `permissionDecision: "ask"`, and prompt/agent/MCP-tool hook
+   handlers remain unimplemented.
+   Host-only hook payload differences (model-visible effects are matched by
+   the hooks parity scenarios): `transcript_path` (and `agent_transcript_path`)
+   point at DSH session-persistence files (for example
+   `session.v4.jsonl.zstd`, or null when persistence is unavailable) rather
+   than official Codex rollout JSONL; `turn_id` stringifies DSH's numeric turn
+   (or a session-id fallback in the compaction seam) rather than a Codex turn
+   UUID (SessionStart omits `turn_id` on both sides); hook child processes use
+   DSH's `scrubbedChildEnv` from the host process environment, which strips
+   `KEY`/`PASSWORD`/`SECRET`/`TOKEN` names and `DSH_*` variables (for example
+   `MOCK_API_KEY` is absent) whereas official starts empty and replays the
+   filtered session environment snapshot; and trust-state keys/hashes use DSH's
+   `file:` key prefix and SHA-256 of a JSON identity rather than official
+   Codex's `<path>` key and TOML-version hash. Official's configured
+   `PreModelRequest` observer also runs on model requests while the replica
+   only tolerates the config (no model-visible output in the compat scenario).
    History tool-output pruning is aligned with Codex's live-history policy:
    gpt-5.5's `truncation_policy` is 10,000 tokens
    (models-manager/models.json), Codex multiplies it by the 1.2 serialization
@@ -865,15 +899,31 @@ provider.
    `tool_search` chain), plus the exec-environment scenarios (`tty`,
    `tty-env`, `tty-parallel`) covering unified-exec PTY sessions, env probes,
    and parallel sessions with dynamic session-ID/CODEX env placeholder
-   normalization and `{{match.N}}` fixture matching. Compaction scenarios intentionally use a non-git
+   normalization and `{{match.N}}` fixture matching, plus the hooks scenarios
+   (`--scenario hooks` or individual `hooks-context`, `hooks-deny`,
+   `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
+   `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`) covering
+   model-visible hook additional context, deny, `updatedInput` rewrites
+   (`exec_command` and `view_image`), post-tool blocking, Stop continuation,
+   config compatibility, and hook cwd/environment probes. Hook scenarios pass
+   official `--dangerously-bypass-hook-trust` for trusted fixtures and wire the
+   replica preset's `hooksBypassTrust`/`hookStates` (setting
+   `hooksBypassTrust: false` for `hooks-untrusted`), and also validate captured
+   `hook-log.jsonl` event sequences (and `stop-count`) so a scenario cannot
+   pass by skipping hooks on both sides; `hooks-env` compares hook cwd/payload/
+   environment probes and asserts the documented `MOCK_API_KEY` scrub residual.
+   Compaction scenarios intentionally use a non-git
    workspace because official compaction `workspaces` metadata is published
    asynchronously and can be absent, hash-only, or complete; review and
    skills-ancestor scenarios exercise git workspace metadata. `npm run
-   test:parity` runs the full matrix. The parity preset sets
+   test:parity` runs the full matrix (including `--scenario hooks`);
+   `npm run test:parity:hooks` runs only the hooks scenarios. The parity preset
+   sets
    `includeDshSkills: false` for a clean official comparison; DSH skill
    integration is exercised by `test:mock`. `--dump <prefix>` writes
-   `<prefix>.<model>.<side>.<n>.json` (and `.headers.json`) so multi-model runs
-   do not overwrite each other. The official binary is located via
+   `<prefix>.<model>.<side>.<n>.json` (and `.headers.json`) plus captured
+   workspace files (for example `hook-log.jsonl`/`stop-count`) so multi-model
+   runs do not overwrite each other. The official binary is located via
    `CODEX_OFFICIAL_BIN` (version-checked for Codex 0.179.0),
    `CODEX_OFFICIAL_ARCHIVE`, or `~/codex-docker/downloads/codex-0.179.0-linux-x64.tgz`;
    extraction and version failures are reported explicitly.

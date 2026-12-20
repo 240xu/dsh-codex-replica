@@ -26,7 +26,11 @@ It supplies:
   `skills.list`/`skills.read`), and explicitly opted-in plugin tools via
   `extraTools`. DSH approval/guard hooks apply to every MCP call;
 - Codex Plan/Default/Review collaboration modes, Codex compaction prompt and
-  summary framing, and a Codex `hooks.json` command-hook bridge;
+  summary framing, and a Codex `hooks.json` command-hook bridge across
+  `SessionStart`/`SessionEnd`, `UserPromptSubmit`, `PreToolUse`/`PostToolUse`,
+  `Stop`, `SubagentStart`/`SubagentStop`, and `PreCompact`/`PostCompact`
+  (trust-gated via `hooksBypassTrust`/`hookStates`, with project hooks behind
+  `hooksTrustProject`);
 - official model profiles (`assets/model-profiles.json`) and Responses Lite
   request shaping (`additional_tools`, GPT-6 multi-agent role/mode, RLite
   header, `parallel_tool_calls:false`, `reasoning.context:"all_turns"`), with
@@ -82,7 +86,9 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   are not implemented, the full asynchronous user-question/message UI flow
   remains partial, and a hostile-code V8 isolate (the Code Mode runtime is
   isolated from host objects/cancelable but not a separate OS sandbox) remains
-  a limitation.
+  a limitation. Hook-bridge host-only residuals (DSH transcript paths and
+  numeric turn IDs, scrubbed hook child environment, and the DSH trust-state
+  key/hash format) are documented in `docs/PARITY.md`.
 
 ## Verification
 
@@ -90,6 +96,7 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
 npm test              # unit tests
 npm run test:mock     # deterministic mock-gateway E2E (classic + RLite + DSH MCP/skills)
 npm run test:parity   # differential CLI parity vs official Codex 0.179.0 (requires official binary)
+npm run test:parity:hooks  # differential hooks scenarios only
 ```
 
 The mock gateway (`scripts/mock-responses-gateway.js`) records requests and
@@ -141,10 +148,20 @@ multi-agent flows, auto/manual compaction, and a deterministic multi-query
 `tool_search` chain. The exec-environment scenarios (`tty`, `tty-env`,
 `tty-parallel`) cover unified-exec PTY sessions, environment probes, and
 parallel sessions, including dynamic numeric session-ID/placeholder
-normalization and `{{match.N}}` fixture matching. Review and skills-ancestor
-scenarios exercise git workspace metadata; compaction scenarios intentionally
-use a non-git workspace because official compaction `workspaces` metadata is
-published asynchronously and can be absent, hash-only, or complete.
+normalization and `{{match.N}}` fixture matching. The hooks scenarios
+(`hooks`, or individually `hooks-context`, `hooks-deny`, `hooks-rewrite`,
+`hooks-postblock`, `hooks-stop`, `hooks-untrusted`, `hooks-config-compat`,
+`hooks-rewrite-image`, `hooks-env`) cover hook additional context, deny,
+`updatedInput` rewrites, post-tool blocking, Stop continuations, config
+compatibility, image rewrites, and hook cwd/environment probes. They pair the
+official `--dangerously-bypass-hook-trust` flag with the replica preset's
+`hooksBypassTrust` (and `hookStates`), so `hooks-untrusted` verifies that both
+sides skip untrusted hooks; captured hook logs are validated and written by
+`--dump`. Review
+and skills-ancestor scenarios exercise git workspace metadata; compaction
+scenarios intentionally use a non-git workspace because official compaction
+`workspaces` metadata is published asynchronously and can be absent, hash-only,
+or complete.
 `--dump <prefix>` writes
 `<prefix>.<model>.<side>.<n>.json` (and `.headers.json`) so multi-model runs do
 not overwrite each other.

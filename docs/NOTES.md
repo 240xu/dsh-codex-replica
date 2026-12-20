@@ -40,9 +40,22 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   Mode yield/notify, classic `list_agent_models`, multi-agent flows,
   auto/manual compaction, a deterministic multi-query `tool_search` chain, and
   exec-environment PTY scenarios (`tty`, `tty-env`, `tty-parallel`; dynamic
-  session IDs and `{{match.N}}` fixture matching). `--dump` names include the
-  model so multi-model runs do not overwrite each
-  other. The official binary must be Codex 0.179.0 (verified via `--version`);
+  session IDs and `{{match.N}}` fixture matching), plus the hooks scenarios
+  (`--scenario hooks`, or individually `hooks-context`, `hooks-deny`,
+  `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
+  `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`) covering
+  model-visible hook context/deny/`updatedInput`/post-block/Stop-continuation
+  behavior, config compatibility, and hook cwd/environment logs. Hook scenarios
+  pass official `--dangerously-bypass-hook-trust` for trusted fixtures and wire
+  the replica preset's `hooksBypassTrust`/`hookStates`; `hooks-untrusted` sets
+  `hooksBypassTrust: false` so both sides skip untrusted hooks. Captured
+  `hook-log.jsonl` event sequences and `stop-count` are validated on every run,
+  and `--dump` writes request/header dumps plus captured hook files; hook
+  payload host-only residuals (transcript path format, `turn_id`, hook child
+  environment scrubbing, and the trust-state key/hash model) are documented in
+  `docs/PARITY.md`. `--dump` names include the
+  model so multi-model runs do not overwrite each other. The official binary
+  must be Codex 0.179.0 (verified via `--version`);
   profiles are hermetic by default.
 - `scripts/codex-official-parity.js` also preserves original view_image bytes
   and Code Mode notify outputs via `DSH_HOME/cache` sidecars for replay.
@@ -95,7 +108,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
    - local `SubagentStop` runs on serial `agent/turn-stopping` and steers a
      `<hook_prompt>` continuation when blocked (external subagents still use
      observe-only `subagent/end`);
-   - regression tests added for both paths; hooks suite 25/25 passing.
+   - regression tests added for both paths; hooks suite 38/38 passing.
 2. [x] **PreCompact/PostCompact + compaction selection/carryover**:
    - [x] PreCompact/PostCompact hooks via a bundle plugin loaded inside the
      preset's isolated `compaction` group (`src/compaction-entry.js`): wraps the

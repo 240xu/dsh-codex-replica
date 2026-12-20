@@ -1648,3 +1648,78 @@ test('hooks trust gating matches official bypass/trusted_hash semantics', async 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('registerHooks enforces trusted hookStates for SessionStart context and PreToolUse rewrites', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-trusted-state-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home)
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"TRUSTED-STATE-CTX"}}'` }] }],
+        PreToolUse: [{
+          matcher: 'Bash',
+          hooks: [{ type: 'command', command: `printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"printf TRUSTED"}}}'` }],
+        }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const cwd = join(dir, 'workspace')
+    await mkdir(cwd)
+    const loaded = loadHooksConfig(cwd, { bypassHookTrust: true })
+    const sessionHook = loaded.SessionStart[0].hooks[0]
+    const preHook = loaded.PreToolUse[0].hooks[0]
+    const register = (hookStates) => {
+      const listeners = new Map()
+      registerHooks({
+        on(event, handler) { listeners.set(event, handler) },
+        workingDirectory: { async ensure() { return cwd } },
+      }, { model: 'gpt-5.5', bypassHookTrust: false, hookStates, hookOutputDir: join(dir, 'outputs') })
+      return listeners
+    }
+
+    const injected = []
+    const listeners = register({
+      [sessionHook.key]: { trustedHash: sessionHook.hash },
+      [preHook.key]: preHook.hash,
+    })
+    const agent = { id: 'a-trusted', session: { id: 's-trusted', header: {} }, inject(message) { injected.push(message) } }
+    await listeners.get('agent/created')({ agent, source: 'startup', signal: undefined })
+    assert.equal(injected.length, 1)
+    assert.equal(injected[0].content[0].text, 'TRUSTED-STATE-CTX')
+    const allowed = await listeners.get('tools/pre-execute')(
+      { name: 'exec_command', arguments: { cmd: 'printf UNTRUSTED' }, callId: 'call-trusted', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(allowed.kind, 'allow')
+    assert.deepEqual(consumeHookInputRewrite('call-trusted', 's-trusted'), { cmd: 'printf TRUSTED' })
+
+    for (const [label, hookStates] of [
+      ['stale hash', {
+        [sessionHook.key]: { trustedHash: 'sha256:stale' },
+        [preHook.key]: { trustedHash: 'sha256:stale' },
+      }],
+      ['disabled', {
+        [sessionHook.key]: { enabled: false, trustedHash: sessionHook.hash },
+        [preHook.key]: { enabled: false, trustedHash: preHook.hash },
+      }],
+    ]) {
+      const blockedInjected = []
+      const other = register(hookStates)
+      const otherAgent = { id: `a-${label}`, session: { id: `s-${label}`, header: {} }, inject(message) { blockedInjected.push(message) } }
+      await other.get('agent/created')({ agent: otherAgent, source: 'startup', signal: undefined })
+      assert.equal(blockedInjected.length, 0, `${label}: untrusted SessionStart must not inject`)
+      const outcome = await other.get('tools/pre-execute')(
+        { name: 'exec_command', arguments: { cmd: 'printf UNTRUSTED' }, callId: `call-${label}`, agent: otherAgent, signal: undefined },
+        async () => ({ kind: 'allow' }),
+      )
+      assert.equal(outcome.kind, 'allow', `${label}: untrusted PreToolUse must not deny`)
+      assert.equal(consumeHookInputRewrite(`call-${label}`, `s-${label}`), undefined, `${label}: untrusted PreToolUse must not rewrite`)
+    }
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})

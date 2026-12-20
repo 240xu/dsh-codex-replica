@@ -257,7 +257,7 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
   })
 }
 
-function presetOverrideYaml(compactionConfig) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -268,7 +268,12 @@ function presetOverrideYaml(compactionConfig) {
   }
   let block = lines.slice(start, end).map((line) => (line.startsWith('    ') ? line.slice(4) : line)).join('\n')
   if (!block.includes('includeDshSkills: true')) fail('preset-codex row has no includeDshSkills: true')
-  block = block.replace('includeDshSkills: true', 'includeDshSkills: false')
+  const trustConfig = [
+    'includeDshSkills: false',
+    `          hooksBypassTrust: ${bypassHookTrust === true}`,
+  ]
+  if (hookStates !== undefined) trustConfig.push(`          hookStates: ${JSON.stringify(hookStates)}`)
+  block = block.replace('includeDshSkills: true', trustConfig.join('\n'))
   if (compactionConfig !== undefined) {
     const needle = "name: '@deepseek-ai/dsh-compaction-basic'"
     const index = block.indexOf(needle)
@@ -287,10 +292,10 @@ function presetOverrideYaml(compactionConfig) {
 }
 
 
-function dshPatch({ gatewayUrl, model, effort, compactionConfig, modelConfig }) {
+function dshPatch({ gatewayUrl, model, effort, compactionConfig, modelConfig, bypassHookTrust = true, hookStates }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
-  return `${presetOverrideYaml(compactionConfig)}
+  return `${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates)}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
@@ -357,6 +362,146 @@ async function prepareTextFiles(root, files) {
     const target = join(root, relativePath)
     await mkdir(dirname(target), { recursive: true })
     await writeFile(target, text)
+  }
+}
+
+function resolveTextPlaceholders(files, context) {
+  if (files === undefined) return undefined
+  const resolved = {}
+  for (const [relativePath, text] of Object.entries(files)) {
+    resolved[relativePath] = String(text)
+      .replaceAll('{{CODEX_HOME}}', context.codexHome)
+      .replaceAll('{{DSH_HOME}}', context.dshHome)
+      .replaceAll('{{WORKSPACE}}', context.workspace)
+      .replaceAll('{{HOME}}', context.home)
+      .replaceAll('{{NODE}}', process.execPath)
+  }
+  return resolved
+}
+
+async function captureWorkspaceFiles(workspace, names) {
+  const captures = {}
+  for (const name of names ?? []) {
+    const path = join(workspace, name)
+    captures[name] = existsSync(path) ? await readFile(path, 'utf8') : null
+  }
+  return captures
+}
+
+function parseHookLog(captures, label) {
+  const raw = captures?.['hook-log.jsonl']
+  if (raw === null || raw === undefined) return null
+  return raw.split('\n').filter((line) => line.length > 0).map((line, index) => {
+    try {
+      return JSON.parse(line)
+    } catch {
+      fail(`${label}: invalid JSON in captured hook-log.jsonl line ${index + 1}`)
+    }
+  })
+}
+
+function hookEventNames(entries) {
+  return entries.map((entry) => entry?.payload?.hook_event_name ?? entry?.hook_event_name)
+}
+
+function assertHookEvents(captures, expectedEvents, label) {
+  const entries = parseHookLog(captures, label)
+  if (entries === null) fail(`${label}: expected hook-log.jsonl but it was not created`)
+  const events = hookEventNames(entries)
+  if (JSON.stringify(events) !== JSON.stringify(expectedEvents)) {
+    fail(`${label}: hook event sequence ${JSON.stringify(events)} != expected ${JSON.stringify(expectedEvents)}`)
+  }
+  return entries
+}
+
+function assertNoHookLog(captures, label) {
+  const raw = captures?.['hook-log.jsonl']
+  if (raw !== null && raw !== undefined) {
+    fail(`${label}: untrusted hooks must not run, but hook-log.jsonl was created`)
+  }
+}
+
+function verifyHooksContextCaptures({ official, dsh, label }) {
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    assertHookEvents(captures, ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse'], `${label} ${side}`)
+  }
+}
+
+function verifyHooksDenyCaptures({ official, dsh, label }) {
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    assertHookEvents(captures, ['PreToolUse'], `${label} ${side}`)
+  }
+}
+
+function verifyHooksRewriteCaptures({ official, dsh, label }) {
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    assertHookEvents(captures, ['PreToolUse'], `${label} ${side}`)
+  }
+}
+
+function verifyHooksPostBlockCaptures({ official, dsh, label }) {
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    assertHookEvents(captures, ['PostToolUse'], `${label} ${side}`)
+  }
+}
+
+function verifyHooksStopCaptures({ official, dsh, label }) {
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    assertHookEvents(captures, ['Stop', 'Stop'], `${label} ${side}`)
+    const count = String(captures?.['stop-count'] ?? '').trim()
+    if (count !== '2') fail(`${label} ${side}: expected stop-count 2, got ${JSON.stringify(count)}`)
+  }
+}
+
+function verifyHooksUntrustedCaptures({ official, dsh, label }) {
+  assertNoHookLog(official, `${label} official`)
+  assertNoHookLog(dsh, `${label} dsh`)
+}
+
+function verifyHooksConfigCompatCaptures({ official, dsh, label }) {
+  // Official runs both SessionStart and the configured PreModelRequest
+  // observer; the replica tolerates the observer config and runs SessionStart.
+  assertHookEvents(official, ['SessionStart', 'PreModelRequest'], `${label} official`)
+  assertHookEvents(dsh, ['SessionStart'], `${label} dsh`)
+}
+
+function verifyHooksRewriteImageCaptures({ official, dsh, label }) {
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    assertHookEvents(captures, ['PreToolUse'], `${label} ${side}`)
+  }
+}
+
+function verifyHooksEnvCaptures({ official, dsh, label }) {
+  const officialEntries = assertHookEvents(official, ['PreToolUse', 'PostToolUse'], `${label} official`)
+  const dshEntries = assertHookEvents(dsh, ['PreToolUse', 'PostToolUse'], `${label} dsh`)
+  const project = (entry) => {
+    const payload = entry?.payload ?? {}
+    const env = { ...(entry?.env ?? {}) }
+    // Official replays MOCK_API_KEY from the session environment snapshot;
+    // DSH scrubs sensitive names (KEY/TOKEN/SECRET/PASSWORD) in hook children.
+    // That host-only residual is asserted separately and documented in
+    // docs/PARITY.md; compare the remaining cwd/payload/env fields.
+    delete env.MOCK_API_KEY
+    return {
+      processCwd: entry?.processCwd,
+      hook_event_name: payload.hook_event_name,
+      cwd: payload.cwd,
+      model: payload.model,
+      permission_mode: payload.permission_mode,
+      tool_name: payload.tool_name,
+      tool_input: payload.tool_input,
+      tool_use_id: payload.tool_use_id,
+      tool_response: payload.tool_response,
+      env,
+    }
+  }
+  const officialProjected = officialEntries.map(project)
+  const dshProjected = dshEntries.map(project)
+  if (JSON.stringify(officialProjected) !== JSON.stringify(dshProjected)) {
+    fail(`${label}: hook cwd/payload/env mismatch\n- official: ${JSON.stringify(officialProjected)}\n- dsh: ${JSON.stringify(dshProjected)}`)
+  }
+  if (officialEntries[0]?.env?.MOCK_API_KEY !== true || dshEntries[0]?.env?.MOCK_API_KEY !== false) {
+    fail(`${label}: documented hook env residual changed: official MOCK_API_KEY=${JSON.stringify(officialEntries[0]?.env?.MOCK_API_KEY)}, dsh MOCK_API_KEY=${JSON.stringify(dshEntries[0]?.env?.MOCK_API_KEY)}`)
   }
 }
 
@@ -1162,6 +1307,422 @@ function ttyParallelScenario() {
   }
 }
 
+function hooksCommand(scriptPath, logPath) {
+  return `"{{NODE}}" "{{CODEX_HOME}}/${scriptPath}" "{{WORKSPACE}}/${logPath}"`
+}
+
+function hooksContextScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+const event = payload.hook_event_name
+const outputs = {
+  SessionStart: { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'SESSION-CTX' } },
+  UserPromptSubmit: { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'UPS-CTX' } },
+  PreToolUse: { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: 'PRE-CTX' } },
+  PostToolUse: { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'POST-CTX' } },
+}
+process.stdout.write(JSON.stringify(outputs[event] ?? {}))
+`
+  const command = hooksCommand('hooks/hook.mjs', 'hook-log.jsonl')
+  const hooks = {
+    hooks: {
+      SessionStart: [{ hooks: [{ type: 'command', command }] }],
+      UserPromptSubmit: [{ hooks: [{ type: 'command', command }] }],
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+      PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: 'hooks-context',
+    verifyCaptures: verifyHooksContextCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    captureFiles: ['hook-log.jsonl'],
+    prompt: "Use exec_command to run printf 'HOOK-TOOL-OK', then reply with exactly HOOK-DONE.",
+    codexHomeFiles: {
+      'hooks/hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'fc_hook_ctx',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_hook_ctx',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: "printf 'HOOK-TOOL-OK'", tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        okResponse('HOOK-DONE'),
+      ],
+    },
+  }
+}
+
+function hooksDenyScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+if (payload.hook_event_name === 'PreToolUse') {
+  process.stdout.write(JSON.stringify({
+    decision: 'block',
+    reason: 'no bash allowed',
+    hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: 'DENY-CTX' },
+  }))
+} else {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: payload.hook_event_name, additionalContext: 'UNEXPECTED-POST' } }))
+}
+`
+  const command = hooksCommand('hooks/hook.mjs', 'hook-log.jsonl')
+  const hooks = {
+    hooks: {
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+      PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: 'hooks-deny',
+    verifyCaptures: verifyHooksDenyCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    captureFiles: ['hook-log.jsonl'],
+    prompt: "Use exec_command to run printf 'NOPE', then reply with exactly DENY-DONE.",
+    codexHomeFiles: {
+      'hooks/hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'fc_hook_deny',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_hook_deny',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: "printf 'NOPE'", tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        okResponse('DENY-DONE'),
+      ],
+    },
+  }
+}
+
+function hooksRewriteScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+process.stdout.write(JSON.stringify({
+  hookSpecificOutput: {
+    hookEventName: 'PreToolUse',
+    permissionDecision: 'allow',
+    updatedInput: { command: "printf 'REWRITTEN-OK'" },
+  },
+}))
+`
+  const command = hooksCommand('hooks/hook.mjs', 'hook-log.jsonl')
+  const hooks = {
+    hooks: {
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: 'hooks-rewrite',
+    verifyCaptures: verifyHooksRewriteCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    captureFiles: ['hook-log.jsonl'],
+    prompt: "Use exec_command to run printf 'ORIGINAL', then reply with exactly REWRITE-DONE.",
+    codexHomeFiles: {
+      'hooks/hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'fc_hook_rewrite',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_hook_rewrite',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: "printf 'ORIGINAL'", tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        okResponse('REWRITE-DONE'),
+      ],
+    },
+  }
+}
+
+function hooksPostBlockScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+process.stdout.write(JSON.stringify({ decision: 'block', reason: 'post says no' }))
+`
+  const command = hooksCommand('hooks/hook.mjs', 'hook-log.jsonl')
+  const hooks = {
+    hooks: {
+      PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: 'hooks-postblock',
+    verifyCaptures: verifyHooksPostBlockCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    captureFiles: ['hook-log.jsonl'],
+    prompt: "Use exec_command to run printf 'POST-OK', then reply with exactly BLOCK-DONE.",
+    codexHomeFiles: {
+      'hooks/hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'fc_hook_postblock',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_hook_postblock',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: "printf 'POST-OK'", tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        okResponse('BLOCK-DONE'),
+      ],
+    },
+  }
+}
+
+function hooksStopScenario() {
+  const script = `import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+const [logPath, countPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+const count = existsSync(countPath) ? Number(readFileSync(countPath, 'utf8')) : 0
+writeFileSync(countPath, String(count + 1))
+if (count === 0) {
+  process.stdout.write(JSON.stringify({ decision: 'block', reason: 'STOP-CONTINUE' }))
+} else {
+  process.stdout.write(JSON.stringify({ systemMessage: 'stop complete' }))
+}
+`
+  const command = `"{{NODE}}" "{{CODEX_HOME}}/hooks/hook.mjs" "{{WORKSPACE}}/hook-log.jsonl" "{{WORKSPACE}}/stop-count"`
+  const hooks = {
+    hooks: {
+      Stop: [{ hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: 'hooks-stop',
+    verifyCaptures: verifyHooksStopCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    bypassHookTrust: true,
+    captureFiles: ['hook-log.jsonl', 'stop-count'],
+    prompt: 'Reply with exactly FIRST-REPLY.',
+    codexHomeFiles: {
+      'hooks/hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'msg_hook_first',
+            type: 'message',
+            status: 'completed',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'FIRST-REPLY', annotations: [] }],
+          }],
+        },
+        {
+          output: [{
+            id: 'msg_hook_second',
+            type: 'message',
+            status: 'completed',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'SECOND-REPLY', annotations: [] }],
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function hooksUntrustedScenario() {
+  return {
+    ...hooksContextScenario(),
+    name: 'hooks-untrusted',
+    bypassHookTrust: false,
+    verifyCaptures: verifyHooksUntrustedCaptures,
+  }
+}
+
+function hooksConfigCompatScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+if (payload.hook_event_name === 'SessionStart') {
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'SESSION-CTX' } }))
+} else {
+  process.stdout.write('{}')
+}
+`
+  const command = hooksCommand('hooks/hook.mjs', 'hook-log.jsonl')
+  const hooks = {
+    description: 'Codex hooks compatibility fixture',
+    hooks: {
+      PreModelRequest: [{ hooks: [{ type: 'command', command }] }],
+      SessionStart: [{ hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: 'hooks-config-compat',
+    verifyCaptures: verifyHooksConfigCompatCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    bypassHookTrust: true,
+    captureFiles: ['hook-log.jsonl'],
+    prompt: 'Reply with exactly OK.',
+    codexHomeFiles: {
+      'hooks/hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: { maxRequests: 8, responses: [okResponse('OK')] },
+  }
+}
+
+function hooksRewriteImageScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+appendFileSync(logPath, JSON.stringify(payload) + String.fromCharCode(10))
+process.stdout.write(JSON.stringify({
+  hookSpecificOutput: {
+    hookEventName: 'PreToolUse',
+    permissionDecision: 'allow',
+    updatedInput: { path: 'image.png' },
+  },
+}))
+`
+  const command = hooksCommand('hooks/hook.mjs', 'hook-log.jsonl')
+  const hooks = {
+    hooks: {
+      PreToolUse: [{ hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: 'hooks-rewrite-image',
+    verifyCaptures: verifyHooksRewriteImageCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    captureFiles: ['hook-log.jsonl'],
+    prompt: 'Inspect image.png and report what you see.',
+    files: {
+      'image.png': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    },
+    codexHomeFiles: {
+      'hooks/hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'fc_hook_view', type: 'function_call', status: 'completed', call_id: 'call_hook_view', name: 'view_image', arguments: JSON.stringify({ path: 'image.png' }) }] },
+        okResponse('VIEW-HOOK-DONE'),
+      ],
+    },
+  }
+}
+
+function hooksEnvScenario() {
+  const script = `import { appendFileSync, readFileSync } from 'node:fs'
+const [logPath] = process.argv.slice(2)
+const payload = JSON.parse(readFileSync(0, 'utf8'))
+const env = {
+  MOCK_API_KEY: Boolean(process.env.MOCK_API_KEY),
+  TERM: process.env.TERM ?? null,
+  LANG: process.env.LANG ?? null,
+  LC_ALL: process.env.LC_ALL ?? null,
+  LC_CTYPE: process.env.LC_CTYPE ?? null,
+  NO_COLOR: process.env.NO_COLOR ?? null,
+  CODEX_CI: process.env.CODEX_CI ?? null,
+  PAGER: process.env.PAGER ?? null,
+  GH_PAGER: process.env.GH_PAGER ?? null,
+  SHELL: process.env.SHELL ?? null,
+}
+appendFileSync(logPath, JSON.stringify({ payload, processCwd: process.cwd(), env }) + String.fromCharCode(10))
+process.stdout.write('{}')
+`
+  const command = hooksCommand('hooks/hook.mjs', 'hook-log.jsonl')
+  const hooks = {
+    hooks: {
+      PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+      PostToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command }] }],
+    },
+  }
+  return {
+    name: 'hooks-env',
+    verifyCaptures: verifyHooksEnvCaptures,
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    bypassHookTrust: true,
+    captureFiles: ['hook-log.jsonl'],
+    prompt: 'Run pwd in the sub directory and report.',
+    files: { 'sub/.keep': '' },
+    codexHomeFiles: {
+      'hooks/hook.mjs': script,
+      'hooks.json': JSON.stringify(hooks, null, 2),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        {
+          output: [{
+            id: 'fc_hook_env',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_hook_env',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: 'pwd', workdir: 'sub', tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        okResponse('ENV-DONE'),
+      ],
+    },
+  }
+}
+
 function baselineScenario(model) {
   return {
     model,
@@ -1645,6 +2206,9 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     dshPrompt,
     dshFollowups,
     normalizeColdResume,
+    bypassHookTrust = false,
+    hookStates,
+    captureFiles,
   } = scenario
   const scenarioCwd = scenario.cwd
   const workRoot = await createIsolatedWorkRoot('codex-official-parity-')
@@ -1668,8 +2232,11 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       mkdir(runCwd, { recursive: true }),
       mkdir(tmpDir, { recursive: true }),
     ])
-    await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home })
-    await prepareTextFiles(codexHome, codexHomeFiles)
+    const pathContext = { home, codexHome, dshHome, workspace }
+    const resolvedWorkspaceTextFiles = resolveTextPlaceholders(workspaceTextFiles, pathContext)
+    const resolvedCodexHomeFiles = resolveTextPlaceholders(codexHomeFiles, pathContext)
+    await prepareWorkspace(workspace, { files, workspaceTextFiles: resolvedWorkspaceTextFiles, directories, modes, symlinks, gitInit, home })
+    await prepareTextFiles(codexHome, resolvedCodexHomeFiles)
     await prepareGitWorkspace(workspace, gitWorkspace, home)
 
     // 1. Official Codex CLI against the mock gateway. This also installs the
@@ -1716,6 +2283,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       const officialImageArgs = (images ?? []).flatMap((image) => ['-i', image])
       const officialArgs = [
         'exec', '--skip-git-repo-check', '-C', runCwd, '-m', model, '-s', sandbox,
+        ...(bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
         ...providerConfig,
         ...officialImageArgs,
         ...(officialImageArgs.length > 0 ? ['--'] : []),
@@ -1747,17 +2315,18 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const officialHeaders = officialRequests.map((record) => record.headers)
     const officialRawBodies = officialRequests.map((record) => record.rawBody)
     if (officialBodies.length === 0) fail('official CLI produced no captured request')
+    const officialCaptures = await captureWorkspaceFiles(workspace, captureFiles)
     await gateway.close()
     gateway = undefined
     activeResources.gateway = undefined
     if (gitWorkspace !== undefined) {
-      await resetGitWorkspace(workspace, gitWorkspace, home, { files, workspaceTextFiles, directories, modes, symlinks, gitInit })
+      await resetGitWorkspace(workspace, gitWorkspace, home, { files, workspaceTextFiles: resolvedWorkspaceTextFiles, directories, modes, symlinks, gitInit })
       await mkdir(runCwd, { recursive: true })
     } else {
       await rm(workspace, { recursive: true, force: true })
       await mkdir(workspace, { recursive: true })
       await mkdir(runCwd, { recursive: true })
-      await prepareWorkspace(workspace, { files, workspaceTextFiles, directories, modes, symlinks, gitInit, home })
+      await prepareWorkspace(workspace, { files, workspaceTextFiles: resolvedWorkspaceTextFiles, directories, modes, symlinks, gitInit, home })
     }
     if (dshCleanCodexHome) {
       // Recreate a clean CODEX_HOME for DSH (keeping only the shared
@@ -1784,6 +2353,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       effort: effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium'),
       compactionConfig,
       modelConfig,
+      bypassHookTrust,
+      hookStates,
     }))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
@@ -1852,9 +2423,11 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       const dshMarker = readFileSync(dshMarkerPath, 'utf8').trim()
       if (dshMarker !== '1c4a52356a7ca1c0') fail(`DSH clean CODEX_HOME system skills marker mismatch: ${JSON.stringify(dshMarker)}`)
     }
+    const dshCaptures = await captureWorkspaceFiles(workspace, captureFiles)
     await gateway.close()
     gateway = undefined
     activeResources.gateway = undefined
+    const displayName = scenarioName ? `${model} (${scenarioName})` : model
 
     if (rawDump) {
       await mkdir(rawDump, { recursive: true })
@@ -1875,9 +2448,18 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
           await writeFile(`${dump}.${modelSlug}.${name}.${i + 1}.headers.json`, `${JSON.stringify(redactHeadersForDump(requests[i].headers), null, 2)}\n`)
         }
       }
+      for (const [name, captures] of [['official', officialCaptures], ['dsh', dshCaptures]]) {
+        for (const [file, content] of Object.entries(captures)) {
+          if (content === null) continue
+          const safe = file.replace(/[^A-Za-z0-9._-]/g, '_')
+          await writeFile(`${dump}.${modelSlug}.${name}.capture.${safe}`, content)
+        }
+      }
     }
 
-    const displayName = scenarioName ? `${model} (${scenarioName})` : model
+    if (typeof scenario.verifyCaptures === 'function') {
+      scenario.verifyCaptures({ official: officialCaptures, dsh: dshCaptures, fail, label: displayName })
+    }
     if (officialBodies.length !== dshBodies.length) {
       fail(`parity request count mismatch for ${displayName}: official=${officialBodies.length}, dsh=${dshBodies.length}`)
     }
@@ -2055,6 +2637,19 @@ function withOverrides(scenario) {
     ...(args.prompt ? { prompt: args.prompt } : {}),
   }
 }
+function hooksScenarios() {
+  return [
+    hooksContextScenario(),
+    hooksDenyScenario(),
+    hooksRewriteScenario(),
+    hooksPostBlockScenario(),
+    hooksStopScenario(),
+    hooksUntrustedScenario(),
+    hooksConfigCompatScenario(),
+    hooksRewriteImageScenario(),
+    hooksEnvScenario(),
+  ]
+}
 const scenarios = args.scenario === 'tools'
   ? [classicToolScenario(), rliteToolScenario()]
   : args.scenario === 'review'
@@ -2109,6 +2704,26 @@ const scenarios = args.scenario === 'tools'
     ? [ttyEnvScenario()]
   : args.scenario === 'tty-parallel'
     ? [ttyParallelScenario()]
+  : args.scenario === 'hooks'
+    ? hooksScenarios()
+  : args.scenario === 'hooks-context'
+    ? [hooksContextScenario()]
+  : args.scenario === 'hooks-deny'
+    ? [hooksDenyScenario()]
+  : args.scenario === 'hooks-rewrite'
+    ? [hooksRewriteScenario()]
+  : args.scenario === 'hooks-postblock'
+    ? [hooksPostBlockScenario()]
+  : args.scenario === 'hooks-stop'
+    ? [hooksStopScenario()]
+  : args.scenario === 'hooks-untrusted'
+    ? [hooksUntrustedScenario()]
+  : args.scenario === 'hooks-config-compat'
+    ? [hooksConfigCompatScenario()]
+  : args.scenario === 'hooks-rewrite-image'
+    ? [hooksRewriteImageScenario()]
+  : args.scenario === 'hooks-env'
+    ? [hooksEnvScenario()]
   : args.scenario === 'classic-tools'
     ? [classicToolScenario()]
     : args.scenario === 'rlite-tools'
