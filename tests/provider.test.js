@@ -5,6 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createCodexForwardingAdapter, filterCodexMessages, CODEX_TOOL_ORDER } from '../src/provider.js'
+import { resetPresetTransportConfig, setPresetTransportConfig } from '../src/preset-config.js'
 
 test('Codex tool order is applied before forwarding upstream', async () => {
   const seen = []
@@ -266,6 +267,103 @@ test('forward capture chmods an existing capture file to 0600', async () => {
     assert.equal(records[0].transport, 'chat-completions-forwarded')
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('forwarding adapter applies reviewModel and official review effort rules to review turns', async () => {
+  const seen = []
+  let effortDefaulted = true
+  const session = {
+    requestHeader: () => (effortDefaulted ? { adapterDefaults: { reasoningEffort: true } } : undefined),
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') return { get: (id) => (id === 's1' ? session : undefined) }
+      return undefined
+    },
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream(options) {
+        seen.push(options)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+  })
+  const reviewMessages = [
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'change' }] },
+    { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'review' }] },
+  ]
+  const run = async (streamAdapter, model, reasoningEffort, extra = {}) => {
+    for await (const _chunk of streamAdapter.stream({
+      provider: 'codex-replica',
+      model,
+      sessionId: 's1',
+      messages: reviewMessages,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      ...extra,
+    })) { /* drain */ }
+    return seen.at(-1)
+  }
+  try {
+    effortDefaulted = true
+    setPresetTransportConfig({ reviewModel: 'nonexistent-model' })
+    const syntheticDefault = await run(adapter, 'gpt-5.5', 'medium')
+    assert.equal(syntheticDefault.model, 'nonexistent-model')
+    assert.equal(Object.hasOwn(syntheticDefault, 'reasoningEffort'), false)
+
+    effortDefaulted = false
+    const syntheticExplicit = await run(adapter, 'gpt-5.5', 'high')
+    assert.equal(syntheticExplicit.model, 'nonexistent-model')
+    assert.equal(syntheticExplicit.reasoningEffort, 'high')
+
+    effortDefaulted = true
+    setPresetTransportConfig({ reviewModel: 'openai/gpt-6.3-astra' })
+    const namespacedDefault = await run(adapter, 'gpt-5.5', 'medium')
+    assert.equal(namespacedDefault.model, 'openai/gpt-6.3-astra')
+    assert.equal(namespacedDefault.reasoningEffort, 'low')
+
+    effortDefaulted = false
+    setPresetTransportConfig({ reviewModel: 'gpt-5.5-extra' })
+    const prefixAdjusted = await run(adapter, 'gpt-6.3-astra', 'max')
+    assert.equal(prefixAdjusted.model, 'gpt-5.5-extra')
+    assert.equal(prefixAdjusted.reasoningEffort, 'medium')
+
+    setPresetTransportConfig({ reviewModel: 'openai/gpt-6.3-astra' })
+    const astraExplicit = await run(adapter, 'gpt-5.5', 'max')
+    assert.equal(astraExplicit.reasoningEffort, 'max')
+
+    const nonReview = await run(adapter, 'gpt-5.5', 'medium', {
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }],
+    })
+    assert.equal(nonReview.model, 'gpt-5.5')
+    assert.equal(nonReview.reasoningEffort, 'medium')
+
+    // Binding-level reviewModel is used when the preset does not override it.
+    resetPresetTransportConfig()
+    const bindingAdapter = createCodexForwardingAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      reviewModel: 'gpt-6.3-astra',
+    })
+    effortDefaulted = true
+    const bindingDefault = await run(bindingAdapter, 'gpt-5.5', 'medium')
+    assert.equal(bindingDefault.model, 'gpt-6.3-astra')
+    assert.equal(bindingDefault.reasoningEffort, 'low')
+
+    // Empty/whitespace reviewModel fails closed before calling upstream.
+    const before = seen.length
+    setPresetTransportConfig({ reviewModel: '   ' })
+    await assert.rejects(
+      () => run(adapter, 'gpt-5.5', 'medium'),
+      /reviewModel must not be empty/,
+    )
+    assert.equal(seen.length, before)
+  } finally {
+    resetPresetTransportConfig()
   }
 })
 

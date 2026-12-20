@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   REVIEW_UNCOMMITTED_PROMPT,
+  REVIEW_INTERRUPTED_TEXT,
   adjustReviewEffort,
   parseReviewInput,
   resolveReviewModel,
@@ -23,7 +24,9 @@ import {
 import { registerModeCommands, reviewRubricText } from '../src/modes.js'
 import { registerContext } from '../src/context.js'
 import {
+  getConfiguredReviewModel,
   presetConfigOverrides,
+  registerBridgeReviewModel,
   resetPresetTransportConfig,
   setPresetTransportConfig,
 } from '../src/preset-config.js'
@@ -90,6 +93,21 @@ test('parseReviewInput mirrors official review target flags and validation', () 
   assert.deepEqual(parseReviewInput('--base main --title ignored'), { kind: 'base', branch: 'main' })
   assert.deepEqual(parseReviewInput('--title x focus on tests'), { kind: 'custom', instructions: 'focus on tests' })
   assert.deepEqual(parseReviewInput('-- --base main'), { kind: 'custom', instructions: '--base main' })
+  assert.deepEqual(parseReviewInput('focus --title x'), { kind: 'custom', instructions: 'focus' })
+  assert.deepEqual(parseReviewInput('focus on tests --title x'), { kind: 'custom', instructions: 'focus on tests' })
+  assert.deepEqual(parseReviewInput('--title x --base main'), { kind: 'base', branch: 'main' })
+  assert.deepEqual(parseReviewInput('--base main --'), { kind: 'base', branch: 'main' })
+  assert.deepEqual(parseReviewInput('--uncommitted --'), { kind: 'uncommitted' })
+  assert.deepEqual(parseReviewInput('--commit abc --title x --'), { kind: 'commit', sha: 'abc', title: 'x' })
+  assert.deepEqual(parseReviewInput('--title x -- focus'), { kind: 'custom', instructions: 'focus' })
+  assert.deepEqual(parseReviewInput('-- "focus"'), { kind: 'custom', instructions: 'focus' })
+  assert.deepEqual(parseReviewInput("-- 'focus on tests'"), { kind: 'custom', instructions: 'focus on tests' })
+  assert.deepEqual(parseReviewInput('--base release/v1.0-rc+1'), { kind: 'base', branch: 'release/v1.0-rc+1' })
+  assert.deepEqual(parseReviewInput("--commit abc --title 'Fix \"quote\" \\backslash 中文'"), {
+    kind: 'commit',
+    sha: 'abc',
+    title: 'Fix "quote" \\backslash 中文',
+  })
 
   assert.throws(() => parseReviewInput('--uncommitted --base main'), /cannot be used with '--base <BRANCH>'/)
   assert.throws(() => parseReviewInput('--commit abc --base main'), /cannot be used with '--base <BRANCH>'/)
@@ -105,6 +123,19 @@ test('parseReviewInput mirrors official review target flags and validation', () 
   assert.throws(() => parseReviewInput('--base ""'), /branch must not be empty/)
   assert.throws(() => parseReviewInput('--commit ""'), /sha must not be empty/)
   assert.throws(() => parseReviewInput('--base "unterminated'), /unterminated quoted value/)
+  // Official clap option placement/terminator/conflict semantics.
+  assert.throws(() => parseReviewInput('focus --base main'), /'\[PROMPT\]' cannot be used with '--base <BRANCH>'/)
+  assert.throws(() => parseReviewInput('focus --uncommitted'), /'\[PROMPT\]' cannot be used with '--uncommitted'/)
+  assert.throws(() => parseReviewInput('focus --commit abc'), /'\[PROMPT\]' cannot be used with '--commit <SHA>'/)
+  assert.throws(() => parseReviewInput('--title x focus --base main'), /'\[PROMPT\]' cannot be used with '--base <BRANCH>'/)
+  assert.throws(() => parseReviewInput('--base main focus --title x'), /'--base <BRANCH>' cannot be used with '\[PROMPT\]'/)
+  assert.throws(() => parseReviewInput('--base main -- focus'), /'--base <BRANCH>' cannot be used with '\[PROMPT\]'/)
+  assert.throws(() => parseReviewInput('--uncommitted -- focus'), /'--uncommitted' cannot be used with '\[PROMPT\]'/)
+  assert.throws(() => parseReviewInput('--'), /Specify --uncommitted, --base, --commit, or provide custom review instructions/)
+  assert.throws(() => parseReviewInput('-- ""'), /Review prompt cannot be empty/)
+  assert.throws(() => parseReviewInput('--base -- main'), /a value is required for '--base <BRANCH>'/)
+  assert.throws(() => parseReviewInput('--base --help'), /a value is required for '--base <BRANCH>'/)
+  assert.throws(() => parseReviewInput('--base -x'), /unexpected argument '-x' found/)
 })
 
 test('reviewRequestMessage renders official target prompts and custom instructions', () => {
@@ -159,7 +190,7 @@ test('base review prompts resolve merge-base through the deterministic git fixtu
     assert.equal(missing.content[0].text, reviewBaseBranchBackupPrompt('does-not-exist'))
     assert.throws(() => resolveBaseBranchPrompt('', { cwd: repo.dir }), /branch must not be empty/)
     // Branch-like option strings are passed to git as data, not executed.
-    assert.equal(reviewRequestMessage('--base --help', { cwd: repo.dir }).content[0].text, reviewBaseBranchBackupPrompt('--help'))
+    assert.equal(reviewRequestMessage('--base=--help', { cwd: repo.dir }).content[0].text, reviewBaseBranchBackupPrompt('--help'))
   } finally {
     rmSync(repo.dir, { recursive: true, force: true })
   }
@@ -237,6 +268,150 @@ test('codex-review command and context fallback resolve target prompts identical
       ),
       /cannot be used with '\[PROMPT\]'/,
     )
+  } finally {
+    rmSync(repo.dir, { recursive: true, force: true })
+  }
+})
+
+test('empty and whitespace reviewModel interrupt command and fallback reviews with zero model calls', async () => {
+  const repo = makeReviewRepo()
+  try {
+    const registered = new Map()
+    const commandCtx = {
+      get(name) { return name === 'commands' ? { register(def) { registered.set(def.name, def); return () => {} } } : undefined },
+      effect(fn) { return fn() },
+    }
+    registerModeCommands(commandCtx, { modes: new Map() }, { resolveCwd: async () => repo.dir })
+    const handler = registered.get('codex-review').handler
+    const followups = []
+    const appendedEvents = []
+    const agent = {
+      id: 'a1',
+      session: {
+        header: { cwd: repo.dir },
+        snapshotEvents: () => [],
+        requestHeader: () => undefined,
+        append(type, data, opts) { appendedEvents.push({ type, data, opts }) },
+      },
+      model: { current: () => ({ provider: 'codex-replica', model: 'gpt-5.5' }) },
+      followup(message) { followups.push(message) },
+      steer() {},
+    }
+
+    try {
+      setPresetTransportConfig({ reviewModel: '' })
+      for (const rawInput of ['', ' --uncommitted', ' --base main', ' focus on tests']) {
+        assert.deepEqual(await handler({ agent, rawInput }), {
+          kind: 'success',
+          text: REVIEW_INTERRUPTED_TEXT,
+        })
+      }
+      setPresetTransportConfig({ reviewModel: '   ' })
+      assert.deepEqual(await handler({ agent, rawInput: '--uncommitted' }), {
+        kind: 'success',
+        text: REVIEW_INTERRUPTED_TEXT,
+      })
+      // Parser conflicts still surface before the interruption shortcut.
+      const bad = await handler({ agent, rawInput: ' focus --base main' })
+      assert.equal(bad.kind, 'error')
+      assert.match(bad.text, /'\[PROMPT\]' cannot be used with '--base <BRANCH>'/)
+      assert.equal(followups.length, 0)
+    } finally {
+      resetPresetTransportConfig()
+    }
+
+    let disposeBinding
+    try {
+      disposeBinding = registerBridgeReviewModel('codex-replica', '')
+      assert.equal(getConfiguredReviewModel('codex-replica'), '')
+      assert.deepEqual(await handler({ agent, rawInput: '--uncommitted' }), {
+        kind: 'success',
+        text: REVIEW_INTERRUPTED_TEXT,
+      })
+      assert.equal(followups.length, 0)
+    } finally {
+      disposeBinding?.()
+      resetPresetTransportConfig()
+    }
+    assert.equal(getConfiguredReviewModel('codex-replica'), undefined)
+
+    const normal = await handler({ agent, rawInput: '--uncommitted' })
+    assert.equal(normal.kind, 'success')
+    assert.equal(followups.length, 1)
+
+    const listeners = []
+    const contextCtx = {
+      on(event, fn) { if (event === 'agent/pre-step') listeners.push(fn) },
+      workingDirectory: { async ensure() { return repo.dir } },
+    }
+    const contextState = {
+      startInjected: new Set(),
+      modes: new Map(),
+      lastModes: new Map(),
+      fingerprints: new Map(),
+      snapshots: new Map(),
+    }
+    registerContext(contextCtx, contextState)
+    const userMessage = (text) => ({
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text }],
+    })
+    const payload = (messages) => ({
+      agent,
+      messages: [],
+      signal: undefined,
+      turn: 1,
+      step: 1,
+      modelSelection: { provider: 'codex-replica', model: 'gpt-5.5' },
+    })
+
+    try {
+      setPresetTransportConfig({ reviewModel: '  ' })
+      const decision = await listeners[0](
+        payload(),
+        async () => ({ kind: 'enter', messages: [userMessage('/codex-review --uncommitted')] }),
+      )
+      assert.deepEqual(decision.messages, [])
+      assert.equal(followups.length, 1)
+      assert.equal(appendedEvents.length, 1)
+      const event = appendedEvents[0]
+      assert.equal(event.type, 'assistant/message')
+      assert.deepEqual(event.opts, { surfaceOp: 'append' })
+      assert.equal(event.data.turn, 1)
+      assert.equal(event.data.step, 1)
+      assert.deepEqual(event.data.stream, [])
+      assert.equal(event.data.message.role, 'assistant')
+      assert.deepEqual(event.data.message.source, { kind: 'model', provider: 'codex-replica', model: 'gpt-5.5' })
+      assert.deepEqual(event.data.message.content, [{ type: 'text', text: REVIEW_INTERRUPTED_TEXT }])
+
+      const nonReview = await listeners[0](
+        payload(),
+        async () => ({ kind: 'enter', messages: [userMessage('hello')] }),
+      )
+      assert.equal(nonReview.messages.some((message) => message.content?.[0]?.text === 'hello'), true)
+      assert.equal(appendedEvents.length, 1)
+
+      await assert.rejects(
+        () => listeners[0](
+          payload(),
+          async () => ({ kind: 'enter', messages: [userMessage('/codex-review focus --base main')] }),
+        ),
+        /'\[PROMPT\]' cannot be used with '--base <BRANCH>'/,
+      )
+      assert.equal(appendedEvents.length, 1)
+
+      await assert.rejects(
+        () => listeners[0](
+          { ...payload(), step: 2 },
+          async () => ({ kind: 'enter', messages: [userMessage('/codex-review --uncommitted')] }),
+        ),
+        /reviewModel must not be empty/,
+      )
+      assert.equal(appendedEvents.length, 1)
+    } finally {
+      resetPresetTransportConfig()
+    }
   } finally {
     rmSync(repo.dir, { recursive: true, force: true })
   }

@@ -10,6 +10,13 @@ import { resolveReviewModelProfile } from './model-profiles.js'
 export const REVIEW_UNCOMMITTED_PROMPT =
   'Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.'
 
+// Official `codex exec review` aborts before any model request when the
+// configured review model slug is empty/whitespace (Telemetry fails to accept
+// an empty model tag and the review thread ends immediately). DSH surfaces the
+// same user-visible interruption text while keeping 0 HTTP requests.
+export const REVIEW_INTERRUPTED_TEXT =
+  'Review was interrupted. Please re-run /review and wait for it to complete.'
+
 const REVIEW_BASE_BRANCH_PROMPT_BACKUP = "Review the code changes against the base branch '{{branch}}'. Start by finding the merge diff between the current branch and {{branch}}'s upstream e.g. (`git merge-base HEAD \"$(git rev-parse --abbrev-ref \"{{branch}}@{upstream}\")\"`), then run `git diff` against that SHA to see what changes we would merge into the {{branch}} branch. Provide prioritized, actionable findings."
 
 export function reviewBaseBranchPrompt(branch, mergeBaseSha) {
@@ -41,7 +48,14 @@ function readFlagValue(input, index, flagLabel) {
   if (quote === undefined) {
     let end = cursor
     while (end < input.length && !/\s/.test(input[end])) end += 1
-    return { value: input.slice(cursor, end), next: end }
+    const value = input.slice(cursor, end)
+    if (value.startsWith('--')) {
+      throw flagError(`a value is required for '${flagLabel}' but none was supplied`)
+    }
+    if (value.startsWith('-') && value.length > 1) {
+      throw flagError(`unexpected argument '${value}' found`)
+    }
+    return { value, next: end }
   }
   const start = cursor + 1
   cursor = start
@@ -53,7 +67,15 @@ function readFlagValue(input, index, flagLabel) {
       cursor += 2
       continue
     }
-    if (char === quote) return { value, next: cursor + 1 }
+    if (char === quote) {
+      if (value.startsWith('--')) {
+        throw flagError(`a value is required for '${flagLabel}' but none was supplied`)
+      }
+      if (value.startsWith('-') && value.length > 1) {
+        throw flagError(`unexpected argument '${value}' found`)
+      }
+      return { value, next: cursor + 1 }
+    }
     value += char
     cursor += 1
   }
@@ -85,6 +107,51 @@ function parseInlineValue(raw, flagLabel) {
   throw flagError(`unterminated quoted value for '${flagLabel}'`)
 }
 
+function scanReviewTokenEnd(input, start) {
+  let cursor = start
+  let quote
+  while (cursor < input.length) {
+    const char = input[cursor]
+    if (quote !== undefined) {
+      if (quote === '"' && char === '\\' && cursor + 1 < input.length) {
+        cursor += 2
+        continue
+      }
+      if (char === quote) quote = undefined
+      cursor += 1
+      continue
+    }
+    if (/\s/.test(char)) break
+    if (char === '"' || char === "'") quote = char
+    cursor += 1
+  }
+  return cursor
+}
+
+function parseReviewPromptRest(rest) {
+  if (rest.length === 0) return ''
+  const quote = rest[0] === '"' || rest[0] === "'" ? rest[0] : undefined
+  if (quote === undefined) return rest
+  // A single shell-style quoted argument after `--` is unquoted by clap.
+  let cursor = 1
+  let value = ''
+  while (cursor < rest.length) {
+    const char = rest[cursor]
+    if (quote === '"' && char === '\\' && cursor + 1 < rest.length) {
+      value += rest[cursor + 1]
+      cursor += 2
+      continue
+    }
+    if (char === quote) {
+      if (rest.slice(cursor + 1).trim().length > 0) return rest
+      return value
+    }
+    value += char
+    cursor += 1
+  }
+  return rest
+}
+
 /**
  * Parse the raw text following `/codex-review` (or the official review
  * options) into a ReviewTarget-shaped object.
@@ -100,6 +167,12 @@ export function parseReviewInput(rawInput = '') {
   let target
   let title
   const seenFlags = new Set()
+  let sawOption = false
+  let sawTerminator = false
+  let promptSeen = false
+  let explicitEmptyPrompt = false
+  let promptText = ''
+  let lastPromptEnd
 
   const targetLabel = (kind) => kind === 'uncommitted'
     ? '--uncommitted'
@@ -109,52 +182,58 @@ export function parseReviewInput(rawInput = '') {
     if (target !== undefined) {
       throw flagError(`the argument '${targetLabel(target.kind)}' cannot be used with '${targetLabel(next.kind)}'`)
     }
+    if (promptSeen) {
+      throw flagError(`the argument '[PROMPT]' cannot be used with '${targetLabel(next.kind)}'`)
+    }
     target = next
   }
 
+  const addPromptToken = (tokenStart, tokenEnd, raw) => {
+    if (target !== undefined) {
+      throw flagError(`the argument '${targetLabel(target.kind)}' cannot be used with '[PROMPT]'`)
+    }
+    if (!promptSeen) {
+      promptText = raw
+      promptSeen = true
+    } else {
+      const gap = input.slice(lastPromptEnd, tokenStart)
+      promptText += /^\s*$/.test(gap) ? gap + raw : ` ${raw}`
+    }
+    lastPromptEnd = tokenEnd
+  }
+
   while (index < input.length) {
-    const whitespaceStart = index
     while (index < input.length && /\s/.test(input[index])) index += 1
     if (index >= input.length) break
-    if (!input.startsWith('--', index)) {
-      // Everything from the first non-option character onward is custom
-      // instructions, preserving the existing `/codex-review <instructions>`
-      // behavior (including prompts that mention flag-like words later).
-      index = whitespaceStart
-      break
-    }
     const tokenStart = index
-    if (input.startsWith('--', index)
-      && (index + 2 >= input.length || /\s/.test(input[index + 2]))) {
-      // `--` terminates option parsing.
-      const rest = input.slice(index + 2).trim()
-      if (rest.length === 0) {
-        if (target === undefined) throw flagError('Review prompt cannot be empty')
-        break
-      }
-      if (target !== undefined) {
+    const tokenEnd = scanReviewTokenEnd(input, tokenStart)
+    const rawToken = input.slice(tokenStart, tokenEnd)
+    if (!rawToken.startsWith('--')) {
+      addPromptToken(tokenStart, tokenEnd, rawToken)
+      index = tokenEnd
+      continue
+    }
+    sawOption = true
+    if (rawToken === '--') {
+      // `--` terminates option parsing. Everything after it is prompt text.
+      sawTerminator = true
+      const restRaw = input.slice(tokenEnd).trim()
+      const rest = parseReviewPromptRest(restRaw)
+      if (restRaw.length > 0 && target !== undefined) {
         throw flagError(`the argument '${targetLabel(target.kind)}' cannot be used with '[PROMPT]'`)
       }
-      return { kind: 'custom', instructions: rest }
-    }
-    let tokenEnd = index
-    let quoteState
-    while (tokenEnd < input.length) {
-      const char = input[tokenEnd]
-      if (quoteState !== undefined) {
-        if (quoteState === '"' && char === '\\' && tokenEnd + 1 < input.length) {
-          tokenEnd += 2
-          continue
+      if (rest.length > 0) {
+        if (promptSeen) promptText += ` -- ${rest}`
+        else {
+          promptText = rest
+          promptSeen = true
         }
-        if (char === quoteState) quoteState = undefined
-        tokenEnd += 1
-        continue
+      } else if (restRaw.length > 0) {
+        explicitEmptyPrompt = true
       }
-      if (/\s/.test(char)) break
-      if (char === '"' || char === "'") quoteState = char
-      tokenEnd += 1
+      break
     }
-    let token = input.slice(tokenStart, tokenEnd)
+    let token = rawToken
     let inlineValue
     const equalsIndex = token.indexOf('=')
     if (equalsIndex !== -1) {
@@ -207,19 +286,21 @@ export function parseReviewInput(rawInput = '') {
     throw flagError(`unexpected argument '${token}' found`)
   }
 
-  if (index < input.length) {
-    const remainder = input.slice(index).trim()
-    if (remainder.length > 0) {
-      if (target !== undefined) {
-        throw flagError(`the argument '${targetLabel(target.kind)}' cannot be used with '[PROMPT]'`)
-      }
-      return { kind: 'custom', instructions: remainder }
-    }
+  if (!sawOption && !sawTerminator) {
+    return { kind: 'custom', instructions: input.trim() }
+  }
+  if (promptSeen) {
+    const instructions = promptText.trim()
+    if (instructions.length > 0) return { kind: 'custom', instructions }
   }
 
   if (target === undefined) {
+    if (explicitEmptyPrompt) throw flagError('Review prompt cannot be empty')
     if (title !== undefined) {
       throw flagError("the following required arguments were not provided:\n  --commit <SHA>")
+    }
+    if (sawTerminator) {
+      throw flagError('Specify --uncommitted, --base, --commit, or provide custom review instructions')
     }
     return { kind: 'custom', instructions: '' }
   }
@@ -322,6 +403,17 @@ export function resolveReviewModel(config = {}) {
   if (value === undefined) return undefined
   if (value.trim().length === 0) throw new Error('reviewModel must not be empty')
   return value
+}
+
+export function isEmptyReviewModel(value) {
+  return typeof value === 'string' && value.trim().length === 0
+}
+
+export function isReviewTurnMessages(messages) {
+  const lastUserMessage = [...(messages ?? [])].reverse()
+    .find((message) => message?.role === 'user'
+      && (message?.source?.kind === undefined || message?.source?.kind === 'user' || message?.source?.kind === 'codex-review'))
+  return lastUserMessage?.source?.kind === 'codex-review'
 }
 
 /**

@@ -18,7 +18,7 @@ import { filterCodexMessages, reorderTools } from './provider.js'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsCatalog, PACKAGE_GUIDANCE } from './skills-discovery.js'
 import { reviewRubricText } from './modes.js'
-import { adjustReviewEffort, resolveReviewModel } from './review.js'
+import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
 import { applyStructuredExecDescription, codeModeAllToolsSchemaEnabled } from './all-tools.js'
 import {
   CODEX_NESTED_BLOCKED_TOOLS,
@@ -1203,16 +1203,9 @@ function buildReasoningField(modelProfile, effort, context) {
   return reasoning
 }
 
-function isReviewTurn(messages) {
-  const lastUserMessage = [...(messages ?? [])].reverse()
-    .find((message) => message?.role === 'user'
-      && (message?.source?.kind === undefined || message?.source?.kind === 'user' || message?.source?.kind === 'codex-review'))
-  return lastUserMessage?.source?.kind === 'codex-review'
-}
-
 export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined, resolveImageLabel = undefined) {
   if (isAuxiliaryRequestPurpose(options.purpose)) return buildAuxiliaryResponsesRequest(options)
-  const isReview = isReviewTurn(options.messages)
+  const isReview = isReviewTurnMessages(options.messages)
   const reviewModel = isReview ? resolveReviewModel(config) : undefined
   const effectiveModel = reviewModel ?? options.model
   const reviewProfile = reviewModel === undefined ? undefined : resolveReviewModelProfile(reviewModel)
@@ -3252,7 +3245,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   let requestHeaders
   let fetchImpl = fetch
   const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
-  const reviewTurn = !auxiliary && isReviewTurn(options.messages)
+  const reviewTurn = !auxiliary && isReviewTurnMessages(options.messages)
   const reviewModelForHeader = reviewTurn ? resolveReviewModel(config) : undefined
   const modelIsResponsesLite = reviewTurn && reviewModelForHeader !== undefined
     ? resolveReviewModelProfile(reviewModelForHeader).profile.useResponsesLite === true

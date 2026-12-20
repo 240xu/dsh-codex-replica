@@ -11,9 +11,12 @@ import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import {
+  REVIEW_INTERRUPTED_TEXT,
+  isEmptyReviewModel,
   parseReviewInput,
   reviewRequestMessageForTarget,
 } from './review.js'
+import { getConfiguredReviewModel, resolveAgentProvider } from './preset-config.js'
 
 const PLAN_TEXT = readFileSync(
   fileURLToPath(new URL('../assets/gpt-5.5/collaboration/plan.md', import.meta.url)),
@@ -204,6 +207,11 @@ export function registerModeCommands(ctx, state, options = {}) {
           }
         }
         const message = reviewRequestMessageForTarget(target, cwd === undefined ? {} : { cwd })
+        if (isEmptyReviewModel(getConfiguredReviewModel(
+          resolveAgentProvider(invocation.agent, invocation.modelSelection),
+        ))) {
+          return { kind: 'success', text: REVIEW_INTERRUPTED_TEXT }
+        }
         invocation.agent?.followup?.({
           ...message,
           id: `codex-review-${Date.now()}`,

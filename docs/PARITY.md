@@ -351,13 +351,39 @@ provider.
   slugs (including case variants, dotted/multi-segment namespaces, and slugs
   with leading whitespace) use the synthetic fallback profile above; matched
   prefix/namespaced slugs keep the matched catalog profile while preserving the
-  full configured slug in `model`/metadata. Residual: an empty or
-  whitespace-only `review_model` makes official `codex exec review` abort
-  before any HTTP request with `Review was interrupted. Please re-run /review
-  and wait for it to complete.` (empty model telemetry tag validation); the
-  replica fails closed before provider I/O with `reviewModel must not be empty`
-  on review turns, and leaves non-review turns unaffected. The legacy Chat
-  Completions forwarding transport still does not apply `reviewModel`.
+  full configured slug in `model`/metadata. An empty or whitespace-only
+  `review_model` makes official `codex exec review` abort before any HTTP
+  request with `Review was interrupted. Please re-run /review and wait for it
+  to complete.` (empty model telemetry tag validation). The replica mirrors
+  this on both user-facing paths with zero model requests: the `/codex-review`
+  command returns that exact text as a successful command result without
+  calling `followup`, and the SDK/pre-step fallback returns an empty `enter`
+  decision after appending an `assistant/message` carrying that text so the
+  turn completes successfully and renders the official interruption message
+  (verified through a real DSH SDK session; a following normal turn still
+  works). Because the fallback appends a normal `assistant/message` surface
+  event, a later turn in that same DSH session includes the interruption message
+  in model-visible history even though the interrupted review turn itself
+  sends zero model requests; official CLI reports the message in its separate
+  review thread. Direct provider calls that bypass command/pre-step still fail
+  closed before provider I/O with `reviewModel must not be empty`, and
+  non-review turns are unaffected. The legacy Chat Completions/forward
+  transport applies the same review model and defaulted/validated effort
+  override as the
+  Responses route; its Codex profile-specific request shaping remains
+  Responses-only.
+- **`/codex-review` raw-text parser vs clap**: option parsing now follows
+  official clap behavior for the review flags: options may appear before or
+  after a positional prompt until `--`; target flags conflict with a prompt
+  (with clap's encounter-order wording), `--title` is ignored with non-commit
+  targets/prompts, `--` terminates options, option-like values require
+  `--flag=value` or a non-hyphen token, and `--` alone reports
+  `Specify --uncommitted, --base, --commit, or provide custom review
+  instructions` while an explicit empty prompt after `--` reports
+  `Review prompt cannot be empty`. Residual: because a slash command receives
+  one raw string rather than an argv array, multiple unquoted prompt words are
+  joined into one custom prompt instead of producing clap's extra-positional
+  error, and quotes inside custom prompt text remain literal as typed.
 - **Responses Lite / Code Mode envelope (official RLite profiles)**: all 14
   official `use_responses_lite` models from `models.json` (`gpt-6.x` family plus
   `gpt-5.6-*`, `gpt-daybreak-*`, `codex-auto-review`) are present in
@@ -722,7 +748,12 @@ provider.
    override for review turns: the request model, classic/Responses Lite
    profile, metadata, headers, tools, and reasoning effort follow the review
    model, including the official defaulted-effort and unsupported-effort
-   fallback rules. Model lookup mirrors official
+   fallback rules; the legacy Chat Completions/forward transport applies the
+   same model and effort override (profile-specific shaping stays on the
+   Responses route). `/codex-review` option parsing follows official clap
+   placement/terminator/conflict rules for the review flags (see Known
+   differences), including `--` termination, flags after a positional prompt,
+   and option-like flag values. Model lookup mirrors official
    `find_model_from_candidates`: a case-sensitive longest-prefix match over the
    bundled catalog, then a single namespaced-suffix retry (`namespace/slug`
    with an ASCII alphanumeric/`_`/`-` namespace and no additional slash).
@@ -1228,8 +1259,11 @@ provider.
    <sha> [--title]/custom` vs the matching `/codex-review` invocation in
    deterministic git workspaces, plus `reviewModel` override scenarios with
    defaulted and adjusted reasoning effort, official synthetic fallback for
-   unmatched slugs, namespaced-suffix matching, and prefix matching,
-   canonicalizing parent thread/turn IDs and headers), `--scenario
+   unmatched slugs, namespaced-suffix matching, prefix matching, and
+   namespace+prefix/leading/trailing-space combinations, plus special base
+   branch (`release/v1.0-rc+1`), special commit title characters, flags after a
+   positional prompt, and `--` prompt termination, canonicalizing parent
+   thread/turn IDs and headers), `--scenario
    compaction-auto` (official `exec` + `exec
    resume --last` pre-turn auto compaction vs DSH two-turn pressure
    compaction), `--scenario compaction-manual` (official app-server

@@ -11,7 +11,13 @@ import { basename, dirname, join, relative } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { collaborationModeMessage, resolveMode } from './modes.js'
-import { parseReviewInput, reviewRequestMessageForTarget } from './review.js'
+import {
+  REVIEW_INTERRUPTED_TEXT,
+  isEmptyReviewModel,
+  parseReviewInput,
+  reviewRequestMessageForTarget,
+} from './review.js'
+import { getConfiguredReviewModel, resolveAgentProvider } from './preset-config.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
@@ -414,6 +420,33 @@ function goalContinuationBody(tokensUsed, tokenBudget, updatePlanEnabled = false
   return out.join('')
 }
 
+function appendInterruptedReviewMessage(payload) {
+  try {
+    const session = payload.agent?.session
+    if (typeof session?.append !== 'function') return
+    const selection = payload.modelSelection ?? payload.agent?.model?.current?.()
+    const provider = selection?.provider
+    const model = selection?.model
+    if (typeof provider !== 'string' || provider.length === 0
+      || typeof model !== 'string' || model.length === 0) return
+    const turn = Number.isSafeInteger(payload.turn) && payload.turn >= 0 ? payload.turn : 1
+    const step = Number.isSafeInteger(payload.step) && payload.step >= 0 ? payload.step : 1
+    session.append('assistant/message', {
+      turn,
+      step,
+      message: {
+        id: randomUUID(),
+        role: 'assistant',
+        source: { kind: 'model', provider, model },
+        content: [{ type: 'text', text: REVIEW_INTERRUPTED_TEXT }],
+      },
+      stream: [],
+    }, { surfaceOp: 'append' })
+  } catch {
+    // Best-effort user-visible fallback; never fail the no-request path.
+  }
+}
+
 function goalContinuationText(tokensUsed, tokenBudget, updatePlanEnabled = false) {
   return `<codex_internal_context source="goal">\n${goalContinuationBody(tokensUsed, tokenBudget, updatePlanEnabled)}\n</codex_internal_context>`
 }
@@ -665,6 +698,11 @@ export function registerContext(ctx, state = {
     // as prompts. Recognize them here so the replica behaves the same on every
     // surface, and keep them out of the model-visible history.
     const agentKey = String(payload.agent.id)
+    const reviewModelSetting = getConfiguredReviewModel(
+      resolveAgentProvider(payload.agent, payload.modelSelection),
+    )
+    const reviewModelEmpty = isEmptyReviewModel(reviewModelSetting)
+    let reviewInterrupted = false
     try {
       const events = payload.agent?.session?.snapshotEvents?.() ?? []
       if (events.some((event) => event?.type === 'user/message' && event?.data?.source?.kind === 'compact-checkpoint')) {
@@ -712,10 +750,21 @@ export function registerContext(ctx, state = {
           target,
           target.kind === 'base' ? { cwd: await resolveReviewCwd() } : {},
         )
+        if (reviewModelEmpty) {
+          reviewInterrupted = true
+          return []
+        }
         return [deepFreeze({ ...request, id: randomUUID() })]
       }
       return [message]
     }))).flat()
+    if (reviewInterrupted) {
+      if (payload.step !== undefined && payload.step !== 1) {
+        throw new Error('reviewModel must not be empty')
+      }
+      appendInterruptedReviewMessage(payload)
+      return { ...decision, messages: [] }
+    }
 
     // DSH's goal-round-driver queues a `<goal_round>` prompt for each
     // automatic continuation. Codex instead emits a user-role internal

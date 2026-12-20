@@ -8,6 +8,51 @@ import { snapshotMcpServerInstructions } from './mcp-state.js'
 import { codeModeAllToolsSchemaEnabled } from './all-tools.js'
 
 let presetTransportConfig = {}
+const bridgeReviewModels = new Map()
+
+export function registerBridgeReviewModel(provider, value) {
+  if (typeof provider !== 'string' || provider.length === 0) return () => {}
+  const had = bridgeReviewModels.has(provider)
+  const previous = bridgeReviewModels.get(provider)
+  if (typeof value === 'string') bridgeReviewModels.set(provider, value)
+  else bridgeReviewModels.delete(provider)
+  return () => {
+    if (typeof value === 'string') {
+      if (bridgeReviewModels.get(provider) !== value) return
+      if (had) bridgeReviewModels.set(provider, previous)
+      else bridgeReviewModels.delete(provider)
+    } else if (had && !bridgeReviewModels.has(provider)) {
+      bridgeReviewModels.set(provider, previous)
+    }
+  }
+}
+
+export function getConfiguredReviewModel(provider) {
+  if (Object.prototype.hasOwnProperty.call(presetTransportConfig, 'reviewModel')) {
+    return presetTransportConfig.reviewModel
+  }
+  if (typeof provider === 'string' && bridgeReviewModels.has(provider)) {
+    return bridgeReviewModels.get(provider)
+  }
+  return undefined
+}
+
+export function resolveAgentProvider(agent, selection) {
+  if (typeof selection?.provider === 'string' && selection.provider.length > 0) return selection.provider
+  try {
+    const current = agent?.model?.current?.()
+    if (typeof current?.provider === 'string' && current.provider.length > 0) return current.provider
+  } catch {
+    // Fall through to the durable session request header.
+  }
+  try {
+    const provider = agent?.session?.requestHeader?.()?.config?.provider
+    if (typeof provider === 'string' && provider.length > 0) return provider
+  } catch {
+    // Best effort only; a missing route behaves like an unconfigured provider.
+  }
+  return undefined
+}
 
 export function setPresetTransportConfig(config = {}) {
   const next = {}

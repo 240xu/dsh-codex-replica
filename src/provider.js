@@ -10,6 +10,9 @@ import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsInstructions, dshSkillsFromMessages, isAuxiliaryRequestPurpose, resolveWorkspaceCwd } from './responses-transport.js'
+import { presetConfigOverrides } from './preset-config.js'
+import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
+import { resolveReviewModelProfile } from './model-profiles.js'
 
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
@@ -128,6 +131,16 @@ function recordCapture(captureFile, options, upstream) {
   }
 }
 
+function reasoningEffortDefaulted(ctx, sessionId) {
+  if (sessionId === undefined) return false
+  try {
+    const session = ctx.get?.('sessions')?.get?.(sessionId)
+    return session?.requestHeader?.()?.adapterDefaults?.reasoningEffort === true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Create the forwarding adapter object accepted by ctx.llm.registerAdapter.
  * @param {any} ctx plugin context with the llm service
@@ -211,9 +224,34 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
 
     async *stream(options) {
       const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
+      const activeConfig = presetConfigOverrides(config)
+      const reviewTurn = !auxiliary && isReviewTurnMessages(options.messages)
+      const reviewModel = reviewTurn ? resolveReviewModel(activeConfig) : undefined
+      let effectiveModel = options.model
+      let effectiveEffort = options.reasoningEffort
+      if (reviewModel !== undefined) {
+        const defaulted = reasoningEffortDefaulted(ctx, options.sessionId)
+        const reviewProfile = resolveReviewModelProfile(reviewModel).profile
+        const defaultEffort = reviewProfile?.synthetic === true
+          ? undefined
+          : (reviewProfile?.defaultReasoningLevel ?? 'medium')
+        const requestedEffort = defaulted ? undefined : options.reasoningEffort
+        effectiveModel = reviewModel
+        effectiveEffort = adjustReviewEffort({
+          parentModel: options.model,
+          reviewModel,
+          effort: requestedEffort,
+          defaulted,
+        }) ?? defaultEffort
+      }
       const upstreamOptions = {
         ...options,
         provider: upstream,
+        model: effectiveModel,
+      }
+      if (reviewModel !== undefined) {
+        if (effectiveEffort === undefined) delete upstreamOptions.reasoningEffort
+        else upstreamOptions.reasoningEffort = effectiveEffort
       }
       if (options.messages !== undefined) {
         let messages = options.messages

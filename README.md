@@ -81,7 +81,16 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   `reviewModel` (or `review_model`) on the `codex-replica` preset config or a
   bridge binding to mirror Codex's `review_model` override: review turns use
   that model's profile, default/validated reasoning effort, metadata, and
-  headers while normal turns keep the selected model (Responses transport).
+  headers while normal turns keep the selected model (Responses transport);
+  the legacy Chat Completions/forward transport applies the same model and
+  reasoning-effort override. Options may appear before or after a positional
+  prompt until a `--` terminator, following official clap semantics: target
+  flags conflict with a prompt (`--title` with a non-commit target or prompt is
+  ignored), option-like flag values require `--flag=value` (or a non-hyphen
+  token), and `--` makes all following text prompt instructions. A
+  whitespace-only `reviewModel` interrupts the review with official
+  `Review was interrupted. Please re-run /review and wait for it to complete.`
+  and sends zero model requests on both command and pre-step fallback paths.
   Model lookup matches official Codex (case-sensitive longest prefix, then a
   single `namespace/slug` suffix retry); unmatched slugs use Codex's synthetic
   fallback profile (classic Responses without `text`/verbosity, `summary:
@@ -99,10 +108,13 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   configured upstream endpoint (ChatGPT backend for subscription bindings or
   the configured OpenAI-compatible endpoint for API-key bindings). The optional
   `captureFile` transport option writes request bodies locally when configured.
-- `reviewModel` overrides target the Responses transport (the bundle default
-  and the route used for official comparison); the legacy Chat Completions
-  forwarding transport keeps the selected model while still receiving the
-  resolved review target prompt.
+- `reviewModel` overrides apply to both the Responses transport (the bundle
+  default and the route used for official comparison) and the legacy Chat
+  Completions/forward transport (model and reasoning-effort override; Codex
+  profile-specific request shaping remains Responses-only). Empty/whitespace
+  `reviewModel` is handled in the command and pre-step fallback paths; direct
+  provider calls without those paths still fail closed with
+  `reviewModel must not be empty`.
 - Known model-visible and host-only residuals are listed in `docs/PARITY.md`
   and `docs/NOTES.md`. Notably, on-demand MCP tool loading is not supported in
   Codex mode (configure MCP servers with eager `toolLoading`), DSH MCP server

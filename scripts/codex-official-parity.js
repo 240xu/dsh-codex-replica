@@ -3876,6 +3876,80 @@ function reviewCustomScenario(model) {
   }
 }
 
+function reviewSpecialBaseGitWorkspace() {
+  return {
+    initial: { 'review.txt': 'base line\n', 'note.txt': 'base note\n' },
+    commits: [
+      {
+        branch: 'feature',
+        createBranch: true,
+        message: 'Add feature file',
+        files: { 'review.txt': 'feature line\n', 'feature.txt': 'new file\n' },
+        ref: 'feature1',
+      },
+      {
+        from: 'main',
+        branch: 'release/v1.0-rc+1',
+        createBranch: true,
+        message: 'Release branch commit',
+        files: { 'release.txt': 'release branch file\n' },
+        ref: 'release1',
+      },
+    ],
+    checkout: 'feature',
+    dirty: { 'review.txt': 'dirty line\n', 'untracked.txt': 'new untracked\n' },
+  }
+}
+
+function reviewBaseSpecialScenario(model) {
+  return {
+    name: 'review-base-special',
+    model,
+    review: true,
+    officialReviewArgs: ['--base', 'release/v1.0-rc+1'],
+    dshPrompt: '/codex-review --base release/v1.0-rc+1',
+    fixture: reviewTargetFixture(),
+    gitWorkspace: reviewSpecialBaseGitWorkspace(),
+  }
+}
+
+function reviewCommitTitleSpecialScenario(model) {
+  const title = 'Fix "quote" \\backslash 中文'
+  return {
+    name: 'review-commit-title-special',
+    model,
+    review: true,
+    officialReviewArgs: (repo) => ['--commit', repo.feature2, '--title', title],
+    dshPrompt: (repo) => `/codex-review --commit ${repo.feature2} --title '${title.replaceAll("'", "'\\''")}'`,
+    fixture: reviewTargetFixture(),
+    gitWorkspace: reviewTargetGitWorkspace(),
+  }
+}
+
+function reviewPositionalTitleScenario(model) {
+  return {
+    name: 'review-positional-title',
+    model,
+    review: true,
+    officialReviewArgs: ['focus on tests', '--title', 'ignored'],
+    dshPrompt: '/codex-review focus on tests --title ignored',
+    fixture: reviewTargetFixture(),
+    gitWorkspace: reviewTargetGitWorkspace(),
+  }
+}
+
+function reviewDashdashPromptScenario(model) {
+  return {
+    name: 'review-dashdash-prompt',
+    model,
+    review: true,
+    officialReviewArgs: ['--', '--base main'],
+    dshPrompt: '/codex-review -- --base main',
+    fixture: reviewTargetFixture(),
+    gitWorkspace: reviewTargetGitWorkspace(),
+  }
+}
+
 function reviewModelScenario(parentModel, reviewModel, { effort, omitDshEffort = false, name } = {}) {
   return {
     name: name ?? `review-model-${reviewModel}`,
@@ -4897,8 +4971,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     } else if (review) {
       const reviewArgs = resolveReviewValue(officialReviewArgs ?? ['--uncommitted'])
       const officialArgs = [
-        'exec', 'review', ...reviewArgs, '--skip-git-repo-check', '-m', model,
-        ...providerConfig,
+        'exec', 'review', '--skip-git-repo-check', '-m', model,
+        ...providerConfig, ...reviewArgs,
       ]
       await runCommand(officialBin, officialArgs, {
         cwd: runCwd,
@@ -5423,6 +5497,26 @@ const scenarios = args.scenario === 'tools'
       reviewModelScenario('gpt-6.3-astra', 'gpt-5.5-extra', {
         effort: 'max',
         name: 'review-model-prefix-gpt55',
+      }),
+      reviewBaseSpecialScenario('gpt-5.5'),
+      reviewCommitTitleSpecialScenario('gpt-5.5'),
+      reviewPositionalTitleScenario('gpt-5.5'),
+      reviewDashdashPromptScenario('gpt-5.5'),
+      reviewModelScenario('gpt-6.3-astra', 'openai/gpt-5.5-extra', {
+        effort: 'max',
+        name: 'review-model-namespaced-prefix',
+      }),
+      reviewModelScenario('gpt-5.5', 'a.b/gpt-5.5', {
+        omitDshEffort: true,
+        name: 'review-model-dotted-ns',
+      }),
+      reviewModelScenario('gpt-5.5', ' gpt-5.5', {
+        omitDshEffort: true,
+        name: 'review-model-leading-space',
+      }),
+      reviewModelScenario('gpt-5.5', 'gpt-5.5 ', {
+        omitDshEffort: true,
+        name: 'review-model-trailing-space',
       }),
     ])
   : args.scenario === 'model-switch'
