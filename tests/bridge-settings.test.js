@@ -49,7 +49,7 @@ function harness({ config = {}, editor = undefined, entry = { id: 'codex-replica
     get(name) {
       if (name === 'configEditor') return editor
       if (name === 'credentials') return credentials
-      if (name === 'llm') return { listProviders: () => [{ id: 'openai-codex', name: 'ChatGPT subscription' }, { id: 'wbcn', name: 'WorkBuddy' }] }
+      if (name === 'llm') return { listProviders: () => [{ id: 'openai-codex', name: 'ChatGPT subscription' }, { id: 'wbcn', name: 'WorkBuddy' }, { id: 'codex-replica-subscription', name: 'Codex Replica (ChatGPT Subscription)' }] }
       return undefined
     },
   }

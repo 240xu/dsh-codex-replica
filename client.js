@@ -129,6 +129,17 @@ window.__ModuleLoader__.load({
         enabled: true,
       }
     }
+    function sourceOptions(binding, sources) {
+      const options = Array.isArray(sources) ? sources.slice() : []
+      if (binding.upstreamProvider && !options.some((source) => source.id === binding.upstreamProvider)) {
+        options.push({ id: binding.upstreamProvider, name: binding.upstreamProvider })
+      }
+      return options
+    }
+    function sourceLabel(source) {
+      if (source.name && source.name !== source.id) return `${source.name} (${source.id})`
+      return source.id
+    }
     function BridgeSection(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => zh[key] ?? key
       const [state, setState] = React.useState({
@@ -171,6 +182,18 @@ window.__ModuleLoader__.load({
           return { ...previous, bindings, dirty: true, saved: false, error: null }
         })
       }
+      const updateSource = (index, value) => {
+        const patch = { upstreamProvider: value }
+        if (value === 'openai-codex') {
+          patch.auth = 'subscription'
+          patch.baseURL = 'https://chatgpt.com/backend-api'
+        } else if (value === 'wbcn') {
+          patch.auth = 'api-key'
+          patch.baseURL = 'https://workbuddy.sepic.space/v1'
+          patch.apiKeyEnv = 'WBCN_API_KEY'
+        }
+        update(index, patch)
+      }
       const add = () => {
         setState((previous) => ({
           ...previous,
@@ -198,13 +221,18 @@ window.__ModuleLoader__.load({
           })
           const payload = await response.json().catch(() => ({}))
           if (!response.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${response.status}`)
-          setState((previous) => ({
-            ...previous,
-            saving: false,
-            dirty: false,
-            saved: true,
-            bindings: Array.isArray(payload.bindings) ? payload.bindings : previous.bindings,
-          }))
+          setState((previous) => {
+            const bindings = Array.isArray(payload.bindings) ? payload.bindings : previous.bindings
+            const ownProviders = new Set(bindings.map((binding) => binding.provider))
+            return {
+              ...previous,
+              saving: false,
+              dirty: false,
+              saved: true,
+              bindings,
+              sources: previous.sources.filter((source) => !ownProviders.has(source.id)),
+            }
+          })
         } catch (error) {
           setState((previous) => ({ ...previous, saving: false, error: error.message || String(error) }))
         }
@@ -227,7 +255,6 @@ window.__ModuleLoader__.load({
                 h('p', { className: 'crb-error', role: 'alert' }, `${t('error')}: ${state.error}`),
                 h('button', { className: 'crb-btn crb-btnGhost', type: 'button', onClick: reset }, t('retry')))
             : h(React.Fragment, null,
-                h('datalist', { id: 'crb-sources' }, state.sources.map((source) => h('option', { key: source.id, value: source.id }, source.name || source.id))),
                 !state.writable && h('p', { className: 'crb-error' }, t('readonly')),
                 state.bindings.length === 0 && h('p', { className: 'crb-status' }, t('noBindings')),
                 state.bindings.map((binding, index) => h('section', { className: 'crb-card', key: index },
@@ -237,7 +264,8 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'crb-grid' },
                     h('label', { className: 'crb-field' },
                       h('span', { className: 'crb-label' }, t('source')),
-                      h('input', { className: 'crb-input', list: 'crb-sources', value: binding.upstreamProvider ?? '', onChange: (event) => update(index, { upstreamProvider: event.target.value }) }),
+                      h('select', { className: 'crb-input', value: binding.upstreamProvider ?? '', onChange: (event) => updateSource(index, event.target.value) },
+                        sourceOptions(binding, state.sources).map((source) => h('option', { key: source.id, value: source.id }, sourceLabel(source)))),
                       h('span', { className: 'crb-hint' }, t('sourceHint'))),
                     h('label', { className: 'crb-field' },
                       h('span', { className: 'crb-label' }, t('provider')),

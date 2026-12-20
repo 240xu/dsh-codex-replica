@@ -45,7 +45,9 @@ zstd/gzip/br/deflate decoding, so no external proxy-agent dependency is required
 1. Keep `dsh-codex-subscription` installed and signed in via **Settings → Codex
    subscription** (the same login UI used by the WSL043 plugin).
 2. Open **Settings → Codex Replica** to manage the provider binding table:
-   source provider (for example `openai-codex` or `wbcn`), bridge route id,
+   source provider (a native select populated from registered DSH providers,
+   excluding the bridge's own provider ids; choosing `openai-codex` or `wbcn`
+   fills sensible auth/endpoint defaults), bridge route id,
    display name, auth mode (`subscription` or `api-key`), base URL / API-key
    credential reference, and Codex shaping toggles. Saving writes the bridge
    row's config through DSH's `configEditor` and reloads the bridge plugin.

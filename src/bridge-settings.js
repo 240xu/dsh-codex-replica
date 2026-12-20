@@ -42,13 +42,13 @@ async function readJsonBody(req) {
   return parsed
 }
 
-function listSources(ctx) {
+function listSources(ctx, excludeIds = new Set()) {
   try {
     const llm = ctx.get?.('llm')
     const providers = typeof llm?.listProviders === 'function' ? llm.listProviders() : []
     if (!Array.isArray(providers)) return []
     return providers
-      .filter((provider) => provider && typeof provider.id === 'string')
+      .filter((provider) => provider && typeof provider.id === 'string' && !excludeIds.has(provider.id))
       .map((provider) => ({ id: provider.id, name: typeof provider.name === 'string' ? provider.name : provider.id }))
       .sort((left, right) => left.id.localeCompare(right.id))
   } catch {
@@ -99,7 +99,7 @@ async function describe(deps) {
     ok: true,
     writable: writableEditor(deps) !== undefined,
     bindings,
-    sources: listSources(deps.ctx),
+    sources: listSources(deps.ctx, new Set(bindings.map((binding) => binding.provider))),
     account: await subscriptionAccount(deps.ctx),
   }
 }

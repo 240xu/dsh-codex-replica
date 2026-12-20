@@ -34,4 +34,6 @@ test('client bundle registers its module and exposes apply/inject without top-le
   })
   assert.equal(typeof exports.apply, 'function')
   assert.deepEqual(Array.from(exports.inject), ['slots', 'locale'])
+  assert.ok(source.includes("h('select'"), 'source provider uses a native select')
+  assert.equal(source.includes('datalist'), false, 'datalist is not used')
 })
