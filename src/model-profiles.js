@@ -124,6 +124,46 @@ export function requiresResponsesLite(model) {
   return getModelProfile(model)?.useResponsesLite === true
 }
 
+const CLASSIC_INSTRUCTIONS_PATH = fileURLToPath(
+  new URL('../assets/gpt-5.5/instructions.md', import.meta.url),
+)
+const UPDATE_PLAN_CHECKLIST_LINE =
+  '- If you create a checklist or task list, you update item statuses incrementally as each item is completed rather than marking every item done only at the end.'
+let classicInstructions
+
+// Official classic (non-Responses-Lite) model instructions for the bundled
+// gpt-5.5 profile. Codex renders the model's instructions_template and, when
+// update_plan is disabled, strips the planning sections; the shipped asset is
+// the normalized gpt-5.5 prompt.
+export function classicInstructionsText(updatePlanEnabled = false) {
+  if (classicInstructions === undefined) {
+    try {
+      classicInstructions = readFileSync(CLASSIC_INSTRUCTIONS_PATH, 'utf8')
+    } catch {
+      classicInstructions = null
+    }
+  }
+  if (classicInstructions === null) return ''
+  if (updatePlanEnabled === true && !classicInstructions.includes(UPDATE_PLAN_CHECKLIST_LINE)) {
+    const anchor = '- Once you have enough context, and if the work is substantial, you offer a longer plan. This is the only user update that may run past two sentences and include formatting.\n'
+    if (classicInstructions.includes(anchor)) {
+      return classicInstructions.replace(anchor, `${anchor}${UPDATE_PLAN_CHECKLIST_LINE}\n`)
+    }
+  }
+  return classicInstructions
+}
+
+export function supportedReasoningLevelsFor(model) {
+  const levels = getModelProfile(model)?.supportedReasoningLevels
+  return Array.isArray(levels) ? [...levels] : []
+}
+
+export function defaultReasoningLevelFor(model) {
+  const profile = getModelProfile(model)
+  if (typeof profile?.defaultReasoningLevel === 'string') return profile.defaultReasoningLevel
+  return profileFor(model).defaultReasoningLevel
+}
+
 function readText(name) {
   return readFileSync(fileURLToPath(new URL(`../assets/gpt-6.3-astra/${name}`, import.meta.url)), 'utf8')
 }

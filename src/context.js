@@ -15,6 +15,8 @@ import { parseReviewInput, reviewRequestMessageForTarget } from './review.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
+import { buildModelSwitchBlocks, makeModelSwitchMessage } from './model-switch.js'
+import { defaultReasoningLevelFor } from './model-profiles.js'
 
 const PROJECT_DOC_MAX_BYTES = 32_768
 const PROJECT_DOC_SEPARATOR = '\n\n--- project-doc ---\n\n'
@@ -367,6 +369,7 @@ const ALLOWED_MESSAGE_SOURCES = new Set([
   'codex-goal-budget',
   'codex-goal-objective',
   'codex-hook-prompt',
+  'codex-model-switch',
   'goal',
   'tool-goal',
 ])
@@ -759,9 +762,11 @@ export function registerContext(ctx, state = {
       (message) => message?.role === 'user'
         && ALLOWED_MESSAGE_SOURCES.has(message?.source?.kind)
         && message?.source?.kind !== 'codex-context'
-        && message?.source?.kind !== 'codex-skills',
+        && message?.source?.kind !== 'codex-skills'
+        && message?.source?.kind !== 'codex-model-switch',
     )
-    if (!hasContext && sessionNeedsPostCompactionContext(payload.agent)) {
+    const needsPostCompactionContext = !hasContext && sessionNeedsPostCompactionContext(payload.agent)
+    if (needsPostCompactionContext) {
       // Codex rebuilds the initial context after compaction: the shadowed
       // environment/AGENTS context is re-inserted before the checkpoint.
       let cwd
@@ -833,6 +838,34 @@ export function registerContext(ctx, state = {
         if (updateParts.length > 0) messages = [makeWorldStateMessage(updateParts), ...messages]
         state.fingerprints?.set(agentKey, fingerprint)
         state.snapshots?.set(agentKey, current)
+      }
+    }
+    if (!needsPostCompactionContext && hasUserMessage) {
+      let previousHeader
+      try {
+        previousHeader = payload.agent?.session?.requestHeader?.()
+      } catch {
+        previousHeader = undefined
+      }
+      const previousModel = previousHeader?.config?.model
+      const currentModel = payload?.modelSelection?.model
+      const currentSelection = payload?.modelSelection?.reasoningEffort
+      const currentEffort = currentSelection ?? defaultReasoningLevelFor(currentModel)
+      const sessionHeader = payload.agent?.session?.header
+      const isSubagent = sessionHeader?.origin === 'subagent'
+        || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0)
+      const blocks = buildModelSwitchBlocks({
+        previousModel,
+        currentModel,
+        previousEffort: previousHeader?.config?.reasoningEffort
+          ?? defaultReasoningLevelFor(previousModel),
+        currentEffort,
+        isSubagent,
+        updatePlanEnabled: options.updatePlanEnabled === true,
+      })
+      const switchMessage = makeModelSwitchMessage(blocks, randomUUID())
+      if (switchMessage !== undefined) {
+        messages = [deepFreeze(switchMessage), ...messages]
       }
     }
     // Codex collaboration mode instructions are developer context emitted on

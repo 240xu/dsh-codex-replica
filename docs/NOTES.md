@@ -164,28 +164,52 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      and `post_turn` stay in the current turn; model-switch metadata node_repl
      flags use the incoming turn model).
    - [x] Deterministic parity scenarios added: `compaction-mid-turn`,
-     `compaction-post-turn`, `compaction-comp-hash-change`, and
-     `compaction-model-downshift` (cold-resume model switch via
-     `CODEX_SDK_MODEL`; `compaction-auto` now passes the official limit config
-     to the bundle). RLite compaction requests keep `additional_tools` and
-     role/mode context without a top-level `tools` field; classic -> RLite
+     `compaction-post-turn`, `compaction-comp-hash-change`,
+     `compaction-model-downshift`, `compaction-selected-effort`,
+     `compaction-model-switch-effort`, `compaction-cross-process-comp-hash`,
+     `compaction-body-after-prefix`, `compaction-body-after-prefix-below`,
+     `model-switch-classic`, and `model-switch-rlite` (cold-resume model switch
+     via `CODEX_SDK_MODEL`; `compaction-auto` now passes the official limit
+     config to the bundle). RLite compaction requests keep `additional_tools`
+     and role/mode context without a top-level `tools` field; classic -> RLite
      model switches emulate the session-pinned V1 `multi_agent_v1` surface and
      non-Astra GPT-6 role assets compose Codex's runtime usage hints.
+   - [x] Non-compacting model switches (`src/model-switch.js` +
+     `src/context.js` + `src/responses-transport.js`): persisted
+     `codex-model-switch` world-state messages render the classic
+     `<model_switch>` developer fragment or the RLite `<model_instructions>`
+     + changed `<multi_agent_role>`/`<multi_agent_mode>` fragments; the
+     transport preserves the window's original base instructions/role/mode and
+     converts the persisted messages into developer items.
+   - [x] Compaction summarization effort: `compaction-state.js` carries the
+     selected effort into the transport; model-switch compaction computes
+     Codex's `turn_context.with_model(previous_model)` adjustment (keep a
+     supported selected effort, otherwise the previous model's middle
+     supported level).
+   - [x] Cross-process same-slug `comp_hash`: per-session fingerprint sidecar
+     under `DSH_HOME/state/codex-replica-compaction/fingerprints` (written by
+     the pre-step fingerprint recorder and loaded lazily by
+     `rememberedProfile`), so a restarted process compares the previous
+     catalog hash against the new catalog and emits `comp_hash_changed`.
+   - [x] `body_after_prefix` compaction scope: counts tokens after the window
+     prefill baseline (restored-history estimate on cold resume, otherwise the
+     window's first server prompt size) and applies the same full-context
+     hard cap/post-turn percent rules.
+   - [x] Deterministic token-budget helpers (`src/token-budget.js`): config
+     normalization, official `<context_window>`/guidance/reminder/fallback
+     rendering, `get_context_remaining` text, one-shot reminder/fallback claim
+     decisions, and buffered auto-compact limit math, covered by unit tests.
    - [x] Residuals kept documented rather than faked: async/remote
      `remote_compaction_v2` (requires a backend supporting remote compaction;
-     local mock/official path stays synchronous), experimental token-budget
-     feature (`new_context` resets, reminder/fallback prompts,
-     `body_after_prefix` scope — bundle falls back to compaction-basic when the
-     scope is not `total`), non-compacting model switches (`<model_switch>`
-     developer instructions/world-state diffs), same-slug catalog `comp_hash`
-     changes across process restarts (per-process in-memory fingerprint only),
-     DSH tokenMeter heuristic deltas near exact thresholds, compaction
-     summarization effort defaulting to the route profile default, and host
-     compaction lock/error semantics (post-turn failures log and preserve the
-     completed turn). `compaction-basic`'s automatic listener still drives
-     pre-step cadence, so the model-switch path relies on the current host's
-     `compactPressure` method; if a future host removes it, unknown/unsupported
-     policy cases fall back to host behavior.
+     local mock/official path stays synchronous), live experimental token-budget
+     flow (`new_context` window reset/tool registration, reminder/fallback
+     injection, goal/context-window token-budget triggers), DSH tokenMeter
+     heuristic deltas near exact thresholds, and host compaction lock/error
+     semantics (post-turn failures log and preserve the completed turn).
+     `compaction-basic`'s automatic listener still drives pre-step cadence, so
+     the model-switch path relies on the current host's `compactPressure`
+     method; if a future host removes it, unknown/unsupported policy cases fall
+     back to host behavior.
 3. [x] **Reasoning replay** — capture reasoning output items (id, summary,
    content, encrypted_content) from the SSE stream into DSH's first-class
    assistant `source.replayState` finish envelope; DSH persists them durably, and
@@ -220,15 +244,18 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
      Codex apps/plugins sections are conditional on Codex apps/plugins config
      and absent from all default golden requests (0 occurrences in
      `docs/evidence/*.jsonl`); DSH exposes no Codex apps/plugins data.
-   - [x] token-budget reminders / request_permissions: upstream experimental
+   - [x] token-budget helpers / request_permissions: upstream experimental
      features are default-disabled (`codex-rs/features/src/lib.rs:2576-2581`,
      `1740-1745`; token budget additionally requires an eligible ChatGPT plan +
      Codex backend routes in `session/token_budget.rs:15-42`;
      request_permissions is only registered under its feature in
      `codex-rs/core/src/tools/spec_plan.rs:1704-1710` and depends on the Codex
      app-server grant protocol), so emitting them by default would break
-     default gpt-5.5 parity; documented as upstream-gated / host-protocol work
-     rather than default-on bundle behavior.
+     default gpt-5.5 parity. Deterministic token-budget config/prompt/claim
+     helpers and `body_after_prefix` compaction scope are implemented and
+     tested; live `new_context` resets/tools/reminder injection remain
+     upstream-gated / host-protocol work rather than default-on bundle
+     behavior.
 8. [x] **Final verification and documentation** — full tests and strict
    diff/parity (exit 0), provenance (20/20), and docs truth pass completed;
    current test count is recorded under "Current verification".

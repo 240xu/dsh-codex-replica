@@ -771,21 +771,30 @@ provider.
    with the previous model summarizing, Codex's `90%` auto limit and `95%`
    usable context window defaults, and matching `trigger`/`reason`/`phase`
    metadata. The wrapper falls back to DSH's compaction-basic thresholds for
-   unknown models or the upstream-gated `body_after_prefix` scope. Responses
-   Lite compaction requests keep their `additional_tools`/multi-agent context
-   without a top-level `tools` field, classic-session -> RLite model switches
-   keep the pinned V1 deferred `multi_agent_v1` surface, and non-Astra GPT-6
-   roles compose Codex's runtime multi-agent usage hints. Residual differences:
-   async/remote-compaction-v2, token-budget `new_context`/reminder prompts and
-   `body_after_prefix`, non-compacting model switches (`<model_switch>` /
-   world-state deltas), cross-process same-slug `comp_hash` catalog changes,
-   DSH token-meter heuristic deltas near thresholds, compaction summarization
-   effort defaulting to the route profile default, and DSH's host compaction
-   lock/error semantics. The compaction request now shares the route's
-   selected reasoning effort (Codex's `RequestEffortUsage::Compaction` uses
-   the same pinned effort as sampling; the replica pins the route default to
-   `config.reasoningEffort || profileFor(model).defaultReasoningLevel || medium`
-   so DSH's materialized default no longer becomes `max`). After a
+   unknown models. `model_auto_compact_token_limit_scope="body_after_prefix"`
+   counts only tokens added after the window prefill baseline (the restored
+   history estimate on cold resume, otherwise the window's first server prompt
+   size). Non-compacting model switches append Codex's persisted world-state
+   developer messages: classic windows emit `<model_switch>` containing the
+   new base instructions; Responses Lite windows emit `<model_instructions>`
+   plus changed `<multi_agent_role>`/`<multi_agent_mode>` fragments while
+   preserving the window's original base/role/mode history items. Compaction
+   summarization uses the selected effort, and on model switches the previous
+   model's adjusted effort (kept when supported, otherwise the middle supported
+   reasoning level). Same-slug `comp_hash` changes across process restarts are
+   detected from a per-session fingerprint sidecar under
+   `DSH_HOME/state/codex-replica-compaction/fingerprints` because DSH request
+   headers omit `comp_hash`. Responses Lite compaction requests keep their
+   `additional_tools`/multi-agent context without a top-level `tools` field,
+   classic-session -> RLite model switches keep the pinned V1 deferred
+   `multi_agent_v1` surface, and non-Astra GPT-6 roles compose Codex's runtime
+   multi-agent usage hints. `src/token-budget.js` provides deterministic
+   experimental token-budget config parsing, `<context_window>`/guidance/
+   reminder/fallback rendering, one-shot claim decisions, and buffered limit
+   math. Residual differences: async/remote-compaction-v2, live token-budget
+   `new_context` window resets/tool registration/reminder injection and
+   goal/context-window token-budget triggers, DSH token-meter heuristic deltas
+   near thresholds, and DSH's host compaction lock/error semantics. After a
    compaction checkpoint the Codex context plugin re-injects the canonical
    initial context before the next model call after the checkpoint (no new user
    message is required), matching Codex's
@@ -1089,10 +1098,12 @@ provider.
    apps/plugins are configured and are absent from the default golden requests
    (`apps_instructions`/`plugins_instructions` occur 0 times in
    `docs/evidence/*.jsonl`), and DSH has no Codex apps/plugins source to
-   mirror. If those experimental Codex features are later enabled upstream,
-   token-budget reminders, apps/plugins sections, and `request_permissions`
-   need corresponding Codex auth/model-config and client grant protocols rather
-   than a default-on bundle change.
+   mirror. The bundle includes deterministic token-budget helpers and
+   `body_after_prefix` compaction scope; live token-budget `new_context` window
+   resets/tool registration/reminder injection, apps/plugins sections, and
+   `request_permissions` remain upstream-gated and need the corresponding
+   Codex auth/model-config and client grant protocols rather than a default-on
+   bundle change.
    Compaction requests now match Codex's local compaction shape: `tools: []`,
    `parallel_tool_calls: false`, `request_kind: "compaction"` with
    `compaction: {trigger:"manual", reason:"user_requested",
@@ -1227,7 +1238,20 @@ provider.
    (explicit post-turn threshold with cold-resume follow-up),
    `--scenario compaction-comp-hash-change` (classic->RLite comp_hash switch),
    `--scenario compaction-model-downshift` (same comp_hash 500k->272k model
-   switch with server usage above the new limit), and a deterministic multi-query
+   switch with server usage above the new limit),
+   `--scenario model-switch-classic` (gpt-5.5 -> gpt-5.5-alt non-compacting
+   classic `<model_switch>`; uses the self-contained
+   `scripts/fixtures/models-catalog-gpt-5.5.json` catalog fixture),
+   `--scenario model-switch-rlite` (gpt-6.2-sol -> gpt-6.3-astra
+   non-compacting `<model_instructions>` + role/mode diff),
+   `--scenario compaction-selected-effort` (explicit high effort summarization),
+   `--scenario compaction-model-switch-effort` (omitted-effort downshift uses
+   the previous model's middle supported effort),
+   `--scenario compaction-cross-process-comp-hash` (same-slug catalog
+   `comp_hash` mutation across cold resume), `--scenario
+   compaction-body-after-prefix` and `--scenario
+   compaction-body-after-prefix-below` (`body_after_prefix` prefill baseline
+   trigger and no-trigger), and a deterministic multi-query
    `tool_search` chain), plus the exec-environment scenarios (`tty`,
    `tty-env`, `tty-parallel`, `tty-shell-env`) covering unified-exec PTY
    sessions, env probes, parallel sessions, and login-shell snapshot env
@@ -1370,4 +1394,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 514 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 545 passing)

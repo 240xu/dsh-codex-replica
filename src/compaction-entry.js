@@ -15,10 +15,14 @@
 import { randomUUID } from 'node:crypto'
 import { runCompactionHook } from './hooks.js'
 import {
+  clearCompactionEffort,
   clearCompactionTriggerMetadata,
   clearCompactionTurnModel,
   computeCompactionCarryover,
+  loadPersistedFingerprint,
+  savePersistedFingerprint,
   setCompactionCarryover,
+  setCompactionEffort,
   setCompactionTriggerMetadata,
   setCompactionTurnModel,
 } from './compaction-state.js'
@@ -29,6 +33,7 @@ import {
   normalizeCompactionPolicyConfig,
   resolveModelCompactionProfile,
 } from './compaction-policy.js'
+import { defaultReasoningLevelFor, supportedReasoningLevelsFor } from './model-profiles.js'
 
 export const name = 'dsh-codex-replica-compaction'
 export const inject = ['compaction']
@@ -252,9 +257,45 @@ export function apply(ctx, config = {}) {
       ? selection.model
       : previousModelFor(agent)
   }
+  const selectedEffortFrom = (selection) => (
+    typeof selection?.reasoningEffort === 'string' && selection.reasoningEffort.length > 0
+      ? selection.reasoningEffort
+      : undefined
+  )
+  const currentCompactionEffortFor = (agent, selectionOverride) => {
+    const selected = selectedEffortFrom(selectionOverride ?? currentSelectionFor(agent))
+    if (selected !== undefined) return selected
+    try {
+      const header = agent?.session?.requestHeader?.()
+      const effort = header?.config?.reasoningEffort
+      if (typeof effort === 'string' && effort.length > 0 && header?.adapterDefaults?.reasoningEffort !== true) {
+        return effort
+      }
+    } catch {
+      // Fall through to the route/model default.
+    }
+    return undefined
+  }
+  // Codex's previous_model_turn_context = current turn.with_model(previous):
+  // keep the selected effort when the previous model supports it, otherwise
+  // use the previous model's middle supported level (its default when empty).
+  const previousModelAdjustedEffort = (previousModel, selectedEffort) => {
+    const levels = supportedReasoningLevelsFor(previousModel)
+    if (typeof selectedEffort === 'string' && levels.includes(selectedEffort)) return selectedEffort
+    if (levels.length > 0) return levels[Math.floor((levels.length - 1) / 2)]
+    return defaultReasoningLevelFor(previousModel)
+  }
   const rememberedProfile = (agent, model) => {
     const profile = resolveModelCompactionProfile(model, policy)
-    const stored = sessionFingerprints.get(agentKey(agent))
+    const key = agentKey(agent)
+    let stored = sessionFingerprints.get(key)
+    if ((stored === undefined || stored.model !== model) && key.length > 0) {
+      const persisted = loadPersistedFingerprint(key)
+      if (persisted !== undefined && persisted.model === model) {
+        stored = persisted
+        sessionFingerprints.set(key, stored)
+      }
+    }
     if (stored !== undefined && stored.model === model && typeof stored.compHash === 'string') {
       return { ...profile, compHash: stored.compHash }
     }
@@ -265,10 +306,18 @@ export function apply(ctx, config = {}) {
     const key = agentKey(agent)
     if (key.length === 0) return
     const profile = resolveModelCompactionProfile(model, policy)
-    sessionFingerprints.set(key, {
+    const next = {
       model,
       ...(typeof profile.compHash === 'string' ? { compHash: profile.compHash } : {}),
-    })
+    }
+    const previous = sessionFingerprints.get(key)
+    if (previous !== undefined
+      && previous.model === next.model
+      && previous.compHash === next.compHash) {
+      return
+    }
+    sessionFingerprints.set(key, next)
+    savePersistedFingerprint(key, next)
   }
   const readActiveTokens = (agent) => {
     const meter = meterFor()
@@ -281,8 +330,48 @@ export function apply(ctx, config = {}) {
       return undefined
     }
   }
+  // Official body_after_prefix scope counts active tokens after the window's
+  // initial prefill. The prefill is the first request's server-reported prompt
+  // size for the window; before any server usage it falls back to active
+  // tokens (scope 0), matching Codex's `unwrap_or(active_context_tokens)`.
+  const windowPrefillTokens = (agent, activeTokens) => {
+    const events = eventsFor(agent?.session)
+    // On cold resume Codex estimates the prefill from the restored history and
+    // base instructions instead of reusing the previous process's server
+    // prefill. A resumed session log carries the inherited seed marker.
+    if (events.some((event) => event?.type === 'session/end-seed')) {
+      try {
+        const measurement = meterFor()?.measure?.(agent.session)
+        const surfaceTokens = measurement?.surfaceTokens
+        if (typeof surfaceTokens === 'number' && Number.isFinite(surfaceTokens)) return surfaceTokens
+      } catch {
+        // Fall through to the window-usage estimate.
+      }
+    }
+    let lastCompactionIndex = -1
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index]
+      if (event?.type === 'compaction/end' && event?.data?.error === undefined) lastCompactionIndex = index
+    }
+    for (let index = lastCompactionIndex + 1; index < events.length; index += 1) {
+      const event = events[index]
+      if (event?.type !== 'assistant/message') continue
+      const usage = event?.data?.usage
+      if (usage === undefined || usage === null) continue
+      const input = Number(usage.inputTokens)
+      if (!Number.isFinite(input)) continue
+      const cacheRead = Number(usage.cacheReadTokens ?? 0)
+      const cacheWrite = Number(usage.cacheWriteTokens ?? 0)
+      return input + (Number.isFinite(cacheRead) ? cacheRead : 0) + (Number.isFinite(cacheWrite) ? cacheWrite : 0)
+    }
+    return activeTokens
+  }
+  const scopeTokensFor = (agent, activeTokens) => {
+    if (policy.autoCompactTokenLimitScope !== 'body_after_prefix') return activeTokens
+    const baseline = windowPrefillTokens(agent, activeTokens)
+    return Math.max(0, activeTokens - baseline)
+  }
   const decidePressureCompaction = (agent) => {
-    if (policy.autoCompactTokenLimitScope !== 'total') return undefined
     const session = agent?.session
     if (session === undefined || typeof meterFor()?.measure !== 'function') return undefined
     const currentModel = currentModelFor(agent)
@@ -303,14 +392,24 @@ export function apply(ctx, config = {}) {
         activeTokens,
         policy,
       })
-      if (reason !== undefined) return { reason, phase: 'pre_turn' }
+      if (reason !== undefined) {
+        const selectedEffort = selectedEffortFrom(currentSelectionFor(agent))
+        return {
+          reason,
+          phase: 'pre_turn',
+          effort: previousModelAdjustedEffort(previousModel, selectedEffort),
+        }
+      }
     }
-    const status = evaluateCompactionTokenStatus(activeTokens, currentProfile, policy)
-    if (status.tokenLimitReached) return { reason: 'context_limit', phase }
+    const status = evaluateCompactionTokenStatus(activeTokens, currentProfile, policy, {
+      autoCompactScopeTokens: scopeTokensFor(agent, activeTokens),
+    })
+    if (status.tokenLimitReached) {
+      return { reason: 'context_limit', phase, effort: currentCompactionEffortFor(agent) }
+    }
     return null
   }
   const decideModelSwitchCompaction = (agent, header) => {
-    if (policy.autoCompactTokenLimitScope !== 'total') return undefined
     if (typeof meterFor()?.measure !== 'function') return undefined
     const previousModel = previousModelFor(agent)
     if (previousModel === undefined) return null
@@ -333,12 +432,30 @@ export function apply(ctx, config = {}) {
       activeTokens,
       policy,
     })
-    if (reason !== undefined) return { reason, phase: 'pre_turn', turnModel: currentModel }
+    const headerEffort = typeof header?.config?.reasoningEffort === 'string'
+      ? header.config.reasoningEffort
+      : undefined
+    const selectedEffort = headerEffort ?? selectedEffortFrom(currentSelectionFor(agent))
+    if (reason !== undefined) {
+      return {
+        reason,
+        phase: 'pre_turn',
+        turnModel: currentModel,
+        effort: previousModelAdjustedEffort(previousModel, selectedEffort),
+      }
+    }
     // Codex runs the normal context-limit check with the new model after
     // deciding not to compact against the previous model.
-    const status = evaluateCompactionTokenStatus(activeTokens, currentProfile, policy)
+    const status = evaluateCompactionTokenStatus(activeTokens, currentProfile, policy, {
+      autoCompactScopeTokens: scopeTokensFor(agent, activeTokens),
+    })
     if (status.tokenLimitReached) {
-      return { reason: 'context_limit', phase: 'pre_turn', turnModel: currentModel }
+      return {
+        reason: 'context_limit',
+        phase: 'pre_turn',
+        turnModel: currentModel,
+        effort: headerEffort ?? currentCompactionEffortFor(agent),
+      }
     }
     return null
   }
@@ -356,6 +473,10 @@ export function apply(ctx, config = {}) {
       strategy: 'memento',
     })
     setCompactionTurnModel(key, decision.turnModel ?? currentModelFor(agent) ?? previousModelFor(agent))
+    setCompactionEffort(
+      key,
+      Object.hasOwn(decision, 'effort') ? decision.effort : currentCompactionEffortFor(agent),
+    )
     const previousTrigger = currentTrigger
     currentTrigger = 'auto'
     try {
@@ -364,6 +485,7 @@ export function apply(ctx, config = {}) {
       currentTrigger = previousTrigger
       clearCompactionTriggerMetadata(key)
       clearCompactionTurnModel(key)
+      clearCompactionEffort(key)
     }
   }
   const hookOptions = {
@@ -407,12 +529,15 @@ export function apply(ctx, config = {}) {
         if (decision === null) return null
         if (decision !== undefined) return runOfficialCompaction(agent, decision, signal)
       }
+      const key = agentKey(agent)
       const previous = currentTrigger
       currentTrigger = 'auto'
+      setCompactionEffort(key, currentCompactionEffortFor(agent))
       try {
         return await original.compactIfNeeded.call(this, agent, trigger, signal)
       } finally {
         currentTrigger = previous
+        clearCompactionEffort(key)
       }
     }
   }
@@ -422,14 +547,22 @@ export function apply(ctx, config = {}) {
       const decision = decideModelSwitchCompaction(agent, header)
       if (decision === null) return null
       if (decision !== undefined) return runOfficialCompaction(agent, decision, signal)
-      return original.compactPressure.call(this, agent, header, signal, requireBelowThreshold)
+      const key = agentKey(agent)
+      const headerEffort = typeof header?.config?.reasoningEffort === 'string'
+        ? header.config.reasoningEffort
+        : undefined
+      setCompactionEffort(key, headerEffort ?? currentCompactionEffortFor(agent))
+      try {
+        return await original.compactPressure.call(this, agent, header, signal, requireBelowThreshold)
+      } finally {
+        clearCompactionEffort(key)
+      }
     }
   }
 
   if (typeof ctx.on === 'function') {
     ctx.on('agent/turn-stopping', async ({ agent, signal } = {}) => {
       try {
-        if (policy.autoCompactTokenLimitScope !== 'total') return
         if (!(policy.modelPostTurnCompactThresholdPercent > 0)) return
         if (signal?.aborted === true) return
         if (typeof meterFor()?.measure !== 'function') return
@@ -441,7 +574,9 @@ export function apply(ctx, config = {}) {
         if (!profile.known) return
         const activeTokens = readActiveTokens(agent)
         if (activeTokens === undefined) return
-        const status = evaluateCompactionTokenStatus(activeTokens, profile, policy)
+        const status = evaluateCompactionTokenStatus(activeTokens, profile, policy, {
+          autoCompactScopeTokens: scopeTokensFor(agent, activeTokens),
+        })
         if (!status.turnEndCompactionThresholdReached) return
         await runOfficialCompaction(agent, { reason: 'context_limit', phase: 'post_turn' }, signal)
       } catch (error) {
@@ -510,6 +645,8 @@ export function apply(ctx, config = {}) {
       const preStop = stopReason(pre)
       if (preStop !== undefined) throw new Error(preStop)
       const carryover = currentCarryover(agent)
+      const manualKey = agentKey(agent)
+      setCompactionEffort(manualKey, currentCompactionEffortFor(agent))
       let result
       const meter = resolveService('tokenMeter')
       const canCustom = typeof engine.summarize === 'function'
@@ -518,7 +655,11 @@ export function apply(ctx, config = {}) {
         && typeof agent?.session?.append === 'function'
         && typeof agent?.session?.surface === 'object'
       if (!canCustom) {
-        result = await original.compactNow.call(this, agent, signal, sourceCommandId)
+        try {
+          result = await original.compactNow.call(this, agent, signal, sourceCommandId)
+        } finally {
+          clearCompactionEffort(manualKey)
+        }
       } else {
         const session = agent.session
         let task
@@ -639,9 +780,14 @@ export function apply(ctx, config = {}) {
             }
           })
         } catch (error) {
+          clearCompactionEffort(manualKey)
           throw manualBusyError('manual compaction requires an idle agent with no waking queued work', error)
         }
-        result = await task
+        try {
+          result = await task
+        } finally {
+          clearCompactionEffort(manualKey)
+        }
       }
       if (result === null || result === undefined) return result
       setCompactionCarryover(agentKey(agent), carryover)

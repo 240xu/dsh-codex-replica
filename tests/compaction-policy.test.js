@@ -88,6 +88,25 @@ test('evaluateCompactionTokenStatus applies auto limit, usable window, and post-
   assert.equal(evaluateCompactionTokenStatus(244800, profile, disabled).turnEndCompactionThresholdReached, false)
 })
 
+test('evaluateCompactionTokenStatus supports body_after_prefix scope tokens', () => {
+  const policy = normalizeCompactionPolicyConfig({
+    modelAutoCompactTokenLimit: 10000,
+    autoCompactTokenLimitScope: 'body_after_prefix',
+  })
+  const profile = resolveModelCompactionProfile('gpt-5.5', policy)
+  // 65000 active tokens is over the 10000 total limit, but only 15000 tokens
+  // are after the 50000-token window prefill.
+  const overScope = evaluateCompactionTokenStatus(65000, profile, policy, { autoCompactScopeTokens: 15000 })
+  assert.equal(overScope.autoCompactScopeTokens, 15000)
+  assert.equal(overScope.tokenLimitReached, true)
+  const underScope = evaluateCompactionTokenStatus(65000, profile, policy, { autoCompactScopeTokens: 500 })
+  assert.equal(underScope.tokenLimitReached, false)
+  // The full usable window remains a hard cap regardless of scope.
+  const fullWindow = evaluateCompactionTokenStatus(258400, profile, policy, { autoCompactScopeTokens: 500 })
+  assert.equal(fullWindow.fullContextWindowLimitReached, true)
+  assert.equal(fullWindow.tokenLimitReached, true)
+})
+
 test('compactionModelSwitchReason matches comp_hash_changed and model_downshift rules', () => {
   const policy = normalizeCompactionPolicyConfig({})
   const gpt55 = resolveModelCompactionProfile('gpt-5.5', policy)

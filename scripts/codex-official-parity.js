@@ -4046,6 +4046,274 @@ function compactionModelDownshiftScenario() {
   }
 }
 
+function modelSwitchClassicScenario() {
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'model-switch-classic',
+    model: 'gpt-5.5',
+    resumeModel: 'gpt-5.5-alt',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    followup: 'Now reply DONE.',
+    officialCatalogCompHashChange: { initial: '2911', resumed: '2911' },
+    coldResume: true,
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: smallUsage, output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function modelSwitchRliteScenario() {
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'model-switch-rlite',
+    model: 'gpt-6.2-sol',
+    resumeModel: 'gpt-6.3-astra',
+    opaqueItemIds: true,
+    effort: 'low',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    followup: 'Now reply DONE.',
+    coldResume: true,
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: smallUsage, output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionSelectedEffortScenario() {
+  const firstReply = 'FIRST-REPLY ' + 'lorem ipsum dolor sit amet '.repeat(900)
+  const bigUsage = {
+    input_tokens: 50000,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 10,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 50010,
+  }
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-selected-effort',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'high',
+    sandbox: 'read-only',
+    prompt: 'Reply with a long sentence.',
+    followup: 'Now reply DONE.',
+    normalizeColdResume: true,
+    officialConfigArgs: ['-c', 'model_auto_compact_token_limit=10000'],
+    compactionConfig: { thresholdRatio: 0.25, headroomTokens: 1000, retainRatio: 0.1 },
+    codexCompactionConfig: { modelAutoCompactTokenLimit: 10000, modelPostTurnCompactThresholdPercent: 0 },
+    modelConfig: { contextWindow: 30000, maxTokens: 1000 },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: bigUsage, output: [messageOutput('msg_first', firstReply)] },
+        { usage: smallUsage, output: [messageOutput('msg_summary', 'SUMMARY-SELECTED-EFFORT')] },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionSwitchEffortScenario() {
+  const bigUsage = {
+    input_tokens: 250000,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 250005,
+  }
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-model-switch-effort',
+    model: 'gpt-6.2-sol',
+    resumeModel: 'gpt-6.3-astra',
+    opaqueItemIds: true,
+    omitDshEffort: true,
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    followup: 'Now reply DONE.',
+    coldResume: true,
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: bigUsage, output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        {
+          when: { contains: 'You are performing a CONTEXT CHECKPOINT COMPACTION' },
+          usage: smallUsage,
+          output: [messageOutput('msg_summary', 'SUMMARY-SWITCH-EFFORT')],
+        },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionCrossProcessCompHashScenario() {
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-cross-process-comp-hash',
+    model: 'gpt-5.5',
+    resumeModel: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    followup: 'Now reply DONE.',
+    coldResume: true,
+    officialCatalogCompHashChange: { initial: 'catalog-hash-a', resumed: 'catalog-hash-b' },
+    codexCompactionConfig: { modelProfiles: { 'gpt-5.5': { compHash: 'catalog-hash-a' } } },
+    resumeCodexCompactionConfig: { modelProfiles: { 'gpt-5.5': { compHash: 'catalog-hash-b' } } },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: smallUsage, output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        {
+          when: { contains: 'You are performing a CONTEXT CHECKPOINT COMPACTION' },
+          usage: smallUsage,
+          output: [messageOutput('msg_summary', 'SUMMARY-CROSS-PROCESS-HASH')],
+        },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionBodyAfterPrefixScenario() {
+  const bigUsage = {
+    input_tokens: 50000,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 15000,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 65000,
+  }
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-body-after-prefix',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    followup: 'Now reply DONE.',
+    coldResume: true,
+    officialConfigArgs: [
+      '-c', 'model_auto_compact_token_limit=10000',
+      '-c', 'model_auto_compact_token_limit_scope="body_after_prefix"',
+    ],
+    compactionConfig: { thresholdRatio: 0.25, headroomTokens: 1000, retainRatio: 0.1 },
+    codexCompactionConfig: {
+      modelAutoCompactTokenLimit: 10000,
+      autoCompactTokenLimitScope: 'body_after_prefix',
+      modelPostTurnCompactThresholdPercent: 0,
+    },
+    modelConfig: { contextWindow: 30000, maxTokens: 1000 },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: bigUsage, output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        {
+          when: { contains: 'You are performing a CONTEXT CHECKPOINT COMPACTION' },
+          usage: smallUsage,
+          output: [messageOutput('msg_summary', 'SUMMARY-BODY-AFTER-PREFIX')],
+        },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function compactionBodyAfterPrefixBelowScenario() {
+  const bigUsage = {
+    input_tokens: 6000,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 500,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 6500,
+  }
+  const smallUsage = {
+    input_tokens: 20,
+    input_tokens_details: { cached_tokens: 0 },
+    output_tokens: 5,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: 25,
+  }
+  return {
+    name: 'compaction-body-after-prefix-below',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply OK.',
+    followup: 'Now reply DONE.',
+    coldResume: true,
+    officialConfigArgs: [
+      '-c', 'model_auto_compact_token_limit=10000',
+      '-c', 'model_auto_compact_token_limit_scope="body_after_prefix"',
+    ],
+    compactionConfig: { thresholdRatio: 0.25, headroomTokens: 1000, retainRatio: 0.1 },
+    codexCompactionConfig: {
+      modelAutoCompactTokenLimit: 10000,
+      autoCompactTokenLimitScope: 'body_after_prefix',
+      modelPostTurnCompactThresholdPercent: 0,
+    },
+    modelConfig: { contextWindow: 30000, maxTokens: 1000 },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { usage: bigUsage, output: [messageOutput('msg_first', 'FIRST-REPLY')] },
+        { usage: smallUsage, output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
 function compactionManualScenario() {
   return {
     name: 'compaction-manual',
@@ -4308,6 +4576,17 @@ function assertRuntimeFormats(bodies, label) {
   }
 }
 
+async function writeOfficialCatalogCompHash(path, compHash) {
+  const fixture = JSON.parse(readFileSync(join(root, 'scripts/fixtures/models-catalog-gpt-5.5.json'), 'utf8'))
+  const instructions = readFileSync(join(root, 'assets/gpt-5.5/instructions.md'), 'utf8')
+  for (const model of fixture.models ?? []) {
+    model.comp_hash = compHash
+    model.model_messages ??= {}
+    model.model_messages.instructions_template = instructions
+  }
+  await writeFile(path, JSON.stringify(fixture))
+}
+
 async function runOfficialManualCompaction({ officialBin, workspace, env, providerConfig, model, prompt, followup, timeoutMs, onSpawn }) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(officialBin, ['app-server', '--stdio', ...providerConfig], {
@@ -4480,6 +4759,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     officialEnable,
     hostSkillsRead,
     pathlessHostSkills,
+    officialCatalogCompHashChange,
+    resumeCodexCompactionConfig,
   } = scenario
   const scenarioCwd = scenario.cwd
   const workRoot = await createIsolatedWorkRoot('codex-official-parity-')
@@ -4523,8 +4804,16 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     gateway = await startMockGateway({ fixture, includeRaw: rawDump !== undefined || strictKeyOrder === true })
     activeResources.gateway = gateway
     const officialEnv = buildBaseEnv({ home, codexHome, dshHome: join(workRoot, 'official-dsh-home'), modal: undefined, tmpDir, envOverrides: hostEnv })
+    let officialCatalogPath
+    if (officialCatalogCompHashChange !== undefined) {
+      officialCatalogPath = join(workRoot, 'models-catalog.json')
+      await writeOfficialCatalogCompHash(officialCatalogPath, officialCatalogCompHashChange.initial)
+    }
     const providerConfig = [
       '-c', 'features.plugins=false',
+      ...(officialCatalogPath === undefined
+        ? []
+        : ['-c', `model_catalog_json=${JSON.stringify(officialCatalogPath)}`]),
       '-c', 'model_provider="mock"',
       '-c', 'model_providers.mock.name="Mock"',
       '-c', `model_providers.mock.base_url="${gateway.url}/v1"`,
@@ -4584,6 +4873,9 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       })
       activeChild = undefined
       if (followup !== undefined) {
+        if (officialCatalogPath !== undefined) {
+          await writeOfficialCatalogCompHash(officialCatalogPath, officialCatalogCompHashChange.resumed)
+        }
         await runCommand(officialBin, [
           'exec', 'resume', '--last', '--skip-git-repo-check', '-m', resumeModel ?? model,
           ...providerConfig,
@@ -4638,7 +4930,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     activeResources.gateway = gateway
     const resolvedEffort = effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium')
     const dshEffort = omitDshEffort ? undefined : resolvedEffort
-    await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({
+    const dshPatchInput = {
       gatewayUrl: gateway.url,
       model,
       resumeModel,
@@ -4654,7 +4946,8 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       mcpServers: resolvedMcpServers,
       hostSkillsRead,
       pathlessHostSkills,
-    }))
+    }
+    await writeFile(join(profile, 'cordis.patch.yml'), dshPatch(dshPatchInput))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir, envOverrides: hostEnv })
     dshEnv.CODEX_SDK_PROFILE = 'codesdk'
     dshEnv.CODEX_SDK_CWD = runCwd
@@ -4717,6 +5010,12 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         onSpawn: (child) => { activeChild = child },
       })
       activeChild = undefined
+      if (resumeCodexCompactionConfig !== undefined) {
+        await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({
+          ...dshPatchInput,
+          codexCompactionConfig: resumeCodexCompactionConfig,
+        }))
+      }
       const resumeEnv = { ...firstEnv, CODEX_SDK_RESUME: '1' }
       if (resumeModel !== undefined) resumeEnv.CODEX_SDK_MODEL = resumeModel
       await runCommand(process.execPath, [sdkDrive, followup], {
@@ -5072,6 +5371,22 @@ const scenarios = args.scenario === 'tools'
         name: 'review-model-prefix-gpt55',
       }),
     ])
+  : args.scenario === 'model-switch'
+    ? [modelSwitchClassicScenario()]
+  : args.scenario === 'model-switch-classic'
+    ? [modelSwitchClassicScenario()]
+  : args.scenario === 'model-switch-rlite'
+    ? [modelSwitchRliteScenario()]
+  : args.scenario === 'compaction-selected-effort'
+    ? [compactionSelectedEffortScenario()]
+  : args.scenario === 'compaction-model-switch-effort'
+    ? [compactionSwitchEffortScenario()]
+  : args.scenario === 'compaction-cross-process-comp-hash'
+    ? [compactionCrossProcessCompHashScenario()]
+  : args.scenario === 'compaction-body-after-prefix'
+    ? [compactionBodyAfterPrefixScenario()]
+  : args.scenario === 'compaction-body-after-prefix-below'
+    ? [compactionBodyAfterPrefixBelowScenario()]
   : args.scenario === 'compaction-auto'
     ? [compactionAutoScenario()]
   : args.scenario === 'compaction-manual'

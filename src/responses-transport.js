@@ -27,7 +27,8 @@ import {
   resolveCodeModeToolMeta,
   resolveDescriptionPrefixes,
 } from './code-mode-meta.js'
-import { getCompactionCarryover, getCompactionTriggerMetadata, getCompactionTurnModel } from './compaction-state.js'
+import { getCompactionCarryover, getCompactionEffort, getCompactionTriggerMetadata, getCompactionTurnModel } from './compaction-state.js'
+import { MODEL_SWITCH_SOURCE_KIND } from './model-switch.js'
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { presetConfigOverrides } from './preset-config.js'
@@ -793,6 +794,34 @@ function ensureSessionState(config, sessionId) {
   return sessionState
 }
 
+function deriveSessionModelWindow(ctx, sessionId) {
+  if (sessionId === undefined || sessionId === null) return undefined
+  try {
+    const session = ctx?.get?.('sessions')?.get?.(String(sessionId))
+    const events = session?.snapshotEvents?.() ?? []
+    let lastCompactionSeq = -1
+    for (const event of events) {
+      if (event?.type === 'compaction/end' && event?.data?.error === undefined) {
+        lastCompactionSeq = typeof event.seq === 'number' ? event.seq : lastCompactionSeq
+      }
+    }
+    const headers = events.filter((event) =>
+      event?.type === 'request/header'
+      && typeof event?.data?.header?.config?.model === 'string'
+      && event.data.header.config.model.length > 0)
+    const baseHeader = headers.find((event) => (typeof event.seq === 'number' ? event.seq : 0) > lastCompactionSeq)
+      ?? headers[0]
+    if (baseHeader === undefined) return undefined
+    const config = baseHeader.data.header.config
+    return {
+      baseModel: config.model,
+      ...(typeof config.reasoningEffort === 'string' ? { baseEffort: config.reasoningEffort } : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
 function offloadedImagePlaceholder(ref) {
   const id = String(ref?.attachmentId ?? '')
   const identity = ref?.name === undefined
@@ -1193,6 +1222,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const useResponsesLite = config.responsesLite === true
     || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
   const rlite = useResponsesLite ? loadGpt6Assets(effectiveModel) : undefined
+  const windowBaseModel = typeof config.__windowBaseModel === 'string' && config.__windowBaseModel.length > 0
+    ? config.__windowBaseModel
+    : effectiveModel
+  const baseRlite = useResponsesLite
+    ? (windowBaseModel === effectiveModel ? rlite : loadGpt6Assets(windowBaseModel))
+    : undefined
   const stateSession = options.sessionId === undefined
     ? undefined
     : ensureSessionState(config, String(options.sessionId))
@@ -1235,8 +1270,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     ? undefined
     : (modelProfile?.defaultReasoningLevel ?? 'medium')
   const requestedEffort = config.__reasoningEffortDefaulted === true ? undefined : options.reasoningEffort
+  const compactionEffort = isCompaction && typeof config.__compactionEffort === 'string'
+    && config.__compactionEffort.length > 0
+    ? config.__compactionEffort
+    : undefined
   const adjustedEffort = reviewModel === undefined
-    ? options.reasoningEffort
+    ? (compactionEffort ?? options.reasoningEffort)
     : adjustReviewEffort({
       parentModel: options.model,
       reviewModel,
@@ -1244,6 +1283,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       defaulted: config.__reasoningEffortDefaulted === true,
     })
   const effort = adjustedEffort ?? defaultEffort
+  const windowBaseEffort = typeof config.__windowBaseEffort === 'string' && config.__windowBaseEffort.length > 0
+    ? config.__windowBaseEffort
+    : effort
   let index = 0
   while (index < (options.messages?.length ?? 0) && options.messages[index].role === 'system') {
     leadingSystem.push(textOfContent(options.messages[index].content))
@@ -1254,7 +1296,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   if (systemText.length > 0) {
     const parts = splitBaseAndPermissions(systemText)
     if (parts.length > 0) {
-      const base = isReview ? reviewRubricText() : rlite ? rlite.instructions : normalizeBasePrompt(parts[0], config.updatePlanEnabled === true)
+      const base = isReview ? reviewRubricText() : baseRlite ? baseRlite.instructions : normalizeBasePrompt(parts[0], config.updatePlanEnabled === true)
       input.push({
         type: 'message',
         id: stableId('msg', base),
@@ -1359,10 +1401,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         }
       }
     }
-    if (rlite !== undefined && modelProfile?.multiAgentVersion === 'v2' && !isReview && !legacyRliteSurface) {
-      const role = wrapMultiAgentTag(forkSnapshot !== undefined ? rlite.roleRoot : (isSubagent ? rlite.roleSubagent : rlite.roleRoot), 'multi_agent_role')
+    if (baseRlite !== undefined && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2' && !isReview && !legacyRliteSurface) {
+      const role = wrapMultiAgentTag(forkSnapshot !== undefined ? baseRlite.roleRoot : (isSubagent ? baseRlite.roleSubagent : baseRlite.roleRoot), 'multi_agent_role')
       const mode = wrapMultiAgentTag(
-        effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit,
+        windowBaseEffort === 'ultra' ? baseRlite.modeProactive : baseRlite.modeExplicit,
         'multi_agent_mode',
       )
       input.push({
@@ -1586,6 +1628,24 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           role: 'developer',
           content: [{ type: 'input_text', text: textOfContent(message.content) }],
         })
+        continue
+      }
+      if (message.source?.kind === MODEL_SWITCH_SOURCE_KIND) {
+        const texts = Array.isArray(message.content)
+          ? message.content
+            .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text)
+          : []
+        const blocks = texts.length > 0 ? texts : [textOfContent(message.content)]
+        for (const text of blocks) {
+          if (text.length === 0) continue
+          input.push({
+            type: 'message',
+            id: stableId('msg', text),
+            role: 'developer',
+            content: [{ type: 'input_text', text }],
+          })
+        }
         continue
       }
       if (message.source?.kind === 'codex-hook') {
@@ -2363,7 +2423,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       // Codex injects multi-agent traffic without starting a new user turn.
       && message?.source?.kind !== 'agent-message'
       && message?.source?.kind !== 'subagent-settled'
-      && message?.source?.kind !== 'codex-skills')
+      && message?.source?.kind !== 'codex-skills'
+      && message?.source?.kind !== MODEL_SWITCH_SOURCE_KIND)
     const userKey = lastUserMessage === undefined
       ? undefined
       : `${lastUserMessage.id ?? ''}:${textOfContent(lastUserMessage.content)}`
@@ -2997,6 +3058,28 @@ export async function* streamResponses(ctx, options, config = {}) {
     && !isAuxiliaryRequestPurpose(options.purpose)
     ? hookTurnIdForSession(String(options.sessionId), currentHookTurnNumber(session))
     : undefined
+  const modelWindow = deriveSessionModelWindow(ctx, options.sessionId)
+  let compactionEffort
+  if (options.purpose === 'compaction') {
+    try {
+      if (options.sessionId !== undefined) {
+        compactionEffort = ensureSessionState(config, String(options.sessionId)).compactionEffort
+      }
+    } catch {
+      compactionEffort = undefined
+    }
+    if (compactionEffort === undefined) {
+      try {
+        const header = session?.requestHeader?.()
+        const effort = header?.config?.reasoningEffort
+        if (typeof effort === 'string' && effort.length > 0 && header?.adapterDefaults?.reasoningEffort !== true) {
+          compactionEffort = effort
+        }
+      } catch {
+        compactionEffort = undefined
+      }
+    }
+  }
   const body = buildResponsesRequest(
     filteredOptions,
     {
@@ -3005,6 +3088,9 @@ export async function* streamResponses(ctx, options, config = {}) {
       ...(sessionHeader === undefined ? {} : { __sessionHeader: sessionHeader }),
       ...(reasoningEffortDefaulted ? { __reasoningEffortDefaulted: true } : {}),
       ...(hookTurnId === undefined ? {} : { __hookTurnId: hookTurnId }),
+      ...(modelWindow?.baseModel === undefined ? {} : { __windowBaseModel: modelWindow.baseModel }),
+      ...(modelWindow?.baseEffort === undefined ? {} : { __windowBaseEffort: modelWindow.baseEffort }),
+      ...(compactionEffort === undefined ? {} : { __compactionEffort: compactionEffort }),
       __permissionText: permissionTextFor(promptPolicy),
       __policy: policy,
     },
@@ -3826,11 +3912,15 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
           }
         if (turnModel !== undefined) sessionState.compactionTurnModel = turnModel
         else delete sessionState.compactionTurnModel
+        const compactionEffort = getCompactionEffort(session.id)
+        if (compactionEffort !== undefined) sessionState.compactionEffort = compactionEffort
+        else delete sessionState.compactionEffort
       } else if (event?.type === 'compaction/end') {
         const sessionState = state.sessions.get(String(session.id))
         if (sessionState !== undefined) {
           delete sessionState.compactionMetadata
           delete sessionState.compactionTurnModel
+          delete sessionState.compactionEffort
         }
       }
     })

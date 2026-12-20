@@ -194,18 +194,26 @@ export function resolveModelCompactionProfile(model, policy = normalizeCompactio
 
 /**
  * Compute Codex's active-context token status.
+ *
+ * `autoCompactScopeTokens` defaults to activeTokens (`total` scope); callers
+ * using `body_after_prefix` pass active tokens minus the window prefill
+ * baseline, matching upstream context_window.rs.
  * @param {number} activeTokens
  * @param {ReturnType<typeof resolveModelCompactionProfile>} profile
  * @param {ReturnType<typeof normalizeCompactionPolicyConfig>} [policy]
+ * @param {{ autoCompactScopeTokens?: number }} [options]
  */
-export function evaluateCompactionTokenStatus(activeTokens, profile, policy = normalizeCompactionPolicyConfig({})) {
+export function evaluateCompactionTokenStatus(activeTokens, profile, policy = normalizeCompactionPolicyConfig({}), options = {}) {
   const tokens = Math.max(0, Number(activeTokens) || 0)
+  const scopeTokens = options?.autoCompactScopeTokens === undefined
+    ? tokens
+    : Math.max(0, Number(options.autoCompactScopeTokens) || 0)
   const autoCompactScopeLimit = profile?.autoCompactTokenLimit
   const hasAutoCompactLimit = typeof autoCompactScopeLimit === 'number'
   const fullContextWindowLimit = profile?.fullContextWindowLimit ?? profile?.usableContextWindow
   const hasFullContextWindowLimit = typeof fullContextWindowLimit === 'number'
   const fullContextWindowLimitReached = hasFullContextWindowLimit && tokens >= fullContextWindowLimit
-  const tokenLimitReached = (hasAutoCompactLimit && tokens >= autoCompactScopeLimit)
+  const tokenLimitReached = (hasAutoCompactLimit && scopeTokens >= autoCompactScopeLimit)
     || fullContextWindowLimitReached
   const postTurnPercent = policy?.modelPostTurnCompactThresholdPercent ?? DEFAULT_POST_TURN_COMPACT_THRESHOLD_PERCENT
   const turnEndCompactionThresholdReached = postTurnPercent > 0
@@ -213,6 +221,7 @@ export function evaluateCompactionTokenStatus(activeTokens, profile, policy = no
       || (hasFullContextWindowLimit && tokens * 100 >= fullContextWindowLimit * postTurnPercent))
   return {
     activeTokens: tokens,
+    autoCompactScopeTokens: scopeTokens,
     autoCompactScopeLimit,
     fullContextWindowLimit,
     fullContextWindowLimitReached,

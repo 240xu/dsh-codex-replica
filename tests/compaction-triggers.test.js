@@ -3,6 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { apply } from '../src/compaction-entry.js'
 import {
+  getCompactionEffort,
   getCompactionTriggerMetadata,
   resetCompactionTriggerMetadataForTests,
 } from '../src/compaction-state.js'
@@ -11,12 +12,12 @@ function eventMap(events) {
   return new Map(events.map((event, index) => [event.seq ?? index, { ...event, seq: event.seq ?? index }]))
 }
 
-function makeSession(events, { model = 'gpt-5.5', tools = [] } = {}) {
+function makeSession(events, { model = 'gpt-5.5', tools = [], sessionId = 'sess-trigger' } = {}) {
   const bySeq = eventMap(events)
   const nodes = events.filter((event) => event.surface !== false).map((event) => event.seq)
   return {
-    id: 'sess-trigger',
-    header: { id: 'sess-trigger', cwd: '/tmp' },
+    id: sessionId,
+    header: { id: sessionId, cwd: '/tmp' },
     surface: { nodes },
     eventAt: (seq) => bySeq.get(seq),
     snapshotEvents: () => events,
@@ -45,23 +46,25 @@ function midTurnEvents() {
   ]
 }
 
-function makeHarness(events, { model = 'gpt-5.5', activeTokens = 0, meter = true, selection = { provider: 'codex-replica', model }, config = {} } = {}) {
+function makeHarness(events, { model = 'gpt-5.5', activeTokens = 0, meter = true, selection = { provider: 'codex-replica', model }, config = {}, sessionId = 'sess-trigger' } = {}) {
   const listeners = new Map()
-  const session = makeSession(events, { model })
+  const session = makeSession(events, { model, sessionId })
   const agent = {
-    id: 'sess-trigger',
+    id: sessionId,
     options: { provider: 'codex-replica', model },
     model: { current: () => selection },
     session,
   }
   const calls = { ifNeeded: 0, pressure: 0, region: [] }
   const observedMetadata = []
+  const observedEffort = []
   const engine = {
     async compactIfNeeded() { calls.ifNeeded += 1; return null },
     async compactPressure() { calls.pressure += 1; return null },
     async compactRegion(start, end) {
       calls.region.push([start, end])
-      observedMetadata.push(getCompactionTriggerMetadata('sess-trigger'))
+      observedMetadata.push(getCompactionTriggerMetadata(sessionId))
+      observedEffort.push(getCompactionEffort(sessionId))
       return { shadowedSeqs: [start, end] }
     },
     async compactNow() { return null },
@@ -77,7 +80,7 @@ function makeHarness(events, { model = 'gpt-5.5', activeTokens = 0, meter = true
     get(name) { return services[name] },
   }
   apply(ctx, config)
-  return { agent, engine, listeners, calls, observedMetadata, session }
+  return { agent, engine, listeners, calls, observedMetadata, observedEffort, session }
 }
 
 test('pressure pre-step triggers official context_limit compaction at mid-turn using usage tokens', async () => {
@@ -254,4 +257,112 @@ test('unknown models keep host compaction fallback when no explicit policy appli
   const result = await harness.engine.compactIfNeeded(harness.agent, 'pressure', new AbortController().signal)
   assert.equal(result, null)
   assert.equal(harness.calls.ifNeeded, 1)
+})
+
+
+test('compaction summarization uses the selected effort and previous-model intermediate effort', async () => {
+  resetCompactionTriggerMetadataForTests()
+  const events = [
+    { seq: 0, type: 'system/message', role: 'system', content: [{ type: 'text', text: 'system' }] },
+    { seq: 1, type: 'turn/start', surface: false },
+    { seq: 2, type: 'user/message', role: 'user', content: [{ type: 'text', text: 'old' }] },
+    { seq: 3, type: 'assistant/message', role: 'assistant', content: [{ type: 'text', text: 'reply' }] },
+    { seq: 4, type: 'turn/end', surface: false },
+    { seq: 5, type: 'turn/start', surface: false },
+  ]
+  const selected = makeHarness(events, {
+    selection: { provider: 'codex-replica', model: 'gpt-5.5', reasoningEffort: 'high' },
+    activeTokens: 20000,
+    config: { modelAutoCompactTokenLimit: 10000 },
+  })
+  await selected.engine.compactIfNeeded(selected.agent, 'pressure', new AbortController().signal)
+  assert.equal(selected.observedEffort[0], 'high')
+
+  const switched = makeHarness(events, {
+    model: 'gpt-6.2-sol',
+    selection: { provider: 'codex-replica', model: 'gpt-6.3-astra' },
+    activeTokens: 250000,
+  })
+  await switched.engine.compactPressure(
+    switched.agent,
+    { config: { provider: 'codex-replica', model: 'gpt-6.3-astra' }, tools: [] },
+    new AbortController().signal,
+    true,
+  )
+  // gpt-6.2-sol supports [low, medium, high, xhigh, max, ultra]; the
+  // middle supported level is the 6th-level index 2 => high.
+  assert.equal(switched.observedEffort[0], 'high')
+
+  const explicit = makeHarness(events, {
+    model: 'gpt-6.2-sol',
+    selection: { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'max' },
+    activeTokens: 250000,
+  })
+  await explicit.engine.compactPressure(
+    explicit.agent,
+    { config: { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'max' }, tools: [] },
+    new AbortController().signal,
+    true,
+  )
+  assert.equal(explicit.observedEffort[0], 'max')
+})
+
+test('body_after_prefix counts tokens after the window prefill baseline', async () => {
+  resetCompactionTriggerMetadataForTests()
+  const events = [
+    { seq: 0, type: 'system/message', role: 'system', content: [{ type: 'text', text: 'system' }] },
+    { seq: 1, type: 'turn/start', surface: false },
+    { seq: 2, type: 'user/message', role: 'user', content: [{ type: 'text', text: 'old' }] },
+    { seq: 3, type: 'assistant/message', role: 'assistant', content: [{ type: 'text', text: 'reply' }], data: { usage: { inputTokens: 6000, outputTokens: 500 } } },
+    { seq: 4, type: 'turn/end', surface: false },
+    { seq: 5, type: 'turn/start', surface: false },
+  ]
+  const due = makeHarness(events, {
+    activeTokens: 17500,
+    config: { modelAutoCompactTokenLimit: 10000, autoCompactTokenLimitScope: 'body_after_prefix' },
+  })
+  await due.engine.compactIfNeeded(due.agent, 'pressure', new AbortController().signal)
+  assert.deepEqual(due.calls.region, [[2, 3]])
+  assert.equal(due.observedMetadata[0].reason, 'context_limit')
+
+  // activeTokens (6500) is over the 5000 total limit but only 500 tokens
+  // after the 6000-token prefill, so body_after_prefix must not compact.
+  const below = makeHarness(events, {
+    activeTokens: 6500,
+    config: { modelAutoCompactTokenLimit: 5000, autoCompactTokenLimitScope: 'body_after_prefix' },
+  })
+  assert.equal(await below.engine.compactIfNeeded(below.agent, 'pressure', new AbortController().signal), null)
+  assert.deepEqual(below.calls.region, [])
+})
+
+test('cross-process same-slug comp_hash changes are detected from the persisted fingerprint', async () => {
+  resetCompactionTriggerMetadataForTests()
+  const sessionId = 'sess-cross-process-hash'
+  const events = [
+    { seq: 0, type: 'system/message', role: 'system', content: [{ type: 'text', text: 'system' }] },
+    { seq: 1, type: 'turn/start', surface: false },
+    { seq: 2, type: 'user/message', role: 'user', content: [{ type: 'text', text: 'old' }] },
+    { seq: 3, type: 'assistant/message', role: 'assistant', content: [{ type: 'text', text: 'reply' }] },
+    { seq: 4, type: 'turn/end', surface: false },
+    { seq: 5, type: 'turn/start', surface: false },
+  ]
+  const first = makeHarness(events, {
+    sessionId,
+    config: { modelProfiles: { 'gpt-5.5': { compHash: 'catalog-a' } } },
+  })
+  await first.listeners.get('agent/pre-step')(
+    { agent: first.agent, modelSelection: { provider: 'codex-replica', model: 'gpt-5.5' } },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+
+  // Fresh plugin instance/state simulates a restarted DSH process with the
+  // catalog now reporting a different comp_hash for the same slug.
+  const second = makeHarness(events, {
+    sessionId,
+    activeTokens: 20,
+    config: { modelProfiles: { 'gpt-5.5': { compHash: 'catalog-b' } } },
+  })
+  const result = await second.engine.compactIfNeeded(second.agent, 'pressure', new AbortController().signal)
+  assert.deepEqual(result, { shadowedSeqs: [2, 3] })
+  assert.equal(second.observedMetadata[0].reason, 'comp_hash_changed')
 })

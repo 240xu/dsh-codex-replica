@@ -7,6 +7,11 @@
 // before the summary item. Context refresh on resume rebuilds the state from
 // the durable DSH session log if the process was restarted.
 
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
 export const COMPACT_USER_MESSAGE_MAX_TOKENS = 20_000
 const APPROX_BYTES_PER_TOKEN = 4
 
@@ -16,6 +21,8 @@ const carryovers = new Map()
 const compactionTriggerMetadata = new Map()
 /** @type {Map<string, string>} */
 const compactionTurnModels = new Map()
+/** @type {Map<string, string>} */
+const compactionEfforts = new Map()
 
 function byteLength(text) {
   return Buffer.byteLength(text, 'utf8')
@@ -185,7 +192,85 @@ export function clearCompactionTurnModel(sessionId) {
   compactionTurnModels.delete(String(sessionId ?? ''))
 }
 
+export function setCompactionEffort(sessionId, effort) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return
+  if (typeof effort === 'string' && effort.length > 0) compactionEfforts.set(key, effort)
+  else compactionEfforts.delete(key)
+}
+
+export function getCompactionEffort(sessionId) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return undefined
+  return compactionEfforts.get(key)
+}
+
+export function clearCompactionEffort(sessionId) {
+  compactionEfforts.delete(String(sessionId ?? ''))
+}
+
+function persistedFingerprintPath(sessionId) {
+  const dshHome = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.length > 0
+    ? process.env.DSH_HOME
+    : join(homedir(), '.dsh')
+  const digest = createHash('sha256').update(String(sessionId)).digest('hex')
+  return join(dshHome, 'state', 'codex-replica-compaction', 'fingerprints', `${digest}.json`)
+}
+
+/**
+ * Persist the last request's model/catalog comp_hash fingerprint for a session.
+ * Official Codex restores `previous_turn_settings.comp_hash` from the rollout
+ * across process restarts; DSH request headers do not carry comp_hash, so the
+ * bundle keeps a small per-session sidecar under DSH_HOME/state.
+ * @param {string} sessionId
+ * @param {{ model: string, compHash?: string }} fingerprint
+ */
+export function savePersistedFingerprint(sessionId, fingerprint) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return
+  if (typeof fingerprint?.model !== 'string' || fingerprint.model.length === 0) return
+  const record = {
+    version: 1,
+    sessionId: key,
+    model: fingerprint.model,
+    ...(typeof fingerprint.compHash === 'string' ? { compHash: fingerprint.compHash } : {}),
+  }
+  try {
+    const path = persistedFingerprintPath(key)
+    const directory = join(path, '..')
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+    writeFileSync(temporary, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 })
+    renameSync(temporary, path)
+  } catch {
+    // Persistence is best effort; fingerprinting still works in-process.
+  }
+}
+
+/**
+ * Load the persisted last-request fingerprint for a session, if available.
+ * @param {string} sessionId
+ * @returns {{ model: string, compHash?: string } | undefined}
+ */
+export function loadPersistedFingerprint(sessionId) {
+  const key = String(sessionId ?? '')
+  if (key.length === 0) return undefined
+  try {
+    const parsed = JSON.parse(readFileSync(persistedFingerprintPath(key), 'utf8'))
+    if (parsed === null || typeof parsed !== 'object') return undefined
+    if (parsed.sessionId !== key) return undefined
+    if (typeof parsed.model !== 'string' || parsed.model.length === 0) return undefined
+    return {
+      model: parsed.model,
+      ...(typeof parsed.compHash === 'string' ? { compHash: parsed.compHash } : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
 export function resetCompactionTriggerMetadataForTests() {
   compactionTriggerMetadata.clear()
   compactionTurnModels.clear()
+  compactionEfforts.clear()
 }
