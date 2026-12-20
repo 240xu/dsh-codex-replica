@@ -763,6 +763,23 @@ function rliteYieldScenario() {
   }
 }
 
+function rliteErrorScenario() {
+  const source = 'function inner() {\n  throw new Error("DEEP-PROBE")\n}\nawait Promise.resolve()\ninner()\n'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Trigger a script error from code mode.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_error', type: 'custom_tool_call', status: 'completed', call_id: 'call_error', name: 'exec', input: source }] },
+        okResponse('ERROR-DONE'),
+      ],
+    },
+  }
+}
+
 function toolSearchScenario() {
   const queries = ['spawn_agent', 'goal budget token', 'user question ask', 'message', 'web search']
   const responses = queries.map((query, index) => ({
@@ -2019,6 +2036,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteYieldScenario()]
   : args.scenario === 'rlite-notify'
     ? [rliteNotifyScenario()]
+  : args.scenario === 'rlite-error'
+    ? [rliteErrorScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'

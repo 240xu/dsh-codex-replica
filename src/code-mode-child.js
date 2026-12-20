@@ -301,7 +301,12 @@ function renderScriptError(error) {
       const message = typeof error.message === 'string' ? error.message : undefined
       if (message !== undefined) {
         if (message.length === 0) return name ?? 'Error'
-        return name !== undefined ? `${name}: ${message}` : message
+        const heading = name !== undefined ? `${name}: ${message}` : message
+        const stack = typeof error.stack === 'string' ? error.stack : ''
+        const frames = stack
+          .split('\n')
+          .filter((line) => /\bexec_main\.mjs:\d+:\d+/.test(line))
+        return frames.length > 0 ? `${heading}\n${frames.join('\n')}` : heading
       }
       const stack = typeof error.stack === 'string' ? error.stack : undefined
       if (stack !== undefined) return stack
@@ -421,7 +426,7 @@ function handleStart(message) {
   const wrapped = `(async () => {\n${source}\n})()`
   let script
   try {
-    script = new vm.Script(wrapped, { filename: 'codex-exec.js' })
+    script = new vm.Script(wrapped, { filename: 'exec_main.mjs', lineOffset: -1 })
   } catch (error) {
     finish({ type: 'done', ok: false, error: renderScriptError(error) })
     return

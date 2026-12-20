@@ -1445,6 +1445,7 @@ test('exec code mode enforces timeout, abort, failures, pragmas, and output budg
   const failed = await execTool.execute({ input: 'throw new Error("boom-err")' }, { agent, callId: 'c-fail', signal: undefined })
   assert.match(failed, /Script failed/)
   assert.match(failed, /Script error:\nError: boom-err/)
+  assert.match(failed, /at exec_main\.mjs:1:7/)
 
   const exited = await execTool.execute({ input: 'text("BEFORE"); exit(); text("AFTER")' }, { agent, callId: 'c-exit', signal: undefined })
   assert.match(exited, /Script completed/)
