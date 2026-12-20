@@ -2789,6 +2789,34 @@ test('Code Mode exit finishes successfully and suppresses later output like offi
   await dispose()
 })
 
+test('Code Mode exposes official as_settled and stream_settled helpers', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const result = await tools.get('exec').execute({
+    input: [
+      'for await (const result of as_settled([Promise.resolve("ready")])) text(result)',
+      'await stream_settled(new Map([["failed", Promise.reject("unavailable")], ["completed", "done"]]), text)',
+    ].join('; '),
+  }, {
+    agent: { id: 'settled-agent', session: { id: 'settled-session' } },
+    callId: 'c-settled',
+    signal: undefined,
+  })
+  assert.match(result, /Script completed/)
+  assert.match(result, /"index":0,"status":"fulfilled","value":"ready"/)
+  assert.match(result, /"index":"failed","status":"rejected","reason":"unavailable"/)
+  assert.match(result, /"index":"completed","status":"fulfilled","value":"done"/)
+  const invalid = await tools.get('exec').execute({
+    input: 'await stream_settled([1], 2); text("AFTER")',
+  }, {
+    agent: { id: 'settled-agent', session: { id: 'settled-session' } },
+    callId: 'c-settled-bad',
+    signal: undefined,
+  })
+  assert.match(invalid, /Script failed/)
+  assert.match(invalid, /stream_settled requires a callback/)
+  await dispose()
+})
+
 test('Code Mode image() and audio() render typed media blocks in output order', async () => {
   const { tools, dispose } = makeExecHarness()
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='

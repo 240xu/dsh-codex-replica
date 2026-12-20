@@ -237,6 +237,67 @@ const BOOTSTRAP_SOURCE = String.raw`
     emitContentBlock(value);
   }
 
+  function asSettled(promises) {
+    let ready = [];
+    let pending = 0;
+    let wake;
+    let closed = false;
+
+    function settle(result) {
+      pending--;
+      if (closed) return;
+      ready.push(result);
+      if (wake) {
+        const resolve = wake;
+        wake = undefined;
+        resolve();
+      }
+    }
+
+    const keyed = promises instanceof Map;
+    let position = 0;
+    try {
+      for (const entry of promises) {
+        const [index, promise] = keyed ? entry : [position++, entry];
+        pending++;
+        Promise.resolve(promise).then(
+          (value) => settle({ index, status: 'fulfilled', value }),
+          (reason) => settle({ index, status: 'rejected', reason }),
+        );
+      }
+    } catch (error) {
+      closed = true;
+      throw error;
+    }
+
+    return (async function* () {
+      try {
+        while (pending > 0 || ready.length > 0) {
+          if (ready.length === 0) {
+            await new Promise((resolve) => {
+              wake = resolve;
+            });
+          }
+          const batch = ready;
+          ready = [];
+          yield* batch;
+        }
+      } finally {
+        closed = true;
+        ready = [];
+      }
+    })();
+  }
+
+  async function streamSettled(promises, emit) {
+    if (typeof emit !== 'function') {
+      throw new TypeError('stream_settled requires a callback');
+    }
+    for await (const result of asSettled(promises)) {
+      await emit(result);
+    }
+  }
+
   function appendGeneratedImage(value) {
     if (value === undefined || value === null) return;
     const url = mediaUrl(value, 'image_url');
@@ -324,6 +385,8 @@ const BOOTSTRAP_SOURCE = String.raw`
     image: { value: appendImage, enumerable: true, writable: true, configurable: true },
     audio: { value: appendAudio, enumerable: true, writable: true, configurable: true },
     content: { value: contentOutput, enumerable: true, writable: true, configurable: true },
+    as_settled: { value: asSettled, enumerable: true, writable: true, configurable: true },
+    stream_settled: { value: streamSettled, enumerable: true, writable: true, configurable: true },
     generatedImage: { value: appendGeneratedImage, enumerable: true, writable: true, configurable: true },
     store: { value: storeValue, enumerable: true, writable: true, configurable: true },
     load: { value: loadValue, enumerable: true, writable: true, configurable: true },

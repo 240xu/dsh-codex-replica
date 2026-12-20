@@ -1804,6 +1804,23 @@ function rliteExitScenario() {
   }
 }
 
+function rliteSettledHelpersScenario() {
+  const source = 'for await (const result of as_settled([Promise.resolve("ready")])) text(result);\nawait stream_settled(new Map([["failed", Promise.reject("unavailable")], ["completed", "done"]]), text);\n'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Collect settled results from promise helpers.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_settled', type: 'custom_tool_call', status: 'completed', call_id: 'call_settled', name: 'exec', input: source }] },
+        okResponse('SETTLED-DONE'),
+      ],
+    },
+  }
+}
+
 function toolSearchScenario() {
   const queries = ['spawn_agent', 'goal budget token', 'user question ask', 'message', 'web search']
   const responses = queries.map((query, index) => ({
@@ -5457,6 +5474,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteContentHelperScenario()]
   : args.scenario === 'rlite-exit'
     ? [rliteExitScenario()]
+  : args.scenario === 'rlite-settled-helpers'
+    ? [rliteSettledHelpersScenario()]
   : args.scenario === 'rlite-alltools-skills'
     ? [rliteAllToolsSkillsScenario()]
   : args.scenario === 'classic-multiagent'
