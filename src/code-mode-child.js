@@ -180,6 +180,104 @@ const BOOTSTRAP_SOURCE = String.raw`
   const INVALID_IMAGE_URL_ERROR = 'Tool call failed: invalid image output. Pass a base64 data URI instead';
   const INVALID_AUDIO_URL_ERROR = 'Tool call failed: invalid audio output. Pass a base64 data URI instead';
   const VALID_IMAGE_DETAILS = new Set(['auto', 'low', 'high', 'original']);
+  const MAX_PROMPT_AUDIO_INPUT_BYTES = 50 * 1024 * 1024;
+  const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+  function decodeBase64Strict(payload) {
+    if (payload.length === 0) return new Uint8Array(0);
+    if (payload.length % 4 !== 0) return undefined;
+    let padding = 0;
+    if (payload.endsWith('==')) padding = 2;
+    else if (payload.endsWith('=')) padding = 1;
+    const output = new Uint8Array((payload.length / 4) * 3 - padding);
+    let offset = 0;
+    for (let index = 0; index < payload.length; index += 4) {
+      const a = BASE64_ALPHABET.indexOf(payload[index]);
+      const b = BASE64_ALPHABET.indexOf(payload[index + 1]);
+      const third = payload[index + 2];
+      const fourth = payload[index + 3];
+      const last = index + 4 === payload.length;
+      const c = third === '=' ? 0 : BASE64_ALPHABET.indexOf(third);
+      const d = fourth === '=' ? 0 : BASE64_ALPHABET.indexOf(fourth);
+      if (a < 0 || b < 0 || c < 0 || d < 0) return undefined;
+      if ((third === '=' || fourth === '=') && !last) return undefined;
+      if (third === '=' && fourth !== '=') return undefined;
+      if (padding === 1 && (third === '=' || fourth !== '=')) return undefined;
+      if (padding === 2 && (third !== '=' || fourth !== '=')) return undefined;
+      const bits = (a << 18) | (b << 12) | (c << 6) | d;
+      if (offset < output.length) output[offset++] = (bits >> 16) & 0xff;
+      if (offset < output.length) output[offset++] = (bits >> 8) & 0xff;
+      if (offset < output.length) output[offset++] = bits & 0xff;
+    }
+    return output;
+  }
+
+  function wavDurationSeconds(bytes) {
+    const readU16 = (offset) => bytes[offset] | (bytes[offset + 1] << 8);
+    const readU32 = (offset) => (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
+    const ascii = (offset, length) => {
+      let text = '';
+      for (let index = 0; index < length; index += 1) text += String.fromCharCode(bytes[offset + index]);
+      return text;
+    };
+    if (bytes.length < 12 || ascii(0, 4) !== 'RIFF' || ascii(8, 4) !== 'WAVE') return undefined;
+    let offset = 12;
+    let format;
+    while (bytes.length - offset >= 8) {
+      const chunkId = ascii(offset, 4);
+      const size = readU32(offset + 4);
+      const body = offset + 8;
+      const available = bytes.length - body;
+      const chunkLength = Math.min(size, available);
+      if (chunkId === 'fmt ') {
+        if (chunkLength < 2) return undefined;
+        let encoding = readU16(body);
+        if (encoding === 0xfffe) {
+          if (chunkLength < 40) return undefined;
+          const expected = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+          for (let index = 0; index < 14; index += 1) {
+            if (bytes[body + 26 + index] !== expected[index]) return undefined;
+          }
+          encoding = readU16(body + 24);
+        }
+        if (encoding !== 1 && encoding !== 3) return undefined;
+        if (chunkLength < 14) return undefined;
+        const sampleRate = readU32(body + 4);
+        const blockAlign = readU16(body + 12);
+        if (sampleRate === 0 || blockAlign === 0) return undefined;
+        format = { sampleRate, blockAlign };
+      } else if (chunkId === 'data') {
+        if (format === undefined) return undefined;
+        return (Math.floor(chunkLength / format.blockAlign)) / format.sampleRate;
+      }
+      const next = body + size + (size % 2);
+      if (next > bytes.length) return undefined;
+      offset = next;
+    }
+    return undefined;
+  }
+
+  function audioUrlDurationIsShort(audioUrl) {
+    const comma = audioUrl.indexOf(',');
+    if (comma < 0) return false;
+    const metadata = audioUrl.slice(0, comma);
+    const payload = audioUrl.slice(comma + 1);
+    const parts = metadata.split(';');
+    if (!parts.slice(1).some((part) => part.toLowerCase() === 'base64')) return false;
+    if (payload.length > Math.floor((MAX_PROMPT_AUDIO_INPUT_BYTES + 2) / 3) * 4) return false;
+    const bytes = decodeBase64Strict(payload);
+    if (bytes === undefined) return false;
+    const duration = wavDurationSeconds(bytes);
+    return duration !== undefined && duration < 0.025;
+  }
+
+  function emitAudioUrl(audioUrl) {
+    if (audioUrlDurationIsShort(audioUrl)) {
+      appendOutput('Audio output omitted because the clip is shorter than 25 ms; use a longer clip.');
+      return;
+    }
+    sendMediaHost('audio', audioUrl);
+  }
 
   function parseOutputDetail(value) {
     if (value === null || value === undefined) return undefined;
@@ -267,40 +365,84 @@ const BOOTSTRAP_SOURCE = String.raw`
 
   function appendAudio(value) {
     const url = normalizeOutputAudio(value);
-    sendMediaHost('audio', url);
+    emitAudioUrl(url);
   }
 
   function emitContentBlock(block) {
     if (block === null || typeof block !== 'object' || Array.isArray(block)) {
       throw 'content expects one MCP ContentBlock';
     }
-    if (block.type === 'text') {
-      if (typeof block.text !== 'string') throw 'content expects one MCP ContentBlock';
-      appendOutput(block.text);
+    let data;
+    try {
+      const json = JSON.stringify(block);
+      if (typeof json !== 'string') throw 'content expects one MCP ContentBlock';
+      data = JSON.parse(json);
+    } catch (error) {
+      throw typeof error === 'string' ? error : 'content expects one MCP ContentBlock';
+    }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      throw 'content expects one MCP ContentBlock';
+    }
+    if (data.type === 'text') {
+      if (typeof data.text !== 'string') throw 'content expects one MCP ContentBlock';
+      if (data._meta !== null && typeof data._meta === 'object' && !Array.isArray(data._meta)
+        && data._meta['codex/encryptedContent'] === true) {
+        throw 'content cannot emit encrypted MCP text';
+      }
+      appendOutput(data.text);
       return;
     }
-    if (block.type === 'image' || block.type === 'audio') {
-      if (typeof block.data !== 'string') throw 'content expects one MCP ContentBlock';
-      const mimeType = typeof block.mimeType === 'string'
-        ? block.mimeType
-        : (typeof block.mime_type === 'string' ? block.mime_type : 'application/octet-stream');
-      const url = /^data:/i.test(block.data) ? block.data : 'data:' + mimeType + ';base64,' + block.data;
-      sendMediaHost(block.type, url);
+    if (data.type === 'image' || data.type === 'audio') {
+      if (typeof data.data !== 'string') throw 'content expects one MCP ContentBlock';
+      const mimeType = typeof data.mimeType === 'string'
+        ? data.mimeType
+        : (typeof data.mime_type === 'string' ? data.mime_type : 'application/octet-stream');
+      const url = /^data:/i.test(data.data) ? data.data : 'data:' + mimeType + ';base64,' + data.data;
+      if (data.type === 'audio') emitAudioUrl(url);
+      else sendMediaHost('image', url);
       return;
     }
-    if (block.type === 'resource_link' || block.type === 'resource') {
-      appendOutput(JSON.stringify(block));
+    if (data.type === 'resource_link') {
+      if (typeof data.uri !== 'string' || typeof data.name !== 'string') {
+        throw 'content expects one MCP ContentBlock';
+      }
+      if (data.description !== undefined && typeof data.description !== 'string') throw 'content expects one MCP ContentBlock';
+      if (data.mimeType !== undefined && typeof data.mimeType !== 'string') throw 'content expects one MCP ContentBlock';
+      if (data.title !== undefined && typeof data.title !== 'string') throw 'content expects one MCP ContentBlock';
+      if (data.size !== undefined && typeof data.size !== 'number') throw 'content expects one MCP ContentBlock';
+      if (data.icons !== undefined && !Array.isArray(data.icons)) throw 'content expects one MCP ContentBlock';
+      appendOutput(JSON.stringify(data));
+      return;
+    }
+    if (data.type === 'resource') {
+      const resource = data.resource;
+      if (resource === null || typeof resource !== 'object' || Array.isArray(resource)
+        || typeof resource.uri !== 'string'
+        || (typeof resource.text !== 'string' && typeof resource.blob !== 'string')) {
+        throw 'content expects one MCP ContentBlock';
+      }
+      if (resource.mimeType !== undefined && typeof resource.mimeType !== 'string') throw 'content expects one MCP ContentBlock';
+      appendOutput(JSON.stringify(data));
       return;
     }
     throw 'content expects one MCP ContentBlock';
   }
 
   function contentOutput(value) {
-    if (value !== null && typeof value === 'object' && typeof value[Symbol.iterator] === 'function') {
-      for (const block of value) emitContentBlock(block);
+    if (typeof value === 'string') {
+      emitContentBlock(value);
       return;
     }
-    emitContentBlock(value);
+    let iterate;
+    if (value !== null && value !== undefined) {
+      iterate = value[Symbol.iterator];
+    }
+    if (typeof iterate !== 'function') {
+      emitContentBlock(value);
+      return;
+    }
+    const blocks = { [Symbol.iterator]: () => Reflect.apply(iterate, value, []) };
+    for (const block of blocks) emitContentBlock(block);
   }
 
   function asSettled(promises) {

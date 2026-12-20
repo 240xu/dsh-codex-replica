@@ -2157,6 +2157,45 @@ function rliteContentHelperScenario() {
   }
 }
 
+function rliteContentHelperExtraScenario() {
+  const data = Buffer.alloc(160)
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0)
+  header.writeUInt32LE(36 + data.length, 4)
+  header.write('WAVE', 8)
+  header.write('fmt ', 12)
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(1, 22)
+  header.writeUInt32LE(8000, 24)
+  header.writeUInt32LE(16000, 28)
+  header.writeUInt16LE(2, 32)
+  header.writeUInt16LE(16, 34)
+  header.write('data', 36)
+  header.writeUInt32LE(data.length, 40)
+  const shortB64 = Buffer.concat([header, data]).toString('base64')
+  const first = [
+    `audio("data:audio/wav;base64,${shortB64}")`,
+    `content({ type: "audio", data: "${shortB64}", mimeType: "audio/wav" })`,
+    'let calls = 0; const it = { get [Symbol.iterator]() { calls += 1; return function* () { yield { type: "text", text: "I1" }; yield { type: "text", text: "I2" }; }; } }; content(it); text("CALLS=" + calls)',
+    'text("EXTRA-DONE")',
+  ].join('\n') + '\n'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Exercise content helper encrypted, iterator, and short-audio cases.',
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        { output: [{ id: 'ctc_ce_1', type: 'custom_tool_call', status: 'completed', call_id: 'call_ce_1', name: 'exec', input: first }] },
+        { output: [{ id: 'ctc_ce_2', type: 'custom_tool_call', status: 'completed', call_id: 'call_ce_2', name: 'exec', input: 'content({ type: "text", text: "SECRET", _meta: { "codex/encryptedContent": true } })\n' }] },
+        okResponse('EXTRA-DONE'),
+      ],
+    },
+  }
+}
+
 function rliteExitScenario() {
   const source = 'text("BEFORE")\ntry { exit() } catch { text("CAUGHT") } finally { text("FINALLY") }\ntext("AFTER")\n'
   return {
@@ -6491,6 +6530,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteAllToolsScenario()]
   : args.scenario === 'rlite-content-helper'
     ? [rliteContentHelperScenario()]
+  : args.scenario === 'rlite-content-helper-extra'
+    ? [rliteContentHelperExtraScenario()]
   : args.scenario === 'rlite-exit'
     ? [rliteExitScenario()]
   : args.scenario === 'rlite-settled-helpers'

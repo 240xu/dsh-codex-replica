@@ -2780,6 +2780,58 @@ test('Code Mode content helper emits MCP text, media, resource, and iterable blo
   await dispose()
 })
 
+test('Code Mode content helper matches official encrypted, iterator, and short-audio behavior', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const run = (input, callId) => tools.get('exec').execute({ input }, {
+    agent: { id: 'content-extra', session: { id: 'content-extra-session' } },
+    callId,
+    signal: undefined,
+  })
+  const makeWav = (samples) => {
+    const data = Buffer.alloc(samples * 2)
+    const header = Buffer.alloc(44)
+    header.write('RIFF', 0)
+    header.writeUInt32LE(36 + data.length, 4)
+    header.write('WAVE', 8)
+    header.write('fmt ', 12)
+    header.writeUInt32LE(16, 16)
+    header.writeUInt16LE(1, 20)
+    header.writeUInt16LE(1, 22)
+    header.writeUInt32LE(8000, 24)
+    header.writeUInt32LE(16000, 28)
+    header.writeUInt16LE(2, 32)
+    header.writeUInt16LE(16, 34)
+    header.write('data', 36)
+    header.writeUInt32LE(data.length, 40)
+    return `data:audio/wav;base64,${Buffer.concat([header, data]).toString('base64')}`
+  }
+  const shortWav = makeWav(80)
+  const longWav = makeWav(240)
+  const result = await run([
+    `audio(${JSON.stringify(shortWav)})`,
+    `content({ type: "audio", data: ${JSON.stringify(shortWav.split(',')[1])}, mimeType: "audio/wav" })`,
+    `audio(${JSON.stringify(longWav)})`,
+    'let calls = 0; const it = { get [Symbol.iterator]() { calls += 1; return function* () { yield { type: "text", text: "I1" }; yield { type: "text", text: "I2" }; }; } }; content(it); text("CALLS=" + calls)',
+  ].join('\n'), 'c-content-extra')
+  assert.match(result, /Script completed/)
+  const rendered = tools.get('exec').output.render({}, result)
+  assert.deepEqual(rendered.slice(1), [
+    { type: 'text', text: 'Audio output omitted because the clip is shorter than 25 ms; use a longer clip.' },
+    { type: 'text', text: 'Audio output omitted because the clip is shorter than 25 ms; use a longer clip.' },
+    { type: 'audio', audioUrl: longWav },
+    { type: 'text', text: 'I1' },
+    { type: 'text', text: 'I2' },
+    { type: 'text', text: 'CALLS=1' },
+  ])
+  const encrypted = await run('content({ type: "text", text: "SECRET", _meta: { "codex/encryptedContent": true } })', 'c-content-enc')
+  assert.match(encrypted, /Script failed/)
+  assert.match(encrypted, /Script error:\ncontent cannot emit encrypted MCP text/)
+  const badResource = await run('content({ type: "resource", resource: { uri: "file:///x" } })', 'c-content-res')
+  assert.match(badResource, /Script failed/)
+  assert.match(badResource, /Script error:\ncontent expects one MCP ContentBlock/)
+  await dispose()
+})
+
 test('Code Mode exit finishes successfully and suppresses later output like official', async () => {
   const { tools, dispose } = makeExecHarness()
   const result = await tools.get('exec').execute({
