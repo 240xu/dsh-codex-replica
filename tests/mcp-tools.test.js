@@ -31,14 +31,57 @@ test('MCP tool names parse into Codex namespace and member while excluding on-de
 
 test('MCP namespace descriptions and search text follow Codex conventions', () => {
   assert.equal(mcpNamespaceDescription('mcp__open-design'), 'Tools in the mcp__open-design namespace.')
-  const text = mcpToolSearchText({ name: 'mcp__open-design__get_file', description: 'Read a design file', parameters: { properties: { file_id: { type: 'string' } } } })
-  assert.match(text, /mcp__open-design__get_file/)
-  assert.match(text, /get_file/)
-  assert.match(text, /open-design/)
-  assert.match(text, /Read a design file/)
-  assert.match(text, /file_id/)
+  assert.equal(mcpNamespaceDescription('mcp__open-design', 'Design server.\nMore details.'), 'Design server.\nMore details.')
+  const text = mcpToolSearchText(
+    { name: 'mcp__open-design__get_file', description: 'Read a design file', parameters: { properties: { file_id: { type: 'string' } } } },
+    [],
+    { instructionsByServer: { 'open-design': 'Design server.\nMore details.' } },
+  )
+  assert.match(text, /^mcp__open-designget_file get_file get_file open-design Read a design file Design server\./)
+  assert.match(text, /file_id$/)
   const loader = mcpToolSearchText({ name: 'mcp__open-design__load_tools', description: 'Load tools' })
   assert.equal(loader, '')
+})
+
+test('MCP schemas normalize like Codex JsonSchema', async () => {
+  const { normalizeMcpSchema } = await import('../src/mcp-tools.js')
+  assert.deepEqual(normalizeMcpSchema({
+    type: 'object',
+    title: 'DropMe',
+    properties: {
+      z: { type: 'string', default: 'x', minLength: 1 },
+      a: { type: 'integer', minimum: 0, maximum: 5 },
+    },
+    required: ['z'],
+    additionalProperties: false,
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+  }), {
+    type: 'object',
+    properties: {
+      a: { type: 'integer' },
+      z: { type: 'string' },
+    },
+    required: ['z'],
+    additionalProperties: false,
+  })
+})
+
+test('large MCP schemas compact by stripping descriptions above 5000 bytes', async () => {
+  const { normalizeMcpSchema } = await import('../src/mcp-tools.js')
+  const properties = {}
+  for (let i = 0; i < 40; i += 1) {
+    properties[`field_${String(i).padStart(2, '0')}`] = { type: 'string', description: 'd'.repeat(120) }
+  }
+  const schema = normalizeMcpSchema({
+    type: 'object',
+    description: 'Top description',
+    properties,
+    required: ['field_00'],
+    additionalProperties: false,
+  })
+  assert.equal(schema.description, undefined)
+  assert.equal('description' in schema.properties.field_00, false)
+  assert.deepEqual(schema.properties.field_00, { type: 'string' })
 })
 
 test('MCP tool specs group into namespace declarations and map flat DSH names', () => {
@@ -78,6 +121,7 @@ test('searchDeferredTools includes MCP tools with Codex-style search text', asyn
   const schemaOnly = [
     { name: 'mcp__srv__find', description: 'Find things', parameters: { type: 'object', properties: { item_id: { type: 'string', description: 'Widget identifier' } } } },
   ]
-  assert.deepEqual(searchDeferredTools(schemaOnly, 'widget identifier', 8), ['mcp__srv__find'])
-  assert.deepEqual(searchDeferredTools(schemaOnly, 'item id', 8), ['mcp__srv__find'])
+  // Codex indexes sorted top-level schema property names, not nested schema descriptions.
+  assert.deepEqual(searchDeferredTools(schemaOnly, 'widget identifier', 8), [])
+  assert.deepEqual(searchDeferredTools(schemaOnly, 'item_id', 8), ['mcp__srv__find'])
 })

@@ -26,9 +26,13 @@ import { loadGpt6Assets, profileFor, requiresResponsesLite } from './model-profi
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import {
   formatMcpToolSpecs,
+  isMcpResourceToolName,
   isMcpToolName,
   mcpNamespaceDescription,
+  mcpNamespaceSummary,
+  mcpResourceToolDefinition,
   namespaceForFlatTool,
+  normalizeMcpSchema,
   parseMcpToolName,
 } from './mcp-tools.js'
 import { proxyFetch, resolveSubscriptionAuth, resolveSubscriptionProxy, subscriptionEndpoint, subscriptionHeaders } from './subscription-auth.js'
@@ -175,13 +179,17 @@ function mcpToolsDeferred(config = {}) {
 }
 
 function mcpNamespaceEntries(tools, config = {}) {
-  const namespaces = new Set()
+  const namespaces = new Map()
   for (const tool of mcpToolsAllowed(tools, config)) {
     const parsed = parseMcpToolName(tool.name)
-    if (parsed !== undefined) namespaces.add(parsed.namespace)
+    if (parsed !== undefined && !namespaces.has(parsed.namespace)) namespaces.set(parsed.namespace, parsed.server)
   }
-  return [...namespaces].sort((left, right) => left.localeCompare(right))
-    .map((namespace) => ({ namespace, description: mcpNamespaceDescription(namespace) }))
+  const instructions = config.mcpServerInstructions ?? {}
+  return [...namespaces.entries()].sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+    .map(([namespace, server]) => ({
+      namespace,
+      description: mcpNamespaceSummary(namespace, instructions[server]),
+    }))
 }
 
 function mergeNamespaceEntries(baseEntries, tools, config = {}, includeMcp = true) {
@@ -192,8 +200,10 @@ function mergeNamespaceEntries(baseEntries, tools, config = {}, includeMcp = tru
     }
   }
   return [...entries.entries()]
-    .sort((left, right) => left[0].localeCompare(right[0]))
-    .map(([namespace, description]) => `- ${namespace}: ${description}`)
+    .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+    .map(([namespace, description]) => (description.trim().length > 0
+      ? `- ${namespace}: ${description}`
+      : `- ${namespace}`))
 }
 
 function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent) {
@@ -257,16 +267,20 @@ function activatedDeferredTools(messages, tools) {
 // Build Codex's `tool_search_output.tools` namespace payload for a
 // tool_search result. Codex returns namespaced tools grouped under their
 // namespace (goals, message_user, multi_agent_v1) with `defer_loading: true`.
-function toolSearchOutputPayload(matchedNames, toolDefs) {
+function toolSearchOutputPayload(matchedNames, toolDefs, config = {}) {
   const byNamespace = new Map()
   const ordered = []
+  const instructions = config.mcpServerInstructions ?? {}
   for (const name of matchedNames) {
     const definition = toolDefs.get(name)
     if (definition === undefined) continue
     const mcp = parseMcpToolName(name)
     const namespace = CODEX_NAMESPACES.get(name)
       ?? (mcp !== undefined
-        ? { name: mcp.namespace, description: mcpNamespaceDescription(mcp.namespace) }
+        ? {
+          name: mcp.namespace,
+          description: mcpNamespaceDescription(mcp.namespace, instructions[mcp.server]),
+        }
         : undefined)
     const entry = {
       type: 'function',
@@ -274,7 +288,9 @@ function toolSearchOutputPayload(matchedNames, toolDefs) {
       description: definition.description,
       strict: false,
       defer_loading: true,
-      parameters: definition.parameters,
+      parameters: mcp !== undefined
+        ? normalizeMcpSchema(definition.parameters)
+        : definition.parameters,
     }
     if (namespace === undefined) {
       ordered.push(entry)
@@ -883,7 +899,9 @@ function convertToolSchema(tool, config) {
       },
     }
   }
-  const parameters = { ...(tool.parameters ?? {}) }
+  const parameters = isMcpToolName(tool.name)
+    ? normalizeMcpSchema(tool.parameters ?? {})
+    : { ...(tool.parameters ?? {}) }
   if (Array.isArray(parameters.required) && parameters.required.length === 0) {
     delete parameters.required
   }
@@ -1412,6 +1430,18 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         : rawText
       const text = truncateHistoryOutput(normalizedText)
       let output = text
+      let mcpOutputHandled = false
+      if (!hasImage && name !== undefined && isMcpToolName(name)) {
+        const textBlocks = content.filter((block) => (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') && typeof block.text === 'string')
+        const first = textBlocks[0]?.text
+        if (textBlocks.length === 1 && typeof first === 'string' && /^Wall time: [0-9.]+ seconds\nOutput:\n/.test(first)) {
+          output = truncateHistoryOutput(first)
+          mcpOutputHandled = true
+        } else if (textBlocks.length > 0 && typeof first === 'string' && /^Wall time: [0-9.]+ seconds\nOutput:/.test(first)) {
+          output = textBlocks.map((block) => ({ type: 'input_text', text: truncateHistoryOutput(block.text) }))
+          mcpOutputHandled = true
+        }
+      }
       if (hasImage) {
         const items = []
         for (const block of content) {
@@ -1430,7 +1460,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           }
         }
         if (items.length > 0) output = items
-      } else if ((name === 'exec' || name === 'wait')) {
+      } else if (!mcpOutputHandled && (name === 'exec' || name === 'wait')) {
         const textBlocks = content.filter((block) => (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') && typeof block.text === 'string' && block.text.length > 0)
         if (textBlocks.length > 1) {
           output = textBlocks.map((block) => ({ type: 'input_text', text: block.text }))
@@ -1447,7 +1477,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           .map((value) => value.trim())
           .filter((value) => value.length > 0 && value !== 'No')
         const toolDefs = buildAllowedToolDefs(options, isReview, isSubagent, config)
-        const tools = toolSearchOutputPayload(matched, toolDefs)
+        const tools = toolSearchOutputPayload(matched, toolDefs, config)
         input.push({
           type: 'tool_search_output',
           id: stableId('tso', `${callId}:${text}`),
@@ -1541,9 +1571,6 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
     }
     const directNames = new Set()
-    if (mcpToolMode(config) !== 'off') {
-      for (const name of ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource']) directNames.add(name)
-    }
     for (const name of Array.isArray(config.extraTools) ? config.extraTools : []) {
       if (typeof name === 'string' && name.length > 0) directNames.add(name)
     }
@@ -1603,6 +1630,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     body.parallel_tool_calls = false
   } else if (rlite === undefined) {
     let ordered = reorderTools(options.tools ?? []).filter((tool) => !RLITE_ONLY_TOOLS.has(tool.name))
+    if (mcpToolMode(config) !== 'off') {
+      ordered = ordered.map((tool) => {
+        if (!isMcpResourceToolName(tool?.name)) return tool
+        return { ...tool, ...mcpResourceToolDefinition(tool.name) }
+      })
+    }
     if (mcpToolMode(config) === 'off') {
       ordered = ordered.filter((tool) => !isMcpToolName(tool?.name)
         && tool?.name !== 'list_mcp_resources'
@@ -1684,7 +1717,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           type: 'function',
           name: flatNamespace !== undefined ? flatNamespace.name : tool.name,
           description: tool.description,
-          parameters: tool.parameters,
+          parameters: flatNamespace?.namespace.startsWith('mcp__')
+            ? normalizeMcpSchema(tool.parameters)
+            : tool.parameters,
           strict: false,
         })
       }

@@ -8,6 +8,7 @@
 // through include(), and lookups delegate to that view before filtering.
 
 import { isMcpToolName, isMcpLoaderName } from './mcp-tools.js'
+import { wrapMcpToolDefinition } from './mcp-runtime.js'
 
 export const CODEX_STATIC_TOOLS = Object.freeze([
   'exec_command',
@@ -51,8 +52,18 @@ export function createFilteredToolRoot(options = {}) {
   ])
   const mcpEnabled = options.mcpTools !== 'off' && options.mcpTools !== false
   const mcpResourceTools = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'])
+  const overrides = options.overrides instanceof Map
+    ? options.overrides
+    : new Map(Object.entries(options.overrides ?? {}))
   const own = new Map()
   let included
+  const present = (definition) => {
+    if (definition === null || typeof definition !== 'object' || typeof definition.name !== 'string') return definition
+    const override = overrides.get(definition.name)
+    if (override !== undefined) return override
+    if (mcpEnabled && isMcpToolName(definition.name)) return wrapMcpToolDefinition(definition)
+    return definition
+  }
   const admits = (name) => {
     if (typeof name !== 'string' || name.length === 0) return false
     if (mcpResourceTools.has(name)) return mcpEnabled
@@ -82,7 +93,8 @@ export function createFilteredToolRoot(options = {}) {
       if (!admits(name)) return undefined
       const local = own.get(name)
       if (local !== undefined) return local
-      return included?.get?.(name, scope)
+      const definition = included?.get?.(name, scope)
+      return definition === undefined ? undefined : present(definition)
     },
     getAll(scope) {
       const result = []
@@ -92,7 +104,7 @@ export function createFilteredToolRoot(options = {}) {
       const registered = included?.getAll?.(scope)
       if (Array.isArray(registered)) {
         for (const tool of registered) {
-          if (admits(tool?.name)) result.push(tool)
+          if (admits(tool?.name)) result.push(present(tool))
         }
       }
       return result

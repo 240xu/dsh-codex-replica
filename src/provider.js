@@ -14,6 +14,9 @@ import { buildSkillsInstructions, isAuxiliaryRequestPurpose, resolveWorkspaceCwd
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
   'write_stdin',
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
   'update_plan',
   'apply_patch',
   'view_image',

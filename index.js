@@ -6,6 +6,8 @@ import { registerTools } from './src/tools.js'
 import { registerModeCommands, resolveMode } from './src/modes.js'
 import { registerHooks } from './src/hooks.js'
 import { installFilteredToolRoot } from './src/tool-root.js'
+import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
+import { setMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
 
@@ -48,12 +50,44 @@ export function apply(ctx, config = {}) {
   // tools and opted-in plugin tools). Install the preset root before
   // registering tools; DSH passes the scope-resolved registrations through
   // include() and our root filters lookups without hiding MCP tools.
+  const overrides = new Map()
   if (typeof ctx.tools?.setRoot === 'function') {
     const disposeRoot = installFilteredToolRoot(ctx, {
       extraTools: config.extraTools,
       mcpTools: config.mcpTools,
+      overrides,
     })
     ctx.effect(() => disposeRoot, 'codex-replica tool root')
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['mcpResources'], (resourceCtx) => {
+      const resourceOverrides = createMcpResourceToolOverrides(resourceCtx.mcpResources)
+      for (const [name, definition] of resourceOverrides) overrides.set(name, definition)
+      return () => {
+        for (const name of resourceOverrides.keys()) {
+          if (overrides.get(name) === resourceOverrides.get(name)) overrides.delete(name)
+        }
+      }
+    })
+  }
+  if (typeof ctx.on === 'function') {
+    // DSH publishes literal MCP server instructions as `mcp:<server>` system
+    // prompt sections; Codex uses the same text as the MCP namespace
+    // description. Capture them before the complete Codex persona replaces the
+    // presentation sections.
+    ctx.on('system-prompt/assemble', async (assembly, _context, next) => {
+      for (const section of assembly?.sections ?? []) {
+        if (section?.retire === true) continue
+        const name = section?.name
+        if (typeof name !== 'string' || !name.startsWith('mcp:')) continue
+        const server = name.slice('mcp:'.length)
+        let text = String(section.text ?? '')
+        const prefix = `### MCP server: ${server}\n\n`
+        if (text.startsWith(prefix)) text = text.slice(prefix.length)
+        setMcpServerInstructions(server, text)
+      }
+      return next()
+    })
   }
   const disposeTools = registerTools(ctx, {
     ...config,

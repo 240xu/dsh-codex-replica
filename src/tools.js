@@ -11,6 +11,14 @@ import { spawn } from 'node:child_process'
 import { ExecSessionManager } from './exec-sessions.js'
 import { consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
 import { searchDeferredTools } from './tool-search.js'
+import { getMcpServerInstructions } from './mcp-state.js'
+import {
+  isMcpResourceToolName,
+  isMcpToolName,
+  mcpCodeModeDescription,
+  parseMcpToolName,
+  resourceCodeModeDescription,
+} from './mcp-tools.js'
 import { applyCodexPatch, formatApplyPatchExecOutput } from './apply-patch.js'
 import { rememberImageOriginal } from './image-originals.js'
 import { rememberCodeModeGoalObjective, rememberCodeModeNotification } from './code-mode-notify.js'
@@ -1121,6 +1129,17 @@ export function registerTools(ctx, config = {}) {
       }
       return undefined
     }
+    const mcpOutputSchemaOf = (tool) => {
+      if (tool?.codexMcpOutputSchema !== null && typeof tool?.codexMcpOutputSchema === 'object') {
+        return tool.codexMcpOutputSchema
+      }
+      const schema = tool?.output?.schema
+      if (schema === null || typeof schema !== 'object') return undefined
+      if (!Array.isArray(schema.required) || !schema.required.includes('structuredContent')) return undefined
+      const structured = schema.properties?.structuredContent
+      if (structured === null || typeof structured !== 'object' || Array.isArray(structured)) return undefined
+      return structured
+    }
     const collectNestedTools = (exec) => {
       const seen = new Set()
       const list = []
@@ -1162,7 +1181,22 @@ export function registerTools(ctx, config = {}) {
       }
       for (const tool of tools) {
         if (tool === null || typeof tool !== 'object') continue
-        add(String(tool.name ?? ''), tool.description ?? '')
+        const toolName = String(tool.name ?? '')
+        let description = tool.description ?? ''
+        if (isMcpResourceToolName(toolName)) {
+          description = resourceCodeModeDescription(toolName) ?? description
+        } else if (isMcpToolName(toolName)) {
+          const parsed = parseMcpToolName(toolName)
+          description = mcpCodeModeDescription({
+            name: toolName,
+            description,
+            server: parsed?.server,
+            instructions: getMcpServerInstructions(parsed?.server),
+            inputSchema: tool.parameters,
+            outputSchema: mcpOutputSchemaOf(tool),
+          })
+        }
+        add(toolName, description)
       }
       if (!listed) {
         add('exec_command', 'Runs a command in a PTY, returning output or a session ID for ongoing interaction.')
@@ -1175,7 +1209,9 @@ export function registerTools(ctx, config = {}) {
       // when no MCP servers are configured; their list calls return empty
       // collections and are visible inside Code Mode.
       for (const fallback of nestedMcpResourceTools) {
-        if (!seen.has(fallback.name)) add(fallback.name, fallback.description)
+        if (!seen.has(fallback.name)) {
+          add(fallback.name, resourceCodeModeDescription(fallback.name) ?? fallback.description)
+        }
       }
       list.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
       return list
@@ -1233,6 +1269,14 @@ export function registerTools(ctx, config = {}) {
         })
         const result = batch?.results?.[0]?.result
         if (result === undefined) throw new Error(`${name} did not return a result`)
+        if (isMcpToolName(name)) {
+          if (result.value !== undefined) return result.value
+          if (result.isError === true) {
+            const message = contentText(result.content) || result.error?.message || `${name} failed`
+            return { content: [{ type: 'text', text: message }], isError: true }
+          }
+          return { content: result.content ?? [], isError: false }
+        }
         if (result.isError === true) {
           const message = contentText(result.content) || result.error?.message || `${dshName} failed`
           throw new Error(message)

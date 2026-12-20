@@ -4,6 +4,8 @@
 // time so both the filtered tool root and the Responses transport use one
 // source of truth.
 
+import { snapshotMcpServerInstructions } from './mcp-state.js'
+
 let presetTransportConfig = {}
 
 export function setPresetTransportConfig(config = {}) {
@@ -30,5 +32,7 @@ export function presetConfigOverrides(config = {}) {
   for (const key of ['mcpTools', 'extraTools', 'includeDshSkills', 'updatePlanEnabled']) {
     if (preset[key] !== undefined) overrides[key] = preset[key]
   }
+  const instructions = snapshotMcpServerInstructions()
+  if (Object.keys(instructions).length > 0) overrides.mcpServerInstructions = instructions
   return { ...config, ...overrides }
 }

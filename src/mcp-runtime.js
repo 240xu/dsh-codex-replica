@@ -1,0 +1,219 @@
+// Runtime adapters for Codex MCP parity:
+// - wraps MCP namespace tools so their model-visible history uses Codex's
+//   `Wall time: X.XXXX seconds` header/content-item shape and Code Mode sees
+//   the canonical CallToolResult JSON (including `isError`);
+// - overrides the host MCP resource tools with Codex's schemas and behavior.
+
+import {
+  MCP_RESOURCE_TOOL_NAMES,
+  isMcpToolName,
+  mcpResourceToolDefinition,
+  officialMcpRpcErrorText,
+  parseMcpToolName,
+} from './mcp-tools.js'
+
+const wallTimes = new WeakMap()
+
+function wallTimeOf(value) {
+  if (value !== null && typeof value === 'object') {
+    const raw = wallTimes.get(value)
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return raw
+  }
+  return 0
+}
+
+function renderMcpToolValue(value) {
+  const header = `Wall time: ${wallTimeOf(value).toFixed(4)} seconds\nOutput:`
+  if (value !== null && typeof value === 'object'
+    && value.structuredContent !== undefined && value.structuredContent !== null) {
+    return [{ type: 'text', text: `${header}\n${JSON.stringify(value.structuredContent)}` }]
+  }
+  const content = Array.isArray(value?.content) ? value.content : []
+  const blocks = [{ type: 'text', text: header }]
+  for (const block of content) {
+    if (block?.type === 'text' && typeof block.text === 'string') {
+      blocks.push({ type: 'text', text: block.text })
+    } else if (block?.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
+      // Preserve image data as a data URL content item; the transport turns
+      // it into an input_image item when possible.
+      const data = block.data.startsWith('data:') ? block.data : `data:${block.mimeType};base64,${block.data}`
+      blocks.push({ type: 'image', dataUrl: data })
+    } else if (block?.type === 'audio' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
+      const data = block.data.startsWith('data:') ? block.data : `data:${block.mimeType};base64,${block.data}`
+      blocks.push({ type: 'text', text: data })
+    } else if (block !== undefined) {
+      blocks.push({ type: 'text', text: JSON.stringify(block) })
+    }
+  }
+  return blocks
+}
+
+const wrappedDefinitions = new WeakMap()
+
+export function wrapMcpToolDefinition(definition, knownServers = []) {
+  if (definition === null || typeof definition !== 'object' || typeof definition.execute !== 'function') return definition
+  if (!isMcpToolName(definition.name)) return definition
+  const cached = wrappedDefinitions.get(definition)
+  if (cached !== undefined) return cached
+  const parsed = parseMcpToolName(definition.name, knownServers) ?? parseMcpToolName(definition.name)
+  if (parsed === undefined) return definition
+  const original = definition
+  const wrapper = { ...definition }
+  wrapper.execute = async (args, exec) => {
+    const started = Date.now()
+    try {
+      const value = await original.execute(args, exec)
+      const content = Array.isArray(value?.content) ? value.content : []
+      const out = { content }
+      if (value !== null && typeof value === 'object' && value.structuredContent !== undefined) {
+        out.structuredContent = value.structuredContent
+      }
+      out.isError = false
+      wallTimes.set(out, (Date.now() - started) / 1000)
+      return out
+    } catch (error) {
+      const message = String(error?.message ?? error)
+      let contentText = message
+      const rpc = /^MCP tool "(.*?)" failed: JSON-RPC error (-?\d+): ([\s\S]*)$/.exec(message)
+      if (rpc !== null) {
+        contentText = officialMcpRpcErrorText(parsed.server, parsed.member, rpc[2], rpc[3])
+      }
+      const out = {
+        content: [{ type: 'text', text: contentText }],
+        isError: true,
+      }
+      wallTimes.set(out, (Date.now() - started) / 1000)
+      return out
+    }
+  }
+  const originalSchema = original.output?.schema
+  const hasDeclaredOutput = originalSchema !== null && typeof originalSchema === 'object'
+    && Array.isArray(originalSchema.required)
+    && originalSchema.required.includes('structuredContent')
+  if (hasDeclaredOutput) {
+    const structured = originalSchema.properties?.structuredContent
+    if (structured !== null && typeof structured === 'object' && !Array.isArray(structured)) {
+      wrapper.codexMcpOutputSchema = structured
+    }
+  }
+  const schema = {
+    type: 'object',
+    properties: {
+      content: { type: 'array', items: {} },
+      structuredContent: {},
+      isError: { type: 'boolean' },
+    },
+    required: ['content'],
+    additionalProperties: false,
+  }
+  wrapper.output = {
+    ...(original.output !== null && typeof original.output === 'object' ? original.output : {}),
+    schema,
+    render: (_args, value) => renderMcpToolValue(value),
+  }
+  // The wrapper returns a new canonical value; the host image projection
+  // keyed to the original value no longer applies.
+  delete wrapper.projectContent
+  wrappedDefinitions.set(definition, wrapper)
+  return wrapper
+}
+
+function resourceServers(service, exec) {
+  try {
+    const layers = service?.layers
+    if (layers !== undefined && typeof layers.merge === 'function') {
+      return layers.merge(exec?.agent, (layer) => layer.servers)
+    }
+  } catch { /* fall through */ }
+  return new Map()
+}
+
+function resourceListKey(name) {
+  return name === 'list_mcp_resource_templates' ? 'resourceTemplates' : 'resources'
+}
+
+function resourceListMethod(name) {
+  return name === 'list_mcp_resource_templates' ? 'resources/templates/list' : 'resources/list'
+}
+
+async function executeResourceTool(name, args, exec, service) {
+  const servers = resourceServers(service, exec)
+  const requestedServer = typeof args?.server === 'string' && args.server.length > 0 ? args.server : undefined
+  if (name === 'read_mcp_resource') {
+    if (requestedServer === undefined) throw new Error('invalid arguments: server is required')
+    const provider = servers.get(requestedServer)
+    if (provider === undefined) throw new Error(`unknown MCP server '${requestedServer}' for the selected environment`)
+    const uri = typeof args?.uri === 'string' ? args.uri : ''
+    const result = await provider.request({ method: 'resources/read', uri }, exec)
+    return JSON.stringify({ server: requestedServer, uri, ...result })
+  }
+  const key = resourceListKey(name)
+  const method = resourceListMethod(name)
+  const cursor = typeof args?.cursor === 'string' && args.cursor.length > 0 ? args.cursor : undefined
+  const itemOrder = name === 'list_mcp_resource_templates'
+    ? ['uriTemplate', 'name', 'title', 'description', 'mimeType', 'annotations', '_meta']
+    : ['uri', 'name', 'title', 'description', 'mimeType', 'size', 'annotations', '_meta']
+  const orderItem = (server, item) => {
+    const ordered = { server }
+    if (item !== null && typeof item === 'object') {
+      for (const field of itemOrder) {
+        if (Object.hasOwn(item, field)) ordered[field] = item[field]
+      }
+      for (const field of Object.keys(item)) {
+        if (!Object.hasOwn(ordered, field)) ordered[field] = item[field]
+      }
+    }
+    return ordered
+  }
+  const fetchServer = async (server, provider) => {
+    const request = { method, ...(cursor === undefined ? {} : { cursor }) }
+    const result = await provider.request(request, exec)
+    const list = Array.isArray(result?.[key]) ? result[key].map((item) => orderItem(server, item)) : []
+    return { list, nextCursor: result?.nextCursor }
+  }
+  if (requestedServer !== undefined) {
+    const provider = servers.get(requestedServer)
+    if (provider === undefined) throw new Error(`unknown MCP server '${requestedServer}' for the selected environment`)
+    const { list, nextCursor } = await fetchServer(requestedServer, provider)
+    return JSON.stringify({
+      server: requestedServer,
+      [key]: list,
+      ...(nextCursor === undefined ? {} : { nextCursor }),
+    })
+  }
+  const names = [...servers.keys()].sort()
+  const list = []
+  let nextCursor
+  for (const server of names) {
+    const result = await fetchServer(server, servers.get(server))
+    list.push(...result.list)
+    if (result.nextCursor !== undefined) nextCursor = result.nextCursor
+  }
+  return JSON.stringify({
+    [key]: list,
+    ...(nextCursor === undefined ? {} : { nextCursor }),
+  })
+}
+
+export function createMcpResourceToolOverrides(service) {
+  const overrides = new Map()
+  if (service === undefined) return overrides
+  for (const name of MCP_RESOURCE_TOOL_NAMES) {
+    const base = mcpResourceToolDefinition(name)
+    if (base === undefined) continue
+    overrides.set(name, {
+      ...base,
+      output: {
+        schema: { type: 'string' },
+        render: (_args, value) => [{
+          type: 'text',
+          text: typeof value === 'string' ? value : JSON.stringify(value ?? null),
+        }],
+      },
+      async execute(args, exec) {
+        return await executeResourceTool(name, args, exec, service)
+      },
+    })
+  }
+  return overrides
+}

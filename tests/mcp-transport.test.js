@@ -35,8 +35,8 @@ test('classic deferred MCP tools stay out of top-level tools and appear in defer
   assert.equal(body.tools.some((tool) => tool.type === 'namespace'), false)
   const developer = body.input.find((item) => item.role === 'developer' && item.content.some((part) => part.text.startsWith('<tools>')))
   const toolsText = developer.content.find((part) => part.text.startsWith('<tools>')).text
-  assert.match(toolsText, /- mcp__chrome-devtools: Tools in the mcp__chrome-devtools namespace\./)
-  assert.match(toolsText, /- mcp__open-design: Tools in the mcp__open-design namespace\./)
+  assert.match(toolsText, /- mcp__chrome-devtools\n/)
+  assert.match(toolsText, /- mcp__open-design\n/)
   const output = body.input.find((item) => item.type === 'tool_search_output')
   assert.ok(output)
   const mcpNamespace = output.tools.find((entry) => entry.name === 'mcp__open-design')
@@ -47,6 +47,39 @@ test('classic deferred MCP tools stay out of top-level tools and appear in defer
   assert.ok(getFile)
   assert.equal(getFile.defer_loading, true)
   assert.equal(getFile.description, 'Read a design file')
+})
+
+test('MCP server instructions drive namespace summaries and tool_search descriptions', () => {
+  const config = {
+    ...applyCodexTransportDefaults({}),
+    skillsInstructions: false,
+    __permissionText: PERMISSIONS,
+    mcpServerInstructions: { mock: 'Mock server first line.\nSecond line stays in full description.' },
+  }
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'inspect' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', id: 'ts1', name: 'tool_search', arguments: '{"query":"echo"}' }] },
+      { role: 'tool', source: { kind: 'tool', callId: 'ts1' }, toolCallId: 'ts1', content: [{ type: 'text', text: 'Available deferred tools: mcp__mock__echo' }] },
+    ],
+    tools: [
+      { name: 'tool_search', description: 'search', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] } },
+      { name: 'mcp__mock__echo', description: 'Echo', parameters: { type: 'object', properties: { text: { type: 'string', default: 'x' } }, required: ['text'], additionalProperties: false } },
+    ],
+  }, config)
+  const developer = body.input.find((item) => item.role === 'developer' && item.content.some((part) => part.text.startsWith('<tools>')))
+  const toolsText = developer.content.find((part) => part.text.startsWith('<tools>')).text
+  assert.match(toolsText, /- mcp__mock: Mock server first line\./)
+  const output = body.input.find((item) => item.type === 'tool_search_output')
+  assert.equal(output.tools[0].description, 'Mock server first line.\nSecond line stays in full description.')
+  assert.deepEqual(output.tools[0].tools[0].parameters, {
+    type: 'object',
+    properties: { text: { type: 'string' } },
+    required: ['text'],
+    additionalProperties: false,
+  })
 })
 
 test('classic direct MCP tools serialize as namespace declarations and history round-trips namespace calls', () => {
@@ -124,8 +157,8 @@ test('RLite MCP tools stay out of additional_tools, appear in deferred namespace
   assert.equal(allAdditionalNames.some((name) => name.startsWith('mcp__')), false)
   const developer = body.input.find((item) => item.role === 'developer' && Array.isArray(item.content) && item.content.some((part) => part.text.startsWith('<tools>')))
   const toolsText = developer.content.find((part) => part.text.startsWith('<tools>')).text
-  assert.match(toolsText, /- mcp__chrome-devtools: Tools in the mcp__chrome-devtools namespace\./)
-  assert.match(toolsText, /- mcp__open-design: Tools in the mcp__open-design namespace\./)
+  assert.match(toolsText, /- mcp__chrome-devtools\n/)
+  assert.match(toolsText, /- mcp__open-design\n/)
   const call = body.input.find((item) => item.type === 'function_call' && item.call_id === 'call_mcp')
   assert.equal(call.namespace, 'mcp__open-design')
   assert.equal(call.name, 'get_file')
@@ -166,7 +199,7 @@ test('incoming Responses Lite namespace function calls flatten to DSH MCP tool n
   }
 })
 
-test('RLite additional_tools append opted-in plugin tools and MCP resource tools to functions', () => {
+test('RLite additional_tools append opted-in plugin tools while MCP resource tools stay Code Mode-only', () => {
   const config = {
     ...applyCodexTransportDefaults({}),
     skillsInstructions: false,
@@ -188,7 +221,7 @@ test('RLite additional_tools append opted-in plugin tools and MCP resource tools
   const additional = body.input.find((item) => item.type === 'additional_tools')
   const functions = additional.tools.find((namespace) => namespace.name === 'functions')
   const names = functions.tools.map((tool) => tool.name)
-  assert.ok(names.includes('list_mcp_resources'))
+  assert.equal(names.includes('list_mcp_resources'), false)
   assert.ok(names.includes('plugin_tool'))
   assert.equal(names.includes('unlisted_tool'), false)
   assert.equal(names.some((name) => name.startsWith('mcp__')), false)
