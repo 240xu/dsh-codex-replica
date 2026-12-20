@@ -3332,6 +3332,9 @@ function ttyShellEnvScenario() {
   const unifiedFormat = "login=%s|TERM=%s|LANG=%s|LC_ALL=%s|LC_CTYPE=%s|COLORTERM=%s|NO_COLOR=%s|PAGER=%s|GIT_PAGER=%s|GH_PAGER=%s|CODEX_CI=%s|CUSTOM_HOST=%s|CODEX_THREAD_ID=%s|CODEX_SESSION_ID=%s|CODEX_TOOL_CALL_ID=%s|CODEX_VERSION=%s|CODEX_PERMISSION_PROFILE=%s|CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS=%s|CODEX_SANDBOX_NETWORK_DISABLED=%s"
   const unifiedValues = "\"$(shopt -q login_shell && echo yes || echo no)\" \"$TERM\" \"$LANG\" \"$LC_ALL\" \"$LC_CTYPE\" \"$COLORTERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$GH_PAGER\" \"$CODEX_CI\" \"$CUSTOM_HOST\" \"$CODEX_THREAD_ID\" \"$CODEX_SESSION_ID\" \"$CODEX_TOOL_CALL_ID\" \"$CODEX_VERSION\" \"${CODEX_PERMISSION_PROFILE-unset}\" \"$CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS\" \"$CODEX_SANDBOX_NETWORK_DISABLED\""
   const unifiedProbe = `printf '${unifiedFormat}' ${unifiedValues}`
+  const shFormat = "arg1=%s|TERM=%s|LANG=%s|LC_ALL=%s|LC_CTYPE=%s|COLORTERM=%s|NO_COLOR=%s|PAGER=%s|GIT_PAGER=%s|GH_PAGER=%s|CODEX_CI=%s|CUSTOM_HOST=%s|FROM_PROFILE=%s|FROM_BASHRC=%s|FROM_ENV=%s|SHARED=%s|CODEX_THREAD_ID=%s|CODEX_SESSION_ID=%s|CODEX_TOOL_CALL_ID=%s|CODEX_VERSION=%s|CODEX_PERMISSION_PROFILE=%s|CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS=%s|CODEX_SANDBOX_NETWORK_DISABLED=%s"
+  const shValues = "\"$(tr '\\0' '\\n' < /proc/$$/cmdline | sed -n '2p')\" \"$TERM\" \"$LANG\" \"$LC_ALL\" \"$LC_CTYPE\" \"$COLORTERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$GH_PAGER\" \"$CODEX_CI\" \"$CUSTOM_HOST\" \"${FROM_PROFILE-unset}\" \"${FROM_BASHRC-unset}\" \"${FROM_ENV-unset}\" \"${SHARED-unset}\" \"$CODEX_THREAD_ID\" \"$CODEX_SESSION_ID\" \"$CODEX_TOOL_CALL_ID\" \"$CODEX_VERSION\" \"${CODEX_PERMISSION_PROFILE-unset}\" \"$CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS\" \"$CODEX_SANDBOX_NETWORK_DISABLED\""
+  const shProbe = `printf '${shFormat}' ${shValues}`
   return {
     name: 'tty-shell-env',
     model: 'gpt-5.5',
@@ -3342,6 +3345,7 @@ function ttyShellEnvScenario() {
     homeTextFiles: {
       '.profile': 'export FROM_PROFILE=yes\nexport SHARED=profile-value\n',
       '.bashrc': 'export FROM_BASHRC=yes\nexport SHARED=bashrc-value\n',
+      '.shrc': 'export FROM_ENV=yes\nexport SHARED=shrc-value\n',
     },
     hostEnv: {
       LANG: 'en_US.UTF-8',
@@ -3354,9 +3358,10 @@ function ttyShellEnvScenario() {
       GIT_PAGER: 'less',
       GH_PAGER: 'less',
       CUSTOM_HOST: 'host value with spaces',
+      ENV: '$HOME/.shrc',
     },
     fixture: {
-      maxRequests: 12,
+      maxRequests: 24,
       responses: [
         {
           output: [{
@@ -3396,6 +3401,66 @@ function ttyShellEnvScenario() {
             call_id: 'call_shell_env_sub',
             name: 'exec_command',
             arguments: JSON.stringify({ cmd: snapshotProbe, tty: false, workdir: 'sub', yield_time_ms: 10000 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_shell_env_sh_pipe',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_sh_pipe',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: shProbe, shell: '/bin/sh', tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_shell_env_sh_tty',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_sh_tty',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: shProbe, shell: '/bin/sh', tty: true, yield_time_ms: 10000 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_shell_env_sh_name',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_sh_name',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: shProbe, shell: 'sh', tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_shell_env_dash',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_dash',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: shProbe, shell: '/bin/dash', tty: false, yield_time_ms: 10000 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_shell_env_sh_nologin',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_sh_nologin',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: shProbe, shell: '/bin/sh', tty: false, login: false, yield_time_ms: 10000 }),
+          }],
+        },
+        {
+          output: [{
+            id: 'fc_shell_env_sh_sub',
+            type: 'function_call',
+            status: 'completed',
+            call_id: 'call_shell_env_sh_sub',
+            name: 'exec_command',
+            arguments: JSON.stringify({ cmd: shProbe, shell: '/bin/sh', tty: false, workdir: 'sub', yield_time_ms: 10000 }),
           }],
         },
         okResponse('SHELL-ENV-OK'),

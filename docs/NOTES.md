@@ -47,7 +47,8 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   exec-environment PTY scenarios (`tty`, `tty-env`, `tty-parallel`,
   `tty-shell-env`; dynamic session IDs and `{{match.N}}` fixture matching;
   `tty-shell-env` exercises non-fixed locale login-shell snapshot env
-  restoration and selection-cwd fallback), plus the hooks scenarios
+  restoration, requested `sh`/`dash` command shells (`sh -c` inner execution and
+  POSIX ENV handling), and selection-cwd fallback), plus the hooks scenarios
   (`--scenario hooks`, or individually `hooks-context`, `hooks-deny`,
   `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
   `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,

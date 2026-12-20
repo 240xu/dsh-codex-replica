@@ -192,7 +192,8 @@ fork_turns none, interrupt/follow-up, and two-child ordering/path_prefix),
 auto/manual compaction, and a deterministic multi-query `tool_search` chain. The exec-environment scenarios (`tty`, `tty-env`,
 `tty-parallel`, `tty-shell-env`) cover unified-exec PTY sessions, environment
 probes, parallel sessions, and login-shell snapshot environment restoration
-with a non-fixed host locale, including dynamic numeric session-ID/placeholder
+with a non-fixed host locale (including requested `sh`/`dash` command shells
+and `ENV` handling), plus dynamic numeric session-ID/placeholder
 normalization and `{{match.N}}` fixture matching. The hooks scenarios
 (`hooks`, or individually `hooks-context`, `hooks-deny`, `hooks-rewrite`,
 `hooks-postblock`, `hooks-stop`, `hooks-untrusted`, `hooks-config-compat`,

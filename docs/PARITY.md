@@ -885,19 +885,31 @@ provider.
    `codex-golden-tty-requests.jsonl` (fragments with no tool-output anchor
    replay at the end of input).
    Unified exec env now mirrors Codex 0.179.0's v1 shell-snapshot observable
-   behavior: for `login:true` commands whose workdir matches the selection cwd
-   on bash, a login-shell capture (with `/etc/profile`, `~/.profile`, and the
-   startup script's `~/.bashrc` source when `BASH_ENV` is unset) restores
-   exported login-shell variables over `UNIFIED_EXEC_ENV` defaults, then
-   re-applies runtime-owned `CODEX_*` variables and maps the command back to a
-   non-login `bash -c`; other workdirs and capture failures keep the direct
-   login shell with unified defaults. Snapshot capture runs with DSH's scrubbed
-   host environment and filters credential/DSH/non-inheritable and runtime
-   names (including Codex's explicit `NON_INHERITABLE_ENV_VARS` list), so
-   official credential inheritance and snapshot shell functions/aliases
-   (lost across official's inner `exec bash -c`) are intentional residuals;
-   official's workspace-write network seccomp also makes non-login `bash -c`
-   source `~/.bashrc` via `getpeername` `EPERM`, which is not replicated.
+   behavior for Bash and POSIX sh/dash: the snapshot is captured with the
+   session shell (resolved from the account passwd entry with bash/sh
+   fallbacks, not `$SHELL`), and a per-call `shell` only selects the inner `-c`
+   command shell. For `login:true` commands whose workdir matches the
+   selection cwd, Bash login capture reads `/etc/profile`, `~/.profile`, and
+   (when `BASH_ENV` is unset) `~/.bashrc`; BASH_ENV is read by login Bash
+   itself and ENV is ignored. POSIX sh/dash capture reads `/etc/profile`,
+   `~/.profile`, and sources `$ENV` via Codex's non-evaluating path-expansion
+   helper (supporting `~/`, `$VAR`, `${VAR}`, `${VAR:-default}`, and
+   `${PATH%%:*}` forms); dash ignores `BASH_ENV` and non-interactive `sh`
+   ignores ENV, so capture handles ENV explicitly. Exported variables overlay
+   `UNIFIED_EXEC_ENV` defaults, runtime-owned `CODEX_*` variables are
+   re-applied, and the command runs as a non-login `<requested shell> -c`
+   (so requested `/bin/sh`, `sh`, and `/bin/dash` run under the session
+   snapshot). Other workdirs, unsupported shells, and capture failures keep
+   the direct login shell with unified defaults. Snapshot capture runs with
+   DSH's scrubbed host environment and filters credential/DSH/non-inheritable
+   and runtime names (including Codex's explicit `NON_INHERITABLE_ENV_VARS`
+   list), so official credential inheritance and snapshot shell
+   functions/aliases (lost across official's inner `exec <shell> -c`) are
+   intentional residuals; zsh/fish snapshots are out of scope and unsupported
+   shells keep the login fallback. Official's workspace-write network seccomp
+   also makes non-login `bash -c` source `~/.bashrc` via `getpeername` `EPERM`
+   (and makes a requested `/bin/sh` under Bash-session workspace-write see
+   Bash's `~/.bashrc` through the wrapper), which is not replicated.
    The bundle's `codex-compaction` wrapper (src/compaction-entry.js, loaded in
    the preset's isolated compaction group) now aligns automatic compaction
    shape without DSH edits: before calling the engine's public `compactRegion`
@@ -1427,9 +1439,10 @@ provider.
    `tool_search` chain), plus the exec-environment scenarios (`tty`,
    `tty-env`, `tty-parallel`, `tty-shell-env`) covering unified-exec PTY
    sessions, env probes, parallel sessions, and login-shell snapshot env
-   restoration under a non-fixed host locale with selection-cwd fallback,
-   dynamic session-ID/CODEX env placeholder normalization, and `{{match.N}}`
-   fixture matching, plus the hooks scenarios
+   restoration under a non-fixed host locale with requested `sh`/`dash`
+   command shells and selection-cwd fallback, dynamic session-ID/CODEX env
+   placeholder normalization, and `{{match.N}}` fixture matching, plus the
+   hooks scenarios
    (`--scenario hooks` or individual `hooks-context`, `hooks-deny`,
    `hooks-rewrite`, `hooks-postblock`, `hooks-stop`, `hooks-untrusted`,
    `hooks-config-compat`, `hooks-rewrite-image`, `hooks-env`,
@@ -1586,4 +1599,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 590 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 597 passing)

@@ -10,11 +10,13 @@
 
 import { spawn } from 'node:child_process'
 import { randomBytes, randomInt } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { userInfo } from 'node:os'
 import { resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { applySnapshotEnv, isSnapshotEnvKeyAllowed, unifiedExecChildEnv } from './env.js'
 import { protectWorkspaceMetadata } from './exec-carveout.js'
-import { captureLoginShellEnv } from './shell-snapshot.js'
+import { captureLoginShellEnv, shellSnapshotKind } from './shell-snapshot.js'
 
 const DEFAULT_EXEC_YIELD_MS = 10_000
 const MIN_EXEC_YIELD_MS = 250
@@ -51,10 +53,47 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`
 }
 
-function shellSupportsSnapshot(shell) {
-  if (process.platform === 'win32') return false
-  const name = String(shell).replaceAll('\\', '/').split('/').pop()
-  return name === 'bash'
+function combineAbortSignals(primary, secondary) {
+  if (!primary) return { signal: secondary, cleanup: () => {} }
+  if (primary.aborted) return { signal: primary, cleanup: () => {} }
+  if (secondary.aborted) return { signal: secondary, cleanup: () => {} }
+  const controller = new AbortController()
+  const onAbort = () => controller.abort()
+  primary.addEventListener('abort', onAbort, { once: true })
+  secondary.addEventListener('abort', onAbort, { once: true })
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      primary.removeEventListener('abort', onAbort)
+      secondary.removeEventListener('abort', onAbort)
+    },
+  }
+}
+
+// Official Codex's default session shell comes from the account's passwd
+// entry (not $SHELL), with bash then sh fallbacks on Linux. Keep DSH's
+// snapshot-supported shells (bash/sh/dash) and ignore unsupported defaults
+// rather than introducing zsh/fish dependencies.
+function resolveDefaultSessionShell() {
+  let passwdShell
+  try {
+    passwdShell = userInfo().shell
+  } catch {
+    passwdShell = undefined
+  }
+  if (
+    typeof passwdShell === 'string'
+    && passwdShell.length > 0
+    && existsSync(passwdShell)
+    && shellSnapshotKind(passwdShell) !== null
+  ) {
+    return passwdShell
+  }
+  for (const candidate of ['/bin/bash', '/usr/bin/bash', '/bin/sh']) {
+    if (existsSync(candidate)) return candidate
+  }
+  if (typeof process.env.SHELL === 'string' && process.env.SHELL.length > 0) return process.env.SHELL
+  return '/bin/bash'
 }
 
 function signalExitCode(signal, tty) {
@@ -234,6 +273,12 @@ export class ExecSessionManager {
     this.pendingByOwner = new Map()
     this.pendingSpawns = 0
     this.shellSnapshots = new Map()
+    this.disposed = false
+    this.disposeController = new AbortController()
+    const configuredShell = options.defaultShell ?? options.sessionShell
+    this.defaultShell = typeof configuredShell === 'string' && configuredShell.length > 0
+      ? configuredShell
+      : resolveDefaultSessionShell()
     this._randomInt = typeof options.randomInt === 'function' ? options.randomInt : randomInt
     execSessionManagers.add(this)
   }
@@ -270,7 +315,9 @@ export class ExecSessionManager {
   }
 
   async _spawn(command, options, cwd, signal, tty, sessionId, policy) {
-    const shell = options.shell || process.env.SHELL || '/bin/bash'
+    if (this.disposed) throw new Error('exec session manager disposed')
+    const sessionShell = this.defaultShell
+    const shell = options.shell || sessionShell
     const login = options.login !== false
     const selectionCwd = options.selectionCwd ?? cwd
     const baseEnv = unifiedExecChildEnv({
@@ -300,44 +347,66 @@ export class ExecSessionManager {
       : undefined
     let env = baseEnv
     let shellArg = login ? '-lc' : '-c'
-    if (login && shellSupportsSnapshot(shell) && resolve(cwd) === resolve(selectionCwd)) {
-      const captured = await this._getLoginShellSnapshot({
-        shell,
-        cwd,
-        sessionId,
-        signal,
-        confine: sandboxNeeded
-          ? async (captureArgv) => {
-            const capturePrepared = await sandbox.confine(captureArgv, sandboxOptions)
-            if (policy.mode !== 'workspace-write') return capturePrepared
-            if (
-              !Array.isArray(capturePrepared?.argv)
-              || capturePrepared.argv.length === 0
-              || capturePrepared.argv.some((part) => typeof part !== 'string')
-            ) {
-              return capturePrepared
+    // Official v1 snapshots are captured with the session/user shell, while a
+    // per-call `shell` only selects the inner `-c` command shell. A requested
+    // sh/dash therefore runs `sh -c` under the session snapshot, and a sh
+    // session restores /etc/profile, ~/.profile, and $ENV before inner -c.
+    if (
+      login
+      && shellSnapshotKind(sessionShell) !== null
+      && shellSnapshotKind(shell) !== null
+      && resolve(cwd) === resolve(selectionCwd)
+    ) {
+      const captureSignal = combineAbortSignals(signal, this.disposeController.signal)
+      let captured
+      try {
+        captured = await this._getLoginShellSnapshot({
+          shell: sessionShell,
+          cwd,
+          sessionId,
+          signal: captureSignal.signal,
+          confine: sandboxNeeded
+            ? async (captureArgv) => {
+              const capturePrepared = await sandbox.confine(captureArgv, sandboxOptions)
+              if (policy.mode !== 'workspace-write') return capturePrepared
+              if (
+                !Array.isArray(capturePrepared?.argv)
+                || capturePrepared.argv.length === 0
+                || capturePrepared.argv.some((part) => typeof part !== 'string')
+              ) {
+                return capturePrepared
+              }
+              const protectedCapture = protectWorkspaceMetadata(capturePrepared.argv, {
+                originalArgv: captureArgv,
+                policy: sandboxOptions,
+                prepared: capturePrepared,
+              })
+              return { ...capturePrepared, argv: protectedCapture.argv, cleanup: protectedCapture.cleanup }
             }
-            const protectedCapture = protectWorkspaceMetadata(capturePrepared.argv, {
-              originalArgv: captureArgv,
-              policy: sandboxOptions,
-              prepared: capturePrepared,
-            })
-            return { ...capturePrepared, argv: protectedCapture.argv, cleanup: protectedCapture.cleanup }
-          }
-          : undefined,
-      })
+            : undefined,
+        })
+      } finally {
+        captureSignal.cleanup()
+      }
       if (captured !== undefined) {
         env = applySnapshotEnv(baseEnv, captured, { extra: options.env ?? {} })
-        // Official snapshot wrapping runs the user script through `bash -c`
+        // Official snapshot wrapping runs the user script through `<shell> -c`
         // after sourcing the snapshot; the inner shell is therefore non-login.
         shellArg = '-c'
       }
     }
+    if (this.disposed) throw new Error('exec session manager disposed')
     const originalArgv = [shell, shellArg, command]
     let argv = originalArgv
     let prepared
     if (sandboxNeeded) {
       prepared = await sandbox.confine(argv, sandboxOptions, signal)
+      if (this.disposed) {
+        if (typeof prepared?.cleanup === 'function') {
+          try { prepared.cleanup() } catch { /* best effort */ }
+        }
+        throw new Error('exec session manager disposed')
+      }
       argv = prepared?.argv
       if (!Array.isArray(argv) || argv.length === 0 || argv.some((part) => typeof part !== 'string')) {
         const error = new Error(`SANDBOX_UNAVAILABLE: sandbox mode "${policy.mode}" returned no confined argv`)
@@ -354,6 +423,10 @@ export class ExecSessionManager {
       })
       argv = protectedArgv.argv
       carveoutCleanup = protectedArgv.cleanup
+    }
+    if (this.disposed) {
+      carveoutCleanup()
+      throw new Error('exec session manager disposed')
     }
     let child
     try {
@@ -706,6 +779,8 @@ export class ExecSessionManager {
   }
 
   dispose() {
+    this.disposed = true
+    this.disposeController.abort()
     for (const child of this.live) {
       killProcessGroup(child, 'SIGKILL')
     }
