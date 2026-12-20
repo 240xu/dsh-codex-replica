@@ -1601,6 +1601,41 @@ function userImageColdResumeScenario() {
   }
 }
 
+function userImageRefCollisionScenario({ coldResume = false } = {}) {
+  const base = userImageScenario().files
+  const meta1 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAE3RFWHRDb21tZW50AGNvbW1lbnQtb25lM/kxrAAAAB1JREFUeJxjZGD4z2DDwKAAwywMNgwKDAwITFgAALvbBFUmXuWLAAAAAElFTkSuQmCC'
+  const meta2 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAE3RFWHRDb21tZW50AGNvbW1lbnQtdHdvWF89OwAAAB1JREFUeJxjZGD4z2DDwKAAwywMNgwKDAwITFgAALvbBFUmXuWLAAAAAElFTkSuQmCC'
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'First collision turn.',
+    followup: 'Second collision turn.',
+    coldResume,
+    images: [
+      { file: 'a/red.png', arg: 'a/red.png', name: 'a/red.png' },
+      { file: 'b/red.png', arg: 'b/red.png', name: 'b/red.png' },
+      { file: 'meta1.png', arg: 'meta1.png', name: 'meta1.png' },
+      { file: 'meta2.png', arg: 'meta2.png', name: 'meta2.png' },
+    ],
+    followupImages: [
+      { file: 'b/red.png', arg: 'b/red.png', name: 'b/red.png' },
+      { file: 'photo.jpg', arg: '{{WORKSPACE}}/photo.jpg', name: '{{WORKSPACE}}/photo.jpg' },
+    ],
+    files: {
+      ...base,
+      'a/red.png': base['red.png'],
+      'b/red.png': base['red.png'],
+      'meta1.png': meta1,
+      'meta2.png': meta2,
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [okResponse('OK1'), okResponse('OK2')],
+    },
+  }
+}
+
 function edgeCaseScenario() {
   const patchCall = (callId, body) => ({
     output: [{
@@ -6067,6 +6102,10 @@ const scenarios = args.scenario === 'tools'
     ? [userImageHistoryScenario()]
   : args.scenario === 'userimage-cold-resume'
     ? [userImageColdResumeScenario()]
+  : args.scenario === 'userimage-ref-collision'
+    ? [userImageRefCollisionScenario()]
+  : args.scenario === 'userimage-ref-collision-cold'
+    ? [userImageRefCollisionScenario({ coldResume: true })]
   : args.scenario === 'skills'
     ? [skillsScenario()]
   : args.scenario === 'system-skills'

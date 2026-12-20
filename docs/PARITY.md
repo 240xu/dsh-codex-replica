@@ -432,17 +432,23 @@ provider.
      `supportsImageDetailOriginal: false`; otherwise `original`), verified
      against the official captures and CLI probes. Codex wraps user-supplied
      local images in `<image name=[Image #N] path="...">` / `</image>` text tags
-     in user messages; the replica emits the same tag pair, preferring the raw
-     path captured before DSH's display-name sanitization (via the
-     `DSH_HOME/cache/codex-replica-image-originals` sidecar), then the display
-     name, then `attachments.imageHostPath(ref)`. `view_image` results stay a
+     in user messages; the replica emits the same tag pair, preferring the
+     ref-level `codexClientPath` captured before DSH's display-name
+     sanitization, then the sidecar raw path, then the display name, then
+     `attachments.imageHostPath(ref)`. Wrapper refs also carry `codexImageKey`
+     so same-byte/different-path uploads and distinct originals that normalize
+     to the same DSH `attachmentId` stay separate through warm/cold replay.
+     `view_image` results stay a
      bare `input_image` item and preserve original bytes/media type within
      Codex's 6000px / 10.24 MP preserve limits. The provider wrapper also
      corrects byte-sniffed MIME mismatches, chunks batches beyond DSH's
-     per-message image count, and turns unprocessable images into the official
-     tagged placeholder instead of an admission error. Large-image resizing,
-     GIF first-frame PNG encoding, and host-only admission/base64/schema limits
-     remain documented in `docs/USERIMAGE-PARITY.md`;
+     per-message image count, wraps `attachments.admitPromptContent` for mixed
+     stored+encoded and 21+ stored prompts, wraps `fileUploads.uploadImageStream`
+     for unsupported declared MIME over the HTTP upload route, and turns
+     unprocessable images into the official tagged placeholder instead of an
+     admission error. Large-image resizing, GIF first-frame PNG encoding, and
+     host-only client preflight/base64/schema limits remain documented in
+     `docs/USERIMAGE-PARITY.md`;
    - Codex's review sub-agent spawns a separate review thread with its own
      thread id, while the replica keeps the same DSH session id and derives a
      review thread id for metadata; each new non-review user turn clears the
@@ -1522,4 +1528,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 567 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 579 passing)

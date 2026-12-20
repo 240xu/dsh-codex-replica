@@ -21,6 +21,8 @@ node scripts/codex-official-parity.js --scenario userimage-unsupported-mime
 node scripts/codex-official-parity.js --scenario userimage-many
 node scripts/codex-official-parity.js --scenario userimage-history
 node scripts/codex-official-parity.js --scenario userimage-cold-resume
+node scripts/codex-official-parity.js --scenario userimage-ref-collision
+node scripts/codex-official-parity.js --scenario userimage-ref-collision-cold
 node scripts/codex-official-parity.js --scenario image
 
 # All of the above plus the existing view_image scenario.
@@ -142,7 +144,20 @@ DSH attachment admission happens before the bundle sees the message:
 * SDK server `durablePromptContent` -> `admitEncodedImages` ->
   `LocalAttachmentStore.saveImages` (`dsh-attachment/lib/index.js:98`,
   `dsh-attachment-local/lib/index.js:1065`). `decodeBase64` runs inside
-  `admitEncodedImages` before `saveImages`.
+  `admitEncodedImages` before `saveImages`. This path does not call
+  `attachments.admitPromptContent`.
+* HTTP/API prompt admission (`dsh-api-session-controller/src/commands.ts:366-388`)
+  resolves staged file/image receipts and calls
+  `ctx.attachments.admitPromptContent(content)`. Host `admitPromptContent`
+  checks the combined stored+encoded image count and aggregate bytes against
+  `maxImagesPerMessage`/`maxMessageImageBytes` whenever any stored image part is
+  present, before calling `admitEncodedImages` for encoded parts.
+* Browser image uploads use `FileUploads.uploadImageStream`
+  (`dsh-client-file-upload/src/index.ts:154`), which rejects declared
+  `mediaType` values not in `limits.mediaTypes` before reading bytes or calling
+  `attachments.saveImages`; generic files use `uploadStream` and become file
+  receipts. The HTTP route is `POST /api/session/uploadFileBinary` with query
+  `sessionId`, optional `mediaType` (image staging when present) and `name`.
 * `session/query` validates content blocks first (`queryContent` in
   `dsh-sdk-jsonrpc-server/src/query-content.ts`): only
   png/jpeg/webp/gif declared MIME types and canonical non-empty base64 (later)
@@ -150,18 +165,28 @@ DSH attachment admission happens before the bundle sees the message:
 * Web UI `encodeImage` sends `mediaType` from browser `file.type` (not byte
   sniffing) and only allows png/jpeg/webp/gif; the browser exposes only the
   basename (`File.name`), never an absolute path. It serializes attachments
-  before the text block, matching Codex's order.
+  before the text block, matching Codex's order. InputBar intake pre-checks
+  only png/jpeg/webp/gif as images (`IMAGE_MEDIA_TYPES`), the file picker
+  `accept` lists those four, and a subagent continuation refuses any other
+  `file.type` with `image.unsupportedType`. An ordinary (non-continuable)
+  Web UI session does not reject an unsupported image type outright: it treats
+  it as a generic file draft (`uploadStream`), so prompt admission carries a
+  file receipt, not an image block.
 * `LocalAttachmentStore` normalizes every admitted image
   (`dsh-attachment-local/lib/index.js:213,256,329`): bytes pass through only
   when the image is not GIF/animated, carries no retained metadata, is 8-bit
   sRGB, and fits `maxBytes` 4 MiB, `maxPixels` 4,194,304, `maxDimension` 8192.
   Otherwise it re-encodes (alpha -> WebP quality 85/75/60; opaque -> JPEG
   quality 85/75/60) and downscales to those limits.
-* Attachment refs store `attachmentId`, normalized `mediaType/width/height/bytes`,
-  `originalDimensions` when downscaled, and a sanitized display `name` (directory
-  components and control characters are stripped by `displayName`). The original
-  client path is not stored. `imageHostPath(ref)` returns
-  `<DSH_HOME>/attachments/v1/objects/<2>/<sha256>` (no extension).
+* Attachment refs store `attachmentId` (sha256 of normalized bytes only — no
+  original name/path information), normalized `mediaType/width/height/bytes`,
+  `originalDimensions` when downscaled, and a sanitized display `name`
+  (directory components and control characters are stripped by `displayName`).
+  The original client path is not stored by the host. `imageHostPath(ref)`
+  returns `<DSH_HOME>/attachments/v1/objects/<2>/<sha256>` (no extension).
+  Extra enumerable fields on a ref are ignored by host `readImage`/UI/host
+  request-image variants and survive message/session JSON persistence (used by
+  the bundle fields below).
 * Host admission limits (defaults): 20 images/message, 50 MiB/image, 200 MiB
   aggregate message bytes, 64 MP decoded pixels, 65535 px per side.
 
@@ -180,19 +205,29 @@ DSH attachment admission happens before the bundle sees the message:
    * `input_image.detail` is omitted for RLite, `"high"` when the effective
      profile has `supportsImageDetailOriginal: false`, otherwise `"original"`,
      applied uniformly to user images and tool-result images.
-2. **Image originals sidecar and path metadata** (`src/image-originals.js`,
-   `src/provider-entry.js`, `src/responses-transport.js`, `src/tools.js`)
-   * The sidecar keeps original bytes/media type (when Codex would preserve
-     them: non-GIF, long edge <= 6000, pixels <= 10,240,000), a raw `name`
-     map keyed by the DSH sanitized display name (so identical bytes with
-     different basenames keep distinct raw paths), `unprocessable` markers,
-     and name-only metadata for GIF/large images. Files remain mode 0600 under
+2. **Image originals sidecar, ref identity, and path metadata**
+   (`src/image-originals.js`, `src/provider-entry.js`,
+   `src/responses-transport.js`, `src/tools.js`)
+   * Wrapper-returned refs carry two stable bundle metadata fields:
+     `codexClientPath` (raw client `name`/path before DSH sanitization) and
+     `codexImageKey` (sha256 over original media type + raw path + original
+     bytes). They distinguish identical bytes with different raw paths even
+     when DSH `attachmentId` and sanitized `name` are equal, and distinguish
+     two distinct originals that DSH normalizes to the same `attachmentId`.
+   * The sidecar is keyed by `codexImageKey` (falling back to `attachmentId`
+     for legacy/no-field refs) and keeps original bytes/media type when Codex
+     would preserve them (non-GIF, long edge <= 6000, pixels <= 10,240,000),
+     `unprocessable` markers, and name-only metadata for GIF/large images.
+     Files remain mode 0600 under
      `DSH_HOME/cache/codex-replica-image-originals`.
    * `buildResponsesRequest` accepts a label resolver; the adapter prefers the
-     sidecar raw path, then the attachment display name, then
-     `attachments.imageHostPath(ref)`. Sidecar `unprocessable` records resolve
-     as unresolved so the official tag + placeholder shape and numbering are
-     emitted. Name/path metadata survives warm and cold history replay.
+     ref `codexClientPath`, then the sidecar raw path, then the attachment
+     display name, then `attachments.imageHostPath(ref)`. Image bytes and
+     labels are cached by ref identity (`codexImageKey` when present), not
+     solely by `attachmentId`. Sidecar `unprocessable` records resolve as
+     unresolved so the official tag + placeholder shape and numbering are
+     emitted. Ref fields and sidecar entries survive warm and cold history
+     replay (`userimage-ref-collision`/`-cold`).
    * `view_image` now remembers original bytes only within the same official
      preserve limits as user uploads; GIF/large view_image results use DSH's
      normalized projection instead of sending an original GIF or oversized
@@ -210,7 +245,25 @@ DSH attachment admission happens before the bundle sees the message:
        codes) and emits a deterministic synthetic placeholder ref with a
        sidecar `unprocessable` marker, preserving order and letting valid
        siblings through;
-     * captures raw client path/name for all admitted and placeholder images.
+     * captures raw client path/name and `codexImageKey` on returned refs for
+       all admitted and placeholder images.
+   * Wraps `attachments.admitPromptContent` (restored on disposal). When a
+     prompt contains stored draft refs, encoded image parts are admitted
+     through the original method (encoded-only, so the host stored+encoded
+     pre-check is skipped while canonical base64/media validation and
+     `AttachmentError` semantics are preserved; `saveImages` chunking still
+     applies), then reassembled in original order with stored refs and
+     text/file parts unchanged. This admits 21+ stored refs and mixed
+     stored+encoded prompts beyond the host pre-check without changing
+     official numbering/order.
+   * Wraps `fileUploads.uploadImageStream` (restored on disposal) for HTTP
+     image-upload entries whose declared `mediaType` is outside
+     `limits.mediaTypes`: peeks at the stream prefix, sniffs bytes like Codex,
+     replays the full stream under a supported declaration (sniffed type or
+     `image/png` for unsupported bytes), so valid images are corrected and
+     unsupported/placeholder bytes stage an image receipt instead of a host
+     `UNSUPPORTED_IMAGE_TYPE` refusal. Supported declared MIME streams delegate
+     unchanged.
 4. **Parity harness and tests** (`scripts/codex-official-parity.js`,
    `scripts/sdk-drive.js`, `tests/*`)
    * Scenario image entries support explicit `arg`/`name`/`mimeType`, follow-up
@@ -220,18 +273,71 @@ DSH attachment admission happens before the bundle sees the message:
      extensionless), `userimage-invalid` (text/truncated/BMP placeholders and
      numbering), `userimage-unsupported-mime` (BMP/text declared unsupported
      via `session/prompt`), `userimage-many` (21 images), `userimage-history`
-     (path + invalid + follow-up image replay), `userimage-cold-resume`.
+     (path + invalid + follow-up image replay), `userimage-cold-resume`,
+     `userimage-ref-collision` and `userimage-ref-collision-cold` (same-byte
+     different raw paths with identical sanitized display names plus two
+     metadata-distinct PNGs that DSH normalizes to the same `attachmentId`;
+     warm follow-up and cold resume).
    * Added unit tests for model lookup/detail downgrade, sidecar metadata and
-     per-name paths, wrapper chunking/MIME correction/placeholder fallback/
-     disposal, and `view_image` original gating.
+     per-name paths, ref path/original identity fields, wrapper chunking/MIME
+     correction/placeholder fallback/disposal, `admitPromptContent` mixed and
+     21-stored admission/error preservation, `uploadImageStream` unsupported
+     MIME stream sniffing, and `view_image` original gating.
+
+## Large-image/GIF byte parity re-evaluation
+
+Official Codex 0.179.0 embeds Rust `image-0.25.9`, `png-0.18.1`,
+`fdeflate-0.3.7`, `image-webp-0.2.4`, `zune-jpeg-0.5.12` and
+`image-0.25.9/src/imageops/sample.rs` (visible as embedded crate source paths
+in the official binary). Its PNG outputs use zlib header `78 01` with
+Paeth/adaptive filters and fdeflate streams, e.g. a 4x4 GIF becomes a 136-byte
+PNG (filter 0 stored block) while sharp/libvips emits 150 bytes; 3200x3200 and
+4000x3000 resized PNG outputs are ~29.9 MB/28.1 MB RGBA PNGs, JPEG stays RGB
+JPEG, WebP becomes RGBA WebP, and GIF is first-frame RGBA PNG. The bundle has
+no runtime dependencies and cannot resolve sharp from its own/profile
+`node_modules` (`require.resolve('sharp')` fails from the bundle); even where
+DSH's private sharp is reachable, its encoders and resize results differ from
+official bytes. Reproducing official bytes in pure JS would require porting the
+Rust resize/sample filter plus png/fdeflate, JPEG and WebP encoders; none are
+vendored or available as dependencies. Large-image/GIF byte parity therefore
+remains a documented residual.
+
+## Web UI / HTTP client entry points for unsupported MIME
+
+Standard Web UI remains client-limited: its `<input accept>` lists only the
+four accepted MIME types, InputBar classifies only those four as image drafts,
+and a subagent continuation rejects other `file.type` values with
+`image.unsupportedType` before any bundle code runs. Ordinary Sessions route an
+unsupported MIME file (for example BMP dropped on the composer) as a generic
+file draft (`uploadStream`), not as an image. There is no safe bundle-only hook
+before `InputBar.intakeFiles`/`ConversationController.createDrafts`: the
+`conversation.input.attachments` slot is a single slot owned by the built-in
+attachment UI plugin, and editing the browser preflight would require a new
+client UI plugin plus browser verification. The bundle therefore documents
+this residual instead of monkey-patching the conversation client.
+
+Bundle-level entries that do reach the image pipeline:
+
+* SDK `session/prompt` (and direct `attachments.saveImages`/
+  `admitPromptContent`) with any declared `mimeType`; the wrapper sniffs bytes
+  and admits valid images or stages the official tagged placeholder.
+* HTTP raw upload `POST /api/session/uploadFileBinary?sessionId=<id>&mediaType=<declared>&name=<name>`
+  with `content-type: application/octet-stream`. The wrapped
+  `fileUploads.uploadImageStream` peeks at the stream prefix and delegates
+  under a supported declaration; the returned `{receiptId, image}` can be cited
+  by a subsequent Session prompt as `{type: 'file', receiptId}` (host resolves
+  the staged image receipt back to an image block).
+* Direct `FileUploads.uploadImageStream` callers using an unsupported declared
+  `mediaType` now get the same sniff/placeholder behavior instead of
+  `UNSUPPORTED_IMAGE_TYPE`.
 
 ## Remaining host-level limitations (not fully fixable in the bundle)
 
 | Area | Remaining difference | Why / possible next step |
 | --- | --- | --- |
-| Original path storage | The bundle recovers the raw `name` passed into admission via its sidecar for uploads after the provider plugin is active. DSH's durable ref still has only sanitized `name`; browser uploads only expose a basename; refs created before the plugin/sidecar or by paths not through `saveImages`/`saveImage` fall back to display name then host cache path. Identical bytes with the same sanitized basename but different raw paths (`/a/red.png` and `/b/red.png`) collide on the ref identity and last sidecar name wins. | Host attachment ref has no original path field; a DSH host change should retain `clientPath` per upload occurrence. |
-| Normalization beyond official preserve limits | Above 6000 px / 10.24 MP (and for GIF) the replica sends DSH-normalized JPEG/WebP (4.19 MP / 8192 px cap), or a synthetic placeholder if the source exceeds DSH admission limits (64 MP / 65535 px / 50 MiB). Official sends downscaled/re-encoded PNG/JPEG/WebP (e.g., 3200x3200 RGBA PNG) or a first-frame PNG for GIF; DSH's sharp encoder cannot reproduce Rust `image`/`png` bytes. | Bundle would need a Rust-compatible image decoder/resizer/encoder and a way to bypass or adjust host normalization policy safely. Sidecar gate intentionally avoids sending unresized originals or GIF bytes that official would not send. |
-| Adapter path/schema admission errors | Invalid bytes/mislabeled/unsupported MIME declared through `session/prompt` or direct attachment admission now become official placeholder items. `session/query`'s `queryContent` rejects unsupported declared MIME before the bundle; Web UI rejects unsupported `file.type` client-side; empty/non-canonical base64 is rejected by `admitEncodedImages` (`decodeBase64`) before `saveImages`. Missing/unreadable/directory user-image paths have no SDK/Web UI representation (their `view_image` tool errors already match official). | Host protocol schema/client validation and base64 decoding occur before the bundle is invoked. |
-| Image count / aggregate bytes | 21+ encoded images pass through the SDK/direct `saveImages` path by chunking against `imageLimits`. Host `admitPromptContent` still pre-checks a message that mixes already-stored draft refs with new encoded images against `maxImagesPerMessage`/`maxMessageImageBytes`; Web UI may also enforce its displayed count limit before upload. | Host admission precheck/config; could be raised via attachment provider configuration or a host change. |
-| Sidecar implementation risk | The bundle monkey-patches host `attachments` service methods; no public pre-normalization hook exists. Original bytes are keyed by normalized `attachmentId`, so two distinct originals that normalize to identical bytes overwrite each other; synthetic invalid refs are deterministic hashes and are not real stored objects. Sidecar is synchronous disk I/O on admission. | Replace with a first-class DSH original-bytes/path field or admission hook when available. |
+| Original path storage | The bundle now attaches `codexClientPath`/`codexImageKey` fields to wrapper-returned refs and keys the sidecar by `codexImageKey`, so same-bytes/same-display-name refs with different raw paths and distinct originals normalizing to the same `attachmentId` remain distinct through warm/cold replay. DSH's host ref schema still has no original-path field; browser uploads only expose a basename; refs created before the plugin or through paths not returning a wrapper ref (and refs whose extra fields are stripped by an external ref sanitizer) fall back to legacy sidecar/display-name/host-path behavior. Generic Web UI file attachments are not reinterpreted as images. | Host attachment ref should retain `clientPath` as a first-class field; bundle extension fields are ignored by DSH and survive its session JSON, but are not part of the host type contract. |
+| Normalization beyond official preserve limits | Above 6000 px / 10.24 MP (and for GIF) the replica sends DSH-normalized JPEG/WebP (4.19 MP / 8192 px cap), or a synthetic placeholder if the source exceeds DSH admission limits (64 MP / 65535 px / 50 MiB). Official sends Rust `image`/`png`/`fdeflate`/`image-webp`/`zune-jpeg` downscaled/re-encoded PNG/JPEG/WebP (e.g., 3200x3200 RGBA PNG) or a first-frame PNG for GIF; see the re-evaluation section above. | Bundle would need Rust-compatible image decode/resize/encode (or acceptable vendored codec) and a way to bypass or adjust host normalization policy safely. Sidecar gate intentionally avoids sending unresized originals or GIF bytes that official would not send. |
+| Adapter path/schema admission errors | Invalid bytes/mislabeled/unsupported MIME declared through `session/prompt`, direct attachment admission, or the HTTP upload route (`uploadImageStream` with any declared `mediaType`) now reach the bundle wrapper and become official placeholder items. Remaining pre-bundle refusals: SDK `session/query`'s `queryContent` is a module function rejecting unsupported declared MIME (not a service seam; `session/prompt` bypasses it); standard Web UI's browser-side `ImageMediaType` switch only recognizes four types and routes other MIME as generic file drafts, while subagent continuation rejects non-image `file.type` in InputBar before the bundle; empty/non-canonical base64 is rejected by `admitEncodedImages` (`decodeBase64`) before `saveImages`. Missing/unreadable/directory user-image paths have no SDK/Web UI representation (their `view_image` tool errors already match official). | Host protocol schema/client validation and base64 decoding occur before the bundle is invoked; Web UI preflight is owned by InputBar/`ConversationController` (the `conversation.input.attachments` slot is a single slot owned by the built-in attachment plugin), so no safe bundle-only preflight hook exists. CLI/API clients can use HTTP `POST /api/session/uploadFileBinary?...&mediaType=<declared>` with the bundle wrapper as the unsupported-MIME entry; Web UI docs/behavior remain as above. |
+| Image count / aggregate bytes | 21+ encoded images pass through the SDK/direct `saveImages` path and 21+ stored or mixed stored+encoded prompts pass through the wrapped `admitPromptContent` path (bypassing the host stored+encoded count/aggregate-byte pre-check; `userimage-many` and unit admission tests). Web UI still enforces its own `imageLimits.maxImagesPerMessage` pre-check in InputBar before submit/upload; direct HTTP upload is per-image while prompt admission wrapper handles message-level count. | Host/UI client pre-check/config; could be raised via attachment provider configuration or a host/client change. |
+| Sidecar implementation risk | The bundle monkey-patches host `attachments` (`saveImages`, `saveImage`, `admitPromptContent`) and `fileUploads.uploadImageStream` methods; no public pre-normalization/admission hook exists. Ref metadata fields are bundle extensions ignored by DSH's type contract/UI; synthetic invalid refs are deterministic hashes and are not real stored objects; sidecar writes are synchronous disk I/O on admission. | Replace with first-class DSH original-bytes/path/admission hooks when available. |
 | Other models' detail support | Bundled catalog profiles mirror official `supports_image_detail_original: true`; unknown/fallback and remote-catalog models default to false (`high`). The replica does not ingest a remote/custom official model catalog, so per-model overrides beyond these rules are not configurable. | Add model profile/catalog overrides if remote catalog parity is needed. |

@@ -21,11 +21,21 @@ export function isImageOriginalPreservable(ref, mediaType) {
   return Math.max(width, height) <= 6000 && width * height <= 10_240_000
 }
 
-function sidecarFile(attachmentId) {
+function sidecarFile(key) {
   const base = process.env.DSH_HOME || process.env.CODEX_HOME
   if (typeof base !== 'string' || base.length === 0) return undefined
-  const name = createHash('sha256').update(String(attachmentId)).digest('hex')
+  const name = createHash('sha256').update(String(key)).digest('hex')
   return join(base, 'cache', 'codex-replica-image-originals', `${name}.json`)
+}
+
+function refKeys(ref) {
+  const keys = []
+  if (typeof ref?.codexImageKey === 'string' && ref.codexImageKey.length > 0) keys.push(ref.codexImageKey)
+  const attachmentId = ref?.attachmentId
+  if (typeof attachmentId === 'string' && attachmentId.length > 0 && !keys.includes(attachmentId)) {
+    keys.push(attachmentId)
+  }
+  return keys
 }
 
 function normalizeEntry(parsed) {
@@ -45,23 +55,31 @@ function normalizeEntry(parsed) {
   return entry
 }
 
-function readEntry(attachmentId) {
-  let entry = memory.get(attachmentId)
-  if (entry !== undefined) return entry
-  const file = sidecarFile(attachmentId)
-  if (file === undefined || !existsSync(file)) return undefined
-  try {
-    entry = normalizeEntry(JSON.parse(readFileSync(file, 'utf8')))
-    if (entry !== undefined) memory.set(attachmentId, entry)
-  } catch {
-    // Fall back to the DSH attachment store when the sidecar is unreadable.
+function readEntryForKeys(keys) {
+  for (const key of keys) {
+    let entry = memory.get(key)
+    if (entry === undefined) {
+      const file = sidecarFile(key)
+      if (file === undefined || !existsSync(file)) continue
+      try {
+        entry = normalizeEntry(JSON.parse(readFileSync(file, 'utf8')))
+        if (entry !== undefined) memory.set(key, entry)
+      } catch {
+        // Fall back to the DSH attachment store when the sidecar is unreadable.
+      }
+    }
+    if (entry !== undefined) return entry
   }
-  return entry
+  return undefined
 }
 
-function writeEntry(attachmentId, entry) {
-  memory.set(attachmentId, entry)
-  const file = sidecarFile(attachmentId)
+function readEntry(ref) {
+  return readEntryForKeys(refKeys(ref))
+}
+
+function writeEntry(key, entry) {
+  memory.set(key, entry)
+  const file = sidecarFile(key)
   if (file === undefined) return
   try {
     mkdirSync(dirname(file), { recursive: true })
@@ -72,10 +90,12 @@ function writeEntry(attachmentId, entry) {
   }
 }
 
-function updateEntry(attachmentId, update) {
-  const next = { ...(readEntry(attachmentId) ?? {}) }
+function updateEntry(ref, update) {
+  const keys = refKeys(ref)
+  if (keys.length === 0) return
+  const next = { ...(readEntry(ref) ?? {}) }
   update(next)
-  writeEntry(attachmentId, next)
+  writeEntry(keys[0], next)
 }
 
 function setEntryName(entry, ref, name) {
@@ -86,13 +106,12 @@ function setEntryName(entry, ref, name) {
 }
 
 export function rememberImageOriginal(ref, data, mediaType, metadata = {}) {
-  const attachmentId = ref?.attachmentId
-  if (typeof attachmentId !== 'string' || attachmentId.length === 0) return
+  if (refKeys(ref).length === 0) return
   if (data === undefined || data === null) return
   const resolvedMediaType = typeof mediaType === 'string' && mediaType.length > 0
     ? mediaType
     : (typeof ref?.mediaType === 'string' && ref.mediaType.length > 0 ? ref.mediaType : 'image/png')
-  updateEntry(attachmentId, (entry) => {
+  updateEntry(ref, (entry) => {
     entry.mediaType = resolvedMediaType
     entry.data = Buffer.from(data).toString('base64')
     setEntryName(entry, ref, metadata?.name)
@@ -101,18 +120,16 @@ export function rememberImageOriginal(ref, data, mediaType, metadata = {}) {
 }
 
 export function rememberImageName(ref, name) {
-  const attachmentId = ref?.attachmentId
-  if (typeof attachmentId !== 'string' || attachmentId.length === 0) return
+  if (refKeys(ref).length === 0) return
   if (typeof name !== 'string') return
-  updateEntry(attachmentId, (entry) => {
+  updateEntry(ref, (entry) => {
     setEntryName(entry, ref, name)
   })
 }
 
 export function rememberImageUnprocessable(ref, metadata = {}) {
-  const attachmentId = ref?.attachmentId
-  if (typeof attachmentId !== 'string' || attachmentId.length === 0) return
-  updateEntry(attachmentId, (entry) => {
+  if (refKeys(ref).length === 0) return
+  updateEntry(ref, (entry) => {
     entry.unprocessable = true
     delete entry.data
     setEntryName(entry, ref, metadata?.name)
@@ -120,14 +137,19 @@ export function rememberImageUnprocessable(ref, metadata = {}) {
 }
 
 export function recallImageRecord(ref) {
-  const attachmentId = ref?.attachmentId
-  if (typeof attachmentId !== 'string' || attachmentId.length === 0) return undefined
-  const entry = readEntry(attachmentId)
-  if (entry === undefined) return undefined
+  if (refKeys(ref).length === 0) return undefined
+  const entry = readEntry(ref)
+  const explicitPath = typeof ref?.codexClientPath === 'string' && ref.codexClientPath.length > 0
+    ? ref.codexClientPath
+    : undefined
+  if (entry === undefined) {
+    return explicitPath === undefined ? undefined : { name: explicitPath }
+  }
   const record = {}
   if (entry.mediaType !== undefined) record.mediaType = entry.mediaType
   const nameKey = typeof ref?.name === 'string' ? ref.name : ''
-  const name = typeof entry.names?.[nameKey] === 'string' ? entry.names[nameKey] : entry.name
+  const storedName = typeof entry.names?.[nameKey] === 'string' ? entry.names[nameKey] : entry.name
+  const name = explicitPath ?? storedName
   if (name !== undefined) record.name = name
   if (entry.unprocessable === true) {
     record.unprocessable = true

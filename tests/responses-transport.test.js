@@ -1734,6 +1734,81 @@ test('user image tag prefers the raw client path label over display name and hos
   assert.equal(fallback.input[0].content[0].text, '<image name=[Image #1] path="pic.png">')
 })
 
+test('adapter resolves ref path and original bytes per occurrence when attachment ids collide', async () => {
+  const { rememberImageOriginal } = await import('../src/image-originals.js')
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const captured = []
+  globalThis.fetch = async (_url, init) => {
+    captured.push(JSON.parse(init.body))
+    return sseResponse([
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ])
+  }
+  try {
+    const attachmentId = `sha256:${'d'.repeat(64)}`
+    const first = {
+      attachmentId,
+      mediaType: 'image/png',
+      bytes: 4,
+      width: 1,
+      height: 1,
+      name: 'red.png',
+      codexClientPath: '/a/red.png',
+      codexImageKey: `sha256:${'1a'.repeat(32)}`,
+    }
+    const second = {
+      ...first,
+      codexClientPath: '/b/red.png',
+      codexImageKey: `sha256:${'2b'.repeat(32)}`,
+    }
+    rememberImageOriginal(first, Buffer.from('AAAA'), 'image/png')
+    rememberImageOriginal(second, Buffer.from('BBBB'), 'image/png')
+    const ctx = {
+      on() {},
+      get(name) {
+        if (name === 'attachments') {
+          return {
+            async readImage() { throw new Error('sidecar originals should not fall back to DSH storage') },
+            imageHostPath(ref) { return `/host/${ref.attachmentId}` },
+          }
+        }
+        return undefined
+      },
+      llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
+    }
+    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+    for await (const _ of adapter.stream({
+      model: 'gpt-5.5',
+      messages: [
+        {
+          role: 'user',
+          source: { kind: 'user' },
+          id: 'u-collide',
+          content: [
+            { type: 'image', attachment: first },
+            { type: 'image', attachment: second },
+          ],
+        },
+      ],
+    })) { /* drain */ }
+    const content = captured.at(-1).input.find((item) => item.role === 'user' && item.content?.some((part) => part.type === 'input_image')).content
+    assert.deepEqual(content, [
+      { type: 'input_text', text: '<image name=[Image #1] path="/a/red.png">' },
+      { type: 'input_image', image_url: 'data:image/png;base64,QUFBQQ==', detail: 'original' },
+      { type: 'input_text', text: '</image>' },
+      { type: 'input_text', text: '<image name=[Image #2] path="/b/red.png">' },
+      { type: 'input_image', image_url: 'data:image/png;base64,QkJCQg==', detail: 'original' },
+      { type: 'input_text', text: '</image>' },
+    ])
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
 test('responses-lite omits input_image detail while classic keeps original', () => {
   const options = {
     messages: [{

@@ -74,8 +74,10 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   bytes, raw upload paths, unprocessable-image markers, and Code Mode notify
   outputs via `DSH_HOME/cache` sidecars for replay. User-image scenarios cover
   paths, MIME sniffing, invalid placeholders, unsupported declared MIME,
-  21-image batches, warm history replay, and cold resume (`npm run
-  test:parity:userimage`; see `docs/USERIMAGE-PARITY.md`).
+  21-image batches, warm history replay, cold resume, and ref-identity
+  collisions (same bytes/path collisions plus distinct originals normalizing to
+  one attachment id; `npm run test:parity:userimage`; see
+  `docs/USERIMAGE-PARITY.md`).
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -234,9 +236,15 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
    single-namespace matching; RLite omits `detail`, false profiles downgrade
    `original` to `high`. The provider wrapper chunks >20 image batches, corrects
    sniffed MIME, captures raw paths, and turns unprocessable images into the
-   official tagged placeholder. DSH refs still lack an original-path field, and
-   large-image/GIF re-encoding plus pre-wrapper base64/schema/admission limits
-   remain documented residuals in `docs/USERIMAGE-PARITY.md`.
+   official tagged placeholder. Wrapper refs carry bundle `codexClientPath` /
+   `codexImageKey` metadata (sidecar keyed by `codexImageKey`) so colliding
+   attachment ids keep distinct paths/originals through warm/cold replay;
+   `admitPromptContent` is wrapped for mixed stored+encoded and 21+ stored
+   prompts, and `fileUploads.uploadImageStream` is wrapped for unsupported
+   declared MIME over the HTTP upload route. DSH refs still lack a first-class
+   original-path field, and large-image/GIF re-encoding plus pre-wrapper
+   client/base64/schema limits remain documented residuals in
+   `docs/USERIMAGE-PARITY.md`.
 7. [x] **Remaining Codex loop features** — verified against upstream defaults:
    - [x] tool-output pruning: gpt-5.5 `truncation_policy` = 10,000 tokens;
      live history applies the 1.2 serialization allowance = 12,000 tokens

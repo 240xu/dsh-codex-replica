@@ -2936,10 +2936,13 @@ export async function* streamResponses(ctx, options, config = {}) {
   const attachments = ctx.get('attachments')
   const imageCache = new Map()
   const imageLabelCache = new Map()
-  const imageLabelKey = (attachment) => `${attachment?.attachmentId ?? ''}\0${typeof attachment?.name === 'string' ? attachment.name : ''}`
+  const imageCacheKey = (attachment) => typeof attachment?.codexImageKey === 'string' && attachment.codexImageKey.length > 0
+    ? attachment.codexImageKey
+    : attachment?.attachmentId
+  const imageLabelKey = (attachment) => `${imageCacheKey(attachment) ?? ''}\0${typeof attachment?.name === 'string' ? attachment.name : ''}`
   const resolveImage = (attachment) => {
     if (attachments === undefined || attachment?.attachmentId === undefined) return undefined
-    return imageCache.get(attachment.attachmentId)
+    return imageCache.get(imageCacheKey(attachment))
   }
   const resolveImagePath = (attachment) => {
     if (attachments === undefined || attachment?.attachmentId === undefined) return undefined
@@ -2951,6 +2954,9 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const resolveImageLabel = (attachment) => {
     if (attachment?.attachmentId === undefined) return undefined
+    if (typeof attachment.codexClientPath === 'string' && attachment.codexClientPath.length > 0) {
+      return attachment.codexClientPath
+    }
     return imageLabelCache.get(imageLabelKey(attachment))
   }
   if (attachments !== undefined) {
@@ -2971,20 +2977,21 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (record !== undefined && typeof record.name === 'string' && record.name.length > 0) {
         imageLabelCache.set(labelKey, record.name)
       }
-      if (imageCache.has(ref.attachmentId)) continue
+      const cacheKey = imageCacheKey(ref)
+      if (imageCache.has(cacheKey)) continue
       if (record?.unprocessable === true) {
-        imageCache.set(ref.attachmentId, undefined)
+        imageCache.set(cacheKey, undefined)
         continue
       }
       if (record?.data !== undefined) {
-        imageCache.set(ref.attachmentId, imageDataUrl(record.mediaType ?? ref.mediaType, record.data))
+        imageCache.set(cacheKey, imageDataUrl(record.mediaType ?? ref.mediaType, record.data))
         continue
       }
       try {
         const stored = await attachments.readImage(ref, options.signal)
-        imageCache.set(ref.attachmentId, imageDataUrl(stored.ref?.mediaType ?? ref.mediaType, stored.data))
+        imageCache.set(cacheKey, imageDataUrl(stored.ref?.mediaType ?? ref.mediaType, stored.data))
       } catch {
-        imageCache.set(ref.attachmentId, undefined)
+        imageCache.set(cacheKey, undefined)
       }
     }
   }

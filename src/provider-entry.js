@@ -61,6 +61,29 @@ function displayImageName(value) {
   return clean === '' ? undefined : clean
 }
 
+function originalImageKey(input, rawName, mediaType) {
+  const bytes = input?.data instanceof Uint8Array ? Buffer.from(input.data) : Buffer.alloc(0)
+  const digest = createHash('sha256')
+    .update('codex-replica-image-key-v1\0')
+    .update(typeof mediaType === 'string' ? mediaType : '')
+    .update('\0')
+    .update(typeof rawName === 'string' ? rawName : '')
+    .update('\0')
+    .update(bytes)
+    .digest('hex')
+  return `sha256:${digest}`
+}
+
+function enrichImageRef(ref, rawName, input, mediaType) {
+  if (ref === null || typeof ref !== 'object') return ref
+  const metadata = {}
+  if (typeof rawName === 'string') metadata.codexClientPath = rawName
+  if (input?.data instanceof Uint8Array) {
+    metadata.codexImageKey = originalImageKey(input, rawName, mediaType)
+  }
+  return Object.keys(metadata).length === 0 ? ref : { ...ref, ...metadata }
+}
+
 function syntheticUnprocessableRef(input) {
   const rawName = typeof input?.name === 'string' ? input.name : undefined
   const detected = sniffImageMediaType(input?.data)
@@ -84,6 +107,8 @@ function syntheticUnprocessableRef(input) {
     width: 1,
     height: 1,
     ...(displayImageName(rawName) === undefined ? {} : { name: displayImageName(rawName) }),
+    ...(rawName === undefined ? {} : { codexClientPath: rawName }),
+    codexImageKey: `sha256:${digest}`,
   }
   rememberImageUnprocessable(ref, rawName === undefined ? {} : { name: rawName })
   return ref
@@ -126,6 +151,36 @@ function chunkImageCandidates(candidates, limits) {
   return chunks
 }
 
+async function sniffUploadedStream(request) {
+  const iterator = request?.data?.[Symbol.asyncIterator]?.()
+  if (iterator === undefined) return undefined
+  const prefix = []
+  let sniffBytes = Buffer.alloc(0)
+  while (sniffBytes.length < 12) {
+    const next = await iterator.next()
+    if (next.done) break
+    const value = next.value
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value ?? [])
+    if (chunk.byteLength === 0) continue
+    prefix.push(chunk)
+    if (sniffBytes.length < 12) {
+      const remaining = 12 - sniffBytes.length
+      sniffBytes = Buffer.concat([sniffBytes, Buffer.from(chunk.subarray(0, Math.min(chunk.byteLength, remaining)))])
+    }
+    if (sniffImageMediaType(sniffBytes) !== undefined && sniffBytes.length >= 12) break
+  }
+  const detected = sniffImageMediaType(sniffBytes)
+  const replay = (async function* () {
+    for (const chunk of prefix) yield chunk
+    while (true) {
+      const next = await iterator.next()
+      if (next.done) break
+      yield next.value
+    }
+  })()
+  return { detected, replay }
+}
+
 function normalizeImageCandidate(input, index) {
   const rawName = typeof input?.name === 'string' ? input.name : undefined
   if (input?.data instanceof Uint8Array) {
@@ -150,7 +205,8 @@ async function admitImageCandidates({ store, originalSaveImages, inputs }) {
   const admitOne = async (candidate) => {
     try {
       const refs = await originalSaveImages.call(store, [candidate.input])
-      const ref = Array.isArray(refs) ? refs[0] : undefined
+      const stored = Array.isArray(refs) ? refs[0] : undefined
+      const ref = enrichImageRef(stored, candidate.rawName, candidate.input, candidate.mediaType)
       if (ref !== undefined) rememberAdmittedImage(ref, candidate.input, candidate.rawName, candidate.mediaType)
       return ref
     } catch (error) {
@@ -173,7 +229,7 @@ async function admitImageCandidates({ store, originalSaveImages, inputs }) {
     if (!Array.isArray(refs)) return refs
     for (let offset = 0; offset < chunk.length; offset += 1) {
       const candidate = chunk[offset]
-      const ref = refs[offset]
+      const ref = enrichImageRef(refs[offset], candidate.rawName, candidate.input, candidate.mediaType)
       results[candidate.index] = ref
       rememberAdmittedImage(ref, candidate.input, candidate.rawName, candidate.mediaType)
     }
@@ -259,6 +315,7 @@ export function apply(ctx, config = {}) {
       if (store === undefined || typeof store.saveImages !== 'function') return
       const originalSaveImages = store.saveImages
       const originalSaveImage = typeof store.saveImage === 'function' ? store.saveImage : undefined
+      const originalAdmitPromptContent = typeof store.admitPromptContent === 'function' ? store.admitPromptContent : undefined
       const wrappedSaveImages = async function (inputs) {
         if (!Array.isArray(inputs) || inputs.length === 0) return originalSaveImages.call(store, inputs)
         return admitImageCandidates({ store, originalSaveImages, inputs })
@@ -266,17 +323,82 @@ export function apply(ctx, config = {}) {
       const wrappedSaveImage = async function (input) {
         const detected = sniffImageMediaType(input?.data)
         const normalized = detected !== undefined && detected !== input?.mediaType ? { ...input, mediaType: detected } : input
-        const ref = await originalSaveImage.call(store, normalized)
-        rememberAdmittedImage(ref, normalized, typeof input?.name === 'string' ? input.name : undefined, detected ?? input?.mediaType)
+        const rawName = typeof input?.name === 'string' ? input.name : undefined
+        const stored = await originalSaveImage.call(store, normalized)
+        const ref = enrichImageRef(stored, rawName, normalized, detected ?? input?.mediaType)
+        rememberAdmittedImage(ref, normalized, rawName, detected ?? input?.mediaType)
         return ref
+      }
+      const wrappedAdmitPromptContent = async function (content) {
+        if (!Array.isArray(content)) return originalAdmitPromptContent.call(store, content)
+        const hasStoredImage = content.some((part) => part?.type === 'image' && 'attachment' in part)
+        if (!hasStoredImage) return originalAdmitPromptContent.call(store, content)
+        // Host admitPromptContent pre-checks the combined stored+encoded count
+        // and aggregate bytes against maxImagesPerMessage/maxMessageImageBytes
+        // before reaching saveImages. Admit encoded parts through the original
+        // method (preserving canonical base64 and AttachmentError semantics;
+        // saveImages is already chunked by our wrapper), then reassemble the
+        // ordered result with stored refs passed through unchanged.
+        const encodedParts = content.filter((part) => part?.type === 'image' && !('attachment' in part))
+        const admittedEncoded = encodedParts.length === 0
+          ? []
+          : await originalAdmitPromptContent.call(store, encodedParts)
+        let next = 0
+        return content.map((part) => {
+          if (part?.type === 'text') return { type: 'text', text: part.text }
+          if (part?.type === 'file') return { type: 'file', attachment: part.attachment }
+          if (part?.type === 'image') {
+            if ('attachment' in part) return { type: 'image', attachment: part.attachment }
+            return { type: 'image', attachment: admittedEncoded[next++]?.attachment }
+          }
+          return part
+        })
       }
       store.saveImages = wrappedSaveImages
       if (originalSaveImage !== undefined) store.saveImage = wrappedSaveImage
+      if (originalAdmitPromptContent !== undefined) store.admitPromptContent = wrappedAdmitPromptContent
       const restore = () => {
         if (store.saveImages === wrappedSaveImages) store.saveImages = originalSaveImages
         if (originalSaveImage !== undefined && store.saveImage === wrappedSaveImage) store.saveImage = originalSaveImage
+        if (originalAdmitPromptContent !== undefined && store.admitPromptContent === wrappedAdmitPromptContent) {
+          store.admitPromptContent = originalAdmitPromptContent
+        }
       }
       if (typeof attCtx.effect === 'function') attCtx.effect(() => restore, 'codex-replica: capture user image originals')
+    })
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['fileUploads'], (uploadCtx) => {
+      const fileUploads = uploadCtx.fileUploads
+      if (fileUploads === undefined || typeof fileUploads.uploadImageStream !== 'function') return
+      const originalUploadImageStream = fileUploads.uploadImageStream
+      const wrappedUploadImageStream = async function (request) {
+        const declared = typeof request?.mediaType === 'string' ? request.mediaType : ''
+        if (ACCEPTED_IMAGE_MEDIA_TYPES.has(declared)) {
+          return originalUploadImageStream.call(this, request)
+        }
+        // The host rejects declared MIME types outside imageLimits.mediaTypes
+        // before reading bytes or calling the chunked saveImages wrapper. Peek
+        // at the stream prefix, sniff bytes like Codex, and replay the complete
+        // stream under a supported declaration: valid images are corrected to
+        // their sniffed MIME; unsupported bytes become the official placeholder.
+        const peeked = await sniffUploadedStream(request)
+        if (peeked === undefined) return originalUploadImageStream.call(this, request)
+        return originalUploadImageStream.call(this, {
+          ...request,
+          data: peeked.replay,
+          mediaType: peeked.detected ?? 'image/png',
+        })
+      }
+      fileUploads.uploadImageStream = wrappedUploadImageStream
+      const restoreUploads = () => {
+        if (fileUploads.uploadImageStream === wrappedUploadImageStream) {
+          fileUploads.uploadImageStream = originalUploadImageStream
+        }
+      }
+      if (typeof uploadCtx.effect === 'function') {
+        uploadCtx.effect(() => restoreUploads, 'codex-replica: sniff unsupported image upload MIME')
+      }
     })
   }
 }

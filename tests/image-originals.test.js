@@ -62,6 +62,42 @@ test('raw paths are kept per sanitized display name when identical bytes share a
   assert.equal(recallImageRecord({ ...first, name: 'unknown.png' }).name, '/tmp/b/copy.png')
 })
 
+test('ref identity fields separate same-bytes paths and distinct originals sharing an attachment id', async () => {
+  const attachmentId = `sha256:${'6'.repeat(64)}`
+  const first = {
+    ...refFor({ attachmentId, name: 'red.png' }),
+    codexClientPath: '/a/red.png',
+    codexImageKey: `sha256:${'a1'.repeat(32)}`,
+  }
+  const second = {
+    ...refFor({ attachmentId, name: 'red.png' }),
+    codexClientPath: '/b/red.png',
+    codexImageKey: `sha256:${'b2'.repeat(32)}`,
+  }
+  rememberImageOriginal(first, Buffer.from('first-original'), 'image/png', { name: '/a/red.png' })
+  rememberImageOriginal(second, Buffer.from('second-original'), 'image/png', { name: '/b/red.png' })
+  assert.equal(recallImageOriginal(first).data.toString(), 'first-original')
+  assert.equal(recallImageOriginal(second).data.toString(), 'second-original')
+  assert.equal(recallImageOriginal(first).name, '/a/red.png')
+  assert.equal(recallImageOriginal(second).name, '/b/red.png')
+  assert.equal(recallImageRecord(first).name, '/a/red.png')
+  assert.equal(recallImageRecord(second).name, '/b/red.png')
+  assert.equal((await stat(sidecarPath(first.codexImageKey))).mode & 0o777, 0o600)
+  assert.equal((await stat(sidecarPath(second.codexImageKey))).mode & 0o777, 0o600)
+})
+
+test('recallImageRecord exposes the ref path when sidecar metadata is unavailable', () => {
+  const ref = {
+    ...refFor({ attachmentId: `sha256:${'7'.repeat(64)}`, name: 'red.png' }),
+    codexClientPath: '/missing-sidecar/red.png',
+    codexImageKey: `sha256:${'c3'.repeat(32)}`,
+  }
+  const record = recallImageRecord(ref)
+  assert.equal(record.name, '/missing-sidecar/red.png')
+  assert.equal(record.data, undefined)
+  assert.equal(recallImageOriginal(ref), undefined)
+})
+
 test('unprocessable images keep a path marker and hide stale original bytes', () => {
   const ref = refFor({ attachmentId: `sha256:${'3'.repeat(64)}` })
   rememberImageOriginal(ref, Buffer.from('old'), 'image/png')
