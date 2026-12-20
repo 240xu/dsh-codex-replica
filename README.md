@@ -60,7 +60,7 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
 ## Verification
 
 ```bash
-npm test              # unit tests (220 passing)
+npm test              # unit tests (221 passing)
 npm run test:mock     # deterministic mock-gateway E2E (classic + RLite)
 ```
 
@@ -69,3 +69,5 @@ streams scripted Responses events; `scripts/codex-mock-e2e.js` verifies
 `exec_command`, reasoning replay, custom `apply_patch`, and native
 `tool_search` through a real isolated DSH SDK-profile session without
 external network access.
+
+RLite top-level tool aliases (`list_agent_models`, `sleep`, collaboration/async tools) are covered by the RLite mock E2E and unit tests.

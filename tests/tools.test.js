@@ -1140,3 +1140,45 @@ test('exec code-mode tool runs JavaScript and exposes nested tools', async () =>
   assert.match(result, /Script completed/)
   assert.match(result, /EXEC-CODE-OK/)
 })
+
+test('RLite top-level aliases register with official schemas and execute', async () => {
+  const tools = new Map()
+  const ctx = {
+    tools: {
+      register(definition) { tools.set(definition.name, definition); return () => {} },
+      getAll() { return [...tools.values()] },
+    },
+    get(name) {
+      if (name === 'sandboxPolicy') return { resolve: () => ({ mode: 'danger-full-access' }) }
+      if (name === 'subagents') {
+        return {
+          async resolveName(_agent, name) { return name },
+          interrupt() {},
+          async sendMessage() { return 'msg-1' },
+        }
+      }
+      return undefined
+    },
+    workingDirectory: { async ensure() { return process.cwd() } },
+  }
+  registerTools(ctx, { enableExecTool: true })
+  for (const name of ['wait', 'sleep', 'request_user_input_async', 'send_message_to_user_async', 'followup_task', 'interrupt_agent', 'list_agents', 'send_message']) {
+    assert.ok(tools.has(name), `${name} alias should be registered`)
+  }
+  assert.ok(tools.get('sleep').parameters.properties.duration_ms)
+  assert.equal(tools.get('sleep').parameters.required[0], 'duration_ms')
+  assert.ok(tools.get('request_user_input_async').parameters.properties.questions)
+  assert.ok(tools.get('wait').parameters.properties.cell_id)
+  assert.equal(tools.get('list_agents').parameters.additionalProperties, false)
+  const sleep = await tools.get('sleep').execute({ duration_ms: 5 }, { signal: undefined })
+  assert.ok(Number.isFinite(JSON.parse(sleep).elapsed_ms))
+  const sent = await tools.get('send_message_to_user_async').execute({ message: 'hello' })
+  assert.deepEqual(JSON.parse(sent), { sent: true })
+  const listed = await tools.get('list_agents').execute({})
+  assert.ok(Array.isArray(JSON.parse(listed).agents))
+  const agent = { id: 'agent-rlite', session: { id: 'sess-rlite' } }
+  const interrupted = await tools.get('interrupt_agent').execute({ target: 'child' }, { agent, signal: undefined })
+  assert.equal(typeof JSON.parse(interrupted).previous_status, 'string')
+  const followed = await tools.get('followup_task').execute({ target: 'child', message: 'follow up' }, { agent, callId: 'call-1', signal: undefined })
+  assert.ok(JSON.parse(followed).submission_id)
+})

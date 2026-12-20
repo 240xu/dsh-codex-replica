@@ -17,8 +17,8 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 220 tests passing at the time of this note.
-- `npm run test:mock` — deterministic local mock-gateway E2E for both profiles: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests) and gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, reasoning replay, 4 requests).
+- `npm test` — 221 tests passing at the time of this note.
+- `npm run test:mock` — deterministic local mock-gateway E2E for both profiles: classic gpt-5.5 (`exec_command`, reasoning replay, custom `apply_patch`, native `tool_search`, 6 requests) and gpt-6 Responses Lite (`additional_tools`, GPT-6 prompt, `exec` code mode with nested `exec_command`/`apply_patch`, top-level `list_agent_models`/`sleep` aliases with namespace replay, reasoning replay, 7 requests).
 - `python3 scripts/diff-requests.py --strict` — exit 0 (historical baseline
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
@@ -166,10 +166,19 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     instructions, RLite header, profile default reasoning effort); `exec`
     registers a Node vm-based Code Mode tool with nested
     `exec_command`/`write_stdin`/`apply_patch`/`view_image`/`clock__curr_time`.
+    Top-level RLite tools now have DSH aliases with the official schemas:
+    `wait`, `sleep`, `request_user_input_async`, `send_message_to_user_async`,
+    `followup_task`, `interrupt_agent`, `list_agents`, and `send_message`
+    (classic gpt-5.5 requests filter them out); `spawn_agent` accepts RLite
+    `task_name`/`fork_turns`, `wait_agent` accepts timeout-only waits, and
+    namespace prefixes/fields replay (`functions`, `clock`, `collaboration`).
     Verified by `scripts/codex-mock-e2e-rlite.js` and unit tests. Remaining
-    limitations: top-level RLite async/collaboration tools are not yet mapped
-    one-to-one to DSH handlers, MCP nested tools are unsupported, and the exec
-    runtime is a Node vm rather than a separate V8 isolate.
+    limitations: MCP nested tools listed in the pinned exec description are
+    unsupported, `gpt-5.6-luna` reuses the v2 role/mode/additional_tools assets
+    (v1 collaboration differences are unverified), `request_user_input_async`
+    currently awaits the DSH question service instead of returning immediately,
+    `send_message_to_user_async` is an acknowledgement-only placeholder, and the
+    exec runtime is a Node vm rather than a separate V8 isolate.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

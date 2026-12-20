@@ -31,7 +31,7 @@ async function run() {
   const execCommandSource = "text((await tools.exec_command({ cmd: \"printf 'RLITE-EXEC-OK'\" })).output)\n"
   const execPatchSource = 'await tools.apply_patch("*** Begin Patch\\n*** Add File: rlite.txt\\n+RLITE-PATCH-OK\\n*** End Patch\\n"); text("RLITE-PATCH-APPLIED")\n'
   const fixture = {
-    maxRequests: 8,
+    maxRequests: 12,
     responses: [
       {
         output: [
@@ -42,6 +42,9 @@ async function run() {
       { output: [{ id: 'msg_rlite_1', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'RLITE-EXEC-OK', annotations: [] }] }] },
       { output: [{ id: 'ctc_rlite_2', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_2', name: 'exec', input: execPatchSource }] },
       { output: [{ id: 'msg_rlite_2', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'RLITE-PATCH-APPLIED', annotations: [] }] }] },
+      { output: [{ id: 'fc_models_1', type: 'function_call', status: 'completed', call_id: 'call_models_1', namespace: 'functions', name: 'list_agent_models', arguments: '{}' }] },
+      { output: [{ id: 'fc_sleep_1', type: 'function_call', status: 'completed', call_id: 'call_sleep_1', namespace: 'clock', name: 'sleep', arguments: '{"duration_ms":10}' }] },
+      { output: [{ id: 'msg_alias_done', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'RLITE-ALIAS-OK', annotations: [] }] }] },
     ],
   }
   const gateway = await startMockGateway({ fixture })
@@ -110,6 +113,7 @@ async function run() {
         CODEX_SDK_EFFORT: 'high',
         CODEX_SDK_TIMEOUT_MS: '120000',
         CODEX_SDK_FOLLOWUP: "Use code mode and tools.apply_patch to create rlite.txt containing RLITE-PATCH-OK, then reply with exactly RLITE-PATCH-APPLIED.",
+        CODEX_SDK_FOLLOWUP2: "Call list_agent_models, then sleep 10 milliseconds, then reply with exactly RLITE-ALIAS-OK.",
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -120,14 +124,14 @@ async function run() {
     const exitCode = await new Promise((resolve) => child.on('close', resolve))
     if (exitCode !== 0) fail(`sdk-drive exited ${exitCode}\n${stdout}\n${stderr}`)
 
-    for (const expected of ['[tool_call] exec', '[assistant] RLITE-EXEC-OK', '[assistant] RLITE-PATCH-APPLIED']) {
+    for (const expected of ['[tool_call] exec', '[assistant] RLITE-EXEC-OK', '[assistant] RLITE-PATCH-APPLIED', '[tool_call] list_agent_models', '[tool_call] sleep', '[assistant] RLITE-ALIAS-OK']) {
       if (!stdout.includes(expected)) fail(`sdk-drive output missing ${expected}\n${stdout}\n${stderr}`)
     }
     const patched = await readFile(join(workspace, 'rlite.txt'), 'utf8')
     if (patched !== 'RLITE-PATCH-OK\n') fail(`unexpected rlite.txt: ${JSON.stringify(patched)}`)
 
     const requests = gateway.requests.map((record) => record.body)
-    if (requests.length !== 4) fail(`expected 4 RLite model requests, got ${requests.length}`)
+    if (requests.length !== 7) fail(`expected 7 RLite model requests, got ${requests.length}`)
     const first = requests[0]
     const assets = loadGpt6Assets()
     if (first.tools !== undefined) fail('RLite request must not carry top-level tools')
@@ -156,7 +160,16 @@ async function run() {
     const secondOutput = fourth.input.find((item) => item.type === 'custom_tool_call_output' && item.call_id === 'call_rlite_2')
     if (!secondOutput || !String(secondOutput.output).includes('RLITE-PATCH-APPLIED')) fail('nested apply_patch exec output missing')
 
-    process.stdout.write('codex-mock-e2e-rlite: PASS (RLite envelope, GPT-6 prompt, custom exec, nested exec_command/apply_patch, reasoning replay, 4 requests)\n')
+    const sixth = requests[5]
+    const modelsCall = sixth.input.find((item) => item.type === 'function_call' && item.name === 'list_agent_models')
+    const modelsOutput = sixth.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_models_1')
+    if (!modelsCall || modelsCall.namespace !== 'functions' || !modelsOutput) fail('RLite list_agent_models call/output history missing or namespace lost')
+    const seventh = requests[6]
+    const sleepCall = seventh.input.find((item) => item.type === 'function_call' && item.name === 'sleep' && item.call_id === 'call_sleep_1')
+    const sleepOutput = seventh.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_sleep_1')
+    if (!sleepCall || sleepCall.namespace !== 'clock' || !sleepOutput) fail('RLite sleep call/output history missing or namespace lost')
+
+    process.stdout.write('codex-mock-e2e-rlite: PASS (RLite envelope, GPT-6 prompt, custom exec, nested exec_command/apply_patch, top-level list_agent_models/sleep aliases, reasoning replay, 7 requests)\n')
   } finally {
     await gateway.close()
     await rm(workRoot, { recursive: true, force: true })

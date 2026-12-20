@@ -63,6 +63,25 @@ const DSH_COMPACT_INSTRUCTION = 'You are performing a CONTEXT CHECKPOINT COMPACT
 // truncates function output payloads with a 20% serialization allowance.
 const HISTORY_TOOL_OUTPUT_TOKENS = 12_000
 
+const RLITE_ONLY_TOOLS = new Set([
+  'exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'sleep',
+  'followup_task', 'interrupt_agent', 'list_agents', 'send_message',
+])
+
+const RLITE_TOOL_NAMESPACES = new Map([
+  ['wait', 'functions'],
+  ['request_user_input_async', 'functions'],
+  ['send_message_to_user_async', 'functions'],
+  ['list_agent_models', 'functions'],
+  ['sleep', 'clock'],
+  ['followup_task', 'collaboration'],
+  ['interrupt_agent', 'collaboration'],
+  ['list_agents', 'collaboration'],
+  ['send_message', 'collaboration'],
+  ['spawn_agent', 'collaboration'],
+  ['wait_agent', 'collaboration'],
+])
+
 const CODEX_NAMESPACES = new Map([
   ['request_user_input', { name: 'message_user', description: 'Ask the user questions.' }],
   ['spawn_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
@@ -943,7 +962,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               arguments: searchArgs,
             })
           } else {
-            const namespace = CODEX_NAMESPACES.get(name)?.name
+            const namespace = rlite !== undefined
+              ? RLITE_TOOL_NAMESPACES.get(name)
+              : CODEX_NAMESPACES.get(name)?.name
             input.push({
               type: 'function_call',
               id: stableId('fc', callId),
@@ -1075,7 +1096,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     body.tools = []
     body.parallel_tool_calls = false
   } else if (rlite === undefined && options.tools !== undefined && options.tools.length > 0) {
-    let ordered = reorderTools(options.tools).filter((tool) => tool.name !== 'exec')
+    let ordered = reorderTools(options.tools).filter((tool) => !RLITE_ONLY_TOOLS.has(tool.name))
     if (isReview) {
       const reviewBlocked = new Set([
         'web_search',
@@ -1755,6 +1776,12 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const normalizeToolName = (item, fallback) => {
     let name = String(item?.name ?? fallback ?? '')
+    for (const prefix of ['functions.', 'clock.', 'collaboration.']) {
+      if (name.startsWith(prefix)) {
+        name = name.slice(prefix.length)
+        break
+      }
+    }
     const namespace = typeof item?.namespace === 'string' && item.namespace.length > 0
       ? item.namespace
       : (CODEX_NAMESPACES.get(name)?.name)

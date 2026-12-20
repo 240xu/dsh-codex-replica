@@ -50,6 +50,20 @@ function detectImageMediaType(data) {
   return undefined
 }
 
+const GPT6_ADDITIONAL_TOOLS = JSON.parse(readFileSync(
+  fileURLToPath(new URL('../assets/gpt-6.3-astra/additional_tools.json', import.meta.url)),
+  'utf8',
+))
+
+function rliteToolSpec(name) {
+  for (const namespace of GPT6_ADDITIONAL_TOOLS) {
+    for (const tool of namespace.tools ?? []) {
+      if (tool.name === name) return tool
+    }
+  }
+  return undefined
+}
+
 const SPAWN_AGENT_DESCRIPTION = readFileSync(
   fileURLToPath(new URL('../assets/gpt-5.5/multi_agent/spawn_agent_description.txt', import.meta.url)),
   'utf8',
@@ -759,6 +773,96 @@ export function registerTools(ctx, config = {}) {
     })
   }
 
+  if (config.enableExecTool === true) {
+    const spec = (name) => rliteToolSpec(name)
+    const waitSpec = spec('wait')
+    ctx.tools.register({
+      name: 'wait',
+      description: waitSpec?.description ?? 'Waits on a yielded exec cell and returns new output or completion.',
+      parameters: waitSpec?.parameters ?? objectSchema({ cell_id: stringDescription('Identifier of the running exec cell.') }, ['cell_id']),
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(args) {
+        throw new Error(`wait: unknown exec cell ${String(args?.cell_id ?? '')}`)
+      },
+    })
+    const sleepSpec = spec('sleep')
+    ctx.tools.register({
+      name: 'sleep',
+      description: sleepSpec?.description ?? 'Pause execution for a specified duration.',
+      parameters: sleepSpec?.parameters ?? objectSchema({ duration_ms: { type: 'number', description: 'How long to sleep in milliseconds.' } }, ['duration_ms']),
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(args, exec) {
+        const duration = Number(args?.duration_ms)
+        if (!Number.isFinite(duration) || duration < 1 || duration > 43_200_000) {
+          throw new Error('sleep duration_ms must be between 1 and 43200000')
+        }
+        const started = Date.now()
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, duration)
+          const onAbort = () => {
+            clearTimeout(timer)
+            reject(new Error('sleep aborted'))
+          }
+          if (exec?.signal?.aborted) {
+            clearTimeout(timer)
+            reject(new Error('sleep aborted'))
+            return
+          }
+          exec?.signal?.addEventListener('abort', onAbort, { once: true })
+        })
+        const elapsed = Date.now() - started
+        return JSON.stringify({ elapsed_ms: elapsed, wall_time_seconds: +(elapsed / 1000).toFixed(3) })
+      },
+    })
+    const asyncAskSpec = spec('request_user_input_async')
+    ctx.tools.register({
+      name: 'request_user_input_async',
+      description: asyncAskSpec?.description ?? 'Ask the user one or more questions during ongoing work.',
+      parameters: asyncAskSpec?.parameters ?? objectSchema({
+        questions: { type: 'array', items: objectSchema({ title: stringDescription('The complete question shown to the user.'), options: { type: 'array', items: { type: 'string' } } }, ['title']) },
+      }, ['questions']),
+      output: textOutput(),
+      async execute(args, exec) {
+        const userQuestions = ctx.get('userQuestions')
+        if (userQuestions === undefined) throw new Error('request_user_input_async requires the userQuestions service in this composition')
+        const rawQuestions = Array.isArray(args?.questions) ? args.questions : []
+        const questions = rawQuestions.map((question, index) => {
+          const options = Array.isArray(question?.options)
+            ? question.options.map((label) => ({ label: String(label), description: String(label) }))
+            : [{ label: 'Continue', description: 'Continue' }]
+          return {
+            id: `question_${index + 1}`,
+            header: String(question?.title ?? question?.question ?? 'Question').slice(0, 12),
+            question: String(question?.title ?? question?.question ?? ''),
+            options,
+          }
+        })
+        if (questions.length === 0) throw new Error('request_user_input_async requires at least one question')
+        const result = await userQuestions.ask({
+          questions,
+          ...(exec?.agent !== undefined ? { agent: exec.agent } : {}),
+          ...(exec?.callId !== undefined ? { wait: { callId: exec.callId } } : {}),
+          signal: exec?.signal,
+        })
+        return JSON.stringify(mapAskAnswers(result))
+      },
+    })
+    const asyncMessageSpec = spec('send_message_to_user_async')
+    ctx.tools.register({
+      name: 'send_message_to_user_async',
+      description: asyncMessageSpec?.description ?? 'Send a concise message that needs the user\'s attention during ongoing work.',
+      parameters: asyncMessageSpec?.parameters ?? objectSchema({ message: stringDescription('The concise question or update to send to the user.') }, ['message']),
+      output: textOutput(),
+      async execute(args) {
+        const message = String(args?.message ?? '')
+        if (message.trim().length === 0) throw new Error('send_message_to_user_async requires a non-empty message')
+        return JSON.stringify({ sent: true })
+      },
+    })
+  }
+
   // Codex multi_agent_v1 namespace. DSH's tool contract has no namespaces and
   // its Chat Completions transport flattens function names, so the compat
   // surface exposes the V1 names directly and maps them to DSH subagents.
@@ -801,8 +905,13 @@ export function registerTools(ctx, config = {}) {
           .filter((part) => part.type === 'text')
           .map((part) => part.text)
           .join('\n')
-        const labelText = text.trim().length > 0 ? text : 'image task'
-        const provider = args.fork_context === true ? 'fork' : 'spawn'
+        const labelText = typeof args.task_name === 'string' && args.task_name.length > 0
+          ? args.task_name
+          : text.trim().length > 0 ? text : 'image task'
+        const rliteSpawn = args.fork_turns !== undefined || args.task_name !== undefined
+        const provider = rliteSpawn
+          ? (args.fork_turns === 'none' ? 'spawn' : 'fork')
+          : (args.fork_context === true ? 'fork' : 'spawn')
         const agentOptions = {}
         if (typeof args.model === 'string' && args.model.length > 0) agentOptions.model = args.model
         if (typeof args.reasoning_effort === 'string' && args.reasoning_effort.length > 0) {
@@ -894,7 +1003,11 @@ export function registerTools(ctx, config = {}) {
         if (manager === undefined) throw new Error('wait_agent requires the subagents service')
         if (exec.agent === undefined) throw new Error('wait_agent requires a calling agent')
         const ids = Array.isArray(args.targets) ? args.targets.map(String) : []
-        if (ids.length === 0) throw new Error('wait_agent requires at least one target')
+        if (ids.length === 0) {
+          if (args.timeout_ms === undefined) throw new Error('wait_agent requires at least one target')
+          ids.push(...multiAgents.keys())
+          if (ids.length === 0) return JSON.stringify({ status: {}, timed_out: true })
+        }
         if (args.timeout_ms !== undefined) {
           const requested = Number(args.timeout_ms)
           if (!Number.isFinite(requested) || requested <= 0) {
@@ -1062,6 +1175,121 @@ export function registerTools(ctx, config = {}) {
         return JSON.stringify({ status: restored ?? 'pending_init' })
       },
     })
+    if (config.enableExecTool === true) {
+      const collabSpec = (name) => rliteToolSpec(name)
+      const resolveTarget = async (manager, exec, target) => {
+        const requested = String(target)
+        if (multiAgents.has(requested) || ctx.get('agents')?.get?.(requested) !== undefined) return requested
+        return String(await manager.resolveName(exec.agent, requested, exec.signal))
+      }
+      const previousStatus = (targetId) => {
+        const entry = multiAgents.get(targetId)
+        const child = entry?.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
+        if (entry !== undefined) {
+          const settled = activationResult(entry)
+          return settled ?? (child?.status === 'running' ? 'running' : { completed: finalAssistantText(child) })
+        }
+        if (child !== undefined) return child.status === 'running' ? 'running' : { completed: finalAssistantText(child) }
+        return 'not_found'
+      }
+      const collabSend = async (args, exec, interrupt) => {
+        const manager = subagents()
+        if (manager === undefined) throw new Error('collaboration send requires the subagents service')
+        if (exec.agent === undefined) throw new Error('collaboration send requires a calling agent')
+        const content = await collabInputContent(ctx, args, 'send_message', {
+          cwd: await resolveCwd(ctx, exec),
+        })
+        if (content.length === 0) throw new Error('collaboration send requires a non-empty message')
+        const targetId = await resolveTarget(manager, exec, args.target)
+        const ownedEntry = multiAgents.get(targetId)
+        const liveTarget = ownedEntry?.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
+        if (liveTarget !== undefined && typeof liveTarget.followup === 'function' && typeof liveTarget.steer === 'function') {
+          const message = createSubagentInputMessage(exec.agent, content)
+          if (interrupt) {
+            if (typeof manager.interrupt === 'function') {
+              try { manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent }) } catch { /* best effort */ }
+            }
+            liveTarget.steer(message)
+          } else {
+            liveTarget.followup(message)
+          }
+          return JSON.stringify({ submission_id: String(message.id) })
+        }
+        if (interrupt) manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent })
+        const messageId = await manager.sendMessage(exec.agent, targetId, content, { signal: exec.signal })
+        return JSON.stringify({ submission_id: String(messageId) })
+      }
+      const followupSpec = collabSpec('followup_task')
+      ctx.tools.register({
+        name: 'followup_task',
+        description: followupSpec?.description ?? 'Send a follow-up task to an existing non-root target agent.',
+        parameters: followupSpec?.parameters ?? objectSchema({ target: stringDescription('Target agent id or task name.'), message: stringDescription('Message text.') }, ['target', 'message']),
+        isConcurrencySafe: () => true,
+        output: textOutput(),
+        async execute(args, exec) {
+          return collabSend(args, exec, false)
+        },
+      })
+      const sendMessageSpec = collabSpec('send_message')
+      ctx.tools.register({
+        name: 'send_message',
+        description: sendMessageSpec?.description ?? 'Send a message to an existing agent.',
+        parameters: sendMessageSpec?.parameters ?? objectSchema({ target: stringDescription('Target agent id or task name.'), message: stringDescription('Message text.') }, ['target', 'message']),
+        isConcurrencySafe: () => true,
+        output: textOutput(),
+        async execute(args, exec) {
+          return collabSend(args, exec, false)
+        },
+      })
+      const interruptSpec = collabSpec('interrupt_agent')
+      ctx.tools.register({
+        name: 'interrupt_agent',
+        description: interruptSpec?.description ?? 'Interrupt an agent\'s current turn, if any.',
+        parameters: interruptSpec?.parameters ?? objectSchema({ target: stringDescription('Target agent id or task name.') }, ['target']),
+        output: textOutput(),
+        async execute(args, exec) {
+          const manager = subagents()
+          if (manager === undefined) throw new Error('interrupt_agent requires the subagents service')
+          if (exec.agent === undefined) throw new Error('interrupt_agent requires a calling agent')
+          const targetId = await resolveTarget(manager, exec, args.target)
+          const previous = previousStatus(targetId)
+          if (typeof manager.interrupt === 'function') {
+            manager.interrupt(targetId, { kind: 'ancestor', agent: exec.agent })
+          }
+          return JSON.stringify({ previous_status: previous })
+        },
+      })
+      const listAgentsSpec = collabSpec('list_agents')
+      ctx.tools.register({
+        name: 'list_agents',
+        description: listAgentsSpec?.description ?? 'List live agents in the current root thread tree.',
+        parameters: listAgentsSpec?.parameters ?? objectSchema({ path_prefix: stringDescription('Optional task-path prefix.') }),
+        isConcurrencySafe: () => true,
+        output: textOutput(),
+        async execute(args) {
+          const prefix = typeof args?.path_prefix === 'string' ? args.path_prefix : undefined
+          const agents = []
+          const seen = new Set()
+          try {
+            for (const agent of ctx.get('agents')?.list?.() ?? []) {
+              const id = String(agent?.id ?? agent?.session?.id ?? '')
+              if (!id || seen.has(id)) continue
+              seen.add(id)
+              agents.push({ agent_id: id, status: agent?.status ?? 'unknown' })
+            }
+          } catch {
+            // Fall back to plugin-tracked children below.
+          }
+          for (const [id, entry] of multiAgents) {
+            if (seen.has(id)) continue
+            const status = activationResult(entry) ?? (entry.handle?.agent?.status ?? 'running')
+            agents.push({ agent_id: id, name: entry.name, status })
+          }
+          const filtered = prefix === undefined ? agents : agents.filter((agent) => String(agent.agent_id).startsWith(prefix) || String(agent.name ?? '').startsWith(prefix))
+          return JSON.stringify({ agents: filtered })
+        },
+      })
+    }
   }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['subagents'], (subCtx) => {
