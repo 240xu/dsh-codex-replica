@@ -38,6 +38,7 @@ import {
   resolveEnvironmentTimezone,
 } from './environment-timezone.js'
 import { sessionEnvironmentTimezone } from './proxy-timezone.js'
+import { applyRoleTextConfig, loadMultiAgentConfig } from './multi-agent-config.js'
 
 function xmlEscape(value) {
   return String(value)
@@ -407,6 +408,12 @@ export function buildInitialShadowContext(options = {}) {
     : { ...profileFor(model), ...customProfile.profile })
   const isSubagent = options.isSubagent === true
   const isReview = options.isReview === true
+  const multiAgentConfig = loadMultiAgentConfig({
+    codexHome: options.codexHome,
+    profile: options.codexProfile,
+    env: options.env ?? process.env,
+    sessionFlagsToml: options.sessionFlagsToml,
+  })
   const policy = options.policy ?? {
     mode: 'read-only',
     workspaceRoot: cwd,
@@ -484,7 +491,10 @@ export function buildInitialShadowContext(options = {}) {
     try {
       rliteAssets = loadGpt6Assets(model)
       if (!legacyRliteSurface) {
-        const roleRoot = rliteAssets?.roleRoot ?? ''
+        const defaultRole = isSubagent ? (rliteAssets?.roleSubagent ?? '') : (rliteAssets?.roleRoot ?? '')
+        const roleRoot = (isSubagent
+          ? multiAgentConfig.v2.subagentUsageHintText
+          : multiAgentConfig.v2.rootAgentUsageHintText) ?? applyRoleTextConfig(defaultRole, multiAgentConfig)
         const wrapped = wrapMultiAgentTag(roleRoot, 'multi_agent_role')
         rliteUsageHintHash = shadowFragmentHash('developer', wrapped)
       }
@@ -643,12 +653,18 @@ export function buildInitialShadowContext(options = {}) {
   }
   initialResponseItems.push(developerMessage)
   if (responsesLite && profile?.multiAgentVersion === 'v2' && !isReview && !legacyRliteSurface) {
-    const roleText = wrapMultiAgentTag(rliteAssets?.roleRoot ?? '', 'multi_agent_role')
+    const defaultRole = isSubagent ? (rliteAssets?.roleSubagent ?? '') : (rliteAssets?.roleRoot ?? '')
+    const roleText = wrapMultiAgentTag(
+      (isSubagent ? multiAgentConfig.v2.subagentUsageHintText : multiAgentConfig.v2.rootAgentUsageHintText)
+        ?? applyRoleTextConfig(defaultRole, multiAgentConfig),
+      'multi_agent_role',
+    )
     const effort = typeof options.effort === 'string' && options.effort.length > 0
       ? options.effort
       : (profile?.defaultReasoningLevel ?? 'medium')
     const modeText = wrapMultiAgentTag(
-      effort === 'ultra' ? (rliteAssets?.modeProactive ?? '') : (rliteAssets?.modeExplicit ?? ''),
+      multiAgentConfig.v2.multiAgentModeHintText
+        ?? (effort === 'ultra' ? (rliteAssets?.modeProactive ?? '') : (rliteAssets?.modeExplicit ?? '')),
       'multi_agent_mode',
     )
     initialResponseItems.push({

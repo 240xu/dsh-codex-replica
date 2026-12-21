@@ -4182,7 +4182,7 @@ expose_spawn_agent_model_overrides = true
 description = "Research-focused role."
 config_file = "./researcher.toml"
 `,
-      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\n',
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\n',
     },
     fixture: {
       maxRequests: 20,
@@ -4270,6 +4270,110 @@ description = "Research-focused role."
           }],
         },
       ],
+    },
+  }
+}
+
+function rliteMultiAgentConfigHintsScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child without inherited history, wait for it, and report.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+multi_agent_mode_hint_text = "Custom mode."
+root_agent_usage_hint_text = "Root hint."
+subagent_usage_hint_text = "Sub hint."
+subagent_developer_instructions = "SUB-DEV-INSTRUCTIONS"
+`,
+    },
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_1'], notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_hints_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_hints_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              message: 'Reply with exactly CHILD-OK. Do not call any tools.',
+              fork_turns: 'none',
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentConfigWaitTimeoutScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    prompt: 'Wait briefly, then reply WAIT-DONE.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+min_wait_timeout_ms = 2500
+max_wait_timeout_ms = 120000
+default_wait_timeout_ms = 30000
+`,
+    },
+    fixture: {
+      maxRequests: 4,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_timeout_1'] },
+          output: okResponse('WAIT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra' },
+          output: [{
+            id: 'fc_wait_timeout_1', type: 'function_call', status: 'completed', call_id: 'call_wait_timeout_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 1000 }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentConfigWaitDisabledScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    prompt: 'Reply with exactly WAIT-DISABLED-OK.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+wait_agent_enabled = false
+max_concurrent_threads_per_session = 5
+expose_spawn_agent_model_overrides = false
+`,
+    },
+    fixture: {
+      maxRequests: 2,
+      responses: [{ output: okResponse('WAIT-DISABLED-OK').output }],
     },
   }
 }
@@ -9627,6 +9731,12 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMultiAgentConfigRoleScenario()]
   : args.scenario === 'rlite-multiagent-config-errors'
     ? [rliteMultiAgentConfigErrorsScenario()]
+  : args.scenario === 'rlite-multiagent-config-hints'
+    ? [rliteMultiAgentConfigHintsScenario()]
+  : args.scenario === 'rlite-multiagent-config-wait-timeout'
+    ? [rliteMultiAgentConfigWaitTimeoutScenario()]
+  : args.scenario === 'rlite-multiagent-config-wait-disabled'
+    ? [rliteMultiAgentConfigWaitDisabledScenario()]
   : args.scenario === 'multiagent'
     ? [
       classicMultiAgentScenario(),
@@ -9645,6 +9755,9 @@ const scenarios = args.scenario === 'tools'
       classicMultiAgentConfigSchemaScenario(),
       rliteMultiAgentConfigRoleScenario(),
       rliteMultiAgentConfigErrorsScenario(),
+      rliteMultiAgentConfigHintsScenario(),
+      rliteMultiAgentConfigWaitTimeoutScenario(),
+      rliteMultiAgentConfigWaitDisabledScenario(),
     ]
   : args.scenario === 'tty'
     ? [ttyScenario()]

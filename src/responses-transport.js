@@ -100,7 +100,8 @@ import {
   resolveSubscriptionProxyPlan,
   sessionLooksLikeSubagent,
 } from './subscription-proxy.js'
-import { serviceTierForSession } from './multi-agent-runtime.js'
+import { serviceTierForSession, spawnedAgentSettings } from './multi-agent-runtime.js'
+import { applyRoleTextConfig, loadMultiAgentConfig } from './multi-agent-config.js'
 import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING } from './codex-headers.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
@@ -1131,6 +1132,12 @@ function buildReasoningField(modelProfile, effort, context) {
 export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined, resolveImageLabel = undefined) {
   if (isAuxiliaryRequestPurpose(options.purpose)) return buildAuxiliaryResponsesRequest(options)
   const isReview = isReviewTurnMessages(options.messages)
+  const multiAgentConfig = loadMultiAgentConfig({
+    codexHome: config.codexHome,
+    profile: config.codexProfile,
+    env: config.env ?? process.env,
+    sessionFlagsToml: config.sessionFlagsToml,
+  })
   const reviewModel = isReview ? resolveReviewModel(config) : undefined
   const effectiveModel = reviewModel ?? options.model
   const reviewProfile = reviewModel === undefined ? undefined : resolveReviewModelProfile(reviewModel)
@@ -1245,6 +1252,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     if (permissions !== undefined) {
       const content = []
+      const roleDeveloperInstructions = spawnedAgentSettings(options.sessionId)?.developerInstructions
+        ?? (isSubagent ? multiAgentConfig.v2.subagentDeveloperInstructions : undefined)
+      if (typeof roleDeveloperInstructions === 'string' && roleDeveloperInstructions.length > 0) {
+        content.push({ type: 'input_text', text: roleDeveloperInstructions })
+      }
       const skills = typeof config.skillsInstructions === 'string'
         ? config.skillsInstructions
         : config.skillsInstructions === true
@@ -1344,17 +1356,25 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
     }
     if (baseRlite !== undefined && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2' && !isReview && !legacyRliteSurface) {
-      const role = wrapMultiAgentTag(forkSnapshot !== undefined ? baseRlite.roleRoot : (isSubagent ? baseRlite.roleSubagent : baseRlite.roleRoot), 'multi_agent_role')
+      const defaultRole = forkSnapshot !== undefined ? baseRlite.roleRoot : (isSubagent ? baseRlite.roleSubagent : baseRlite.roleRoot)
+      const configuredRole = isSubagent
+        ? multiAgentConfig.v2.subagentUsageHintText
+        : multiAgentConfig.v2.rootAgentUsageHintText
+      const roleBase = configuredRole ?? applyRoleTextConfig(defaultRole, multiAgentConfig)
+      const role = wrapMultiAgentTag(roleBase, 'multi_agent_role')
       const mode = wrapMultiAgentTag(
-        windowBaseEffort === 'ultra' ? baseRlite.modeProactive : baseRlite.modeExplicit,
+        multiAgentConfig.v2.multiAgentModeHintText
+          ?? (windowBaseEffort === 'ultra' ? baseRlite.modeProactive : baseRlite.modeExplicit),
         'multi_agent_mode',
       )
-      pendingRliteWorldState.push({
-        type: 'message',
-        id: stableId('msg', role),
-        role: 'developer',
-        content: [{ type: 'input_text', text: role }],
-      })
+      if (roleBase.length > 0) {
+        pendingRliteWorldState.push({
+          type: 'message',
+          id: stableId('msg', role),
+          role: 'developer',
+          content: [{ type: 'input_text', text: role }],
+        })
+      }
       pendingRliteWorldState.push({
         type: 'message',
         id: stableId('msg', mode),
@@ -1445,13 +1465,17 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       role: 'developer',
       content: [{ type: 'input_text', text: preface }],
     })
-    const childRole = wrapMultiAgentTag(rlite.roleSubagent, 'multi_agent_role')
-    input.push({
-      type: 'message',
-      id: stableId('msg', childRole),
-      role: 'developer',
-      content: [{ type: 'input_text', text: childRole }],
-    })
+    const childRoleBase = multiAgentConfig.v2.subagentUsageHintText
+      ?? applyRoleTextConfig(rlite.roleSubagent, multiAgentConfig)
+    const childRole = wrapMultiAgentTag(childRoleBase, 'multi_agent_role')
+    if (childRoleBase.length > 0) {
+      input.push({
+        type: 'message',
+        id: stableId('msg', childRole),
+        role: 'developer',
+        content: [{ type: 'input_text', text: childRole }],
+      })
+    }
     const parentToolNames = new Set()
     for (const item of parentInput) {
       if (item?.type !== 'additional_tools') continue
@@ -1474,7 +1498,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         content: [{ type: 'input_text', text: removedText }],
       })
     }
-    const mode = wrapMultiAgentTag(effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit, 'multi_agent_mode')
+    const mode = wrapMultiAgentTag(
+      multiAgentConfig.v2.multiAgentModeHintText ?? (effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit),
+      'multi_agent_mode',
+    )
     input.push({
       type: 'message',
       id: stableId('msg', mode),

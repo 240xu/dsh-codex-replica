@@ -480,11 +480,20 @@ execution:
   and `spawn_agent` validates unknown/unavailable roles. `service_tier`
   exposure/validation and child request `service_tier` propagation, plus the
   `environment_ids` disabled error and config-driven V1/V2 spawn schemas,
-  are implemented and parity-covered. Remaining role/environment gaps: role
-  `developer_instructions`, feature/skills restrictions, nickname candidates,
-  execution-environment filtering when `environment_ids` is enabled, and a
-  true queue-only cold `send_message`. DSH skills with non-local hosts are
-  treated as pathless/package entries.
+  are implemented and parity-covered. Role `developer_instructions` are
+  injected into the child developer context; `root_agent_usage_hint_text`/
+  `subagent_usage_hint_text`/`multi_agent_mode_hint_text` replace the wrapped
+  role/mode blocks; `subagent_developer_instructions` supplies the child
+  developer prompt fallback; wait timeout configuration updates the
+  `wait_agent` schema description and runtime clamping; `wait_agent_enabled =
+  false` removes the tool; `expose_spawn_agent_model_overrides = false`
+  removes `list_agent_models`, model overrides, and the fork/model wording;
+  `max_concurrent_threads_per_session` updates role slot counts. Remaining
+  role/environment gaps: role feature/skills restrictions, nickname
+  candidates, execution-environment filtering when `environment_ids` is
+  enabled, fork-history role instruction replacement, and a true queue-only
+  cold `send_message`. DSH skills with non-local hosts are treated as
+  pathless/package entries.
 
 ### Offline mock-gateway verification
 
@@ -1914,4 +1923,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 689 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 691 passing)

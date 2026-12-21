@@ -432,6 +432,9 @@ export function loadMultiAgentConfig(options = {}) {
     minWaitTimeoutMs: typeof v2Table.min_wait_timeout_ms === 'number' ? v2Table.min_wait_timeout_ms : undefined,
     maxWaitTimeoutMs: typeof v2Table.max_wait_timeout_ms === 'number' ? v2Table.max_wait_timeout_ms : undefined,
     defaultWaitTimeoutMs: typeof v2Table.default_wait_timeout_ms === 'number' ? v2Table.default_wait_timeout_ms : undefined,
+    maxConcurrentThreadsPerSession: typeof v2Table.max_concurrent_threads_per_session === 'number'
+      ? v2Table.max_concurrent_threads_per_session
+      : undefined,
     usageHintText: typeof v2Table.usage_hint_text === 'string' ? v2Table.usage_hint_text : undefined,
     rootAgentUsageHintText: typeof v2Table.root_agent_usage_hint_text === 'string' ? v2Table.root_agent_usage_hint_text : undefined,
     subagentUsageHintText: typeof v2Table.subagent_usage_hint_text === 'string' ? v2Table.subagent_usage_hint_text : undefined,
@@ -524,6 +527,57 @@ export function applyV2SpawnToolSpec(tool, config) {
   } else {
     delete properties.service_tier
   }
+  return next
+}
+
+const DEFAULT_WAIT_TIMEOUTS = Object.freeze({ defaultMs: 30000, minMs: 10000, maxMs: 3600000 })
+
+export function waitTimeoutValues(config) {
+  const v2 = config?.v2 ?? {}
+  return {
+    defaultMs: Number.isFinite(v2.defaultWaitTimeoutMs) ? Number(v2.defaultWaitTimeoutMs) : DEFAULT_WAIT_TIMEOUTS.defaultMs,
+    minMs: Number.isFinite(v2.minWaitTimeoutMs) ? Number(v2.minWaitTimeoutMs) : DEFAULT_WAIT_TIMEOUTS.minMs,
+    maxMs: Number.isFinite(v2.maxWaitTimeoutMs) ? Number(v2.maxWaitTimeoutMs) : DEFAULT_WAIT_TIMEOUTS.maxMs,
+  }
+}
+
+export function applyV2WaitToolSpec(tool, config) {
+  if (tool?.name !== 'wait_agent' || tool.parameters === null || typeof tool.parameters !== 'object') return tool
+  const { defaultMs, minMs, maxMs } = waitTimeoutValues(config)
+  if (defaultMs === DEFAULT_WAIT_TIMEOUTS.defaultMs
+    && minMs === DEFAULT_WAIT_TIMEOUTS.minMs
+    && maxMs === DEFAULT_WAIT_TIMEOUTS.maxMs) {
+    return tool
+  }
+  const next = structuredClone(tool)
+  const timeout = next.parameters.properties?.timeout_ms
+  if (timeout !== null && typeof timeout === 'object') {
+    timeout.description = `Timeout in milliseconds. Defaults to ${defaultMs}, min ${minMs}, max ${maxMs}.`
+  }
+  return next
+}
+
+const WAIT_AGENT_GUIDANCE = 'When calling `wait_agent`, prefer longer waits (minutes) to avoid busy polling.\n\n'
+const MODEL_OVERRIDE_GUIDANCE = /\n\nFull-history forks \(`fork_turns` omitted or `"all"`\) inherit the parent model and reasoning effort and do not accept overrides\.[\s\S]*?set `fork_turns` to `"none"`\./
+
+/**
+ * Apply runtime capability flags to the bundled default role instructions
+ * (configured root/subagent role hints are used verbatim by official Codex).
+ */
+export function applyRoleTextConfig(text, config) {
+  if (typeof text !== 'string' || text.length === 0) return text
+  const v2 = config?.v2
+  if (v2 === undefined) return text
+  let next = text
+  if (Number.isFinite(v2.maxConcurrentThreadsPerSession) && Number(v2.maxConcurrentThreadsPerSession) !== 4) {
+    const slots = Number(v2.maxConcurrentThreadsPerSession)
+    next = next.replace(
+      'There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.',
+      `There are ${slots} available concurrency slots, meaning that up to ${slots} agents can be active at once, including you.`,
+    )
+  }
+  if (v2.waitAgentEnabled === false) next = next.replace(WAIT_AGENT_GUIDANCE, '')
+  if (v2.exposeSpawnAgentModelOverrides === false) next = next.replace(MODEL_OVERRIDE_GUIDANCE, '')
   return next
 }
 

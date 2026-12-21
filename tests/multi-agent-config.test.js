@@ -6,11 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   applyV1SpawnProperties,
+  applyRoleTextConfig,
   applyV2SpawnToolSpec,
+  applyV2WaitToolSpec,
   formatAgentTypeDescription,
   loadMultiAgentConfig,
   parseTomlDocument,
   resolveAgentRole,
+  waitTimeoutValues,
 } from '../src/multi-agent-config.js'
 import {
   rememberSpawnedAgentSettings,
@@ -172,4 +175,46 @@ test('spawned agent runtime settings follow aliases and reset per test', () => {
   assert.equal(serviceTierForSession('child-session'), undefined)
   assert.equal(serviceTierForSession('reserved'), 'priority')
   resetSpawnedAgentSettingsForTest()
+})
+
+test('role instructions apply wait, concurrency, and model-override flags', async () => {
+  const text = await readFile(new URL('../assets/gpt-6.3-astra/role_root.md', import.meta.url), 'utf8')
+  const config = {
+    v2: {
+      waitAgentEnabled: false,
+      maxConcurrentThreadsPerSession: 5,
+      exposeSpawnAgentModelOverrides: false,
+    },
+  }
+  const updated = applyRoleTextConfig(text, config)
+  assert.equal(updated.includes('When calling `wait_agent`'), false)
+  assert.equal(updated.includes('There are 5 available concurrency slots, meaning that up to 5 agents can be active at once, including you.'), true)
+  assert.equal(updated.includes('Full-history forks'), false)
+  assert.equal(updated.endsWith('</multi_agent_role>'), true)
+  assert.equal(applyRoleTextConfig('Configured.', { v2: config.v2 }), 'Configured.')
+})
+
+test('wait tool schema description reflects configured default/min/max timeouts', () => {
+  const waitTool = {
+    type: 'function',
+    name: 'wait_agent',
+    description: 'Wait.',
+    strict: false,
+    parameters: {
+      type: 'object',
+      properties: {
+        timeout_ms: {
+          type: 'number',
+          description: 'Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000.',
+        },
+      },
+      additionalProperties: false,
+      required: [],
+    },
+  }
+  const config = { v2: { defaultWaitTimeoutMs: 30000, minWaitTimeoutMs: 2500, maxWaitTimeoutMs: 120000 } }
+  assert.deepEqual(waitTimeoutValues(config), { defaultMs: 30000, minMs: 2500, maxMs: 120000 })
+  const updated = applyV2WaitToolSpec(waitTool, config)
+  assert.equal(updated.parameters.properties.timeout_ms.description, 'Timeout in milliseconds. Defaults to 30000, min 2500, max 120000.')
+  assert.equal(applyV2WaitToolSpec(waitTool, { v2: {} }), waitTool)
 })

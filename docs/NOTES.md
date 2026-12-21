@@ -769,6 +769,25 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     role `developer_instructions`, feature/skills restrictions, nickname
     candidates, enabled `environment_ids` execution filtering, and other
     `[features.multi_agent_v2]` values beyond the documented flags.
+25. [x] **Round 11 multi-agent role instructions and V2 config flags** —
+    Role config `developer_instructions` now enter the child's combined
+    skills/permissions developer message ahead of the skills block, and
+    `subagent_developer_instructions` provide the fallback when a role has no
+    developer instructions. Configured `root_agent_usage_hint_text`,
+    `subagent_usage_hint_text`, and `multi_agent_mode_hint_text` replace the
+    wrapped role/mode developer blocks in requests and shadow context.
+    `[features.multi_agent_v2]` wait timeout values now drive the V2
+    `wait_agent` schema parameter description and runtime default/min/max
+    clamping; `wait_agent_enabled = false` removes `wait_agent`;
+    `expose_spawn_agent_model_overrides = false` removes `list_agent_models`
+    plus the model-override fork wording; `max_concurrent_threads_per_session`
+    updates the role text concurrency slot count. Added parity scenarios
+    `rlite-multiagent-config-hints`,
+    `rlite-multiagent-config-wait-timeout`, and
+    `rlite-multiagent-config-wait-disabled` (the last also covering slot count,
+    model-override removal, and wait-disabled role text); extended
+    `rlite-multiagent-config-role` with role developer instructions (unit suite
+    691 tests).
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

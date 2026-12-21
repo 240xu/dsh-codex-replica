@@ -2731,9 +2731,13 @@ export function registerTools(ctx, config = {}) {
           // RLite / MultiAgentV2 wait: only an optional timeout_ms; waits for
           // new input or for a child in the caller's tree to finish.
           const requestedTimeoutMs = args.timeout_ms === undefined ? undefined : Number(args.timeout_ms)
-          const minWaitTimeoutMs = Number.isFinite(config.minWaitTimeoutMs) ? Math.max(0, Number(config.minWaitTimeoutMs)) : 10_000
-          const maxWaitTimeoutMs = Number.isFinite(config.maxWaitTimeoutMs) ? Number(config.maxWaitTimeoutMs) : 3_600_000
-          const defaultWaitTimeoutMs = Number.isFinite(config.defaultWaitTimeoutMs) ? Number(config.defaultWaitTimeoutMs) : 30_000
+          const waitConfig = loadRuntimeMultiAgentConfig(config)
+          const configuredMin = waitConfig.v2.minWaitTimeoutMs ?? config.minWaitTimeoutMs
+          const configuredMax = waitConfig.v2.maxWaitTimeoutMs ?? config.maxWaitTimeoutMs
+          const configuredDefault = waitConfig.v2.defaultWaitTimeoutMs ?? config.defaultWaitTimeoutMs
+          const minWaitTimeoutMs = Number.isFinite(configuredMin) ? Math.max(0, Number(configuredMin)) : 10_000
+          const maxWaitTimeoutMs = Number.isFinite(configuredMax) ? Number(configuredMax) : 3_600_000
+          const defaultWaitTimeoutMs = Number.isFinite(configuredDefault) ? Number(configuredDefault) : 30_000
           if (requestedTimeoutMs !== undefined && requestedTimeoutMs > maxWaitTimeoutMs) {
             throw new Error(`timeout_ms must be at most ${maxWaitTimeoutMs}`)
           }

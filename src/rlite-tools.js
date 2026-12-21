@@ -19,7 +19,11 @@ import {
 } from './code-mode-meta.js'
 import { isMcpToolName } from './mcp-tools.js'
 import { canonicalizeToolSpec } from './tool-search-output.js'
-import { applyV2SpawnToolSpec, loadMultiAgentConfig } from './multi-agent-config.js'
+import {
+  applyV2SpawnToolSpec,
+  applyV2WaitToolSpec,
+  loadMultiAgentConfig,
+} from './multi-agent-config.js'
 
 export const CODEX_TRANSPORT_DEFAULTS = Object.freeze({
   freeformApplyPatch: true,
@@ -236,12 +240,26 @@ export function buildRliteAdditionalTools({
     sessionFlagsToml: config.sessionFlagsToml,
   })
   if (v2Surface) {
-    additionalTools = additionalTools.map((namespace) => namespace.name !== 'collaboration'
+    additionalTools = additionalTools
+      .map((namespace) => {
+        if (namespace.name === 'functions' && multiAgentConfig.v2.exposeSpawnAgentModelOverrides === false) {
+          const tools = (namespace.tools ?? []).filter((tool) => tool?.name !== 'list_agent_models')
+          return tools.length > 0 ? { ...namespace, tools } : undefined
+        }
+        return namespace
+      })
+      .filter((namespace) => namespace !== undefined)
+      .map((namespace) => namespace.name !== 'collaboration'
       ? namespace
       : {
         ...namespace,
-        tools: (namespace.tools ?? []).map((tool) => applyV2SpawnToolSpec(tool, multiAgentConfig)),
+        tools: (namespace.tools ?? [])
+          .filter((tool) => !(multiAgentConfig.v2.waitAgentEnabled === false && tool?.name === 'wait_agent'))
+          .map((tool) => applyV2WaitToolSpec(applyV2SpawnToolSpec(tool, multiAgentConfig), multiAgentConfig)),
       })
+    if (multiAgentConfig.v2.waitAgentEnabled === false) {
+      additionalTools = additionalTools.filter((namespace) => (namespace.tools ?? []).length > 0)
+    }
   }
   const newContextTool = (options.tools ?? []).find((tool) => tool?.name === 'new_context')
   if (newContextTool !== undefined) {
