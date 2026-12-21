@@ -474,9 +474,17 @@ execution:
   by the complete persona; configure MCP servers eagerly. MCP server
   instructions are not injected; server names containing `__` or hashed
   DSH-normalized names may fall back to flat function tools when ambiguous.
-  Codex `agent_type` roles, `service_tier`, `environment_ids`, and a true
-  queue-only cold `send_message` remain unimplemented. DSH skills with
-  non-local hosts are treated as pathless/package entries.
+  Codex `agent_type` roles are now parsed from `$CODEX_HOME/config.toml`
+  `[agents.<role>]` declarations plus role config files, including the
+  schema-visible `Available roles` description and locked model/effort notes,
+  and `spawn_agent` validates unknown/unavailable roles. `service_tier`
+  exposure/validation and child request `service_tier` propagation, plus the
+  `environment_ids` disabled error and config-driven V1/V2 spawn schemas,
+  are implemented and parity-covered. Remaining role/environment gaps: role
+  `developer_instructions`, feature/skills restrictions, nickname candidates,
+  execution-environment filtering when `environment_ids` is enabled, and a
+  true queue-only cold `send_message`. DSH skills with non-local hosts are
+  treated as pathless/package entries.
 
 ### Offline mock-gateway verification
 
@@ -1906,4 +1914,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 683 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 689 passing)

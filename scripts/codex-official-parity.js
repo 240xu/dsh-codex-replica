@@ -4103,6 +4103,177 @@ function rliteMultiAgentForkNoneScenario() {
   }
 }
 
+function rliteMultiAgentConfigSchemaScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    prompt: 'Reply with exactly CONFIG-OK.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_environment_ids = true
+expose_spawn_agent_model_overrides = true
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`,
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n',
+    },
+    fixture: {
+      maxRequests: 2,
+      responses: [{ output: okResponse('CONFIG-OK').output }],
+    },
+  }
+}
+
+function classicMultiAgentConfigSchemaScenario() {
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Search the deferred tools and report.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_environment_ids = true
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`,
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n',
+    },
+    fixture: {
+      maxRequests: 6,
+      responses: [
+        { output: [{
+          id: 'tsc_cfg_1', type: 'tool_search_call', status: 'completed', call_id: 'call_search_1',
+          execution: 'client', arguments: { query: 'spawn_agent' },
+        }] },
+        { output: okResponse('SEARCH-CONFIG-DONE').output },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentConfigRoleScenario() {
+  const childMeta = '"agent_name":"/root/worker"'
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a researcher child without inherited history, wait for it, and report.',
+    codexHomeFiles: {
+      'config.toml': `[features]
+fast_mode = true
+
+[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_environment_ids = true
+expose_spawn_agent_model_overrides = true
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`,
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\n',
+    },
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_1'], notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_cfg_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_cfg_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              agent_type: 'researcher',
+              message: 'Reply with exactly CHILD-OK. Do not call any tools.',
+              fork_turns: 'none',
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentConfigErrorsScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    prompt: 'Try invalid spawn arguments, then reply CONFIG-ERRORS-DONE.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_environment_ids = false
+
+[agents.researcher]
+description = "Research-focused role."
+`,
+    },
+    fixture: {
+      maxRequests: 10,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: ['call_spawn_env', 'call_spawn_unknown'], notContains: 'call_done' },
+          output: okResponse('CONFIG-ERRORS-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_spawn_env', notContains: 'call_spawn_unknown' },
+          output: [{
+            id: 'fc_spawn_unknown', type: 'function_call', status: 'completed', call_id: 'call_spawn_unknown',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'missing_role',
+              agent_type: 'missing-role',
+              message: 'Reply OK.',
+              fork_turns: 'none',
+            }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_env' },
+          output: [{
+            id: 'fc_spawn_env', type: 'function_call', status: 'completed', call_id: 'call_spawn_env',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              message: 'Reply OK.',
+              fork_turns: 'none',
+              environment_ids: [],
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
 function rliteMultiAgentForkNonePlaintextScenario() {
   const childMeta = '"agent_name":"/root/worker"'
   const rootMeta = '"agent_name":"/root"'
@@ -9448,6 +9619,14 @@ const scenarios = args.scenario === 'tools'
     ? [classicMultiAgentResumeScenario()]
   : args.scenario === 'rlite-multiagent-fork-none-plaintext'
     ? [rliteMultiAgentForkNonePlaintextScenario()]
+  : args.scenario === 'rlite-multiagent-config-schema'
+    ? [rliteMultiAgentConfigSchemaScenario()]
+  : args.scenario === 'classic-multiagent-config-schema'
+    ? [classicMultiAgentConfigSchemaScenario()]
+  : args.scenario === 'rlite-multiagent-config-role'
+    ? [rliteMultiAgentConfigRoleScenario()]
+  : args.scenario === 'rlite-multiagent-config-errors'
+    ? [rliteMultiAgentConfigErrorsScenario()]
   : args.scenario === 'multiagent'
     ? [
       classicMultiAgentScenario(),
@@ -9462,6 +9641,10 @@ const scenarios = args.scenario === 'tools'
       rliteMultiAgentInterruptScenario(),
       rliteMultiAgentInterruptFollowupScenario(),
       rliteMultiAgentChildrenScenario(),
+      rliteMultiAgentConfigSchemaScenario(),
+      classicMultiAgentConfigSchemaScenario(),
+      rliteMultiAgentConfigRoleScenario(),
+      rliteMultiAgentConfigErrorsScenario(),
     ]
   : args.scenario === 'tty'
     ? [ttyScenario()]

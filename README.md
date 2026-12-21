@@ -153,8 +153,10 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   Codex mode (configure MCP servers with eager `toolLoading`), DSH MCP server
   instructions and host prompt sections are suppressed by the complete Codex
   persona, Codex multi-agent `agent_type` roles/service tiers/environment ids
-  are not implemented, the full asynchronous user-question/message UI flow
-  remains partial, and a hostile-code V8 isolate (the Code Mode runtime is
+  are implemented for config-driven schema/validation and role model/effort/
+  service-tier overrides (role developer instructions/features/skills overrides
+  and execution-environment filtering remain partial), the full asynchronous
+  user-question/message UI flow remains partial, and a hostile-code V8 isolate (the Code Mode runtime is
   isolated from host objects/cancelable but not a separate OS sandbox) remains
   a limitation. Hook-bridge host-only residuals (DSH transcript paths and
   numeric turn IDs, scrubbed hook child environment, and the DSH trust-state

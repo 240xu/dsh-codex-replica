@@ -1,0 +1,175 @@
+import './helpers/isolated-env.js'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  applyV1SpawnProperties,
+  applyV2SpawnToolSpec,
+  formatAgentTypeDescription,
+  loadMultiAgentConfig,
+  parseTomlDocument,
+  resolveAgentRole,
+} from '../src/multi-agent-config.js'
+import {
+  rememberSpawnedAgentSettings,
+  resetSpawnedAgentSettingsForTest,
+  serviceTierForSession,
+  spawnedAgentSettings,
+} from '../src/multi-agent-runtime.js'
+
+test('parseTomlDocument reads sections, quoted role names, arrays, and inline tables', () => {
+  const parsed = parseTomlDocument(`
+[features]
+fast_mode = true
+
+[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+min_wait_timeout_ms = 2500
+usage_hint_text = "Delegate carefully."
+
+[agents."researcher.one"]
+description = "Research."
+config_file = "./researcher.toml"
+nickname_candidates = ["Herodotus", "Ibn Battuta"]
+
+[agents.inline]
+description = "Inline role."
+features = { fast_mode = true, notes = "x" }
+`)
+  assert.equal(parsed.features.fast_mode, true)
+  assert.equal(parsed.features.multi_agent_v2.hide_spawn_agent_metadata, false)
+  assert.equal(parsed.features.multi_agent_v2.min_wait_timeout_ms, 2500)
+  assert.equal(parsed.features.multi_agent_v2.usage_hint_text, 'Delegate carefully.')
+  assert.deepEqual(parsed.agents['researcher.one'].nickname_candidates, ['Herodotus', 'Ibn Battuta'])
+  assert.equal(parsed.agents.inline.features.fast_mode, true)
+})
+
+test('loadMultiAgentConfig resolves user roles, built-in roles, and spawn flags', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'multi-agent-config-'))
+  await mkdir(join(home, 'agents'), { recursive: true })
+  await writeFile(join(home, 'config.toml'), `[features]
+fast_mode = true
+
+[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_environment_ids = true
+expose_spawn_agent_model_overrides = true
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`)
+  await writeFile(join(home, 'researcher.toml'), 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "fast"\n')
+  const config = loadMultiAgentConfig({ codexHome: home, env: {} })
+  assert.equal(config.fastMode, true)
+  assert.equal(config.v2.hideSpawnAgentMetadata, false)
+  assert.equal(config.v2.exposeSpawnAgentServiceTier, true)
+  assert.equal(config.v2.exposeSpawnAgentEnvironmentIds, true)
+  assert.equal(config.rolesExposed, true)
+  assert.equal(resolveAgentRole(config, 'researcher').config.model, 'gpt-6.3-astra')
+  assert.equal(resolveAgentRole(config, 'default').builtin, true)
+  assert.equal(resolveAgentRole(config, 'explorer').builtin, true)
+  assert.equal(resolveAgentRole(config, 'missing'), undefined)
+  assert.match(formatAgentTypeDescription({ userRoles: config.userRoles }), /researcher: \{\nResearch-focused role\.\n- This role's model is set to `gpt-6\.3-astra` and its reasoning effort is set to `high`\. These settings cannot be changed\.\n\}\ndefault: \{\nDefault agent\.\n\}/)
+})
+
+test('missing role config file is unavailable and role locking note falls back to description only', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'multi-agent-missing-'))
+  await writeFile(join(home, 'config.toml'), `[agents.missing]
+description = "Missing file role."
+config_file = "./missing.toml"
+`)
+  const config = loadMultiAgentConfig({ codexHome: home, env: {} })
+  const role = resolveAgentRole(config, 'missing')
+  assert.equal(role.unavailable, true)
+  assert.match(formatAgentTypeDescription({ userRoles: config.userRoles }), /missing: \{\nMissing file role\.\n\}/)
+})
+
+test('V2 spawn schema exposes config-driven fields and preserves default asset shape', async () => {
+  const asset = JSON.parse(await readFile(new URL('../assets/gpt-6.3-astra/additional_tools.json', import.meta.url), 'utf8'))
+  let spawn
+  for (const namespace of asset) {
+    for (const tool of namespace.tools ?? []) {
+      if (tool.name === 'spawn_agent') spawn = tool
+    }
+  }
+  const home = await mkdtemp(join(tmpdir(), 'multi-agent-schema-'))
+  await writeFile(join(home, 'config.toml'), `[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_environment_ids = true
+expose_spawn_agent_model_overrides = true
+
+[agents.researcher]
+description = "Research-focused role."
+`)
+  await writeFile(join(home, 'researcher.toml'), 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n')
+  const config = loadMultiAgentConfig({ codexHome: home, env: {} })
+  const updated = applyV2SpawnToolSpec(spawn, config)
+  assert.deepEqual(Object.keys(updated.parameters.properties).sort(), [
+    'agent_type', 'environment_ids', 'fork_turns', 'message', 'model', 'reasoning_effort', 'service_tier', 'task_name',
+  ])
+  assert.equal(updated.parameters.properties.agent_type.description.startsWith('Agent type override for the new agent. Omit unless explicitly asked.'), true)
+  assert.equal(updated.parameters.properties.environment_ids.type, 'array')
+  assert.equal(updated.parameters.properties.service_tier.description, 'Service tier override for this agent. Use `default` or a tier supported by its model. Omit unless explicitly requested.')
+  assert.deepEqual(spawn.parameters.properties, JSON.parse(JSON.stringify(spawn.parameters.properties)))
+  assert.equal('agent_type' in spawn.parameters.properties, false)
+
+  const noOverrideHome = await mkdtemp(join(tmpdir(), 'multi-agent-nooverride-'))
+  await writeFile(join(noOverrideHome, 'config.toml'), `[features.multi_agent_v2]
+expose_spawn_agent_model_overrides = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_environment_ids = true
+`)
+  const noOverride = loadMultiAgentConfig({ codexHome: noOverrideHome, env: {} })
+  const stripped = applyV2SpawnToolSpec(spawn, noOverride)
+  assert.deepEqual(Object.keys(stripped.parameters.properties).sort(), ['environment_ids', 'fork_turns', 'message', 'task_name'])
+  assert.equal(stripped.description.includes('inherit your current model'), false)
+})
+
+test('V1 spawn properties add roles/service tier and honor explicit metadata hiding', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'multi-agent-v1-'))
+  await writeFile(join(home, 'config.toml'), `[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+
+[agents.researcher]
+description = "Research-focused role."
+`)
+  const config = loadMultiAgentConfig({ codexHome: home, env: {} })
+  const properties = {
+    message: { type: 'string' },
+    model: { type: 'string' },
+    reasoning_effort: { type: 'string' },
+  }
+  applyV1SpawnProperties(properties, config)
+  assert.equal(properties.agent_type.description.includes('Available roles:'), true)
+  assert.equal(properties.service_tier.description.startsWith('Service tier override'), true)
+  const hiddenHome = await mkdtemp(join(tmpdir(), 'multi-agent-v1-hidden-'))
+  await writeFile(join(hiddenHome, 'config.toml'), `[features.multi_agent_v2]
+hide_spawn_agent_metadata = true
+expose_spawn_agent_service_tier = true
+`)
+  applyV1SpawnProperties(properties, loadMultiAgentConfig({ codexHome: hiddenHome, env: {} }))
+  assert.equal('agent_type' in properties, false)
+  assert.equal('model' in properties, false)
+  assert.equal('reasoning_effort' in properties, false)
+  assert.equal('service_tier' in properties, false)
+})
+
+test('spawned agent runtime settings follow aliases and reset per test', () => {
+  resetSpawnedAgentSettingsForTest()
+  rememberSpawnedAgentSettings(['reserved', 'child-session'], {
+    serviceTier: 'priority',
+    roleName: 'researcher',
+  })
+  assert.equal(serviceTierForSession('child-session'), 'priority')
+  assert.equal(spawnedAgentSettings('reserved').roleName, 'researcher')
+  rememberSpawnedAgentSettings('child-session', {})
+  assert.equal(serviceTierForSession('child-session'), undefined)
+  assert.equal(serviceTierForSession('reserved'), 'priority')
+  resetSpawnedAgentSettingsForTest()
+})

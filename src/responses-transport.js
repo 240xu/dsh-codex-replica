@@ -100,6 +100,7 @@ import {
   resolveSubscriptionProxyPlan,
   sessionLooksLikeSubagent,
 } from './subscription-proxy.js'
+import { serviceTierForSession } from './multi-agent-runtime.js'
 import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING } from './codex-headers.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
@@ -2271,9 +2272,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
   }
 
+  const serviceTier = serviceTierForSession(options.sessionId)
   const requestFields = {
     model: effectiveModel,
     stream: true,
+    ...(serviceTier === undefined ? {} : { service_tier: serviceTier }),
     input,
     tool_choice: 'auto',
     parallel_tool_calls: rlite === undefined,

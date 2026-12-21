@@ -47,6 +47,14 @@ import {
   aliasSubagentProxyAssignment,
   beginSubagentProxyAssignment,
 } from './subagent-proxy.js'
+import {
+  applyV1SpawnProperties,
+  loadMultiAgentConfig,
+  resolveAgentRole,
+} from './multi-agent-config.js'
+import {
+  rememberSpawnedAgentSettings,
+} from './multi-agent-runtime.js'
 import { aliasChildFork, captureChildForkSnapshot, lookupResponseToolItem } from './fork-history.js'
 import { encodeV2Deliveries, isPlaintextToolCall } from './multiagent-v2-messages.js'
 import { profileFor } from './model-profiles.js'
@@ -145,6 +153,60 @@ const SPAWN_AGENT_DESCRIPTION = readFileSync(
   fileURLToPath(new URL('../assets/gpt-5.5/multi_agent/spawn_agent_description.txt', import.meta.url)),
   'utf8',
 )
+
+function loadRuntimeMultiAgentConfig(config = {}) {
+  return loadMultiAgentConfig({
+    codexHome: config.codexHome,
+    profile: config.codexProfile,
+    env: config.env ?? process.env,
+    sessionFlagsToml: config.sessionFlagsToml,
+  })
+}
+
+function spawnAgentToolParameters(config = {}) {
+  const multiAgentConfig = loadRuntimeMultiAgentConfig(config)
+  const properties = {
+    message: stringDescription('Initial plain-text task for the new agent. Use either message or items.'),
+    items: collabInputItemsSchema(),
+    fork_context: {
+      type: 'boolean',
+      description: 'True forks the current thread history into the new agent; false or omitted starts with only the initial prompt.',
+    },
+    model: stringDescription('Model override for the new agent. Omit unless an explicit override is needed.'),
+    reasoning_effort: stringDescription('Reasoning effort override for the new agent. Omit to inherit the parent effort.'),
+  }
+  applyV1SpawnProperties(properties, multiAgentConfig)
+  return objectSchema(properties)
+}
+
+function normalizeRoleServiceTier(raw, multiAgentConfig) {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  if (trimmed === 'fast' || trimmed === 'priority') return multiAgentConfig?.fastMode === true ? 'priority' : undefined
+  if (trimmed === 'flex') return 'flex'
+  if (trimmed === 'default') return undefined
+  if (trimmed === 'ultrafast') return multiAgentConfig?.v2?.raw?.features?.ultrafast_mode === true ? trimmed : undefined
+  return trimmed
+}
+
+function requestedServiceTier(args, multiAgentConfig, model) {
+  if (typeof args.service_tier !== 'string') return undefined
+  if (multiAgentConfig?.v2?.exposeSpawnAgentServiceTier !== true) return undefined
+  const raw = args.service_tier.trim()
+  if (raw.length === 0 || raw === 'default') return { tier: undefined, explicitDefault: true }
+  const canonical = raw === 'fast' ? 'priority' : raw
+  const profile = profileFor(model)
+  const supported = Array.isArray(profile?.serviceTiers)
+    && profile.serviceTiers.some((entry) => entry?.id === canonical)
+  const featureEnabled = canonical === 'priority'
+    ? multiAgentConfig?.fastMode === true
+    : true
+  if (!supported || !featureEnabled) {
+    throw new Error(`Service tier \`${args.service_tier}\` is unavailable for model \`${model}\`. Omit service_tier to inherit the usual tier.`)
+  }
+  return { tier: canonical, explicitDefault: false }
+}
 
 const EXEC_YIELD_DESCRIPTION =
   'Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms.'
@@ -2316,16 +2378,7 @@ export function registerTools(ctx, config = {}) {
     registerTool({
       name: 'spawn_agent',
       description: SPAWN_AGENT_DESCRIPTION,
-      parameters: objectSchema({
-        message: stringDescription('Initial plain-text task for the new agent. Use either message or items.'),
-        items: collabInputItemsSchema(),
-        fork_context: {
-          type: 'boolean',
-          description: 'True forks the current thread history into the new agent; false or omitted starts with only the initial prompt.',
-        },
-        model: stringDescription('Model override for the new agent. Omit unless an explicit override is needed.'),
-        reasoning_effort: stringDescription('Reasoning effort override for the new agent. Omit to inherit the parent effort.'),
-      }),
+      parameters: spawnAgentToolParameters(config),
       isConcurrencySafe: () => true,
       output: textOutput(),
       async execute(args, exec) {
@@ -2337,6 +2390,10 @@ export function registerTools(ctx, config = {}) {
         const rliteSpawn = parentProfile?.multiAgentVersion === 'v2'
           || args.fork_turns !== undefined
           || args.task_name !== undefined
+        const multiAgentConfig = loadRuntimeMultiAgentConfig(config)
+        if (args.environment_ids !== undefined && !multiAgentConfig.v2.exposeSpawnAgentEnvironmentIds) {
+          throw new Error('environment_ids is disabled')
+        }
         let content
         let labelText
         let provider
@@ -2388,6 +2445,36 @@ export function registerTools(ctx, config = {}) {
           labelText = text.trim().length > 0 ? text : 'image task'
           provider = args.fork_context === true ? 'fork' : 'spawn'
         }
+        const roleName = typeof args.agent_type === 'string' ? args.agent_type.trim() : ''
+        if (!rliteSpawn && provider === 'fork' && roleName.length > 0) {
+          throw new Error('Full-history forked agents inherit the parent agent type; omit agent_type, or spawn without a full-history fork.')
+        }
+        const role = resolveAgentRole(multiAgentConfig, roleName.length > 0 ? roleName : undefined)
+        if (role === undefined) throw new Error(`unknown agent_type '${roleName}'`)
+        if (role.unavailable === true) throw new Error('agent type is currently not available')
+        const roleModel = typeof role.config?.model === 'string' && role.config.model.length > 0
+          ? role.config.model
+          : undefined
+        const roleEffort = typeof role.config?.model_reasoning_effort === 'string'
+          && role.config.model_reasoning_effort.length > 0
+          ? role.config.model_reasoning_effort
+          : undefined
+        const requestedModel = typeof args.model === 'string' && args.model.length > 0 ? args.model : undefined
+        const requestedEffort = typeof args.reasoning_effort === 'string' && args.reasoning_effort.length > 0
+          ? args.reasoning_effort
+          : undefined
+        const effectiveModel = roleModel ?? requestedModel ?? parentModelFromAgent(exec.agent)
+        const effectiveEffort = roleEffort ?? requestedEffort
+        const requestedTier = requestedServiceTier(args, multiAgentConfig, effectiveModel)
+        const roleTier = normalizeRoleServiceTier(role.config?.service_tier, multiAgentConfig)
+        const effectiveServiceTier = requestedTier?.explicitDefault === true
+          ? undefined
+          : (requestedTier?.tier ?? roleTier)
+        const spawnedSettings = {
+          serviceTier: effectiveServiceTier,
+          roleName: role.name,
+          developerInstructions: role.config?.developer_instructions,
+        }
         const rootInfo = await resolveRootInfo(exec.agent, manager)
         const callerId = agentIdOf(exec.agent)
         const callerSessionId = exec.agent?.session?.id
@@ -2423,6 +2510,7 @@ export function registerTools(ctx, config = {}) {
         }
         const reservedChildId = randomUUID()
         beginSubagentProxyAssignment(reservedChildId, { rootId: rootInfo.rootId })
+        rememberSpawnedAgentSettings(reservedChildId, spawnedSettings)
         if (rliteSpawn) {
           const prePathInfo = {
             taskName,
@@ -2457,9 +2545,11 @@ export function registerTools(ctx, config = {}) {
           requirementsLayers: config.requirementsLayers,
         })
         const agentOptions = {}
-        if (typeof args.model === 'string' && args.model.length > 0) agentOptions.model = args.model
-        if (typeof args.reasoning_effort === 'string' && args.reasoning_effort.length > 0) {
-          agentOptions.reasoningEffort = args.reasoning_effort
+        if (effectiveModel !== undefined && (roleModel !== undefined || requestedModel !== undefined)) {
+          agentOptions.model = effectiveModel
+        }
+        if (effectiveEffort !== undefined) {
+          agentOptions.reasoningEffort = effectiveEffort
         }
         const activation = await manager.startActivation({
           provider,
@@ -2498,6 +2588,14 @@ export function registerTools(ctx, config = {}) {
           activation.handle?.agent?.id,
           activation.handle?.agent?.session?.id,
         ], reservedChildId)
+        rememberSpawnedAgentSettings([
+          reservedChildId,
+          activation.childId,
+          activation.sessionId,
+          activation.childSessionId,
+          activation.handle?.agent?.id,
+          activation.handle?.agent?.session?.id,
+        ], spawnedSettings)
         const childPathInfo = {
           taskName: rliteSpawn ? taskName : undefined,
           taskPath: rliteSpawn ? canonicalTaskPath : undefined,
@@ -2523,7 +2621,9 @@ export function registerTools(ctx, config = {}) {
           // Codex 0.179's MultiAgentV2 spawn result hides the nickname unless
           // the model catalog exposes it; the default gpt-6.3-astra surface
           // returns only the canonical task name.
-          return JSON.stringify({ task_name: canonicalTaskPath })
+          return JSON.stringify(multiAgentConfig.v2.hideSpawnAgentMetadata
+            ? { task_name: canonicalTaskPath }
+            : { task_name: canonicalTaskPath, nickname: activation.name ?? null })
         }
         return JSON.stringify({ agent_id: String(activation.childId), nickname: activation.name ?? null })
       },

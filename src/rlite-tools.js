@@ -19,6 +19,7 @@ import {
 } from './code-mode-meta.js'
 import { isMcpToolName } from './mcp-tools.js'
 import { canonicalizeToolSpec } from './tool-search-output.js'
+import { applyV2SpawnToolSpec, loadMultiAgentConfig } from './multi-agent-config.js'
 
 export const CODEX_TRANSPORT_DEFAULTS = Object.freeze({
   freeformApplyPatch: true,
@@ -228,6 +229,20 @@ export function buildRliteAdditionalTools({
     forkSnapshot !== undefined,
     legacyRliteSurface,
   )
+  const multiAgentConfig = options.multiAgentConfig ?? loadMultiAgentConfig({
+    codexHome: config.codexHome,
+    profile: config.codexProfile,
+    env: config.env ?? process.env,
+    sessionFlagsToml: config.sessionFlagsToml,
+  })
+  if (v2Surface) {
+    additionalTools = additionalTools.map((namespace) => namespace.name !== 'collaboration'
+      ? namespace
+      : {
+        ...namespace,
+        tools: (namespace.tools ?? []).map((tool) => applyV2SpawnToolSpec(tool, multiAgentConfig)),
+      })
+  }
   const newContextTool = (options.tools ?? []).find((tool) => tool?.name === 'new_context')
   if (newContextTool !== undefined) {
     const spec = canonicalizeToolSpec({

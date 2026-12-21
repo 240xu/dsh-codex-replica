@@ -746,6 +746,29 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     override or `auto`; API-key bindings keep host timezone. Added unit tests
     for candidate precedence, subagent rotation/aliases, cached lookup/stale
     fallback, and per-subagent proxy timezone selection (unit suite 683 tests).
+24. [x] **Round 10 multi-agent config surface (spawn schema, roles, service
+    tier)** — Codex Replica now reads the config.toml subset that shapes
+    multi-agent spawn: `[features.multi_agent_v2]` (`hide_spawn_agent_metadata`,
+    `expose_spawn_agent_model_overrides`, `expose_spawn_agent_service_tier`,
+    `expose_spawn_agent_environment_ids`) and `[agents.<role>]`
+    (`description`, `config_file`, `nickname_candidates`), plus role config
+    files (`model`, `model_reasoning_effort`, `service_tier`,
+    `developer_instructions` parsed). The RLite V2 `spawn_agent` function tool
+    and classic V1 spawn tool schema now dynamically mirror official
+    `create_spawn_agent_tool_v2`/`v1` (agent_type description with user +
+    built-in `default`/`explorer`/`worker` roles and locked model/effort notes,
+    environment_ids, service_tier, model-override removal, V1 metadata hiding).
+    `spawn_agent` validates `environment_ids is disabled`, `unknown
+    agent_type`, unavailable role config files, V1 full-history fork role
+    overrides, and exposed service-tier availability; role model/effort and
+    service tier overrides propagate to the child (including the child request
+    `service_tier` field in official key order and hidden/visible nickname
+    results). Added 4 parity scenarios (`classic-multiagent-config-schema`,
+    `rlite-multiagent-config-schema`, `rlite-multiagent-config-role`,
+    `rlite-multiagent-config-errors`) and unit tests (suite 689). Residuals:
+    role `developer_instructions`, feature/skills restrictions, nickname
+    candidates, enabled `environment_ids` execution filtering, and other
+    `[features.multi_agent_v2]` values beyond the documented flags.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
