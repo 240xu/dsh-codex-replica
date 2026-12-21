@@ -1372,22 +1372,41 @@ provider.
    path and inode, coordinate concurrent runs, and are removed after the last
    concurrent child exits; stale locks, dead-owner markers, synthetic mount
    points, and temporary empty-file sources are reclaimed at the next launch.
+   Legacy plain-text markers carry no path/inode; startup retains them as
+   hash-keyed tombstones, and a later carveout plan for the matching path
+   cleans the leftover empty synthetic directory only when no live marker
+   exists. Live/concurrent markers (including unrecognized marker contents)
+   and non-empty or repurposed targets are preserved; unmatched legacy
+   tombstones remain until that path is reused.
    Symlinked metadata paths and gitfile gitdir symlink chains fail closed
    before spawn with official root-sorted/name-order error paths and tool-result
    shape. Workspace or additional root `/` fails closed with official's
    `bwrap: Can't mkdir /.git: Permission denied` tool output when a root
-   metadata path is missing (and fails closed as unsupported if all four root
-   metadata paths pre-exist), rather than leaving `/` writable. When DSH
-   returns a Landlock runner or an unrecognised bwrap layout, the Linux
-   fallback builds a DSH-equivalent bwrap workspace profile from the original
-   argv and policy, applies the same carveouts, and probes the final mount
-   profile with bwrap before use; a probe failure fails closed. The fallback
-   is Linux-only and replaces unrecognised bwrap layouts with the pinned
-   DSH-equivalent profile (future extra bwrap hardening flags are not
-   preserved); non-Linux runners (Seatbelt, Windows ACL) and arbitrary
-   non-Landlock/non-bwrap runners still pass through unchanged and retain the
-   old metadata-write residual. The `exec-carveout` differential scenario
-   covers absent/existing metadata, empty files, a workdir subdirectory,
+   metadata path is missing; when all four root metadata paths already exist,
+   existing directories/files are carved out with `--ro-bind`, empty root
+   metadata directories get the `--perms 555 --tmpfs ...` mask, and `/tmp` is
+   protected as a host-backed writable root (root `/` parity covers the
+   missing-path official error; a fake-root unit test covers existing entries).
+   On Linux, the bwrap adapter parses the full bwrap 0.11.1 option grammar and
+   preserves extra known bwrap options and same-path writable root binds, so
+   custom hardening such as `--unshare-ipc`, `--ro-bind`, `--setenv`, or an
+   extra `--bind` root keeps working and extra roots receive carveouts.
+   Unknown bwrap options, remapped/device writable binds, non-`/tmp` tmpfs,
+   non-`/dev` dev mounts, unmodeled writable file/overlay/args options, and
+   layouts missing `--ro-bind / /`, writable roots, or `--tmpfs /tmp` fail
+   closed with an explicit error instead of dropping parameters. When DSH
+   returns a Landlock runner, the fallback parses `--ro`/`--rw` grants
+   strictly: read-only grants are covered by the read-only root bind, extra
+   read-write directory/file grants are preserved via binds and directory
+   roots receive carveouts, and missing `/tmp`/policy-root grants, relative or
+   symlink grants, or unknown Landlock options fail closed; the rebuilt
+   profile is probed with bwrap before use. Non-Linux runners (Seatbelt,
+   Windows ACL) and arbitrary non-Landlock/non-bwrap runners still pass
+   through unchanged and retain the metadata-write residual; custom runner
+   prefixes before a recognized DSH bwrap profile are preserved, while a
+   bwrap-like argv with no recognizable profile fails closed.
+   The `exec-carveout` differential scenario covers absent/existing metadata,
+   existing empty files and existing empty directories, a workdir subdirectory,
    nested and sibling additional writable roots, and `/tmp` metadata;
    `exec-carveout-readonly` covers read-only mode; `exec-carveout-root` covers
    the `/` additional-root boundary; and `exec-carveout-symlink` covers
@@ -1667,7 +1686,9 @@ provider.
 - `src/code-mode-watchdog.js` — parent-death watchdog for Code Mode children
 - `src/os-error.js` — shared Linux errno formatter for model-visible tool errors
 - `src/exec-sessions.js` — exec_command / write_stdin session manager
-- `src/exec-carveout.js` — bwrap workspace-write protected-metadata carveouts
+- `src/exec-carveout.js` — bwrap workspace-write protected-metadata carveouts,
+  bwrap option preservation/fail-closed validation, Landlock fallback grant
+  reconciliation, and synthetic-marker lifecycle/legacy migration
 - `src/apply-patch.js` — Codex-style patch application
 - `src/goal-state.js` — goal token/budget state
 - `src/policy.js` — DSH sandbox/approval policy resolution and path enforcement
@@ -1695,4 +1716,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 618 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 628 passing)

@@ -39,6 +39,88 @@ const BWRAP_PROFILE_PREFIX = [
   '--die-with-parent',
 ]
 
+const BWRAP_OPTION_ARITY = new Map([
+  ['--help', 0],
+  ['--version', 0],
+  ['--args', 1],
+  ['--argv0', 1],
+  ['--level-prefix', 0],
+  ['--unshare-all', 0],
+  ['--share-net', 0],
+  ['--unshare-user', 0],
+  ['--unshare-user-try', 0],
+  ['--unshare-ipc', 0],
+  ['--unshare-pid', 0],
+  ['--unshare-net', 0],
+  ['--unshare-uts', 0],
+  ['--unshare-cgroup', 0],
+  ['--unshare-cgroup-try', 0],
+  ['--userns', 1],
+  ['--userns2', 1],
+  ['--disable-userns', 0],
+  ['--assert-userns-disabled', 0],
+  ['--pidns', 1],
+  ['--uid', 1],
+  ['--gid', 1],
+  ['--hostname', 1],
+  ['--chdir', 1],
+  ['--clearenv', 0],
+  ['--setenv', 2],
+  ['--unsetenv', 1],
+  ['--lock-file', 1],
+  ['--sync-fd', 1],
+  ['--bind', 2],
+  ['--bind-try', 2],
+  ['--dev-bind', 2],
+  ['--dev-bind-try', 2],
+  ['--ro-bind', 2],
+  ['--ro-bind-try', 2],
+  ['--bind-fd', 2],
+  ['--ro-bind-fd', 2],
+  ['--remount-ro', 1],
+  ['--overlay-src', 1],
+  ['--overlay', 3],
+  ['--tmp-overlay', 1],
+  ['--ro-overlay', 1],
+  ['--exec-label', 1],
+  ['--file-label', 1],
+  ['--proc', 1],
+  ['--dev', 1],
+  ['--tmpfs', 1],
+  ['--mqueue', 1],
+  ['--dir', 1],
+  ['--file', 2],
+  ['--bind-data', 2],
+  ['--ro-bind-data', 2],
+  ['--symlink', 2],
+  ['--seccomp', 1],
+  ['--add-seccomp-fd', 1],
+  ['--block-fd', 1],
+  ['--userns-block-fd', 1],
+  ['--info-fd', 1],
+  ['--json-status-fd', 1],
+  ['--new-session', 0],
+  ['--die-with-parent', 0],
+  ['--as-pid-1', 0],
+  ['--cap-add', 1],
+  ['--cap-drop', 1],
+  ['--perms', 1],
+  ['--size', 1],
+  ['--chmod', 2],
+])
+
+const BWRAP_UNSUPPORTED_WRITABLE_OPTIONS = new Set([
+  '--args',
+  '--bind-fd',
+  '--bind-data',
+  '--dev-bind',
+  '--dev-bind-try',
+  '--file',
+  '--mqueue',
+  '--overlay',
+  '--tmp-overlay',
+])
+
 const BWRAP_EXECUTABLE = 'bwrap'
 const BWRAP_PROBE_TIMEOUT_MS = 5_000
 const LOCK_TIMEOUT_MS = 2_000
@@ -167,7 +249,11 @@ function parseMarkerRecord(contents) {
 }
 
 function markerIsSynthetic(contents) {
-  return contents === SYNTHETIC_MARKER || parseMarkerRecord(contents) !== undefined
+  return isLegacySyntheticMarker(contents) || parseMarkerRecord(contents) !== undefined
+}
+
+function isLegacySyntheticMarker(contents) {
+  return contents.trim() === SYNTHETIC_MARKER
 }
 
 function writeMarkerFile(markerFile, record) {
@@ -222,6 +308,7 @@ function pruneStaleMarkerFile(markerFile) {
     if (error?.code === 'ENOENT') return
     throw error
   }
+  if (isLegacySyntheticMarker(contents)) return
   const record = parseMarkerRecord(contents)
   try {
     unlinkSync(markerFile)
@@ -233,31 +320,72 @@ function pruneStaleMarkerFile(markerFile) {
   }
 }
 
+function pruneDeadLegacyMarkers(markerDir) {
+  let entries
+  try {
+    entries = readdirSync(markerDir)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return
+    throw error
+  }
+  for (const entry of entries) {
+    const markerPath = join(markerDir, entry)
+    const pid = Number(entry.split('-')[0])
+    if (pidIsAlive(pid)) continue
+    let contents
+    try {
+      contents = readFileSync(markerPath, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue
+      throw error
+    }
+    if (!isLegacySyntheticMarker(contents)) continue
+    try {
+      unlinkSync(markerPath)
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+  }
+  try {
+    if (readdirSync(markerDir).length === 0) rmdirSync(markerDir)
+  } catch {
+    // best effort
+  }
+}
+
 function scanMarkers(markerDir) {
   let entries
   try {
     entries = readdirSync(markerDir)
   } catch (error) {
-    if (error?.code === 'ENOENT') return { hasActive: false, hasActiveSynthetic: false }
+    if (error?.code === 'ENOENT') {
+      return { hasActive: false, hasActiveSynthetic: false, hasLegacySynthetic: false }
+    }
     throw error
   }
   let hasActive = false
   let hasActiveSynthetic = false
+  let hasLegacySynthetic = false
   for (const entry of entries) {
     const markerPath = join(markerDir, entry)
     const pid = Number(entry.split('-')[0])
+    let contents
+    try {
+      contents = readFileSync(markerPath, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue
+      throw error
+    }
+    const legacy = isLegacySyntheticMarker(contents)
+    if (legacy) hasLegacySynthetic = true
     if (!pidIsAlive(pid)) {
-      pruneStaleMarkerFile(markerPath)
+      if (!legacy) pruneStaleMarkerFile(markerPath)
       continue
     }
     hasActive = true
-    try {
-      if (markerIsSynthetic(readFileSync(markerPath, 'utf8'))) hasActiveSynthetic = true
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error
-    }
+    if (markerIsSynthetic(contents)) hasActiveSynthetic = true
   }
-  return { hasActive, hasActiveSynthetic }
+  return { hasActive, hasActiveSynthetic, hasLegacySynthetic }
 }
 
 function cleanupStaleRegistry(registryRoot) {
@@ -296,7 +424,18 @@ function cleanupStaleRegistry(registryRoot) {
     }
     for (const marker of markers) {
       const pid = Number(marker.split('-')[0])
-      if (!pidIsAlive(pid)) pruneStaleMarkerFile(join(fullPath, marker))
+      if (pidIsAlive(pid)) continue
+      const markerPath = join(fullPath, marker)
+      let contents
+      try {
+        contents = readFileSync(markerPath, 'utf8')
+      } catch {
+        continue
+      }
+      // Legacy markers carry no path/inode; retain them as tombstones until
+      // a later carveout plan reuses the matching markerDir hash.
+      if (isLegacySyntheticMarker(contents)) continue
+      pruneStaleMarkerFile(markerPath)
     }
     try {
       if (readdirSync(fullPath).length === 0) rmdirSync(fullPath)
@@ -375,25 +514,104 @@ function findBwrapProfileStart(argv) {
   return -1
 }
 
-function parseDshBwrapProfile(argv) {
-  const profileStart = findBwrapProfileStart(argv)
-  if (profileStart === -1) return undefined
-  let index = profileStart + BWRAP_PROFILE_PREFIX.length
-  if (argv[index] !== '--tmpfs' || argv[index + 1] !== '/tmp') return undefined
-  index += 2
-  const roots = []
-  while (index < argv.length && argv[index] !== '--') {
-    if (argv[index] !== '--bind') return undefined
-    const source = argv[index + 1]
-    const destination = argv[index + 2]
-    if (typeof source !== 'string' || typeof destination !== 'string' || source !== destination || !isAbsolute(source)) {
-      return undefined
-    }
-    roots.push(source)
-    index += 3
+function parseBwrapProfile(argv) {
+  if (!Array.isArray(argv) || argv.length < 2) return undefined
+  let start
+  if (basename(argv[0] ?? '').includes('bwrap')) {
+    start = 1
+  } else {
+    const profileStart = findBwrapProfileStart(argv)
+    if (profileStart === -1) return undefined
+    start = profileStart
   }
-  if (index >= argv.length || argv[index] !== '--' || roots.length === 0) return undefined
-  return { splitIndex: index, roots: [...new Set(roots)] }
+  const roots = []
+  let sawReadOnlyRoot = false
+  let sawTmpfs = false
+  let splitIndex = -1
+  let index = start
+  while (index < argv.length) {
+    const token = argv[index]
+    if (token === '--') {
+      if (index === start) {
+        throw carveoutError('sandbox carveout: unsupported bwrap layout: empty option list')
+      }
+      if (index + 1 >= argv.length) {
+        throw carveoutError('sandbox carveout: unsupported bwrap layout: missing command after --')
+      }
+      splitIndex = index
+      break
+    }
+    if (typeof token !== 'string' || !token.startsWith('--')) {
+      throw carveoutError(`sandbox carveout: unsupported bwrap layout token ${String(token)}`)
+    }
+    const arity = BWRAP_OPTION_ARITY.get(token)
+    if (arity === undefined) {
+      throw carveoutError(`sandbox carveout: unsupported bwrap option ${token}; refusing to modify unknown profile`)
+    }
+    if (index + arity >= argv.length) {
+      throw carveoutError(`sandbox carveout: malformed bwrap option ${token}`)
+    }
+    const optionArgs = argv.slice(index + 1, index + 1 + arity)
+    if (optionArgs.length !== arity || optionArgs.some((part) => typeof part !== 'string')) {
+      throw carveoutError(`sandbox carveout: malformed bwrap option ${token}`)
+    }
+    if (
+      (token === '--ro-bind' || token === '--ro-bind-try')
+      && optionArgs[0] === '/'
+      && optionArgs[1] === '/'
+    ) {
+      sawReadOnlyRoot = true
+    }
+    if (token === '--bind' || token === '--bind-try') {
+      const [source, destination] = optionArgs
+      if (!isAbsolute(source) || !isAbsolute(destination)) {
+        throw carveoutError(`sandbox carveout: unsupported bwrap bind ${source} -> ${destination}`)
+      }
+      if (source !== destination) {
+        throw carveoutError(`sandbox carveout: unsupported remapped writable bind ${source} -> ${destination}`)
+      }
+      let info
+      try {
+        info = lstatSync(source)
+      } catch (error) {
+        throw carveoutError(`sandbox carveout: cannot inspect writable bwrap bind ${source}: ${error?.message ?? error}`)
+      }
+      if (info.isSymbolicLink()) {
+        throw carveoutError(`sandbox carveout: unsupported symlink writable bwrap bind ${source}`)
+      }
+      if (info.isDirectory()) {
+        if (!roots.includes(source)) roots.push(source)
+      } else if (!info.isFile()) {
+        throw carveoutError(`sandbox carveout: unsupported writable bwrap bind type ${source}`)
+      }
+    } else if (BWRAP_UNSUPPORTED_WRITABLE_OPTIONS.has(token)) {
+      const detail = optionArgs.length === 1 ? ` ${optionArgs[0]}` : ''
+      throw carveoutError(`sandbox carveout: unsupported writable bwrap option ${token}${detail}`)
+    } else if (token === '--tmpfs') {
+      if (optionArgs[0] !== '/tmp') {
+        throw carveoutError(`sandbox carveout: unsupported writable bwrap option --tmpfs ${optionArgs[0]}`)
+      }
+      sawTmpfs = true
+    } else if (token === '--dev') {
+      if (optionArgs[0] !== '/dev') {
+        throw carveoutError(`sandbox carveout: unsupported writable bwrap option --dev ${optionArgs[0]}`)
+      }
+    }
+    index += 1 + arity
+  }
+  if (splitIndex === -1) {
+    throw carveoutError('sandbox carveout: unsupported bwrap layout: missing -- separator')
+  }
+  if (!sawReadOnlyRoot) {
+    throw carveoutError('sandbox carveout: unsupported bwrap layout: missing --ro-bind / /')
+  }
+  if (roots.length === 0) {
+    throw carveoutError('sandbox carveout: unsupported bwrap layout: no writable workspace root bind')
+  }
+  if (!sawTmpfs && !roots.includes('/') && !roots.includes('/tmp')) {
+    throw carveoutError('sandbox carveout: unsupported bwrap layout: missing --tmpfs /tmp')
+  }
+  return { splitIndex, roots }
 }
 
 function isBwrapLikeArgv(argv, prepared) {
@@ -416,20 +634,18 @@ function isLandlockArgv(argv, prepared) {
   }
   const separator = argv.indexOf('--')
   if (separator <= 1) return false
-  let hasReadOnlyRoot = false
+  let hasReadOnly = false
   let hasReadWrite = false
   for (let index = 1; index < separator; index += 1) {
-    if (argv[index] === '--ro' && argv[index + 1] === '/') {
-      hasReadOnlyRoot = true
-      index += 1
-    } else if (argv[index] === '--rw' && typeof argv[index + 1] === 'string') {
-      hasReadWrite = true
-      index += 1
-    } else {
-      return false
-    }
+    const token = argv[index]
+    if (token !== '--ro' && token !== '--rw') return false
+    const path = argv[index + 1]
+    if (typeof path !== 'string' || path === '--') return false
+    if (token === '--ro') hasReadOnly = true
+    else hasReadWrite = true
+    index += 1
   }
-  return hasReadOnlyRoot && hasReadWrite
+  return hasReadOnly && hasReadWrite
 }
 
 function rootSlashFailure(roots) {
@@ -448,7 +664,12 @@ function rootSlashFailure(roots) {
       return carveoutError(`cannot enforce sandbox read-only path ${path}: ${error?.message ?? error}`)
     }
   }
-  return carveoutError('cannot enforce sandbox read-only metadata for writable root "/": root-level carveout is unsupported')
+  return undefined
+}
+
+function expandPlanningRoots(roots) {
+  if (roots.includes('/') && !roots.includes('/tmp')) return [...roots, '/tmp']
+  return roots
 }
 
 function addCandidate(candidates, path, symlinkLink) {
@@ -540,6 +761,7 @@ function cleanupRegistrations(registrations, temporaryFiles) {
           }
           const { hasActive } = scanMarkers(registration.markerDir)
           if (!hasActive) {
+            pruneDeadLegacyMarkers(registration.markerDir)
             try {
               rmdirSync(registration.markerDir)
             } catch {
@@ -603,12 +825,97 @@ function resolveFallbackRoots(policy) {
   return roots
 }
 
-function buildBwrapWorkspaceArgv(originalArgv, roots) {
+function parseLandlockGrants(argv) {
+  if (!Array.isArray(argv) || argv.length < 2) {
+    throw carveoutError('sandbox fallback: malformed Landlock argv')
+  }
+  const readWrite = []
+  let index = 1
+  let foundSeparator = false
+  while (index < argv.length) {
+    const token = argv[index]
+    if (token === '--') {
+      if (index + 1 >= argv.length) {
+        throw carveoutError('sandbox fallback: malformed Landlock argv: missing command after --')
+      }
+      foundSeparator = true
+      break
+    }
+    if (token !== '--ro' && token !== '--rw') {
+      throw carveoutError(`sandbox fallback: unsupported Landlock option ${String(token)}`)
+    }
+    const path = argv[index + 1]
+    if (typeof path !== 'string' || !isAbsolute(path)) {
+      throw carveoutError(`sandbox fallback: invalid Landlock ${token} path: ${String(path)}`)
+    }
+    if (token === '--rw') readWrite.push(path)
+    index += 2
+  }
+  if (!foundSeparator) {
+    throw carveoutError('sandbox fallback: malformed Landlock argv: missing -- separator')
+  }
+  return { readWrite }
+}
+
+function resolveLandlockFallbackPlan(argv, policy) {
+  const policyRoots = resolveFallbackRoots(policy)
+  const grants = parseLandlockGrants(argv)
+  const grantedDirs = new Set()
+  const extraRoots = []
+  const extraFiles = []
+  let tmpGranted = false
+  for (const grant of grants.readWrite) {
+    if (grant === '/dev/null') continue
+    let info
+    try {
+      info = lstatSync(grant)
+    } catch (error) {
+      throw carveoutError(`sandbox fallback: cannot inspect Landlock read-write grant ${grant}: ${error?.message ?? error}`)
+    }
+    if (info.isSymbolicLink()) {
+      throw carveoutError(`sandbox fallback: unsupported Landlock read-write symlink grant: ${grant}`)
+    }
+    let physical
+    try {
+      physical = realpathSync.native(grant)
+    } catch (error) {
+      throw carveoutError(`sandbox fallback: cannot resolve Landlock read-write grant ${grant}: ${error?.message ?? error}`)
+    }
+    if (info.isDirectory()) {
+      if (physical === '/tmp') {
+        tmpGranted = true
+        if (policyRoots.includes('/tmp')) grantedDirs.add('/tmp')
+        continue
+      }
+      if (policyRoots.includes(physical)) {
+        grantedDirs.add(physical)
+        continue
+      }
+      if (!extraRoots.includes(physical)) extraRoots.push(physical)
+    } else if (info.isFile()) {
+      if (!extraFiles.includes(physical)) extraFiles.push(physical)
+    } else {
+      throw carveoutError(`sandbox fallback: unsupported Landlock read-write grant type: ${grant}`)
+    }
+  }
+  if (!tmpGranted) {
+    throw carveoutError('sandbox fallback: Landlock read-write grants omit /tmp expected by the DSH bwrap profile')
+  }
+  for (const root of policyRoots) {
+    if (!grantedDirs.has(root)) {
+      throw carveoutError(`sandbox fallback: Landlock read-write grants omit policy root ${root}`)
+    }
+  }
+  return { roots: [...policyRoots, ...extraRoots], writableFiles: extraFiles }
+}
+
+function buildBwrapWorkspaceArgv(originalArgv, roots, writableFiles = []) {
   return [
     BWRAP_EXECUTABLE,
     ...BWRAP_PROFILE_PREFIX,
     '--tmpfs', '/tmp',
     ...roots.flatMap((root) => ['--bind', root, root]),
+    ...writableFiles.flatMap((file) => ['--bind', file, file]),
     '--',
     ...originalArgv,
   ]
@@ -629,9 +936,9 @@ function fallbackBwrapWorkspaceMetadata(argv, options) {
   if (process.platform !== 'linux' || !Array.isArray(originalArgv) || policy?.mode !== 'workspace-write') {
     return { argv, cleanup: noop }
   }
-  const roots = resolveFallbackRoots(policy)
-  const baseArgv = buildBwrapWorkspaceArgv(originalArgv, roots)
-  const baseProfile = parseDshBwrapProfile(baseArgv)
+  const plan = resolveLandlockFallbackPlan(argv, policy)
+  const baseArgv = buildBwrapWorkspaceArgv(originalArgv, plan.roots, plan.writableFiles)
+  const baseProfile = parseBwrapProfile(baseArgv)
   if (baseProfile === undefined) {
     throw carveoutError('sandbox fallback: failed to construct the bwrap workspace profile')
   }
@@ -650,12 +957,13 @@ function fallbackBwrapWorkspaceMetadata(argv, options) {
 }
 
 function carveoutBwrapArgv(argv, profile) {
-  const hostRoots = [...profile.roots]
+  const bindRoots = [...profile.roots]
+  const hostRoots = expandPlanningRoots(bindRoots)
   const symlinkCandidate = findFirstSymlinkCandidate(hostRoots)
   if (symlinkCandidate !== undefined) {
     throw symlinkError(symlinkCandidate.path, symlinkCandidate.symlinkLink)
   }
-  const rootFailure = rootSlashFailure(hostRoots)
+  const rootFailure = rootSlashFailure(bindRoots)
   if (rootFailure !== undefined) throw rootFailure
 
   const hasSlashTmpRoot = hostRoots.includes('/tmp')
@@ -675,35 +983,117 @@ function carveoutBwrapArgv(argv, profile) {
     return source
   }
 
+  const createSyntheticTarget = (path, markerDir) => {
+    mkdirSync(markerDir, { recursive: true, mode: 0o700 })
+    const markerFile = join(markerDir, `${process.pid}-${randomBytes(6).toString('hex')}`)
+    writeMarkerFile(markerFile, { path })
+    try {
+      mkdirSync(path)
+    } catch (mkdirError) {
+      try {
+        unlinkSync(markerFile)
+      } catch {
+        // best effort
+      }
+      if (mkdirError?.code === 'EEXIST') return false
+      throw carveoutError(`cannot enforce sandbox read-only path ${path}: ${mkdirError?.message ?? mkdirError}`)
+    }
+    let created
+    try {
+      created = lstatSync(path)
+    } catch (lstatError) {
+      try {
+        unlinkSync(markerFile)
+      } catch {
+        // best effort
+      }
+      throw carveoutError(`cannot enforce sandbox read-only path ${path}: ${lstatError?.message ?? lstatError}`)
+    }
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      try {
+        unlinkSync(markerFile)
+      } catch {
+        // best effort
+      }
+      if (created.isSymbolicLink()) throw symlinkError(path)
+      specifications.push({ path, kind: 'ro-bind' })
+      return true
+    }
+    writeMarkerFile(markerFile, { path, dev: created.dev, ino: created.ino })
+    registrations.push({
+      registryRoot,
+      path,
+      markerDir,
+      markerFile,
+      dev: created.dev,
+      ino: created.ino,
+    })
+    specifications.push({ path, kind: 'tmpfs' })
+    pruneDeadLegacyMarkers(markerDir)
+    return true
+  }
+
   const classifyExisting = (path, info, registryRoot) => {
     if (info.isSymbolicLink()) throw symlinkError(path)
     const protectedName = PROTECTED_METADATA_PATHS.includes(basename(path))
+    const markerDir = markerDirFor(registryRoot, path)
     if (info.isDirectory()) {
-      if (protectedName && readdirSync(path).length === 0) {
-        const markerDir = markerDirFor(registryRoot, path)
-        const markers = scanMarkers(markerDir)
-        if (markers.hasActiveSynthetic) {
-          const markerFile = join(markerDir, `${process.pid}-${randomBytes(6).toString('hex')}`)
-          writeMarkerFile(markerFile, { path, dev: info.dev, ino: info.ino })
-          registrations.push({
-            registryRoot,
-            path,
-            markerDir,
-            markerFile,
-            dev: info.dev,
-            ino: info.ino,
-          })
+      if (protectedName) {
+        if (readdirSync(path).length === 0) {
+          const markers = scanMarkers(markerDir)
+          if (markers.hasActiveSynthetic) {
+            const markerFile = join(markerDir, `${process.pid}-${randomBytes(6).toString('hex')}`)
+            writeMarkerFile(markerFile, { path, dev: info.dev, ino: info.ino })
+            registrations.push({
+              registryRoot,
+              path,
+              markerDir,
+              markerFile,
+              dev: info.dev,
+              ino: info.ino,
+            })
+            specifications.push({ path, kind: 'tmpfs' })
+            return
+          }
+          if (markers.hasLegacySynthetic && !markers.hasActive) {
+            try {
+              rmdirSync(path)
+            } catch (error) {
+              if (error?.code !== 'ENOENT') {
+                throw carveoutError(`cannot clean legacy synthetic metadata target ${path}: ${error?.message ?? error}`)
+              }
+            }
+            if (!createSyntheticTarget(path, markerDir)) {
+              let racedInfo
+              try {
+                racedInfo = lstatSync(path)
+              } catch (error) {
+                if (error?.code !== 'ENOENT') {
+                  throw carveoutError(`cannot enforce sandbox read-only path ${path}: ${error?.message ?? error}`)
+                }
+                throw carveoutError(`cannot enforce sandbox read-only path ${path}: target changed while cleaning legacy marker`)
+              }
+              classifyExisting(path, racedInfo, registryRoot)
+              return
+            }
+            return
+          }
+          specifications.push({ path, kind: 'tmpfs' })
+          return
         }
-        specifications.push({ path, kind: 'tmpfs' })
+        pruneDeadLegacyMarkers(markerDir)
+        specifications.push({ path, kind: 'ro-bind' })
         return
       }
       specifications.push({ path, kind: 'ro-bind' })
       return
     }
     if (info.isFile() && protectedName && info.size === 0) {
+      pruneDeadLegacyMarkers(markerDir)
       specifications.push({ path, kind: 'empty-file', source: ensureEmptyFileSource() })
       return
     }
+    if (info.isFile() && protectedName) pruneDeadLegacyMarkers(markerDir)
     specifications.push({ path, kind: 'ro-bind' })
   }
 
@@ -722,25 +1112,7 @@ function carveoutBwrapArgv(argv, profile) {
             throw carveoutError(`cannot enforce sandbox read-only path ${path}: ${error?.message ?? error}`)
           }
           const markerDir = markerDirFor(registryRoot, path)
-          mkdirSync(markerDir, { recursive: true, mode: 0o700 })
-          const markerFile = join(markerDir, `${process.pid}-${randomBytes(6).toString('hex')}`)
-          writeMarkerFile(markerFile, { path })
-          try {
-            mkdirSync(path)
-          } catch (mkdirError) {
-            if (mkdirError?.code !== 'EEXIST') {
-              try {
-                unlinkSync(markerFile)
-              } catch {
-                // best effort
-              }
-              throw carveoutError(`cannot enforce sandbox read-only path ${path}: ${mkdirError?.message ?? mkdirError}`)
-            }
-            try {
-              unlinkSync(markerFile)
-            } catch {
-              // best effort
-            }
+          if (!createSyntheticTarget(path, markerDir)) {
             let existing
             try {
               existing = lstatSync(path)
@@ -748,39 +1120,7 @@ function carveoutBwrapArgv(argv, profile) {
               throw carveoutError(`cannot enforce sandbox read-only path ${path}: ${lstatError?.message ?? lstatError}`)
             }
             classifyExisting(path, existing, registryRoot)
-            continue
           }
-          let created
-          try {
-            created = lstatSync(path)
-          } catch (lstatError) {
-            try {
-              unlinkSync(markerFile)
-            } catch {
-              // best effort
-            }
-            throw carveoutError(`cannot enforce sandbox read-only path ${path}: ${lstatError?.message ?? lstatError}`)
-          }
-          if (created.isSymbolicLink() || !created.isDirectory()) {
-            try {
-              unlinkSync(markerFile)
-            } catch {
-              // best effort
-            }
-            if (created.isSymbolicLink()) throw symlinkError(path)
-            specifications.push({ path, kind: 'ro-bind' })
-            continue
-          }
-          writeMarkerFile(markerFile, { path, dev: created.dev, ino: created.ino })
-          registrations.push({
-            registryRoot,
-            path,
-            markerDir,
-            markerFile,
-            dev: created.dev,
-            ino: created.ino,
-          })
-          specifications.push({ path, kind: 'tmpfs' })
           continue
         }
         classifyExisting(path, info, registryRoot)
@@ -812,7 +1152,7 @@ function carveoutBwrapArgv(argv, profile) {
     } else {
       tail.push(...mountArgsForSpec(spec))
     }
-    const nestedRoots = hostRoots
+    const nestedRoots = bindRoots
       .filter((root) => root !== spec.path && isInside(spec.path, root))
       .sort((left, right) => pathDepth(left) - pathDepth(right))
     for (const nestedRoot of nestedRoots) tail.push('--bind', nestedRoot, nestedRoot)
@@ -840,14 +1180,17 @@ function carveoutBwrapArgv(argv, profile) {
  * @returns {{ argv: string[], cleanup: () => void }}
  */
 export function protectWorkspaceMetadata(argv, options = {}) {
-  const profile = parseDshBwrapProfile(argv)
+  const profile = parseBwrapProfile(argv)
   if (profile !== undefined) return carveoutBwrapArgv(argv, profile)
   if (
     options?.policy?.mode === 'workspace-write'
     && Array.isArray(options.originalArgv)
-    && (isLandlockArgv(argv, options.prepared) || isBwrapLikeArgv(argv, options.prepared))
+    && isLandlockArgv(argv, options.prepared)
   ) {
     return fallbackBwrapWorkspaceMetadata(argv, options)
+  }
+  if (isBwrapLikeArgv(argv, options.prepared)) {
+    throw carveoutError('sandbox carveout: unsupported bwrap layout; refusing to drop unknown bwrap options')
   }
   return { argv, cleanup: noop }
 }
