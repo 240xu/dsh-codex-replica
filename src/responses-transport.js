@@ -17,6 +17,13 @@ import { filterCodexMessages, reorderTools } from './provider.js'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsInstructions, dshSkillsFromMessages } from './skills-instructions.js'
 export { buildSkillsInstructions, dshSkillsFromMessages }
+import {
+  CODEX_NAMESPACES,
+  canonicalizeJsonSchema,
+  canonicalizeToolSpec,
+  toolSearchOutputPayload,
+} from './tool-search-output.js'
+export { canonicalizeJsonSchema, canonicalizeToolSpec }
 import { reviewRubricText } from './modes.js'
 import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
 import { applyStructuredExecDescription, codeModeAllToolsSchemaEnabled } from './all-tools.js'
@@ -45,6 +52,7 @@ import { resolveTranscriptPath, runModelRequestHook } from './hooks.js'
 import {
   currentTurnNumber as currentHookTurnNumber,
   hookTurnIdForSession,
+  rememberCompactionResponseId,
   standaloneCompactionTurnIdFor,
 } from './hook-rollout.js'
 import { recallImageRecord } from './image-originals.js'
@@ -375,100 +383,6 @@ export function toAsciiJsonString(value) {
     `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
 }
 
-// Codex's `JsonSchema` struct serializes fields in declaration order, stores
-// `properties`/`$defs`/`definitions` in BTreeMaps (lexicographic UTF-8 key
-// order), and recursively uses the same representation for child schemas.
-const JSON_SCHEMA_KEY_ORDER = Object.freeze([
-  '$ref', 'type', 'description', 'encrypted', 'enum', 'items', 'minItems',
-  'properties', 'required', 'additionalProperties', 'anyOf', 'oneOf', 'allOf',
-  '$defs', 'definitions',
-])
-const JSON_SCHEMA_SORTED_MAPS = new Set(['properties', '$defs', 'definitions'])
-const JSON_SCHEMA_CHILD_KEYS = new Set(['items', 'anyOf', 'oneOf', 'allOf', 'additionalProperties'])
-
-function compareSchemaMapKey(left, right) {
-  return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))
-}
-
-function orderKnownObjectKeys(value, order) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
-  const ordered = {}
-  for (const key of order) {
-    if (Object.hasOwn(value, key)) ordered[key] = value[key]
-  }
-  for (const key of Object.keys(value)) {
-    if (!Object.hasOwn(ordered, key)) ordered[key] = value[key]
-  }
-  return ordered
-}
-
-export function canonicalizeJsonSchema(value) {
-  if (Array.isArray(value)) return value.map(canonicalizeJsonSchema)
-  if (value === null || typeof value !== 'object') return value
-  const ordered = orderKnownObjectKeys(value, JSON_SCHEMA_KEY_ORDER)
-  for (const key of Object.keys(ordered)) {
-    const child = ordered[key]
-    if (JSON_SCHEMA_SORTED_MAPS.has(key) && child !== null && typeof child === 'object' && !Array.isArray(child)) {
-      const sorted = {}
-      for (const name of Object.keys(child).sort(compareSchemaMapKey)) {
-        sorted[name] = canonicalizeJsonSchema(child[name])
-      }
-      ordered[key] = sorted
-    } else if (JSON_SCHEMA_CHILD_KEYS.has(key)) {
-      ordered[key] = canonicalizeJsonSchema(child)
-    }
-  }
-  return ordered
-}
-
-function canonicalizeToolFormat(format) {
-  return orderKnownObjectKeys(format, ['type', 'syntax', 'definition'])
-}
-
-export function canonicalizeToolSpec(tool) {
-  if (tool === null || typeof tool !== 'object' || Array.isArray(tool)) return tool
-  if (tool.type === 'namespace') {
-    return {
-      type: 'namespace',
-      name: tool.name,
-      description: tool.description,
-      tools: Array.isArray(tool.tools) ? tool.tools.map(canonicalizeToolSpec) : tool.tools,
-    }
-  }
-  if (tool.type === 'custom') {
-    return {
-      type: 'custom',
-      name: tool.name,
-      description: tool.description,
-      ...(tool.defer_loading === undefined ? {} : { defer_loading: tool.defer_loading }),
-      format: canonicalizeToolFormat(tool.format),
-    }
-  }
-  if (tool.type === 'function') {
-    return {
-      type: 'function',
-      name: tool.name,
-      description: tool.description,
-      strict: tool.strict === true,
-      ...(tool.defer_loading === undefined ? {} : { defer_loading: tool.defer_loading }),
-      parameters: canonicalizeJsonSchema(tool.parameters),
-    }
-  }
-  return tool
-}
-
-const CODEX_NAMESPACES = new Map([
-  ['request_user_input', { name: 'message_user', description: 'Ask the user questions.' }],
-  ['spawn_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
-  ['send_input', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
-  ['wait_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
-  ['close_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
-  ['resume_agent', { name: 'multi_agent_v1', description: 'Tools for spawning and managing sub-agents.' }],
-  ['get_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
-  ['create_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
-  ['update_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
-])
-
 // Official core-utility registration order: request_user_input is added
 // before apply_patch and view_image. Synthetic review models expose it
 // directly (no tool_search deferral), so its namespace must appear before
@@ -718,54 +632,6 @@ function activatedDeferredTools(messages, tools) {
   return activated
 }
 
-// Build Codex's `tool_search_output.tools` namespace payload for a
-// tool_search result. Codex returns namespaced tools grouped under their
-// namespace (goals, message_user, multi_agent_v1) with `defer_loading: true`.
-function toolSearchOutputPayload(matchedNames, toolDefs, config = {}) {
-  const byNamespace = new Map()
-  const ordered = []
-  const instructions = config.mcpServerInstructions ?? {}
-  for (const name of matchedNames) {
-    const definition = toolDefs.get(name)
-    if (definition === undefined) continue
-    const mcp = parseMcpToolName(name)
-    const namespace = CODEX_NAMESPACES.get(name)
-      ?? (mcp !== undefined
-        ? {
-          name: mcp.namespace,
-          description: mcpNamespaceDescription(mcp.namespace, instructions[mcp.server]),
-        }
-        : undefined)
-    const entry = canonicalizeToolSpec({
-      type: 'function',
-      name: mcp !== undefined ? mcp.member : name,
-      description: definition.description,
-      strict: false,
-      defer_loading: true,
-      parameters: mcp !== undefined
-        ? normalizeMcpSchema(definition.parameters)
-        : definition.parameters,
-    })
-    if (namespace === undefined) {
-      ordered.push(entry)
-      continue
-    }
-    let group = byNamespace.get(namespace.name)
-    if (group === undefined) {
-      group = {
-        type: 'namespace',
-        name: namespace.name,
-        description: namespace.description,
-        tools: [],
-      }
-      byNamespace.set(namespace.name, group)
-      ordered.push(group)
-    }
-    group.tools.push(entry)
-  }
-  return ordered.map(canonicalizeToolSpec)
-}
-
 function gitOutput(args, cwd) {
   try {
     return execFileSync('git', args, {
@@ -790,6 +656,10 @@ function sanitizeGitUrl(url) {
   const host = authority.slice(at + 1)
   if (scheme === 'ssh' && user === 'git') return value
   return `${scheme}://${host}${rest}`
+}
+
+function compareSchemaMapKey(left, right) {
+  return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))
 }
 
 /**
@@ -4186,6 +4056,12 @@ export async function* streamResponses(ctx, options, config = {}) {
       }
       if ((type === 'response.completed' || type === 'response.done') && options.purpose === 'compaction') {
         advanceCompactionWindow()
+        if (options.sessionId !== undefined) {
+          rememberCompactionResponseId(
+            String(options.sessionId),
+            typeof responseInfo.id === 'string' ? responseInfo.id : (modelHook?.latestResponseId ?? null),
+          )
+        }
       }
       let reason
       if (sawToolCall) {
@@ -4244,7 +4120,12 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (data.trim() === '[DONE]') {
       if (!finished) {
         if (blocks.size > 0) {
-          if (options.purpose === 'compaction') advanceCompactionWindow()
+          if (options.purpose === 'compaction') {
+            advanceCompactionWindow()
+            if (options.sessionId !== undefined) {
+              rememberCompactionResponseId(String(options.sessionId), modelHook?.latestResponseId ?? null)
+            }
+          }
           persistResponseToolItems()
           const replayState = reasoningReplayState()
           if (modelHook !== undefined && modelHook.outcome === undefined) {

@@ -15,7 +15,12 @@
 import { randomUUID } from 'node:crypto'
 import { performTokenBudgetReset } from './context.js'
 import { getTokenBudgetRuntimeConfig, getTokenBudgetRuntimeRawConfig, resolveTokenBudgetForModel, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
-import { markCompactionHooksHandled, runCompactionHook } from './hooks.js'
+import {
+  clearCompactionHooksHandledForSession,
+  markCompactionHooksHandled,
+  markCompactionHooksHandledForSession,
+  runCompactionHook,
+} from './hooks.js'
 import {
   bindStandaloneCompactionTurnId,
   clearStandaloneCompactionTurnId,
@@ -621,16 +626,26 @@ export function apply(ctx, config = {}) {
       }
       const carryover = currentCarryover(agent)
       const expanded = fullPrefixRange(agent, start, end)
+      const directSessionId = String(agent?.session?.id ?? agent?.id ?? '')
+      const callOriginalCompactRegion = async (rangeStart, rangeEnd) => {
+        markCompactionHooksHandledForSession(directSessionId)
+        try {
+          return await original.compactRegion.call(this, rangeStart, rangeEnd, agent, signal)
+        } catch (error) {
+          clearCompactionHooksHandledForSession(directSessionId)
+          throw error
+        }
+      }
       let result
       if (expanded !== undefined) {
         try {
-          result = await original.compactRegion.call(this, expanded.start, expanded.end, agent, signal)
+          result = await callOriginalCompactRegion(expanded.start, expanded.end)
         } catch (error) {
           if (!isRangeValidationError(error)) throw error
-          result = await original.compactRegion.call(this, start, end, agent, signal)
+          result = await callOriginalCompactRegion(start, end)
         }
       } else {
-        result = await original.compactRegion.call(this, start, end, agent, signal)
+        result = await callOriginalCompactRegion(start, end)
       }
       setCompactionCarryover(agentKey(agent), carryover)
       const post = await runCompactionHook(agent, 'PostCompact', trigger, {

@@ -14,13 +14,27 @@ import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { buildCompactedRecord, buildInitialShadowContext } from './shadow-context.js'
+import {
+  buildCompactedRecord,
+  buildInitialShadowContext,
+  shadowBaseInstructions,
+  shadowCompHash,
+  shadowFragmentHash,
+  shadowMultiAgentVersion,
+  shadowRetainedRevision,
+  shadowSummaryMessage,
+  shadowTokenBudgetContext,
+} from './shadow-context.js'
+import { loadGpt6Assets, profileFor } from './model-profiles.js'
+import { contextWindowIdsFor, uuidFrom } from './token-budget-runtime.js'
+import { deferredToolNamesFromSearchOutput, toolSearchOutputPayload } from './tool-search-output.js'
 
 const DEFAULT_HOOK_OUTPUT_DIR = join(tmpdir(), 'hook_outputs')
 const MAX_SHADOW_STATES = 500
 const RESULT_DELIVERY_GUIDANCE = 'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.'
 const turnIdOverrides = new Map()
 const standaloneCompactionTurnIds = new Map()
+const compactionResponseIds = new Map()
 const shadowStates = new Map()
 
 function safeComponent(value) {
@@ -119,6 +133,27 @@ export function standaloneCompactionTurnIdFor(sessionId) {
 export function clearStandaloneCompactionTurnId(sessionId) {
   if (sessionId === undefined || sessionId === null) standaloneCompactionTurnIds.clear()
   else standaloneCompactionTurnIds.delete(String(sessionId))
+}
+
+/** Record the response id of a completed compaction model request. */
+export function rememberCompactionResponseId(sessionId, responseId) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return
+  let list = compactionResponseIds.get(id)
+  if (list === undefined) {
+    list = []
+    compactionResponseIds.set(id, list)
+  }
+  list.push(typeof responseId === 'string' && responseId.length > 0 ? responseId : null)
+}
+
+export function compactionResponseIdFor(sessionId, index) {
+  return compactionResponseIds.get(String(sessionId ?? ''))?.[index] ?? null
+}
+
+export function clearCompactionResponseIds(sessionId) {
+  if (sessionId === undefined || sessionId === null) compactionResponseIds.clear()
+  else compactionResponseIds.delete(String(sessionId))
 }
 
 function iso(timestampMs) {
@@ -383,7 +418,37 @@ function buildRolloutEntries(session, options = {}) {
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0
     ? options.cwd
     : (typeof session?.header?.cwd === 'string' && session.header.cwd.length > 0 ? session.header.cwd : process.cwd())
-  const model = sessionModel(session, options.model)
+  const sessionModelName = sessionModel(session, options.model)
+  let initialModel
+  try {
+    initialModel = typeof session?.header?.model === 'string' && session.header.model.length > 0
+      ? session.header.model
+      : undefined
+  } catch {
+    initialModel = undefined
+  }
+  for (const event of events) {
+    if (event?.type === 'request/header') {
+      const candidate = event?.data?.header?.config?.model
+      if (typeof candidate === 'string' && candidate.length > 0) {
+        initialModel = candidate
+        break
+      }
+    }
+  }
+  if (initialModel === undefined) {
+    for (const event of events) {
+      if (event?.type === 'model/selection') {
+        const candidate = event?.data?.model
+        if (typeof candidate === 'string' && candidate.length > 0) {
+          initialModel = candidate
+          break
+        }
+      }
+    }
+  }
+  if (initialModel === undefined) initialModel = sessionModelName
+  const model = initialModel
   const provider = sessionProvider(session)
   const effort = sessionEffort(session)
   const isSubagent = options.isSubagent === true
@@ -400,6 +465,7 @@ function buildRolloutEntries(session, options = {}) {
     isReview: options.isReview === true,
     dshSkills: options.dshSkills,
     pathlessHostSkills: options.pathlessHostSkills,
+    exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier,
   })
   const entries = []
   let ordinal = 0
@@ -425,6 +491,7 @@ function buildRolloutEntries(session, options = {}) {
     ? Number(turnStartEvents[0]?.data?.turn) || 1
     : 1
   const initialTurnId = hookTurnIdForSession(sessionId, initialTurn)
+  const baseInstructionsText = shadowBaseInstructions(model) || systemText
   push(createdAt, 'session_meta', {
     account_scoped: true,
     session_id: sessionId,
@@ -437,12 +504,21 @@ function buildRolloutEntries(session, options = {}) {
     source: 'exec',
     thread_source: 'user',
     model_provider: provider,
-    base_instructions: { text: systemText },
+    base_instructions: {
+      text: baseInstructionsText,
+      provenance: { type: 'model', model },
+    },
   })
   let currentTurn = initialTurn
+  let activeModel = initialModel
+  let turnModel = initialModel
+  let lastWorldStateModel = initialModel
+  let turnActive = false
+  const syntheticTurnContextIds = new Set()
   let currentTurnId = initialTurnId
   let sawTurnStart = false
   let initialContextEmitted = false
+  let deferredAgentsContextEmitted = false
   const compactionTurnIds = options.compactionTurnIds !== undefined
     ? (Array.isArray(options.compactionTurnIds) ? options.compactionTurnIds.filter((id) => typeof id === 'string' && id.length > 0) : [])
     : (typeof options.compactionTurnId === 'string' && options.compactionTurnId.length > 0 ? [options.compactionTurnId] : [])
@@ -456,7 +532,8 @@ function buildRolloutEntries(session, options = {}) {
       root_turn_id: compactionTurnId,
       cwd,
       approval_policy: options.permissionMode === 'bypassPermissions' ? 'never' : 'on-request',
-      model,
+      model: turnModel,
+      comp_hash: shadowCompHash(turnModel),
       effort,
     })
   }
@@ -466,10 +543,27 @@ function buildRolloutEntries(session, options = {}) {
     if (initialContext.developerMessage !== undefined) {
       push(timestampMs, 'response_item', initialContext.developerMessage)
     }
-    push(timestampMs, 'response_item', initialContext.envContextUserMessage)
-    push(timestampMs, 'world_state', initialContext.worldState)
+    if (initialContext.agentsUserMessage === undefined) {
+      push(timestampMs, 'response_item', initialContext.envContextUserMessage)
+      push(timestampMs, 'world_state', initialContext.worldState)
+    } else {
+      // Official Codex groups AGENTS.md instructions with the environment
+      // context into a later user message and emits their world_state snapshot
+      // as a patch; the initial full snapshot excludes both sections.
+      push(timestampMs, 'world_state', initialContext.worldStateWithoutInput)
+    }
+    if (activeModel !== lastWorldStateModel) {
+      pushModelWorldStatePatch(timestampMs, activeModel)
+      lastWorldStateModel = activeModel
+    }
   }
-  const pushTurnStarted = (turn, turnId, timestampMs, initial = false) => {
+  const pushDeferredAgentsContext = (timestampMs) => {
+    if (initialContext.agentsUserMessage === undefined || deferredAgentsContextEmitted) return
+    deferredAgentsContextEmitted = true
+    push(timestampMs, 'response_item', initialContext.agentsUserMessage)
+    push(timestampMs, 'world_state', initialContext.agentsWorldStatePatch)
+  }
+  const pushTaskStarted = (turnId, timestampMs) => {
     push(timestampMs, 'event_msg', {
       type: 'task_started',
       turn_id: turnId,
@@ -477,22 +571,72 @@ function buildRolloutEntries(session, options = {}) {
       started_at: Math.floor((Number(timestampMs) || Date.now()) / 1000),
       collaboration_mode_kind: 'default',
     })
-    if (initial) pushInitialContext(timestampMs)
+  }
+  const pushModelWorldStatePatch = (timestampMs, nextModel) => {
+    const nextProfile = profileFor(nextModel)
+    if (nextProfile?.useResponsesLite === true) {
+      let usageHint
+      try {
+        const roleRoot = loadGpt6Assets(nextModel)?.roleRoot ?? ''
+        const wrapped = roleRoot.includes('<multi_agent_role>')
+          ? roleRoot
+          : `<multi_agent_role>${roleRoot}</multi_agent_role>`
+        usageHint = shadowFragmentHash('developer', wrapped)
+      } catch {
+        usageHint = undefined
+      }
+      push(timestampMs, 'world_state', {
+        full: false,
+        state: {
+          collaboration_mode: { model: nextModel },
+          model: {
+            model: nextModel,
+            instructions: shadowFragmentHash('developer', shadowBaseInstructions(nextModel)),
+          },
+          multi_agent_mode: usageHint === undefined ? {} : { usage_hint_hash: usageHint },
+          ...(usageHint === undefined ? {} : { multi_agent_usage_hint: usageHint }),
+        },
+      })
+      return
+    }
+    push(timestampMs, 'world_state', {
+      full: false,
+      state: {
+        collaboration_mode: { model: nextModel },
+        model: nextModel,
+      },
+    })
+  }
+  const pushTurnContext = (turnId, timestampMs, contextModel = turnModel) => {
     push(timestampMs, 'turn_context', {
       turn_id: turnId,
       root_turn_id: turnId,
       cwd,
       approval_policy: options.permissionMode === 'bypassPermissions' ? 'never' : 'on-request',
-      model,
+      model: contextModel,
+      comp_hash: shadowCompHash(contextModel),
       effort,
     })
     push(timestampMs, 'event_msg', {
       type: 'thread_settings_applied',
       thread_id: sessionId,
-      thread_settings: { model, model_provider_id: provider, cwd, reasoning_effort: effort },
+      thread_settings: { model: contextModel, model_provider_id: provider, cwd, reasoning_effort: effort },
     })
   }
+  const pushTurnStarted = (turn, turnId, timestampMs, initial = false) => {
+    pushTaskStarted(turnId, timestampMs)
+    if (initial) pushInitialContext(timestampMs)
+    pushTurnContext(turnId, timestampMs)
+  }
   let skippedInitialEnvMessage = false
+  let activeCompaction = null
+  let deferredTurnContext = null
+  let compactionEndCount = 0
+  let compactionSummaryIndex = 0
+  let lastCompactionEndSeq = -1
+  let tokenBudgetContextSeen = false
+  let tokenBudgetMessageSeen = undefined
+  const conversationMessages = []
   let compactionSummaryText = undefined
   let compactionCheckpointText = undefined
   let lastTokenUsageRecord = undefined
@@ -527,6 +671,286 @@ function buildRolloutEntries(session, options = {}) {
     push(timestampMs, 'response_item', mapped)
   }
 
+  const zeroUsage = () => ({
+    input_tokens: 0,
+    cached_input_tokens: 0,
+    cache_write_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_output_tokens: 0,
+    total_tokens: 0,
+  })
+
+  const withMetadata = (message, metadata) => ({
+    ...message,
+    internal_chat_message_metadata_passthrough: metadata,
+  })
+
+  const officialMessageId = (id) => {
+    const value = String(id ?? '')
+    return value.startsWith('msg_') ? value : `msg_${value}`
+  }
+
+  const initialDeveloperReplacement = (turnId) => withMetadata({
+    type: 'message',
+    id: initialContext.developerMessage.id,
+    role: 'developer',
+    content: initialContext.developerMessage.content,
+  }, {
+    turn_id: turnId,
+    content_item_kinds: ['host_skills.instructions', 'permissions.instructions', 'tools.deferred_namespaces'],
+    content_item_metadata: [
+      { provenance: { type: 'skills' } },
+      { provenance: { type: 'harness', hook: false } },
+      { provenance: { type: 'tool', namespace: 'tool_search' } },
+    ],
+  })
+
+  const initialEnvironmentReplacement = (turnId, contextMessage = undefined) => {
+    const hasAgents = initialContext.agentsUserMessage !== undefined
+    const base = contextMessage ?? (hasAgents ? initialContext.agentsUserMessage : initialContext.envContextUserMessage)
+    const contentParts = Array.isArray(base.content) ? base.content.filter((part) => typeof part?.text === 'string') : []
+    const agentsPart = hasAgents || contentParts.some((part) => part.text.startsWith('# AGENTS.md instructions'))
+    const kinds = []
+    const metadata = []
+    if (agentsPart && contentParts.some((part) => part.text.startsWith('# AGENTS.md instructions'))) {
+      kinds.push('agents_md.instructions')
+      metadata.push({ provenance: { type: 'agents_md' } })
+    }
+    if (contentParts.some((part) => part.text.startsWith('<environment_context>'))) {
+      kinds.push('environments.environment_context')
+      metadata.push({ provenance: { type: 'harness', hook: false } })
+    }
+    if (kinds.length === 0) {
+      kinds.push('environments.environment_context')
+      metadata.push({ provenance: { type: 'harness', hook: false } })
+    }
+    return withMetadata({
+      type: 'message',
+      id: officialMessageId(base.id),
+      role: 'user',
+      content: contentParts.map((part) => ({ type: 'input_text', text: part.text })),
+    }, {
+      turn_id: turnId,
+      content_item_kinds: kinds,
+      content_item_metadata: metadata,
+    })
+  }
+
+  const initialTokenBudgetReplacement = (turnId, windowNumber) => {
+    const source = activeCompaction?.tokenBudgetMessage ?? tokenBudgetMessageSeen
+      ?? shadowTokenBudgetContext({
+        sessionId,
+        windowNumber,
+        agentPath: options.agentPath ?? '/root',
+        contextWindowAsToolOutput: options.contextWindowAsToolOutput === true,
+      })
+    const content = (Array.isArray(source.content) ? source.content : [])
+      .filter((part) => typeof part?.text === 'string')
+      .map((part) => ({ type: 'input_text', text: part.text }))
+    return withMetadata({
+      type: 'message',
+      id: officialMessageId(source.id),
+      role: 'developer',
+      content,
+    }, {
+      turn_id: turnId,
+      content_item_kinds: content.map(() => 'token_budget.context_window'),
+      content_item_metadata: content.map(() => ({ provenance: { type: 'harness', hook: false } })),
+    })
+  }
+
+  const retainedContextFor = (messages) => {
+    const userMessages = []
+    const assistantMessages = []
+    const entriesById = new Map()
+    let order = 0
+    for (const message of messages) {
+      if (message.role === 'assistant' && (message.text ?? '').length === 0) {
+        // Official Codex reserves a retained order for every assistant message
+        // stream start, including tool-call-only messages that are not retained
+        // as assistant text entries.
+        order += 1
+        continue
+      }
+      const byteLength = Buffer.byteLength(message.text ?? '', 'utf8')
+      const complete = byteLength <= 3600
+      const text = complete ? message.text : ''
+      const revision = shadowRetainedRevision(`${sessionId}:${message.role}:${message.id}`)
+      const messageId = officialMessageId(message.id)
+      const entry = {
+        revision,
+        order,
+        turn_id: message.turnId,
+        message_id: messageId,
+        text,
+        complete,
+      }
+      if (message.role === 'user') userMessages.push(entry)
+      else assistantMessages.push(entry)
+      entriesById.set(`${message.role}\0${messageId}`, entry)
+      order += 1
+    }
+    return {
+      retainedContext: {
+        verified_answers: [],
+        incomplete: false,
+        user_messages: userMessages,
+        user_messages_incomplete: false,
+        assistant_messages: assistantMessages,
+        message_retention: {
+          thread_id: sessionId,
+          assistant_record_bytes: 3600,
+          user_record_bytes: 3600,
+        },
+        assistant_messages_incomplete: false,
+        next_order: order,
+      },
+      entriesById,
+    }
+  }
+
+  const buildCompactionTokenUsageRecord = (usage, turnId, responseId, modelName) => {
+    const currentHookTurnId = hookTurnIdForSession(sessionId, currentTurn)
+    const turnKey = turnId === currentHookTurnId ? currentTurn : `compaction:${turnId}`
+    const turnTotal = turnUsage.get(turnKey) ?? zeroUsage()
+    addUsage(turnTotal, usage)
+    addUsage(threadUsage, usage)
+    turnUsage.set(turnKey, turnTotal)
+    return {
+      thread_id: sessionId,
+      turn_id: turnId,
+      session_id: sessionId,
+      root_turn_id: turnId,
+      response_id: responseId,
+      model: modelName,
+      usage,
+      turn_token_usage: { ...turnTotal },
+      thread_token_usage: { ...threadUsage },
+    }
+  }
+
+  const buildResumeMetadata = (compactionTurnId) => {
+    const currentHookTurnId = hookTurnIdForSession(sessionId, currentTurn)
+    const manualStandalone = compactionTurnId !== currentHookTurnId
+    const attributionTurnId = manualStandalone ? currentHookTurnId : compactionTurnId
+    return {
+      dynamic_tools: {
+        thread_id: sessionId,
+        tools: [],
+      },
+      multi_agent_version: shadowMultiAgentVersion(model),
+      last_started_turn_id: compactionTurnId,
+      turn_attribution: {
+        turn_id: attributionTurnId,
+        turn_trigger: 'exec',
+        parent_turn_id: null,
+        initiating_agent_path: null,
+        root_turn_id: attributionTurnId,
+      },
+      previous_turn_settings: {
+        model,
+        comp_hash: shadowCompHash(model),
+        realtime_active: false,
+      },
+    }
+  }
+
+  const buildCompactionReplacement = ({ windowNumber, timestampMs }) => {
+    const compactionTurnId = activeCompaction.turnId
+    const isSummary = activeCompaction.summary !== undefined
+    const startSeq = activeCompaction.startSeq
+    const seenTokenBudget = tokenBudgetContextSeen || activeCompaction.tokenBudgetMessage !== undefined
+    const replacement = [initialDeveloperReplacement(compactionTurnId)]
+    if (seenTokenBudget) {
+      replacement.push(initialTokenBudgetReplacement(compactionTurnId, isSummary ? windowNumber - 1 : windowNumber))
+    }
+    const envMessage = isSummary
+      ? initialEnvironmentReplacement(compactionTurnId)
+      : initialEnvironmentReplacement(compactionTurnId, activeCompaction.freshContextMessage)
+    replacement.push(envMessage)
+    const metadataEntries = replacement.map((_, index) => ({
+      history_sequence: 6 + index,
+      sampled_through_sequence: isSummary ? startSeq : startSeq,
+      client_authored: false,
+    }))
+    let retainedMessages
+    if (isSummary) {
+      const shadowed = new Set(Array.isArray(activeCompaction.shadowedSeqs) ? activeCompaction.shadowedSeqs : [])
+      retainedMessages = shadowed.size > 0
+        ? conversationMessages.filter((message) => shadowed.has(message.seq))
+        : conversationMessages.filter((message) => message.seq > lastCompactionEndSeq && message.seq < startSeq)
+    } else {
+      retainedMessages = conversationMessages.filter((message) => message.seq > lastCompactionEndSeq && message.seq < startSeq)
+    }
+    const { retainedContext, entriesById } = retainedContextFor(retainedMessages)
+    if (isSummary) {
+      for (const entry of retainedContext.user_messages) {
+        const source = retainedMessages.find((message) => message.role === 'user' && officialMessageId(message.id) === entry.message_id)
+        const item = withMetadata({
+          type: 'message',
+          id: entry.message_id,
+          role: 'user',
+          content: [{ type: 'input_text', text: entry.text }],
+        }, {
+          turn_id: entry.turn_id,
+          ...(source?.timestampMs === undefined ? {} : { create_time: source.timestampMs / 1000 }),
+          content_item_kinds: ['user.text'],
+          content_item_metadata: [{ provenance: { type: 'user' } }],
+        })
+        replacement.push(item)
+        metadataEntries.push({
+          history_sequence: source?.seq ?? replacement.length - 1,
+          sampled_through_sequence: 0,
+          retained_source: {
+            id: {
+              message_id: entry.message_id,
+              turn_id: entry.turn_id,
+              role: 'user',
+            },
+            revision: entry.revision,
+            complete: true,
+          },
+          client_authored: false,
+          user_input_order: entry.order,
+        })
+      }
+      const summaryMessage = shadowSummaryMessage(activeCompaction.summary)
+      replacement.push(withMetadata({
+        type: 'message',
+        id: `msg_${createHash('sha1').update(`shadow-summary\0${sessionId}\0${compactionTurnId}\0${windowNumber}`).digest('hex')}`,
+        role: 'user',
+        content: [{ type: 'input_text', text: summaryMessage }],
+      }, {
+        turn_id: compactionTurnId,
+        content_item_kinds: ['compaction.summary'],
+        content_item_metadata: [{ provenance: { type: 'harness', hook: false } }],
+      }))
+      metadataEntries.push({
+        history_sequence: 6 + replacement.length - 1,
+        sampled_through_sequence: startSeq,
+        client_authored: false,
+      })
+    }
+    if (isSummary) {
+      const currentHookTurnId = hookTurnIdForSession(sessionId, currentTurn)
+      if (compactionTurnId === currentHookTurnId) {
+        const retainedIds = new Set(retainedMessages)
+        const pendingCurrentTurn = conversationMessages.filter(
+          (message) => message.role === 'user' && !retainedIds.has(message) && message.turn === currentTurn,
+        ).length
+        const hasCurrentTurnMessage = conversationMessages.some((message) => message.turn === currentTurn)
+        retainedContext.next_order += pendingCurrentTurn
+        if (pendingCurrentTurn === 0 && !hasCurrentTurnMessage) retainedContext.next_order += 1
+      }
+    }
+    return {
+      replacementHistory: replacement,
+      replacementHistoryMetadata: metadataEntries,
+      retainedContext,
+      entriesById,
+    }
+  }
+
   if (turnStartEvents.length === 0) {
     pushTurnStarted(currentTurn, currentTurnId, createdAt, true)
   }
@@ -534,6 +958,24 @@ function buildRolloutEntries(session, options = {}) {
     const event = events[eventIndex]
     const timestampMs = Number.isFinite(Number(event?.time)) ? Number(event.time) : lastEventTime
     lastEventTime = timestampMs
+    if (event?.type === 'model/selection') {
+      const nextModel = event?.data?.model
+      if (typeof nextModel === 'string' && nextModel.length > 0 && nextModel !== activeModel) {
+        activeModel = nextModel
+        if (initialContextEmitted && activeModel !== lastWorldStateModel) {
+          pushModelWorldStatePatch(timestampMs, activeModel)
+          lastWorldStateModel = activeModel
+          if (!turnActive) {
+            const nextTurnId = hookTurnIdForSession(sessionId, currentTurn + 1)
+            if (!entries.some((entry) => entry.type === 'turn_context' && entry.payload?.turn_id === nextTurnId)) {
+              pushTurnContext(nextTurnId, timestampMs, activeModel)
+              syntheticTurnContextIds.add(nextTurnId)
+            }
+          }
+        }
+      }
+      continue
+    }
     if (event?.type === 'system/message' || event?.type === 'developer/message') {
       if (event.type === 'developer/message') {
         const text = textParts(event?.data?.message?.content).join('\n')
@@ -552,25 +994,78 @@ function buildRolloutEntries(session, options = {}) {
       const turn = Number(event?.data?.turn) || currentTurn + 1
       currentTurn = turn
       currentTurnId = hookTurnIdForSession(sessionId, turn)
+      turnModel = activeModel
+      turnActive = true
       sawTurnStart = true
-      pushTurnStarted(turn, currentTurnId, timestampMs, !initialContextEmitted)
+      if (!initialContextEmitted) {
+        pushTurnStarted(turn, currentTurnId, timestampMs, true)
+      } else if (syntheticTurnContextIds.has(currentTurnId)) {
+        syntheticTurnContextIds.delete(currentTurnId)
+        pushTaskStarted(currentTurnId, timestampMs)
+      } else {
+        pushTaskStarted(currentTurnId, timestampMs)
+        deferredTurnContext = { turnId: currentTurnId, timestampMs }
+      }
       continue
     }
     if (event?.type === 'user/message') {
       const message = event?.data ?? {}
       const sourceKind = message?.source?.kind
+      if (sourceKind === 'codex-model-switch') {
+        const blocks = textParts(message.content)
+        if (blocks.length > 0) {
+          push(timestampMs, 'response_item', {
+            type: 'message',
+            id: officialMessageId(message.id ?? `model_switch_${event.seq ?? eventIndex}`),
+            role: 'developer',
+            content: blocks.map((text) => ({ type: 'input_text', text })),
+          })
+        }
+        continue
+      }
       if (sourceKind === 'codex-skills') continue
       if (sourceKind === 'compact-checkpoint') {
         const text = textParts(message.content).join('\n')
         if (text.length > 0) compactionCheckpointText = text
         continue
       }
-      if (sourceKind === 'codex-context' && !skippedInitialEnvMessage) {
-        const rawText = textParts(message.content).join('\n')
-        if (rawText.startsWith('<environment_context>')) {
-          skippedInitialEnvMessage = true
+      if (sourceKind === 'codex-token-budget') {
+        tokenBudgetContextSeen = true
+        const tokenBudgetItem = {
+          type: 'message',
+          id: String(message.id ?? `tok_${event.seq ?? eventIndex}`),
+          role: 'developer',
+          content: textParts(message.content).map((text) => ({ type: 'input_text', text })),
+        }
+        tokenBudgetMessageSeen = tokenBudgetItem
+        if (activeCompaction !== null) {
+          activeCompaction.tokenBudgetMessage = tokenBudgetItem
           continue
         }
+        push(timestampMs, 'response_item', tokenBudgetItem)
+        continue
+      }
+      if (sourceKind === 'codex-context' && !skippedInitialEnvMessage) {
+        const rawText = textParts(message.content).join('\n')
+        if (rawText.startsWith('<environment_context>') || rawText.startsWith('# AGENTS.md instructions')) {
+          skippedInitialEnvMessage = true
+          if (initialContext.agentsUserMessage !== undefined) {
+            pushDeferredAgentsContext(timestampMs)
+          }
+          continue
+        }
+      }
+      if (sourceKind === 'codex-context' && activeCompaction !== null) {
+        activeCompaction.freshContextMessage = {
+          type: 'message',
+          id: String(message.id ?? `ctx_${event.seq ?? eventIndex}`),
+          role: 'user',
+          content: textParts(message.content).map((text) => ({ type: 'input_text', text })),
+        }
+        continue
+      }
+      if (initialContext.agentsUserMessage !== undefined && !deferredAgentsContextEmitted) {
+        pushDeferredAgentsContext(timestampMs)
       }
       const normalizedContent = unwrapAgentMessageContent(message)
       const texts = textParts(normalizedContent)
@@ -578,6 +1073,10 @@ function buildRolloutEntries(session, options = {}) {
         .filter((block) => block?.type === 'image')
         .map(() => ({ type: 'input_image', image_url: '' }))
       if (texts.length === 0 && images.length === 0) continue
+      if (deferredTurnContext !== null) {
+        pushTurnContext(deferredTurnContext.turnId, timestampMs)
+        deferredTurnContext = null
+      }
       push(timestampMs, 'response_item', {
         type: 'message',
         id: String(message.id ?? `user_${event.seq ?? eventIndex}`),
@@ -586,6 +1085,15 @@ function buildRolloutEntries(session, options = {}) {
           ...texts.map((text) => ({ type: 'input_text', text })),
           ...images,
         ],
+      })
+      conversationMessages.push({
+        seq: event.seq,
+        role: 'user',
+        text: texts.join('\n'),
+        id: String(message.id ?? `user_${event.seq ?? eventIndex}`),
+        turn: currentTurn,
+        turnId: currentTurnId,
+        timestampMs,
       })
       continue
     }
@@ -620,6 +1128,15 @@ function buildRolloutEntries(session, options = {}) {
           emitToolCall(block, timestampMs, baseId, blockIndex)
         }
       }
+      conversationMessages.push({
+        seq: event.seq,
+        role: 'assistant',
+        text: texts.join('\n'),
+        id: baseId,
+        turn: Number(event?.data?.turn) || currentTurn,
+        turnId: hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn),
+        timestampMs,
+      })
       const usage = usageObject(event?.data?.usage)
       if (usage !== undefined) {
         const turn = Number(event?.data?.turn) || currentTurn
@@ -687,13 +1204,22 @@ function buildRolloutEntries(session, options = {}) {
       const output = textParts(message.content).join('\n')
       const kind = callKinds.get(callId)
       if (kind === 'tool_search') {
+        const matchedNames = deferredToolNamesFromSearchOutput(output)
+        const headerTools = session?.requestHeader?.()?.tools ?? []
+        const toolDefs = new Map()
+        for (const definition of Array.isArray(headerTools) ? headerTools : []) {
+          if (typeof definition?.name === 'string' && definition.name.length > 0) {
+            toolDefs.set(definition.name, definition)
+          }
+        }
+        const tools = toolSearchOutputPayload(matchedNames, toolDefs, {})
         push(timestampMs, 'response_item', {
           type: 'tool_search_output',
-          id: `out_${event.seq ?? eventIndex}`,
+          id: `tso_${uuidFrom(`${sessionId}:${callId}:${event.seq ?? eventIndex}`)}`,
           call_id: callId,
           status: 'completed',
           execution: 'client',
-          tools: [],
+          tools,
         })
         continue
       }
@@ -706,6 +1232,7 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
     if (event?.type === 'turn/end') {
+      turnActive = false
       const turn = Number(event?.data?.turn) || currentTurn
       const turnId = hookTurnIdForSession(sessionId, turn)
       const reason = event?.data?.reason
@@ -720,23 +1247,129 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
     if (event?.type === 'compaction/summary') {
-      const summary = textParts(event?.data?.summary).join('\n')
-      if (summary.length > 0) compactionSummaryText = summary
+      const summary = textParts(event?.data?.summary).join('')
+      if (activeCompaction === null) {
+        activeCompaction = {
+          startSeq: event.seq ?? 0,
+          turnId: compactionTurnIds[compactionStartIndex] ?? compactionTurnIds.at(-1) ?? currentTurnId,
+          summary: undefined,
+          shadowedSeqs: [],
+          tokenBudgetMessage: undefined,
+          freshContextMessage: undefined,
+          responseId: null,
+          tokenUsageRecord: undefined,
+        }
+      }
+      compactionSummaryText = summary.length > 0 ? summary : undefined
+      activeCompaction.summary = summary
+      activeCompaction.shadowedSeqs = Array.isArray(event?.data?.shadowedSeqs) ? [...event.data.shadowedSeqs] : []
+      const summaryIndex = compactionSummaryIndex
+      compactionSummaryIndex += 1
+      const responseId = compactionResponseIdFor(sessionId, summaryIndex)
+      activeCompaction.responseId = responseId
+      const summaryModel = typeof event?.data?.model === 'string' && event.data.model.length > 0
+        ? event.data.model
+        : model
+      activeCompaction.summaryModel = summaryModel
+      if (summary.length > 0) {
+        push(timestampMs, 'response_item', {
+          type: 'message',
+          status: 'completed',
+          id: `msg_${createHash('sha1').update(`shadow-compaction-summary\0${sessionId}\0${summaryIndex}`).digest('hex')}`,
+          role: 'assistant',
+          content: [{ type: 'output_text', text: summary, annotations: [] }],
+        })
+      }
+      const usage = usageObject(event?.data?.usage)
+      if (usage !== undefined) {
+        const record = buildCompactionTokenUsageRecord(usage, activeCompaction.turnId, responseId, summaryModel)
+        lastTokenUsageRecord = record
+        activeCompaction.tokenUsageRecord = record
+        push(timestampMs, 'token_usage_record', record)
+        push(timestampMs, 'event_msg', {
+          type: 'token_count',
+          info: {
+            total_token_usage: { ...threadUsage },
+            last_token_usage: usage,
+            last_usage_includes_reasoning: false,
+          },
+          rate_limits: null,
+        })
+      } else if (lastTokenUsageRecord !== undefined) {
+        activeCompaction.tokenUsageRecord = lastTokenUsageRecord
+      }
       continue
     }
     if (event?.type === 'compaction/start') {
-      const compactionTurnId = compactionTurnIds[compactionStartIndex] ?? compactionTurnIds.at(-1)
+      const compactionTurnId = compactionTurnIds[compactionStartIndex] ?? compactionTurnIds.at(-1) ?? currentTurnId
       compactionStartIndex += 1
-      pushCompactionTurnContext(compactionTurnId, timestampMs)
+      if (compactionTurnIds.length > 0) pushCompactionTurnContext(compactionTurnId, timestampMs)
+      activeCompaction = {
+        startSeq: event.seq ?? 0,
+        turnId: compactionTurnId,
+        summary: undefined,
+        shadowedSeqs: [],
+        tokenBudgetMessage: undefined,
+        freshContextMessage: undefined,
+        responseId: null,
+        tokenUsageRecord: undefined,
+      }
+      compactionSummaryText = undefined
+      compactionCheckpointText = undefined
       continue
     }
     if (event?.type === 'compaction/end') {
-      if (event?.data?.error === undefined) {
+      if (event?.data?.error === undefined && activeCompaction !== null) {
+        const windowNumber = compactionEndCount + 1
+        compactionEndCount = windowNumber
+        const windowIds = contextWindowIdsFor(sessionId, windowNumber)
+        const isSummary = activeCompaction.summary !== undefined
+        const compactionTurnId = activeCompaction.turnId
+        const reorderTurnContext = compactionTurnIds.includes(compactionTurnId)
+          || deferredTurnContext?.turnId === compactionTurnId
+        if (reorderTurnContext) {
+          let turnStartIndex = -1
+          for (let index = entries.length - 1; index >= 0; index -= 1) {
+            const entry = entries[index]
+            if (entry?.type === 'event_msg'
+              && entry.payload?.type === 'task_started'
+              && entry.payload?.turn_id === compactionTurnId) {
+              turnStartIndex = index
+              break
+            }
+          }
+          for (let index = entries.length - 1; index >= 0; index -= 1) {
+            const entry = entries[index]
+            const matchesTurn = entry?.type === 'turn_context' && entry.payload?.turn_id === compactionTurnId
+            const matchesSettings = entry?.type === 'event_msg'
+              && entry.payload?.type === 'thread_settings_applied'
+              && entry.payload?.thread_id === sessionId
+            if (matchesTurn || (matchesSettings && (turnStartIndex < 0 || index > turnStartIndex))) {
+              entries.splice(index, 1)
+            }
+          }
+          if (deferredTurnContext?.turnId === compactionTurnId) deferredTurnContext = null
+        }
+        const replacement = buildCompactionReplacement({ windowNumber, timestampMs })
+        const latestTokenUsageRecord = isSummary
+          ? (activeCompaction.tokenUsageRecord ?? lastTokenUsageRecord ?? null)
+          : (lastTokenUsageRecord ?? null)
         push(timestampMs, 'compacted', buildCompactedRecord({
-          message: compactionCheckpointText ?? compactionSummaryText ?? '',
-          latestTokenUsageRecord: lastTokenUsageRecord,
+          message: isSummary ? shadowSummaryMessage(activeCompaction.summary) : '',
+          replacementHistory: replacement.replacementHistory,
+          replacementHistoryMetadata: replacement.replacementHistoryMetadata,
+          retainedContext: replacement.retainedContext,
+          windowNumber,
+          windowIds,
+          compactionResponseId: isSummary ? activeCompaction.responseId : null,
+          latestTokenUsageRecord,
+          resumeMetadata: buildResumeMetadata(compactionTurnId),
         }))
+        push(timestampMs, 'world_state', initialContext.worldState)
+        pushTurnContext(compactionTurnId, timestampMs)
       }
+      if (event?.data?.error === undefined) lastCompactionEndSeq = event.seq ?? lastCompactionEndSeq
+      activeCompaction = null
       compactionSummaryText = undefined
       compactionCheckpointText = undefined
       continue
@@ -844,6 +1477,7 @@ export function disposeShadowTranscripts() {
   shadowStates.clear()
   turnIdOverrides.clear()
   standaloneCompactionTurnIds.clear()
+  compactionResponseIds.clear()
 }
 
 export function shadowTranscriptPathFor(session, options = {}) {

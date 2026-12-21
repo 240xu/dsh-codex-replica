@@ -575,6 +575,58 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       host tool connection without per-call plugin env; Interrupt remains
       unit-tested (no clean one-shot parity seam).
 
+20. [x] **Round 7 shadow transcript completion (base instructions, world_state
+    hashes/AGENTS.md, tool_search payload, compacted records, model switch,
+    subagent shadow assertions)** — implemented from official source/probes:
+    - `session_meta.base_instructions` now uses the official model instruction
+      text (`classicInstructionsText(true)` / RLite model assets) with
+      `provenance: {type:"model", model}` instead of an empty value or a DSH
+      `system/message` override; official gpt-5.5 length 21459 verified.
+    - `world_state.model_catalog` / `model_catalog_change` now match official
+      default hashes (`ea1a55de2973a50e2e404222c5499c24df5591ed` /
+      `1249afa31bb6ca3f3209d8debe2bd75f03e223a0`, rebuilt from
+      `assets/model-profiles.json` without service tiers); `agents_md` follows
+      official AGENTS.md discovery (`{directory,text}` or `{}`), with official
+      initial grouping (first full snapshot excludes `agents_md`/`environments`;
+      combined AGENTS.md+environment user message and `world_state` patch at
+      the pre-model boundary). `hooks-transcript` and new
+      `hooks-transcript-rich` (AGENTS.md + tool_search) pass strict initial
+      fields/keys/order and full `tool_search_output.tools` namespace payload
+      equality (shared `src/tool-search-output.js` builder).
+    - DSH `compaction/{start,summary,end}` now emit complete official 11-field
+      `compacted` records for manual, auto, and token-budget rollover:
+      `replacement_history` + aligned metadata (retained_source/revision/order
+      links), `retained_context`, `window_number`, deterministic window IDs,
+      `compaction_response_id`, full `latest_token_usage_record`, and
+      `resume_metadata`; summary compaction records the compaction summary
+      assistant response item and token usage record, and compaction marker
+      hooks are deduplicated (direct wrapper hooks no longer double-fire with
+      the automatic marker listener). New parity scenarios
+      `shadow-compaction-auto`, `shadow-compaction-manual`, and
+      `shadow-compaction-token-budget` pass strict canonical compacted-record
+      and PreCompact/PostCompact response-item assertions.
+    - Model-switch shadow tracking uses DSH `model/selection` events: initial
+      model/base instructions/world_state stay anchored to the initial turn
+      across cold resume; per-turn `turn_context` carries `model` and
+      `comp_hash`; RLite `world_state` uses the official `{model,instructions}`
+      hash object plus `multi_agent_mode`/`multi_agent_usage_hint`, and model
+      switches emit the official world_state patch. New parity scenario
+      `shadow-model-switch-rlite` passes strict initial/patch world_state,
+      final `turn_context` history, response items, and base-instruction
+      provenance assertions across cold resume.
+    - `hooks-subagent` shadow assertions were strengthened to compare
+      parent/child base-instruction provenance/initial world_state
+      model/catalog/agents_md alongside response items and turn IDs.
+    - Residuals: RLite `world_state.top_level_tools` declaration hash map and
+      RLite separate initial developer response items (model instructions/
+      multi_agent_role/multi_agent_mode) are not materialized in shadow; custom
+      official `model_catalog_json` instructions templates are not reflected;
+      compaction response IDs are tracked in-process and can be absent after
+      cold resume; official 0.179.0 has no top-level
+      `compacted.context_window_id` (window identity is in
+      `first/previous/window_id` and token-budget context messages); shadow
+      remains schema/conversation-equivalent, not byte-identical.
+
 ## Host-change-only residuals (not required for model-perceived correctness)
 
 - Goal durable `budget_limited` phase/UI enum (model-facing responses are

@@ -1144,21 +1144,36 @@ provider.
      `<hookOutputDir>/<session>/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<session>.jsonl`
      (default `<tmp>/hook_outputs`; directories 0700, file 0600, removed on
      `agent/disposed` and plugin dispose). The shadow is rebuilt from DSH's
-     live session events (`system/message` -> `session_meta.base_instructions`,
+     live session events (official model `base_instructions` + `{type:'model', model}`
+     provenance; `system/message` no longer overrides the model instructions,
      `turn/start` -> `task_started`/`turn_context`/`thread_settings_applied`,
      plus the official initial sequence (developer message with
      `<skills_instructions>` / `<permissions instructions>` / `<tools>`
      deferred namespaces, full `<environment_context>` user message, and a
      `world_state` snapshot whose `collaboration_mode.instructions`,
-     `permissions.instructions`, `host_skills.body`, `environments`, and
-     `tools` match official), DSH compaction summary/checkpoint/end events ->
-     official `compacted` records (checkpoint messages are not emitted as
-     ordinary user response items),
+     `permissions.instructions`, `host_skills.body`, `environments`, `tools`,
+     `model_catalog` (`ea1a55de...`), `model_catalog_change` (`1249afa3...`),
+     and `agents_md` match official; AGENTS.md discovery follows official's
+     initial grouping — the first full `world_state` omits `agents_md` and
+     `environments`, and a combined AGENTS.md + `<environment_context>` user
+     message plus a `world_state` patch are emitted at the pre-model boundary),
+     DSH compaction summary/checkpoint/end events ->
+     complete official-shaped `compacted` records (`message`, non-null
+     `replacement_history`/`replacement_history_metadata`, `retained_context`,
+     `window_number`, `first_window_id`/`previous_window_id`/`window_id`,
+     `compaction_response_id`, `latest_token_usage_record`, `resume_metadata`)
+     for manual, auto, and token-budget rollover compaction (checkpoint
+     messages are not emitted as ordinary user response items; the compaction
+     summary response is recorded as an assistant response item; compaction
+     marker hooks are deduplicated so direct wrapper hooks do not double-fire),
      `user/message`/`assistant/message`/`tool/result` -> official
      `response_item` message/reasoning/function_call/custom_tool_call and
      function/custom_tool_call_output entries, DSH relay
      `agent-message` user prompts unwrapped to the Codex payload, native
-     `tool_search_call`/`tool_search_output` entries, `assistant/message` usage ->
+     `tool_search_call`/`tool_search_output` entries (the full official
+     namespace/function `tools` payload is rebuilt from the matched deferred
+     tool names and session request-header tool definitions via the shared
+     `src/tool-search-output.js` builder), `assistant/message` usage ->
      `token_usage_record`/`token_count`, `turn/end` -> `task_complete`) plus
      the just-completed response output at `PostModelRequest` time (because DSH
      appends `assistant/message` only after the stream generator returns).
@@ -1169,19 +1184,32 @@ provider.
      tool output, `Stop` lacks `task_complete`, and `SessionEnd` includes it;
      `hooks-transcript` compares filtered response items, task-complete timing,
      turn-id relationships, rollout path shape, 0600 privacy, and exact initial
-     developer/environment/world_state fields (only the official model-catalog
-     hashes are excluded) across exec_command + apply_patch + reasoning + final
-     message. Residuals: the shadow is schema/conversation-equivalent, not
+     developer/environment/world_state/base_instructions fields across
+     exec_command + apply_patch + reasoning + final message; `hooks-transcript-rich`
+     adds AGENTS.md world_state grouping and full `tool_search_output.tools`
+     equality; `shadow-compaction-{auto,manual,token-budget}` assert canonical
+     compacted records (IDs/sequences normalized, structure/relationships and
+     all deterministic text/usage/model fields strict) plus PreCompact/
+     PostCompact response items; `shadow-model-switch-rlite` asserts RLite
+     initial model instructions/world_state hashes, model-switch world_state
+     patch, per-turn `turn_context` model/`comp_hash` history, response items,
+     and base_instructions provenance across cold resume. Model tracking uses
+     DSH `model/selection` events; RLite `world_state.model` is the official
+     `{model, instructions}` hash object with `multi_agent_mode`/
+     `multi_agent_usage_hint` and model-switch patches; `turn_context` carries
+     `comp_hash`. Residuals: the shadow is schema/conversation-equivalent, not
      byte-identical (official item-completed metadata passthrough and some
-     token metadata are omitted or simplified; `world_state.model_catalog` /
-     `model_catalog_change` are null because DSH lacks the official catalog
-     hashes and `agents_md` stays `{}`; `compacted` optional fields
-     `replacement_history`/metadata, `retained_context`, window IDs/number,
-     `compaction_response_id`, and `resume_metadata` are null;
-     `base_instructions.text` is empty until a system/message event exists;
-     `tool_search_output.tools` is simplified to `[]` because DSH's tool
-     result text lacks Codex namespace tool specs; response-id matching is by
-     completion order and can drift after retries/resume; the host-private path
+     token metadata are omitted or simplified; RLite `world_state` does not
+     materialize the `top_level_tools` declaration hash map and RLite initial
+     developer response items for model instructions/`multi_agent_role`/
+     `multi_agent_mode` are not emitted separately (classic developer text
+     matches); compaction response-id lookup is in-process completion order and
+     can drift after retries/cold resume; official 0.179.0 has no top-level
+     `compacted.context_window_id` — window identity is represented by
+     `first_window_id`/`previous_window_id`/`window_id` and token-budget
+     `context_window` developer messages; a custom official
+     `model_catalog_json` instructions template is not reflected in shadow
+     `base_instructions`; the host-private path
      prefix differs; official rollout files persist while the shadow is cleaned
      up; the child shadow emits the initial context before child events exist
      but its policy/model come from the parent/session defaults at
@@ -1765,4 +1793,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 650 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 651 passing)

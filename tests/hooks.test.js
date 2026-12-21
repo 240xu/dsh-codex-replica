@@ -23,13 +23,21 @@ import {
   modelRequestHookCharge,
   parseOfficialHookStatesToml,
 } from '../src/hooks.js'
-import { ensureShadowTranscript, hookTurnUuid } from '../src/hook-rollout.js'
+import { ensureShadowTranscript, hookTurnUuid, rememberCompactionResponseId, clearCompactionResponseIds } from '../src/hook-rollout.js'
 import {
   legacyPluginTrustPath,
   parseHooksTomlDocument,
   pluginContentHash,
 } from '../src/hook-config.js'
-import { shadowFragmentHash } from '../src/shadow-context.js'
+import {
+  buildInitialShadowContext,
+  shadowAgentsMd,
+  shadowBaseInstructions,
+  shadowFragmentHash,
+  shadowModelCatalogHashes,
+  shadowSummaryMessage,
+} from '../src/shadow-context.js'
+import { deferredToolNamesFromSearchOutput, toolSearchOutputPayload } from '../src/tool-search-output.js'
 import { hookChildEnv } from '../src/env.js'
 
 function officialCommandHookHash(eventLabel, command, { matcher, timeout = 600, async = false } = {}) {
@@ -2636,7 +2644,8 @@ test('shadow rollout transcript maps DSH session events to official response ite
     assert.equal(meta.payload.id, 'sess-shadow')
     assert.equal(meta.payload.cwd, dir)
     assert.equal(meta.payload.model_provider, 'mock')
-    assert.equal(meta.payload.base_instructions.text, 'SYS-PROMPT')
+    assert.equal(meta.payload.base_instructions.text.startsWith('You are Codex'), true)
+    assert.deepEqual(meta.payload.base_instructions.provenance, { type: 'model', model: 'gpt-5.5' })
     const turnContext = entries.find((entry) => entry.type === 'turn_context')
     assert.equal(turnContext.payload.turn_id, hookTurnUuid('sess-shadow', 1))
     const items = entries.filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
@@ -3591,6 +3600,7 @@ test('shadow rollout emits official initial developer context, world_state, and 
       snapshotEvents: () => events,
     }
     const outputs = join(dir, 'outputs')
+    rememberCompactionResponseId('sess-context', 'resp-compaction-1')
     const path = ensureShadowTranscript(session, {
       hookOutputDir: outputs,
       cwd: dir,
@@ -3635,7 +3645,8 @@ test('shadow rollout emits official initial developer context, world_state, and 
     assert.equal(worldState.environments.environments.local.shell, basename(process.env.SHELL || 'bash'))
     assert.equal(worldState.host_skills.body, developer.content[0].text.slice('<skills_instructions>'.length, -'</skills_instructions>'.length))
     assert.equal(worldState.skills.includeInstructions, true)
-    assert.deepEqual(worldState.model_catalog, null)
+    assert.equal(worldState.model_catalog, 'ea1a55de2973a50e2e404222c5499c24df5591ed')
+    assert.equal(worldState.model_catalog_change, '1249afa31bb6ca3f3209d8debe2bd75f03e223a0')
     const compacted = entries.find((entry) => entry.type === 'compacted')
     assert.ok(compacted)
     assert.deepEqual(Object.keys(compacted.payload).sort(), [
@@ -3651,14 +3662,20 @@ test('shadow rollout emits official initial developer context, world_state, and 
       'window_id',
       'window_number',
     ])
-    assert.equal(compacted.payload.message, 'PREAMBLE\nSUMMARY-X')
-    assert.equal(compacted.payload.latest_token_usage_record.response_id, 'resp-context-1')
-    assert.equal(compacted.payload.latest_token_usage_record.usage.total_tokens, 12)
-    assert.equal(compacted.payload.replacement_history, null)
+    assert.equal(compacted.payload.message, shadowSummaryMessage('SUMMARY-X'))
+    assert.equal(compacted.payload.latest_token_usage_record.response_id, 'resp-compaction-1')
+    assert.equal(compacted.payload.latest_token_usage_record.usage.total_tokens, 25)
+    assert.equal(Array.isArray(compacted.payload.replacement_history), true)
+    assert.equal(compacted.payload.window_number, 1)
+    assert.equal(compacted.payload.first_window_id, compacted.payload.previous_window_id)
+    assert.notEqual(compacted.payload.window_id, compacted.payload.first_window_id)
+    assert.equal(Array.isArray(compacted.payload.replacement_history_metadata), true)
+    assert.equal(compacted.payload.retained_context.user_messages[0].text, 'real prompt')
     const responseItems = entries.filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
     assert.equal(responseItems.some((item) => item.type === 'message' && item.role === 'user' && item.content?.[0]?.text === 'PREAMBLE\nSUMMARY-X'), false)
     assert.equal(responseItems.filter((item) => item.type === 'message' && item.role === 'user').length, 2)
   } finally {
+    clearCompactionResponseIds('sess-context')
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -4015,6 +4032,60 @@ test('requirements layer composition merges hooks high-priority-first and fails 
     const userLayer = managedOnly.layers.find((layer) => layer.layerId === 'user')
     assert.equal(userLayer.enabled, false)
     assert.equal(userLayer.disabledReason, 'disabled_by_allow_managed_hooks_only')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Round 7 shadow context hashes, RLite world state, AGENTS.md, and tool search payloads match official', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-round7-'))
+  try {
+    await writeFile(join(dir, 'AGENTS.md'), 'Use concise answers.\n', 'utf8')
+    assert.deepEqual(shadowModelCatalogHashes(), {
+      modelCatalog: 'ea1a55de2973a50e2e404222c5499c24df5591ed',
+      modelCatalogChange: '1249afa31bb6ca3f3209d8debe2bd75f03e223a0',
+    })
+    assert.equal(shadowBaseInstructions('gpt-5.5').length, 21459)
+    assert.equal(shadowBaseInstructions('gpt-6.2-sol').length, 25933)
+    const agents = shadowAgentsMd(dir)
+    assert.equal(agents.snapshot.directory, dir)
+    assert.equal(agents.snapshot.text, 'Use concise answers.\n')
+    assert.match(agents.userMessageText, /^# AGENTS\.md instructions for /)
+    const withAgents = buildInitialShadowContext({
+      sessionId: 'round7-agents',
+      cwd: dir,
+      model: 'gpt-5.5',
+      policy: { mode: 'read-only', workspaceRoot: dir, approval: 'ask' },
+    })
+    assert.equal(withAgents.worldStateWithoutInput.state.agents_md, undefined)
+    assert.equal(withAgents.worldStateWithoutInput.state.environments, undefined)
+    assert.equal(withAgents.agentsWorldStatePatch.full, false)
+    assert.equal(withAgents.agentsWorldStatePatch.state.agents_md.text, 'Use concise answers.\n')
+    assert.equal(withAgents.agentsUserMessage.content.length, 2)
+    const rlite = buildInitialShadowContext({
+      sessionId: 'round7-rlite',
+      cwd: dir,
+      model: 'gpt-6.2-sol',
+      policy: { mode: 'read-only', workspaceRoot: dir, approval: 'ask' },
+    })
+    assert.deepEqual(rlite.worldState.state.model, {
+      model: 'gpt-6.2-sol',
+      instructions: '440b3749b9afb75ffe5450aa278279d15894564e',
+    })
+    assert.deepEqual(rlite.worldState.state.multi_agent_mode, {
+      mode: 'explicitRequestOnly',
+      usage_hint_hash: '288fbaaba4ce0b63e4443b2df37dce92bfe45839',
+    })
+    assert.equal(rlite.worldState.state.multi_agent_usage_hint, '288fbaaba4ce0b63e4443b2df37dce92bfe45839')
+    assert.deepEqual(deferredToolNamesFromSearchOutput('Available deferred tools: spawn_agent'), ['spawn_agent'])
+    const payload = toolSearchOutputPayload(['spawn_agent'], new Map([
+      ['spawn_agent', { type: 'function', name: 'spawn_agent', description: 'Spawn a child agent.', parameters: { type: 'object' } }],
+    ]), {})
+    assert.equal(payload.length, 1)
+    assert.equal(payload[0].type, 'namespace')
+    assert.equal(payload[0].name, 'multi_agent_v1')
+    assert.equal(payload[0].tools[0].name, 'spawn_agent')
+    assert.equal(payload[0].tools[0].type, 'function')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

@@ -4,15 +4,19 @@
 // world-state fragment hashes.
 
 import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { buildSkillsInstructions, dshSkillsFromMessages } from './skills-instructions.js'
 import {
   environmentPermissionParts,
   normalizedWorkspaceRoots,
   permissionTextFor,
 } from './policy.js'
-import { profileFor } from './model-profiles.js'
+import { classicInstructionsText, loadGpt6Assets, profileFor } from './model-profiles.js'
+import { contextWindowIdsFor } from './token-budget-runtime.js'
+import { renderContextWindowBlocks } from './token-budget.js'
 
 function xmlEscape(value) {
   return String(value)
@@ -89,6 +93,196 @@ function sha1Fragment(role, text) {
 /** WorldStateHash::from_fragment for a developer input_text fragment. */
 export function shadowFragmentHash(role, text) {
   return sha1Fragment(role, text)
+}
+
+let modelCatalogProfiles
+
+function loadModelCatalogProfiles() {
+  if (modelCatalogProfiles !== undefined) return modelCatalogProfiles
+  try {
+    const path = fileURLToPath(new URL('../assets/model-profiles.json', import.meta.url))
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    modelCatalogProfiles = parsed?.models ?? {}
+  } catch {
+    modelCatalogProfiles = {}
+  }
+  return modelCatalogProfiles
+}
+
+/**
+ * Official world_state model_catalog / model_catalog_change hashes.
+ *
+ * Default Codex config has `hide_model_catalog_in_context` enabled, so the
+ * model_catalog section snapshots the empty/default state fragment; the
+ * model_catalog_change section hashes `spawn_agent_models_description` built
+ * from the picker models sorted by priority (service tiers are omitted unless
+ * `multi_agent_v2.expose_spawn_agent_service_tier` is enabled, which defaults
+ * to false).
+ */
+export function shadowModelCatalogHashes(options = {}) {
+  const modelCatalog = shadowFragmentHash(
+    'developer',
+    '<model_catalog>\nThe previous spawn_agent model catalog no longer applies.\n</model_catalog>',
+  )
+  const profiles = loadModelCatalogProfiles()
+  const visible = Object.entries(profiles)
+    .filter(([, entry]) => entry?.visibility === 'list' && entry?.showInPicker !== false)
+    .map(([slug, entry]) => ({ slug, ...entry }))
+    .sort((left, right) => (left.priority ?? 0) - (right.priority ?? 0))
+    .slice(0, 16)
+  let listing
+  if (visible.length === 0) {
+    listing = 'No picker-visible model overrides are currently loaded.'
+  } else {
+    const lines = visible.map((entry) => {
+      const efforts = (entry.supportedReasoningEfforts ?? [])
+        .map((preset) => `${preset.effort}${preset.effort === entry.defaultReasoningLevel ? ' (default)' : ''}`)
+        .join(', ')
+      const effortSuffix = efforts.length > 0 ? ` Reasoning efforts: ${efforts}.` : ''
+      const tiers = options.exposeSpawnAgentServiceTier === true
+        ? (entry.serviceTiers ?? []).map((tier) => tier.id).join(', ')
+        : ''
+      const tierSuffix = tiers.length > 0 ? ` Service tiers: ${tiers}.` : ''
+      return `- \`${entry.slug}\`: ${entry.description ?? ''}${effortSuffix}${tierSuffix}`
+    })
+    listing = `Available model overrides (optional; inherited parent model is preferred):\n${lines.join('\n')}`
+  }
+  const modelCatalogChange = createHash('sha1').update(listing, 'utf8').digest('hex')
+  return { modelCatalog, modelCatalogChange }
+}
+
+/** Official base_instructions text for the rollout session_meta record. */
+export function shadowBaseInstructions(model) {
+  const profile = profileFor(model)
+  if (profile?.useResponsesLite === true) {
+    try {
+      const instructions = loadGpt6Assets(model)?.instructions
+      if (typeof instructions === 'string' && instructions.length > 0) return instructions
+    } catch {
+      // Fall through to the classic instructions.
+    }
+  }
+  return classicInstructionsText(true)
+}
+
+let summaryPrefix
+
+export function shadowSummaryPrefix() {
+  if (summaryPrefix !== undefined) return summaryPrefix
+  try {
+    summaryPrefix = readFileSync(
+      fileURLToPath(new URL('../assets/gpt-5.5/compact/summary_prefix.md', import.meta.url)),
+      'utf8',
+    )
+  } catch {
+    summaryPrefix = ''
+  }
+  return summaryPrefix
+}
+
+export function shadowSummaryMessage(summary) {
+  return `${shadowSummaryPrefix()}\n${String(summary ?? '')}`
+}
+
+export function shadowCompHash(model) {
+  const profiles = loadModelCatalogProfiles()
+  const entry = profiles[model]
+  if (typeof entry?.compHash === 'string' && entry.compHash.length > 0) return entry.compHash
+  return profileFor(model)?.compHash ?? null
+}
+
+export function shadowMultiAgentVersion(model) {
+  const entry = loadModelCatalogProfiles()[model]
+  const version = entry?.multiAgentVersion ?? profileFor(model)?.multiAgentVersion
+  return version === 'v2' ? 'v2' : 'v1'
+}
+
+export function shadowRetainedRevision(seed) {
+  const hex = createHash('sha256').update(String(seed)).digest('hex')
+  return `retained_${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+
+const PROJECT_DOC_MAX_BYTES = 32_768
+const PROJECT_DOC_SEPARATOR = '\n\n--- project-doc ---\n\n'
+
+function findProjectRoot(cwd) {
+  let current = cwd
+  while (true) {
+    if (existsSync(join(current, '.git'))) return current
+    const parent = dirname(current)
+    if (parent === current) return cwd
+    current = parent
+  }
+}
+
+function isFile(path) {
+  try {
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
+function readAgentsChain(cwd) {
+  const root = findProjectRoot(cwd)
+  const directories = []
+  let current = cwd
+  while (true) {
+    directories.push(current)
+    if (current === root) break
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  directories.reverse()
+  const chain = []
+  for (const directory of directories) {
+    const override = join(directory, 'AGENTS.override.md')
+    const standard = join(directory, 'AGENTS.md')
+    if (isFile(override)) chain.push(override)
+    else if (isFile(standard)) chain.push(standard)
+  }
+  return chain
+}
+
+function utf8Prefix(bytes) {
+  let end = bytes.length
+  if (end === 0) return bytes
+  let index = end - 1
+  while (index >= 0 && (bytes[index] & 0xc0) === 0x80 && end - index <= 4) index -= 1
+  if (index < 0) return bytes
+  const lead = bytes[index]
+  const expected = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1
+  if (end - index < expected) end = index
+  return bytes.subarray(0, end)
+}
+
+/** Official AgentsMdSnapshot plus the model-visible AGENTS user message text. */
+export function shadowAgentsMd(cwd) {
+  if (typeof cwd !== 'string' || cwd.length === 0) return undefined
+  let remaining = PROJECT_DOC_MAX_BYTES
+  const pieces = []
+  for (const file of readAgentsChain(cwd)) {
+    if (remaining <= 0) break
+    try {
+      const buffer = readFileSync(file)
+      if (buffer.length === 0) continue
+      if (buffer.toString('utf8').trim().length === 0) continue
+      const piece = utf8Prefix(buffer.subarray(0, Math.min(buffer.length, remaining))).toString('utf8')
+      if (piece.length === 0) continue
+      pieces.push(piece)
+      remaining -= Buffer.byteLength(piece, 'utf8')
+      if (remaining <= 0) break
+    } catch {
+      // Discovery/read errors are best effort.
+    }
+  }
+  if (pieces.length === 0) return undefined
+  const text = pieces.join(PROJECT_DOC_SEPARATOR)
+  return {
+    snapshot: { directory: cwd, text },
+    userMessageText: `# AGENTS.md instructions for ${cwd}\n\n<INSTRUCTIONS>\n${text}\n</INSTRUCTIONS>`,
+  }
 }
 
 function deferredToolsMap(model, profile, isSubagent, isReview) {
@@ -180,6 +374,23 @@ export function buildInitialShadowContext(options = {}) {
   }
   const envParts = shadowEnvironmentParts(cwd, policy)
   const envContextText = shadowEnvironmentContext(cwd, envParts)
+  const agents = options.agentsMd !== undefined ? options.agentsMd : shadowAgentsMd(cwd)
+  const catalog = shadowModelCatalogHashes({
+    exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier === true,
+  })
+  const responsesLite = profile?.useResponsesLite === true
+  let rliteUsageHintHash
+  if (responsesLite) {
+    try {
+      const roleRoot = loadGpt6Assets(model)?.roleRoot ?? ''
+      const wrapped = roleRoot.includes('<multi_agent_role>')
+        ? roleRoot
+        : `<multi_agent_role>${roleRoot}</multi_agent_role>`
+      rliteUsageHintHash = shadowFragmentHash('developer', wrapped)
+    } catch {
+      rliteUsageHintHash = undefined
+    }
+  }
   let hostSkillsBody = null
   if (skillsInstructions.startsWith('<skills_instructions>') && skillsInstructions.endsWith('</skills_instructions>')) {
     hostSkillsBody = skillsInstructions.slice('<skills_instructions>'.length, -'</skills_instructions>'.length)
@@ -188,10 +399,23 @@ export function buildInitialShadowContext(options = {}) {
   }
   const collaborationInstructions = shadowFragmentHash('developer', '<collaboration_mode></collaboration_mode>')
   const permissionsHash = shadowFragmentHash('developer', permissionsFragment)
+  const environmentsState = {
+    environments: {
+      local: {
+        cwd: envParts.rawCwd,
+        status: 'available',
+        shell: envParts.rawShell,
+      },
+    },
+    current_date: envParts.current_date,
+    timezone: envParts.rawTimezone,
+    filesystem: envParts.filesystem,
+  }
+  const agentsSnapshot = agents?.snapshot ?? {}
   const worldState = {
     full: true,
     state: {
-      agents_md: {},
+      agents_md: agentsSnapshot,
       apps_instructions: false,
       collaboration_mode: {
         mode: 'default',
@@ -199,28 +423,22 @@ export function buildInitialShadowContext(options = {}) {
         instructions: collaborationInstructions,
       },
       context_window_guidance: '',
-      environments: {
-        environments: {
-          local: {
-            cwd: envParts.rawCwd,
-            status: 'available',
-            shell: envParts.rawShell,
-          },
-        },
-        current_date: envParts.current_date,
-        timezone: envParts.rawTimezone,
-        filesystem: envParts.filesystem,
-      },
+      environments: environmentsState,
       environments_instructions: false,
       git_attribution: false,
       ...(hostSkillsBody === null
         ? { host_skills: { body: null, includeInstructions: false } }
         : { host_skills: { body: hostSkillsBody, includeInstructions: true } }),
       managed_developer_instructions: {},
-      model,
-      model_catalog: null,
-      model_catalog_change: null,
-      multi_agent_mode: {},
+      model: responsesLite
+        ? { model, instructions: shadowFragmentHash('developer', shadowBaseInstructions(model)) }
+        : model,
+      model_catalog: catalog.modelCatalog,
+      model_catalog_change: catalog.modelCatalogChange,
+      multi_agent_mode: responsesLite && rliteUsageHintHash !== undefined
+        ? { mode: 'explicitRequestOnly', usage_hint_hash: rliteUsageHintHash }
+        : {},
+      ...(responsesLite && rliteUsageHintHash !== undefined ? { multi_agent_usage_hint: rliteUsageHintHash } : {}),
       permissions: {
         instructions: permissionsHash,
         approved_command_prefixes: [],
@@ -232,15 +450,50 @@ export function buildInitialShadowContext(options = {}) {
       tools: toolsMap,
     },
   }
+  const envUserMessageId = `msg_${createHash('sha1').update(`shadow-env\0${sessionId}\0${model}`).digest('hex')}`
+  const envContextUserMessage = {
+    type: 'message',
+    id: envUserMessageId,
+    role: 'user',
+    content: [{ type: 'input_text', text: envContextText }],
+  }
+  const worldStateWithoutInput = agents === undefined
+    ? undefined
+    : {
+        full: true,
+        state: Object.fromEntries(
+          Object.entries(worldState.state).filter(([key]) => key !== 'agents_md' && key !== 'environments'),
+        ),
+      }
+  const agentsWorldStatePatch = agents === undefined
+    ? undefined
+    : {
+        full: false,
+        state: {
+          agents_md: agents.snapshot,
+          environments: environmentsState,
+        },
+      }
+  const agentsUserMessage = agents === undefined
+    ? undefined
+    : {
+        type: 'message',
+        id: `msg_${createHash('sha1').update(`shadow-agents-env\0${sessionId}\0${model}`).digest('hex')}`,
+        role: 'user',
+        content: [
+          { type: 'input_text', text: agents.userMessageText },
+          { type: 'input_text', text: envContextText },
+        ],
+      }
   return {
     developerMessage,
     envContextText,
-    envContextUserMessage: {
-      type: 'message',
-      id: `msg_${createHash('sha1').update(`shadow-env\0${sessionId}\0${model}`).digest('hex')}`,
-      role: 'user',
-      content: [{ type: 'input_text', text: envContextText }],
-    },
+    envContextUserMessage,
+    agentsMd: agents,
+    agentsUserMessage,
+    agentsWorldStatePatch,
+    worldStateWithoutInput,
+    environmentsState,
     worldState,
     skillsInstructions,
     permissionsText,
@@ -249,19 +502,50 @@ export function buildInitialShadowContext(options = {}) {
   }
 }
 
-/** Official-shaped compacted record with the deterministically available fields. */
-export function buildCompactedRecord({ message, latestTokenUsageRecord } = {}) {
+/** Official token-budget context_window developer message. */
+export function shadowTokenBudgetContext({
+  sessionId,
+  windowNumber,
+  agentPath = '/root',
+  contextWindowAsToolOutput = false,
+}) {
+  const ids = contextWindowIdsFor(sessionId, windowNumber)
+  const blocks = renderContextWindowBlocks({
+    agentPath,
+    ...ids,
+    contextWindowAsToolOutput,
+  })
+  return {
+    type: 'message',
+    id: `msg_${createHash('sha1').update(`shadow-token-budget\0${sessionId}\0${windowNumber}`).digest('hex')}`,
+    role: 'developer',
+    content: blocks.map((text) => ({ type: 'input_text', text })),
+  }
+}
+
+/** Official-shaped compacted record. */
+export function buildCompactedRecord({
+  message,
+  replacementHistory = null,
+  replacementHistoryMetadata = null,
+  retainedContext = null,
+  windowNumber = null,
+  windowIds = null,
+  compactionResponseId = null,
+  latestTokenUsageRecord = null,
+  resumeMetadata = null,
+} = {}) {
   return {
     message: String(message ?? ''),
-    replacement_history: null,
-    replacement_history_metadata: null,
-    retained_context: null,
-    window_number: null,
-    first_window_id: null,
-    previous_window_id: null,
-    window_id: null,
-    compaction_response_id: null,
+    replacement_history: replacementHistory,
+    replacement_history_metadata: replacementHistoryMetadata,
+    retained_context: retainedContext,
+    window_number: windowNumber,
+    first_window_id: windowIds?.firstWindowId ?? null,
+    previous_window_id: windowIds?.previousWindowId ?? null,
+    window_id: windowIds?.currentWindowId ?? null,
+    compaction_response_id: compactionResponseId,
     latest_token_usage_record: latestTokenUsageRecord ?? null,
-    resume_metadata: null,
+    resume_metadata: resumeMetadata,
   }
 }

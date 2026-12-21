@@ -77,6 +77,7 @@ function queueAsyncHookResult(threadId, parsed) {
 }
 
 const directCompactionHookIds = new Set()
+const directCompactionSessionSkips = new Map()
 
 /**
  * Record that the caller already ran PreCompact/PostCompact hooks directly
@@ -88,6 +89,17 @@ export function markCompactionHooksHandled(compactionId) {
   if (typeof compactionId === 'string' && compactionId.length > 0) {
     directCompactionHookIds.add(compactionId)
   }
+}
+
+/** Skip the automatic marker hook for the next compaction of this session. */
+export function markCompactionHooksHandledForSession(sessionId) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return
+  directCompactionSessionSkips.set(id, (directCompactionSessionSkips.get(id) ?? 0) + 1)
+}
+
+export function clearCompactionHooksHandledForSession(sessionId) {
+  directCompactionSessionSkips.delete(String(sessionId ?? ''))
 }
 
 export function drainAsyncHookResults(threadId) {
@@ -2740,7 +2752,7 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
         cwd,
         model,
         session: agent?.session,
-        compactionTurnId: typeof options.turnId === 'string' ? options.turnId : undefined,
+        compactionTurnId: event === 'PostCompact' && typeof options.turnId === 'string' ? options.turnId : undefined,
       }),
     }),
     trigger,
@@ -3143,6 +3155,18 @@ export function registerHooks(ctx, options = {}) {
     }
     if (type !== 'compaction/start' && type !== 'compaction/end') return
     const directCompactionId = event?.data?.compactionId
+    if (type === 'compaction/start') {
+      const sessionId = String(session?.id ?? '')
+      const pending = directCompactionSessionSkips.get(sessionId) ?? 0
+      if (pending > 0) {
+        if (pending === 1) directCompactionSessionSkips.delete(sessionId)
+        else directCompactionSessionSkips.set(sessionId, pending - 1)
+        if (typeof directCompactionId === 'string' && directCompactionId.length > 0) {
+          directCompactionHookIds.add(directCompactionId)
+        }
+        return
+      }
+    }
     if (typeof directCompactionId === 'string' && directCompactionHookIds.has(directCompactionId)) {
       if (type === 'compaction/end') directCompactionHookIds.delete(directCompactionId)
       return
