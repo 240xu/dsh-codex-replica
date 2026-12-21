@@ -1045,6 +1045,37 @@ export function isAuxiliaryRequestPurpose(purpose) {
   return AUXILIARY_REQUEST_PURPOSES.has(purpose)
 }
 
+const FORK_INCREMENTAL_TOOLS_UPDATE = 'This is an incremental tools update. Previously declared tools remain available for direct calls unless explicitly marked unavailable. If a tool is redefined here, its latest definition replaces the earlier one.'
+const FORK_HOST_SKILLS_UPDATE = '<skills_instructions>\n## Host skills update\nHost skills are not listed automatically. Explicit skill mentions can still be resolved when available.\n</skills_instructions>'
+const FORK_SKILLS_UPDATE = '<skills_instructions>\n## Skills update\nSelected-environment skills are not listed automatically. Explicit skill mentions can still be resolved when available.\n</skills_instructions>'
+
+function incrementalAdditionalTools(parentInput, childTools) {
+  if (!Array.isArray(childTools) || childTools.length === 0) return []
+  const parentToolsItem = parentInput.find((item) => item?.type === 'additional_tools')
+  if (parentToolsItem === undefined) return []
+  const parentByNamespace = new Map()
+  for (const namespace of parentToolsItem.tools ?? []) {
+    if (typeof namespace?.name !== 'string') continue
+    parentByNamespace.set(namespace.name, namespace)
+  }
+  const changedNamespaces = []
+  for (const namespace of childTools) {
+    const parentNamespace = parentByNamespace.get(namespace.name)
+    const parentTools = new Map()
+    for (const tool of parentNamespace?.tools ?? []) {
+      if (typeof tool?.name === 'string') parentTools.set(tool.name, tool)
+    }
+    const changedTools = []
+    for (const tool of namespace.tools ?? []) {
+      const previous = parentTools.get(tool?.name)
+      if (previous === undefined || JSON.stringify(previous) !== JSON.stringify(tool)) changedTools.push(tool)
+    }
+    if (changedTools.length === 0) continue
+    changedNamespaces.push({ ...namespace, tools: changedTools })
+  }
+  return changedNamespaces
+}
+
 // DSH auxiliary LLM calls (session-title, auto-review, timeline-report) are not
 // Codex agent turns: keep their own system/user messages and do not inject the
 // Codex base prompt, permissions/skills/tools developer context, environment
@@ -1514,6 +1545,34 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         content: [{ type: 'input_text', text: childRole }],
       })
     }
+    if (forkParentHistory) {
+      const childAdditionalTools = buildRliteAdditionalTools({
+        rlite,
+        options,
+        config,
+        isReview,
+        isSubagent,
+        forkSnapshot,
+        modelProfile,
+        legacyRliteSurface,
+        skillsToolsVisible,
+      })
+      const incrementalTools = incrementalAdditionalTools(parentInput, childAdditionalTools)
+      if (incrementalTools.length > 0) {
+        input.push({
+          type: 'message',
+          id: stableId('msg', FORK_INCREMENTAL_TOOLS_UPDATE),
+          role: 'developer',
+          content: [{ type: 'input_text', text: FORK_INCREMENTAL_TOOLS_UPDATE }],
+        })
+        input.push({
+          type: 'additional_tools',
+          id: stableId('at', JSON.stringify(incrementalTools)),
+          role: 'developer',
+          tools: incrementalTools,
+        })
+      }
+    }
     const parentToolNames = new Set()
     for (const item of parentInput) {
       if (item?.type !== 'additional_tools') continue
@@ -1536,15 +1595,40 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         content: [{ type: 'input_text', text: removedText }],
       })
     }
+    const forkSkillsParts = []
+    if (forkParentHistory && isSubagent && spawnedSettings?.skills !== undefined) {
+      const roleSkills = spawnedSettings.skills
+      if (roleSkills.includeInstructions === false) {
+        forkSkillsParts.push(FORK_HOST_SKILLS_UPDATE, FORK_SKILLS_UPDATE)
+      } else if (roleSkills.bundledEnabled === false
+        || (Array.isArray(roleSkills.disabledNames) && roleSkills.disabledNames.length > 0)) {
+        const roleSkillsText = buildSkillsInstructions(
+          config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'),
+          modelProfile?.includeSkillsUsageInstructions !== false,
+          dshSkills,
+          {
+            cwd: config.__cwd || config.cwd,
+            pathlessHostSkills: config.pathlessHostSkills === true,
+            trustProject: config.hooksTrustProject === true,
+            requirementsLayers: config.requirementsLayers,
+            requirementsPath: config.requirementsPath,
+            disabledSkillNames: roleSkills.disabledNames,
+            disableBundledSkills: roleSkills.bundledEnabled === false ? true : undefined,
+          },
+        )
+        if (roleSkillsText.trim().length > 0) forkSkillsParts.push(roleSkillsText)
+      }
+    }
     const mode = wrapMultiAgentTag(
       multiAgentConfig.v2.multiAgentModeHintText ?? (effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit),
       'multi_agent_mode',
     )
+    const modeContent = [...forkSkillsParts, mode]
     input.push({
       type: 'message',
-      id: stableId('msg', mode),
+      id: stableId('msg', modeContent.join('\u0000')),
       role: 'developer',
-      content: [{ type: 'input_text', text: mode }],
+      content: modeContent.map((text) => ({ type: 'input_text', text })),
     })
     const author = forkSnapshot.authorPath ?? '/root'
     const recipient = forkSnapshot.taskPath

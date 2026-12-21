@@ -840,6 +840,21 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     body unit test (suite 696 tests). Remaining: role feature/skill
     restrictions with full-history forks (incremental tools/skills update
     messages), role skill path selectors, environment filtering.
+30. [x] **Round 16 full-history fork role restrictions** — Full-history forks
+    with role feature/skill restrictions now match official incremental
+    updates: changed tool declarations emit the official incremental-tools
+    update developer message followed by a delta `additional_tools` item
+    containing only changed namespace/tool entries; the removed-tools message
+    then follows; role `skills.include_instructions = false` emits the two
+    official Host skills/Skills update blocks, while role `skills.config`
+    name-disables and `skills.bundled.enabled = false` emit the full filtered
+    skills catalog; both skills forms are merged into the child mode-hint
+    developer message before the NEW_TASK agent message. Added parity
+    scenarios `rlite-multiagent-config-role-fork-all-restricted` and
+    `rlite-multiagent-config-role-fork-all-skills`; fork-all role and existing
+    fork-none/multiagent scenarios remain green (unit suite 696 tests).
+    Remaining: role skill path selectors, nickname candidates, environment
+    filtering with environment_ids, queue-only cold send_message.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

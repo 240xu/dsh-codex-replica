@@ -4545,6 +4545,126 @@ config_file = "./researcher.toml"
   }
 }
 
+function rliteMultiAgentConfigRoleForkAllRestrictedScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a restricted researcher child with full history, wait for it, and report.',
+    codexHomeFiles: {
+      'config.toml': `[features]
+fast_mode = true
+
+[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_model_overrides = true
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`,
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\nfeatures = { shell_tool = false }\nskills = { include_instructions = false }\n',
+    },
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_forkall_r_1'], notContains: 'call_wait_forkall_r_1' },
+          output: [{
+            id: 'fc_wait_forkall_r_1', type: 'function_call', status: 'completed', call_id: 'call_wait_forkall_r_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_forkall_r_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_forkall_r_1' },
+          output: [{
+            id: 'fc_spawn_forkall_r_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_forkall_r_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              agent_type: 'researcher',
+              service_tier: 'priority',
+              fork_turns: 'all',
+              message: 'Reply with exactly CHILD-OK. Do not call any tools.',
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentConfigRoleForkAllSkillsScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a researcher child with full history and filtered skills, wait for it, and report.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_model_overrides = true
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`,
+      'researcher.toml': 'developer_instructions = "ROLE-DEV-INSTRUCTIONS"\nskills = { bundled = { enabled = false }, config = [{ name = "disabled-skill", enabled = false }] }\n',
+      'skills/disabled-skill/SKILL.md': '---\nname: disabled-skill\ndescription: Disabled parity skill.\n---\n\n# Disabled Skill\n',
+      'skills/kept-skill/SKILL.md': '---\nname: kept-skill\ndescription: Kept parity skill.\n---\n\n# Kept Skill\n',
+      'skills/.system/bundled-skill/SKILL.md': '---\nname: bundled-skill\ndescription: Bundled parity skill.\n---\n\n# Bundled Skill\n',
+    },
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_forkall_s_1'], notContains: 'call_wait_forkall_s_1' },
+          output: [{
+            id: 'fc_wait_forkall_s_1', type: 'function_call', status: 'completed', call_id: 'call_wait_forkall_s_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_forkall_s_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_forkall_s_1' },
+          output: [{
+            id: 'fc_spawn_forkall_s_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_forkall_s_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              agent_type: 'researcher',
+              fork_turns: 'all',
+              message: 'Reply with exactly CHILD-OK. Do not call any tools.',
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
 function rliteMultiAgentForkNonePlaintextScenario() {
   const childMeta = '"agent_name":"/root/worker"'
   const rootMeta = '"agent_name":"/root"'
@@ -9912,6 +10032,10 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMultiAgentConfigRoleSkillsScenario()]
   : args.scenario === 'rlite-multiagent-config-role-fork-all'
     ? [rliteMultiAgentConfigRoleForkAllScenario()]
+  : args.scenario === 'rlite-multiagent-config-role-fork-all-restricted'
+    ? [rliteMultiAgentConfigRoleForkAllRestrictedScenario()]
+  : args.scenario === 'rlite-multiagent-config-role-fork-all-skills'
+    ? [rliteMultiAgentConfigRoleForkAllSkillsScenario()]
   : args.scenario === 'multiagent'
     ? [
       classicMultiAgentScenario(),
@@ -9937,6 +10061,8 @@ const scenarios = args.scenario === 'tools'
       rliteMultiAgentConfigNamespaceCallScenario(),
       rliteMultiAgentConfigRoleSkillsScenario(),
       rliteMultiAgentConfigRoleForkAllScenario(),
+      rliteMultiAgentConfigRoleForkAllRestrictedScenario(),
+      rliteMultiAgentConfigRoleForkAllSkillsScenario(),
     ]
   : args.scenario === 'tty'
     ? [ttyScenario()]
