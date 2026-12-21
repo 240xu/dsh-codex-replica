@@ -869,7 +869,9 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     `skills.config` path selectors (`{ path = "...", enabled = false }`) now
     filter catalog rows by canonical skill path and are covered by the skills
     instructions unit test. Extended `classic-multiagent-config-schema` with
-    `usage_hint_text` (unit suite 696 tests). Remaining: nickname candidates,
+    `usage_hint_text` (unit suite 696 tests). Parity harnesses now derive the
+    pinned `TZ` from `/etc/localtime` (fallback env/Intl) so official Codex and
+    DSH stay aligned after host timezone changes. Remaining: nickname candidates,
     environment filtering with environment_ids, queue-only cold send_message.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
