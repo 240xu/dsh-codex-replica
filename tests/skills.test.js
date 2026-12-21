@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildResponsesRequest, buildSkillsInstructions } from '../src/responses-transport.js'
 import { applyCodexTransportDefaults } from '../src/responses-transport.js'
@@ -644,7 +644,6 @@ test('host-read skills fallback serves CODEX_HOME host skills with official outp
         'C:/absolute',
         'references//guide.md',
         '%2e%2e/hidden',
-        '',
       ]) {
         await assert.rejects(
           () => tools.get('skills__read').execute({ package: 'custom-skill', resource }, { agent, signal: undefined }),
@@ -652,6 +651,14 @@ test('host-read skills fallback serves CODEX_HOME host skills with official outp
           resource,
         )
       }
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'custom-skill', resource: '' }, { agent, signal: undefined }),
+        /resource must be non-empty, contain no control characters, and be at most 2048 bytes/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: '' }, { agent, signal: undefined }),
+        /package must be non-empty, contain no control characters, and be at most 2048 bytes/,
+      )
       for (const resource of ['escape.txt', 'linked-dir/guide.md', 'missing.txt']) {
         await assert.rejects(
           () => tools.get('skills__read').execute({ package: 'custom-skill', resource }, { agent, signal: undefined }),
@@ -682,6 +689,171 @@ test('host-read skills fallback serves CODEX_HOME host skills with official outp
     }
   } finally {
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('host-read fallback covers project/home roots, disabled/hidden rules, duplicates and official pagination', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-host-roots-'))
+  const homeDir = homedir()
+  const homeSkills = join(homeDir, '.agents', 'skills')
+  try {
+    await rm(homeSkills, { recursive: true, force: true })
+    const codexHome = join(root, 'codex-home')
+    const workspace = join(root, 'workspace')
+    const outside = join(root, 'outside')
+    await mkdir(join(workspace, '.codex'), { recursive: true })
+    await mkdir(outside, { recursive: true })
+    const put = async (base, rel, name, desc, body = `BODY-${name}`, policy) => {
+      const dir = join(base, rel)
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${desc}\n---\n\n${body}\n`, 'utf8')
+      if (policy !== undefined) {
+        await mkdir(join(dir, 'agents'), { recursive: true })
+        await writeFile(join(dir, 'agents', 'openai.yaml'), policy, 'utf8')
+      }
+      return dir
+    }
+    await put(join(workspace, '.codex/skills'), 'proj-codex', 'proj-codex', 'Project codex skill.', 'PROJ-CODEX')
+    await put(join(workspace, '.agents/skills'), 'proj-agents', 'proj-agents', 'Project agents skill.', 'PROJ-AGENTS')
+    await writeFile(join(workspace, '.codex', 'config.toml'), '[[skills.config]]\nname = "proj-codex"\nenabled = false\n', 'utf8')
+    await put(homeSkills, 'home-skill', 'home-skill', 'Home agents skill.', 'HOME-BODY')
+    const userSkills = join(codexHome, 'skills')
+    await put(userSkills, 'user-skill', 'user-skill', 'User skill.', 'USER-BODY')
+    await put(userSkills, 'dup-a', 'dup', 'Dup A.', 'DUP-A')
+    await put(userSkills, 'dup-b', 'dup', 'Dup B.', 'DUP-B')
+    await put(userSkills, 'reserved-uri', 'skill://notes', 'Reserved uri.', 'RES-URI')
+    await put(userSkills, 'reserved-alias', 'r0/notes', 'Reserved alias.', 'RES-ALIAS')
+    await put(userSkills, 'hidden-skill', 'hidden-skill', 'Hidden skill.', 'HIDDEN', 'policy:\n  allow_implicit_invocation: false\n')
+    await writeFile(join(userSkills, 'hidden-skill', 'keep.txt'), 'HIDDEN-KEEP\n', 'utf8')
+    const disabledPath = await put(userSkills, 'disabled-path', 'disabled-path', 'Disabled by path.', 'DISABLED-PATH')
+    await put(userSkills, 'disabled-name', 'disabled-name', 'Disabled by name.', 'DISABLED-NAME')
+    await put(userSkills, 'product-chatgpt', 'product-chatgpt', 'ChatGPT only.', 'CHATGPT', 'policy:\n  products: [chatgpt]\n')
+    await put(userSkills, 'product-codex', 'product-codex', 'Codex allowed.', 'CODEX', 'policy:\n  products: [codex]\n')
+    for (let i = 0; i < 22; i += 1) {
+      const n = String(i).padStart(2, '0')
+      await put(userSkills, `bulk-${n}`, `bulk-${n}`, `Bulk ${n}.`)
+    }
+    // Symlink escapes from each allowed boundary are skipped.
+    await put(outside, 'escaped-codex', 'escaped-codex', 'Escaped codex.')
+    await put(outside, 'escaped-home', 'escaped-home', 'Escaped home.')
+    await symlink(join(outside, 'escaped-codex'), join(workspace, '.codex/skills/escaped-link'))
+    await symlink(join(outside, 'escaped-home'), join(homeSkills, 'escaped-link'))
+    await writeFile(join(codexHome, 'config.toml'), `[skills.bundled]\nenabled = false\n\n[[skills.config]]\nname = "disabled-name"\nenabled = false\n\n[[skills.config]]\npath = ${JSON.stringify(join(disabledPath, 'SKILL.md'))}\nenabled = false\n`, 'utf8')
+
+    const { registerTools } = await import('../src/tools.js')
+    const tools = new Map()
+    const ctx = {
+      tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+      get: () => undefined,
+      workingDirectory: { async ensure() { return workspace } },
+    }
+    const dispose = registerTools(ctx, { codexHome, pathlessHostSkills: true, includeDshSkills: false })
+    try {
+      const agent = { id: 'host-roots-agent', session: { id: 'host-roots-session' } }
+      const listAll = []
+      let page = await tools.get('skills__list').execute({}, { agent, signal: undefined })
+      const firstPage = page
+      assert.equal(page.skills.length, 20)
+      assert.match(page.next_cursor, /^[0-9a-f]{16}:20:524288$/)
+      listAll.push(...page.skills)
+      while (page.next_cursor !== null) {
+        page = await tools.get('skills__list').execute({ cursor: page.next_cursor }, { agent, signal: undefined })
+        listAll.push(...page.skills)
+      }
+      const names = listAll.map((entry) => entry.name)
+      assert.deepEqual(names.slice(0, 2), ['proj-agents', 'proj-codex'])
+      assert.equal(names.includes('home-skill'), true)
+      assert.equal(names.includes('hidden-skill'), false)
+      assert.equal(names.includes('disabled-name'), false)
+      assert.equal(names.includes('disabled-path'), false)
+      assert.equal(names.includes('product-chatgpt'), false)
+      assert.equal(names.includes('product-codex'), true)
+      assert.equal(names.includes('escaped-codex'), false)
+      assert.equal(names.includes('escaped-home'), false)
+      assert.equal(names.filter((name) => name === 'dup').length, 2)
+      const dupEntries = listAll.filter((entry) => entry.name === 'dup')
+      assert.match(dupEntries[0].package, /^dup@[0-9a-f]{8}$/)
+      assert.match(dupEntries[1].package, /^dup@[0-9a-f]{8}$/)
+      assert.notEqual(dupEntries[0].package, dupEntries[1].package)
+      const reserved = listAll.filter((entry) => entry.name === 'skill://notes' || entry.name === 'r0/notes')
+      assert.deepEqual(reserved.map((entry) => entry.package).sort(), [
+        'host:r0/notes@' + reserved.find((entry) => entry.name === 'r0/notes').package.slice('host:r0/notes@'.length),
+        'host:skill://notes@' + reserved.find((entry) => entry.name === 'skill://notes').package.slice('host:skill://notes@'.length),
+      ])
+      const listHost = await tools.get('skills__list').execute({ authority: { kind: 'host' } }, { agent, signal: undefined })
+      assert.deepEqual(listHost.skills.map((entry) => entry.package), firstPage.skills.map((entry) => entry.package))
+      assert.equal((await tools.get('skills__list').execute({ plugin: 'custom-skill' }, { agent, signal: undefined })).skills.length, 0)
+
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'dup' }, { agent, signal: undefined }),
+        /Ambiguous skill name\. Retry skills\.read with one of these package values: dup@[0-9a-f]{8} \(host\), dup@[0-9a-f]{8} \(host\)/,
+      )
+      for (const [index, entry] of dupEntries.entries()) {
+        const result = await tools.get('skills__read').execute({ package: entry.package }, { agent, signal: undefined })
+        assert.equal(result.contents, `---\nname: dup\ndescription: Dup ${index === 0 ? 'A' : 'B'}.\n---\n\nDUP-${index === 0 ? 'A' : 'B'}\n`)
+      }
+      const hidden = await tools.get('skills__read').execute({ package: 'hidden-skill', resource: 'keep.txt' }, { agent, signal: undefined })
+      assert.equal(hidden.contents, 'HIDDEN-KEEP\n')
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'disabled-name' }, { agent, signal: undefined }),
+        /skill package is not available/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'disabled-path' }, { agent, signal: undefined }),
+        /skill package is not available/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'product-chatgpt' }, { agent, signal: undefined }),
+        /skill package is not available/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__list').execute({ cursor: 'bogus' }, { agent, signal: undefined }),
+        /skills\.list cursor is invalid/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__list').execute({ cursor: '0000000000000000:0:524288' }, { agent, signal: undefined }),
+        /skills\.list cursor is stale; restart from the first page/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'user-skill', cursor: '0000000000000000:0' }, { agent, signal: undefined }),
+        /skills\.read cursor is stale; restart from the first page/,
+      )
+
+      // Read pagination uses the official 512 KiB response budget and byte offsets.
+      const big = 'x'.repeat(600000)
+      await writeFile(join(userSkills, 'user-skill', 'big.txt'), big, 'utf8')
+      const firstBig = await tools.get('skills__read').execute({ package: 'user-skill', resource: 'big.txt' }, { agent, signal: undefined })
+      assert.match(firstBig.next_cursor, /^[0-9a-f]{16}:\d+$/)
+      assert.ok(firstBig.contents.length > 500000 && firstBig.contents.length < 530000)
+      const secondBig = await tools.get('skills__read').execute({ package: 'user-skill', resource: 'big.txt', cursor: firstBig.next_cursor }, { agent, signal: undefined })
+      assert.equal(secondBig.next_cursor, null)
+      assert.equal(firstBig.contents + secondBig.contents, big)
+      const fingerprint = firstBig.next_cursor.split(':')[0]
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'user-skill', resource: 'big.txt', cursor: `${fingerprint}:999999999` }, { agent, signal: undefined }),
+        /skills\.read cursor is invalid/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'user-skill', resource: 'big.txt', cursor: `${fingerprint}:1:2` }, { agent, signal: undefined }),
+        /skills\.read cursor is invalid/,
+      )
+    } finally {
+      await dispose()
+    }
+
+    // Direct discovery with an injected admin root additionally covers the Admin scope and boundary.
+    const adminRoot = join(root, 'admin-skills')
+    await put(adminRoot, 'admin-skill', 'admin-skill', 'Admin skill.', 'ADMIN')
+    await put(outside, 'escaped-admin', 'escaped-admin', 'Escaped admin.')
+    await symlink(join(outside, 'escaped-admin'), join(adminRoot, 'escaped-link'))
+    const { discoverHostSkills } = await import('../src/skills-discovery.js')
+    const discovered = discoverHostSkills({ codexHome, cwd: workspace, home: homeDir, adminRoot })
+    const adminNames = discovered.filter((skill) => skill.scope === 'Admin').map((skill) => skill.name)
+    assert.deepEqual(adminNames, ['admin-skill'])
+    assert.equal(discovered.some((skill) => skill.name.startsWith('escaped-')), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+    await rm(homeSkills, { recursive: true, force: true })
   }
 })
 

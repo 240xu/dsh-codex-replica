@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { buildSkillsInstructions } from '../src/responses-transport.js'
+import { hostReadLocator } from '../src/skills-host-hash.js'
 
 function frontmatter(name, description = 'Desc', extra = '') {
   return `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n${extra}`
@@ -402,6 +403,81 @@ A skill is a set of local instructions to follow that is stored in a \`SKILL.md\
     assert.match(withUsage, /- Discovery: The list above is the skills available in this session \(name\)\. Skill bodies live on disk\./)
     assert.match(withUsage, /pass the listed name as `package` to `skills\.read`/)
     assert.equal(withUsage.includes('### Skill roots'), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('pathless host prompt rows qualify duplicate/reserved names and honor config visibility', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-skills-pathless-config-'))
+  try {
+    const codexHome = join(root, 'codex')
+    const cwd = join(root, 'project')
+    await mkdir(cwd, { recursive: true })
+    await putSkill(codexHome, 'skills/.system/sys-skill', frontmatter('sys-skill'))
+    await putSkill(codexHome, 'skills/user-skill', frontmatter('user-skill'))
+    await putSkill(codexHome, 'skills/dup-a', frontmatter('dup'))
+    await putSkill(codexHome, 'skills/dup-b', frontmatter('dup'))
+    await putSkill(codexHome, 'skills/reserved-uri', frontmatter('skill://notes'))
+    await putSkill(codexHome, 'skills/reserved-alias', frontmatter('r0/notes'))
+    await putSkill(codexHome, 'skills/hidden-skill', frontmatter('hidden-skill'))
+    await putPolicy(codexHome, 'skills/hidden-skill', 'policy:\n  allow_implicit_invocation: false\n')
+    const disabledDir = await putSkill(codexHome, 'skills/disabled-path', frontmatter('disabled-path'))
+    await putSkill(codexHome, 'skills/disabled-name', frontmatter('disabled-name'))
+    await writeFile(join(codexHome, 'config.toml'), `[skills.bundled]\nenabled = false\n\n[[skills.config]]\nname = "disabled-name"\nenabled = false\n\n[[skills.config]]\npath = ${JSON.stringify(join(disabledDir, 'SKILL.md'))}\nenabled = false\n`)
+    const output = buildSkillsInstructions(codexHome, true, [], { cwd, pathlessHostSkills: true })
+    const { available } = sections(output)
+    const dupA = join(await realpath(join(codexHome, 'skills/dup-a/SKILL.md')))
+    const dupB = join(await realpath(join(codexHome, 'skills/dup-b/SKILL.md')))
+    const reservedUri = join(await realpath(join(codexHome, 'skills/reserved-uri/SKILL.md')))
+    const reservedAlias = join(await realpath(join(codexHome, 'skills/reserved-alias/SKILL.md')))
+    assert.deepEqual(available, [
+      `- ${hostReadLocator({ name: 'dup', canonicalPath: dupA })}`,
+      `- ${hostReadLocator({ name: 'dup', canonicalPath: dupB })}`,
+      `- ${hostReadLocator({ name: 'r0/notes', canonicalPath: reservedAlias })}`,
+      `- ${hostReadLocator({ name: 'skill://notes', canonicalPath: reservedUri })}`,
+      '- user-skill',
+    ])
+
+    // A later name rule re-enables a path-disabled skill; project config rules are ignored.
+    await putSkill(cwd, '.codex/skills/project-skill', frontmatter('project-skill'))
+    await writeFile(join(cwd, '.codex', 'config.toml'), '[[skills.config]]\nname = "project-skill"\nenabled = false\n')
+    await writeFile(join(codexHome, 'config.toml'), `[skills.bundled]\nenabled = false\n\n[[skills.config]]\npath = ${JSON.stringify(join(disabledDir, 'SKILL.md'))}\nenabled = false\n\n[[skills.config]]\nname = "disabled-name"\nenabled = false\n\n[[skills.config]]\nname = "disabled-path"\nenabled = true\n`)
+    const reenabled = buildSkillsInstructions(codexHome, true, [], { cwd, pathlessHostSkills: true })
+    const reenabledRows = sections(reenabled).available
+    assert.equal(reenabledRows.includes('- disabled-path'), true)
+    assert.equal(reenabledRows.includes('- disabled-name'), false)
+    assert.equal(reenabledRows.includes('- project-skill'), true)
+    assert.equal(reenabledRows.includes('- sys-skill'), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('host plugin cache skills expose namespace/plugin metadata and enabled filtering', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-skills-plugin-'))
+  try {
+    const codexHome = join(root, 'codex')
+    const cwd = join(root, 'workspace')
+    await mkdir(cwd, { recursive: true })
+    const putPlugin = async (marketplace, plugin, version, name, skillName) => {
+      const pluginRoot = join(codexHome, 'plugins', 'cache', marketplace, plugin, version)
+      await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+      await writeFile(join(pluginRoot, '.codex-plugin', 'plugin.json'), JSON.stringify({ name, version, skills: ['./skills'] }), 'utf8')
+      await putSkill(pluginRoot, `skills/${skillName}`, `---\nname: ${skillName}\ndescription: Plugin ${skillName} skill.\n---\n`)
+      await writeFile(join(pluginRoot, `skills/${skillName}`, 'keep.txt'), `${skillName}-KEEP\n`, 'utf8')
+    }
+    await putPlugin('local', 'demo', '1.0.0', 'demo', 'demo-skill')
+    await putPlugin('local', 'off', '1.0.0', 'off', 'off-skill')
+    await writeFile(join(codexHome, 'plugins', 'cache', 'local', 'demo', '.codex-remote-plugin-install.json'), JSON.stringify({ schema_version: 1, remote_plugin_id: 'remote-demo' }), 'utf8')
+    await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n\n[plugins."demo@local"]\nenabled = true\n\n[plugins."off@local"]\nenabled = false\n', 'utf8')
+    const { discoverHostSkills } = await import('../src/skills-discovery.js')
+    const discovered = discoverHostSkills({ codexHome, cwd, home: join(root, 'home') })
+    const pluginSkills = discovered.filter((skill) => skill.rootKind === 'plugin')
+    assert.deepEqual(pluginSkills.map((skill) => skill.name), ['demo:demo-skill'])
+    assert.equal(pluginSkills[0].pluginId, 'demo@local')
+    assert.equal(pluginSkills[0].remotePluginId, 'remote-demo')
+    assert.equal(discovered.some((skill) => skill.name === 'off:off-skill'), false)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

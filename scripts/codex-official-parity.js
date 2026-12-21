@@ -2318,6 +2318,184 @@ text(JSON.stringify(out));
   }
 }
 
+function rliteHostSkillsRootsScenario() {
+  const source = `const out = {};
+const summarize = (r) => ({ count: r.skills.length, next_cursor: r.next_cursor, warnings: r.warnings, first: r.skills[0] || null, last: r.skills[r.skills.length - 1] || null });
+let page = await tools.skills__list({});
+out.listPages = [summarize(page)];
+const all = [...page.skills];
+while (page.next_cursor) {
+  page = await tools.skills__list({ cursor: page.next_cursor });
+  out.listPages.push(summarize(page));
+  all.push(...page.skills);
+}
+out.all = all.map((s) => ({ name: s.name, package: s.package, description: s.description.slice(0, 40) }));
+out.dup = all.filter((s) => s.name === "dup");
+out.reserved = all.filter((s) => s.name.startsWith("skill://") || s.name.startsWith("r0/"));
+out.hiddenListed = all.some((s) => s.name === "hidden-skill");
+out.disabledListed = all.filter((s) => s.name === "disabled-name" || s.name === "disabled-path");
+out.productListed = all.filter((s) => s.name === "product-chatgpt" || s.name === "product-codex");
+const read = async (args) => { try { return await tools.skills__read(args); } catch (e) { return { error: String(e && e.message || e) }; } };
+out.readDupBare = await read({ package: "dup" });
+out.readDupLocators = [];
+for (const s of out.dup) { const r = await read({ package: s.package }); out.readDupLocators.push({ package: s.package, contents: r.contents, error: r.error }); }
+out.readReserved = [];
+for (const s of out.reserved) { const r = await read({ package: s.package }); out.readReserved.push({ package: s.package, contents: r.contents, error: r.error }); }
+out.readHidden = await read({ package: "hidden-skill" });
+out.readHiddenResource = await read({ package: "hidden-skill", resource: "keep.txt" });
+out.readDisabledName = await read({ package: "disabled-name" });
+out.readDisabledPath = await read({ package: "disabled-path" });
+out.readProductExcluded = await read({ package: "product-chatgpt" });
+out.readTraversal = await read({ package: "user-skill", resource: "../hidden-skill/SKILL.md" });
+out.readEmptyResource = await read({ package: "user-skill", resource: "" });
+out.readBadCursor = await read({ package: "user-skill", cursor: "bogus" });
+out.readStaleCursor = await read({ package: "user-skill", cursor: "0000000000000000:0" });
+out.listPlugin = await tools.skills__list({ plugin: "custom-skill" });
+try { await tools.skills__list({ cursor: "bogus" }); out.listBadCursor = "no-error"; } catch (e) { out.listBadCursor = String(e && e.message || e); }
+try { await tools.skills__list({ cursor: "0000000000000000:0:524288" }); out.listStaleCursor = "no-error"; } catch (e) { out.listStaleCursor = String(e && e.message || e); }
+text(JSON.stringify(out));`
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'List and read host skills across roots from code mode.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    gitInit: true,
+    codexHomeFiles: {
+      'config.toml': '[skills.bundled]\nenabled = false\n\n[[skills.config]]\nname = "disabled-name"\nenabled = false\n\n[[skills.config]]\npath = "{{CODEX_HOME}}/skills/disabled-path/SKILL.md"\nenabled = false\n',
+      'skills/user-skill/SKILL.md': '---\nname: user-skill\ndescription: User skill.\n---\n\nUSER-BODY\n',
+      'skills/user-skill/keep.txt': 'USER-KEEP\n',
+      'skills/dup-a/SKILL.md': '---\nname: dup\ndescription: Dup A.\n---\n\nDUP-CONTENT-A\n',
+      'skills/dup-b/SKILL.md': '---\nname: dup\ndescription: Dup B.\n---\n\nDUP-CONTENT-B\n',
+      'skills/reserved-uri/SKILL.md': '---\nname: skill://notes\ndescription: Reserved uri name.\n---\n\nRESERVED-URI\n',
+      'skills/reserved-alias/SKILL.md': '---\nname: r0/notes\ndescription: Reserved alias name.\n---\n\nRESERVED-ALIAS\n',
+      'skills/hidden-skill/SKILL.md': '---\nname: hidden-skill\ndescription: Hidden skill.\n---\n\nHIDDEN-CONTENT\n',
+      'skills/hidden-skill/agents/openai.yaml': 'policy:\n  allow_implicit_invocation: false\n',
+      'skills/hidden-skill/keep.txt': 'HIDDEN-KEEP\n',
+      'skills/disabled-path/SKILL.md': '---\nname: disabled-path\ndescription: Disabled by path.\n---\n\nDISABLED-PATH\n',
+      'skills/disabled-name/SKILL.md': '---\nname: disabled-name\ndescription: Disabled by name.\n---\n\nDISABLED-NAME\n',
+      'skills/product-chatgpt/SKILL.md': '---\nname: product-chatgpt\ndescription: ChatGPT only.\n---\n\nCHATGPT-ONLY\n',
+      'skills/product-chatgpt/agents/openai.yaml': 'policy:\n  products: [chatgpt]\n',
+      'skills/product-codex/SKILL.md': '---\nname: product-codex\ndescription: Codex allowed.\n---\n\nCODEX-ONLY\n',
+      'skills/product-codex/agents/openai.yaml': 'policy:\n  products: [codex]\n',
+    },
+    workspaceTextFiles: {
+      '.codex/config.toml': '[[skills.config]]\nname = "proj-codex"\nenabled = false\n',
+      '.codex/skills/proj-codex/SKILL.md': '---\nname: proj-codex\ndescription: Project codex skill.\n---\n\nPROJ-CODEX\n',
+      '.agents/skills/proj-agents/SKILL.md': '---\nname: proj-agents\ndescription: Project agents skill.\n---\n\nPROJ-AGENTS\n',
+    },
+    homeTextFiles: {
+      '.agents/skills/home-skill/SKILL.md': '---\nname: home-skill\ndescription: Home agents skill.\n---\n\nHOME-BODY\n',
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_host_roots', type: 'custom_tool_call', status: 'completed', call_id: 'call_host_roots', name: 'exec', input: source }] },
+        okResponse('HOST-SKILLS-ROOTS-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteHostSkillsPaginationScenario() {
+  const source = `const out = { listPages: [], readPages: [] };
+for (const [key, args] of [["all", {}], ["host", { authority: { kind: "host" } }]]) {
+  let page = await tools.skills__list(args);
+  out.listPages.push({ key, count: page.skills.length, next_cursor: page.next_cursor, first: page.skills[0] ? page.skills[0].package : null, last: page.skills.length ? page.skills[page.skills.length - 1].package : null });
+  while (page.next_cursor) {
+    page = await tools.skills__list({ ...args, cursor: page.next_cursor });
+    out.listPages.push({ key, count: page.skills.length, next_cursor: page.next_cursor, first: page.skills[0] ? page.skills[0].package : null, last: page.skills.length ? page.skills[page.skills.length - 1].package : null });
+  }
+}
+for (const [key, resource] of [["ascii", "big.txt"], ["emoji", "emoji.txt"]]) {
+  let response = await tools.skills__read({ package: "user-skill", resource });
+  const pages = [{ len: response.contents.length, next_cursor: response.next_cursor, head: response.contents.slice(0, 1), tail: response.contents.slice(-1) }];
+  while (response.next_cursor) {
+    response = await tools.skills__read({ package: "user-skill", resource, cursor: response.next_cursor });
+    pages.push({ len: response.contents.length, next_cursor: response.next_cursor, head: response.contents.slice(0, 1), tail: response.contents.slice(-1) });
+  }
+  out.readPages.push({ key, pages, totalChars: pages.reduce((sum, page) => sum + page.len, 0) });
+}
+try { await tools.skills__list({ cursor: "0000000000000000:0:524288" }); out.listStale = "no-error"; } catch (e) { out.listStale = String(e && e.message || e); }
+try { await tools.skills__read({ package: "user-skill", resource: "big.txt", cursor: "0000000000000000:0" }); out.readStale = "no-error"; } catch (e) { out.readStale = String(e && e.message || e); }
+try { await tools.skills__list({ cursor: "bogus" }); out.listInvalid = "no-error"; } catch (e) { out.listInvalid = String(e && e.message || e); }
+try { await tools.skills__read({ package: "user-skill", resource: "big.txt", cursor: "bogus" }); out.readInvalid = "no-error"; } catch (e) { out.readInvalid = String(e && e.message || e); }
+text(JSON.stringify(out));`
+  const bulk = {}
+  for (let i = 0; i < 25; i += 1) {
+    const n = String(i).padStart(2, '0')
+    bulk[`skills/bulk-${n}/SKILL.md`] = `---\nname: bulk-${n}\ndescription: Bulk skill ${n}.\n---\n\nBULK-${n}\n`
+  }
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Exercise host skill list and read pagination from code mode.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    codexHomeFiles: {
+      'config.toml': '[skills.bundled]\nenabled = false\n',
+      'skills/user-skill/SKILL.md': '---\nname: user-skill\ndescription: User skill.\n---\n\nUSER-BODY\n',
+      'skills/user-skill/big.txt': 'x'.repeat(600000),
+      'skills/user-skill/emoji.txt': `${'🦀'.repeat(131000)}${'x'.repeat(60000)}`,
+      ...bulk,
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_host_pagination', type: 'custom_tool_call', status: 'completed', call_id: 'call_host_pagination', name: 'exec', input: source }] },
+        okResponse('HOST-SKILLS-PAGINATION-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteHostSkillsPluginScenario() {
+  const source = `const out = {};
+const read = async (args) => { try { return await tools.skills__read(args); } catch (e) { return { error: String(e && e.message || e) }; } };
+out.list = await tools.skills__list({});
+out.listHost = await tools.skills__list({ authority: { kind: "host" } });
+out.listPlugin = await tools.skills__list({ plugin: "demo" });
+out.listPluginMissing = await tools.skills__list({ plugin: "missing" });
+out.readPlugin = await read({ package: "demo:demo-skill" });
+out.readPluginResource = await read({ package: "demo:demo-skill", resource: "keep.txt" });
+out.readUser = await read({ package: "user-skill" });
+text(JSON.stringify(out));`
+  const pluginManifest = '{"name":"demo","version":"1.0.0","description":"Demo plugin","skills":["./skills"]}'
+  const pluginSkill = '---\nname: demo-skill\ndescription: Demo plugin skill.\n---\n\nDEMO-PLUGIN-BODY\n'
+  const marketplace = '{"name":"local","plugins":[{"name":"demo","source":{"source":"local","path":"./plugins/demo"},"policy":{"installation":"AVAILABLE"}}]}'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'List and read plugin host skills from code mode.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    pluginsEnabled: true,
+    codexHomeFiles: {
+      'config.toml': '[skills.bundled]\nenabled = false\n\n[marketplaces.local]\nsource_type = "local"\nsource = "{{WORKSPACE}}/marketplace"\n\n[plugins."demo@local"]\nenabled = true\n',
+      'skills/user-skill/SKILL.md': '---\nname: user-skill\ndescription: User skill.\n---\n\nUSER-BODY\n',
+      'plugins/cache/local/demo/1.0.0/.codex-plugin/plugin.json': pluginManifest,
+      'plugins/cache/local/demo/1.0.0/skills/demo-skill/SKILL.md': pluginSkill,
+      'plugins/cache/local/demo/1.0.0/skills/demo-skill/keep.txt': 'DEMO-KEEP\n',
+    },
+    workspaceTextFiles: {
+      'marketplace/.agents/plugins/marketplace.json': marketplace,
+      'marketplace/plugins/demo/.codex-plugin/plugin.json': pluginManifest,
+      'marketplace/plugins/demo/skills/demo-skill/SKILL.md': pluginSkill,
+      'marketplace/plugins/demo/skills/demo-skill/keep.txt': 'DEMO-KEEP\n',
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_host_plugin', type: 'custom_tool_call', status: 'completed', call_id: 'call_host_plugin', name: 'exec', input: source }] },
+        okResponse('HOST-SKILLS-PLUGIN-DONE'),
+      ],
+    },
+  }
+}
+
 function rliteAllToolsScenario() {
   return {
     model: 'gpt-6.3-astra',
@@ -6431,6 +6609,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     hostSkillsRead,
     pathlessHostSkills,
     codeModeAllToolsSchema,
+    pluginsEnabled,
     officialCatalogCompHashChange,
     resumeCodexCompactionConfig,
   } = scenario
@@ -6482,7 +6661,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       await writeOfficialCatalogCompHash(officialCatalogPath, officialCatalogCompHashChange.initial)
     }
     const providerConfig = [
-      '-c', 'features.plugins=false',
+      ...(pluginsEnabled === true ? [] : ['-c', 'features.plugins=false']),
       ...(officialCatalogPath === undefined
         ? []
         : ['-c', `model_catalog_json=${JSON.stringify(officialCatalogPath)}`]),
@@ -7218,6 +7397,12 @@ const scenarios = args.scenario === 'tools'
     ? [rliteAllToolsSkillsStructuredScenario()]
   : args.scenario === 'rlite-host-skills'
     ? [rliteHostSkillsScenario()]
+  : args.scenario === 'rlite-host-skills-roots'
+    ? [rliteHostSkillsRootsScenario()]
+  : args.scenario === 'rlite-host-skills-pagination'
+    ? [rliteHostSkillsPaginationScenario()]
+  : args.scenario === 'rlite-host-skills-plugin'
+    ? [rliteHostSkillsPluginScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'

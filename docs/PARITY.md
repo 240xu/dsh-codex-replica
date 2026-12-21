@@ -284,16 +284,49 @@ execution:
   (`- name` entries with no skill roots) and the CodeModeOnly rule that skills
   are nested in `exec` rather than emitted as an RLite `additional_tools`
   namespace. When host-read mode is on, `skills__list`/`skills__read` fall back
-  to CODEX_HOME host skills (`CODEX_HOME/skills` and `skills/.system`) even when
-  DSH `ctx.skills` does not contain them: list entries match official host
-  shape (`package` = name, `main_resource` = `SKILL.md`, frontmatter
-  description, hidden skills unlisted but explicitly readable, plugin filter
-  empty, cloud authority rejected); reads return official `resource`/
-  `contents`/`skill_root`/`next_cursor` fields and official invalid-relative /
-  failed-read / unavailable / unavailable-source errors while confining reads
-  to canonical CODEX_HOME skill roots (symlink components, traversal, absolute
-  and Windows/URL-encoded escapes rejected; no files outside CODEX_HOME are
-  exposed). Indirect prefix handling also matches official: `namespaces.functions`
+  to the official host roots even when DSH `ctx.skills` does not contain them:
+  project `.codex/skills` and `.agents/skills` (Repo), `CODEX_HOME/skills` and
+  `HOME/.agents/skills` (User), `CODEX_HOME/skills/.system` (System, omitted
+  when `skills.bundled.enabled=false`), and `/etc/codex/skills` (Admin), in
+  official list order `(Repo, User, System, Admin; name; canonical path)` and
+  prompt CoreCompatible order. Scanned roots and skill files must stay inside
+  canonical security boundaries (canonical cwd for project roots, canonical
+  CODEX_HOME for user/system roots, canonical current home for
+  `HOME/.agents/skills`, canonical admin root); symlink directory escapes and
+  symlink SKILL.md files are skipped and reads reject symlink components,
+  traversal, absolute/Windows/URL-encoded (`%`) escapes. List entries match
+  official host shape (`package` = name or qualified read locator,
+  `main_resource` = `SKILL.md`, frontmatter description truncated to 1024
+  chars); hidden skills (`policy.allow_implicit_invocation=false`) are unlisted
+  but explicitly readable, disabled skills (`CODEX_HOME/config.toml`
+  `[[skills.config]]` name/path rules, user layer only, later rules override
+  earlier ones) are unlisted and unreadable, and non-Codex `policy.products`
+  are filtered out. Duplicate visible host names (and reserved `skill://` /
+  alias-like `r0/...` names) use official read locators
+  `<name>@blake3(canonical_path)[:8]` (with `host:` prefix for reserved names)
+  in prompt rows and list packages; bare duplicate reads return official
+  `Ambiguous skill name. Retry skills.read with one of these package values:
+  ...` and locator reads resolve the intended skill. Reads return official
+  `resource`/`contents`/`skill_root`/`next_cursor` fields and official
+  handle/relative/failed-read/unavailable/unavailable-source errors. List and
+  read pagination use the official 20-entry / 512 KiB response budgets and
+  byte-accurate UTF-8 slicing with Rust DefaultHasher (SipHash-1-3)
+  fingerprint cursors: list `{fp16}:{offset}:{budget}` over the authority/
+  plugin/canonical-entry hash, read `{fp16}:{byte_offset}` over the route and
+  full contents, with official `cursor is stale` vs `cursor is invalid`
+  errors. Enabled host plugins configured in `CODEX_HOME/config.toml`
+  (`[plugins."<plugin>@<marketplace>"] enabled = true`) are discovered from
+  `CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<active-version>/` inside
+  canonical CODEX_HOME/plugin-root boundaries, using `.codex-plugin/plugin.json`
+  skills paths (default `./skills`), the active version rule (prefer `1.0.0`,
+  otherwise highest semver), plugin namespace name prefixing
+  (`<plugin-name>:<skill-name>`), `plugin_id` = configured key, optional
+  `.codex-remote-plugin-install.json` `remote_plugin_id`, and official
+  `skills.list({plugin})` prefix/identity matching (unique identity selects
+  all of that plugin's skills, ambiguity returns `skills.list plugin name is
+  ambiguous`, missing returns empty; plugin metadata namespaced skills also
+  participate in prompt/list duplicate qualification and `skills.config`
+  name/path disables). Indirect prefix handling also matches official: `namespaces.functions`
   applies to ALL_TOOLS entries and adds the `## functions` header (namespace
   order `clock`, `functions`, `skills`), `builtin_tool_namespaces` applies only
   to registered builtin namespaces and annotates headers only, selector
@@ -311,18 +344,29 @@ execution:
   `pathless_host_skills` against DSH `pathlessHostSkills` to compare the
   dynamic exec description, pathless skills catalog and ALL_TOOLS entries
   byte-for-byte; `--scenario rlite-alltools-skills-structured` compares the
-  structured catalog with skills; and `--scenario rlite-host-skills` compares
-  host skill list/read outputs and error paths against official. `update_plan`
-  is supported with its official declaration when enabled; goals/message_user
-  remain deferred nested tools omitted from the exec prompt like official
-  CodeModeOnly. Residual: DSH flat tool names do not carry official
-  namespace-spec metadata, so custom namespace descriptions not supplied via
-  `namespaceDescriptions`/tool `namespaceDescription` fall back to the
-  dynamic-namespace default; host fallback is limited to CODEX_HOME roots
-  (project `.codex/skills`, `.agents/skills`, `~/.agents/skills`, and
-  `/etc/codex/skills` host skills are not served by the fallback), duplicate
-  host skill names are not read-locator qualified, and list/read cursor
-  encoding and page budgets differ from official for larger pages; MCP tools
+  structured catalog with skills; `--scenario rlite-host-skills` compares host
+  skill list/read outputs and error paths against official;
+  `--scenario rlite-host-skills-roots` compares project/home/user roots,
+  hidden/disabled/product visibility, duplicate/reserved read locators and
+  prompt rows; `--scenario rlite-host-skills-pagination` compares list and
+  read fingerprint cursors, 512 KiB budgets and multibyte boundaries; and
+  `--scenario rlite-host-skills-plugin` compares plugin cache metadata,
+  namespaced plugin skills, `skills.list({plugin})` filtering and plugin
+  resource reads with official plugins enabled.
+  `update_plan` is supported with its official declaration when enabled;
+  goals/message_user remain deferred nested tools omitted from the exec prompt
+  like official CodeModeOnly. Residual: DSH flat tool names do not carry
+  official namespace-spec metadata, so custom namespace descriptions not
+  supplied via `namespaceDescriptions`/tool `namespaceDescription` fall back to
+  the dynamic-namespace default; host fallback is confined to project roots
+  under canonical cwd plus CODEX_HOME/home/admin roots (repo ancestor project
+  roots above cwd still appear in the prompt catalog but are not served by the
+  fallback), plugin discovery is limited to installed legacy/recursive plugin
+  cache roots in canonical CODEX_HOME and does not load remote plugin catalogs
+  or agent-plugin direct-children-only discovery mode,
+  `/etc/codex/skills` could not be exercised in parity on this host (unit
+  tested with an injected admin root), and DSH `ctx.skills` service entries in
+  non-host-read mode retain their legacy base64/32K read pagination; MCP tools
   stay omitted from the exec prompt while DSH defers them through tool search.
 - **Plugin tools**: `extraTools` is an explicit allowlist for DSH plugin tool
   names; it does not auto-expose other host tools. DSH plugins can still supply
@@ -1471,7 +1515,12 @@ provider.
    `--scenario rlite-alltools-skills-structured` (same with
    `code_mode_all_tools_schema`), `--scenario rlite-host-skills` (CODEX_HOME
    host-only `skills.list`/`skills.read` outputs and error paths),
-   multi-agent lifecycle/notification flows
+   `--scenario rlite-host-skills-roots` (official host roots, visibility,
+   duplicates/read locators and prompt rows),
+   `--scenario rlite-host-skills-pagination` (list/read cursor fingerprints,
+   512 KiB budgets and UTF-8 boundaries), `--scenario rlite-host-skills-plugin`
+   (plugin cache metadata/namespace/filter/read), multi-agent
+   lifecycle/notification flows
    (including V2 `list_agents`, queue-only `send_message`/`followup_task`
    MESSAGE/NEW_TASK flows, encrypted vs plaintext `encrypted_function_args`,
    `fork_turns: "none"` child tool pruning, `interrupt_agent` + post-interrupt
@@ -1716,4 +1765,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 630 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 636 passing)

@@ -5,14 +5,24 @@
 
 import { lstat, open, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { renderCodeModeSignature } from './all-tools.js'
-import { discoverCodexHomeSkills } from './skills-discovery.js'
+import { discoverHostSkills } from './skills-discovery.js'
+import {
+  hostListCursorFingerprint,
+  hostReadCursorFingerprint,
+  hostReadLocator,
+  isReservedHostReadName,
+  listedName,
+  truncateSkillDescription,
+} from './skills-host-hash.js'
 
 const PAGE_SKILLS = 20
 const PAGE_CONTENT_CHARS = 32_000
 const MAX_RESOURCE_BYTES = 1024 * 1024
-const MAX_DESCRIPTION_CHARS = 1024
+const MAX_SKILL_RESPONSE_BYTES = 512 * 1024
+const MAX_HANDLE_BYTES = 2048
+const HOST_LIST_SCOPE_RANK = Object.freeze({ Repo: 0, User: 1, System: 2, Admin: 3 })
 
 function jsonOutput(schema) {
   return {
@@ -198,7 +208,110 @@ function parseCursor(value) {
 
 function cleanDescription(value) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim()
-  return text.length <= MAX_DESCRIPTION_CHARS ? text : `${text.slice(0, MAX_DESCRIPTION_CHARS - 3)}...`
+  return truncateSkillDescription(text)
+}
+
+function compareBytes(left, right) {
+  return Buffer.compare(Buffer.from(String(left), 'utf8'), Buffer.from(String(right), 'utf8'))
+}
+
+function sortHostSkillsForList(skills) {
+  return [...skills].sort((left, right) => {
+    const rankLeft = HOST_LIST_SCOPE_RANK[left.scope] ?? 4
+    const rankRight = HOST_LIST_SCOPE_RANK[right.scope] ?? 4
+    if (rankLeft !== rankRight) return rankLeft - rankRight
+    const byName = compareBytes(left.name, right.name)
+    if (byName !== 0) return byName
+    return compareBytes(left.canonicalPath, right.canonicalPath)
+  })
+}
+
+function validHostHandle(value) {
+  return typeof value === 'string' && value.length > 0
+    && Buffer.byteLength(value, 'utf8') <= MAX_HANDLE_BYTES
+    && !/\p{Cc}/u.test(value)
+}
+
+function hostHandleError(name) {
+  return new Error(`${name} must be non-empty, contain no control characters, and be at most ${MAX_HANDLE_BYTES} bytes`)
+}
+
+function serializedLength(value) {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
+function hexFingerprintMatches(value, expected) {
+  if (typeof value !== 'string' || !/^[0-9a-fA-F]+$/.test(value)) return false
+  try {
+    const parsed = BigInt(`0x${value}`)
+    return parsed <= 0xffffffffffffffffn && parsed === BigInt(`0x${expected}`)
+  } catch {
+    return false
+  }
+}
+
+function parseUsize(value) {
+  if (typeof value !== 'string' || !/^[0-9]+$/.test(value)) return undefined
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return undefined
+  return parsed
+}
+
+function isUtf8Boundary(buffer, index) {
+  if (index === 0 || index === buffer.length) return true
+  if (index < 0 || index > buffer.length) return false
+  return (buffer[index] & 0xc0) !== 0x80
+}
+
+function floorUtf8Boundary(buffer, index) {
+  let position = Math.min(Math.max(index, 0), buffer.length)
+  while (position > 0 && position < buffer.length && !isUtf8Boundary(buffer, position)) {
+    position -= 1
+  }
+  return position
+}
+
+function ceilUtf8Boundary(buffer, index) {
+  let position = Math.min(Math.max(index, 0), buffer.length)
+  while (position < buffer.length && !isUtf8Boundary(buffer, position)) {
+    position += 1
+  }
+  return position
+}
+
+function hostReadResponse({ resource, contentsBuffer, start, end, skillRoot, nextCursor }) {
+  return {
+    resource,
+    contents: contentsBuffer.subarray(start, end).toString('utf8'),
+    skill_root: skillRoot,
+    next_cursor: nextCursor,
+  }
+}
+
+function buildHostReadPage({ resource, contents, skillRoot, start, cursorAt }) {
+  const buffer = Buffer.from(contents, 'utf8')
+  const complete = hostReadResponse({
+    resource, contentsBuffer: buffer, start, end: buffer.length, skillRoot, nextCursor: null,
+  })
+  if (serializedLength(complete) <= MAX_SKILL_RESPONSE_BYTES) return complete
+  let lower = start
+  let upper = buffer.length
+  let best
+  while (lower < upper) {
+    const midpoint = lower + Math.floor((upper - lower) / 2)
+    const end = ceilUtf8Boundary(buffer, midpoint + 1)
+    const candidate = hostReadResponse({
+      resource, contentsBuffer: buffer, start, end, skillRoot, nextCursor: cursorAt(end),
+    })
+    if (serializedLength(candidate) <= MAX_SKILL_RESPONSE_BYTES) {
+      lower = end
+      best = candidate
+    } else {
+      upper = floorUtf8Boundary(buffer, end - 1)
+    }
+  }
+  if (best === undefined) throw new Error('skills.read response budget leaves no room for contents')
+  return best
 }
 
 function skillDirectory(skill, lookup) {
@@ -233,31 +346,25 @@ export const OFFICIAL_SKILLS_CODE_MODE_METADATA = Object.freeze({
 function validHostResourcePath(resource) {
   if (typeof resource !== 'string' || resource.length === 0) return false
   if (resource === 'SKILL.md') return true
-  if (resource.includes('\\') || resource.startsWith('/') || /^[A-Za-z]:/.test(resource)) return false
-  if (resource.startsWith('skill://')) return false
-  for (const segment of resource.split('/')) {
-    if (segment.length === 0 || segment === '.' || segment === '..') return false
-    let decoded
-    try {
-      decoded = decodeURIComponent(segment)
-    } catch {
-      return false
-    }
-    if (decoded.length === 0 || decoded === '.' || decoded === '..'
-      || decoded.includes('/') || decoded.includes('\\')) return false
-  }
-  return true
+  if (/[\\:%?#\0]/.test(resource)) return false
+  return resource.split('/').every((segment) => segment.length > 0
+    && segment !== '.' && segment !== '..'
+    && !segment.endsWith(' ') && !segment.endsWith('.'))
 }
 
-async function readHostSkillResource(skill, relative, codexHome) {
-  let realHome
+async function readHostSkillResource(skill, relative) {
+  const skillRoot = dirname(skill.canonicalPath)
+  const boundary = skill.boundary
+  let realRoot
+  let realHomeBoundary
   try {
-    realHome = await realpath(resolve(String(codexHome)))
+    realRoot = await realpath(skillRoot)
+    if (typeof boundary === 'string') realHomeBoundary = await realpath(boundary)
   } catch {
     throw new Error('failed to read skill resource')
   }
-  const skillRoot = dirname(skill.canonicalPath)
-  if (!(skillRoot === realHome || skillRoot.startsWith(`${realHome}${sep}`))) {
+  if (typeof realHomeBoundary !== 'string'
+    || !(realRoot === realHomeBoundary || realRoot.startsWith(`${realHomeBoundary}${sep}`))) {
     throw new Error('failed to read skill resource')
   }
   let candidatePath
@@ -277,18 +384,16 @@ async function readHostSkillResource(skill, relative, codexHome) {
     }
     candidatePath = current
   }
-  let realRoot
   let realCandidate
   try {
-    realRoot = await realpath(skillRoot)
     realCandidate = await realpath(candidatePath)
   } catch {
     throw new Error('failed to read skill resource')
   }
-  if (!(realRoot === realHome || realRoot.startsWith(`${realHome}${sep}`))) {
+  if (!(realCandidate === realRoot || realCandidate.startsWith(`${realRoot}${sep}`))) {
     throw new Error('failed to read skill resource')
   }
-  if (!(realCandidate === realRoot || realCandidate.startsWith(`${realRoot}${sep}`))) {
+  if (!(realCandidate === realHomeBoundary || realCandidate.startsWith(`${realHomeBoundary}${sep}`))) {
     throw new Error('failed to read skill resource')
   }
   let info
@@ -325,13 +430,88 @@ async function readHostSkillResource(skill, relative, codexHome) {
   }
 }
 
+function paginateHostList({ listed, args, warnings }) {
+  const kind = args?.authority?.kind === 'host' ? 'host' : null
+  const plugin = typeof args?.plugin === 'string' ? args.plugin : undefined
+  const fingerprint = hostListCursorFingerprint({ kind, plugin, skills: listed })
+  let start = 0
+  let previousBudget = 0
+  if (args?.cursor !== undefined) {
+    if (typeof args.cursor !== 'string') throw new Error('skills.list cursor is invalid')
+    const lastColon = args.cursor.lastIndexOf(':')
+    if (lastColon === -1) throw new Error('skills.list cursor is invalid')
+    const page = args.cursor.slice(0, lastColon)
+    const budgetText = args.cursor.slice(lastColon + 1)
+    const colon = page.indexOf(':')
+    if (colon === -1) throw new Error('skills.list cursor is invalid')
+    const fingerprintText = page.slice(0, colon)
+    const offsetText = page.slice(colon + 1)
+    if (!hexFingerprintMatches(fingerprintText, fingerprint)) {
+      throw new Error('skills.list cursor is stale; restart from the first page')
+    }
+    const parsedStart = parseUsize(offsetText)
+    if (parsedStart === undefined || parsedStart > listed.length) {
+      throw new Error('skills.list cursor is invalid')
+    }
+    const parsedBudget = parseUsize(budgetText)
+    if (parsedBudget === undefined) throw new Error('skills.list cursor is invalid')
+    start = parsedStart
+    previousBudget = parsedBudget
+  }
+  const cursorAt = (offset) => `${fingerprint}:${offset}:${MAX_SKILL_RESPONSE_BYTES}`
+  const bounded = []
+  let omittedOversizedEntry = false
+  for (let index = listed.length - 1; index >= start; index -= 1) {
+    const nextCursor = bounded.length > 0 ? cursorAt(index + 1) : null
+    const single = { skills: [listed[index]], warnings: [], next_cursor: nextCursor }
+    if (serializedLength(single) <= MAX_SKILL_RESPONSE_BYTES) {
+      bounded.push({ index, skill: listed[index] })
+    } else {
+      omittedOversizedEntry = true
+    }
+  }
+  bounded.reverse()
+  const omissionWarning = omittedOversizedEntry && previousBudget !== MAX_SKILL_RESPONSE_BYTES
+    ? 'Some skills were omitted because their metadata is too large.'
+    : undefined
+  const providerWarnings = [...warnings]
+  let end = Math.min(PAGE_SKILLS, bounded.length)
+  for (;;) {
+    const response = {
+      skills: bounded.slice(0, end).map((entry) => entry.skill),
+      warnings: [...providerWarnings, ...(omissionWarning === undefined ? [] : [omissionWarning])],
+      next_cursor: end < bounded.length ? cursorAt(bounded[end - 1].index + 1) : null,
+    }
+    if (serializedLength(response) <= MAX_SKILL_RESPONSE_BYTES) return response
+    if (end > 1) {
+      end -= 1
+      continue
+    }
+    if (response.warnings.length > 0) {
+      return {
+        skills: [],
+        warnings: [],
+        next_cursor: end < bounded.length ? cursorAt(bounded[end - 1].index + 1) : null,
+      }
+    }
+    throw new Error('skill metadata is too large to list')
+  }
+}
+
 export function registerSkillsTools(ctx, options = {}) {
   const skills = () => ctx.get('skills')
   const hostReadMode = options.hostSkillsRead === true || options.pathlessHostSkills === true
   const codexHome = () => options.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex')
-  const hostSkills = () => hostReadMode ? discoverCodexHomeSkills(codexHome()) : []
+  const hostHome = () => options.home || homedir()
+  const hostSkills = (lookup) => hostReadMode
+    ? discoverHostSkills({
+      codexHome: codexHome(),
+      cwd: lookup?.cwd,
+      home: hostHome(),
+    })
+    : []
   const lookupFor = async (agent, signal) => {
-    if (agent === undefined) return { signal }
+    if (agent === undefined || ctx.workingDirectory === undefined) return { signal }
     const host = typeof ctx.workingDirectory?.host === 'function' ? ctx.workingDirectory.host(agent.session) : undefined
     if (host !== undefined) return { cwd: host.cwd, host: host.id, signal, scope: agent }
     return { cwd: await ctx.workingDirectory.ensure(agent, signal), signal, scope: agent }
@@ -360,46 +540,78 @@ export function registerSkillsTools(ctx, options = {}) {
         }
       }
       if (args?.plugin !== undefined && typeof args.plugin !== 'string') throw new Error('skills.list plugin must be a string')
-      const offset = args?.cursor === undefined ? 0 : parseCursor(args.cursor)
-      if (offset === undefined) throw new Error('skills.list cursor is invalid')
       const lookup = await lookupFor(exec?.agent, exec?.signal)
       const service = skills()
       if (!hostReadMode && service === undefined) throw new Error('skills service is unavailable')
       const includeService = service !== undefined && (!hostReadMode || options.includeDshSkills !== false)
       const warnings = []
-      const listed = []
-      if (hostReadMode) {
-        const hostEntries = hostSkills()
-          .filter((skill) => !skill.hidden)
-          .filter(() => args?.plugin === undefined)
-          .map((skill) => ({
-            authority: { kind: 'host' },
-            package: skill.name,
-            name: skill.name,
-            description: cleanDescription(skill.description),
-            main_resource: 'SKILL.md',
-          }))
-        listed.push(...hostEntries)
-      }
+      let serviceVisibleAll = []
       if (includeService) {
         const snapshot = await service.snapshot(lookup)
         if (snapshot?.complete === false) warnings.push('Skill discovery is incomplete.')
-        const visible = (Array.isArray(snapshot?.skills) ? snapshot.skills : [])
+        serviceVisibleAll = (Array.isArray(snapshot?.skills) ? snapshot.skills : [])
           .filter((skill) => modelInvocable(skill) && usable(lookup, skill))
-          .filter((skill) => args?.plugin === undefined || skill.provider === args.plugin)
-          .slice()
-          .sort((left, right) => String(left.name).localeCompare(String(right.name)))
-        for (const skill of visible) {
-          if (listed.some((entry) => entry.name === skill.name)) continue
-          listed.push({
-            authority: { kind: 'host' },
-            package: skill.name,
-            name: skill.name,
-            description: cleanDescription(skill.description),
-            main_resource: 'SKILL.md',
-          })
+          .map((skill) => ({
+            skill,
+            listed: {
+              authority: { kind: 'host' },
+              package: skill.name,
+              name: listedName(skill.name),
+              description: cleanDescription(skill.description),
+              main_resource: 'SKILL.md',
+            },
+          }))
+          .sort((left, right) => compareBytes(left.skill.name, right.skill.name))
+      }
+      const hostVisibleAll = hostReadMode
+        ? sortHostSkillsForList(hostSkills(lookup).filter((skill) => skill.enabled && !skill.hidden))
+        : []
+      const visibleNameCounts = new Map()
+      for (const skill of hostVisibleAll) {
+        visibleNameCounts.set(skill.name, (visibleNameCounts.get(skill.name) ?? 0) + 1)
+      }
+      for (const entry of serviceVisibleAll) {
+        visibleNameCounts.set(entry.skill.name, (visibleNameCounts.get(entry.skill.name) ?? 0) + 1)
+      }
+      const qualifiedHostNames = new Set()
+      for (const skill of hostVisibleAll) {
+        if ((visibleNameCounts.get(skill.name) ?? 0) > 1 || isReservedHostReadName(skill.name)) {
+          qualifiedHostNames.add(skill.name)
         }
       }
+      let hostPluginFiltered = hostVisibleAll
+      let servicePluginFiltered = serviceVisibleAll
+      if (args?.plugin !== undefined) {
+        let prefix = { state: 'missing', id: undefined }
+        for (const skill of hostVisibleAll) {
+          const identity = skill.remotePluginId ?? skill.pluginId
+          if (identity === undefined) continue
+          const colon = skill.name.indexOf(':')
+          if (colon > 0 && skill.name.slice(0, colon) === args.plugin) {
+            if (prefix.state === 'missing') prefix = { state: 'unique', id: identity }
+            else if (prefix.state === 'unique' && prefix.id !== identity) prefix = { state: 'ambiguous', id: undefined }
+          }
+        }
+        if (prefix.state === 'ambiguous') throw new Error('skills.list plugin name is ambiguous')
+        if (prefix.state === 'unique') {
+          hostPluginFiltered = hostVisibleAll.filter((skill) => (skill.remotePluginId ?? skill.pluginId) === prefix.id)
+        } else {
+          hostPluginFiltered = []
+        }
+        servicePluginFiltered = serviceVisibleAll.filter((entry) => entry.skill.provider === args.plugin)
+      }
+      const hostEntries = hostPluginFiltered.map((skill) => ({
+        authority: { kind: 'host' },
+        package: qualifiedHostNames.has(skill.name) ? hostReadLocator(skill) : skill.name,
+        name: listedName(skill.name),
+        description: cleanDescription(skill.description),
+        main_resource: 'SKILL.md',
+      }))
+      const serviceEntries = servicePluginFiltered.map((entry) => entry.listed)
+      const listed = hostReadMode ? [...hostEntries, ...serviceEntries] : serviceEntries
+      if (hostReadMode) return paginateHostList({ listed, args, warnings })
+      const offset = args?.cursor === undefined ? 0 : parseCursor(args.cursor)
+      if (offset === undefined) throw new Error('skills.list cursor is invalid')
       if (offset > listed.length) throw new Error('skills.list cursor is invalid')
       const page = listed.slice(offset, offset + PAGE_SKILLS)
       const nextOffset = offset + page.length
@@ -419,42 +631,87 @@ export function registerSkillsTools(ctx, options = {}) {
     output: jsonOutput(READ_OUTPUT_SCHEMA),
     async execute(args, exec) {
       const packageName = args?.package
-      if (typeof packageName !== 'string' || packageName.length === 0) throw new Error('skills.read package must be a non-empty string')
-      if (args?.resource !== undefined && typeof args.resource !== 'string') throw new Error('skills.read resource must be a string')
-      const offset = args?.cursor === undefined ? 0 : parseCursor(args.cursor)
-      if (offset === undefined) throw new Error('skills.read cursor is invalid')
+      if (hostReadMode) {
+        if (!validHostHandle(packageName)) throw hostHandleError('package')
+        if (args?.resource !== undefined && !validHostHandle(args.resource)) throw hostHandleError('resource')
+      } else {
+        if (typeof packageName !== 'string' || packageName.length === 0) throw new Error('skills.read package must be a non-empty string')
+        if (args?.resource !== undefined && typeof args.resource !== 'string') throw new Error('skills.read resource must be a string')
+      }
+      let offset = 0
+      if (!hostReadMode) {
+        offset = args?.cursor === undefined ? 0 : parseCursor(args.cursor)
+        if (offset === undefined) throw new Error('skills.read cursor is invalid')
+      }
       const lookup = await lookupFor(exec?.agent, exec?.signal)
       const service = skills()
       if (hostReadMode) {
         if (args?.source !== undefined) throw new Error('skill package is not available from the requested source')
-        const hostSkill = hostSkills().find((skill) => skill.name === packageName)
-        if (hostSkill !== undefined) {
+        if (args?.resource !== undefined && !validHostResourcePath(args.resource)) {
+          throw new Error('Use a relative resource inside the selected skill package.')
+        }
+        const enabledHost = sortHostSkillsForList(hostSkills(lookup).filter((skill) => skill.enabled))
+        const matches = []
+        for (const skill of enabledHost) {
+          const locator = hostReadLocator(skill)
+          if (skill.name === packageName
+            || (packageName.includes('@') && locator === packageName)) {
+            matches.push(skill)
+          }
+        }
+        let selected = matches
+        if (selected.length > 1) {
+          const visible = selected.filter((skill) => !skill.hidden)
+          if (visible.length > 0) selected = visible
+        }
+        if (selected.length > 1) {
+          const choices = selected.slice(0, 16)
+            .map((skill) => `${hostReadLocator(skill)} (host)`)
+            .join(', ')
+          throw new Error(`Ambiguous skill name. Retry skills.read with one of these package values: ${choices}`)
+        }
+        if (selected.length === 1) {
+          const hostSkill = selected[0]
           const requested = args?.resource
-          let resourceName
-          let relative
-          if (requested === undefined) {
-            resourceName = 'SKILL.md'
-            relative = 'SKILL.md'
-          } else {
-            if (!validHostResourcePath(requested)) {
-              throw new Error('Use a relative resource inside the selected skill package.')
-            }
-            relative = requested
-            resourceName = requested
-          }
-          const contents = await readHostSkillResource(hostSkill, relative, codexHome())
-          if (offset > contents.length) throw new Error('skills.read cursor is invalid')
-          const end = Math.min(contents.length, offset + PAGE_CONTENT_CHARS)
-          return {
+          const resourceName = requested === undefined || requested === 'SKILL.md' ? 'SKILL.md' : requested
+          const contents = await readHostSkillResource(hostSkill, resourceName)
+          const skillRoot = dirname(hostSkill.canonicalPath)
+          const fingerprint = hostReadCursorFingerprint({
+            packagePath: hostSkill.canonicalPath,
             resource: resourceName,
-            contents: contents.slice(offset, end),
-            skill_root: dirname(hostSkill.canonicalPath),
-            next_cursor: end < contents.length ? pageCursor(end) : null,
+            contents,
+          })
+          let start = 0
+          if (args?.cursor !== undefined) {
+            if (typeof args.cursor !== 'string') throw new Error('skills.read cursor is invalid')
+            const colon = args.cursor.indexOf(':')
+            if (colon === -1) throw new Error('skills.read cursor is invalid')
+            const fingerprintText = args.cursor.slice(0, colon)
+            const offsetText = args.cursor.slice(colon + 1)
+            if (!hexFingerprintMatches(fingerprintText, fingerprint)) {
+              throw new Error('skills.read cursor is stale; restart from the first page')
+            }
+            const parsedStart = parseUsize(offsetText)
+            if (parsedStart === undefined) throw new Error('skills.read cursor is invalid')
+            start = parsedStart
           }
+          const buffer = Buffer.from(contents, 'utf8')
+          if (start > buffer.length || !isUtf8Boundary(buffer, start)) {
+            throw new Error('skills.read cursor is invalid')
+          }
+          return buildHostReadPage({
+            resource: resourceName,
+            contents,
+            skillRoot,
+            start,
+            cursorAt: (end) => `${fingerprint}:${end}`,
+          })
         }
         if (service === undefined || options.includeDshSkills === false) {
           throw new Error('skill package is not available')
         }
+        offset = args?.cursor === undefined ? 0 : parseCursor(args.cursor)
+        if (offset === undefined) throw new Error('skills.read cursor is invalid')
       }
       if (service === undefined) throw new Error('skills service is unavailable')
       const snapshot = await service.snapshot(lookup)

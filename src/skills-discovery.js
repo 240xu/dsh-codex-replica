@@ -20,6 +20,7 @@ import {
   scalarText,
   yamlTrim,
 } from './skills-yaml.js'
+import { hostReadLocator, isReservedHostReadName } from './skills-host-hash.js'
 
 const SKILL_FILE = 'SKILL.md'
 const METADATA_DIR = 'agents'
@@ -236,6 +237,7 @@ function parseMetadataPolicy(contents) {
   }
   if (!isPlainMapping(parsed)) return { valid: false }
   let allowImplicitInvocation
+  let products = []
   for (const key of ['interface', 'dependencies', 'policy']) {
     if (!Object.hasOwn(parsed, key)) continue
     const value = parsed[key]
@@ -251,29 +253,264 @@ function parseMetadataPolicy(contents) {
         if (result.value !== null) allowImplicitInvocation = result.value
       }
       if (Object.hasOwn(policy, 'products')) {
-        const products = policy.products
-        if (!Array.isArray(products)) return { valid: false }
-        for (const product of products) {
+        const rawProducts = policy.products
+        if (!Array.isArray(rawProducts)) return { valid: false }
+        for (const product of rawProducts) {
           if (!isYamlScalar(product) || product.kind !== 'string') return { valid: false }
+          const normalized = scalarText(product).toLowerCase()
+          if (!['codex', 'chatgpt', 'atlas'].includes(normalized)) return { valid: false }
+          products.push(normalized)
         }
       }
     }
   }
-  return { valid: true, allowImplicitInvocation }
+  return { valid: true, allowImplicitInvocation, products }
 }
 
-function skillAllowsImplicitInvocation(skillPath) {
+function loadSkillPolicy(skillPath) {
   const metadataPath = join(dirname(skillPath), METADATA_DIR, METADATA_FILE)
   try {
     const info = statSync(metadataPath)
-    if (!info.isFile()) return true
+    if (!info.isFile()) return { hidden: false, productAllowed: true }
     const contents = readFileSync(metadataPath, 'utf8')
     const parsed = parseMetadataPolicy(contents)
-    if (!parsed.valid) return true
-    return parsed.allowImplicitInvocation !== false
+    if (!parsed.valid) return { hidden: false, productAllowed: true }
+    return {
+      hidden: parsed.allowImplicitInvocation === false,
+      productAllowed: parsed.products.length === 0 || parsed.products.includes('codex'),
+    }
   } catch {
-    return true
+    return { hidden: false, productAllowed: true }
   }
+}
+
+function stripTomlComment(line) {
+  let quote = null
+  let escaped = false
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i]
+    if (quote === '"') {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') quote = null
+      continue
+    }
+    if (quote === "'") {
+      if (char === "'") quote = null
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      continue
+    }
+    if (char === '#') return line.slice(0, i)
+  }
+  return line
+}
+
+function splitTomlAssignment(line) {
+  let quote = null
+  let escaped = false
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i]
+    if (quote === '"') {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') quote = null
+      continue
+    }
+    if (quote === "'") {
+      if (char === "'") quote = null
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      continue
+    }
+    if (char === '=') return [line.slice(0, i).trim(), line.slice(i + 1).trim()]
+  }
+  return undefined
+}
+
+function parseTomlString(raw) {
+  const text = raw.trim()
+  if (text.length < 2) return undefined
+  if (text[0] === "'" && text[text.length - 1] === "'") return text.slice(1, -1)
+  if (text[0] !== '"' || text[text.length - 1] !== '"') return undefined
+  let out = ''
+  for (let i = 1; i < text.length - 1; i += 1) {
+    const char = text[i]
+    if (char !== '\\') {
+      out += char
+      continue
+    }
+    i += 1
+    if (i >= text.length - 1) return undefined
+    const next = text[i]
+    if (next === 'n') out += '\n'
+    else if (next === 'r') out += '\r'
+    else if (next === 't') out += '\t'
+    else if (next === 'b') out += '\b'
+    else if (next === 'f') out += '\f'
+    else if (next === '"') out += '"'
+    else if (next === '\\') out += '\\'
+    else if (next === 'u') {
+      const hex = text.slice(i + 1, i + 5)
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined
+      out += String.fromCharCode(parseInt(hex, 16))
+      i += 4
+    } else return undefined
+  }
+  return out
+}
+
+function parseTomlValue(raw) {
+  const text = raw.trim()
+  if (text === 'true') return true
+  if (text === 'false') return false
+  if (text.startsWith('"') || text.startsWith("'")) return parseTomlString(text)
+  if (text.startsWith('{') && text.endsWith('}')) {
+    const table = {}
+    for (const part of text.slice(1, -1).split(',')) {
+      const pair = splitTomlAssignment(part.trim())
+      if (pair === undefined) continue
+      const value = parseTomlValue(pair[1])
+      if (value !== undefined) table[pair[0]] = value
+    }
+    return table
+  }
+  return undefined
+}
+
+function parseTomlHeaderKey(raw) {
+  const parts = []
+  let current = ''
+  let quote = null
+  let escaped = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const char = raw[i]
+    if (quote === '"') {
+      if (escaped) {
+        current += char
+        escaped = false
+      } else if (char === '\\') escaped = true
+      else if (char === '"') quote = null
+      else current += char
+      continue
+    }
+    if (quote === "'") {
+      if (char === "'") quote = null
+      else current += char
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      continue
+    }
+    if (char === '.') {
+      parts.push(current.trim())
+      current = ''
+      continue
+    }
+    current += char
+  }
+  parts.push(current.trim())
+  return parts
+}
+
+function parseSkillsConfigToml(text) {
+  const parsed = { bundledEnabled: true, configs: [], plugins: {}, malformed: false }
+  let section = 'root'
+  let currentConfig
+  let currentPlugin
+  for (const rawLine of String(text ?? '').split('\n')) {
+    const line = stripTomlComment(rawLine).trim()
+    if (line.length === 0) continue
+    if (line.startsWith('[[') && line.endsWith(']]')) {
+      const parts = parseTomlHeaderKey(line.slice(2, -2))
+      if (parts.length === 2 && parts[0] === 'skills' && parts[1] === 'config') {
+        currentConfig = {}
+        parsed.configs.push(currentConfig)
+        section = 'skills.config'
+      } else {
+        currentConfig = undefined
+        section = 'other'
+      }
+      currentPlugin = undefined
+      continue
+    }
+    if (line.startsWith('[') && line.endsWith(']')) {
+      const parts = parseTomlHeaderKey(line.slice(1, -1))
+      currentConfig = undefined
+      currentPlugin = undefined
+      if (parts.length === 1 && parts[0] === 'skills') section = 'skills'
+      else if (parts.length === 2 && parts[0] === 'skills' && parts[1] === 'bundled') section = 'skills.bundled'
+      else if (parts.length === 2 && parts[0] === 'plugins' && parts[1].length > 0) {
+        section = 'plugins'
+        currentPlugin = parts[1]
+        if (parsed.plugins[currentPlugin] === undefined) parsed.plugins[currentPlugin] = { enabled: true }
+      } else section = 'other'
+      continue
+    }
+    const pair = splitTomlAssignment(line)
+    if (pair === undefined) continue
+    const [key, rawValue] = pair
+    const value = parseTomlValue(rawValue)
+    if (section === 'skills.config' && currentConfig !== undefined) {
+      if (key === 'path' || key === 'name' || key === 'enabled') {
+        if (value === undefined) parsed.malformed = true
+        else currentConfig[key] = value
+      }
+    } else if (section === 'skills.bundled' && key === 'enabled') {
+      if (typeof value === 'boolean') parsed.bundledEnabled = value
+      else parsed.malformed = true
+    } else if (section === 'skills' && key === 'bundled') {
+      if (isPlainMapping(value) && typeof value.enabled === 'boolean') {
+        parsed.bundledEnabled = value.enabled
+      } else if (value !== undefined) {
+        parsed.malformed = true
+      }
+    } else if (section === 'plugins' && currentPlugin !== undefined && key === 'enabled') {
+      if (typeof value === 'boolean') parsed.plugins[currentPlugin].enabled = value
+    }
+  }
+  return parsed
+}
+
+export function readSkillsConfig(codexHome) {
+  const configPath = join(resolve(String(codexHome)), 'config.toml')
+  let text
+  try {
+    text = readFileSync(configPath, 'utf8')
+  } catch {
+    return { bundledEnabled: true, rules: [], plugins: [] }
+  }
+  const parsed = parseSkillsConfigToml(text)
+  if (parsed.malformed) return { bundledEnabled: true, rules: [], plugins: [] }
+  const plugins = Object.entries(parsed.plugins)
+    .filter(([, config]) => config.enabled === true)
+    .map(([key]) => key)
+  const rules = []
+  for (const entry of parsed.configs) {
+    if (typeof entry.enabled !== 'boolean') return { bundledEnabled: true, rules: [], plugins }
+    const hasPath = typeof entry.path === 'string'
+    const hasName = typeof entry.name === 'string'
+    if (hasPath === hasName) continue
+    if (hasPath) {
+      if (!entry.path.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(entry.path)) continue
+      const selector = canonicalPath(entry.path)
+      const index = rules.findIndex((rule) => rule.kind === 'path' && rule.value === selector)
+      if (index !== -1) rules.splice(index, 1)
+      rules.push({ kind: 'path', value: selector, enabled: entry.enabled })
+    } else {
+      const name = entry.name.trim()
+      if (name.length === 0) continue
+      const index = rules.findIndex((rule) => rule.kind === 'name' && rule.value === name)
+      if (index !== -1) rules.splice(index, 1)
+      rules.push({ kind: 'name', value: name, enabled: entry.enabled })
+    }
+  }
+  return { bundledEnabled: parsed.bundledEnabled, rules, plugins }
 }
 
 function canonicalPath(path) {
@@ -363,7 +600,7 @@ function samePath(a, b) {
   }
 }
 
-export function discoverSkillRoots(codexHome, cwd) {
+export function discoverSkillRoots(codexHome, cwd, home = homedir(), adminRoot = '/etc/codex/skills') {
   const roots = []
   const configProjectRoot = findProjectRootWith(cwd, configGitMarker)
   if (configProjectRoot !== undefined) {
@@ -374,16 +611,16 @@ export function discoverSkillRoots(codexHome, cwd) {
       const dotCodex = join(dir, '.codex')
       if (!isDirectory(dotCodex)) continue
       if (samePath(dotCodex, codexHome)) continue
-      roots.push({ path: join(dotCodex, 'skills'), scope: 'Repo' })
+      roots.push({ path: join(dotCodex, 'skills'), scope: 'Repo', kind: 'project-codex' })
     }
   }
   const userRoot = join(codexHome, 'skills')
-  const homeAgentsRoot = join(homedir(), '.agents', 'skills')
+  const homeAgentsRoot = join(home, '.agents', 'skills')
   const systemRoot = join(userRoot, '.system')
-  roots.push({ path: userRoot, scope: 'User' })
-  roots.push({ path: homeAgentsRoot, scope: 'User' })
-  roots.push({ path: systemRoot, scope: 'System' })
-  roots.push({ path: '/etc/codex/skills', scope: 'Admin' })
+  roots.push({ path: userRoot, scope: 'User', kind: 'codex-home' })
+  roots.push({ path: homeAgentsRoot, scope: 'User', kind: 'home-agents' })
+  roots.push({ path: systemRoot, scope: 'System', kind: 'system' })
+  roots.push({ path: resolve(adminRoot), scope: 'Admin', kind: 'admin' })
   // Repository .agents/skills roots use host_roots.rs's lighter marker probe
   // and are appended after user/system roots, from project root down to cwd.
   const projectRoot = findProjectRootWith(cwd, anyGitMarker)
@@ -391,7 +628,7 @@ export function discoverSkillRoots(codexHome, cwd) {
     const projectDirs = ancestorsInclusive(cwd, projectRoot).reverse()
     for (const dir of projectDirs) {
       const agentsSkills = join(dir, '.agents', 'skills')
-      if (isDirectory(agentsSkills)) roots.push({ path: agentsSkills, scope: 'Repo' })
+      if (isDirectory(agentsSkills)) roots.push({ path: agentsSkills, scope: 'Repo', kind: 'project-agents' })
     }
   }
   const deduped = []
@@ -490,6 +727,7 @@ function readHostSkill(discoveryPath, root, scope, rootOrder) {
   const defaultName = basename(dirname(canonicalSkillPath))
   const frontmatter = parseSkillFrontmatter(contents, defaultName)
   if (frontmatter === undefined) return undefined
+  const policy = loadSkillPolicy(canonicalSkillPath)
   return {
     kind: 'host',
     name: frontmatter.name,
@@ -500,7 +738,9 @@ function readHostSkill(discoveryPath, root, scope, rootOrder) {
     displayPath: discoveryPath,
     rootPath: root,
     rootOrder,
-    hidden: !skillAllowsImplicitInvocation(canonicalSkillPath),
+    hidden: policy.hidden,
+    productAllowed: policy.productAllowed,
+    enabled: true,
   }
 }
 
@@ -508,37 +748,285 @@ function canonicalPathWithin(root, candidate) {
   return candidate === root || candidate.startsWith(`${root}${sep}`)
 }
 
-// Discover host skills whose canonical files live under CODEX_HOME/skills
-// (user + bundled system roots) in official host-list order. This is the
-// read-only fallback surface for skills__list / skills__read when DSH's own
-// ctx.skills providers do not contain CODEX_HOME host skills. Paths escaping
-// the canonical CODEX_HOME are rejected.
-export function discoverCodexHomeSkills(codexHome) {
-  const home = resolve(String(codexHome))
-  let realHome
+function safeRealpath(path) {
   try {
-    realHome = realpathSync(home)
+    return realpathSync(path)
   } catch {
-    return []
+    return undefined
   }
-  const roots = [
-    { path: join(home, 'skills'), scope: 'User' },
-    { path: join(home, 'skills', '.system'), scope: 'System' },
-  ]
+}
+
+function applySkillConfigRules(skills, rules) {
+  const disabled = new Set()
+  for (const rule of rules) {
+    if (rule.kind === 'path') {
+      if (rule.enabled) disabled.delete(rule.value)
+      else disabled.add(rule.value)
+    } else {
+      for (const skill of skills) {
+        if (skill.name !== rule.value) continue
+        if (rule.enabled) disabled.delete(skill.canonicalPath)
+        else disabled.add(skill.canonicalPath)
+      }
+    }
+  }
+  for (const skill of skills) {
+    skill.enabled = !disabled.has(skill.canonicalPath)
+  }
+}
+
+function validPluginSegment(value) {
+  return typeof value === 'string' && value.length > 0
+    && value !== '.' && value !== '..'
+    && !/[\\/\u0000]/u.test(value) && !/\p{Cc}/u.test(value)
+}
+
+function parsePluginKey(key) {
+  if (typeof key !== 'string') return undefined
+  const at = key.lastIndexOf('@')
+  if (at <= 0 || at === key.length - 1) return undefined
+  const plugin = key.slice(0, at)
+  const marketplace = key.slice(at + 1)
+  if (!validPluginSegment(plugin) || !validPluginSegment(marketplace)) return undefined
+  return { key, plugin, marketplace }
+}
+
+function parseSemver(version) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version)
+  if (match === null) return undefined
+  return {
+    parts: [Number(match[1]), Number(match[2]), Number(match[3])],
+    prerelease: match[4] === undefined ? undefined : match[4].split('.'),
+  }
+}
+
+function comparePrerelease(left, right) {
+  if (left === undefined && right === undefined) return 0
+  if (left === undefined) return 1
+  if (right === undefined) return -1
+  const length = Math.max(left.length, right.length)
+  for (let i = 0; i < length; i += 1) {
+    if (left[i] === undefined) return -1
+    if (right[i] === undefined) return 1
+    if (left[i] === right[i]) continue
+    const leftNumeric = /^\d+$/.test(left[i])
+    const rightNumeric = /^\d+$/.test(right[i])
+    if (leftNumeric && rightNumeric) return Number(left[i]) - Number(right[i])
+    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1
+    const cmp = compareBytes(left[i], right[i])
+    if (cmp !== 0) return cmp
+  }
+  return 0
+}
+
+function comparePluginVersions(left, right) {
+  const leftParsed = parseSemver(left)
+  const rightParsed = parseSemver(right)
+  if (leftParsed === undefined || rightParsed === undefined) return compareBytes(left, right)
+  for (let i = 0; i < 3; i += 1) {
+    if (leftParsed.parts[i] !== rightParsed.parts[i]) return leftParsed.parts[i] - rightParsed.parts[i]
+  }
+  return comparePrerelease(leftParsed.prerelease, rightParsed.prerelease)
+}
+
+function activePluginVersion(pluginBaseDir) {
+  let entries
+  try {
+    entries = readdirSync(pluginBaseDir, { withFileTypes: true })
+  } catch {
+    return undefined
+  }
+  const versions = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .filter((name) => name.length > 0 && name !== '.' && name !== '..'
+      && /^[0-9A-Za-z._+-]+$/.test(name))
+    .sort(comparePluginVersions)
+  if (versions.length === 0) return undefined
+  if (versions.includes('1.0.0')) return '1.0.0'
+  return versions[versions.length - 1]
+}
+
+function readRemotePluginId(pluginBaseDir) {
+  const metadataPath = join(pluginBaseDir, '.codex-remote-plugin-install.json')
+  try {
+    const info = lstatSync(metadataPath)
+    if (!info.isFile() || info.isSymbolicLink()) return undefined
+    const parsed = JSON.parse(readFileSync(metadataPath, 'utf8'))
+    if (parsed === null || typeof parsed !== 'object' || parsed.schema_version !== 1) return undefined
+    const remote = typeof parsed.remote_plugin_id === 'string' ? parsed.remote_plugin_id.trim() : ''
+    return remote.length > 0 ? remote : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function loadPluginManifest(pluginRoot, fallbackName) {
+  const manifestPath = join(pluginRoot, '.codex-plugin', 'plugin.json')
+  let contents
+  try {
+    const info = lstatSync(manifestPath)
+    if (!info.isFile() || info.isSymbolicLink()) return undefined
+    contents = readFileSync(manifestPath, 'utf8')
+  } catch {
+    return undefined
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(contents)
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const name = typeof parsed.name === 'string' && parsed.name.trim().length > 0
+    ? parsed.name.trim()
+    : fallbackName
+  let rawSkills = parsed.skills
+  if (rawSkills === undefined && parsed.paths !== null && typeof parsed.paths === 'object' && !Array.isArray(parsed.paths)) {
+    rawSkills = parsed.paths.skills
+  }
+  let paths = []
+  if (typeof rawSkills === 'string') paths = [rawSkills]
+  else if (Array.isArray(rawSkills)) paths = rawSkills.filter((entry) => typeof entry === 'string')
+  else if (rawSkills !== null && typeof rawSkills === 'object' && Array.isArray(rawSkills.paths)) {
+    paths = rawSkills.paths.filter((entry) => typeof entry === 'string')
+  }
+  if (paths.length === 0 && isDirectory(join(pluginRoot, 'skills'))) paths = ['./skills']
+  return { name, paths }
+}
+
+function discoverPluginSkills({ codexHome, config, boundary }) {
+  if (boundary === undefined) return []
+  const plugins = []
+  let pluginIndex = 0
+  for (const key of [...(config.plugins ?? [])].sort(compareBytes)) {
+    const parsedKey = parsePluginKey(key)
+    if (parsedKey === undefined) continue
+    const basePath = join(codexHome, 'plugins', 'cache', parsedKey.marketplace, parsedKey.plugin)
+    const realBase = safeRealpath(basePath)
+    if (realBase === undefined || !canonicalPathWithin(boundary, realBase)) continue
+    const version = activePluginVersion(realBase)
+    if (version === undefined) continue
+    const versionPath = join(realBase, version)
+    const realVersion = safeRealpath(versionPath)
+    if (realVersion === undefined || !canonicalPathWithin(realBase, realVersion)) continue
+    const manifest = loadPluginManifest(realVersion, parsedKey.plugin)
+    if (manifest === undefined || manifest.name.length === 0) continue
+    const remotePluginId = readRemotePluginId(realBase)
+    let rootIndex = 0
+    for (const skillsPath of manifest.paths) {
+      if (skillsPath.length === 0 || skillsPath.startsWith('/') || /^[A-Za-z]:/.test(skillsPath)) continue
+      if (skillsPath.split(/[\\/]+/u).some((segment) => segment === '..')) continue
+      const candidateRoot = resolve(realVersion, skillsPath)
+      const realRoot = safeRealpath(candidateRoot)
+      if (realRoot === undefined || !canonicalPathWithin(realVersion, realRoot)) continue
+      if (!isDirectory(realRoot)) continue
+      const scanned = scanRootSkills(realRoot, 'User')
+      if (!canonicalPathWithin(realVersion, scanned.root)) continue
+      for (const discoveryPath of scanned.skillFiles) {
+        const base = readHostSkill(discoveryPath, scanned.root, 'User', 1000 + pluginIndex * 10 + rootIndex)
+        if (base === undefined || !base.productAllowed) continue
+        if (!canonicalPathWithin(realVersion, base.canonicalPath)) continue
+        plugins.push({
+          ...base,
+          name: `${manifest.name}:${base.name}`,
+          pluginId: parsedKey.key,
+          remotePluginId,
+          boundary,
+          rootKind: 'plugin',
+        })
+      }
+      rootIndex += 1
+    }
+    pluginIndex += 1
+  }
+  return plugins
+}
+
+function collectHostSkills({ roots, boundaryForRoot, config, extraSkills = [] }) {
   const skills = []
   const seen = new Set()
   roots.forEach((root, rootOrder) => {
+    if (root.scope === 'System' && !config.bundledEnabled) return
+    const boundary = boundaryForRoot(root)
+    if (boundary === undefined) return
     const scanned = scanRootSkills(root.path, root.scope)
+    if (!canonicalPathWithin(boundary, scanned.root)) return
     for (const discoveryPath of scanned.skillFiles) {
       const skill = readHostSkill(discoveryPath, scanned.root, root.scope, rootOrder)
-      if (skill === undefined) continue
-      if (!canonicalPathWithin(realHome, skill.canonicalPath)) continue
+      if (skill === undefined || !skill.productAllowed) continue
+      if (!canonicalPathWithin(boundary, skill.canonicalPath)) continue
       if (seen.has(skill.canonicalPath)) continue
       seen.add(skill.canonicalPath)
-      skills.push(skill)
+      skills.push({ ...skill, boundary, rootKind: root.kind })
     }
   })
+  for (const skill of extraSkills) {
+    if (seen.has(skill.canonicalPath)) continue
+    if (!canonicalPathWithin(skill.boundary, skill.canonicalPath)) continue
+    seen.add(skill.canonicalPath)
+    skills.push(skill)
+  }
+  applySkillConfigRules(skills, config.rules)
   return skills
+}
+
+// Discover official host roots (project .codex/skills, CODEX_HOME/skills,
+// HOME/.agents/skills, CODEX_HOME/skills/.system, /etc/codex/skills, project
+// .agents/skills) for skills.list/read fallback. Every scanned root and skill
+// canonical path must stay inside its security boundary: the canonical cwd for
+// project roots, canonical CODEX_HOME for user/system roots, canonical home
+// directory for HOME/.agents/skills, and /etc/codex/skills for the admin root.
+export function discoverHostSkills({
+  codexHome,
+  cwd,
+  home = homedir(),
+  adminRoot = '/etc/codex/skills',
+  bundledEnabled,
+} = {}) {
+  const codexHomePath = resolve(String(codexHome))
+  const config = readSkillsConfig(codexHomePath)
+  if (typeof bundledEnabled === 'boolean') config.bundledEnabled = bundledEnabled
+  const { roots } = discoverSkillRoots(codexHomePath, cwd, home, adminRoot)
+  const realCodexHome = safeRealpath(codexHomePath)
+  const realCwd = typeof cwd === 'string' && cwd.length > 0 ? safeRealpath(resolve(cwd)) : undefined
+  const realHome = safeRealpath(resolve(home))
+  const realAdmin = safeRealpath(resolve(adminRoot))
+  const boundaryForRoot = (root) => {
+    switch (root.kind) {
+      case 'project-codex':
+      case 'project-agents':
+        return realCwd
+      case 'codex-home':
+      case 'system':
+        return realCodexHome
+      case 'home-agents':
+        return realHome
+      case 'admin':
+        return realAdmin
+      default:
+        return realCodexHome
+    }
+  }
+  const pluginSkills = discoverPluginSkills({
+    codexHome: codexHomePath,
+    config,
+    boundary: realCodexHome,
+  })
+  return collectHostSkills({ roots, boundaryForRoot, config, extraSkills: pluginSkills })
+}
+
+// Backward-compatible CODEX_HOME-only host discovery (user + bundled system
+// roots), used by tests/callers that only need the original confined surface.
+export function discoverCodexHomeSkills(codexHome) {
+  const home = resolve(String(codexHome))
+  const config = readSkillsConfig(home)
+  const realHome = safeRealpath(home)
+  const roots = [
+    { path: join(home, 'skills'), scope: 'User', kind: 'codex-home' },
+    { path: join(home, 'skills', '.system'), scope: 'System', kind: 'system' },
+  ]
+  return collectHostSkills({ roots, boundaryForRoot: () => realHome, config })
 }
 
 function nodePathIsInside(parent, child) {
@@ -600,22 +1088,36 @@ function aliasForLocator(locator, aliasRoots) {
 export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
   const pathlessHostSkills = options.pathlessHostSkills === true
-  const { roots, projectRoot } = discoverSkillRoots(codexHome, cwd)
+  const home = typeof options.home === 'string' && options.home.length > 0 ? options.home : homedir()
+  const config = readSkillsConfig(codexHome)
+  const { roots, projectRoot } = discoverSkillRoots(codexHome, cwd, home)
   const hostSkills = []
   const seenCanonicalPaths = new Set()
   roots.forEach((root, rootOrder) => {
+    if (root.scope === 'System' && !config.bundledEnabled) return
     const scanned = scanRootSkills(root.path, root.scope)
     for (const discoveryPath of scanned.skillFiles) {
       const skill = readHostSkill(discoveryPath, scanned.root, root.scope, rootOrder)
-      if (skill === undefined) continue
+      if (skill === undefined || !skill.productAllowed) continue
       if (seenCanonicalPaths.has(skill.canonicalPath)) continue
       seenCanonicalPaths.add(skill.canonicalPath)
       hostSkills.push(skill)
     }
   })
+  const realCodexHome = safeRealpath(resolve(String(codexHome)))
+  for (const skill of discoverPluginSkills({
+    codexHome: resolve(String(codexHome)),
+    config,
+    boundary: realCodexHome,
+  })) {
+    if (seenCanonicalPaths.has(skill.canonicalPath)) continue
+    seenCanonicalPaths.add(skill.canonicalPath)
+    hostSkills.push(skill)
+  }
+  applySkillConfigRules(hostSkills, config.rules)
   const hostCanonicalPaths = new Set(hostSkills.map((skill) => skill.canonicalPath))
   const hostVisibleRows = hostSkills
-    .filter((skill) => !skill.hidden)
+    .filter((skill) => !skill.hidden && skill.enabled)
     .map((skill) => ({ ...skill }))
 
   const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
@@ -734,9 +1236,14 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
 
   const lines = []
   const usedRoots = new Set()
+  const visibleNameCounts = new Map()
+  for (const row of [...fileRows, ...packageRows]) {
+    visibleNameCounts.set(row.name, (visibleNameCounts.get(row.name) ?? 0) + 1)
+  }
   for (const row of fileRows) {
     if (row.kind === 'host' && pathlessHostSkills) {
-      lines.push(`- ${row.name}`)
+      const qualified = (visibleNameCounts.get(row.name) ?? 0) > 1 || isReservedHostReadName(row.name)
+      lines.push(`- ${qualified ? hostReadLocator(row) : row.name}`)
       continue
     }
     let locator
