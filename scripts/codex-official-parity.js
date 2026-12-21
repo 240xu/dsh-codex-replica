@@ -4398,6 +4398,91 @@ tool_namespace = "agents"
   }
 }
 
+function rliteMultiAgentConfigNamespaceCallScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    prompt: 'List the agents, then report NAMESPACE-CALL-OK.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+tool_namespace = "agents"
+`,
+    },
+    fixture: {
+      maxRequests: 4,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_ns_list_1' },
+          output: okResponse('NAMESPACE-CALL-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra' },
+          output: [{
+            id: 'fc_ns_list_1', type: 'function_call', status: 'completed', call_id: 'call_ns_list_1',
+            namespace: 'agents', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentConfigRoleSkillsScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a researcher child without inherited history, wait for it, and report.',
+    codexHomeFiles: {
+      'config.toml': `[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`,
+      'researcher.toml': 'skills = { bundled = { enabled = false }, config = [{ name = "disabled-skill", enabled = false }] }\n',
+      'skills/disabled-skill/SKILL.md': '---\nname: disabled-skill\ndescription: Disabled parity skill.\n---\n\n# Disabled Skill\n',
+      'skills/kept-skill/SKILL.md': '---\nname: kept-skill\ndescription: Kept parity skill.\n---\n\n# Kept Skill\n',
+      'skills/.system/bundled-skill/SKILL.md': '---\nname: bundled-skill\ndescription: Bundled parity skill.\n---\n\n# Bundled Skill\n',
+    },
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_skills_1'], notContains: 'call_wait_skills_1' },
+          output: [{
+            id: 'fc_wait_skills_1', type: 'function_call', status: 'completed', call_id: 'call_wait_skills_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_skills_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_skills_1' },
+          output: [{
+            id: 'fc_spawn_skills_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_skills_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              agent_type: 'researcher',
+              fork_turns: 'none',
+              message: 'Reply with exactly CHILD-OK. Do not call any tools.',
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
 function rliteMultiAgentForkNonePlaintextScenario() {
   const childMeta = '"agent_name":"/root/worker"'
   const rootMeta = '"agent_name":"/root"'
@@ -9759,6 +9844,10 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMultiAgentConfigWaitDisabledScenario()]
   : args.scenario === 'rlite-multiagent-config-namespace'
     ? [rliteMultiAgentConfigNamespaceScenario()]
+  : args.scenario === 'rlite-multiagent-config-namespace-call'
+    ? [rliteMultiAgentConfigNamespaceCallScenario()]
+  : args.scenario === 'rlite-multiagent-config-role-skills'
+    ? [rliteMultiAgentConfigRoleSkillsScenario()]
   : args.scenario === 'multiagent'
     ? [
       classicMultiAgentScenario(),
@@ -9781,6 +9870,8 @@ const scenarios = args.scenario === 'tools'
       rliteMultiAgentConfigWaitTimeoutScenario(),
       rliteMultiAgentConfigWaitDisabledScenario(),
       rliteMultiAgentConfigNamespaceScenario(),
+      rliteMultiAgentConfigNamespaceCallScenario(),
+      rliteMultiAgentConfigRoleSkillsScenario(),
     ]
   : args.scenario === 'tty'
     ? [ttyScenario()]

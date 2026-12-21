@@ -22,6 +22,7 @@ import {
   spawnedAgentSettings,
 } from '../src/multi-agent-runtime.js'
 import { removeCodeModeToolSection } from '../src/rlite-tools.js'
+import { buildSkillsInstructions } from '../src/responses-transport.js'
 
 test('parseTomlDocument reads sections, quoted role names, arrays, and inline tables', () => {
   const parsed = parseTomlDocument(`
@@ -265,6 +266,27 @@ config_file = "./researcher.toml"
     bundledEnabled: false,
     disabledNames: ['demo'],
   })
+})
+
+test('skills instructions filter role-disabled and bundled skills', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'role-skills-'))
+  const writeSkill = async (path, name) => {
+    const dir = join(home, 'skills', path)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${name} desc\n---\n`)
+  }
+  await writeSkill('disabled', 'disabled-skill')
+  await writeSkill('kept', 'kept-skill')
+  await writeSkill('.system/bundled', 'bundled-skill')
+  const kitchen = (options = {}) => buildSkillsInstructions(home, false, [], options)
+  const base = await kitchen()
+  assert.equal(base.includes('- disabled-skill:'), true)
+  assert.equal(base.includes('- kept-skill:'), true)
+  assert.equal(base.includes('- bundled-skill:'), true)
+  const filtered = await kitchen({ disabledSkillNames: ['disabled-skill'], disableBundledSkills: true })
+  assert.equal(filtered.includes('- disabled-skill:'), false)
+  assert.equal(filtered.includes('- kept-skill:'), true)
+  assert.equal(filtered.includes('- bundled-skill:'), false)
 })
 
 test('role instructions apply wait, concurrency, and model-override flags', async () => {

@@ -1962,7 +1962,7 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   const hostSkills = []
   const seenCanonicalPaths = new Set()
   roots.forEach((root, rootOrder) => {
-    if (root.scope === 'System' && !config.bundledEnabled) return
+    if (root.scope === 'System' && (!config.bundledEnabled || options.disableBundledSkills === true)) return
     const scanned = scanRootSkills(root.path, root.scope)
     for (const discoveryPath of scanned.skillFiles) {
       const skill = readHostSkill(discoveryPath, scanned.root, root.scope, rootOrder)
@@ -2070,6 +2070,19 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   const packageRows = dshRows
     .filter((row) => row.kind === 'dsh-package')
     .sort((left, right) => left.inputOrder - right.inputOrder)
+  const disabledSkillNames = new Set(
+    Array.isArray(options.disabledSkillNames)
+      ? options.disabledSkillNames.filter((name) => typeof name === 'string' && name.length > 0)
+      : [],
+  )
+  if (disabledSkillNames.size > 0) {
+    for (let i = fileRows.length - 1; i >= 0; i -= 1) {
+      if (disabledSkillNames.has(fileRows[i].name)) fileRows.splice(i, 1)
+    }
+    for (let i = packageRows.length - 1; i >= 0; i -= 1) {
+      if (disabledSkillNames.has(packageRows[i].name)) packageRows.splice(i, 1)
+    }
+  }
 
   const rootPlan = []
   const rootByKey = new Map()

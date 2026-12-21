@@ -491,12 +491,14 @@ execution:
   `max_concurrent_threads_per_session` updates role slot counts; role
   `skills.include_instructions = false` suppresses the child skills
   instructions; `disable_direct_message = true` removes `send_message` and
-  `followup_task`; `tool_namespace` renames the RLite collaboration namespace.
+  `followup_task`; `tool_namespace` renames the RLite collaboration namespace
+  and custom-namespace tool-call history replays exactly; role
+  `skills.config` name-disable entries and `skills.bundled.enabled = false`
+  filter child skill catalogs/roots.
   Role `features.shell_tool = false` removes `exec_command`/`write_stdin` from child
   top-level tools and the RLite `exec` nested-tool description; `usage_hint_text`
   replaces/appends the V2 spawn description. Remaining role/environment gaps:
-  role skill enable-list filtering, nickname
-  candidates, execution-environment filtering when `environment_ids` is
+  nickname candidates, role skill path selectors, execution-environment filtering when `environment_ids` is
   enabled, fork-history role instruction replacement, and a true queue-only
   cold `send_message`. DSH skills with non-local hosts are treated as
   pathless/package entries.
@@ -1929,4 +1931,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 694 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 695 passing)

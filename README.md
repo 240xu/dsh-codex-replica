@@ -156,8 +156,9 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   are implemented for config-driven schema/validation, role model/effort/
   service-tier/developer-instruction/`features.shell_tool`/`skills.include_instructions`
   overrides, custom usage/mode hints, wait timeouts, wait-tool/override exposure,
-  `disable_direct_message`, and `tool_namespace` (role skill enable lists and
-  execution-environment filtering remain partial), the full asynchronous
+  `disable_direct_message`, `tool_namespace`, and role skill disable/bundled
+  lists (role skill path selectors and execution-environment filtering remain
+  partial), the full asynchronous
   user-question/message UI flow remains partial, and a hostile-code V8 isolate (the Code Mode runtime is
   isolated from host objects/cancelable but not a separate OS sandbox) remains
   a limitation. Hook-bridge host-only residuals (DSH transcript paths and

@@ -812,8 +812,17 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     `rlite-multiagent-config-role` with skills.include_instructions and
     `rlite-multiagent-config-wait-disabled` with disable_direct_message; added
     `rlite-multiagent-config-namespace` parity scenario and unit tests (suite
-    694 tests). Remaining: role skill enable-list filtering in DSH catalogs,
-    custom namespace tool-call history replay, and execution-environment
+    694 tests). Remaining: execution-environment
+    filtering when environment_ids is enabled.
+28. [x] **Round 14 custom namespace replay and role skill catalog filtering** —
+    Custom `tool_namespace` tool calls now have a parity scenario
+    (`rlite-multiagent-config-namespace-call`) proving the request/response
+    history replays under the configured namespace. Role `skills.config`
+    disable-by-name entries and `skills.bundled.enabled = false` now filter
+    host/DSH skill catalog rows and system skill roots in child requests; the
+    new `rlite-multiagent-config-role-skills` scenario covers both while the
+    root keeps the full catalog. Added a skills-instructions unit test (suite
+    695 tests). Remaining: role skill path selectors, execution-environment
     filtering when environment_ids is enabled.
 
 ## Host-change-only residuals (not required for model-perceived correctness)

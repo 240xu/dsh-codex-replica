@@ -1289,6 +1289,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               trustProject: config.hooksTrustProject === true,
               requirementsLayers: config.requirementsLayers,
               requirementsPath: config.requirementsPath,
+              disabledSkillNames: isSubagent ? spawnedSettings?.skills?.disabledNames : undefined,
+              disableBundledSkills: isSubagent && spawnedSettings?.skills?.bundledEnabled === false ? true : undefined,
             },
           )
           : ''

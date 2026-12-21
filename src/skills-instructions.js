@@ -41,6 +41,8 @@ export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkill
     trustProject: options.trustProject === true,
     requirementsLayers: options.requirementsLayers,
     requirementsPath: options.requirementsPath,
+    disabledSkillNames: options.disabledSkillNames,
+    disableBundledSkills: options.disableBundledSkills,
   })
   const skillRoots = rootLines.join('\n')
   const packageUsage = hasPackages
