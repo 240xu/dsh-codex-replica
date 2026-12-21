@@ -1216,6 +1216,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const forkSnapshot = isSubagent && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2'
     ? lookupChildFork(options.sessionId)
     : undefined
+  // Full-history forks inherit the parent's complete request prefix
+  // (initial developer context, role/mode blocks, environment, user prompt)
+  // verbatim and then append the interrupted spawn call and child overrides.
+  const forkParentHistory = forkSnapshot !== undefined
+    && Array.isArray(forkSnapshot.parentInput)
+    && forkSnapshot.parentInput.length > 0
   const defaultEffort = modelProfile?.synthetic === true
     ? undefined
     : (modelProfile?.defaultReasoningLevel ?? 'medium')
@@ -1243,7 +1249,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   if (options.system) leadingSystem.unshift(options.system)
   const systemText = leadingSystem.filter(Boolean).join('\n\n')
-  if (systemText.length > 0) {
+  if (systemText.length > 0 && !forkParentHistory) {
     const parts = splitBaseAndPermissions(systemText)
     if (parts.length > 0) {
       const customInstructions = isReview ? undefined : customInstructionsTemplate(effectiveModel)
@@ -1446,8 +1452,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     const envIndex = parentInput.findIndex((item) => item?.role === 'user'
       && Array.isArray(item.content)
       && item.content.some((part) => typeof part?.text === 'string' && part.text.startsWith('<environment_context>')))
-    if (envIndex !== -1) {
-      for (const item of JSON.parse(JSON.stringify(parentInput.slice(envIndex)))) input.push(item)
+    const parentStart = forkParentHistory ? 0 : envIndex
+    if (parentStart !== -1) {
+      for (const item of JSON.parse(JSON.stringify(parentInput.slice(parentStart)))) input.push(item)
     }
     let spawnItem
     if (forkSnapshot.toolItem !== undefined && forkSnapshot.toolItem !== null) {
@@ -1486,6 +1493,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       role: 'developer',
       content: [{ type: 'input_text', text: preface }],
     })
+    const forkRoleDeveloperInstructions = spawnedSettings?.developerInstructions
+      ?? (isSubagent ? multiAgentConfig.v2.subagentDeveloperInstructions : undefined)
+    if (typeof forkRoleDeveloperInstructions === 'string' && forkRoleDeveloperInstructions.length > 0) {
+      input.push({
+        type: 'message',
+        id: stableId('msg', forkRoleDeveloperInstructions),
+        role: 'developer',
+        content: [{ type: 'input_text', text: forkRoleDeveloperInstructions }],
+      })
+    }
     const childRoleBase = multiAgentConfig.v2.subagentUsageHintText
       ?? applyRoleTextConfig(rlite.roleSubagent, multiAgentConfig)
     const childRole = wrapMultiAgentTag(childRoleBase, 'multi_agent_role')
@@ -2299,6 +2316,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     input.push(item)
   }
   if (rlite !== undefined) {
+    // Full-history forks inherit the parent's original additional_tools item
+    // inside the parent prefix; only a changed tool declaration is emitted as
+    // an incremental update later in the child request.
+    if (!forkParentHistory) {
     const additionalTools = buildRliteAdditionalTools({
       rlite,
       options,
@@ -2317,6 +2338,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         role: 'developer',
         tools: additionalTools,
       })
+    }
     }
   }
 
@@ -2771,6 +2793,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const responseBody = {
     model: requestFields.model,
     stream: requestFields.stream,
+    ...(requestFields.service_tier !== undefined ? { service_tier: requestFields.service_tier } : {}),
     input: requestFields.input,
     ...(requestFields.tools !== undefined ? { tools: requestFields.tools } : {}),
     tool_choice: requestFields.tool_choice,

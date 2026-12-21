@@ -824,6 +824,22 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     root keeps the full catalog. Added a skills-instructions unit test (suite
     695 tests). Remaining: role skill path selectors, execution-environment
     filtering when environment_ids is enabled.
+29. [x] **Round 15 explicit service tier emission and full-history fork role
+    instructions** — Fixed a Round 10 regression where `spawn_agent`'
+    `service_tier` was computed into `requestFields` but dropped when the
+    final response body was assembled; explicit tiers now appear after
+    `stream` in the official key position, and role config `service_tier`
+    no longer leaks into requests without an explicit spawn argument (matching
+    official). Full-history forks now inherit the parent request prefix
+    verbatim (including the parent's original `additional_tools` item) instead
+    of rebuilding child initial context, and role `developer_instructions` are
+    emitted as a separate developer message after the child preface and before
+    the subagent role hint. Extended `rlite-multiagent-config-role` with an
+    explicit `service_tier` argument and added
+    `rlite-multiagent-config-role-fork-all`; added a top-level service tier
+    body unit test (suite 696 tests). Remaining: role feature/skill
+    restrictions with full-history forks (incremental tools/skills update
+    messages), role skill path selectors, environment filtering.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

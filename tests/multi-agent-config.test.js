@@ -22,7 +22,7 @@ import {
   spawnedAgentSettings,
 } from '../src/multi-agent-runtime.js'
 import { removeCodeModeToolSection } from '../src/rlite-tools.js'
-import { buildSkillsInstructions } from '../src/responses-transport.js'
+import { applyCodexTransportDefaults, buildResponsesRequest, buildSkillsInstructions } from '../src/responses-transport.js'
 
 test('parseTomlDocument reads sections, quoted role names, arrays, and inline tables', () => {
   const parsed = parseTomlDocument(`
@@ -287,6 +287,27 @@ test('skills instructions filter role-disabled and bundled skills', async () => 
   assert.equal(filtered.includes('- disabled-skill:'), false)
   assert.equal(filtered.includes('- kept-skill:'), true)
   assert.equal(filtered.includes('- bundled-skill:'), false)
+})
+
+test('explicit spawned service tier is emitted at the official top-level position', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'service-tier-body-'))
+  resetSpawnedAgentSettingsForTest()
+  rememberSpawnedAgentSettings('child-session', { serviceTier: 'priority' })
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: 'child-session',
+    system: 'BASE PROMPT',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools: [],
+  }, {
+    ...applyCodexTransportDefaults({}),
+    codexHome: home,
+    skillsInstructions: false,
+    __permissionText: 'Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
+  })
+  assert.deepEqual(Object.keys(body).slice(0, 4), ['model', 'stream', 'service_tier', 'input'])
+  assert.equal(body.service_tier, 'priority')
+  resetSpawnedAgentSettingsForTest()
 })
 
 test('role instructions apply wait, concurrency, and model-override flags', async () => {

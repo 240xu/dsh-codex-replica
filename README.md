@@ -158,7 +158,9 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   overrides, custom usage/mode hints, wait timeouts, wait-tool/override exposure,
   `disable_direct_message`, `tool_namespace`, and role skill disable/bundled
   lists (role skill path selectors and execution-environment filtering remain
-  partial), the full asynchronous
+  partial; full-history forks inherit the parent request prefix verbatim and
+  place role developer instructions after the child preface, while role
+  feature/skill restrictions on full-history forks remain partial), the full asynchronous
   user-question/message UI flow remains partial, and a hostile-code V8 isolate (the Code Mode runtime is
   isolated from host objects/cancelable but not a separate OS sandbox) remains
   a limitation. Hook-bridge host-only residuals (DSH transcript paths and

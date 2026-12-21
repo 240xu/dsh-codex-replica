@@ -4212,6 +4212,7 @@ config_file = "./researcher.toml"
             arguments: JSON.stringify({
               task_name: 'worker',
               agent_type: 'researcher',
+              service_tier: 'priority',
               message: 'Reply with exactly CHILD-OK. Do not call any tools.',
               fork_turns: 'none',
             }),
@@ -4474,6 +4475,67 @@ config_file = "./researcher.toml"
               task_name: 'worker',
               agent_type: 'researcher',
               fork_turns: 'none',
+              message: 'Reply with exactly CHILD-OK. Do not call any tools.',
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+function rliteMultiAgentConfigRoleForkAllScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a researcher child with full history, wait for it, and report.',
+    codexHomeFiles: {
+      'config.toml': `[features]
+fast_mode = true
+
+[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_model_overrides = true
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`,
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\n',
+    },
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_forkall_1'], notContains: 'call_wait_forkall_1' },
+          output: [{
+            id: 'fc_wait_forkall_1', type: 'function_call', status: 'completed', call_id: 'call_wait_forkall_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_forkall_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_forkall_1' },
+          output: [{
+            id: 'fc_spawn_forkall_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_forkall_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              agent_type: 'researcher',
+              service_tier: 'priority',
+              fork_turns: 'all',
               message: 'Reply with exactly CHILD-OK. Do not call any tools.',
             }),
           }],
@@ -9848,6 +9910,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMultiAgentConfigNamespaceCallScenario()]
   : args.scenario === 'rlite-multiagent-config-role-skills'
     ? [rliteMultiAgentConfigRoleSkillsScenario()]
+  : args.scenario === 'rlite-multiagent-config-role-fork-all'
+    ? [rliteMultiAgentConfigRoleForkAllScenario()]
   : args.scenario === 'multiagent'
     ? [
       classicMultiAgentScenario(),
@@ -9872,6 +9936,7 @@ const scenarios = args.scenario === 'tools'
       rliteMultiAgentConfigNamespaceScenario(),
       rliteMultiAgentConfigNamespaceCallScenario(),
       rliteMultiAgentConfigRoleSkillsScenario(),
+      rliteMultiAgentConfigRoleForkAllScenario(),
     ]
   : args.scenario === 'tty'
     ? [ttyScenario()]

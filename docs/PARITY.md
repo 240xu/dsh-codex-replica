@@ -495,13 +495,22 @@ execution:
   and custom-namespace tool-call history replays exactly; role
   `skills.config` name-disable entries and `skills.bundled.enabled = false`
   filter child skill catalogs/roots.
-  Role `features.shell_tool = false` removes `exec_command`/`write_stdin` from child
-  top-level tools and the RLite `exec` nested-tool description; `usage_hint_text`
-  replaces/appends the V2 spawn description. Remaining role/environment gaps:
-  nickname candidates, role skill path selectors, execution-environment filtering when `environment_ids` is
-  enabled, fork-history role instruction replacement, and a true queue-only
-  cold `send_message`. DSH skills with non-local hosts are treated as
-  pathless/package entries.
+  Full-history forks (`fork_turns` omitted/`all`) inherit the parent's complete
+  request prefix verbatim (including its original `additional_tools`,
+  developer context, role/mode hints, environment context, and user prompt),
+  append the interrupted spawn call/output and child preface, then emit role
+  `developer_instructions` as a separate developer message before the
+  subagent role hint; explicit `spawn_agent.service_tier` overrides are emitted
+  at the top-level request position after `stream`. Role
+  `features.shell_tool = false` removes `exec_command`/`write_stdin` from child
+  top-level tools and the RLite `exec` nested-tool description;
+  `usage_hint_text` replaces/appends the V2 spawn description. Remaining
+  role/environment gaps: role feature/skill restrictions combined with
+  full-history forks (incremental tool declarations and skills-update notices
+  are not emitted), nickname candidates, role skill path selectors,
+  execution-environment filtering when `environment_ids` is enabled, and a
+  true queue-only cold `send_message`. DSH skills with non-local hosts are
+  treated as pathless/package entries.
 
 ### Offline mock-gateway verification
 

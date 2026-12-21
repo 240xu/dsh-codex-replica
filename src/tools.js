@@ -2466,10 +2466,9 @@ export function registerTools(ctx, config = {}) {
         const effectiveModel = roleModel ?? requestedModel ?? parentModelFromAgent(exec.agent)
         const effectiveEffort = roleEffort ?? requestedEffort
         const requestedTier = requestedServiceTier(args, multiAgentConfig, effectiveModel)
-        const roleTier = normalizeRoleServiceTier(role.config?.service_tier, multiAgentConfig)
         const effectiveServiceTier = requestedTier?.explicitDefault === true
           ? undefined
-          : (requestedTier?.tier ?? roleTier)
+          : requestedTier?.tier
         const spawnedSettings = {
           serviceTier: effectiveServiceTier,
           roleName: role.name,
