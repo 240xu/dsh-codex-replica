@@ -3944,8 +3944,10 @@ test('compressed audio duration probes match official MP3 and Ogg token boundari
   assert.equal(estimateCompressedAudioTokens('audio/mpeg', mp3Fixture()), 101)
   assert.equal(estimateCompressedAudioTokens('audio/ogg', Buffer.from(ROUND8_OGG_1199_BASE64, 'base64')), 11_990)
   assert.equal(estimateCompressedAudioTokens('audio/ogg', Buffer.from(ROUND8_OGG_1200_BASE64, 'base64')), 12_000)
-  assert.equal(estimateCompressedAudioTokens('audio/mp4', Buffer.from(ROUND8_MP4_1200_BASE64, 'base64')), 12_000)
-  assert.equal(estimateCompressedAudioTokens('audio/webm', Buffer.from(ROUND8_WEBM_1200_BASE64, 'base64')), 12_000)
+  // Round-8 minimal fixtures lacked an sl config descriptor / required
+  // MuxingApp+WritingApp; the official demuxer falls back to encoded size.
+  assert.equal(estimateCompressedAudioTokens('audio/mp4', Buffer.from(ROUND8_MP4_1200_BASE64, 'base64')), undefined)
+  assert.equal(estimateCompressedAudioTokens('audio/webm', Buffer.from(ROUND8_WEBM_1200_BASE64, 'base64')), undefined)
   assert.equal(estimateCompressedAudioTokens('audio/mpeg', Buffer.from('not an mp3')), undefined)
   assert.equal(estimateCompressedAudioTokens('audio/ogg', Buffer.from('not an ogg')), undefined)
   const invalid = `data:audio/mpeg;base64,${Buffer.from('not an mp3').toString('base64')}`

@@ -429,6 +429,90 @@ The Round-8 residual scenarios add:
   `rlite-mcp-audio-compressed` (8 new commands; 41 total MCP commands in
   `test:parity:mcp`).
 
+The Round-9 residual scenarios add:
+
+- **MCP elicitation (`tool_call_mcp_elicitation` / `AuthElicitation`)**:
+  official 0.179 probes showed the legacy `initialize` request advertises
+  `protocolVersion: "2025-06-18"`, `clientInfo:
+  {"name":"codex-mcp-client","title":"Codex","version":"0.179.0"}`, and
+  capabilities `experimental: {"codex/auth-change":{}}`, `extensions:
+  {"codex/connection-lease":{}}`, `elicitation: {"form":{},"url":{}}`.
+  During a tool call, server-initiated `elicitation/create` requests in
+  form (with or without a form schema), empty-schema, and URL modes all
+  receive `{"action":"cancel"}` from the noninteractive exec client; no
+  extra model-visible item is produced and the tool result is unchanged.
+  Malformed requests return the exact rmcp errors: missing `params` →
+  -32602 `missing params`; invalid form/URL schema, missing `requestedSchema`
+  or non-string `message` → -32602 `data did not match any variant of
+  untagged enum ElicitRequestParamsWire`; URL without `url`, non-object
+  params, or top-level schema `type:"array"` use the same error, while
+  extra fields, `_meta`, missing deprecated `elicitationId`, bad URL string,
+  and form schemas with unknown `mode` are accepted (cancel). `ping`
+  returns `{}`; `roots/list` returns `{"roots":[]}`; unsupported server
+  requests (`openai/form`, `openai/elicitation/create`,
+  `sampling/createMessage`, custom methods) return -32601 with the method
+  name as `message` (not `Method not found`).
+  DSH's host `dsh-mcp-client` initializes with `capabilities:{}` and
+  protocol `2025-11-25`, and its SDK answers server requests with -32601
+  `Method not found`. The bundle bridge now (a) aligns legacy
+  `initialize` params to Codex's protocol/clientInfo/capabilities while
+  preserving auto modern negotiation, and (b) wraps transports used by
+  scoped Codex tool/resource calls to emulate the official server-request
+  responses above. `classic/rlite-mcp-elicitation` cover initialize
+  capabilities plus form/URL/empty/malformed/unknown/ping/roots requests
+  exactly.
+- **WebM Opus packet counting and fragmented AAC MP4s**: official
+  `decoded_sample_count` does not use Info `Duration` for a single-track Opus
+  WebM; it sums Opus TOC packet samples from `SimpleBlock`/`Block` payloads.
+  Probing established 100 config-0 packets (480 samples each) = 10 tokens
+  even when Info declares 1200 s (text boundaries keep at remaining 10 and
+  omit at 9), and 101 packets = 11 tokens; WebM `Info` must contain
+  `MuxingApp` and `WritingApp` or symphonia probe falls back. For AAC MP4,
+  non-fragmented files use declared duration, while fragmented files use
+  `initial_samples` (`stsz`/`stz2`) + `trun.sample_count`, require
+  moof/mdat pairing, `total_samples <= media_bytes`, one audio track, a
+  valid `esds` with `SLConfigDescriptor`, and AAC Main/LC/SSR
+  AudioSpecificConfig; 1000 fragment samples at 44.1 kHz / 1024 samples per
+  frame = 233 tokens (boundary keep at 233, omit at 232), and an initial
+  sample that makes total > mdat bytes or a missing mdat falls back to the
+  encoded-size estimate. The portable parsers now implement WebM TOC packet
+  counting (including Xiph/fixed/EBML lacing and required Info fields) and
+  the fragmented MP4 algorithm (including SL descriptor and ASC parsing).
+  `rlite-mcp-audio-containers` verifies both boundaries exactly;
+  `classic-mcp-audio-containers` verifies unsupported-modality sanitization
+  for WebM/MP4 audio.
+- **Audio admission / file-backed audio evaluation**: `MAX_AUDIO_SECONDS`
+  (20 min) is not applied to inline audio token estimation (a 1201 s WAV
+  costs 12010 tokens); context-level fallback estimates cap encoded size at
+  12000 tokens, and file-audio token estimates cap at 1200 s. Responses API
+  admission rejects recordings over 20 min; official maps
+  `AudioInputErrorKind::RecordingTooLong` and compaction retry drops an
+  overlong historical clip when applicable. `file_backed_tool_audio` is
+  `UnderDevelopment`/default false; when enabled it uploads tool audio to
+  the attachment store, sends file references and captures transcripts.
+  DSH's attachment store is image-only and exposes no tool-audio upload or
+  transcription provider, so the replica keeps inline audio and documents
+  provider-side admission/compaction retry as residual.
+- **Resource environment_id and deferredServers boundary**: official
+  resource tool schemas include `environment_id` only for
+  environment-qualified multi-environment catalogs; single-environment
+  catalogs ignore `environment_id` arguments (including blank values and
+  no-server list calls) and omit `environment_id` from payloads.
+  `deferredServers` is populated only for deferred catalog entries in the
+  all-server listing. DSH's `McpResourceProvider` exposes only live scoped
+  providers keyed by server name (no environment/deferred metadata), so the
+  bundle cannot synthesize those fields; single-environment argument and
+  unknown-server behavior now matches official exactly via
+  `classic/rlite-mcp-resource-env-args`.
+  `rmcp` server-request malformed/unknown-method boundaries are covered by
+  the elicitation scenarios; other future rmcp tool-schema fields remain
+  residual.
+- **New differential scenarios**: `classic/rlite-mcp-elicitation`,
+  `classic/rlite-mcp-resource-env-args`, and
+  `classic/rlite-mcp-audio-containers` (6 new commands; 47 total MCP
+  commands in `test:parity:mcp`, covering the original 42 scenario-model
+  runs plus 6 new scenarios).
+
 ## Residual edge cases
 
 - **Rotated/historical credential values**: redaction resolves current
@@ -472,23 +556,41 @@ The Round-8 residual scenarios add:
 - **Audio preparation scope**: the replica mirrors
   `prepare_inline_audio`'s data-URL, canonical MIME, base64, empty/size, and
   placeholder behavior, keeps short valid clips in MCP history (no Code Mode
-  25 ms helper omission), and reproduces WAV/MP3/Ogg duration token
-  estimation, encoded-size fallback, and two-pass history truncation. The
-  MP4 (`mdhd`) and WebM (`Info` Duration) parsers are portable
-  declared-duration approximations; minimal crafted containers that symphonia
-  rejects can be accepted by these lightweight parsers, and fragmented MP4
-  sample counting, WebM Opus packet counting, VBR/seek-table edge cases, and
-  other codecs are not replicated. `MAX_AUDIO_SECONDS` admission and
-  file-backed audio/transcription remain outside the bundle surface.
+  25 ms helper omission), and reproduces WAV/MP3/Ogg/WebM Opus/fragmented AAC
+  MP4 duration token estimation, encoded-size fallback, and two-pass history
+  truncation. Non-fragmented MP4 uses `mdhd` timing while official uses the
+  demuxer's track timing (normally equivalent for valid files); fragmented
+  MP4 requires our lightweight descriptor/ASC/box parser and does not handle
+  encrypted/`enca`, `stz2` field sizes, multiple audio tracks, or exotic
+  edit lists. WebM uses the single-audio-track Opus TOC path and declared
+  duration for non-Opus codecs; some valid Matroska edge cases (unknown-size
+  clusters, multiple clusters/tracks, Vorbis/AAC WebM timing, SeekHead/Cues)
+  remain approximate. `MAX_AUDIO_SECONDS` provider admission and compaction
+  retry, and file-backed audio upload/transcription, remain outside the
+  bundle surface because DSH exposes no tool-audio attachment/transcript
+  service.
 - **Resource/MCP validation edge wording**: malformed resource list/read
   errors now match official `Unexpected response type` wording and the host
   bridge captures raw resource results. Protocol-level `environment_id`
   (only emitted for environment-qualified multi-environment catalogs) and
   all-server `deferredServers` (deferred/on-demand MCP catalog entries) are
   not exposed by the DSH live resource-provider surface, so those fields are
-  not produced; single-environment parity schemas match official exactly.
-  Future rmcp field/theme additions not covered by the probes may still
-  differ.
+  not produced; single-environment schemas, `environment_id` argument
+  normalization, and unknown-server errors match official exactly.
+  Future rmcp field/theme/tool-schema additions not covered by the probes
+  may still differ.
+- **MCP elicitation/approval scope**: the bundle aligns the noninteractive
+  exec protocol path (legacy initialize capabilities/clientInfo, server
+  elicitation cancel, ping/roots, unsupported-request -32601, malformed
+  -32602). `tool_call_mcp_elicitation` also drives interactive app-server
+  tool-approval prompts and persistent approval grants (`Allow`, `Allow for
+  this session`, `Allow and don't ask me again`), which have no noninteractive
+  DSH host equivalent and are not implemented. DSH host SDK modern
+  negotiation still performs a `server/discover` probe on a sibling stdio
+  process before the legacy handshake; the bridge aligns the legacy
+  handshake parameters globally for host legacy connections, not per Codex
+  connection, and intercepts server requests only on transports used by
+  scoped replica calls.
 - **Code Mode raw wrapped values**: protocol translation applies before the
   Code Mode result, including unsupported-modality sanitization; raw `_meta`
   fields remain on content blocks, and the separate `content()` helper still
@@ -496,4 +598,5 @@ The Round-8 residual scenarios add:
 - **Host SDK resolution**: if the host's `@modelcontextprotocol/client`
   cannot be resolved from `process.argv[1]` or `DSH_INSTALL_DIR`, the bridge
   degrades to the original host validation behavior. The official parity
-  environment resolves the host module from the installed DSH binary.
+  environment resolves the host module from the installed DSH binary; the
+  legacy-handshake and server-request emulation also depend on this bridge.

@@ -1401,6 +1401,155 @@ function rliteMcpAudioCompressedScenario() {
   return mcpAudioCompressedScenario('gpt-6.3-astra')
 }
 
+const R9_MALFORMED_ELICITATION_REQUESTS = [
+  { kind: 'no-params', method: 'elicitation/create' },
+  { kind: 'empty-params', method: 'elicitation/create', params: {} },
+  { kind: 'missing-schema', method: 'elicitation/create', params: { message: 'No schema' } },
+  { kind: 'bad-property-type', method: 'elicitation/create', params: { message: 'Bad schema', requestedSchema: { type: 'object', properties: { x: { type: 'unknown' } } } } },
+  { kind: 'form-extra', method: 'elicitation/create', params: { message: 'M', requestedSchema: { type: 'object', properties: {} }, extra: 'DROP' } },
+  { kind: 'form-meta', method: 'elicitation/create', params: { message: 'M', requestedSchema: { type: 'object', properties: {} }, _meta: { trace: '1' } } },
+  { kind: 'bad-url', method: 'elicitation/create', params: { mode: 'url', message: 'M', url: 'not a url', elicitationId: 'e1' } },
+  { kind: 'number-message', method: 'elicitation/create', params: { message: 123, requestedSchema: { type: 'object', properties: {} } } },
+  { kind: 'openai-form', method: 'openai/form', params: { message: 'M', requestedSchema: { type: 'object', properties: {} } } },
+  { kind: 'openai-elicit', method: 'openai/elicitation/create', params: { mode: 'form', message: 'M', requestedSchema: { type: 'object', properties: {} } } },
+  { kind: 'sampling', method: 'sampling/createMessage', params: { messages: [], maxTokens: 1 } },
+  { kind: 'roots', method: 'roots/list', params: {} },
+  { kind: 'ping', method: 'ping', params: {} },
+  { kind: 'unknown-method', method: 'custom/unknown', params: {} },
+  { kind: 'url-missing-id', method: 'elicitation/create', params: { mode: 'url', message: 'M', url: 'https://example.com' } },
+  { kind: 'url-missing-url', method: 'elicitation/create', params: { mode: 'url', message: 'M', elicitationId: 'e1' } },
+  { kind: 'enum-schema', method: 'elicitation/create', params: { message: 'M', requestedSchema: { type: 'object', properties: { a: { type: 'string', enum: ['x', 'y'] } } } } },
+  { kind: 'array-schema', method: 'elicitation/create', params: { message: 'M', requestedSchema: { type: 'array', properties: {} } } },
+  { kind: 'mode-other', method: 'elicitation/create', params: { mode: 'other', message: 'M', requestedSchema: { type: 'object', properties: {} } } },
+]
+
+function mcpElicitationScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.prompt = 'Exercise MCP elicitation requests, malformed requests, and unknown server requests.'
+  const calls = [
+    { mode: 'multi', timeoutMs: 2000 },
+    { requests: R9_MALFORMED_ELICITATION_REQUESTS, timeoutMs: 2000 },
+  ]
+  scenario.fixture = {
+    maxRequests: 6,
+    responses: [
+      ...calls.map((args, index) => ({
+        output: [{
+          id: `fc_r9_elicit_${index}`,
+          type: 'function_call',
+          status: 'completed',
+          call_id: `call_r9_elicit_${index}`,
+          namespace: 'mcp__mock',
+          name: 'elicitation_probe',
+          arguments: JSON.stringify(args),
+        }],
+      })),
+      okResponse('R9-ELICIT-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpElicitationScenario() {
+  return mcpElicitationScenario('gpt-5.5')
+}
+
+function rliteMcpElicitationScenario() {
+  return mcpElicitationScenario('gpt-6.3-astra')
+}
+
+function mcpResourceEnvArgsScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.prompt = 'Exercise MCP resource environment_id arguments in a single-environment catalog.'
+  const calls = [
+    ['list_server_env', 'list_mcp_resources', { server: 'mock', environment_id: 'env-a' }],
+    ['list_server_blank_env', 'list_mcp_resources', { server: 'mock', environment_id: '   ' }],
+    ['list_all_env', 'list_mcp_resources', { environment_id: 'env-a' }],
+    ['templates_server_env', 'list_mcp_resource_templates', { server: 'mock', environment_id: 'env-a' }],
+    ['read_env', 'read_mcp_resource', { server: 'mock', uri: 'mock://greeting', environment_id: 'env-a' }],
+    ['list_unknown_env', 'list_mcp_resources', { server: 'unknown-env', environment_id: 'env-a' }],
+    ['read_unknown_env', 'read_mcp_resource', { server: 'unknown-env', uri: 'mock://greeting', environment_id: 'env-a' }],
+  ]
+  if (!model.startsWith('gpt-6')) {
+    scenario.fixture = {
+      maxRequests: 10,
+      responses: [
+        ...calls.map(([label, name, args]) => ({
+          output: [{
+            id: `fc_r9_env_${label}`,
+            type: 'function_call',
+            status: 'completed',
+            call_id: `call_r9_env_${label}`,
+            name,
+            arguments: JSON.stringify(args),
+          }],
+        })),
+        okResponse('R9-RESOURCE-ENV-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const source = [
+    ...calls.map(([label, name, args]) => `try { text(${JSON.stringify(`${label}=`)} + JSON.stringify(await tools.${name}(${JSON.stringify(args)}))) } catch (e) { text(${JSON.stringify(`${label}_err=`)} + String((e && e.message) || e)) }`),
+    '',
+  ].join('\n')
+  scenario.fixture = {
+    maxRequests: 4,
+    responses: [
+      { output: [{ id: 'ctc_r9_resource_env', type: 'custom_tool_call', status: 'completed', call_id: 'call_r9_resource_env', name: 'exec', input: source }] },
+      okResponse('R9-RESOURCE-ENV-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpResourceEnvArgsScenario() {
+  return mcpResourceEnvArgsScenario('gpt-5.5')
+}
+
+function rliteMcpResourceEnvArgsScenario() {
+  return mcpResourceEnvArgsScenario('gpt-6.3-astra')
+}
+
+function mcpAudioContainersScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.prompt = 'Exercise WebM Opus packet and fragmented MP4 AAC audio budgets.'
+  const calls = model.startsWith('gpt-6')
+    ? [
+      { kind: 'webm', textBytes: 47_921 },
+      { kind: 'webm', textBytes: 47_925 },
+      { kind: 'mp4frag', textBytes: 47_029 },
+      { kind: 'mp4frag', textBytes: 47_033 },
+    ]
+    : [{ kind: 'webm', textBytes: 47_921 }, { kind: 'mp4frag', textBytes: 47_029 }]
+  scenario.fixture = {
+    maxRequests: 8,
+    responses: [
+      ...calls.map((args, index) => ({
+        output: [{
+          id: `fc_r9_audio_${index}`,
+          type: 'function_call',
+          status: 'completed',
+          call_id: `call_r9_audio_${index}`,
+          namespace: 'mcp__mock',
+          name: 'audio_compressed',
+          arguments: JSON.stringify(args),
+        }],
+      })),
+      okResponse('R9-AUDIO-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpAudioContainersScenario() {
+  return mcpAudioContainersScenario('gpt-5.5')
+}
+
+function rliteMcpAudioContainersScenario() {
+  return mcpAudioContainersScenario('gpt-6.3-astra')
+}
+
 function resourcePaginationScenario(model) {
   const scenario = mcpFlowBase(model)
   scenario.mcpServers = [{ name: 'mock', command: process.execPath, args: [mockMcpParityServer, '--paginate'] }]
@@ -1873,6 +2022,18 @@ const scenarios = args.scenario === 'mcp-baseline'
                                                                               ? [classicMcpAudioCompressedScenario()]
                                                                               : args.scenario === 'rlite-mcp-audio-compressed'
                                                                                 ? [rliteMcpAudioCompressedScenario()]
+                                                                                : args.scenario === 'classic-mcp-elicitation'
+                                                                                  ? [classicMcpElicitationScenario()]
+                                                                                  : args.scenario === 'rlite-mcp-elicitation'
+                                                                                    ? [rliteMcpElicitationScenario()]
+                                                                                    : args.scenario === 'classic-mcp-resource-env-args'
+                                                                                      ? [classicMcpResourceEnvArgsScenario()]
+                                                                                      : args.scenario === 'rlite-mcp-resource-env-args'
+                                                                                        ? [rliteMcpResourceEnvArgsScenario()]
+                                                                                        : args.scenario === 'classic-mcp-audio-containers'
+                                                                                          ? [classicMcpAudioContainersScenario()]
+                                                                                          : args.scenario === 'rlite-mcp-audio-containers'
+                                                                                            ? [rliteMcpAudioContainersScenario()]
             : args.scenario === 'classic-mcp-no-instructions'
               ? [classicMcpNoInstructionsScenario()]
               : args.scenario === 'rlite-mcp-no-instructions'

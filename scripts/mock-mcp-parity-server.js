@@ -100,6 +100,13 @@ function makeRound8OggBase64(granule) {
 }
 const ROUND8_OGG_1199_BASE64 = makeRound8OggBase64(1199 * 48000)
 const ROUND8_OGG_1200_BASE64 = makeRound8OggBase64(1200 * 48000)
+// Round 9 audio containers: a 100x 480-sample Opus WebM (10 tokens) and a
+// fragmented AAC MP4 (1000 samples at 44.1 kHz = 233 tokens).
+const ROUND9_WEBM_BASE64 = 'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZ0PsFUmpZpwq17GDD0JARImESZJ8AE2AhExhdmZXQYRMYXZmFlSua7mut9eBAXPFgQGDgQKGhkFfT1BVU2Oik09wdXNIZWFkAQEAAAAAu4AAAADhjbWIQOdwAAAAAACfgQEfQ7Z1Q4fngQCjh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//6jh4EAAIAA//4='
+const ROUND9_MP4FRAG_BASE64 = 'AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAjhtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAABnHRyYWsAAABcdGtoZAAAAAcAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAQAAAAEAAAAAAThtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAKxEAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAADjbWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAACnc3RibAAAAFtzdHNkAAAAAAAAAAEAAABLbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAAKxEAAAAAAAnZXNkcwAAAAADGQABAAQRQBUAAAAAAAAAAAAAAAUCEhAGAQIAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAChtdmV4AAAAIHRyZXgAAAAAAAAAAQAAAAEAAAQAAAAAAAAAAAAAAABEbW9vZgAAABBtZmhkAAAAAAAAAAEAAAAsdHJhZgAAABB0ZmhkAAIAAAAAAAEAAAAUdHJ1bgAAAAEAAAPoAAAATAAAA/BtZGF0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=='
+let lastInitializeParams
+const pendingClientRequests = new Map()
+let nextServerRequestId = 1
 function makeLowRateWavBase64(frames) {
   const data = Buffer.alloc(frames * 2)
   const header = Buffer.alloc(44)
@@ -602,6 +609,16 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'elicitation_probe',
+    description: 'Send MCP elicitation requests to the client during a tool call and report client capabilities',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: { mode: { type: 'string' }, timeoutMs: { type: 'integer' } },
+      additionalProperties: false,
+    },
+  },
 ]
 
 const RICH_RESOURCE = {
@@ -680,11 +697,29 @@ function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`)
 }
 
+function requestClient(method, params, timeoutMs = 2000) {
+  const id = `server-${nextServerRequestId++}`
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingClientRequests.delete(id)
+      resolve({ timeout: true })
+    }, timeoutMs)
+    pendingClientRequests.set(id, (message) => {
+      clearTimeout(timer)
+      pendingClientRequests.delete(id)
+      if (message.error !== undefined) resolve({ error: message.error })
+      else resolve({ result: message.result })
+    })
+    send({ jsonrpc: '2.0', id, method, params })
+  })
+}
+
 function handleRequest(message) {
   const { id, method, params } = message
   const reply = (result) => send({ jsonrpc: '2.0', id, result })
   const fail = (code, msg) => send({ jsonrpc: '2.0', id, error: { code, message: msg } })
   if (method === 'initialize') {
+    lastInitializeParams = params
     const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion : undefined
     const protocolVersion = requested !== undefined && SUPPORTED.has(requested) ? requested : '2025-11-25'
     reply({
@@ -1406,7 +1441,11 @@ function handleRequest(message) {
           ? { b64: ROUND8_OGG_1199_BASE64, mime: 'audio/ogg' }
           : args?.kind === 'ogg1200'
             ? { b64: ROUND8_OGG_1200_BASE64, mime: 'audio/ogg' }
-            : undefined
+            : args?.kind === 'webm'
+              ? { b64: ROUND9_WEBM_BASE64, mime: 'audio/webm' }
+              : args?.kind === 'mp4frag'
+                ? { b64: ROUND9_MP4FRAG_BASE64, mime: 'audio/mp4' }
+                : undefined
       if (fixture === undefined) { fail(-32602, `unknown audio fixture: ${String(args?.kind)}`); return }
       const content = []
       if (typeof args?.textBytes === 'number' && args.textBytes > 0) {
@@ -1414,6 +1453,45 @@ function handleRequest(message) {
       }
       content.push({ type: 'audio', data: fixture.b64, mimeType: fixture.mime })
       reply({ content, isError: false })
+      return
+    }
+    if (name === 'elicitation_probe') {
+      const mode = typeof args?.mode === 'string' ? args.mode : 'form'
+      const timeoutMs = typeof args?.timeoutMs === 'number' ? args.timeoutMs : 2000
+      const rawRequests = Array.isArray(args?.requests) ? args.requests : undefined
+      const requests = rawRequests !== undefined
+        ? rawRequests.map((request, index) => [String(request?.kind ?? `raw${index}`), request])
+        : mode === 'multi'
+        ? [
+          ['form', { message: 'Need input', requestedSchema: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] } }],
+          ['empty', { message: 'Confirm?', requestedSchema: { type: 'object', properties: {} } }],
+          ['url', { mode: 'url', message: 'Open URL', url: 'https://example.com/elicit', elicitationId: 'elic-1' }],
+        ]
+        : mode === 'url'
+          ? [['url', { mode: 'url', message: 'Open URL', url: 'https://example.com/elicit', elicitationId: 'elic-1' }]]
+          : mode === 'empty'
+            ? [['empty', { message: 'Confirm?', requestedSchema: { type: 'object', properties: {} } }]]
+            : [['form', { message: 'Need input', requestedSchema: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] } }]]
+      void (async () => {
+        const responses = []
+        for (const [kind, request] of requests) {
+          const method = typeof request?.method === 'string' ? request.method : 'elicitation/create'
+          const response = await requestClient(method, request?.params, timeoutMs)
+          responses.push({ kind, ...response })
+        }
+        reply({
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              protocolVersion: lastInitializeParams?.protocolVersion,
+              clientCapabilities: lastInitializeParams?.capabilities,
+              clientInfo: lastInitializeParams?.clientInfo,
+              responses,
+            }),
+          }],
+          isError: false,
+        })
+      })()
       return
     }
     fail(-32602, `unknown tool: ${String(name)}`)
@@ -1572,6 +1650,10 @@ rl.on('line', (line) => {
   let message
   try { message = JSON.parse(trimmed) } catch { return }
   if (message === null || typeof message !== 'object') return
+  if (message.method === undefined && message.id !== undefined && pendingClientRequests.has(message.id)) {
+    pendingClientRequests.get(message.id)(message)
+    return
+  }
   if (message.id === undefined) return
   handleRequest(message)
 })

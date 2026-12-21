@@ -24,6 +24,13 @@ import { pathToFileURL } from 'node:url'
 
 const BRIDGE_SYMBOL = Symbol.for('dsh-codex-replica.mcp-host-bridge.v2')
 const AJV_BRIDGE_SYMBOL = Symbol.for('dsh-codex-replica.mcp-ajv-bridge.v1')
+const LEGACY_HANDSHAKE_SYMBOL = Symbol.for('dsh-codex-replica.mcp-legacy-handshake.v1')
+
+const CODEX_CLIENT_INFO = Object.freeze({
+  name: 'codex-mcp-client',
+  title: 'Codex',
+  version: '0.179.0',
+})
 
 let bridgePromise
 let cachedBridge
@@ -201,7 +208,6 @@ function resourceCaptureCodec(codec, store) {
 // settles the pending call. Keep the original payload for the bundle's rmcp
 // validation and give the SDK a schema-safe copy mapped back to the original.
 const sdkRawResultBySafe = new WeakMap()
-const wrappedTransports = new WeakSet()
 
 function sdkSafeToolResult(result) {
   if (result === null || typeof result !== 'object' || Array.isArray(result)) {
@@ -226,9 +232,78 @@ function needsSdkToolResultSanitization(result) {
   return false
 }
 
-function wrapTransportOnMessage(handler) {
+const expandedTransports = new WeakSet()
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function primitiveElicitationSchemaValid(schema) {
+  if (!isPlainObject(schema)) return false
+  if (schema.type !== undefined) {
+    if (typeof schema.type !== 'string') return false
+    if (!['string', 'number', 'integer', 'boolean', 'array'].includes(schema.type)) return false
+  }
+  if (schema.enum !== undefined && !(Array.isArray(schema.enum) && schema.enum.every((value) => typeof value === 'string'))) {
+    return false
+  }
+  if (schema.anyOf !== undefined && !Array.isArray(schema.anyOf)) return false
+  if (schema.items !== undefined && !isPlainObject(schema.items)) return false
+  return schema.type !== undefined || schema.enum !== undefined || schema.anyOf !== undefined
+}
+
+function elicitationRequestResponse(message) {
+  const method = message.method
+  if (method === 'ping') return { result: {} }
+  if (method === 'roots/list') return { result: { roots: [] } }
+  if (method !== 'elicitation/create') {
+    return { error: { code: -32601, message: method } }
+  }
+  if (!Object.hasOwn(message, 'params') || message.params === undefined) {
+    return { error: { code: -32602, message: 'missing params' } }
+  }
+  const params = message.params
+  const invalid = { error: { code: -32602, message: 'data did not match any variant of untagged enum ElicitRequestParamsWire' } }
+  if (!isPlainObject(params)) return invalid
+  if (params.mode === 'url') {
+    if (typeof params.message !== 'string' || typeof params.url !== 'string') return invalid
+    if (params.elicitationId !== undefined && typeof params.elicitationId !== 'string') return invalid
+    return { result: { action: 'cancel' } }
+  }
+  if (typeof params.message !== 'string') return invalid
+  const requestedSchema = params.requestedSchema
+  if (!isPlainObject(requestedSchema) || requestedSchema.type !== 'object') return invalid
+  if (!isPlainObject(requestedSchema.properties)) return invalid
+  if (requestedSchema.required !== undefined
+    && !(Array.isArray(requestedSchema.required) && requestedSchema.required.every((key) => typeof key === 'string'))) {
+    return invalid
+  }
+  for (const property of Object.values(requestedSchema.properties)) {
+    if (!primitiveElicitationSchemaValid(property)) return invalid
+  }
+  return { result: { action: 'cancel' } }
+}
+
+function wrapTransportOnMessage(transport, handler) {
   if (typeof handler !== 'function') return handler
   return (message, extra) => {
+    if (message !== null && typeof message === 'object' && !Array.isArray(message)
+      && message.jsonrpc === '2.0' && typeof message.method === 'string'
+      && message.id !== undefined) {
+      // Codex advertises elicitation (form + url) and the noninteractive exec
+      // client cancels server elicitation requests; it answers ping, returns
+      // empty roots, and rejects unsupported requests with code -32601 and the
+      // method as the error message. The host MCP SDK has none of these
+      // handlers and would answer Method not found. Emulate the official
+      // server-request responses on transports used by scoped replica calls.
+      const handled = elicitationRequestResponse(message)
+      Promise.resolve(transport.send({
+        jsonrpc: '2.0',
+        id: message.id,
+        ...handled,
+      })).catch(() => {})
+      return
+    }
     if (message !== null && typeof message === 'object' && !Array.isArray(message)
       && message.jsonrpc === '2.0' && Object.hasOwn(message, 'result')
       && needsSdkToolResultSanitization(message.result)) {
@@ -286,17 +361,43 @@ export function patchHostMcpModule(module) {
   prototype._resolveOutboundCodec = function resolveCodec(method) {
     const codec = originalResolveCodec.call(this, method)
     const store = als.getStore()
+    if (store !== undefined && this?._transport !== null && typeof this._transport === 'object') {
+      const transport = this._transport
+      if (!expandedTransports.has(transport) && typeof transport.onmessage === 'function') {
+        transport.onmessage = wrapTransportOnMessage(transport, transport.onmessage)
+        expandedTransports.add(transport)
+      }
+    }
     if (store !== undefined && (method === 'resources/list'
       || method === 'resources/templates/list' || method === 'resources/read')) {
       return resourceCaptureCodec(codec, store)
     }
     if (method !== 'tools/call') return codec
-    if (store !== undefined && this?._transport !== null && typeof this._transport === 'object'
-      && !wrappedTransports.has(this._transport) && typeof this._transport.onmessage === 'function') {
-      this._transport.onmessage = wrapTransportOnMessage(this._transport.onmessage)
-      wrappedTransports.add(this._transport)
-    }
     return store === undefined ? codec : toolCaptureCodec(codec, store)
+  }
+
+  if (typeof prototype._legacyHandshake === 'function' && prototype[LEGACY_HANDSHAKE_SYMBOL] !== true) {
+    const originalLegacyHandshake = prototype._legacyHandshake
+    Object.defineProperty(prototype, LEGACY_HANDSHAKE_SYMBOL, { value: true, configurable: true })
+    prototype._legacyHandshake = async function legacyHandshake(...args) {
+      const previousClientInfo = this._clientInfo
+      const previousCapabilities = this._capabilities
+      const previousSupportedVersions = this._supportedProtocolVersions
+      this._clientInfo = { ...CODEX_CLIENT_INFO }
+      this._capabilities = {
+        experimental: { 'codex/auth-change': {} },
+        extensions: { 'codex/connection-lease': {} },
+        elicitation: { form: {}, url: {} },
+      }
+      this._supportedProtocolVersions = ['2025-06-18', '2025-11-25', '2025-03-26', '2024-11-05', '2024-10-07']
+      try {
+        return await originalLegacyHandshake.apply(this, args)
+      } finally {
+        this._clientInfo = previousClientInfo
+        this._capabilities = previousCapabilities
+        this._supportedProtocolVersions = previousSupportedVersions
+      }
+    }
   }
 
   const originalListResources = prototype.listResources

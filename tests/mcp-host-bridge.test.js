@@ -268,3 +268,75 @@ test('host MCP patch captures raw tools/list outputSchema for Code Mode declarat
   )
   assert.equal(lookupHostMcpToolOutputSchema('uncompilable', { description: 'other' }), outputSchema)
 })
+
+test('host MCP patch aligns legacy initialize capabilities and restores client state', async () => {
+  class HandshakeClient extends FakeClient {
+    constructor() {
+      super({})
+      this._clientInfo = { name: 'dsh-mcp-client', version: '0.0.1' }
+      this._capabilities = {}
+      this._supportedProtocolVersions = ['2025-11-25', '2025-06-18']
+    }
+
+    async _legacyHandshake() {
+      return {
+        protocolVersion: this._supportedProtocolVersions[0],
+        capabilities: this._capabilities,
+        clientInfo: this._clientInfo,
+      }
+    }
+  }
+  patchHostMcpModule({ Client: HandshakeClient })
+  const client = new HandshakeClient()
+  assert.deepEqual(await client._legacyHandshake(), {
+    protocolVersion: '2025-06-18',
+    capabilities: {
+      experimental: { 'codex/auth-change': {} },
+      extensions: { 'codex/connection-lease': {} },
+      elicitation: { form: {}, url: {} },
+    },
+    clientInfo: { name: 'codex-mcp-client', title: 'Codex', version: '0.179.0' },
+  })
+  assert.deepEqual(client._clientInfo, { name: 'dsh-mcp-client', version: '0.0.1' })
+  assert.deepEqual(client._capabilities, {})
+  assert.deepEqual(client._supportedProtocolVersions, ['2025-11-25', '2025-06-18'])
+})
+
+test('host MCP patch answers official server requests on scoped transports', async () => {
+  class TransportClient extends FakeClient {}
+  const state = patchHostMcpModule({ Client: TransportClient })
+  const client = new TransportClient({})
+  const sent = []
+  const forwarded = []
+  const transport = {
+    onmessage: (message) => { forwarded.push(message) },
+    send: async (message) => { sent.push(message) },
+  }
+  client._transport = transport
+  state.als.run({}, () => client._resolveOutboundCodec('tools/call'))
+  const incoming = (message) => transport.onmessage({ jsonrpc: '2.0', ...message })
+  incoming({ id: 1, method: 'ping', params: {} })
+  incoming({ id: 2, method: 'roots/list', params: {} })
+  incoming({ id: 3, method: 'elicitation/create', params: { message: 'M', requestedSchema: { type: 'object', properties: { a: { type: 'string', enum: ['x'] } } } } })
+  incoming({ id: 4, method: 'elicitation/create', params: { mode: 'url', message: 'M', url: 'https://example.com' } })
+  incoming({ id: 5, method: 'elicitation/create' })
+  incoming({ id: 6, method: 'elicitation/create', params: {} })
+  incoming({ id: 7, method: 'custom/unknown', params: {} })
+  incoming({ id: 8, method: 'elicitation/create', params: { mode: 'url', message: 'M', elicitationId: 'e1' } })
+  incoming({ id: 9, method: 'elicitation/create', params: { message: 'M', requestedSchema: { type: 'object', properties: {} }, extra: 'DROP' } })
+  await Promise.resolve()
+  assert.deepEqual(sent, [
+    { jsonrpc: '2.0', id: 1, result: {} },
+    { jsonrpc: '2.0', id: 2, result: { roots: [] } },
+    { jsonrpc: '2.0', id: 3, result: { action: 'cancel' } },
+    { jsonrpc: '2.0', id: 4, result: { action: 'cancel' } },
+    { jsonrpc: '2.0', id: 5, error: { code: -32602, message: 'missing params' } },
+    { jsonrpc: '2.0', id: 6, error: { code: -32602, message: 'data did not match any variant of untagged enum ElicitRequestParamsWire' } },
+    { jsonrpc: '2.0', id: 7, error: { code: -32601, message: 'custom/unknown' } },
+    { jsonrpc: '2.0', id: 8, error: { code: -32602, message: 'data did not match any variant of untagged enum ElicitRequestParamsWire' } },
+    { jsonrpc: '2.0', id: 9, result: { action: 'cancel' } },
+  ])
+  assert.equal(forwarded.length, 0)
+  incoming({ id: 10, result: { ok: true } })
+  assert.equal(forwarded.length, 1)
+})
