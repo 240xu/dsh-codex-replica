@@ -180,6 +180,7 @@ test('spawned agent runtime settings follow aliases and reset per test', () => {
     includeInstructions: false,
     bundledEnabled: undefined,
     disabledNames: ['demo'],
+    disabledPaths: undefined,
   })
   rememberSpawnedAgentSettings('child-session', {})
   assert.equal(serviceTierForSession('child-session'), undefined)
@@ -255,7 +256,7 @@ disable_direct_message = true
 description = "Research role."
 config_file = "./researcher.toml"
 `)
-  await writeFile(join(home, 'researcher.toml'), `skills = { include_instructions = false, bundled = { enabled = false }, config = [{ name = "demo", enabled = false }, { name = "keep", enabled = true }] }
+  await writeFile(join(home, 'researcher.toml'), `skills = { include_instructions = false, bundled = { enabled = false }, config = [{ name = "demo", enabled = false }, { path = "/tmp/demo/SKILL.md", enabled = false }, { name = "keep", enabled = true }] }
 `)
   const loaded = loadMultiAgentConfig({ codexHome: home, env: {} })
   assert.equal(loaded.v2.toolNamespace, 'agents')
@@ -265,6 +266,7 @@ config_file = "./researcher.toml"
     includeInstructions: false,
     bundledEnabled: false,
     disabledNames: ['demo'],
+    disabledPaths: ['/tmp/demo/SKILL.md'],
   })
 })
 
@@ -287,6 +289,9 @@ test('skills instructions filter role-disabled and bundled skills', async () => 
   assert.equal(filtered.includes('- disabled-skill:'), false)
   assert.equal(filtered.includes('- kept-skill:'), true)
   assert.equal(filtered.includes('- bundled-skill:'), false)
+  const filteredByPath = await kitchen({ disabledSkillPaths: [join(home, 'skills', 'kept', 'SKILL.md')] })
+  assert.equal(filteredByPath.includes('- kept-skill:'), false)
+  assert.equal(filteredByPath.includes('- disabled-skill:'), true)
 })
 
 test('explicit spawned service tier is emitted at the official top-level position', async () => {

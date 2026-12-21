@@ -22,6 +22,9 @@ export function rememberSpawnedAgentSettings(ids, settings) {
         disabledNames: Array.isArray(settings.skills.disabledNames)
           ? settings.skills.disabledNames.filter((name) => typeof name === 'string' && name.length > 0)
           : undefined,
+        disabledPaths: Array.isArray(settings.skills.disabledPaths)
+          ? settings.skills.disabledPaths.filter((path) => typeof path === 'string' && path.length > 0)
+          : undefined,
       }
       : undefined,
   }
@@ -29,7 +32,8 @@ export function rememberSpawnedAgentSettings(ids, settings) {
   if (normalized.skills !== undefined
     && normalized.skills.includeInstructions === undefined
     && normalized.skills.bundledEnabled === undefined
-    && normalized.skills.disabledNames === undefined) normalized.skills = undefined
+    && normalized.skills.disabledNames === undefined
+    && normalized.skills.disabledPaths === undefined) normalized.skills = undefined
   for (const id of Array.isArray(ids) ? ids : [ids]) {
     if (id === undefined || id === null) continue
     const key = String(id)

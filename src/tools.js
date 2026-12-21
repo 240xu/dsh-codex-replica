@@ -153,6 +153,17 @@ const SPAWN_AGENT_DESCRIPTION = readFileSync(
   fileURLToPath(new URL('../assets/gpt-5.5/multi_agent/spawn_agent_description.txt', import.meta.url)),
   'utf8',
 )
+const SPAWN_AGENT_DESCRIPTION_GUIDANCE_INDEX = SPAWN_AGENT_DESCRIPTION.indexOf('This spawn_agent tool')
+
+function spawnAgentDescriptionForConfig(config = {}) {
+  const multiAgentConfig = loadRuntimeMultiAgentConfig(config)
+  const usageHintText = multiAgentConfig?.v2?.usageHintText
+  if (typeof usageHintText === 'string'
+    && SPAWN_AGENT_DESCRIPTION_GUIDANCE_INDEX !== -1) {
+    return `${SPAWN_AGENT_DESCRIPTION.slice(0, SPAWN_AGENT_DESCRIPTION_GUIDANCE_INDEX)}${usageHintText}`
+  }
+  return SPAWN_AGENT_DESCRIPTION
+}
 
 function loadRuntimeMultiAgentConfig(config = {}) {
   return loadMultiAgentConfig({
@@ -2377,7 +2388,7 @@ export function registerTools(ctx, config = {}) {
     if (subagents() === undefined) return
     registerTool({
       name: 'spawn_agent',
-      description: SPAWN_AGENT_DESCRIPTION,
+      description: spawnAgentDescriptionForConfig(config),
       parameters: spawnAgentToolParameters(config),
       isConcurrencySafe: () => true,
       output: textOutput(),

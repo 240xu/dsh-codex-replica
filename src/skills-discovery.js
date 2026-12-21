@@ -2083,6 +2083,20 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
       if (disabledSkillNames.has(packageRows[i].name)) packageRows.splice(i, 1)
     }
   }
+  const disabledSkillPaths = new Set(
+    (Array.isArray(options.disabledSkillPaths) ? options.disabledSkillPaths : [])
+      .filter((path) => typeof path === 'string' && path.length > 0)
+      .flatMap((path) => [path, canonicalPath(path)]),
+  )
+  if (disabledSkillPaths.size > 0) {
+    for (let i = fileRows.length - 1; i >= 0; i -= 1) {
+      const row = fileRows[i]
+      if (row.canonicalPath !== undefined
+        && (disabledSkillPaths.has(row.canonicalPath) || disabledSkillPaths.has(canonicalPath(row.canonicalPath)))) {
+        fileRows.splice(i, 1)
+      }
+    }
+  }
 
   const rootPlan = []
   const rootByKey = new Map()

@@ -1327,6 +1327,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               requirementsLayers: config.requirementsLayers,
               requirementsPath: config.requirementsPath,
               disabledSkillNames: isSubagent ? spawnedSettings?.skills?.disabledNames : undefined,
+              disabledSkillPaths: isSubagent ? spawnedSettings?.skills?.disabledPaths : undefined,
               disableBundledSkills: isSubagent && spawnedSettings?.skills?.bundledEnabled === false ? true : undefined,
             },
           )
@@ -1480,12 +1481,20 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const appendForkHistory = (payload) => {
     if (forkSnapshot === undefined || rlite === undefined) return
     const parentInput = Array.isArray(forkSnapshot.parentInput) ? forkSnapshot.parentInput : []
+    const preserveForkPrefix = multiAgentConfig.v2.preserveForkPrefix !== false
     const envIndex = parentInput.findIndex((item) => item?.role === 'user'
       && Array.isArray(item.content)
       && item.content.some((part) => typeof part?.text === 'string' && part.text.startsWith('<environment_context>')))
     const parentStart = forkParentHistory ? 0 : envIndex
     if (parentStart !== -1) {
-      for (const item of JSON.parse(JSON.stringify(parentInput.slice(parentStart)))) input.push(item)
+      let parentItems = parentInput.slice(parentStart)
+      if (forkParentHistory && !preserveForkPrefix) {
+        parentItems = parentItems.filter((item) => !(item?.role === 'developer'
+          && Array.isArray(item.content)
+          && item.content.some((part) => typeof part?.text === 'string'
+            && (part.text.startsWith('<multi_agent_role>') || part.text.startsWith('<multi_agent_mode>')))))
+      }
+      for (const item of JSON.parse(JSON.stringify(parentItems))) input.push(item)
     }
     let spawnItem
     if (forkSnapshot.toolItem !== undefined && forkSnapshot.toolItem !== null) {
@@ -1510,20 +1519,22 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         call_id: forkSnapshot.callId ?? '',
       }
     }
-    input.push(spawnItem)
-    input.push({
-      type: 'function_call_output',
-      id: stableId('fco', `fork:${spawnItem.call_id}:aborted`),
-      call_id: spawnItem.call_id,
-      output: 'aborted',
-    })
-    const preface = 'You are now a newly spawned child agent. The preceding conversation is inherited parent context. Follow your own role, identity, and task below; earlier identities, tasks, and action-specific approvals belong to your ancestors. Inherited tool calls are historical records; live tool sessions and process handles are not inherited. Report your result to your parent.'
-    input.push({
-      type: 'message',
-      id: stableId('msg', preface),
-      role: 'developer',
-      content: [{ type: 'input_text', text: preface }],
-    })
+    if (preserveForkPrefix) {
+      input.push(spawnItem)
+      input.push({
+        type: 'function_call_output',
+        id: stableId('fco', `fork:${spawnItem.call_id}:aborted`),
+        call_id: spawnItem.call_id,
+        output: 'aborted',
+      })
+      const preface = 'You are now a newly spawned child agent. The preceding conversation is inherited parent context. Follow your own role, identity, and task below; earlier identities, tasks, and action-specific approvals belong to your ancestors. Inherited tool calls are historical records; live tool sessions and process handles are not inherited. Report your result to your parent.'
+      input.push({
+        type: 'message',
+        id: stableId('msg', preface),
+        role: 'developer',
+        content: [{ type: 'input_text', text: preface }],
+      })
+    }
     const forkRoleDeveloperInstructions = spawnedSettings?.developerInstructions
       ?? (isSubagent ? multiAgentConfig.v2.subagentDeveloperInstructions : undefined)
     if (typeof forkRoleDeveloperInstructions === 'string' && forkRoleDeveloperInstructions.length > 0) {
@@ -1601,7 +1612,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       if (roleSkills.includeInstructions === false) {
         forkSkillsParts.push(FORK_HOST_SKILLS_UPDATE, FORK_SKILLS_UPDATE)
       } else if (roleSkills.bundledEnabled === false
-        || (Array.isArray(roleSkills.disabledNames) && roleSkills.disabledNames.length > 0)) {
+        || (Array.isArray(roleSkills.disabledNames) && roleSkills.disabledNames.length > 0)
+        || (Array.isArray(roleSkills.disabledPaths) && roleSkills.disabledPaths.length > 0)) {
         const roleSkillsText = buildSkillsInstructions(
           config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'),
           modelProfile?.includeSkillsUsageInstructions !== false,
@@ -1613,6 +1625,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             requirementsLayers: config.requirementsLayers,
             requirementsPath: config.requirementsPath,
             disabledSkillNames: roleSkills.disabledNames,
+            disabledSkillPaths: roleSkills.disabledPaths,
             disableBundledSkills: roleSkills.bundledEnabled === false ? true : undefined,
           },
         )

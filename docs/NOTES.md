@@ -855,6 +855,22 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     fork-none/multiagent scenarios remain green (unit suite 696 tests).
     Remaining: role skill path selectors, nickname candidates, environment
     filtering with environment_ids, queue-only cold send_message.
+31. [x] **Round 18 classic V1 usage hint, preserve_fork_prefix, and role skill
+    path selectors** — Classic V1 `spawn_agent` descriptions now apply
+    `[features.multi_agent_v2] usage_hint_text` by replacing the long guidance
+    suffix with the configured hint (official whitespace preserved). Full-history
+    forks honor `preserve_fork_prefix = false`: inherited parent
+    role/mode blocks, the interrupted spawn call/output, and the child preface
+    are omitted while context baselines, environment, user prompt, child role
+    instructions, subagent role hint, removed-tools notice, and mode hint remain
+    (verified with and without role restrictions via new parity scenarios
+    `rlite-multiagent-config-role-fork-all-no-preserve` and
+    `rlite-multiagent-config-role-fork-all-restricted-no-preserve`). Role
+    `skills.config` path selectors (`{ path = "...", enabled = false }`) now
+    filter catalog rows by canonical skill path and are covered by the skills
+    instructions unit test. Extended `classic-multiagent-config-schema` with
+    `usage_hint_text` (unit suite 696 tests). Remaining: nickname candidates,
+    environment filtering with environment_ids, queue-only cold send_message.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

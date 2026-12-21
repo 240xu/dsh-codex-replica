@@ -504,15 +504,19 @@ execution:
   at the top-level request position after `stream`. Role
   `features.shell_tool = false` removes `exec_command`/`write_stdin` from child
   top-level tools and the RLite `exec` nested-tool description;
-  `usage_hint_text` replaces/appends the V2 spawn description. For
+  `usage_hint_text` replaces/appends the V2 spawn description and replaces the
+  classic V1 spawn guidance suffix after the initial spawn statement. For
   full-history forks with role restrictions, changed tool declarations are
   emitted after the subagent role hint as the official incremental-tools
   update message plus a delta `additional_tools` item; role
   `skills.include_instructions = false` emits the official Host skills/Skills
-  update blocks, and role `skills.config` name-disables or
+  update blocks, and role `skills.config` name/path disables or
   `skills.bundled.enabled = false` emit the full filtered catalog, merged with
-  the child mode hint. Remaining role/environment gaps: nickname candidates,
-  role skill path selectors, execution-environment filtering when
+  the child mode hint. `preserve_fork_prefix = false` drops the inherited
+  parent role/mode blocks, spawn call/output, and child preface while keeping
+  context baselines, environment, user prompt, child role instructions, role
+  hint, removed-tools notice, and mode hint. Remaining role/environment gaps:
+  nickname candidates, execution-environment filtering when
   `environment_ids` is enabled, and a true queue-only cold `send_message`.
   DSH skills with non-local hosts are treated as pathless/package entries.
 

@@ -4139,6 +4139,7 @@ function classicMultiAgentConfigSchemaScenario() {
 hide_spawn_agent_metadata = false
 expose_spawn_agent_service_tier = true
 expose_spawn_agent_environment_ids = true
+usage_hint_text = "CUSTOM-USAGE-HINT"
 
 [agents.researcher]
 description = "Research-focused role."
@@ -4545,6 +4546,69 @@ config_file = "./researcher.toml"
   }
 }
 
+function rliteMultiAgentConfigRoleForkAllNoPreserveScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a researcher child with full history and no preserved prefix, wait for it, and report.',
+    codexHomeFiles: {
+      'config.toml': `[features]
+fast_mode = true
+
+[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_model_overrides = true
+preserve_fork_prefix = false
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`,
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\n',
+    },
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_forkall_np_1'], notContains: 'call_wait_forkall_np_1' },
+          output: [{
+            id: 'fc_wait_forkall_1', type: 'function_call', status: 'completed', call_id: 'call_wait_forkall_np_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_forkall_np_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_forkall_np_1' },
+          output: [{
+            id: 'fc_spawn_forkall_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_forkall_np_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              agent_type: 'researcher',
+              service_tier: 'priority',
+              fork_turns: 'all',
+              message: 'Reply with exactly CHILD-OK. Do not call any tools.',
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
+
 function rliteMultiAgentConfigRoleForkAllRestrictedScenario() {
   const rootMeta = '"agent_name":"/root"'
   return {
@@ -4605,6 +4669,69 @@ config_file = "./researcher.toml"
     },
   }
 }
+
+function rliteMultiAgentConfigRoleForkAllRestrictedNoPreserveScenario() {
+  const rootMeta = '"agent_name":"/root"'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a restricted researcher child with full history and no preserved prefix, wait for it, and report.',
+    codexHomeFiles: {
+      'config.toml': `[features]
+fast_mode = true
+
+[features.multi_agent_v2]
+hide_spawn_agent_metadata = false
+expose_spawn_agent_service_tier = true
+expose_spawn_agent_model_overrides = true
+preserve_fork_prefix = false
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`,
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\nfeatures = { shell_tool = false }\nskills = { include_instructions = false }\n',
+    },
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_spawn_forkall_rnp_1'], notContains: 'call_wait_forkall_rnp_1' },
+          output: [{
+            id: 'fc_wait_forkall_r_1', type: 'function_call', status: 'completed', call_id: 'call_wait_forkall_rnp_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: [rootMeta, 'call_wait_forkall_rnp_1'] },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: rootMeta, notContains: 'call_spawn_forkall_rnp_1' },
+          output: [{
+            id: 'fc_spawn_forkall_r_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_forkall_rnp_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              agent_type: 'researcher',
+              service_tier: 'priority',
+              fork_turns: 'all',
+              message: 'Reply with exactly CHILD-OK. Do not call any tools.',
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
 
 function rliteMultiAgentConfigRoleForkAllSkillsScenario() {
   const rootMeta = '"agent_name":"/root"'
@@ -10034,6 +10161,10 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMultiAgentConfigRoleForkAllScenario()]
   : args.scenario === 'rlite-multiagent-config-role-fork-all-restricted'
     ? [rliteMultiAgentConfigRoleForkAllRestrictedScenario()]
+  : args.scenario === 'rlite-multiagent-config-role-fork-all-no-preserve'
+    ? [rliteMultiAgentConfigRoleForkAllNoPreserveScenario()]
+  : args.scenario === 'rlite-multiagent-config-role-fork-all-restricted-no-preserve'
+    ? [rliteMultiAgentConfigRoleForkAllRestrictedNoPreserveScenario()]
   : args.scenario === 'rlite-multiagent-config-role-fork-all-skills'
     ? [rliteMultiAgentConfigRoleForkAllSkillsScenario()]
   : args.scenario === 'multiagent'
@@ -10062,6 +10193,8 @@ const scenarios = args.scenario === 'tools'
       rliteMultiAgentConfigRoleSkillsScenario(),
       rliteMultiAgentConfigRoleForkAllScenario(),
       rliteMultiAgentConfigRoleForkAllRestrictedScenario(),
+      rliteMultiAgentConfigRoleForkAllNoPreserveScenario(),
+      rliteMultiAgentConfigRoleForkAllRestrictedNoPreserveScenario(),
       rliteMultiAgentConfigRoleForkAllSkillsScenario(),
     ]
   : args.scenario === 'tty'

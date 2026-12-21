@@ -325,13 +325,16 @@ function parseRoleConfigFile(path) {
         skills.bundledEnabled = value.bundled.enabled
       }
       const disabledNames = []
+      const disabledPaths = []
       if (Array.isArray(value.config)) {
         for (const entry of value.config) {
           if (entry === null || typeof entry !== 'object' || entry.enabled !== false) continue
           if (typeof entry.name === 'string' && entry.name.length > 0) disabledNames.push(entry.name)
+          if (typeof entry.path === 'string' && entry.path.length > 0) disabledPaths.push(entry.path)
         }
       }
       if (disabledNames.length > 0) skills.disabledNames = [...new Set(disabledNames)]
+      if (disabledPaths.length > 0) skills.disabledPaths = [...new Set(disabledPaths)]
       if (Object.keys(skills).length > 0) config.skills = skills
     }
   }
