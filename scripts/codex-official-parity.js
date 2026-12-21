@@ -8051,7 +8051,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         const failed = results.filter((result) => result?.failed === true)
         const errorLines = [...new Set(failed
           .flatMap((result) => [result.stdout, result.stderr])
-          .flatMap((text) => [...String(text ?? '').matchAll(/^ERROR: (.+)$/gm)].map((match) => match[1].trim())))].sort()
+          .flatMap((text) => [...String(text ?? '').matchAll(/^ERROR: (.+)$/gm)].map((match) => match[1].trim())))].filter((line) => !/^Reconnecting\.\.\. \d+\/\d+$/.test(line)).sort()
         const tokens = failed
           .flatMap((result) => [...`${result.stdout ?? ''}\n${result.stderr ?? ''}`.matchAll(/^tokens used\s*\n\s*(\d+)\s*$/gm)].map((match) => Number(match[1])))
         return {
@@ -8195,6 +8195,22 @@ function responseIncompleteScenario() {
   }
 }
 
+function http500RetryScenario() {
+  return {
+    name: 'http-500-retry',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Trigger HTTP 500.',
+    expectCommandFailure: true,
+    fixture: {
+      maxRequests: 20,
+      responses: Array.from({ length: 12 }, () => ({ status: 'failed', error: { code: 'server_error', message: 'boom' } })),
+    },
+  }
+}
+
 function rliteAsyncPendingScenario() {
   return {
     name: 'rlite-async-pending',
@@ -8254,8 +8270,104 @@ function updatePlanScenario() {
     fixture: {
       maxRequests: 8,
       responses: [
-        { output: [{ id: 'fc_plan', type: 'function_call', status: 'completed', call_id: 'call_plan', namespace: 'functions', name: 'update_plan', arguments: JSON.stringify({ explanation: 'start', plan: [{ step: 'One', status: 'in_progress' }, { step: 'Two', status: 'pending' }] }) }] },
+        { output: [{ id: 'fc_plan1', type: 'function_call', status: 'completed', call_id: 'call_plan1', namespace: 'functions', name: 'update_plan', arguments: JSON.stringify({ explanation: 'start', plan: [{ step: 'One', status: 'in_progress' }, { step: 'Two', status: 'pending' }] }) }] },
+        { output: [{ id: 'fc_plan2', type: 'function_call', status: 'completed', call_id: 'call_plan2', namespace: 'functions', name: 'update_plan', arguments: JSON.stringify({ explanation: 'progress', plan: [{ step: 'One', status: 'completed' }, { step: 'Two', status: 'in_progress' }] }) }] },
         { output: [messageOutput('msg_done', 'PLAN-DONE')] },
+      ],
+    },
+  }
+}
+
+function imagegenOrderScenario() {
+  const igBefore = { id: 'ig_before', type: 'image_generation_call', status: 'completed', revised_prompt: 'before dot', result: 'QkVD' }
+  const igNoResult = { id: 'ig_no_result', type: 'image_generation_call', status: 'failed', revised_prompt: 'dropped' }
+  const igAfter = { id: 'ig_after', type: 'image_generation_call', status: 'completed', revised_prompt: 'after dot', result: 'QUZU' }
+  return {
+    name: 'imagegen-order',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Generate images around an assistant message.',
+    followup: 'Continue.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [igBefore, messageOutput('msg_mid', 'IMAGE-MID'), igNoResult, igAfter] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function imagegenOnlyScenario() {
+  const ig = { id: 'ig_only', type: 'image_generation_call', status: 'completed', revised_prompt: 'only dot', result: 'T05MWQ==' }
+  return {
+    name: 'imagegen-only',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Generate an image without a message.',
+    followup: 'Continue.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [ig] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function websearchActionsScenario() {
+  const items = [
+    { id: 'ws_search', type: 'web_search_call', status: 'completed', action: { type: 'search', query: 'alpha' } },
+    { id: 'ws_queries', type: 'web_search_call', status: 'completed', action: { type: 'search', queries: ['alpha', 'beta'] } },
+    { id: 'ws_open', type: 'web_search_call', status: 'completed', action: { type: 'open_page', url: 'https://example.com/page' } },
+    { id: 'ws_find', type: 'web_search_call', status: 'completed', action: { type: 'find_in_page', url: 'https://example.com/page', pattern: 'needle' } },
+  ]
+  return {
+    name: 'websearch-actions',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Search, open a page, and find text.',
+    followup: 'Continue.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [...items, messageOutput('msg_ws', 'SEARCH-DONE')] },
+        { output: [messageOutput('msg_done', 'DONE')] },
+      ],
+    },
+  }
+}
+
+function goalOpsScenario() {
+  return {
+    name: 'goal-ops',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Exercise goal pause, block, complete, and replacement.',
+    fixture: {
+      maxRequests: 14,
+      responses: [
+        { output: [{ id: 'tsc_goal', type: 'tool_search_call', status: 'completed', call_id: 'call_ts_goal', execution: 'client', arguments: { query: 'goal budget token' } }] },
+        { output: [{ id: 'fc_create1', type: 'function_call', status: 'completed', call_id: 'call_create1', namespace: 'goals', name: 'create_goal', arguments: JSON.stringify({ objective: 'First goal', token_budget: 100 }) }] },
+        { output: [{ id: 'fc_pause', type: 'function_call', status: 'completed', call_id: 'call_pause', namespace: 'goals', name: 'update_goal', arguments: JSON.stringify({ status: 'paused' }) }] },
+        { output: [{ id: 'fc_get1', type: 'function_call', status: 'completed', call_id: 'call_get1', namespace: 'goals', name: 'get_goal', arguments: '{}' }] },
+        { output: [{ id: 'fc_block', type: 'function_call', status: 'completed', call_id: 'call_block', namespace: 'goals', name: 'update_goal', arguments: JSON.stringify({ status: 'blocked' }) }] },
+        { output: [{ id: 'fc_get2', type: 'function_call', status: 'completed', call_id: 'call_get2', namespace: 'goals', name: 'get_goal', arguments: '{}' }] },
+        { output: [{ id: 'fc_complete1', type: 'function_call', status: 'completed', call_id: 'call_complete1', namespace: 'goals', name: 'update_goal', arguments: JSON.stringify({ status: 'complete' }) }] },
+        { output: [{ id: 'fc_get3', type: 'function_call', status: 'completed', call_id: 'call_get3', namespace: 'goals', name: 'get_goal', arguments: '{}' }] },
+        { output: [{ id: 'fc_create2', type: 'function_call', status: 'completed', call_id: 'call_create2', namespace: 'goals', name: 'create_goal', arguments: JSON.stringify({ objective: 'Second goal', token_budget: 200 }) }] },
+        { output: [{ id: 'fc_complete2', type: 'function_call', status: 'completed', call_id: 'call_complete2', namespace: 'goals', name: 'update_goal', arguments: JSON.stringify({ status: 'complete' }) }] },
+        { output: [{ id: 'fc_get4', type: 'function_call', status: 'completed', call_id: 'call_get4', namespace: 'goals', name: 'get_goal', arguments: '{}' }] },
+        { output: [messageOutput('msg_done', 'GOAL-OPS-DONE')] },
       ],
     },
   }
@@ -8401,12 +8513,22 @@ const scenarios = args.scenario === 'tools'
     ? [reviewRequestUserInputScenario()]
   : args.scenario === 'response-incomplete'
     ? [responseIncompleteScenario()]
+  : args.scenario === 'http-500-retry'
+    ? [http500RetryScenario()]
   : args.scenario === 'rlite-async-pending'
     ? [rliteAsyncPendingScenario()]
   : args.scenario === 'rlite-async-answered'
     ? [rliteAsyncAnsweredScenario()]
   : args.scenario === 'update-plan'
     ? [updatePlanScenario()]
+  : args.scenario === 'imagegen-order'
+    ? [imagegenOrderScenario()]
+  : args.scenario === 'imagegen-only'
+    ? [imagegenOnlyScenario()]
+  : args.scenario === 'websearch-actions'
+    ? [websearchActionsScenario()]
+  : args.scenario === 'goal-ops'
+    ? [goalOpsScenario()]
   : args.scenario === 'token-budget-rlite-code-mode'
     ? [tokenBudgetRliteCodeModeScenario()]
   : args.scenario === 'token-budget-rlite-new-context'

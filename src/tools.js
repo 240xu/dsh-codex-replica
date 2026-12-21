@@ -2081,22 +2081,24 @@ export function registerTools(ctx, config = {}) {
         })
       }
       if (entries.length === 0) return
-      const text = toolName === 'request_user_input_async'
-        ? `<send_user_message_question_reply>\n${JSON.stringify(entries)}\n</send_user_message_question_reply>`
-        : entries.map((entry) => entry.answer).join('\n')
-      const message = {
-        id: randomUUID(),
-        role: 'user',
-        source: { kind: 'user' },
-        content: [{ type: 'text', text }],
-      }
-      try {
-        if (agent.status === 'running' && typeof agent.steer === 'function') agent.steer(message)
-        else if (typeof agent.followup === 'function') agent.followup(message)
-        else if (typeof agent.steer === 'function') agent.steer(message)
-        else if (typeof agent.send === 'function') agent.send(message, 'next-turn', true)
-      } catch {
-        // The answer was already surfaced by the question UI; delivery is best effort.
+      const texts = toolName === 'request_user_input_async'
+        ? entries.map((entry) => `<send_user_message_question_reply>\n${JSON.stringify([entry])}\n</send_user_message_question_reply>`)
+        : [entries.map((entry) => entry.answer).join('\n')]
+      for (const text of texts) {
+        const message = {
+          id: randomUUID(),
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text }],
+        }
+        try {
+          if (agent.status === 'running' && typeof agent.steer === 'function') agent.steer(message)
+          else if (typeof agent.followup === 'function') agent.followup(message)
+          else if (typeof agent.steer === 'function') agent.steer(message)
+          else if (typeof agent.send === 'function') agent.send(message, 'next-turn', true)
+        } catch {
+          // The answer was already surfaced by the question UI; delivery is best effort.
+        }
       }
     }
     const deliverAsyncUserQuestion = async (exec, toolName, questions) => {

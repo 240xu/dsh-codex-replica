@@ -1131,6 +1131,11 @@ test('HTTP failures map to Codex-compatible error codes with status and redactio
     assert.equal(server.reason.failure.code, 'SERVER')
     assert.equal(server.reason.failure.status, 500)
 
+    const serverJson = await run(500, '{"error":{"code":"server_error","message":"boom"}}')
+    assert.equal(serverJson.reason.failure.code, 'SERVER')
+    assert.equal(serverJson.reason.failure.status, 500)
+    assert.equal(serverJson.reason.failure.message, 'stream disconnected before completion: boom')
+
     const auth = await run(401, 'invalid Authorization: Bearer super-secret-token')
     assert.equal(auth.reason.failure.code, 'AUTH')
     assert.equal(auth.reason.failure.status, 401)
@@ -1276,6 +1281,36 @@ test('response.incomplete maps max_output_tokens to an official error finish', a
   }
 })
 
+test('response.incomplete content_filter maps to the retryable stream-disconnect error', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const msg = { id: 'msg_filtered', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'PARTIAL', annotations: [] }] }
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.created', response: { id: 'r-filter', status: 'in_progress', output: [] } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...msg, status: 'in_progress', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'PARTIAL' },
+    { type: 'response.output_item.done', output_index: 0, item: msg },
+    { type: 'response.incomplete', response: { id: 'r-filter', status: 'incomplete', incomplete_details: { reason: 'content_filter' }, output: [msg], usage: { input_tokens: 6, output_tokens: 1, total_tokens: 7 } } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-content-filter',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.equal(finish.reason.failure.code, 'TRANSPORT')
+    assert.equal(finish.reason.failure.message, 'stream disconnected before completion: Incomplete response returned, reason: content_filter')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
 test('response.failed maps upstream error codes to failure categories', async () => {
   const previousKey = process.env.WBCN_API_KEY
   const previousFetch = globalThis.fetch
@@ -1289,7 +1324,7 @@ test('response.failed maps upstream error codes to failure categories', async ()
       model: 'm', sessionId: 'sess-fail', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
     }, {})) chunks.push(chunk)
     assert.equal(chunks.at(-1).reason.failure.code, 'RATE_LIMIT')
-    assert.match(chunks.at(-1).reason.failure.message, /slow down/)
+    assert.equal(chunks.at(-1).reason.failure.message, 'stream disconnected before completion: slow down')
   } finally {
     globalThis.fetch = previousFetch
     if (previousKey === undefined) delete process.env.WBCN_API_KEY
@@ -1644,6 +1679,126 @@ test('web_search_call and image_generation_call replay as native response items'
   assert.equal(image.result, 'AAAA')
   const message = body.input.find((item) => item.type === 'message' && item.role === 'assistant')
   assert.equal(message.content[0].text, 'DONE')
+})
+
+test('image_generation_call replay preserves response output order with assistant messages', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const imageItem = { id: 'ig_order', type: 'image_generation_call', status: 'completed', revised_prompt: 'a dot', result: 'QUJDRA==' }
+  const messageItem = { id: 'msg_order', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'BEFORE', annotations: [] }] }
+  try {
+    for (const [order, expected] of [
+      [[messageItem, imageItem], ['message', 'image_generation_call']],
+      [[imageItem, messageItem], ['image_generation_call', 'message']],
+    ]) {
+      globalThis.fetch = async () => sseResponse([
+        { type: 'response.completed', response: { id: 'r', status: 'completed', output: order, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+      ])
+      const chunks = []
+      for await (const chunk of streamResponses({ get() { return undefined } }, {
+        model: 'm',
+        sessionId: `sess-image-order-${expected.join('-')}`,
+        messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+      }, {})) chunks.push(chunk)
+      const finish = chunks.find((chunk) => chunk.type === 'finish')
+      assert.equal(finish.reason.kind, 'stop')
+      const assistant = {
+        role: 'assistant',
+        source: { kind: 'model', replayState: finish.replayState },
+        content: chunks.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
+          .map((chunk) => ({ type: 'text', text: chunk.block.text })),
+      }
+      const body = buildResponsesRequest({
+        model: 'm',
+        messages: [
+          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] },
+          assistant,
+        ],
+      }, {})
+      const replayed = body.input.filter((item) => item.type === 'image_generation_call' || (item.type === 'message' && item.role === 'assistant'))
+      assert.deepEqual(replayed.map((item) => item.type), expected)
+    }
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('pure image_generation_call responses complete and replay without a text message', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const imageItem = { id: 'ig_only', type: 'image_generation_call', status: 'completed', revised_prompt: 'a dot', result: 'QUJDRA==' }
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output: [imageItem], usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 } } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-image-only',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'draw' }] }],
+    }, {})) chunks.push(chunk)
+    assert.equal(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'error'), false)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'stop')
+    assert.deepEqual(finish.replayState.response.imageGenerationItems, [imageItem])
+    const body = buildResponsesRequest({
+      model: 'm',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'draw' }] },
+        { role: 'assistant', source: { kind: 'model', replayState: finish.replayState }, content: [] },
+      ],
+    }, {})
+    const replayed = body.input.filter((item) => item.type === 'image_generation_call')
+    assert.deepEqual(replayed, [{ type: 'image_generation_call', id: 'ig_only', status: 'completed', revised_prompt: 'a dot', result: 'QUJDRA==' }])
+    assert.equal(body.input.some((item) => item.type === 'message' && item.role === 'assistant'), false)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('image_generation_call replay keeps only items with a string result in output order', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'draw' }] },
+      {
+        role: 'assistant',
+        source: {
+          kind: 'model',
+          replayState: {
+            response: {
+              imageGenerationItems: [
+                { id: 'ig_no_result', type: 'image_generation_call', status: 'completed', revised_prompt: 'dropped' },
+                { id: 'ig_failed_result', type: 'image_generation_call', status: 'failed', revised_prompt: 'kept', result: 'QUJDRA==' },
+                { id: 'ig_empty_result', type: 'image_generation_call', status: 'completed', revised_prompt: 'also kept', result: '' },
+              ],
+              outputOrder: [
+                { type: 'image_generation_call', id: 'ig_no_result' },
+                { type: 'image_generation_call', id: 'ig_failed_result' },
+                { type: 'image_generation_call', id: 'ig_empty_result' },
+              ],
+              messageItems: [{ id: 'msg_after', text: 'DONE' }],
+            },
+          },
+        },
+        content: [{ type: 'text', text: 'DONE' }],
+      },
+    ],
+  }, {})
+  const replayed = body.input.filter((item) => item.type === 'image_generation_call' || (item.type === 'message' && item.role === 'assistant'))
+  assert.deepEqual(replayed.map((item) => [item.type, item.id]), [
+    ['image_generation_call', 'ig_failed_result'],
+    ['image_generation_call', 'ig_empty_result'],
+    ['message', 'msg_after'],
+  ])
+  assert.equal(replayed[0].status, 'failed')
+  assert.equal(replayed[1].result, '')
 })
 
 test('subagent sessions carry Codex collab_spawn metadata, child tool set and V1 notification', () => {

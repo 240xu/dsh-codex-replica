@@ -2069,6 +2069,33 @@ test('request_user_input_async validates schema, returns accepted, and delivers 
   await answered.dispose()
 })
 
+test('request_user_input_async delivers one official reply message per answered question', async () => {
+  const replies = []
+  const answered = makeMultiAgentHarness({
+    config: { enableExecTool: true },
+    services: {
+      userQuestions: {
+        askTimed() {
+          return Promise.resolve({ answers: [
+            { id: 'question_1', selected: ['A'] },
+            { id: 'question_2', selected: [], custom: 'typed answer' },
+          ] })
+        },
+      },
+    },
+  })
+  const idleAgent = { id: 'user-agent-multi', session: { id: 'user-session-multi' }, status: 'idle', followup(message) { replies.push(message) } }
+  assert.equal(await answered.tools.get('request_user_input_async').execute({
+    questions: [{ title: 'First?', options: ['A', 'B'] }, { title: 'Second?', options: ['X', 'Y'] }],
+  }, { agent: idleAgent, callId: 'call-multi', signal: undefined }), '{"accepted":true}')
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(replies.length, 2)
+  assert.equal(replies[0].content[0].text, '<send_user_message_question_reply>\n[{"answer":"A","question":"First?","questionItemId":"[\\"request_user_input_async\\",\\"call-multi\\",0]"}]\n</send_user_message_question_reply>')
+  assert.equal(replies[1].content[0].text, '<send_user_message_question_reply>\n[{"answer":"typed answer","question":"Second?","questionItemId":"[\\"request_user_input_async\\",\\"call-multi\\",1]"}]\n</send_user_message_question_reply>')
+  await answered.dispose()
+})
+
 test('send_message_to_user_async forwards a human reply as a raw user message', async () => {
   const replies = []
   const answered = makeMultiAgentHarness({

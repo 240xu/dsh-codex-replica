@@ -2566,7 +2566,7 @@ process.stdout.write(JSON.stringify({
     assert.equal(pre[1].attempt_number, 1)
     assert.equal(pre[1].request_id, post[1].request_id)
     assert.equal(post[1].status, 'failed')
-    assert.equal(post[1].error, 'boom')
+    assert.equal(post[1].error, 'stream disconnected before completion: boom')
     assert.equal(post[1].token_usage, null)
     assert.equal(post[1].response_id, null)
     assert.equal(pre[2].attempt_number, 2)

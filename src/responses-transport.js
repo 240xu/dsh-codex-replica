@@ -1976,11 +1976,24 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         }
       }
       const replayImageGenerationItems = Array.isArray(message.source?.replayState?.response?.imageGenerationItems)
-        ? message.source.replayState.response.imageGenerationItems.filter((item) => item !== null && typeof item === 'object' && item.type === 'image_generation_call')
+        ? message.source.replayState.response.imageGenerationItems.filter((item) => item !== null && typeof item === 'object' && item.type === 'image_generation_call' && typeof item.result === 'string')
         : []
-      for (const item of replayImageGenerationItems) {
-        input.push(canonicalImageGenerationCallItem(item))
+      const replayOutputOrder = Array.isArray(message.source?.replayState?.response?.outputOrder)
+        ? message.source.replayState.response.outputOrder.filter((entry) => entry !== null && typeof entry === 'object')
+        : undefined
+      const replayOrderById = new Map()
+      const replayOrderByCallId = new Map()
+      if (replayOutputOrder !== undefined) {
+        replayOutputOrder.forEach((entry, index) => {
+          if (typeof entry.id === 'string' && entry.id.length > 0) replayOrderById.set(entry.id, index)
+          if (typeof entry.call_id === 'string' && entry.call_id.length > 0) replayOrderByCallId.set(entry.call_id, index)
+        })
       }
+      const replayImageEntries = replayImageGenerationItems.map((item, index) => ({
+        order: replayOrderById.get(item.id) ?? (replayOutputOrder === undefined ? -1 : Number.MAX_SAFE_INTEGER - replayImageGenerationItems.length + index),
+        item: canonicalImageGenerationCallItem(item),
+      }))
+      const replayBlockItems = []
       const replayWebSearchItems = Array.isArray(message.source?.replayState?.response?.webSearchItems)
         ? message.source.replayState.response.webSearchItems.filter((entry) => entry !== null && typeof entry === 'object' && entry.item?.type === 'web_search_call')
         : []
@@ -1994,17 +2007,25 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           const webSearchIndex = replayWebSearchItems.findIndex((entry, index) => !usedWebSearchItems.has(index) && entry.text === block.text)
           if (webSearchIndex !== -1) {
             usedWebSearchItems.add(webSearchIndex)
-            input.push(canonicalWebSearchCallItem(replayWebSearchItems[webSearchIndex].item))
+            const webSearchItem = replayWebSearchItems[webSearchIndex].item
+            replayBlockItems.push({
+              order: replayOrderById.get(webSearchItem?.id ?? replayWebSearchItems[webSearchIndex].id) ?? Number.MAX_SAFE_INTEGER + replayBlockItems.length,
+              item: canonicalWebSearchCallItem(webSearchItem),
+            })
             continue
           }
           const messageIndex = replayMessageItems.findIndex((item, index) => !usedMessageItems.has(index) && item.text === block.text)
           if (messageIndex !== -1) usedMessageItems.add(messageIndex)
-          input.push({
-            type: 'message',
-            status: 'completed',
-            id: messageIndex !== -1 ? replayMessageItems[messageIndex].id : stableId('msg', block.text),
-            role: 'assistant',
-            content: [{ type: 'output_text', text: block.text, annotations: [] }],
+          const messageItemId = messageIndex !== -1 ? replayMessageItems[messageIndex].id : stableId('msg', block.text)
+          replayBlockItems.push({
+            order: replayOrderById.get(messageItemId) ?? Number.MAX_SAFE_INTEGER + replayBlockItems.length,
+            item: {
+              type: 'message',
+              status: 'completed',
+              id: messageItemId,
+              role: 'assistant',
+              content: [{ type: 'output_text', text: block.text, annotations: [] }],
+            },
           })
         } else if (block.type === 'tool-call') {
           const callId = String(block.id)
@@ -2021,13 +2042,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             } catch {
               rawInput = args
             }
-            input.push({
-              type: 'custom_tool_call',
-              id: replayToolId ?? stableId('ctc', `${callId}:${rawInput}`),
-              status: 'completed',
-              call_id: callId,
-              name,
-              input: rawInput,
+            replayBlockItems.push({
+              order: replayOrderByCallId.get(callId) ?? (replayToolId !== undefined ? replayOrderById.get(replayToolId) : undefined) ?? Number.MAX_SAFE_INTEGER + replayBlockItems.length,
+              item: {
+                type: 'custom_tool_call',
+                id: replayToolId ?? stableId('ctc', `${callId}:${rawInput}`),
+                status: 'completed',
+                call_id: callId,
+                name,
+                input: rawInput,
+              },
             })
           } else if (name === 'tool_search' && config.toolSearchCall === true) {
             let searchArgs = {}
@@ -2036,13 +2060,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             } catch {
               searchArgs = { query: '' }
             }
-            input.push({
-              type: 'tool_search_call',
-              id: replayToolId ?? stableId('tsc', callId),
-              call_id: callId,
-              status: 'completed',
-              execution: 'client',
-              arguments: searchArgs,
+            replayBlockItems.push({
+              order: replayOrderByCallId.get(callId) ?? (replayToolId !== undefined ? replayOrderById.get(replayToolId) : undefined) ?? Number.MAX_SAFE_INTEGER + replayBlockItems.length,
+              item: {
+                type: 'tool_search_call',
+                id: replayToolId ?? stableId('tsc', callId),
+                call_id: callId,
+                status: 'completed',
+                execution: 'client',
+                arguments: searchArgs,
+              },
             })
           } else {
             const mapped = namespaceForFlatTool(name)
@@ -2055,20 +2082,32 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               ? replayTool.namespace
               : (replayTool === undefined ? mapped?.namespace : undefined)
             const itemName = mapped?.name ?? name
-            input.push({
-              type: 'function_call',
-              status: 'completed',
-              id: replayToolId ?? stableId('fc', callId),
-              name: itemName,
-              ...(namespace !== undefined ? { namespace } : {}),
-              arguments: args,
-              call_id: callId,
+            replayBlockItems.push({
+              order: replayOrderByCallId.get(callId) ?? (replayToolId !== undefined ? replayOrderById.get(replayToolId) : undefined) ?? Number.MAX_SAFE_INTEGER + replayBlockItems.length,
+              item: {
+                type: 'function_call',
+                status: 'completed',
+                id: replayToolId ?? stableId('fc', callId),
+                name: itemName,
+                ...(namespace !== undefined ? { namespace } : {}),
+                arguments: args,
+                call_id: callId,
+              },
             })
           }
         }
         // Reasoning blocks are not replayed because DSH history does not
         // preserve encrypted reasoning content; Codex replays reasoning items
         // only when the provider supports that round-trip.
+      }
+      if (replayOutputOrder === undefined) {
+        for (const entry of replayImageEntries) input.push(entry.item)
+        for (const entry of replayBlockItems) input.push(entry.item)
+      } else {
+        const ordered = [...replayImageEntries, ...replayBlockItems]
+          .map((entry, index) => ({ ...entry, index }))
+          .sort((left, right) => (left.order - right.order) || (left.index - right.index))
+        for (const entry of ordered) input.push(entry.item)
       }
       continue
     }
@@ -3606,12 +3645,17 @@ export async function* streamResponses(ctx, options, config = {}) {
     } catch {
       // Non-JSON error body; fall back to the raw truncated text.
     }
+    const messageOverride = upstreamMessage === undefined
+      ? undefined
+      : response.status >= 500
+        ? `stream disconnected before completion: ${upstreamMessage}`
+        : upstreamMessage
     yield failChunk(`Responses error ${response.status}: ${redacted}`, options.signal, {
       status: response.status,
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       ...(upstreamCode !== undefined ? { errorCode: upstreamCode } : {}),
       ...(upstreamMessage !== undefined ? { errorMessage: upstreamMessage } : {}),
-      ...(upstreamMessage !== undefined ? { messageOverride: upstreamMessage } : {}),
+      ...(messageOverride !== undefined ? { messageOverride } : {}),
     })
     return
   }
@@ -3624,6 +3668,26 @@ export async function* streamResponses(ctx, options, config = {}) {
   const messageItems = []
   const webSearchItems = []
   const imageGenerationItems = []
+  const outputOrder = []
+  const rememberOutputOrder = (item, position) => {
+    if (item === null || typeof item !== 'object') return
+    if (!['message', 'function_call', 'custom_tool_call', 'tool_search_call', 'web_search_call', 'image_generation_call', 'reasoning'].includes(item.type)) return
+    const id = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
+    const callId = typeof item.call_id === 'string' && item.call_id.length > 0 ? item.call_id : undefined
+    if (id === undefined && callId === undefined) return
+    const key = id !== undefined ? `id:${id}` : `call:${callId}`
+    const order = Number.isInteger(position) ? position : outputOrder.length
+    const entry = {
+      key,
+      type: item.type,
+      ...(id !== undefined ? { id } : {}),
+      ...(callId !== undefined ? { call_id: callId } : {}),
+      order,
+    }
+    const existing = outputOrder.findIndex((candidate) => candidate.key === key)
+    if (existing === -1) outputOrder.push(entry)
+    else if (order < outputOrder[existing].order) outputOrder[existing] = entry
+  }
   const rememberWebSearchItem = (item) => {
     if (item === null || typeof item !== 'object' || item.type !== 'web_search_call') return
     const id = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
@@ -3755,16 +3819,32 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (messageItems.length > 0) response.messageItems = messageItems
     if (toolItemsByCallId.size > 0) response.toolItems = [...toolItemsByCallId.values()]
     if (webSearchItems.length > 0) response.webSearchItems = webSearchItems.map((entry) => ({ ...entry, item: entry.item }))
-    if (imageGenerationItems.length > 0) response.imageGenerationItems = imageGenerationItems.map((entry) => entry.item)
+    if (imageGenerationItems.length > 0) {
+      response.imageGenerationItems = imageGenerationItems.map((entry) => entry.item)
+      if (outputOrder.length > 0) {
+        response.outputOrder = outputOrder
+          .slice()
+          .sort((left, right) => left.order - right.order)
+          .map(({ key, order, ...entry }) => entry)
+      }
+    }
     return Object.keys(response).length > 0 ? { response } : undefined
   }
   // Some compatible endpoints only return the final items in
   // `response.output` without streaming output_item events. Synthesize the
   // same blocks the per-item stream path would have produced.
+  const ensureImageGenerationCarrierBlock = () => {
+    if (blocks.size > 0 || sawToolCall) return
+    const block = ensureBlock(0, 'reasoning', { id: 'image-generation-output' })
+    push(yieldBlockStart(block))
+    block.text = ''
+    push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: '' } })
+  }
   const emitResponseOutputFallback = (outputItems) => {
     for (const [position, item] of outputItems.entries()) {
       if (item === null || typeof item !== 'object') continue
       const outputIndex = Number.isInteger(item.output_index) ? item.output_index : position
+      rememberOutputOrder(item, outputIndex)
       if (item.type === 'reasoning') {
         const block = ensureBlock(outputIndex, 'reasoning', item)
         rememberReasoning(outputIndex, item)
@@ -3856,6 +3936,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     if (type === 'response.output_item.added') {
       const item = event.item
+      rememberOutputOrder(item, event.output_index)
       if (item?.type === 'reasoning') {
         const block = ensureBlock(event.output_index, 'reasoning', item)
         push(yieldBlockStart(block))
@@ -3906,6 +3987,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       })
     } else if (type === 'response.output_item.done') {
       const item = event.item
+      rememberOutputOrder(item, event.output_index)
       if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
         rememberToolItem(item)
       } else if (item?.type === 'web_search_call') {
@@ -3984,6 +4066,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       const responseInfo = event.response ?? {}
       if (Array.isArray(responseInfo.output)) {
         responseInfo.output.forEach((item, index) => {
+          rememberOutputOrder(item, Number.isInteger(item.output_index) ? item.output_index : index)
           if (item?.type === 'reasoning') rememberReasoning(Number.isInteger(item.output_index) ? item.output_index : index, item)
           else if (item?.type === 'message') rememberMessageItem(item)
           else if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') rememberToolItem(item)
@@ -3994,6 +4077,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (blocks.size === 0 && !sawToolCall && Array.isArray(responseInfo.output) && responseInfo.output.length > 0) {
         emitResponseOutputFallback(responseInfo.output)
       }
+      if (imageGenerationItems.length > 0) ensureImageGenerationCarrierBlock()
       const usage = mapUsage(responseInfo.usage)
       if (usage !== undefined) push({ type: 'usage', usage })
       if (type === 'response.incomplete' || responseInfo.status === 'incomplete') {
@@ -4001,7 +4085,9 @@ export async function* streamResponses(ctx, options, config = {}) {
           && responseInfo.incomplete_details.reason.length > 0
           ? responseInfo.incomplete_details.reason
           : 'unknown'
-        const message = `Incomplete response returned, reason: ${incompleteReason}`
+        const baseMessage = `Incomplete response returned, reason: ${incompleteReason}`
+        const contentFilter = incompleteReason === 'content_filter'
+        const message = contentFilter ? `stream disconnected before completion: ${baseMessage}` : baseMessage
         if (modelHook !== undefined) {
           modelHook.outcome = {
             status: 'failed',
@@ -4011,11 +4097,11 @@ export async function* streamResponses(ctx, options, config = {}) {
           }
           modelHook.responseOutput = Array.isArray(responseInfo.output) ? responseInfo.output : undefined
         }
-        push(failChunk(message, options.signal))
+        push(failChunk(message, options.signal, contentFilter ? { code: 'TRANSPORT' } : {}))
         finished = true
         return
       }
-      if (blocks.size === 0 && !sawToolCall) {
+      if (blocks.size === 0 && !sawToolCall && imageGenerationItems.length === 0) {
         push(failChunk('Responses stream completed without output', options.signal, { empty: true }))
         finished = true
         return
@@ -4049,10 +4135,11 @@ export async function* streamResponses(ctx, options, config = {}) {
       push({ type: 'finish', reason, ...(replayState === undefined ? {} : { replayState }) })
       finished = true
     } else if (type === 'response.failed' || type === 'error') {
-      const message = event.response?.error?.message
+      const rawMessage = event.response?.error?.message
         ?? event.error?.message
         ?? event.message
         ?? 'Responses API error'
+      const message = `stream disconnected before completion: ${rawMessage}`
       const errorCode = event.response?.error?.code
         ?? event.error?.code
         ?? event.code
@@ -4085,7 +4172,8 @@ export async function* streamResponses(ctx, options, config = {}) {
   const dispatch = (data) => {
     if (data.trim() === '[DONE]') {
       if (!finished) {
-        if (blocks.size > 0) {
+        if (blocks.size > 0 || imageGenerationItems.length > 0) {
+          if (imageGenerationItems.length > 0) ensureImageGenerationCarrierBlock()
           if (options.purpose === 'compaction') {
             advanceCompactionWindow()
             if (options.sessionId !== undefined) {
