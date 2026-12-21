@@ -7,7 +7,7 @@
 // canonicalized. Every other key and string is compared verbatim.
 
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readlinkSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
@@ -26,6 +26,29 @@ const REQUIRED_BUNDLES = [
   '@deepseek-ai/dsh-sdk-preset',
   '@local/dsh-codex-replica',
 ]
+
+function harnessTimeZone() {
+  try {
+    const target = readlinkSync('/etc/localtime', 'utf8').trim()
+    const marker = '/zoneinfo/'
+    const index = target.indexOf(marker)
+    if (index !== -1) {
+      const zone = target.slice(index + marker.length)
+      if (zone.length > 0) return zone
+    }
+  } catch {
+    // Fall back to env/Intl when /etc/localtime is not a symlink.
+  }
+  if (typeof process.env.TZ === 'string' && process.env.TZ.trim().length > 0) return process.env.TZ.trim()
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+  } catch {
+    return 'Asia/Shanghai'
+  }
+}
+
+const HARNESS_TIME_ZONE = harnessTimeZone()
+
 const SAFE_ENV_KEYS = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SHELL', 'TERM', 'USER', 'LOGNAME', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR']
 
 function fail(message) {
@@ -87,7 +110,7 @@ function buildBaseEnv({ home, codexHome, dshHome, modal }) {
   env.HOME = home
   env.CODEX_HOME = codexHome
   env.DSH_HOME = dshHome
-  env.TZ = 'Asia/Shanghai'
+  env.TZ = HARNESS_TIME_ZONE
   env.SHELL = '/bin/bash'
   env.NO_PROXY = '127.0.0.1,localhost,::1'
   env.no_proxy = env.NO_PROXY

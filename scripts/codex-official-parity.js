@@ -11,7 +11,7 @@
 
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync } from 'node:fs'
 import { chmod, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -30,6 +30,29 @@ import {
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const sdkDrive = join(root, 'scripts', 'sdk-drive.js')
 const mockHookMcpServer = join(root, 'scripts', 'mock-hook-mcp-server.js')
+
+function harnessTimeZone() {
+  try {
+    const target = readlinkSync('/etc/localtime', 'utf8').trim()
+    const marker = '/zoneinfo/'
+    const index = target.indexOf(marker)
+    if (index !== -1) {
+      const zone = target.slice(index + marker.length)
+      if (zone.length > 0) return zone
+    }
+  } catch {
+    // Fall back to env/Intl when /etc/localtime is not a symlink.
+  }
+  if (typeof process.env.TZ === 'string' && process.env.TZ.trim().length > 0) return process.env.TZ.trim()
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai'
+  } catch {
+    return 'Asia/Shanghai'
+  }
+}
+
+const HARNESS_TIME_ZONE = harnessTimeZone()
+
 const SAFE_ENV_KEYS = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SHELL', 'TERM', 'USER', 'LOGNAME', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR']
 const IS_WINDOWS = process.platform === 'win32'
 let archiveTargetCounter = 0
@@ -161,7 +184,7 @@ function buildBaseEnv({ home, codexHome, dshHome, modal, tmpDir, envOverrides })
   env.XDG_CONFIG_HOME = join(home, '.config')
   env.XDG_CACHE_HOME = join(home, '.cache')
   env.XDG_DATA_HOME = join(home, '.local', 'share')
-  env.TZ = 'Asia/Shanghai'
+  env.TZ = HARNESS_TIME_ZONE
   env.SHELL = '/bin/bash'
   // Pin unified-exec env defaults that are otherwise restored from the host
   // environment by official Codex's v1 shell snapshot (for example a valid
