@@ -825,7 +825,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     695 tests). Remaining: role skill path selectors, execution-environment
     filtering when environment_ids is enabled.
 29. [x] **Round 15 explicit service tier emission and full-history fork role
-    instructions** — Fixed a Round 10 regression where `spawn_agent`'
+    instructions** — Fixed a Round 10 regression where `spawn_agent`'s
     `service_tier` was computed into `requestFields` but dropped when the
     final response body was assembled; explicit tiers now appear after
     `stream` in the official key position, and role config `service_tier`
