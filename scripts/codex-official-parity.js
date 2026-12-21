@@ -2764,6 +2764,30 @@ function rliteStoreErrorScenario() {
   }
 }
 
+function rliteHelperErrorsScenario() {
+  const calls = [
+    ['ctc_he_1', 'call_he_1', 'store(Symbol("x"), 1); text("AFTER")\n'],
+    ['ctc_he_2', 'call_he_2', 'notify("   "); text("AFTER")\n'],
+    ['ctc_he_3', 'call_he_3', 'store("k", () => {}); text("AFTER")\n'],
+    ['ctc_he_4', 'call_he_4', 'text(load("missing"))\n'],
+  ]
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Exercise store, load, and notify helper errors.',
+    fixture: {
+      maxRequests: 12,
+      responses: [
+        ...calls.map(([id, callId, input]) => ({
+          output: [{ id, type: 'custom_tool_call', status: 'completed', call_id: callId, name: 'exec', input }],
+        })),
+        okResponse('HELPER-ERROR-DONE'),
+      ],
+    },
+  }
+}
+
 function rliteAllToolsSkillsScenario() {
   return {
     model: 'gpt-6.3-astra',
@@ -8875,6 +8899,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteStoreScenario()]
   : args.scenario === 'rlite-store-error'
     ? [rliteStoreErrorScenario()]
+  : args.scenario === 'rlite-helper-errors'
+    ? [rliteHelperErrorsScenario()]
   : args.scenario === 'rlite-alltools'
     ? [rliteAllToolsScenario()]
   : args.scenario === 'rlite-content-helper'

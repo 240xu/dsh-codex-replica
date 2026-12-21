@@ -166,6 +166,38 @@ const BOOTSTRAP_SOURCE = String.raw`
     }
   }
 
+  function serializeJsonValue(value) {
+    if (value === undefined) return { present: false };
+    let json;
+    try {
+      json = JSON.stringify(value);
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && typeof error.stack === 'string' && error.stack.length > 0) {
+        throw error.stack;
+      }
+      throw String(error);
+    }
+    if (typeof json !== 'string') {
+      throw 'failed to serialize JavaScript value: expected value at line 1 column 1';
+    }
+    const reserved = [
+      '{"$serde_json::private::RawValue":',
+      ',"$serde_json::private::RawValue":',
+      '{"$serde_json::private::Number":',
+      ',"$serde_json::private::Number":',
+    ];
+    for (const needle of reserved) {
+      if (json.includes(needle)) {
+        throw 'failed to serialize JavaScript value: reserved JSON object key';
+      }
+    }
+    try {
+      return { present: true, value: JSON.parse(json), json };
+    } catch (error) {
+      throw 'failed to serialize JavaScript value: ' + String(error !== null && typeof error === 'object' && typeof error.message === 'string' ? error.message : error);
+    }
+  }
+
   function appendOutput(value) {
     const text = formatValue(value);
     if (text !== undefined) sendOutputHost(text);
@@ -375,14 +407,9 @@ const BOOTSTRAP_SOURCE = String.raw`
     if (block === null || typeof block !== 'object' || Array.isArray(block)) {
       throw 'content expects one MCP ContentBlock';
     }
-    let data;
-    try {
-      const json = JSON.stringify(block);
-      if (typeof json !== 'string') throw 'content expects one MCP ContentBlock';
-      data = JSON.parse(json);
-    } catch (error) {
-      throw typeof error === 'string' ? error : 'content expects one MCP ContentBlock';
-    }
+    const parsed = serializeJsonValue(block);
+    if (!parsed.present) throw 'content expects one MCP ContentBlock';
+    const data = parsed.value;
     if (data === null || typeof data !== 'object' || Array.isArray(data)) {
       throw 'content expects one MCP ContentBlock';
     }
@@ -542,22 +569,12 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
   function storeValue(rawKey, value) {
     const key = coerceStoreKey(rawKey, 'store');
-    if (value === undefined) {
+    const serialized = serializeJsonValue(value);
+    if (!serialized.present) {
       throw 'Unable to store ' + JSON.stringify(key) + '. Only plain serializable objects can be stored.';
     }
-    let json;
-    try {
-      json = JSON.stringify(value);
-    } catch (error) {
-      throw error !== null && typeof error === 'object' && typeof error.stack === 'string' && error.stack.length > 0
-        ? error.stack
-        : String(error);
-    }
-    if (typeof json !== 'string') {
-      throw 'Unable to store ' + JSON.stringify(key) + '. Only plain serializable objects can be stored.';
-    }
-    storeMap.set(key, json);
-    sendStoreHost(key, json);
+    storeMap.set(key, serialized.json);
+    sendStoreHost(key, serialized.json);
   }
   function loadValue(rawKey) {
     const key = coerceStoreKey(rawKey, 'load');

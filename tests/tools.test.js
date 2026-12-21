@@ -2957,6 +2957,22 @@ test('Code Mode text helper reports JSON serialization failures like official', 
   await dispose()
 })
 
+test('Code Mode store helper matches official JSON serialization errors', async () => {
+  const { tools, dispose } = makeExecHarness()
+  const run = (input, callId) => tools.get('exec').execute({ input }, {
+    agent: { id: 'store-error', session: { id: 'store-error-session' } },
+    callId,
+    signal: undefined,
+  })
+  const fn = await run('store("k", () => {}); text("AFTER")', 'c-store-fn')
+  assert.match(fn, /Script failed/)
+  assert.match(fn, /Script error:\nfailed to serialize JavaScript value: expected value at line 1 column 1/)
+  const reserved = await run('store("k", { "$serde_json::private::RawValue": "x" }); text("AFTER")', 'c-store-reserved')
+  assert.match(reserved, /Script failed/)
+  assert.match(reserved, /Script error:\nfailed to serialize JavaScript value: reserved JSON object key/)
+  await dispose()
+})
+
 test('Code Mode exit finishes successfully and suppresses later output like official', async () => {
   const { tools, dispose } = makeExecHarness()
   const result = await tools.get('exec').execute({
