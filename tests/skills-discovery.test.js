@@ -467,15 +467,15 @@ test('host plugin cache skills expose namespace/plugin metadata and enabled filt
       await putSkill(pluginRoot, `skills/${skillName}`, `---\nname: ${skillName}\ndescription: Plugin ${skillName} skill.\n---\n`)
       await writeFile(join(pluginRoot, `skills/${skillName}`, 'keep.txt'), `${skillName}-KEEP\n`, 'utf8')
     }
-    await putPlugin('local', 'demo', '1.0.0', 'demo', 'demo-skill')
-    await putPlugin('local', 'off', '1.0.0', 'off', 'off-skill')
-    await writeFile(join(codexHome, 'plugins', 'cache', 'local', 'demo', '.codex-remote-plugin-install.json'), JSON.stringify({ schema_version: 1, remote_plugin_id: 'remote-demo' }), 'utf8')
-    await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n\n[plugins."demo@local"]\nenabled = true\n\n[plugins."off@local"]\nenabled = false\n', 'utf8')
+    await putPlugin('created-by-me-remote', 'demo', '1.0.0', 'demo', 'demo-skill')
+    await putPlugin('created-by-me-remote', 'off', '1.0.0', 'off', 'off-skill')
+    await writeFile(join(codexHome, 'plugins', 'cache', 'created-by-me-remote', 'demo', '.codex-remote-plugin-install.json'), JSON.stringify({ schema_version: 1, remote_plugin_id: 'remote-demo' }), 'utf8')
+    await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n\n[plugins."demo@created-by-me-remote"]\nenabled = true\n\n[plugins."off@created-by-me-remote"]\nenabled = false\n', 'utf8')
     const { discoverHostSkills } = await import('../src/skills-discovery.js')
     const discovered = discoverHostSkills({ codexHome, cwd, home: join(root, 'home') })
     const pluginSkills = discovered.filter((skill) => skill.rootKind === 'plugin')
     assert.deepEqual(pluginSkills.map((skill) => skill.name), ['demo:demo-skill'])
-    assert.equal(pluginSkills[0].pluginId, 'demo@local')
+    assert.equal(pluginSkills[0].pluginId, 'demo@created-by-me-remote')
     assert.equal(pluginSkills[0].remotePluginId, 'remote-demo')
     assert.equal(discovered.some((skill) => skill.name === 'off:off-skill'), false)
   } finally {
@@ -530,7 +530,7 @@ test('trusted project config layers override bundled and plugin config while ski
   }
 })
 
-test('plugin active version selection follows semver ordering and 1.0.0 preference', async () => {
+test('plugin active version selection follows semver ordering and local preference', async () => {
   const root = await mkdtemp(join(tmpdir(), 'codex-skills-plugin-semver-'))
   try {
     const codexHome = join(root, 'codex')
@@ -554,17 +554,398 @@ test('plugin active version selection follows semver ordering and 1.0.0 preferen
     await putVersion('1.0.0', 'version-1-0')
     assert.deepEqual(
       discoverHostSkills({ codexHome, cwd, home: join(root, 'home') }).map((skill) => skill.name),
-      ['demo:version-1-0'],
+      ['demo:version-1-10'],
     )
-    await rm(join(codexHome, 'plugins/cache/local/demo/1.0.0'), { recursive: true, force: true })
-    await rm(join(codexHome, 'plugins/cache/local/demo/1.2.0'), { recursive: true, force: true })
-    await rm(join(codexHome, 'plugins/cache/local/demo/1.10.0'), { recursive: true, force: true })
+    await putVersion('local', 'version-local')
+    assert.deepEqual(
+      discoverHostSkills({ codexHome, cwd, home: join(root, 'home') }).map((skill) => skill.name),
+      ['demo:version-local'],
+    )
+    for (const version of ['1.0.0', '1.2.0', '1.10.0', 'local']) {
+      await rm(join(codexHome, 'plugins/cache/local/demo', version), { recursive: true, force: true })
+    }
     await putVersion('2.0.0-alpha.2', 'version-alpha-2')
     await putVersion('2.0.0-alpha.10', 'version-alpha-10')
     assert.deepEqual(
       discoverHostSkills({ codexHome, cwd, home: join(root, 'home') }).map((skill) => skill.name),
       ['demo:version-alpha-10'],
     )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('persisted project trust records gate project config layers and explicit untrusted wins over DSH trust flag', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-persisted-trust-'))
+  try {
+    const codexHome = join(root, 'codex')
+    const repo = join(root, 'repo')
+    const deep = join(repo, 'sub', 'deep')
+    await mkdir(deep, { recursive: true })
+    await mkdir(codexHome, { recursive: true })
+    execFileSync('git', ['init', '-q', '-b', 'main', repo], { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } })
+    await putSkill(codexHome, 'skills/.system/sys-skill', frontmatter('sys-skill'))
+    await putSkill(repo, '.codex/skills/proj-skill', frontmatter('proj-skill'))
+    const pluginRoot = join(codexHome, 'plugins/cache/local/demo/1.0.0')
+    await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+    await writeFile(join(pluginRoot, '.codex-plugin/plugin.json'), JSON.stringify({ name: 'demo', services: undefined, version: '1.0.0', skills: ['./skills'] }), 'utf8')
+    await putSkill(pluginRoot, 'skills/demo-skill', frontmatter('demo-skill'))
+    await mkdir(join(repo, '.codex'), { recursive: true })
+    await writeFile(join(repo, '.codex/config.toml'), '[skills.bundled]\nenabled = false\n\n[plugins."demo@local"]\nenabled = true\n', 'utf8')
+    const { discoverHostSkills } = await import('../src/skills-discovery.js')
+    const listed = (skills) => skills.filter((skill) => skill.enabled).map((skill) => skill.name)
+    const writeUserConfig = async (text) => writeFile(join(codexHome, 'config.toml'), text, 'utf8')
+    const trustLine = (repoPath, level) => `[projects.${JSON.stringify(repoPath)}]\ntrust_level = ${JSON.stringify(level)}\n`
+
+    await writeUserConfig(trustLine(repo, 'trusted'))
+    const persistedTrusted = discoverHostSkills({ codexHome, cwd: deep, home: join(root, 'home'), trustProject: false })
+    assert.deepEqual(listed(persistedTrusted).sort(), ['demo:demo-skill', 'proj-skill'])
+
+    await writeUserConfig(trustLine(repo, 'untrusted'))
+    const explicitUntrusted = discoverHostSkills({ codexHome, cwd: deep, home: join(root, 'home'), trustProject: true })
+    assert.deepEqual(listed(explicitUntrusted).sort(), ['proj-skill', 'sys-skill'])
+
+    const inlineRepo = JSON.stringify(repo)
+    await writeUserConfig(`projects = { ${inlineRepo} = { trust_level = "trusted" } }\n`)
+    assert.deepEqual(
+      listed(discoverHostSkills({ codexHome, cwd: deep, home: join(root, 'home'), trustProject: false })).sort(),
+      ['demo:demo-skill', 'proj-skill'],
+    )
+
+    await writeUserConfig(`[projects]\n${inlineRepo} = { trust_level = "trusted" }\n`)
+    assert.deepEqual(
+      listed(discoverHostSkills({ codexHome, cwd: deep, home: join(root, 'home'), trustProject: false })).sort(),
+      ['demo:demo-skill', 'proj-skill'],
+    )
+
+    // A persisted trust key matches a symlinked cwd/project-root spelling via canonicalization.
+    const alias = join(root, 'repo-link')
+    await symlink(repo, alias)
+    await writeUserConfig(trustLine(repo, 'trusted'))
+    assert.deepEqual(
+      listed(discoverHostSkills({ codexHome, cwd: join(alias, 'sub', 'deep'), home: join(root, 'home'), trustProject: false })).sort(),
+      ['demo:demo-skill', 'proj-skill'],
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('worktree project trust resolves repository-root trust keys through validated gitdir metadata', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-worktree-trust-'))
+  try {
+    const codexHome = join(root, 'codex')
+    const main = join(root, 'main-repo')
+    const worktree = join(root, 'linked-worktree')
+    const gitDir = join(main, '.git', 'worktrees', 'linked')
+    await mkdir(codexHome, { recursive: true })
+    await mkdir(gitDir, { recursive: true })
+    await mkdir(join(worktree, '.codex'), { recursive: true })
+    await writeFile(join(main, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+    await writeFile(join(worktree, '.git'), `gitdir: ${gitDir}\n`, 'utf8')
+    await writeFile(join(gitDir, 'gitdir'), `${join(worktree, '.git')}\n`, 'utf8')
+    await writeFile(join(gitDir, 'commondir'), '../..\n', 'utf8')
+    await writeFile(join(worktree, '.codex', 'config.toml'), '[skills.bundled]\nenabled = false\n', 'utf8')
+    await putSkill(codexHome, 'skills/.system/sys-skill', frontmatter('sys-skill'))
+    await putSkill(worktree, '.codex/skills/worktree-skill', frontmatter('worktree-skill'))
+    await writeFile(join(codexHome, 'config.toml'), `[projects.${JSON.stringify(main)}]\ntrust_level = "trusted"\n`, 'utf8')
+    const { discoverHostSkills } = await import('../src/skills-discovery.js')
+    const skills = discoverHostSkills({ codexHome, cwd: worktree, home: join(root, 'home'), trustProject: false })
+    assert.deepEqual(skills.filter((skill) => skill.enabled).map((skill) => skill.name), ['worktree-skill'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('remote plugin metadata is scoped to remote marketplaces and validated with auth-aware eligibility', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-remote-plugin-meta-'))
+  try {
+    const codexHome = join(root, 'codex')
+    const cwd = join(root, 'workspace')
+    await mkdir(cwd, { recursive: true })
+    const putPlugin = async (marketplace, plugin, manifestName, skillName) => {
+      const pluginRoot = join(codexHome, 'plugins/cache', marketplace, plugin, 'local')
+      await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+      await writeFile(join(pluginRoot, '.codex-plugin/plugin.json'), JSON.stringify({ name: manifestName, skills: ['./skills'] }), 'utf8')
+      await putSkill(pluginRoot, `skills/${skillName}`, frontmatter(skillName))
+    }
+    await putPlugin('created-by-me-remote', 'created', 'created', 'created-skill')
+    await putPlugin('openai-curated-remote', 'global', 'global', 'global-skill')
+    await putPlugin('local', 'localmeta', 'localmeta', 'local-skill')
+    const writeMeta = async (marketplace, plugin, value) => {
+      const path = join(codexHome, 'plugins/cache', marketplace, plugin, '.codex-remote-plugin-install.json')
+      await writeFile(path, typeof value === 'string' ? value : JSON.stringify(value), 'utf8')
+    }
+    await writeMeta('created-by-me-remote', 'created', { schema_version: 1, remote_plugin_id: 'created-id' })
+    await writeMeta('openai-curated-remote', 'global', { schema_version: 1, remote_plugin_id: 'global-id' })
+    await writeMeta('local', 'localmeta', { schema_version: 1, remote_plugin_id: 'should-not-read' })
+    await mkdir(join(codexHome, 'plugins/cache/local/badkey/local/.codex-plugin'), { recursive: true })
+    await writeFile(join(codexHome, 'plugins/cache/local/badkey/local/.codex-plugin/plugin.json'), JSON.stringify({ name: 'badkey', skills: ['./skills'] }), 'utf8')
+    await putSkill(join(codexHome, 'plugins/cache/local/badkey/local'), 'skills/badkey-skill', frontmatter('badkey-skill'))
+    await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n\n[plugins."created@created-by-me-remote"]\nenabled = true\n\n[plugins."global@openai-curated-remote"]\nenabled = true\n\n[plugins."localmeta@local"]\nenabled = true\n\n[plugins."bad key@local"]\nenabled = true\n\n[plugins."bad..name@local"]\nenabled = true\n', 'utf8')
+    const { discoverHostSkills } = await import('../src/skills-discovery.js')
+    const pluginsByName = (skills) => new Map(skills.filter((skill) => skill.rootKind === 'plugin').map((skill) => [skill.name, skill]))
+    const withoutAuth = pluginsByName(discoverHostSkills({ codexHome, cwd, home: join(root, 'home') }))
+    assert.deepEqual([...withoutAuth.keys()].sort(), ['created:created-skill', 'localmeta:local-skill'])
+    assert.equal(withoutAuth.get('created:created-skill').remotePluginId, 'created-id')
+    assert.equal(withoutAuth.get('localmeta:local-skill').remotePluginId, undefined)
+
+    await writeFile(join(codexHome, 'auth.json'), JSON.stringify({ tokens: { access_token: 'token', account_id: 'acct' } }), 'utf8')
+    const withAuth = pluginsByName(discoverHostSkills({ codexHome, cwd, home: join(root, 'home') }))
+    assert.deepEqual([...withAuth.keys()].sort(), ['created:created-skill', 'global:global-skill', 'localmeta:local-skill'])
+    assert.equal(withAuth.get('global:global-skill').remotePluginId, 'global-id')
+
+    for (const invalid of [
+      { schema_version: 2, remote_plugin_id: 'x' },
+      { schema_version: 1, remote_plugin_id: '   ' },
+      { schema_version: 1, remote_plugin_id: 'x'.repeat(1025) },
+      JSON.stringify({ schema_version: 1, remote_plugin_id: 'x', padding: 'y'.repeat(20 * 1024) }),
+    ]) {
+      await writeMeta('created-by-me-remote', 'created', invalid)
+      const skills = pluginsByName(discoverHostSkills({ codexHome, cwd, home: join(root, 'home') }))
+      assert.equal(skills.get('created:created-skill').remotePluginId, undefined)
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('trusted project layers merge plugin defaults and marketplace config under requirements policy', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-marketplace-policy-'))
+  try {
+    const codexHome = join(root, 'codex')
+    const repo = join(root, 'repo')
+    const deep = join(repo, 'sub', 'deep')
+    await mkdir(deep, { recursive: true })
+    await mkdir(codexHome, { recursive: true })
+    execFileSync('git', ['init', '-q', '-b', 'main', repo], { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } })
+    await mkdir(join(repo, '.codex'), { recursive: true })
+    const putPlugin = async (marketplace, plugin) => {
+      const pluginRoot = join(codexHome, 'plugins/cache', marketplace, plugin, 'local')
+      await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+      await writeFile(join(pluginRoot, '.codex-plugin/plugin.json'), JSON.stringify({ name: plugin, skills: ['./skills'] }), 'utf8')
+      await putSkill(pluginRoot, `skills/${plugin}-skill`, frontmatter(`${plugin}-skill`))
+    }
+    for (const [marketplace, plugin] of [
+      ['local', 'demo'],
+      ['local', 'explicit'],
+      ['local', 'off'],
+      ['other', 'unconfigured'],
+      ['openai-bundled', 'reserved'],
+      ['gitmarket', 'gitplugin'],
+      ['hostmarket', 'hostplugin'],
+    ]) await putPlugin(marketplace, plugin)
+    const basePlugins = `[plugins._default]
+enabled = false
+
+[plugins."demo@local"]
+
+[plugins."explicit@local"]
+enabled = true
+
+[plugins."off@local"]
+enabled = false
+
+[plugins."unconfigured@other"]
+enabled = true
+
+[plugins."reserved@openai-bundled"]
+enabled = true
+
+[plugins."gitplugin@gitmarket"]
+enabled = true
+
+[plugins."hostplugin@hostmarket"]
+enabled = true
+`
+    const writeConfigs = async ({ level = 'trusted', repoConfig, extraUser = '' } = {}) => {
+      await writeFile(join(codexHome, 'config.toml'), `${extraUser}${level === undefined ? '' : `[projects.${JSON.stringify(repo)}]\ntrust_level = ${JSON.stringify(level)}\n`}\n${basePlugins}`, 'utf8')
+      await writeFile(join(repo, '.codex/config.toml'), repoConfig, 'utf8')
+    }
+    const localRepoConfig = `[plugins._default]
+enabled = true
+
+[marketplaces.local]
+source_type = "local"
+source = ${JSON.stringify(join(repo, 'marketplace'))}
+
+[marketplaces.openai-bundled]
+source_type = "local"
+source = ${JSON.stringify(join(repo, 'marketplace'))}
+`
+    const { readSkillsConfig } = await import('../src/skills-discovery.js')
+    const read = (options = {}) => readSkillsConfig(codexHome, { cwd: deep, home: join(root, 'home'), ...options }).plugins
+
+    await writeConfigs({ repoConfig: localRepoConfig })
+    assert.deepEqual(read({ trustProject: false }), [
+      'demo@local', 'explicit@local', 'unconfigured@other', 'gitplugin@gitmarket', 'hostplugin@hostmarket',
+    ])
+    assert.deepEqual(read({ trustProject: true }), [
+      'demo@local', 'explicit@local', 'unconfigured@other', 'gitplugin@gitmarket', 'hostplugin@hostmarket',
+    ])
+
+    await writeConfigs({ level: 'untrusted', repoConfig: localRepoConfig })
+    assert.deepEqual(read({ trustProject: true }), [
+      'explicit@local', 'unconfigured@other', 'reserved@openai-bundled', 'gitplugin@gitmarket', 'hostplugin@hostmarket',
+    ])
+
+    const localAllowed = `[marketplaces]
+restrict_to_allowed_sources = true
+
+[marketplaces.allowed_sources.local]
+source = "local"
+path = ${JSON.stringify(join(repo, 'marketplace'))}
+`
+    await writeConfigs({ repoConfig: localRepoConfig })
+    assert.deepEqual(read({ requirementsLayers: [{ source: 'system', text: localAllowed }] }), ['demo@local', 'explicit@local'])
+    const otherAllowed = localAllowed.replace(JSON.stringify(join(repo, 'marketplace')), JSON.stringify(join(repo, 'other-marketplace')))
+    assert.deepEqual(read({ requirementsLayers: [{ source: 'system', text: otherAllowed }] }), [])
+
+    // A trusted project layer overrides a lower-precedence user marketplace source.
+    await writeConfigs({
+      repoConfig: localRepoConfig,
+      extraUser: `[marketplaces.local]\nsource_type = "local"\nsource = ${JSON.stringify(join(repo, 'wrong-local'))}\n\n`,
+    })
+    assert.deepEqual(read({ requirementsLayers: [{ source: 'system', text: localAllowed }] }), ['demo@local', 'explicit@local'])
+    await writeConfigs({
+      level: 'untrusted',
+      repoConfig: localRepoConfig,
+      extraUser: `[marketplaces.local]\nsource_type = "local"\nsource = ${JSON.stringify(join(repo, 'wrong-local'))}\n\n`,
+    })
+    assert.deepEqual(read({ requirementsLayers: [{ source: 'system', text: localAllowed }] }), [])
+
+    const gitRepoConfig = `[marketplaces.gitmarket]
+source_type = "git"
+source = "https://github.com/example/plugins.git"
+ref = "release"
+
+[plugins._default]
+enabled = true
+`
+    const lowGit = `[marketplaces]
+restrict_to_allowed_sources = true
+
+[marketplaces.allowed_sources.shared]
+source = "git"
+url = "https://github.com/example/plugins.git"
+ref = "main"
+`
+    const highGitRef = `[marketplaces.allowed_sources.shared]
+ref = "release"
+`
+    await writeConfigs({ repoConfig: gitRepoConfig })
+    assert.deepEqual(read({ requirementsLayers: [{ source: 'system', text: lowGit }] }), [])
+    assert.deepEqual(read({
+      requirementsLayers: [
+        { source: 'system', text: lowGit },
+        { source: 'cloud', text: highGitRef },
+      ],
+    }), ['gitplugin@gitmarket'])
+
+    const hostPattern = `[marketplaces]
+restrict_to_allowed_sources = true
+
+[marketplaces.allowed_sources.hosts]
+source = "host_pattern"
+host_pattern = "^github\\\\.com$"
+`
+    await writeConfigs({ repoConfig: gitRepoConfig })
+    assert.deepEqual(read({ requirementsLayers: [{ source: 'system', text: hostPattern }] }), ['gitplugin@gitmarket'])
+    const gitlabRepoConfig = gitRepoConfig.replace('https://github.com/example/plugins.git', 'https://gitlab.com/example/plugins.git')
+    await writeConfigs({ repoConfig: gitlabRepoConfig })
+    assert.deepEqual(read({ requirementsLayers: [{ source: 'system', text: hostPattern }] }), [])
+
+    // A requirements file document can be supplied via a layer descriptor path.
+    const requirementsFile = join(root, 'requirements.toml')
+    await writeFile(requirementsFile, lowGit.replace('ref = "main"', 'ref = "release"'), 'utf8')
+    await writeConfigs({ repoConfig: gitRepoConfig })
+    assert.deepEqual(read({ requirementsLayers: [{ source: 'system', path: requirementsFile }] }), ['gitplugin@gitmarket'])
+
+    // A malformed allowed source fails closed for configured marketplaces.
+    const malformed = `[marketplaces]
+restrict_to_allowed_sources = true
+
+[marketplaces.allowed_sources.bad]
+source = "local"
+path = "../relative"
+`
+    await writeConfigs({ repoConfig: gitRepoConfig })
+    assert.deepEqual(read({ requirementsLayers: [{ source: 'system', text: malformed }] }), [])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('plugin manifest resolution supports discoverable fallback paths, agent direct-children, migration roots, and rejects invalid manifests', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-plugin-manifest-formats-'))
+  try {
+    const codexHome = join(root, 'codex')
+    const cwd = join(root, 'workspace')
+    await mkdir(cwd, { recursive: true })
+    const putFile = async (path, content) => {
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+    const pluginDir = (plugin, marketplace = 'local', version = 'local') => join(codexHome, 'plugins/cache', marketplace, plugin, version)
+    const skillFile = (name, body = `${name}-BODY`) => frontmatter(name, `${name} skill`, `\n## Body\n${body}\n`)
+    const manifest = (name, extra = {}) => JSON.stringify({ name, skills: ['./skills'], ...extra })
+
+    await putFile(join(pluginDir('claude-demo'), '.claude-plugin/plugin.json'), manifest('claude-demo'))
+    await putFile(join(pluginDir('claude-demo'), 'skills/claude-skill/SKILL.md'), skillFile('claude-skill'))
+    await putFile(join(pluginDir('cursor-demo'), '.cursor-plugin/plugin.json'), manifest('cursor-demo', { skills: ['./skills'] }))
+    await putFile(join(pluginDir('cursor-demo'), 'skills/cursor-skill/SKILL.md'), skillFile('cursor-skill'))
+    await putFile(join(pluginDir('agent-demo'), 'plugin.json'), JSON.stringify({
+      $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+      name: 'agent-demo',
+      version: '1.0.0',
+      description: 'Agent plugin',
+      extensions: { 'com.openai': { onboardingSkill: './onboarding/SKILL.md' } },
+    }))
+    await putFile(join(pluginDir('agent-demo'), 'skills/direct/SKILL.md'), skillFile('direct-skill'))
+    await putFile(join(pluginDir('agent-demo'), 'skills/nested/deep/SKILL.md'), skillFile('deep-skill'))
+    await putFile(join(pluginDir('agent-demo'), 'skills/SKILL.md'), skillFile('root-skill'))
+    await putFile(join(pluginDir('agent-demo'), 'onboarding/SKILL.md'), skillFile('onboarding-skill'))
+    await putFile(join(pluginDir('fallback-demo'), 'plugin.json'), JSON.stringify({ name: 'npm-package' }))
+    await putFile(join(pluginDir('fallback-demo'), '.codex-plugin/plugin.json'), manifest('fallback-demo'))
+    await putFile(join(pluginDir('fallback-demo'), 'skills/fallback-skill/SKILL.md'), skillFile('fallback-skill'))
+    await putFile(join(pluginDir('fallback-demo'), '.codex-plugin/migrated-command-skills/migrated-skill/SKILL.md'), skillFile('migrated-skill'))
+    await putFile(join(pluginDir('migratedonly'), '.codex-plugin/plugin.json'), JSON.stringify({ name: 'migratedonly' }))
+    await putFile(join(pluginDir('migratedonly'), '.codex-plugin/migrated-command-skills/migrated-only-skill/SKILL.md'), skillFile('migrated-only-skill'))
+    await putFile(join(pluginDir('invalidskills'), '.codex-plugin/plugin.json'), JSON.stringify({ name: 'invalidskills', skills: 'skills' }))
+    await putFile(join(pluginDir('invalidskills'), 'skills/invalid-skill/SKILL.md'), skillFile('invalid-skill'))
+    await putFile(join(pluginDir('badschema'), 'plugin.json'), JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/9.0.0/plugin.schema.json', name: 'badschema' }))
+    await putFile(join(pluginDir('badschema'), 'skills/bad-schema-skill/SKILL.md'), skillFile('bad-schema-skill'))
+    await putFile(join(pluginDir('badname'), 'plugin.json'), JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json', name: 'Bad_Name' }))
+    await putFile(join(pluginDir('badname'), 'skills/bad-name-skill/SKILL.md'), skillFile('bad-name-skill'))
+    await putFile(join(pluginDir('nullversion'), 'plugin.json'), JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json', name: 'nullversion', version: null }))
+    await putFile(join(pluginDir('nullversion'), 'skills/null-version-skill/SKILL.md'), skillFile('null-version-skill'))
+    const symlinkTarget = join(root, 'symlink-agent-plugin.json')
+    await writeFile(symlinkTarget, JSON.stringify({ $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json', name: 'symlinkroot' }), 'utf8')
+    await mkdir(pluginDir('symlinkroot'), { recursive: true })
+    await symlink(symlinkTarget, join(pluginDir('symlinkroot'), 'plugin.json'))
+    await putFile(join(pluginDir('symlinkroot'), '.codex-plugin/plugin.json'), manifest('symlinkroot'))
+    await putFile(join(pluginDir('symlinkroot'), 'skills/symlink-root-skill/SKILL.md'), skillFile('symlink-root-skill'))
+
+    const names = [
+      'claude-demo', 'cursor-demo', 'agent-demo', 'fallback-demo', 'migratedonly',
+      'invalidskills', 'badschema', 'badname', 'nullversion', 'symlinkroot',
+    ]
+    const config = `[skills.bundled]\nenabled = false\n\n${names.map((name) => `[plugins."${name}@local"]\nenabled = true\n`).join('\n')}`
+    await writeFile(join(codexHome, 'config.toml'), config, 'utf8')
+    const { discoverHostSkills } = await import('../src/skills-discovery.js')
+    const discovered = discoverHostSkills({ codexHome, cwd, home: join(root, 'home') })
+      .filter((skill) => skill.rootKind === 'plugin')
+      .map((skill) => skill.name)
+      .sort()
+    assert.deepEqual(discovered, [
+      'agent-demo:direct-skill',
+      'claude-demo:claude-skill',
+      'cursor-demo:cursor-skill',
+      'fallback-demo:fallback-skill',
+      'fallback-demo:migrated-skill',
+      'invalidskills:invalid-skill',
+      'migratedonly:migrated-only-skill',
+    ])
   } finally {
     await rm(root, { recursive: true, force: true })
   }

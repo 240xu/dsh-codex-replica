@@ -539,6 +539,8 @@ function buildRolloutEntries(session, options = {}) {
     dshSkills: options.dshSkills,
     pathlessHostSkills: options.pathlessHostSkills,
     trustProject: options.trustProject === true,
+    requirementsLayers: options.requirementsLayers,
+    requirementsPath: options.requirementsPath,
     exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier,
     tools: requestTools,
     transportConfig,

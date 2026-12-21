@@ -3205,6 +3205,156 @@ text(JSON.stringify(out));`
   }
 }
 
+function rliteHostSkillsPersistedTrustScenario() {
+  const source = `const out = {};
+const read = async (args) => { try { return await tools.skills__read(args); } catch (e) { return { error: String(e && e.message || e) }; } };
+out.list = await tools.skills__list({});
+out.readProj = await read({ package: "proj-codex" });
+out.readOpenaiDocs = await read({ package: "openai-docs" });
+text(JSON.stringify(out));`
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Verify persisted project trust config without the DSH trust switch.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    officialTrustOnly: true,
+    gitInit: true,
+    cwd: 'sub/deep',
+    directories: ['sub/deep'],
+    codexHomeFiles: {
+      'config.toml': '[skills.bundled]\nenabled = false\n',
+    },
+    workspaceTextFiles: {
+      '.codex/config.toml': '[skills.bundled]\nenabled = true\n',
+      '.codex/skills/proj-codex/SKILL.md': '---\nname: proj-codex\ndescription: Project codex skill.\n---\n\nPROJ-CODEX\n',
+      'sub/deep/.codex/skills/deep-skill/SKILL.md': '---\nname: deep-skill\ndescription: Deep project skill.\n---\n\nDEEP-PROJ\n',
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_persisted_trust', type: 'custom_tool_call', status: 'completed', call_id: 'call_persisted_trust', name: 'exec', input: source }] },
+        okResponse('HOST-SKILLS-PERSISTED-TRUST-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteHostSkillsPluginFormatsScenario() {
+  const source = `const out = {};
+const read = async (args) => { try { return await tools.skills__read(args); } catch (e) { return { error: String(e && e.message || e) }; } };
+out.list = await tools.skills__list({});
+out.readClaude = await read({ package: "claude-demo:claude-skill" });
+out.readCursor = await read({ package: "cursor-demo:cursor-skill" });
+out.readAgent = await read({ package: "agent-demo:direct-skill" });
+out.readAgentNested = await read({ package: "agent-demo:deep-skill" });
+out.readFallback = await read({ package: "fallback-demo:fallback-skill" });
+out.readMigrated = await read({ package: "fallback-demo:migrated-skill" });
+out.readLocalVersion = await read({ package: "versioned:local-skill" });
+out.readZzVersion = await read({ package: "versioned:zz-skill" });
+out.readRemote = await read({ package: "remote-demo:remote-skill" });
+out.readRemoteGlobal = await read({ package: "remote-global-demo:remote-global-skill" });
+out.readReserved = await read({ package: "reserved-demo:reserved-skill" });
+text(JSON.stringify(out));`
+  const legacyManifest = (name, skills = './skills') => JSON.stringify({ name, version: '1.0.0', description: `${name} plugin`, skills })
+  const agentManifest = JSON.stringify({
+    $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+    name: 'agent-demo',
+    version: '1.0.0',
+    description: 'Agent plugin',
+    extensions: { 'com.openai': { onboardingSkill: './onboarding/SKILL.md' } },
+  })
+  const skill = (name, body) => `---\nname: ${name}\ndescription: ${name} skill.\n---\n\n${body}\n`
+  const marketplacePlugins = ['claude-demo', 'cursor-demo', 'agent-demo', 'fallback-demo', 'versioned']
+  const marketplace = JSON.stringify({
+    name: 'local',
+    plugins: marketplacePlugins.map((name) => ({
+      name,
+      source: { source: 'local', path: `./plugins/${name}` },
+      policy: { installation: 'AVAILABLE' },
+    })),
+  })
+  const marketplaceFiles = {
+    'marketplace/.agents/plugins/marketplace.json': marketplace,
+  }
+  for (const name of marketplacePlugins) {
+    marketplaceFiles[`marketplace/plugins/${name}/.codex-plugin/plugin.json`] = legacyManifest(name)
+    marketplaceFiles[`marketplace/plugins/${name}/skills/${name}-skill/SKILL.md`] = skill(`${name}-skill`, `${name.toUpperCase()}-BODY`)
+  }
+  const codexHomeFiles = {
+    'config.toml': '[skills.bundled]\nenabled = false\n\n[marketplaces.local]\nsource_type = "local"\nsource = "{{WORKSPACE}}/marketplace"\n\n[marketplaces.openai-curated]\nsource_type = "git"\nsource = "https://github.com/openai/curated.git"\n\n[plugins."claude-demo@local"]\nenabled = true\n\n[plugins."cursor-demo@local"]\nenabled = true\n\n[plugins."agent-demo@local"]\nenabled = true\n\n[plugins."fallback-demo@local"]\nenabled = true\n\n[plugins."versioned@local"]\nenabled = true\n\n[plugins."remote-demo@created-by-me-remote"]\nenabled = true\n\n[plugins."remote-global-demo@openai-curated-remote"]\nenabled = true\n\n[plugins."reserved-demo@openai-curated"]\nenabled = true\n',
+    'plugins/cache/local/claude-demo/1.0.0/.claude-plugin/plugin.json': legacyManifest('claude-demo'),
+    'plugins/cache/local/claude-demo/1.0.0/skills/claude-skill/SKILL.md': skill('claude-skill', 'CLAUDE-BODY'),
+    'plugins/cache/local/cursor-demo/1.0.0/.cursor-plugin/plugin.json': legacyManifest('cursor-demo', ['./skills']),
+    'plugins/cache/local/cursor-demo/1.0.0/skills/cursor-skill/SKILL.md': skill('cursor-skill', 'CURSOR-BODY'),
+    'plugins/cache/local/agent-demo/1.0.0/plugin.json': agentManifest,
+    'plugins/cache/local/agent-demo/1.0.0/skills/direct/SKILL.md': skill('direct-skill', 'AGENT-DIRECT-BODY'),
+    'plugins/cache/local/agent-demo/1.0.0/skills/nested/deep/SKILL.md': skill('deep-skill', 'AGENT-DEEP-BODY'),
+    'plugins/cache/local/agent-demo/1.0.0/skills/SKILL.md': skill('root-skill', 'AGENT-ROOT-BODY'),
+    'plugins/cache/local/agent-demo/1.0.0/onboarding/SKILL.md': skill('onboarding-skill', 'AGENT-ONBOARDING-BODY'),
+    'plugins/cache/local/fallback-demo/1.0.0/plugin.json': JSON.stringify({ name: 'npm-package' }),
+    'plugins/cache/local/fallback-demo/1.0.0/.codex-plugin/plugin.json': legacyManifest('fallback-demo'),
+    'plugins/cache/local/fallback-demo/1.0.0/skills/fallback-skill/SKILL.md': skill('fallback-skill', 'FALLBACK-BODY'),
+    'plugins/cache/local/fallback-demo/1.0.0/.codex-plugin/migrated-command-skills/migrated-skill/SKILL.md': skill('migrated-skill', 'MIGRATED-BODY'),
+    'plugins/cache/local/versioned/local/.codex-plugin/plugin.json': legacyManifest('versioned'),
+    'plugins/cache/local/versioned/local/skills/local-skill/SKILL.md': skill('local-skill', 'LOCAL-VERSION-BODY'),
+    'plugins/cache/local/versioned/zz/.codex-plugin/plugin.json': legacyManifest('versioned'),
+    'plugins/cache/local/versioned/zz/skills/zz-skill/SKILL.md': skill('zz-skill', 'ZZ-VERSION-BODY'),
+    'plugins/cache/created-by-me-remote/remote-demo/local/.codex-plugin/plugin.json': legacyManifest('remote-demo'),
+    'plugins/cache/created-by-me-remote/remote-demo/local/skills/remote-skill/SKILL.md': skill('remote-skill', 'REMOTE-BODY'),
+    'plugins/cache/created-by-me-remote/remote-demo/.codex-remote-plugin-install.json': JSON.stringify({ schema_version: 1, remote_plugin_id: 'remote-demo-id' }),
+    'plugins/cache/openai-curated-remote/remote-global-demo/local/.codex-plugin/plugin.json': legacyManifest('remote-global-demo'),
+    'plugins/cache/openai-curated-remote/remote-global-demo/local/skills/remote-global-skill/SKILL.md': skill('remote-global-skill', 'REMOTE-GLOBAL-BODY'),
+    'plugins/cache/openai-curated-remote/remote-global-demo/.codex-remote-plugin-install.json': JSON.stringify({ schema_version: 1, remote_plugin_id: 'remote-global-id' }),
+    'plugins/cache/openai-curated/reserved-demo/local/.codex-plugin/plugin.json': legacyManifest('reserved-demo'),
+    'plugins/cache/openai-curated/reserved-demo/local/skills/reserved-skill/SKILL.md': skill('reserved-skill', 'RESERVED-BODY'),
+  }
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Verify plugin manifest formats, version selection, migration roots, and remote metadata.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    pluginsEnabled: true,
+    codexHomeFiles,
+    workspaceTextFiles: marketplaceFiles,
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_plugin_formats', type: 'custom_tool_call', status: 'completed', call_id: 'call_plugin_formats', name: 'exec', input: source }] },
+        okResponse('HOST-SKILLS-PLUGIN-FORMATS-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteHostSkillsClassicDirectScenario() {
+  const big = 'c'.repeat(100000)
+  return {
+    model: 'gpt-5.5',
+    effort: 'medium',
+    sandbox: 'workspace-write',
+    prompt: 'List and read a host skill through classic direct tools.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    codexHomeFiles: {
+      'config.toml': '[skills.bundled]\nenabled = false\n',
+      'skills/big-skill/SKILL.md': '---\nname: big-skill\ndescription: Big skill.\n---\n\nBIG-SKILL-BODY\n',
+      'skills/big-skill/big.txt': big,
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'fc_classic_list', type: 'function_call', status: 'completed', call_id: 'call_classic_list', namespace: 'skills', name: 'list', arguments: '{}' }] },
+        { output: [{ id: 'fc_classic_read', type: 'function_call', status: 'completed', call_id: 'call_classic_read', namespace: 'skills', name: 'read', arguments: JSON.stringify({ package: 'big-skill', resource: 'big.txt' }) }] },
+        { output: [messageOutput('msg_classic_direct_done', 'CLASSIC-DIRECT-DONE')] },
+      ],
+    },
+  }
+}
+
 function rliteAllToolsScenario() {
   return {
     model: 'gpt-6.3-astra',
@@ -7687,6 +7837,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     codeModeAllToolsSchema,
     pluginsEnabled,
     trustProject,
+    officialTrustOnly,
     officialCatalogCompHashChange,
     resumeCodexCompactionConfig,
     expectCommandFailure = false,
@@ -7828,7 +7979,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         ...resolvedAdditionalWritableRoots.flatMap((root) => ['--add-dir', root]),
         ...(Array.isArray(officialEnable) ? officialEnable.flatMap((feature) => ['--enable', feature]) : []),
         ...(bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
-        ...(trustProject === true ? ['--trust'] : []),
+        ...(trustProject === true || officialTrustOnly === true ? ['--trust'] : []),
         ...providerConfig,
         ...officialImageArgs,
         ...(officialImageArgs.length > 0 ? ['--'] : []),
@@ -8986,6 +9137,12 @@ const scenarios = args.scenario === 'tools'
     ? [rliteHostSkillsProjectConfigScenario()]
   : args.scenario === 'rlite-host-skills-plugin-edges'
     ? [rliteHostSkillsPluginEdgesScenario()]
+  : args.scenario === 'rlite-host-skills-persisted-trust'
+    ? [rliteHostSkillsPersistedTrustScenario()]
+  : args.scenario === 'rlite-host-skills-plugin-formats'
+    ? [rliteHostSkillsPluginFormatsScenario()]
+  : args.scenario === 'rlite-host-skills-classic-direct'
+    ? [rliteHostSkillsClassicDirectScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'

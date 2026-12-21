@@ -318,32 +318,67 @@ execution:
   plugin/canonical-entry hash, read `{fp16}:{byte_offset}` over the route and
   full contents, with official `cursor is stale` vs `cursor is invalid`
   errors; DSH `ctx.skills` service entries use the same official list/read
-  fingerprint cursors and 512 KiB budgets in non-host-read and mixed
-  host-read modes (file-backed entries hash their canonical `SKILL.md` package
-  path, pathless entries use the listed name as a deterministic package
-  identity), and list omission of oversized single entries emits the official
-  `Some skills were omitted because their metadata is too large.` warning
-  with official cursor/warning-budget fallback handling (optional
-  `exec.responseByteBudget` caps the 512 KiB maximum). Trusted project config
-  layers (`hooksTrustProject: true`, mapped to official `--trust` in parity)
-  merge `.codex/config.toml` from project root down to cwd for
-  `skills.bundled.enabled` and `[plugins]` enablement (untrusted project config
-  is ignored; `skills.config` rules remain user-layer-only, matching official
-  source). Enabled host plugins configured in `CODEX_HOME/config.toml` or a
-  trusted project config
-  (`[plugins."<plugin>@<marketplace>"] enabled = true`) are discovered from
-  `CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<active-version>/` inside
-  canonical CODEX_HOME/plugin-root boundaries, using `.codex-plugin/plugin.json`
-  skills paths (default `./skills`), strict semver active-version ordering
-  with `1.0.0` preference (invalid versions fall back to byte ordering),
-  plugin namespace name prefixing
-  (`<plugin-name>:<skill-name>`), `plugin_id` = configured key, optional
-  `.codex-remote-plugin-install.json` `remote_plugin_id`, and official
-  `skills.list({plugin})` prefix/identity matching (unique identity selects
-  all of that plugin's skills, ambiguity returns `skills.list plugin name is
-  ambiguous`, missing returns empty; plugin metadata namespaced skills also
-  participate in prompt/list duplicate qualification and `skills.config`
-  name/path disables). Indirect prefix handling also matches official: `namespaces.functions`
+  fingerprint cursors and budgets in non-host-read and mixed host-read modes
+  (file-backed entries hash their canonical `SKILL.md` package path, pathless
+  entries use the listed name as a deterministic package identity), and list
+  omission of oversized single entries emits the official `Some skills were
+  omitted because their metadata is too large.` warning with official
+  cursor/warning-budget fallback handling. Service entries are ordered by
+  name then path (official environment catalog order); in mixed host-read mode
+  they precede host fallback entries (official cloud/executor-then-host list
+  ordering). Effective response budgets follow official `ToolCall::
+  response_byte_budget`: Code Mode nested calls (DSH Code Mode dispatch or
+  `exec.parent`) use the 512 KiB tool limit, while model-direct (classic)
+  calls use `min(512 KiB, with_serialization_allowance(model truncation
+  policy))` (20% allowance; tokens converted at 4 bytes/token, e.g.
+  `gpt-6.3-astra`/`gpt-5.5` tokens=10000 -> 48,000 bytes; unknown models fall
+  back to the official synthetic bytes=10000 -> 12,000 bytes); an explicit
+  `exec.responseByteBudget` still caps the effective budget, and callers with
+  no resolvable model keep the 512 KiB embedding fallback. Classic tool order
+  places the `skills` namespace before `tool_search`/`web_search`. Persisted
+  project trust records in `CODEX_HOME/config.toml` (`[projects."<path>"]
+  trust_level = "trusted"|"untrusted"`, including `[projects]`/inline table
+  forms) gate project config layers without needing DSH `hooksTrustProject`;
+  lookup tries canonical/original cwd, project-root and validated git-main-root
+  keys (symlink spellings canonicalize; linked worktrees validate
+  `gitdir`/`commondir`/backlink metadata), explicit untrusted wins over the
+  DSH trust flag, and `hooksTrustProject: true` remains compatible as a
+  fallback trust grant. Trusted project layers merge `.codex/config.toml` from
+  project root down to cwd for `skills.bundled.enabled`, `[plugins]` enablement
+  including `[plugins._default].enabled`, and `[marketplaces.<name>]`
+  (`source_type`/`source`/`ref`), honoring requirements marketplace policy
+  (`[marketplaces] restrict_to_allowed_sources` and `allowed_sources` local,
+  git URL/ref, or host_pattern rules from preset `requirementsLayers` or the
+  default requirements path), reserved configured marketplace names, curated
+  git source validation, strict plugin-key segment validation, and
+  auth-aware remote marketplace eligibility (no `auth.json`/ChatGPT tokens acts
+  as OpenAI API auth, excluding `openai-curated` and `openai-curated-remote`;
+  ChatGPT `auth.json` tokens enable `openai-curated-remote` and exclude
+  `openai-api-curated`). Untrusted project config is ignored; `skills.config`
+  rules remain user-layer-only, matching official source. Enabled host plugins
+  configured in `CODEX_HOME/config.toml` or a trusted project config
+  (`[plugins."<plugin>@<marketplace>"] enabled = true`, or `_default`) are
+  discovered from `CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<active-version>/`
+  inside canonical CODEX_HOME/plugin-root boundaries. Manifest lookup matches
+  official priority: root `plugin.json` with an Agent Plugins `$schema` (parsed
+  as Agent Plugin with direct-children skill discovery under `./skills` and
+  onboarding metadata ignored for skill visibility), otherwise legacy manifests
+  at `.codex-plugin/plugin.json`, `.claude-plugin/plugin.json`, or
+  `.cursor-plugin/plugin.json` (root unrelated `plugin.json` is skipped;
+  symlinked root/parent manifests block fallback), legacy `./`-prefixed skills
+  paths (default `./skills`) plus `.codex-plugin/migrated-command-skills`,
+  strict semver active-version ordering with `local` preference
+  (`DEFAULT_PLUGIN_VERSION = "local"`, invalid versions fall back to byte
+  ordering), plugin namespace name prefixing (`<plugin-name>:<skill-name>`),
+  `plugin_id` = configured key, and persisted
+  `.codex-remote-plugin-install.json` `remote_plugin_id` only for remote
+  marketplace scopes with schema-version/16 KiB/1024-byte validation. Official
+  `skills.list({plugin})` prefix/identity matching is preserved (unique
+  identity selects all of that plugin's skills, ambiguity returns
+  `skills.list plugin name is ambiguous`, missing returns empty; plugin
+  metadata namespaced skills also participate in prompt/list duplicate
+  qualification and `skills.config` name/path disables). Indirect prefix
+  handling also matches official: `namespaces.functions`
   applies to ALL_TOOLS entries and adds the `## functions` header (namespace
   order `clock`, `functions`, `skills`), `builtin_tool_namespaces` applies only
   to registered builtin namespaces and annotates headers only, selector
@@ -373,29 +408,45 @@ execution:
   rlite-host-skills-ancestors` compares subdirectory cwd repository ancestor
   project roots, duplicate locators and prompt rows; `--scenario
   rlite-host-skills-project-config` compares trusted project-layer
-  `skills.bundled.enabled` and plugin enablement overrides; and `--scenario
+  `skills.bundled.enabled` and plugin enablement overrides; `--scenario
   rlite-host-skills-plugin-edges` compares semver active-version selection,
-  ambiguous plugin prefix errors and non-plugin colon-name exclusion.
+  ambiguous plugin prefix errors and non-plugin colon-name exclusion;
+  `--scenario rlite-host-skills-persisted-trust` compares official `--trust`
+  persisted project records consumed without DSH `hooksTrustProject`;
+  `--scenario rlite-host-skills-plugin-formats` compares `.claude-plugin`/
+  `.cursor-plugin` fallback manifests, Agent Plugin `plugin.json` direct
+  children, legacy migrated-command roots, `local` version preference, remote
+  metadata on `created-by-me-remote`, auth-excluded `openai-curated-remote`,
+  reserved configured marketplace filtering, and onboarding metadata outside
+  skill roots; and `--scenario rlite-host-skills-classic-direct` compares
+  classic direct skills namespace tool ordering and the 20%-allowance direct
+  response budget.
   `update_plan` is supported with its official declaration when enabled;
   goals/message_user remain deferred nested tools omitted from the exec prompt
   like official CodeModeOnly. Residual: DSH flat tool names do not carry
   official namespace-spec metadata, so custom namespace descriptions not
   supplied via `namespaceDescriptions`/tool `namespaceDescription` fall back to
-  the dynamic-namespace default; project config trust for skills is driven by
-  DSH `hooksTrustProject` (mapped to official `--trust` in parity) rather than
-  parsing persisted project trust records from config.toml, and project layers
-  merge only `skills.bundled.enabled` and plugin enablement (not marketplace
-  sources/requirements; malformed project layers are ignored), plugin discovery
-  is limited to installed legacy/recursive plugin cache roots in canonical
-  CODEX_HOME and does not load remote plugin catalogs, agent-plugin
-  direct-children-only discovery mode, onboarding skills, or migrated-command
-  skill roots, `/etc/codex/skills` could not be exercised in parity on this
-  host (unit tested with an injected admin root), mixed host-read list order is
-  host fallback entries followed by server entries rather than a globally
-  interleaved official host order, opaque service entries use a synthetic
-  package identity for read cursors, and direct classic tool-call
-  serialization allowance beyond the 512 KiB cap is not modeled; MCP tools
-  stay omitted from the exec prompt while DSH defers them through tool search.
+  the dynamic-namespace default; persisted project trust is read only from
+  `CODEX_HOME/config.toml` (system `/etc/codex/config.toml`/managed trust layers
+  and custom `project_root_markers` are not merged), project-layer config
+  merge covers `skills.bundled.enabled`, plugin enablement/default and
+  marketplace sources (not `skills.include_instructions`, cloud/catalog
+  options, or full config validation; malformed project layers are ignored),
+  requirements marketplace parity cannot run through official CLI on this host
+  without `/etc/codex/requirements.toml` write access (unit tested through
+  `requirementsLayers`/path descriptors), plugin discovery is limited to
+  installed plugin cache roots in canonical CODEX_HOME and does not load remote
+  installed catalogs/network snapshots, managed curated marketplace provenance
+  or curated repo sync, `/etc/codex/skills` could not be exercised in parity on
+  this host (unit tested with an injected admin root), Agent Plugin extension
+  validation is limited to onboarding/interface shape rather than every hook/
+  interface field, mixed host-read service entries still report authority
+  `host` and are ordered before host fallback entries rather than globally
+  interleaved under separate executor/cloud authorities, opaque service entries
+  use a synthetic package identity for read cursors, and callers with no
+  resolvable model keep a 512 KiB fallback rather than the synthetic 12,000
+  byte direct budget; MCP tools stay omitted from the exec prompt while DSH
+  defers them through tool search.
 - **Plugin tools**: `extraTools` is an explicit allowlist for DSH plugin tool
   names; it does not auto-expose other host tools. DSH plugins can still supply
   skills through `ctx.skills` or services consumed by Codex tools. Because the
@@ -1595,7 +1646,13 @@ provider.
    rlite-host-skills-ancestors` (subdirectory ancestor project roots/duplicates),
    `--scenario rlite-host-skills-project-config` (trusted project bundled/plugin
    overrides), `--scenario rlite-host-skills-plugin-edges` (semver version
-   selection and ambiguous plugin filters), multi-agent
+   selection and ambiguous plugin filters), `--scenario
+   rlite-host-skills-persisted-trust` (persisted project trust records without
+   DSH trust switch), `--scenario rlite-host-skills-plugin-formats` (plugin
+   manifest fallback/Agent Plugin formats, migration roots, `local` version
+   preference, remote metadata/auth eligibility), `--scenario
+   rlite-host-skills-classic-direct` (classic direct response budget and
+   namespace tool order), multi-agent
    lifecycle/notification flows
    (including V2 `list_agents`, queue-only `send_message`/`followup_task`
    MESSAGE/NEW_TASK flows, encrypted vs plaintext `encrypted_function_args`,
@@ -1841,4 +1898,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 667 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 673 passing)

@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { buildResponsesRequest, buildSkillsInstructions } from '../src/responses-transport.js'
 import { applyCodexTransportDefaults } from '../src/responses-transport.js'
 import { hostListCursorFingerprint, hostReadCursorFingerprint } from '../src/skills-host-hash.js'
+import { runAsCodeModeNestedCall } from '../src/code-mode-call-context.js'
 
 const PERMISSIONS = 'Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.'
 
@@ -1169,7 +1170,7 @@ test('ctx.skills list pagination, oversized omission warnings, and mixed host-re
     try {
       const agent = { id: 'mixed-page-agent', session: { id: 'mixed-page-session' } }
       const listed = await mixedTools.get('skills__list').execute({}, { agent, signal: undefined })
-      assert.deepEqual(listed.skills.map((entry) => entry.name), ['host-skill', 'service-big', 'service-small'])
+      assert.deepEqual(listed.skills.map((entry) => entry.name), ['service-big', 'service-small', 'host-skill'])
       const firstRead = await mixedTools.get('skills__read').execute({ package: 'service-big' }, { agent, signal: undefined })
       assert.match(firstRead.next_cursor, /^[0-9a-f]{16}:\d+$/)
       assert.equal(
@@ -1186,6 +1187,102 @@ test('ctx.skills list pagination, oversized omission warnings, and mixed host-re
       )
     } finally {
       await disposeMixed()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('skills tools direct response budgets follow model truncation policy with serialization allowance', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-skills-direct-budget-'))
+  try {
+    const big = 'x'.repeat(100_000)
+    const makeSkill = (name, content = `BODY-${name}`) => ({
+      name,
+      description: `Desc ${name}`,
+      content,
+      invocation: { modelInvocable: true, userInvocable: true },
+      source: 'runtime',
+      provider: 'filesystem',
+      resourceBase: { kind: 'opaque', description: 'opaque' },
+    })
+    const entries = [
+      makeSkill('big', big),
+      ...Array.from({ length: 21 }, (_, index) => makeSkill(`bulk-${String(index).padStart(2, '0')}`)),
+    ]
+    const service = {
+      async snapshot() { return { complete: true, skills: entries } },
+      async get(name) { return entries.find((entry) => entry.name === name) },
+    }
+    const { registerTools } = await import('../src/tools.js')
+    const tools = new Map()
+    const ctx = {
+      tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+      get(name) { return name === 'skills' ? service : undefined },
+      workingDirectory: { async ensure() { return root } },
+    }
+    const dispose = registerTools(ctx, {})
+    try {
+      const agentFor = (model) => ({
+        id: 'direct-budget-agent',
+        session: { id: 'direct-budget-session', header: { config: { model } } },
+      })
+      const list = tools.get('skills__list')
+      const read = tools.get('skills__read')
+
+      // gpt-6.3-astra: tokens 10000 * 1.2 = 12000 tokens -> 48000 bytes.
+      const astraAgent = agentFor('gpt-6.3-astra')
+      const astraList = await list.execute({}, { agent: astraAgent, signal: undefined })
+      assert.match(astraList.next_cursor, /^[0-9a-f]{16}:20:48000$/)
+      const astraRead = await read.execute({ package: 'big' }, { agent: astraAgent, signal: undefined })
+      assert.ok(astraRead.contents.length > 40000 && astraRead.contents.length < 48000)
+      assert.equal(Number(astraRead.next_cursor.split(':')[1]), Buffer.byteLength(astraRead.contents))
+      let astraCombined = astraRead.contents
+      let astraCursor = astraRead.next_cursor
+      while (astraCursor !== null) {
+        const next = await read.execute({ package: 'big', cursor: astraCursor }, { agent: astraAgent, signal: undefined })
+        astraCombined += next.contents
+        astraCursor = next.next_cursor
+      }
+      assert.equal(astraCombined, big)
+
+      // Unknown models fall back to the official synthetic bytes:10000 policy -> 12000 bytes.
+      const unknownAgent = agentFor('unknown-model')
+      const unknownList = await list.execute({}, { agent: unknownAgent, signal: undefined })
+      assert.match(unknownList.next_cursor, /^[0-9a-f]{16}:20:12000$/)
+      const unknownRead = await read.execute({ package: 'big' }, { agent: unknownAgent, signal: undefined })
+      assert.ok(unknownRead.contents.length > 10000 && unknownRead.contents.length < 12000)
+
+      // Classic gpt-5.5 uses tokens:10000 as well.
+      const classicList = await list.execute({}, { agent: agentFor('gpt-5.5'), signal: undefined })
+      assert.match(classicList.next_cursor, /^[0-9a-f]{16}:20:48000$/)
+
+      // Program/Code Mode nested calls keep the full 512 KiB tool budget.
+      const nestedList = await list.execute({}, { agent: astraAgent, parent: {}, signal: undefined })
+      assert.match(nestedList.next_cursor, /^[0-9a-f]{16}:20:524288$/)
+      const nestedRead = await read.execute({ package: 'big' }, { agent: astraAgent, parent: {}, signal: undefined })
+      assert.equal(nestedRead.next_cursor, null)
+      assert.equal(nestedRead.contents, big)
+      const alsRead = await runAsCodeModeNestedCall(() =>
+        read.execute({ package: 'big' }, { agent: astraAgent, signal: undefined }))
+      assert.equal(alsRead.next_cursor, null)
+      assert.equal(alsRead.contents, big)
+
+      // Explicit responseByteBudget still caps the effective budget.
+      const cappedList = await list.execute({}, { agent: astraAgent, responseByteBudget: 1000, signal: undefined })
+      assert.match(cappedList.next_cursor, /:1000$/)
+      assert.ok(Buffer.byteLength(JSON.stringify(cappedList), 'utf8') <= 1000)
+      const cappedRead = await read.execute({ package: 'big' }, { agent: astraAgent, responseByteBudget: 1000, signal: undefined })
+      assert.ok(Buffer.byteLength(JSON.stringify(cappedRead), 'utf8') <= 1000)
+
+      // Callers without a model keep the 512 KiB embedding/test fallback budget.
+      const embeddingAgent = { id: 'embedding-agent', session: { id: 'embedding-session' } }
+      const embeddingList = await list.execute({}, { agent: embeddingAgent, signal: undefined })
+      assert.match(embeddingList.next_cursor, /:20:524288$/)
+      const embeddingRead = await read.execute({ package: 'big' }, { agent: embeddingAgent, signal: undefined })
+      assert.equal(embeddingRead.next_cursor, null)
+    } finally {
+      await dispose()
     }
   } finally {
     await rm(root, { recursive: true, force: true })

@@ -1250,6 +1250,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               cwd: config.__cwd || config.cwd,
               pathlessHostSkills: config.pathlessHostSkills === true,
               trustProject: config.hooksTrustProject === true,
+              requirementsLayers: config.requirementsLayers,
+              requirementsPath: config.requirementsPath,
             },
           )
           : ''

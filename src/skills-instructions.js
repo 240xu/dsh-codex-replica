@@ -39,6 +39,8 @@ export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkill
     cwd,
     pathlessHostSkills,
     trustProject: options.trustProject === true,
+    requirementsLayers: options.requirementsLayers,
+    requirementsPath: options.requirementsPath,
   })
   const skillRoots = rootLines.join('\n')
   const packageUsage = hasPackages

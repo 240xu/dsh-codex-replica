@@ -300,12 +300,9 @@ async function run() {
       fail(`unexpected first user prompt tail item: ${JSON.stringify(first.input[3].content[0].text)}`)
     }
     const toolNames = first.tools.map((tool) => tool.name ?? tool.type)
-    const expectedTools = ['exec_command', 'write_stdin', 'apply_patch', 'view_image', 'list_agent_models', 'tool_search', 'web_search']
-    if (JSON.stringify(toolNames.slice(0, expectedTools.length)) !== JSON.stringify(expectedTools)) {
+    const expectedTools = ['exec_command', 'write_stdin', 'apply_patch', 'view_image', 'list_agent_models', 'skills', 'tool_search', 'web_search']
+    if (JSON.stringify(toolNames) !== JSON.stringify(expectedTools)) {
       fail(`unexpected tool order: ${JSON.stringify(toolNames)}`)
-    }
-    if (!toolNames.slice(expectedTools.length).every((name) => name === 'skills')) {
-      fail(`unexpected dynamic tools in classic surface: ${JSON.stringify(toolNames.slice(expectedTools.length))}`)
     }
 
     const second = requests[1]

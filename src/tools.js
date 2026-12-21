@@ -46,6 +46,7 @@ import { lookupSubagentPath, rememberExplicitResume, rememberSubagentPath } from
 import { aliasChildFork, captureChildForkSnapshot, lookupResponseToolItem } from './fork-history.js'
 import { encodeV2Deliveries, isPlaintextToolCall } from './multiagent-v2-messages.js'
 import { profileFor } from './model-profiles.js'
+import { runAsCodeModeNestedCall } from './code-mode-call-context.js'
 import { registerSkillsTools } from './skills-tools.js'
 import { renderContextRemainingText, tokenBudgetFromConfig } from './token-budget.js'
 import {
@@ -1792,13 +1793,13 @@ export function registerTools(ctx, config = {}) {
           const normalized = normalizeNestedArgs(name, input)
           cell.callCounter += 1
           const callId = `${String(exec?.callId ?? 'exec')}:exec:${cell.callCounter}`
-          const value = await dispatchNestedTool({
+          const value = await runAsCodeModeNestedCall(() => dispatchNestedTool({
             name,
             args: normalized,
             exec,
             signal: cell.nestedController.signal,
             callId,
-          })
+          }))
           sendToChild({ type: 'tool-result', id, ok: true, value })
         } catch (error) {
           sendToChild({ type: 'tool-result', id, ok: false, error: String(error?.message ?? error) })
@@ -3212,6 +3213,8 @@ export function registerTools(ctx, config = {}) {
     hostSkillsRead: config.hostSkillsRead === true || config.features?.host_skills_read === true,
     pathlessHostSkills: config.pathlessHostSkills === true || config.features?.pathless_host_skills === true,
     trustProject: config.hooksTrustProject === true,
+    requirementsLayers: config.requirementsLayers,
+    requirementsPath: config.requirementsPath,
   }
   let skillsToolsRegistered = false
   const registerSkillsOnce = (target) => {

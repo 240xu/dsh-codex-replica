@@ -21,6 +21,7 @@ export const CLASSIC_MODEL_PROFILE = Object.freeze({
   defaultReasoningLevel: 'medium',
   defaultReasoningSummary: 'none',
   defaultVerbosity: 'low',
+  truncationPolicy: { mode: 'bytes', limit: 10000 },
 })
 
 // Official `model_info_from_slug` fallback for slugs that match no catalog

@@ -26,6 +26,8 @@ export const CODEX_TOOL_ORDER = Object.freeze([
   'apply_patch',
   'view_image',
   'list_agent_models',
+  'skills__list',
+  'skills__read',
   'tool_search',
   'web_search',
   'request_user_input',
@@ -281,6 +283,8 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
                   ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'), true, dshSkills, {
                     cwd,
                     trustProject: config.hooksTrustProject === true || activeConfig.hooksTrustProject === true,
+                    requirementsLayers: activeConfig.requirementsLayers ?? config.requirementsLayers,
+                    requirementsPath: activeConfig.requirementsPath ?? config.requirementsPath,
                   })
                   : ''
               if (skills.trim().length > 0) blocks.push(skills)

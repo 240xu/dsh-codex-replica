@@ -11,7 +11,7 @@
 
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import {
   isYamlScalar,
   parseYamlDocument,
@@ -364,18 +364,66 @@ function parseTomlString(raw) {
   return out
 }
 
+function splitTomlTopLevel(text, delimiter = ',') {
+  const parts = []
+  let current = ''
+  let quote = null
+  let escaped = false
+  let depth = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i]
+    if (quote === '"') {
+      current += char
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') quote = null
+      continue
+    }
+    if (quote === "'") {
+      current += char
+      if (char === "'") quote = null
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      current += char
+      continue
+    }
+    if (char === '{' || char === '[') depth += 1
+    else if (char === '}' || char === ']') depth = Math.max(0, depth - 1)
+    if (char === delimiter && depth === 0) {
+      parts.push(current)
+      current = ''
+      continue
+    }
+    current += char
+  }
+  if (current.length > 0 || parts.length > 0) parts.push(current)
+  return parts
+}
+
+function parseTomlKey(raw) {
+  const parts = parseTomlHeaderKey(raw)
+  if (parts.length <= 1) return parts[0] ?? ''
+  return parts.join('.')
+}
+
 function parseTomlValue(raw) {
   const text = raw.trim()
   if (text === 'true') return true
   if (text === 'false') return false
+  if (/^-?\d+$/.test(text)) return Number(text)
   if (text.startsWith('"') || text.startsWith("'")) return parseTomlString(text)
+  if (text.startsWith('[') && text.endsWith(']')) {
+    return splitTomlTopLevel(text.slice(1, -1)).map((part) => part.trim()).filter((part) => part.length > 0).map(parseTomlValue)
+  }
   if (text.startsWith('{') && text.endsWith('}')) {
     const table = {}
-    for (const part of text.slice(1, -1).split(',')) {
+    for (const part of splitTomlTopLevel(text.slice(1, -1))) {
       const pair = splitTomlAssignment(part.trim())
       if (pair === undefined) continue
       const value = parseTomlValue(pair[1])
-      if (value !== undefined) table[pair[0]] = value
+      if (value !== undefined) table[parseTomlKey(pair[0])] = value
     }
     return table
   }
@@ -418,16 +466,128 @@ function parseTomlHeaderKey(raw) {
   return parts
 }
 
+function emptySkillsConfigParsed() {
+  return {
+    bundledEnabled: undefined,
+    bundledSpecified: false,
+    configs: [],
+    plugins: {},
+    pluginDefault: { enabled: undefined, enabledSpecified: false },
+    projects: {},
+    marketplaces: {},
+    malformed: false,
+  }
+}
+
+function applyPluginEntry(parsed, key, value) {
+  const targetDefault = key === '_default'
+  let enabled
+  let enabledSpecified = false
+  if (isPlainMapping(value)) {
+    if (Object.hasOwn(value, 'enabled')) {
+      if (typeof value.enabled !== 'boolean') {
+        parsed.malformed = true
+        return
+      }
+      enabled = value.enabled
+      enabledSpecified = true
+    }
+  } else {
+    parsed.malformed = true
+    return
+  }
+  if (targetDefault) {
+    if (enabledSpecified) {
+      parsed.pluginDefault = { enabled, enabledSpecified: true }
+    }
+    return
+  }
+  if (parsed.plugins[key] === undefined) {
+    parsed.plugins[key] = { enabled: true, enabledSpecified: false }
+  }
+  if (enabledSpecified) {
+    parsed.plugins[key].enabled = enabled
+    parsed.plugins[key].enabledSpecified = true
+  }
+}
+
+function applyProjectTrustEntry(parsed, key, value) {
+  if (typeof key !== 'string' || key.length === 0) return
+  if (!isPlainMapping(value)) {
+    parsed.malformed = true
+    return
+  }
+  if (!Object.hasOwn(value, 'trust_level')) return
+  if (value.trust_level === 'trusted' || value.trust_level === 'untrusted') {
+    parsed.projects[key] = value.trust_level
+  } else {
+    parsed.malformed = true
+  }
+}
+
+function applyMarketplaceEntry(parsed, name, value) {
+  if (typeof name !== 'string' || name.length === 0) return
+  if (!isPlainMapping(value)) {
+    parsed.malformed = true
+    return
+  }
+  const entry = parsed.marketplaces[name] ?? {}
+  if (Object.hasOwn(value, 'source_type')) {
+    if (value.source_type === 'local' || value.source_type === 'git') entry.sourceType = value.source_type
+    else parsed.malformed = true
+  }
+  if (Object.hasOwn(value, 'source')) {
+    if (typeof value.source === 'string') entry.source = value.source
+    else parsed.malformed = true
+  }
+  if (Object.hasOwn(value, 'ref')) {
+    if (typeof value.ref === 'string') entry.refName = value.ref
+    else parsed.malformed = true
+  }
+  if (Object.hasOwn(value, 'ref_name')) {
+    if (typeof value.ref_name === 'string') entry.refName = value.ref_name
+    else parsed.malformed = true
+  }
+  parsed.marketplaces[name] = entry
+}
+
 function parseSkillsConfigToml(text) {
-  const parsed = { bundledEnabled: undefined, bundledSpecified: false, configs: [], plugins: {}, malformed: false }
+  const parsed = emptySkillsConfigParsed()
   let section = 'root'
   let currentConfig
-  let currentPlugin
+  let currentPluginKey
+  let currentProjectKey
+  let currentMarketplaceKey
+  const setPluginField = (key, field, rawValue) => {
+    if (field !== 'enabled') return
+    const value = parseTomlValue(rawValue)
+    if (typeof value !== 'boolean') {
+      parsed.malformed = true
+      return
+    }
+    if (key === '_default') parsed.pluginDefault = { enabled: value, enabledSpecified: true }
+    else {
+      if (parsed.plugins[key] === undefined) parsed.plugins[key] = { enabled: true, enabledSpecified: false }
+      parsed.plugins[key].enabled = value
+      parsed.plugins[key].enabledSpecified = true
+    }
+  }
+  const setMarketplaceField = (name, field, rawValue) => {
+    const value = parseTomlValue(rawValue)
+    if (value === undefined) {
+      parsed.malformed = true
+      return
+    }
+    applyMarketplaceEntry(parsed, name, { [field]: value })
+  }
   for (const rawLine of String(text ?? '').split('\n')) {
     const line = stripTomlComment(rawLine).trim()
     if (line.length === 0) continue
     if (line.startsWith('[[') && line.endsWith(']]')) {
       const parts = parseTomlHeaderKey(line.slice(2, -2))
+      currentPluginKey = undefined
+      currentProjectKey = undefined
+      currentMarketplaceKey = undefined
       if (parts.length === 2 && parts[0] === 'skills' && parts[1] === 'config') {
         currentConfig = {}
         parsed.configs.push(currentConfig)
@@ -436,21 +596,32 @@ function parseSkillsConfigToml(text) {
         currentConfig = undefined
         section = 'other'
       }
-      currentPlugin = undefined
       continue
     }
     if (line.startsWith('[') && line.endsWith(']')) {
       const parts = parseTomlHeaderKey(line.slice(1, -1))
       currentConfig = undefined
-      currentPlugin = undefined
+      currentPluginKey = undefined
+      currentProjectKey = undefined
+      currentMarketplaceKey = undefined
       if (parts.length === 1 && parts[0] === 'skills') section = 'skills'
       else if (parts.length === 2 && parts[0] === 'skills' && parts[1] === 'bundled') section = 'skills.bundled'
+      else if (parts.length === 1 && parts[0] === 'plugins') section = 'plugins.root'
       else if (parts.length === 2 && parts[0] === 'plugins' && parts[1].length > 0) {
-        section = 'plugins'
-        currentPlugin = parts[1]
-        if (parsed.plugins[currentPlugin] === undefined) {
-          parsed.plugins[currentPlugin] = { enabled: true, enabledSpecified: false }
+        section = 'plugins.entry'
+        currentPluginKey = parts[1]
+        if (currentPluginKey !== '_default' && parsed.plugins[currentPluginKey] === undefined) {
+          parsed.plugins[currentPluginKey] = { enabled: true, enabledSpecified: false }
         }
+      } else if (parts.length === 1 && parts[0] === 'projects') section = 'projects.root'
+      else if (parts.length >= 2 && parts[0] === 'projects') {
+        section = 'projects.entry'
+        currentProjectKey = parts.slice(1).join('.')
+      } else if (parts.length === 1 && parts[0] === 'marketplaces') section = 'marketplaces.root'
+      else if (parts.length === 2 && parts[0] === 'marketplaces' && parts[1].length > 0) {
+        section = 'marketplaces.entry'
+        currentMarketplaceKey = parts[1]
+        if (parsed.marketplaces[currentMarketplaceKey] === undefined) parsed.marketplaces[currentMarketplaceKey] = {}
       } else section = 'other'
       continue
     }
@@ -475,16 +646,87 @@ function parseSkillsConfigToml(text) {
       } else if (value !== undefined) {
         parsed.malformed = true
       }
-    } else if (section === 'plugins' && currentPlugin !== undefined && key === 'enabled') {
-      if (typeof value === 'boolean') {
-        parsed.plugins[currentPlugin].enabled = value
-        parsed.plugins[currentPlugin].enabledSpecified = true
-      } else {
-        parsed.malformed = true
+    } else if (section === 'plugins.entry' && currentPluginKey !== undefined) {
+      setPluginField(currentPluginKey, key, rawValue)
+    } else if (section === 'plugins.root') {
+      const entryKey = parseTomlKey(key)
+      if (value !== undefined) applyPluginEntry(parsed, entryKey, value)
+    } else if (section === 'projects.entry' && currentProjectKey !== undefined) {
+      if (key === 'trust_level') {
+        if (value === 'trusted' || value === 'untrusted') parsed.projects[currentProjectKey] = value
+        else parsed.malformed = true
+      }
+    } else if (section === 'projects.root') {
+      const entryKey = parseTomlKey(key)
+      if (value !== undefined) applyProjectTrustEntry(parsed, entryKey, value)
+    } else if (section === 'marketplaces.entry' && currentMarketplaceKey !== undefined) {
+      if (key === 'source_type' || key === 'source' || key === 'ref' || key === 'ref_name') {
+        setMarketplaceField(currentMarketplaceKey, key, rawValue)
+      }
+    } else if (section === 'marketplaces.root') {
+      const entryKey = parseTomlKey(key)
+      if (value !== undefined) applyMarketplaceEntry(parsed, entryKey, value)
+    } else if (section === 'root') {
+      if (key === 'projects' && isPlainMapping(value)) {
+        for (const [entryKey, entryValue] of Object.entries(value)) applyProjectTrustEntry(parsed, entryKey, entryValue)
+      } else if (key === 'plugins' && isPlainMapping(value)) {
+        for (const [entryKey, entryValue] of Object.entries(value)) applyPluginEntry(parsed, entryKey, entryValue)
+      } else if (key === 'marketplaces' && isPlainMapping(value)) {
+        for (const [entryKey, entryValue] of Object.entries(value)) applyMarketplaceEntry(parsed, entryKey, entryValue)
       }
     }
   }
   return parsed
+}
+
+function parseRequirementsMarketplaceToml(text) {
+  const out = { restrictSpecified: false, restrictToAllowedSources: undefined, allowedSources: {}, malformed: false }
+  let section = 'root'
+  let currentSourceKey
+  for (const rawLine of String(text ?? '').split('\n')) {
+    const line = stripTomlComment(rawLine).trim()
+    if (line.length === 0) continue
+    if (line.startsWith('[') && line.endsWith(']')) {
+      const parts = parseTomlHeaderKey(line.slice(1, -1))
+      currentSourceKey = undefined
+      if (parts.length === 1 && parts[0] === 'marketplaces') section = 'marketplaces'
+      else if (parts.length === 2 && parts[0] === 'marketplaces' && parts[1] === 'allowed_sources') section = 'allowed_sources'
+      else if (parts.length === 3 && parts[0] === 'marketplaces' && parts[1] === 'allowed_sources') {
+        section = 'allowed_source.entry'
+        currentSourceKey = parts[2]
+        if (out.allowedSources[currentSourceKey] === undefined) out.allowedSources[currentSourceKey] = {}
+      } else section = 'other'
+      continue
+    }
+    const pair = splitTomlAssignment(line)
+    if (pair === undefined) continue
+    const [key, rawValue] = pair
+    const value = parseTomlValue(rawValue)
+    if (section === 'marketplaces' && key === 'restrict_to_allowed_sources') {
+      if (typeof value === 'boolean') {
+        out.restrictSpecified = true
+        out.restrictToAllowedSources = value
+      } else out.malformed = true
+    } else if (section === 'allowed_source.entry' && currentSourceKey !== undefined) {
+      if (['source', 'url', 'ref', 'host_pattern', 'path'].includes(key)) {
+        if (typeof value === 'string') out.allowedSources[currentSourceKey][key] = value
+        else out.malformed = true
+      } else if (value === undefined) out.malformed = true
+    } else if (section === 'allowed_sources' && value !== undefined) {
+      const entryKey = parseTomlKey(key)
+      if (isPlainMapping(value)) {
+        const entry = out.allowedSources[entryKey] ?? {}
+        for (const [field, fieldValue] of Object.entries(value)) {
+          if (['source', 'url', 'ref', 'host_pattern', 'path'].includes(field) && typeof fieldValue === 'string') entry[field] = fieldValue
+          else if (['source', 'url', 'ref', 'host_pattern', 'path'].includes(field)) out.malformed = true
+        }
+        out.allowedSources[entryKey] = entry
+      } else {
+        out.malformed = true
+      }
+    }
+  }
+  return out
 }
 
 function parseConfigFile(path) {
@@ -496,6 +738,15 @@ function parseConfigFile(path) {
   }
   const parsed = parseSkillsConfigToml(text)
   return parsed.malformed ? undefined : parsed
+}
+
+function readTextFileIfPresent(path) {
+  try {
+    if (!statSync(path).isFile()) return undefined
+    return readFileSync(path, 'utf8')
+  } catch {
+    return undefined
+  }
 }
 
 function rulesFromConfigEntries(entries) {
@@ -522,44 +773,430 @@ function rulesFromConfigEntries(entries) {
   return rules
 }
 
+const REMOTE_PLUGIN_MARKETPLACES = new Set([
+  'openai-curated-remote',
+  'created-by-me-remote',
+  'workspace-directory',
+  'workspace-shared-with-me',
+  'workspace-shared-with-me-private',
+  'workspace-shared-with-me-unlisted',
+])
+
+const RESERVED_MARKETPLACE_NAMES = new Set([
+  'openai-curated',
+  'openai-api-curated',
+  'openai-bundled',
+  'openai-bundled-alpha',
+  'openai-primary-runtime',
+  ...REMOTE_PLUGIN_MARKETPLACES,
+])
+
+const OPENAI_PLUGINS_GIT_URL = 'https://github.com/openai/plugins.git'
+const MAX_GIT_METADATA_FILE_BYTES = 64 * 1024
+
+function normalizedTrustKey(value) {
+  const text = String(value)
+  return process.platform === 'win32' ? text.replace(/[A-Z]/g, (char) => char.toLowerCase()) : text
+}
+
+function normalizedProjectTrustKeys(path) {
+  const original = normalizedTrustKey(resolve(String(path)))
+  let canonical
+  try {
+    canonical = normalizedTrustKey(realpathSync(resolve(String(path))))
+  } catch {
+    canonical = original
+  }
+  return canonical === original ? [canonical] : [canonical, original]
+}
+
+function readRegularMetadataFile(path) {
+  try {
+    const info = lstatSync(path)
+    if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_GIT_METADATA_FILE_BYTES) return undefined
+    return readFileSync(path)
+  } catch {
+    return undefined
+  }
+}
+
+function readGitdirFile(path) {
+  const contents = readRegularMetadataFile(path)
+  if (contents === undefined) return undefined
+  let text
+  try {
+    text = contents.toString('utf8')
+  } catch {
+    return undefined
+  }
+  const match = /^\s*gitdir:\s*([\s\S]*)$/.exec(text.trim())
+  if (match === null) return undefined
+  const target = match[1].trim()
+  if (target.length === 0) return undefined
+  return resolve(dirname(path), target)
+}
+
+function resolveRepoRootForTrust(cwd) {
+  const cwdAbsolute = resolve(String(cwd))
+  let base = cwdAbsolute
+  try {
+    if (!statSync(base).isDirectory()) base = dirname(base)
+  } catch {
+    base = dirname(base)
+  }
+  let repoRoot
+  for (;;) {
+    let candidate
+    let current = base
+    for (;;) {
+      try {
+        lstatSync(join(current, '.git'))
+        candidate = current
+        break
+      } catch {
+        const parent = dirname(current)
+        if (parent === current) break
+        current = parent
+      }
+    }
+    if (candidate === undefined) return undefined
+    const dotGit = join(candidate, '.git')
+    let info
+    try {
+      info = lstatSync(dotGit)
+    } catch {
+      return undefined
+    }
+    let hasHead = false
+    if (info.isDirectory()) {
+      try {
+        statSync(join(dotGit, 'HEAD'))
+        hasHead = true
+      } catch {
+        hasHead = false
+      }
+    }
+    if (!info.isDirectory() || hasHead) {
+      repoRoot = candidate
+      break
+    }
+    const parent = dirname(candidate)
+    if (parent === candidate) return undefined
+    base = parent
+  }
+  const dotGit = join(repoRoot, '.git')
+  let dotGitInfo
+  try {
+    dotGitInfo = lstatSync(dotGit)
+  } catch {
+    return undefined
+  }
+  if (dotGitInfo.isDirectory()) return repoRoot
+  if (!dotGitInfo.isFile() || dotGitInfo.isSymbolicLink() || dotGitInfo.size > MAX_GIT_METADATA_FILE_BYTES) return undefined
+  const gitDirPath = readGitdirFile(dotGit)
+  if (gitDirPath === undefined) return undefined
+  let gitDirInfo
+  try {
+    gitDirInfo = lstatSync(gitDirPath)
+  } catch {
+    return undefined
+  }
+  if (!gitDirInfo.isDirectory() || gitDirInfo.isSymbolicLink()) return undefined
+  let canonicalGitDir
+  try {
+    canonicalGitDir = realpathSync(gitDirPath)
+  } catch {
+    return undefined
+  }
+  const worktreesDir = dirname(canonicalGitDir)
+  if (basename(worktreesDir) !== 'worktrees') return undefined
+  const commonDir = dirname(worktreesDir)
+  const worktreeGitdirContents = readRegularMetadataFile(join(canonicalGitDir, 'gitdir'))
+  if (worktreeGitdirContents === undefined) return undefined
+  const worktreeGitdir = worktreeGitdirContents.toString('utf8').trim()
+  if (worktreeGitdir.length === 0) return undefined
+  const worktreeDotGit = resolve(canonicalGitDir, worktreeGitdir)
+  if (basename(worktreeDotGit) !== '.git') return undefined
+  const commondirContents = readRegularMetadataFile(join(canonicalGitDir, 'commondir'))
+  if (commondirContents === undefined) return undefined
+  const commondir = commondirContents.toString('utf8').trim()
+  if (commondir.length === 0) return undefined
+  const linkedCommonDir = resolve(canonicalGitDir, commondir)
+  const registeredCheckout = dirname(worktreeDotGit)
+  let registeredCanonical
+  let checkoutCanonical
+  let linkedCommonCanonical
+  try {
+    registeredCanonical = realpathSync(registeredCheckout)
+    checkoutCanonical = realpathSync(repoRoot)
+    linkedCommonCanonical = realpathSync(linkedCommonDir)
+  } catch {
+    return undefined
+  }
+  if (registeredCanonical !== checkoutCanonical || linkedCommonCanonical !== commonDir) return undefined
+  const rawCommonDir = dirname(dirname(gitDirPath))
+  const mainRoot = dirname(rawCommonDir)
+  const mainDotGit = join(mainRoot, '.git')
+  let mainMeta
+  try {
+    mainMeta = lstatSync(mainDotGit)
+  } catch {
+    return undefined
+  }
+  let mainGitDir
+  if (mainMeta.isDirectory()) mainGitDir = mainDotGit
+  else {
+    mainGitDir = readGitdirFile(mainDotGit)
+    if (mainGitDir === undefined) return undefined
+  }
+  let mainCanonical
+  try {
+    mainCanonical = realpathSync(mainGitDir)
+  } catch {
+    return undefined
+  }
+  if (mainCanonical !== commonDir) return undefined
+  return mainRoot
+}
+
+function projectTrustDecision(dir, { projectRoot, repoRoot, projectsTrust }) {
+  const keys = [
+    ...normalizedProjectTrustKeys(dir),
+    ...normalizedProjectTrustKeys(projectRoot),
+    ...(repoRoot === undefined ? [] : normalizedProjectTrustKeys(repoRoot)),
+  ]
+  for (const key of keys) {
+    if (Object.hasOwn(projectsTrust, key)) return projectsTrust[key]
+    if (process.platform === 'win32') {
+      const lower = key.toLowerCase()
+      const matches = Object.keys(projectsTrust)
+        .filter((candidate) => candidate.toLowerCase() === lower)
+        .sort(compareBytes)
+      if (matches.length > 0) return projectsTrust[matches[0]]
+    }
+  }
+  return undefined
+}
+
+function readRequirementsMarketplacePolicy(options = {}) {
+  const rawLayers = []
+  if (Array.isArray(options.requirementsLayers)) {
+    for (const layer of options.requirementsLayers) {
+      if (typeof layer === 'string') rawLayers.push(layer)
+      else if (layer !== null && typeof layer === 'object') {
+        if (typeof layer.text === 'string') rawLayers.push(layer.text)
+        else {
+          const file = typeof layer.path === 'string' ? layer.path : layer.file
+          if (typeof file === 'string') {
+            const text = readTextFileIfPresent(file)
+            if (text !== undefined) rawLayers.push(text)
+          }
+        }
+      }
+    }
+  } else {
+    const requirementsPath = typeof options.requirementsPath === 'string' ? options.requirementsPath : '/etc/codex/requirements.toml'
+    const text = readTextFileIfPresent(requirementsPath)
+    if (text !== undefined) rawLayers.push(text)
+  }
+  let restricted = false
+  const allowed = {}
+  let malformed = false
+  for (const text of rawLayers) {
+    const parsed = parseRequirementsMarketplaceToml(text)
+    if (parsed.malformed) malformed = true
+    if (parsed.restrictSpecified) restricted = parsed.restrictToAllowedSources === true
+    for (const [key, fields] of Object.entries(parsed.allowedSources)) {
+      allowed[key] = { ...(allowed[key] ?? {}), ...fields }
+    }
+  }
+  if (!restricted) return { restricted: false, allowedSources: [], malformed }
+  const allowedSources = []
+  for (const fields of Object.values(allowed)) {
+    if (fields.source === 'local') {
+      if (typeof fields.path !== 'string' || fields.path.length === 0 || !isAbsolute(fields.path)) {
+        return { restricted: true, allowedSources: [], malformed: true }
+      }
+      allowedSources.push({ kind: 'local', path: fields.path })
+    } else if (fields.source === 'git') {
+      const url = typeof fields.url === 'string' ? fields.url.trim() : ''
+      if (url.length === 0) return { restricted: true, allowedSources: [], malformed: true }
+      let refName
+      if (fields.ref !== undefined) {
+        const ref = fields.ref.trim()
+        if (ref.length === 0) return { restricted: true, allowedSources: [], malformed: true }
+        refName = ref
+      }
+      allowedSources.push({ kind: 'git', url, refName })
+    } else if (fields.source === 'host_pattern') {
+      const pattern = typeof fields.host_pattern === 'string' ? fields.host_pattern.trim() : ''
+      if (pattern.length === 0) return { restricted: true, allowedSources: [], malformed: true }
+      try {
+        allowedSources.push({ kind: 'host_pattern', regex: new RegExp(pattern) })
+      } catch {
+        return { restricted: true, allowedSources: [], malformed: true }
+      }
+    } else {
+      return { restricted: true, allowedSources: [], malformed: true }
+    }
+  }
+  return { restricted: true, allowedSources, malformed }
+}
+
+function pathsMatchAfterNormalization(left, right) {
+  const normalize = (value) => {
+    try {
+      return realpathSync(value)
+    } catch {
+      return resolve(value)
+    }
+  }
+  const leftNormalized = normalize(left)
+  const rightNormalized = normalize(right)
+  if (process.platform === 'win32') return leftNormalized.toLowerCase() === rightNormalized.toLowerCase()
+  return leftNormalized === rightNormalized
+}
+
+function gitUrlHostname(url) {
+  try {
+    return new URL(url).hostname
+  } catch {
+    const match = /^[^@\s]+@([^:\s]+):/.exec(url)
+    return match === null ? undefined : match[1]
+  }
+}
+
+function gitSourceAllowed(url, refName, policy) {
+  if (!policy.restricted) return true
+  return policy.allowedSources.some((source) => {
+    if (source.kind === 'git') {
+      return source.url === url && (source.refName === undefined || source.refName === refName)
+    }
+    if (source.kind === 'host_pattern') {
+      const host = gitUrlHostname(url)
+      return host !== undefined && source.regex.test(host)
+    }
+    return false
+  })
+}
+
+function configuredMarketplaceAllowed(marketplace, policy) {
+  if (!policy.restricted) return true
+  if (marketplace?.sourceType === undefined || typeof marketplace?.source !== 'string') return false
+  if (marketplace.sourceType === 'local') {
+    const path = marketplace.source
+    if (path.length === 0) return false
+    return policy.allowedSources.some((source) => source.kind === 'local'
+      && pathsMatchAfterNormalization(source.path, path))
+  }
+  if (marketplace.sourceType === 'git') {
+    return gitSourceAllowed(marketplace.source, marketplace.refName, policy)
+  }
+  return false
+}
+
+function codexAuthUsesBackend(codexHomePath) {
+  const text = readTextFileIfPresent(join(codexHomePath, 'auth.json'))
+  if (text === undefined) return false
+  try {
+    const parsed = JSON.parse(text)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+    if (parsed.auth_mode === 'chatgpt' || parsed.authMode === 'chatgpt') return true
+    const tokens = parsed.tokens
+    if (tokens === null || typeof tokens !== 'object' || Array.isArray(tokens)) return false
+    return ['access_token', 'id_token', 'refresh_token'].some((field) =>
+      typeof tokens[field] === 'string' && tokens[field].length > 0)
+  } catch {
+    return false
+  }
+}
+
+function pluginMarketplaceAllowed(key, marketplaces, policy, authUsesBackend) {
+  if (key === '_default') return true
+  const parsedKey = parsePluginKey(key)
+  if (parsedKey === undefined) return !policy.restricted
+  const marketplaceName = parsedKey.marketplace
+  let allowed
+  if (marketplaces.has(marketplaceName)) {
+    if (RESERVED_MARKETPLACE_NAMES.has(marketplaceName)) allowed = false
+    else allowed = configuredMarketplaceAllowed(marketplaces.get(marketplaceName), policy)
+  } else if (marketplaceName === 'openai-curated' || marketplaceName === 'openai-api-curated') {
+    allowed = gitSourceAllowed(OPENAI_PLUGINS_GIT_URL, undefined, policy)
+  } else {
+    allowed = !policy.restricted
+  }
+  if (!allowed) return false
+  if (authUsesBackend) return marketplaceName !== 'openai-api-curated'
+  return marketplaceName !== 'openai-curated' && marketplaceName !== 'openai-curated-remote'
+}
+
 // Read effective skills-related configuration. `skills.config` rules come only
 // from the user layer (matching official skill_config_rules_from_stack), while
-// `skills.bundled.enabled` and enabled plugins follow effective config merging:
-// user config plus trusted project `.codex/config.toml` layers from project
-// root down to cwd (nearest/deepest layer has highest precedence).
+// skills.bundled.enabled and plugin enablement/marketplace policy follow
+// effective config merging: user config plus trusted project
+// .codex/config.toml layers from project root down to cwd and persisted
+// `[projects."<path>"] trust_level` records in CODEX_HOME/config.toml.
 export function readSkillsConfig(codexHome, options = {}) {
   const codexHomePath = resolve(String(codexHome))
   const userParsed = parseConfigFile(join(codexHomePath, 'config.toml'))
   let bundledEnabled = userParsed?.bundledSpecified ? userParsed.bundledEnabled : true
   const rules = userParsed === undefined ? [] : rulesFromConfigEntries(userParsed.configs ?? [])
   const plugins = new Map()
-  if (userParsed !== undefined) {
-    for (const [key, entry] of Object.entries(userParsed.plugins ?? {})) {
-      plugins.set(key, { enabled: entry.enabledSpecified ? entry.enabled : true })
-    }
-  }
-  if (options.trustProject === true && typeof options.cwd === 'string' && options.cwd.length > 0) {
-    const configProjectRoot = findProjectRootWith(options.cwd, configGitMarker)
-    if (configProjectRoot !== undefined) {
-      const projectDirs = ancestorsInclusive(options.cwd, configProjectRoot).reverse()
-      for (const dir of projectDirs) {
-        const parsed = parseConfigFile(join(dir, '.codex', 'config.toml'))
-        if (parsed === undefined) continue
-        if (parsed.bundledSpecified) bundledEnabled = parsed.bundledEnabled
-        for (const [key, entry] of Object.entries(parsed.plugins ?? {})) {
-          const existing = plugins.get(key)
-          if (existing === undefined) {
-            plugins.set(key, { enabled: entry.enabledSpecified ? entry.enabled : true })
-          } else if (entry.enabledSpecified) {
-            existing.enabled = entry.enabled
-          }
-        }
+  const marketplaces = new Map()
+  let pluginDefault = { enabled: undefined, enabledSpecified: false }
+  const mergePlugins = (parsed) => {
+    if (parsed === undefined) return
+    if (parsed.pluginDefault?.enabledSpecified) pluginDefault = { ...parsed.pluginDefault }
+    for (const [key, entry] of Object.entries(parsed.plugins ?? {})) {
+      const existing = plugins.get(key)
+      if (existing === undefined) {
+        plugins.set(key, { enabled: entry.enabledSpecified ? entry.enabled : undefined, enabledSpecified: entry.enabledSpecified })
+      } else if (entry.enabledSpecified) {
+        existing.enabled = entry.enabled
+        existing.enabledSpecified = true
       }
     }
   }
-  const enabledPlugins = [...plugins.entries()]
-    .filter(([, entry]) => entry.enabled === true)
-    .map(([key]) => key)
+  const mergeMarketplaces = (parsed) => {
+    if (parsed === undefined) return
+    for (const [name, entry] of Object.entries(parsed.marketplaces ?? {})) {
+      marketplaces.set(name, { ...(marketplaces.get(name) ?? {}), ...entry })
+    }
+  }
+  mergePlugins(userParsed)
+  mergeMarketplaces(userParsed)
+  if (typeof options.cwd === 'string' && options.cwd.length > 0) {
+    const configProjectRoot = findProjectRootWith(options.cwd, configGitMarker)
+    if (configProjectRoot !== undefined) {
+      const projectRoot = configProjectRoot
+      const repoRoot = resolveRepoRootForTrust(options.cwd)
+      const projectsTrust = userParsed?.projects ?? {}
+      const projectDirs = ancestorsInclusive(options.cwd, configProjectRoot).reverse()
+      for (const dir of projectDirs) {
+        const decision = projectTrustDecision(dir, { projectRoot, repoRoot, projectsTrust })
+        const layerTrusted = decision === 'trusted' || (decision !== 'untrusted' && options.trustProject === true)
+        if (!layerTrusted) continue
+        const parsed = parseConfigFile(join(dir, '.codex', 'config.toml'))
+        if (parsed === undefined) continue
+        if (parsed.bundledSpecified) bundledEnabled = parsed.bundledEnabled
+        mergePlugins(parsed)
+        mergeMarketplaces(parsed)
+      }
+    }
+  }
+  const requirementsPolicy = readRequirementsMarketplacePolicy(options)
+  const authUsesBackend = codexAuthUsesBackend(codexHomePath)
+  const pluginDefaultEnabled = pluginDefault.enabledSpecified ? pluginDefault.enabled : undefined
+  const enabledPlugins = []
+  for (const [key, entry] of plugins.entries()) {
+    if (key !== '_default' && parsePluginKey(key) === undefined) continue
+    const enabled = entry.enabledSpecified
+      ? entry.enabled === true
+      : (pluginDefaultEnabled === undefined ? true : pluginDefaultEnabled === true)
+    if (!enabled) continue
+    if (!pluginMarketplaceAllowed(key, marketplaces, requirementsPolicy, authUsesBackend)) continue
+    enabledPlugins.push(key)
+  }
   return { bundledEnabled, rules, plugins: enabledPlugins }
 }
 
@@ -695,12 +1332,12 @@ function compareBytes(left, right) {
   return Buffer.compare(Buffer.from(String(left), 'utf8'), Buffer.from(String(right), 'utf8'))
 }
 
-function scanRootSkills(rootPath, scope) {
+function scanRootSkills(rootPath, scope, options = {}) {
   const canonicalRoot = canonicalPath(rootPath)
   if (!isDirectory(canonicalRoot)) return { root: canonicalRoot, skillFiles: [] }
   const systemLayout = scope === 'System'
-  const maxDepth = systemLayout ? 1 : MAX_SCAN_DEPTH
-  const directChildren = systemLayout
+  const directChildren = systemLayout || options.directChildren === true || options.layout === 'agent-plugin'
+  const maxDepth = directChildren ? 1 : MAX_SCAN_DEPTH
   const followDirectorySymlinks = !systemLayout
   const skillFiles = []
   const visitedDirectories = new Set([canonicalRoot])
@@ -825,10 +1462,23 @@ function applySkillConfigRules(skills, rules) {
   }
 }
 
-function validPluginSegment(value) {
-  return typeof value === 'string' && value.length > 0
-    && value !== '.' && value !== '..'
-    && !/[\\/\u0000]/u.test(value) && !/\p{Cc}/u.test(value)
+function validPluginSegment(value, kind) {
+  if (typeof value !== 'string' || value.length === 0) return false
+  const allowDots = kind === 'plugin name'
+  if (allowDots && (value === '.' || value === '..')) return false
+  if (allowDots && (value.startsWith('.') || value.endsWith('.') || value.includes('..'))) return false
+  for (const char of value) {
+    const code = char.charCodeAt(0)
+    const ascii = code < 128
+    const allowed = ascii && (
+      (code >= 48 && code <= 57)
+      || (code >= 65 && code <= 90)
+      || (code >= 97 && code <= 122)
+      || char === '-' || char === '_' || (allowDots && char === '.')
+    )
+    if (!allowed) return false
+  }
+  return true
 }
 
 function parsePluginKey(key) {
@@ -837,7 +1487,7 @@ function parsePluginKey(key) {
   if (at <= 0 || at === key.length - 1) return undefined
   const plugin = key.slice(0, at)
   const marketplace = key.slice(at + 1)
-  if (!validPluginSegment(plugin) || !validPluginSegment(marketplace)) return undefined
+  if (!validPluginSegment(plugin, 'plugin name') || !validPluginSegment(marketplace, 'marketplace name')) return undefined
   return { key, plugin, marketplace }
 }
 
@@ -900,7 +1550,7 @@ function activePluginVersion(pluginBaseDir) {
       && /^[0-9A-Za-z._+-]+$/.test(name))
     .sort(comparePluginVersions)
   if (versions.length === 0) return undefined
-  if (versions.includes('1.0.0')) return '1.0.0'
+  if (versions.includes('local')) return 'local'
   return versions[versions.length - 1]
 }
 
@@ -908,26 +1558,122 @@ function readRemotePluginId(pluginBaseDir) {
   const metadataPath = join(pluginBaseDir, '.codex-remote-plugin-install.json')
   try {
     const info = lstatSync(metadataPath)
-    if (!info.isFile() || info.isSymbolicLink()) return undefined
+    if (!info.isFile() || info.isSymbolicLink() || info.size > 16 * 1024) return undefined
     const parsed = JSON.parse(readFileSync(metadataPath, 'utf8'))
-    if (parsed === null || typeof parsed !== 'object' || parsed.schema_version !== 1) return undefined
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    if (!Number.isInteger(parsed.schema_version) || parsed.schema_version !== 1) return undefined
     const remote = typeof parsed.remote_plugin_id === 'string' ? parsed.remote_plugin_id.trim() : ''
-    return remote.length > 0 ? remote : undefined
+    if (remote.length === 0 || Buffer.byteLength(remote, 'utf8') > 1024) return undefined
+    return remote
   } catch {
     return undefined
   }
 }
 
-function loadPluginManifest(pluginRoot, fallbackName) {
-  const manifestPath = join(pluginRoot, '.codex-plugin', 'plugin.json')
-  let contents
+function lstatMaybe(path) {
   try {
-    const info = lstatSync(manifestPath)
-    if (!info.isFile() || info.isSymbolicLink()) return undefined
-    contents = readFileSync(manifestPath, 'utf8')
+    return { exists: true, info: lstatSync(path) }
+  } catch (error) {
+    return { exists: false, error }
+  }
+}
+
+const AGENT_PLUGIN_SCHEMA_URI = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
+const AGENT_PLUGIN_SCHEMA_PREFIX = 'https://agent-plugins.org/schemas/'
+const DISCOVERABLE_PLUGIN_MANIFEST_PATHS = Object.freeze([
+  '.codex-plugin/plugin.json',
+  '.claude-plugin/plugin.json',
+  '.cursor-plugin/plugin.json',
+])
+
+function agentPluginSchemaStatus(contents) {
+  let parsed
+  try {
+    parsed = JSON.parse(contents)
   } catch {
+    return 'unrelated'
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return 'unrelated'
+  const schema = parsed.$schema
+  if (typeof schema !== 'string') return 'unrelated'
+  if (schema === AGENT_PLUGIN_SCHEMA_URI) return 'supported'
+  if (schema.startsWith(AGENT_PLUGIN_SCHEMA_PREFIX)) return 'unsupported'
+  return 'unrelated'
+}
+
+function findPluginManifest(pluginRoot) {
+  const agentPath = join(pluginRoot, 'plugin.json')
+  const agentMeta = lstatMaybe(agentPath)
+  if (agentMeta.exists) {
+    if (agentMeta.info.isSymbolicLink() || !agentMeta.info.isFile()) return undefined
+    let contents
+    try {
+      contents = readFileSync(agentPath, 'utf8')
+    } catch {
+      contents = undefined
+    }
+    if (contents !== undefined) {
+      const status = agentPluginSchemaStatus(contents)
+      if (status === 'supported') return { path: agentPath, format: 'agent', contents }
+      if (status === 'unsupported') return undefined
+    }
+  } else if (agentMeta.error?.code !== 'ENOENT') {
     return undefined
   }
+  for (const relativePath of DISCOVERABLE_PLUGIN_MANIFEST_PATHS) {
+    const manifestPath = join(pluginRoot, relativePath)
+    const parentMeta = lstatMaybe(dirname(manifestPath))
+    if (parentMeta.exists) {
+      if (!parentMeta.info.isDirectory()) return undefined
+    } else if (parentMeta.error?.code !== 'ENOENT') {
+      return undefined
+    } else continue
+    const fileMeta = lstatMaybe(manifestPath)
+    if (fileMeta.exists) {
+      if (fileMeta.info.isFile()) return { path: manifestPath, format: 'legacy' }
+      return undefined
+    }
+    if (fileMeta.error?.code !== 'ENOENT') return undefined
+  }
+  return undefined
+}
+
+function manifestSkillsPath(pluginRoot, rawPath) {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) return undefined
+  if (!rawPath.startsWith('./')) return undefined
+  const relativePath = rawPath.slice(2)
+  if (relativePath.length === 0) return undefined
+  if (relativePath.split(/[\\/]+/u).some((segment) => segment === '..')) return undefined
+  if (relativePath.startsWith('/') || /^[A-Za-z]:/.test(relativePath)) return undefined
+  const resolved = resolve(pluginRoot, relativePath)
+  const rootResolved = resolve(pluginRoot)
+  if (resolved !== rootResolved && !resolved.startsWith(`${rootResolved}${sep}`)) return undefined
+  return resolved
+}
+
+function resolveManifestSkillsPaths(pluginRoot, rawSkills) {
+  let rawPaths = []
+  if (typeof rawSkills === 'string') rawPaths = [rawSkills]
+  else if (Array.isArray(rawSkills)) rawPaths = rawSkills.filter((entry) => typeof entry === 'string')
+  return rawPaths.map((entry) => manifestSkillsPath(pluginRoot, entry)).filter((entry) => entry !== undefined)
+}
+
+function normalizedManifestRoots(paths) {
+  const sorted = [...new Set(paths)].sort(compareBytes)
+  return sorted
+}
+
+function validAgentPluginName(name) {
+  if (typeof name !== 'string' || name.length === 0 || Buffer.byteLength(name, 'utf8') > 64) return false
+  if (name.includes('--') || name.includes('..')) return false
+  if (!/^[a-z0-9]/.test(name) || !/[a-z0-9]$/.test(name)) return false
+  for (const char of name) {
+    if (!/[a-z0-9.-]/.test(char)) return false
+  }
+  return true
+}
+
+function parseAgentPluginManifest(pluginRoot, contents) {
   let parsed
   try {
     parsed = JSON.parse(contents)
@@ -935,21 +1681,69 @@ function loadPluginManifest(pluginRoot, fallbackName) {
     return undefined
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  for (const field of ['version', 'description', 'author', 'homepage', 'repository', 'license']) {
+    if (Object.hasOwn(parsed, field) && parsed[field] === null) return undefined
+  }
+  if (Object.hasOwn(parsed, 'author') && parsed.author !== undefined) {
+    if (parsed.author === null || typeof parsed.author !== 'object' || Array.isArray(parsed.author)) return undefined
+    for (const field of ['name', 'email', 'url']) {
+      if (Object.hasOwn(parsed.author, field) && parsed.author[field] === null) return undefined
+    }
+  }
+  if (parsed.$schema !== AGENT_PLUGIN_SCHEMA_URI) return undefined
+  if (!validAgentPluginName(parsed.name)) return undefined
+  const extension = parsed.extensions !== null && typeof parsed.extensions === 'object' && !Array.isArray(parsed.extensions)
+    ? parsed.extensions['com.openai']
+    : undefined
+  if (extension !== undefined && extension !== null) {
+    if (typeof extension !== 'object' || Array.isArray(extension)) return undefined
+    if (Object.hasOwn(extension, 'interface') && extension.interface !== null
+      && (typeof extension.interface !== 'object' || Array.isArray(extension.interface))) return undefined
+  }
+  return {
+    name: parsed.name,
+    paths: [resolve(pluginRoot, 'skills')],
+    format: 'agent',
+  }
+}
+
+function parseLegacyPluginManifest(pluginRoot, contents) {
+  let parsed
+  try {
+    parsed = JSON.parse(contents)
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  const fallbackName = basename(pluginRoot)
   const name = typeof parsed.name === 'string' && parsed.name.trim().length > 0
     ? parsed.name.trim()
     : fallbackName
-  let rawSkills = parsed.skills
-  if (rawSkills === undefined && parsed.paths !== null && typeof parsed.paths === 'object' && !Array.isArray(parsed.paths)) {
-    rawSkills = parsed.paths.skills
+  let paths = resolveManifestSkillsPaths(pluginRoot, parsed.skills)
+  if (paths.length === 0) {
+    const defaultRoot = join(pluginRoot, 'skills')
+    if (isDirectory(defaultRoot)) paths = [resolve(defaultRoot)]
   }
-  let paths = []
-  if (typeof rawSkills === 'string') paths = [rawSkills]
-  else if (Array.isArray(rawSkills)) paths = rawSkills.filter((entry) => typeof entry === 'string')
-  else if (rawSkills !== null && typeof rawSkills === 'object' && Array.isArray(rawSkills.paths)) {
-    paths = rawSkills.paths.filter((entry) => typeof entry === 'string')
+  const migratedRoot = join(pluginRoot, '.codex-plugin', 'migrated-command-skills')
+  if (isDirectory(migratedRoot)) paths.push(resolve(migratedRoot))
+  return {
+    name,
+    paths: normalizedManifestRoots(paths),
+    format: 'legacy',
   }
-  if (paths.length === 0 && isDirectory(join(pluginRoot, 'skills'))) paths = ['./skills']
-  return { name, paths }
+}
+
+function loadPluginManifest(pluginRoot) {
+  const found = findPluginManifest(pluginRoot)
+  if (found === undefined) return undefined
+  if (found.format === 'agent') return parseAgentPluginManifest(pluginRoot, found.contents)
+  let contents
+  try {
+    contents = readFileSync(found.path, 'utf8')
+  } catch {
+    return undefined
+  }
+  return parseLegacyPluginManifest(pluginRoot, contents)
 }
 
 function discoverPluginSkills({ codexHome, config, boundary }) {
@@ -967,18 +1761,19 @@ function discoverPluginSkills({ codexHome, config, boundary }) {
     const versionPath = join(realBase, version)
     const realVersion = safeRealpath(versionPath)
     if (realVersion === undefined || !canonicalPathWithin(realBase, realVersion)) continue
-    const manifest = loadPluginManifest(realVersion, parsedKey.plugin)
+    const manifest = loadPluginManifest(realVersion)
     if (manifest === undefined || manifest.name.length === 0) continue
-    const remotePluginId = readRemotePluginId(realBase)
+    const remotePluginId = REMOTE_PLUGIN_MARKETPLACES.has(parsedKey.marketplace)
+      ? readRemotePluginId(realBase)
+      : undefined
+    const layout = manifest.format === 'agent' ? 'agent-plugin' : 'host'
     let rootIndex = 0
     for (const skillsPath of manifest.paths) {
-      if (skillsPath.length === 0 || skillsPath.startsWith('/') || /^[A-Za-z]:/.test(skillsPath)) continue
-      if (skillsPath.split(/[\\/]+/u).some((segment) => segment === '..')) continue
-      const candidateRoot = resolve(realVersion, skillsPath)
+      const candidateRoot = resolve(skillsPath)
       const realRoot = safeRealpath(candidateRoot)
       if (realRoot === undefined || !canonicalPathWithin(realVersion, realRoot)) continue
       if (!isDirectory(realRoot)) continue
-      const scanned = scanRootSkills(realRoot, 'User')
+      const scanned = scanRootSkills(realRoot, 'User', { layout })
       if (!canonicalPathWithin(realVersion, scanned.root)) continue
       for (const discoveryPath of scanned.skillFiles) {
         const base = readHostSkill(discoveryPath, scanned.root, 'User', 1000 + pluginIndex * 10 + rootIndex)
@@ -1041,9 +1836,16 @@ export function discoverHostSkills({
   adminRoot = '/etc/codex/skills',
   bundledEnabled,
   trustProject = false,
+  requirementsLayers,
+  requirementsPath,
 } = {}) {
   const codexHomePath = resolve(String(codexHome))
-  const config = readSkillsConfig(codexHomePath, { cwd, trustProject: trustProject === true })
+  const config = readSkillsConfig(codexHomePath, {
+    cwd,
+    trustProject: trustProject === true,
+    requirementsLayers,
+    requirementsPath,
+  })
   if (typeof bundledEnabled === 'boolean') config.bundledEnabled = bundledEnabled
   const { roots, projectRoot, configProjectRoot } = discoverSkillRoots(codexHomePath, cwd, home, adminRoot)
   const realCodexHome = safeRealpath(codexHomePath)
@@ -1150,7 +1952,12 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
   const pathlessHostSkills = options.pathlessHostSkills === true
   const home = typeof options.home === 'string' && options.home.length > 0 ? options.home : homedir()
-  const config = readSkillsConfig(codexHome, { cwd, trustProject: options.trustProject === true })
+  const config = readSkillsConfig(codexHome, {
+    cwd,
+    trustProject: options.trustProject === true,
+    requirementsLayers: options.requirementsLayers,
+    requirementsPath: options.requirementsPath,
+  })
   const { roots, projectRoot } = discoverSkillRoots(codexHome, cwd, home)
   const hostSkills = []
   const seenCanonicalPaths = new Set()

@@ -8,6 +8,9 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { renderCodeModeSignature } from './all-tools.js'
 import { discoverHostSkills } from './skills-discovery.js'
+import { parentModelFromAgent } from './agent-models.js'
+import { isCodeModeNestedCall } from './code-mode-call-context.js'
+import { profileFor } from './model-profiles.js'
 import {
   hostListCursorFingerprint,
   hostReadCursorFingerprint,
@@ -224,12 +227,49 @@ function serializedLength(value) {
   return Buffer.byteLength(JSON.stringify(value), 'utf8')
 }
 
-function skillResponseByteBudget(exec) {
-  const requested = Number(exec?.responseByteBudget)
-  if (Number.isFinite(requested) && requested > 0) {
-    return Math.min(Math.floor(requested), MAX_SKILL_RESPONSE_BYTES)
+function agentModel(agent) {
+  let model = parentModelFromAgent(agent)
+  if (typeof model === 'string' && model.length > 0) return model
+  try {
+    model = agent?.session?.requestHeader?.()?.config?.model
+  } catch {
+    model = undefined
   }
-  return MAX_SKILL_RESPONSE_BYTES
+  if (typeof model === 'string' && model.length > 0) return model
+  try {
+    model = agent?.model?.current?.()?.model
+  } catch {
+    model = undefined
+  }
+  return typeof model === 'string' && model.length > 0 ? model : undefined
+}
+
+// Official `with_serialization_allowance` multiplies the model's truncation
+// policy by 1.2 before converting tokens to bytes (4 bytes per token).
+function serializationAllowanceByteBudget(profile) {
+  const policy = profile?.truncationPolicy
+  const limit = policy !== null && typeof policy === 'object'
+    && typeof policy.limit === 'number' && Number.isFinite(policy.limit) && policy.limit > 0
+    ? Math.floor(policy.limit)
+    : 10000
+  const allowed = Math.ceil(limit * 1.2)
+  return policy?.mode === 'tokens' ? allowed * 4 : allowed
+}
+
+function skillResponseByteBudget(exec) {
+  const rawRequested = exec?.responseByteBudget
+  const requested = Number(rawRequested)
+  const hasRequested = rawRequested !== undefined && Number.isFinite(requested) && requested > 0
+  let budget = MAX_SKILL_RESPONSE_BYTES
+  const nested = exec?.parent !== undefined || isCodeModeNestedCall()
+  if (!nested) {
+    const model = agentModel(exec?.agent)
+    if (model !== undefined) {
+      budget = Math.min(MAX_SKILL_RESPONSE_BYTES, serializationAllowanceByteBudget(profileFor(model)))
+    }
+  }
+  if (hasRequested) budget = Math.min(budget, Math.floor(requested))
+  return budget
 }
 
 function boundedListWarnings(warnings) {
@@ -551,6 +591,8 @@ export function registerSkillsTools(ctx, options = {}) {
       cwd: lookup?.cwd,
       home: hostHome(),
       trustProject: options.trustProject === true,
+      requirementsLayers: options.requirementsLayers,
+      requirementsPath: options.requirementsPath,
     })
     : []
   const lookupFor = async (agent, signal) => {
@@ -605,7 +647,8 @@ export function registerSkillsTools(ctx, options = {}) {
               main_resource: 'SKILL.md',
             },
           }))
-          .sort((left, right) => compareBytes(left.skill.name, right.skill.name))
+          .sort((left, right) => compareBytes(left.skill.name, right.skill.name)
+            || compareBytes(String(left.skill.path ?? left.skill.filePath ?? ''), String(right.skill.path ?? right.skill.filePath ?? '')))
       }
       const hostVisibleAll = hostReadMode
         ? sortHostSkillsForList(hostSkills(lookup).filter((skill) => skill.enabled && !skill.hidden))
@@ -652,7 +695,7 @@ export function registerSkillsTools(ctx, options = {}) {
         main_resource: 'SKILL.md',
       }))
       const serviceEntries = servicePluginFiltered.map((entry) => entry.listed)
-      const listed = hostReadMode ? [...hostEntries, ...serviceEntries] : serviceEntries
+      const listed = hostReadMode ? [...serviceEntries, ...hostEntries] : serviceEntries
       return paginateHostList({ listed, args, warnings, responseByteBudget })
     },
   })

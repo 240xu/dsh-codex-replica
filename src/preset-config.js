@@ -92,6 +92,7 @@ export function setPresetTransportConfig(config = {}) {
   if (typeof config.codexProfile === 'string' && config.codexProfile.length > 0) next.codexProfile = config.codexProfile
   if (typeof config.sessionFlagsToml === 'string') next.sessionFlagsToml = config.sessionFlagsToml
   if (Array.isArray(config.requirementsLayers)) next.requirementsLayers = config.requirementsLayers
+  if (typeof config.requirementsPath === 'string') next.requirementsPath = config.requirementsPath
   presetTransportConfig = next
   return next
 }
@@ -110,7 +111,7 @@ export function presetConfigOverrides(config = {}) {
   for (const key of [
     'mcpTools', 'extraTools', 'includeDshSkills', 'hostSkillsRead', 'pathlessHostSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel', 'indirectDescriptionPrefixes', 'functionsNamespaceFunctionPrefixes', 'namespaceDescriptions',
     'hooksEnabled', 'hookModel', 'hooksTrustProject', 'hooksBypassTrust', 'hookStates', 'hookOutputDir',
-    'codexProfile', 'sessionFlagsToml', 'requirementsLayers',
+    'codexProfile', 'sessionFlagsToml', 'requirementsLayers', 'requirementsPath',
   ]) {
     if (preset[key] !== undefined) overrides[key] = preset[key]
   }

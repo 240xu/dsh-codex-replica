@@ -360,6 +360,8 @@ function skillsInstructionsFor(options) {
       cwd: options.cwd,
       pathlessHostSkills,
       trustProject: options.trustProject === true,
+      requirementsLayers: options.requirementsLayers,
+      requirementsPath: options.requirementsPath,
     })
   } catch {
     return ''
