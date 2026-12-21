@@ -2939,6 +2939,9 @@ test('Code Mode content helper matches official encrypted, iterator, and short-a
   const badMime = await run('content({ type: "image", data: "AAAA", mimeType: 123 })', 'c-content-mime')
   assert.match(badMime, /Script failed/)
   assert.match(badMime, /Script error:\ncontent expects one MCP ContentBlock/)
+  const fnBlock = await run('content(() => {})', 'c-content-fn')
+  assert.match(fnBlock, /Script failed/)
+  assert.match(fnBlock, /Script error:\nfailed to serialize JavaScript value: expected value at line 1 column 1/)
   await dispose()
 })
 

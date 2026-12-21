@@ -404,9 +404,6 @@ const BOOTSTRAP_SOURCE = String.raw`
   }
 
   function emitContentBlock(block) {
-    if (block === null || typeof block !== 'object' || Array.isArray(block)) {
-      throw 'content expects one MCP ContentBlock';
-    }
     const parsed = serializeJsonValue(block);
     if (!parsed.present) throw 'content expects one MCP ContentBlock';
     const data = parsed.value;
