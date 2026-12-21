@@ -264,7 +264,7 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn, allowFailure 
   })
 }
 
-function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, hooksEnvMode, tokenBudget, hookConfig, updatePlanEnabled = false) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, hooksEnvMode, tokenBudget, hookConfig, updatePlanEnabled = false, trustProject = false) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -282,6 +282,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
   if (hostSkillsRead === true) trustConfig.push('          hostSkillsRead: true')
   if (pathlessHostSkills === true) trustConfig.push('          pathlessHostSkills: true')
   if (codeModeAllToolsSchema === true) trustConfig.push('          codeModeAllToolsSchema: true')
+  if (trustProject === true) trustConfig.push('          hooksTrustProject: true')
   if (hookStates !== undefined) trustConfig.push(`          hookStates: ${JSON.stringify(hookStates)}`)
   if (reviewModel !== undefined) trustConfig.push(`          reviewModel: ${JSON.stringify(reviewModel)}`)
   if (hooksEnvMode !== undefined) trustConfig.push(`          hooksEnvMode: ${JSON.stringify(hooksEnvMode)}`)
@@ -332,7 +333,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, tokenBudget, hookConfig, updatePlanEnabled = false }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, tokenBudget, hookConfig, updatePlanEnabled = false, trustProject = false }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -375,7 +376,7 @@ ${additionalWritableRoots.map((root) => `      - ${JSON.stringify(root)}`).join(
         args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]
         failOnStartupError: true`).join('\n    ')}
 `
-  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, codeModeAllToolsSchema, hooksEnvMode, tokenBudget, hookConfig, updatePlanEnabled)}
+  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, codeModeAllToolsSchema, hooksEnvMode, tokenBudget, hookConfig, updatePlanEnabled, trustProject)}
 ${sandboxPolicyConfig}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
@@ -2863,6 +2864,157 @@ text(JSON.stringify(out));`
       responses: [
         { output: [{ id: 'ctc_host_plugin', type: 'custom_tool_call', status: 'completed', call_id: 'call_host_plugin', name: 'exec', input: source }] },
         okResponse('HOST-SKILLS-PLUGIN-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteHostSkillsAncestorsScenario() {
+  const source = `const out = {};
+const summarize = (r) => ({ count: r.skills.length, next_cursor: r.next_cursor, warnings: r.warnings, first: r.skills[0] || null, last: r.skills[r.skills.length - 1] || null });
+let page = await tools.skills__list({});
+out.listPages = [summarize(page)];
+const all = [...page.skills];
+while (page.next_cursor) {
+  page = await tools.skills__list({ cursor: page.next_cursor });
+  out.listPages.push(summarize(page));
+  all.push(...page.skills);
+}
+out.all = all.map((s) => ({ name: s.name, package: s.package, description: s.description.slice(0, 40) }));
+const read = async (args) => { try { return await tools.skills__read(args); } catch (e) { return { error: String(e && e.message || e) }; } };
+out.readDeepCodex = await read({ package: "deep-codex" });
+out.readRootAgents = await read({ package: "root-agents" });
+out.readSubAgents = await read({ package: "sub-agents" });
+out.shared = all.filter((s) => s.name === "shared");
+out.readSharedBare = await read({ package: "shared" });
+out.readSharedLocators = [];
+for (const s of out.shared) { const r = await read({ package: s.package }); out.readSharedLocators.push({ package: s.package, contents: r.contents, error: r.error }); }
+text(JSON.stringify(out));`
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'List and read ancestor project host skills from code mode.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    gitInit: true,
+    cwd: 'sub/deep',
+    directories: ['sub/deep'],
+    codexHomeFiles: {
+      'config.toml': '[skills.bundled]\nenabled = false\n',
+      'skills/user-skill/SKILL.md': '---\nname: user-skill\ndescription: User skill.\n---\n\nUSER-BODY\n',
+    },
+    workspaceTextFiles: {
+      '.codex/skills/root-codex/SKILL.md': '---\nname: root-codex\ndescription: Root codex skill.\n---\n\nROOT-CODEX\n',
+      '.agents/skills/root-agents/SKILL.md': '---\nname: root-agents\ndescription: Root agents skill.\n---\n\nROOT-AGENTS\n',
+      'sub/.codex/skills/sub-codex/SKILL.md': '---\nname: sub-codex\ndescription: Sub codex skill.\n---\n\nSUB-CODEX\n',
+      'sub/.agents/skills/sub-agents/SKILL.md': '---\nname: sub-agents\ndescription: Sub agents skill.\n---\n\nSUB-AGENTS\n',
+      'sub/deep/.codex/skills/deep-codex/SKILL.md': '---\nname: deep-codex\ndescription: Deep codex skill.\n---\n\nDEEP-CODEX\n',
+      'sub/deep/.agents/skills/deep-agents/SKILL.md': '---\nname: deep-agents\ndescription: Deep agents skill.\n---\n\nDEEP-AGENTS\n',
+      '.codex/skills/shared/SKILL.md': '---\nname: shared\ndescription: Root shared.\n---\n\nROOT-SHARED\n',
+      'sub/deep/.agents/skills/shared/SKILL.md': '---\nname: shared\ndescription: Deep shared.\n---\n\nDEEP-SHARED\n',
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_host_ancestors', type: 'custom_tool_call', status: 'completed', call_id: 'call_host_ancestors', name: 'exec', input: source }] },
+        okResponse('HOST-SKILLS-ANCESTORS-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteHostSkillsProjectConfigScenario() {
+  const source = `const out = {};
+const read = async (args) => { try { return await tools.skills__read(args); } catch (e) { return { error: String(e && e.message || e) }; } };
+out.list = await tools.skills__list({});
+out.listPlugin = await tools.skills__list({ plugin: "demo" });
+out.readProj = await read({ package: "proj-codex" });
+out.readOpenaiDocs = await read({ package: "openai-docs" });
+out.readPlugin = await read({ package: "demo:demo-skill" });
+text(JSON.stringify(out));`
+  const pluginManifest = '{"name":"demo","version":"1.0.0","description":"Demo plugin","skills":["./skills"]}'
+  const pluginSkill = '---\nname: demo-skill\ndescription: Demo plugin skill.\n---\n\nDEMO-PLUGIN-BODY\n'
+  const marketplace = '{"name":"local","plugins":[{"name":"demo","source":{"source":"local","path":"./plugins/demo"},"policy":{"installation":"AVAILABLE"}}]}'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Verify trusted project config bundled and plugin overrides from code mode.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    pluginsEnabled: true,
+    trustProject: true,
+    gitInit: true,
+    cwd: 'sub/deep',
+    directories: ['sub/deep'],
+    codexHomeFiles: {
+      'config.toml': '[skills.bundled]\nenabled = false\n',
+      'skills/user-skill/SKILL.md': '---\nname: user-skill\ndescription: User skill.\n---\n\nUSER-BODY\n',
+      'plugins/cache/local/demo/1.0.0/.codex-plugin/plugin.json': pluginManifest,
+      'plugins/cache/local/demo/1.0.0/skills/demo-skill/SKILL.md': pluginSkill,
+    },
+    workspaceTextFiles: {
+      '.codex/config.toml': '[skills.bundled]\nenabled = true\n\n[marketplaces.local]\nsource_type = "local"\nsource = "{{WORKSPACE}}/marketplace"\n\n[plugins."demo@local"]\nenabled = true\n',
+      '.codex/skills/proj-codex/SKILL.md': '---\nname: proj-codex\ndescription: Project codex skill.\n---\n\nPROJ-CODEX\n',
+      'sub/deep/.codex/skills/deep-skill/SKILL.md': '---\nname: deep-skill\ndescription: Deep project skill.\n---\n\nDEEP-PROJ\n',
+      'marketplace/.agents/plugins/marketplace.json': marketplace,
+      'marketplace/plugins/demo/.codex-plugin/plugin.json': pluginManifest,
+      'marketplace/plugins/demo/skills/demo-skill/SKILL.md': pluginSkill,
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_host_project_config', type: 'custom_tool_call', status: 'completed', call_id: 'call_host_project_config', name: 'exec', input: source }] },
+        okResponse('HOST-SKILLS-PROJECT-CONFIG-DONE'),
+      ],
+    },
+  }
+}
+
+function rliteHostSkillsPluginEdgesScenario() {
+  const source = `const out = {};
+const read = async (args) => { try { return await tools.skills__read(args); } catch (e) { return { error: String(e && e.message || e) }; } };
+out.list = await tools.skills__list({});
+out.filterDemo = await (async () => { try { return await tools.skills__list({ plugin: "demo" }); } catch (e) { return { error: String(e && e.message || e) }; } })();
+out.filterMissing = await tools.skills__list({ plugin: "missing" });
+out.readPlugin = await read({ package: "demo:demo-skill" });
+out.readSecond = await read({ package: "demo:second" });
+out.readUser = await read({ package: "demo:user" });
+text(JSON.stringify(out));`
+  const manifest = (name, version) => `{"name":"${name}","version":"${version}","description":"Plugin","skills":["./skills"]}`
+  const skill = (name, body) => `---\nname: ${name}\ndescription: ${name} skill.\n---\n\n${body}\n`
+  const marketplace = '{"name":"local","plugins":[{"name":"demo","source":{"source":"local","path":"./plugins/demo"},"policy":{"installation":"AVAILABLE"}},{"name":"other","source":{"source":"local","path":"./plugins/other"},"policy":{"installation":"AVAILABLE"}}]}'
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Verify plugin semver selection and ambiguous plugin filter from code mode.',
+    officialEnable: ['pathless_host_skills'],
+    pathlessHostSkills: true,
+    pluginsEnabled: true,
+    codexHomeFiles: {
+      'config.toml': '[skills.bundled]\nenabled = false\n\n[marketplaces.local]\nsource_type = "local"\nsource = "{{WORKSPACE}}/marketplace"\n\n[plugins."demo@local"]\nenabled = true\n\n[plugins."other@local"]\nenabled = true\n',
+      'skills/demo-user/SKILL.md': '---\nname: demo:user\ndescription: Non-plugin colon skill.\n---\n\nUSER-COLON\n',
+      'plugins/cache/local/demo/1.2.0/.codex-plugin/plugin.json': manifest('demo', '1.2.0'),
+      'plugins/cache/local/demo/1.2.0/skills/demo-skill/SKILL.md': skill('demo-skill', 'OLD-VERSION-BODY'),
+      'plugins/cache/local/demo/1.10.0/.codex-plugin/plugin.json': manifest('demo', '1.10.0'),
+      'plugins/cache/local/demo/1.10.0/skills/demo-skill/SKILL.md': skill('demo-skill', 'NEW-VERSION-BODY'),
+      'plugins/cache/local/other/1.0.0/.codex-plugin/plugin.json': manifest('demo', '1.0.0'),
+      'plugins/cache/local/other/1.0.0/skills/second/SKILL.md': skill('second', 'SECOND-BODY'),
+    },
+    workspaceTextFiles: {
+      'marketplace/.agents/plugins/marketplace.json': marketplace,
+      'marketplace/plugins/demo/.codex-plugin/plugin.json': manifest('demo', '1.10.0'),
+      'marketplace/plugins/demo/skills/demo-skill/SKILL.md': skill('demo-skill', 'NEW-VERSION-BODY'),
+      'marketplace/plugins/other/.codex-plugin/plugin.json': manifest('demo', '1.0.0'),
+      'marketplace/plugins/other/skills/second/SKILL.md': skill('second', 'SECOND-BODY'),
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_host_plugin_edges', type: 'custom_tool_call', status: 'completed', call_id: 'call_host_plugin_edges', name: 'exec', input: source }] },
+        okResponse('HOST-SKILLS-PLUGIN-EDGES-DONE'),
       ],
     },
   }
@@ -7279,6 +7431,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     pathlessHostSkills,
     codeModeAllToolsSchema,
     pluginsEnabled,
+    trustProject,
     officialCatalogCompHashChange,
     resumeCodexCompactionConfig,
     expectCommandFailure = false,
@@ -7420,6 +7573,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         ...resolvedAdditionalWritableRoots.flatMap((root) => ['--add-dir', root]),
         ...(Array.isArray(officialEnable) ? officialEnable.flatMap((feature) => ['--enable', feature]) : []),
         ...(bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
+        ...(trustProject === true ? ['--trust'] : []),
         ...providerConfig,
         ...officialImageArgs,
         ...(officialImageArgs.length > 0 ? ['--'] : []),
@@ -7511,6 +7665,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       hostSkillsRead,
       pathlessHostSkills,
       codeModeAllToolsSchema,
+      trustProject,
     }
     await writeFile(join(profile, 'cordis.patch.yml'), dshPatch(dshPatchInput))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox, tmpDir, envOverrides: hostEnv })
@@ -8370,6 +8525,12 @@ const scenarios = args.scenario === 'tools'
     ? [rliteHostSkillsPaginationScenario()]
   : args.scenario === 'rlite-host-skills-plugin'
     ? [rliteHostSkillsPluginScenario()]
+  : args.scenario === 'rlite-host-skills-ancestors'
+    ? [rliteHostSkillsAncestorsScenario()]
+  : args.scenario === 'rlite-host-skills-project-config'
+    ? [rliteHostSkillsProjectConfigScenario()]
+  : args.scenario === 'rlite-host-skills-plugin-edges'
+    ? [rliteHostSkillsPluginEdgesScenario()]
   : args.scenario === 'classic-multiagent'
     ? [classicMultiAgentScenario()]
   : args.scenario === 'classic-multiagent-lifecycle'

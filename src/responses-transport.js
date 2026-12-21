@@ -1433,7 +1433,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'),
             modelProfile?.includeSkillsUsageInstructions !== false,
             dshSkills,
-            { cwd: config.__cwd || config.cwd, pathlessHostSkills: config.pathlessHostSkills === true },
+            {
+              cwd: config.__cwd || config.cwd,
+              pathlessHostSkills: config.pathlessHostSkills === true,
+              trustProject: config.hooksTrustProject === true,
+            },
           )
           : ''
       if (tokenBudgetContextEnabled && !isReview

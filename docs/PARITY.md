@@ -290,11 +290,14 @@ execution:
   when `skills.bundled.enabled=false`), and `/etc/codex/skills` (Admin), in
   official list order `(Repo, User, System, Admin; name; canonical path)` and
   prompt CoreCompatible order. Scanned roots and skill files must stay inside
-  canonical security boundaries (canonical cwd for project roots, canonical
-  CODEX_HOME for user/system roots, canonical current home for
-  `HOME/.agents/skills`, canonical admin root); symlink directory escapes and
-  symlink SKILL.md files are skipped and reads reject symlink components,
-  traversal, absolute/Windows/URL-encoded (`%`) escapes. List entries match
+  canonical security boundaries (canonical project/git root for project roots,
+  discovered via the nearest valid `.git` marker or canonical cwd outside a
+  repo; all cwd→root `.codex/skills` and root→cwd `.agents/skills` ancestor
+  layers are served when cwd is a subdirectory; canonical CODEX_HOME for
+  user/system roots, canonical current home for `HOME/.agents/skills`,
+  canonical admin root); symlink directory escapes and symlink SKILL.md files
+  are skipped and reads reject symlink components, traversal,
+  absolute/Windows/URL-encoded (`%`) escapes. List entries match
   official host shape (`package` = name or qualified read locator,
   `main_resource` = `SKILL.md`, frontmatter description truncated to 1024
   chars); hidden skills (`policy.allow_implicit_invocation=false`) are unlisted
@@ -314,12 +317,26 @@ execution:
   fingerprint cursors: list `{fp16}:{offset}:{budget}` over the authority/
   plugin/canonical-entry hash, read `{fp16}:{byte_offset}` over the route and
   full contents, with official `cursor is stale` vs `cursor is invalid`
-  errors. Enabled host plugins configured in `CODEX_HOME/config.toml`
+  errors; DSH `ctx.skills` service entries use the same official list/read
+  fingerprint cursors and 512 KiB budgets in non-host-read and mixed
+  host-read modes (file-backed entries hash their canonical `SKILL.md` package
+  path, pathless entries use the listed name as a deterministic package
+  identity), and list omission of oversized single entries emits the official
+  `Some skills were omitted because their metadata is too large.` warning
+  with official cursor/warning-budget fallback handling (optional
+  `exec.responseByteBudget` caps the 512 KiB maximum). Trusted project config
+  layers (`hooksTrustProject: true`, mapped to official `--trust` in parity)
+  merge `.codex/config.toml` from project root down to cwd for
+  `skills.bundled.enabled` and `[plugins]` enablement (untrusted project config
+  is ignored; `skills.config` rules remain user-layer-only, matching official
+  source). Enabled host plugins configured in `CODEX_HOME/config.toml` or a
+  trusted project config
   (`[plugins."<plugin>@<marketplace>"] enabled = true`) are discovered from
   `CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<active-version>/` inside
   canonical CODEX_HOME/plugin-root boundaries, using `.codex-plugin/plugin.json`
-  skills paths (default `./skills`), the active version rule (prefer `1.0.0`,
-  otherwise highest semver), plugin namespace name prefixing
+  skills paths (default `./skills`), strict semver active-version ordering
+  with `1.0.0` preference (invalid versions fall back to byte ordering),
+  plugin namespace name prefixing
   (`<plugin-name>:<skill-name>`), `plugin_id` = configured key, optional
   `.codex-remote-plugin-install.json` `remote_plugin_id`, and official
   `skills.list({plugin})` prefix/identity matching (unique identity selects
@@ -352,21 +369,32 @@ execution:
   read fingerprint cursors, 512 KiB budgets and multibyte boundaries; and
   `--scenario rlite-host-skills-plugin` compares plugin cache metadata,
   namespaced plugin skills, `skills.list({plugin})` filtering and plugin
-  resource reads with official plugins enabled.
+  resource reads with official plugins enabled; `--scenario
+  rlite-host-skills-ancestors` compares subdirectory cwd repository ancestor
+  project roots, duplicate locators and prompt rows; `--scenario
+  rlite-host-skills-project-config` compares trusted project-layer
+  `skills.bundled.enabled` and plugin enablement overrides; and `--scenario
+  rlite-host-skills-plugin-edges` compares semver active-version selection,
+  ambiguous plugin prefix errors and non-plugin colon-name exclusion.
   `update_plan` is supported with its official declaration when enabled;
   goals/message_user remain deferred nested tools omitted from the exec prompt
   like official CodeModeOnly. Residual: DSH flat tool names do not carry
   official namespace-spec metadata, so custom namespace descriptions not
   supplied via `namespaceDescriptions`/tool `namespaceDescription` fall back to
-  the dynamic-namespace default; host fallback is confined to project roots
-  under canonical cwd plus CODEX_HOME/home/admin roots (repo ancestor project
-  roots above cwd still appear in the prompt catalog but are not served by the
-  fallback), plugin discovery is limited to installed legacy/recursive plugin
-  cache roots in canonical CODEX_HOME and does not load remote plugin catalogs
-  or agent-plugin direct-children-only discovery mode,
-  `/etc/codex/skills` could not be exercised in parity on this host (unit
-  tested with an injected admin root), and DSH `ctx.skills` service entries in
-  non-host-read mode retain their legacy base64/32K read pagination; MCP tools
+  the dynamic-namespace default; project config trust for skills is driven by
+  DSH `hooksTrustProject` (mapped to official `--trust` in parity) rather than
+  parsing persisted project trust records from config.toml, and project layers
+  merge only `skills.bundled.enabled` and plugin enablement (not marketplace
+  sources/requirements; malformed project layers are ignored), plugin discovery
+  is limited to installed legacy/recursive plugin cache roots in canonical
+  CODEX_HOME and does not load remote plugin catalogs, agent-plugin
+  direct-children-only discovery mode, onboarding skills, or migrated-command
+  skill roots, `/etc/codex/skills` could not be exercised in parity on this
+  host (unit tested with an injected admin root), mixed host-read list order is
+  host fallback entries followed by server entries rather than a globally
+  interleaved official host order, opaque service entries use a synthetic
+  package identity for read cursors, and direct classic tool-call
+  serialization allowance beyond the 512 KiB cap is not modeled; MCP tools
   stay omitted from the exec prompt while DSH defers them through tool search.
 - **Plugin tools**: `extraTools` is an explicit allowlist for DSH plugin tool
   names; it does not auto-expose other host tools. DSH plugins can still supply
@@ -1547,7 +1575,11 @@ provider.
    duplicates/read locators and prompt rows),
    `--scenario rlite-host-skills-pagination` (list/read cursor fingerprints,
    512 KiB budgets and UTF-8 boundaries), `--scenario rlite-host-skills-plugin`
-   (plugin cache metadata/namespace/filter/read), multi-agent
+   (plugin cache metadata/namespace/filter/read), `--scenario
+   rlite-host-skills-ancestors` (subdirectory ancestor project roots/duplicates),
+   `--scenario rlite-host-skills-project-config` (trusted project bundled/plugin
+   overrides), `--scenario rlite-host-skills-plugin-edges` (semver version
+   selection and ambiguous plugin filters), multi-agent
    lifecycle/notification flows
    (including V2 `list_agents`, queue-only `send_message`/`followup_task`
    MESSAGE/NEW_TASK flows, encrypted vs plaintext `encrypted_function_args`,
@@ -1793,4 +1825,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 651 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 656 passing)

@@ -277,7 +277,10 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
               const skills = typeof config.skillsInstructions === 'string'
                 ? config.skillsInstructions
                 : config.skillsInstructions === true
-                  ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'), true, dshSkills, { cwd })
+                  ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'), true, dshSkills, {
+                    cwd,
+                    trustProject: config.hooksTrustProject === true || activeConfig.hooksTrustProject === true,
+                  })
                   : ''
               if (skills.trim().length > 0) blocks.push(skills)
               blocks.push(`<permissions instructions>\n${permissionTextFor(policy)}\n</permissions instructions>`)

@@ -3,10 +3,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildResponsesRequest, buildSkillsInstructions } from '../src/responses-transport.js'
 import { applyCodexTransportDefaults } from '../src/responses-transport.js'
+import { hostListCursorFingerprint, hostReadCursorFingerprint } from '../src/skills-host-hash.js'
 
 const PERMISSIONS = 'Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.'
 
@@ -401,7 +403,7 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
     await mkdir(join(demoDir, 'references'), { recursive: true })
     await writeFile(join(demoDir, 'SKILL.md'), 'DEMO BODY', 'utf8')
     await writeFile(join(demoDir, 'references', 'guide.md'), 'GUIDE BODY', 'utf8')
-    const bigContent = 'x'.repeat(40_000)
+    const bigContent = 'x'.repeat(600_000)
     const definitions = {
       demo: {
         name: 'demo',
@@ -533,10 +535,24 @@ test('skills__list and skills__read adapt DSH ctx.skills with host authority, re
     )
 
     const firstPage = await harness.tools.get('skills__read').execute({ package: 'big' }, { agent, signal: undefined })
-    assert.ok(firstPage.next_cursor, 'long skill body must page')
+    assert.match(firstPage.next_cursor, /^[0-9a-f]{16}:\d+$/)
+    assert.ok(firstPage.contents.length > 500000 && firstPage.contents.length < 530000)
     const secondPage = await harness.tools.get('skills__read').execute({ package: 'big', cursor: firstPage.next_cursor }, { agent, signal: undefined })
     assert.equal(firstPage.contents + secondPage.contents, bigContent)
     assert.equal(secondPage.next_cursor, null)
+    const bigFingerprint = firstPage.next_cursor.split(':')[0]
+    await assert.rejects(
+      () => harness.tools.get('skills__read').execute({ package: 'big', cursor: '0000000000000000:0' }, { agent, signal: undefined }),
+      /skills\.read cursor is stale; restart from the first page/,
+    )
+    await assert.rejects(
+      () => harness.tools.get('skills__read').execute({ package: 'big', cursor: 'bogus' }, { agent, signal: undefined }),
+      /skills\.read cursor is invalid/,
+    )
+    await assert.rejects(
+      () => harness.tools.get('skills__read').execute({ package: 'big', cursor: `${bigFingerprint}:999999999` }, { agent, signal: undefined }),
+      /skills\.read cursor is invalid/,
+    )
 
     await assert.rejects(
       () => harness.tools.get('skills__read').execute({ package: 'demo', resource: '../outside.txt' }, { agent, signal: undefined }),
@@ -906,6 +922,271 @@ test('user skills use the official root order, visibility filter, and prioritize
     const available = instructions.slice(instructions.indexOf('### Available skills'), instructions.indexOf('### How to use skills'))
     assert.match(available, /- alpha: \(file: r1\/alpha\/SKILL\.md\)\n- zeta: \(file: r1\/zeta\/SKILL\.md\)\n- custom-skill: \(file: r0\/custom-skill\/SKILL\.md\)/)
     assert.doesNotMatch(available, /hidden-skill/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('host-read fallback serves repo ancestor project roots from a subdirectory cwd with boundary checks', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-host-ancestors-'))
+  try {
+    const codexHome = join(root, 'codex-home')
+    const repo = join(root, 'repo')
+    const sub = join(repo, 'sub')
+    const deep = join(sub, 'deep')
+    const outside = join(root, 'outside')
+    await mkdir(deep, { recursive: true })
+    await mkdir(outside, { recursive: true })
+    execFileSync('git', ['init', '-q', '-b', 'main', repo], { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } })
+    const put = async (base, rel, name, body) => {
+      const dir = join(base, rel)
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${name} desc\n---\n\n${body}\n`, 'utf8')
+    }
+    await mkdir(codexHome, { recursive: true })
+    await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n', 'utf8')
+    await put(join(codexHome, 'skills'), 'user-skill', 'user-skill', 'USER')
+    await put(join(repo, '.codex/skills'), 'root-codex', 'root-codex', 'ROOT-CODEX')
+    await put(join(repo, '.agents/skills'), 'root-agents', 'root-agents', 'ROOT-AGENTS')
+    await put(join(sub, '.codex/skills'), 'sub-codex', 'sub-codex', 'SUB-CODEX')
+    await put(join(sub, '.agents/skills'), 'sub-agents', 'sub-agents', 'SUB-AGENTS')
+    await put(join(deep, '.codex/skills'), 'deep-codex', 'deep-codex', 'DEEP-CODEX')
+    await put(join(deep, '.agents/skills'), 'deep-agents', 'deep-agents', 'DEEP-AGENTS')
+    await put(join(repo, '.codex/skills'), 'shared', 'shared', 'ROOT-SHARED')
+    await put(join(deep, '.agents/skills'), 'shared', 'shared', 'DEEP-SHARED')
+    await put(outside, 'escaped', 'escaped', 'ESCAPED')
+    await symlink(join(outside, 'escaped'), join(repo, '.codex/skills/escaped-link'))
+    await symlink(join(outside, 'escaped'), join(repo, '.agents/skills/escaped-link'))
+
+    const { registerTools } = await import('../src/tools.js')
+    const tools = new Map()
+    const ctx = {
+      tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+      get: () => undefined,
+      workingDirectory: { async ensure() { return deep } },
+    }
+    const dispose = registerTools(ctx, { codexHome, pathlessHostSkills: true, includeDshSkills: false })
+    try {
+      const agent = { id: 'host-ancestors-agent', session: { id: 'host-ancestors-session' } }
+      const listed = await tools.get('skills__list').execute({}, { agent, signal: undefined })
+      assert.deepEqual(listed.skills.map((entry) => entry.name), [
+        'deep-agents', 'deep-codex', 'root-agents', 'root-codex', 'shared', 'shared',
+        'sub-agents', 'sub-codex', 'user-skill',
+      ])
+      assert.equal(listed.skills.some((entry) => entry.name === 'escaped'), false)
+      const shared = listed.skills.filter((entry) => entry.name === 'shared')
+      assert.match(shared[0].package, /^shared@[0-9a-f]{8}$/)
+      assert.match(shared[1].package, /^shared@[0-9a-f]{8}$/)
+      const readShared = await Promise.all(shared.map((entry) => tools.get('skills__read').execute({ package: entry.package }, { agent, signal: undefined })))
+      assert.deepEqual(readShared.map((result) => result.contents.trim().split('\n\n').pop()).sort(), ['DEEP-SHARED', 'ROOT-SHARED'])
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'shared' }, { agent, signal: undefined }),
+        /Ambiguous skill name/,
+      )
+      const deepCodex = await tools.get('skills__read').execute({ package: 'deep-codex' }, { agent, signal: undefined })
+      assert.equal(deepCodex.contents.trim().split('\n\n').pop(), 'DEEP-CODEX')
+      const rootAgents = await tools.get('skills__read').execute({ package: 'root-agents' }, { agent, signal: undefined })
+      assert.equal(rootAgents.contents.trim().split('\n\n').pop(), 'ROOT-AGENTS')
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'escaped' }, { agent, signal: undefined }),
+        /skill package is not available/,
+      )
+    } finally {
+      await dispose()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('host plugin filter enforces unique prefix identity and excludes non-plugin host skills', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-plugin-filter-'))
+  try {
+    const codexHome = join(root, 'codex-home')
+    const workspace = join(root, 'workspace')
+    await mkdir(workspace, { recursive: true })
+    await mkdir(join(codexHome, 'skills/demo-user'), { recursive: true })
+    await writeFile(join(codexHome, 'skills/demo-user/SKILL.md'), '---\nname: demo:user\ndescription: Non-plugin colon skill.\n---\n\nUSER\n', 'utf8')
+    const putPlugin = async (marketplace, plugin, manifestName, skillName) => {
+      const pluginRoot = join(codexHome, 'plugins/cache', marketplace, plugin, '1.0.0')
+      await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+      await writeFile(join(pluginRoot, '.codex-plugin/plugin.json'), JSON.stringify({ name: manifestName, version: '1.0.0', skills: ['./skills'] }), 'utf8')
+      await mkdir(join(pluginRoot, 'skills', skillName), { recursive: true })
+      await writeFile(join(pluginRoot, 'skills', skillName, 'SKILL.md'), `---\nname: ${skillName}\ndescription: Plugin ${skillName}.\n---\n\nPLUGIN-${skillName}\n`, 'utf8')
+    }
+    await putPlugin('local', 'demo', 'demo', 'one')
+    await putPlugin('other', 'other', 'demo', 'two')
+    await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n\n[plugins."demo@local"]\nenabled = true\n\n[plugins."other@other"]\nenabled = true\n', 'utf8')
+    const { registerTools } = await import('../src/tools.js')
+    const tools = new Map()
+    const ctx = {
+      tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+      get: () => undefined,
+      workingDirectory: { async ensure() { return workspace } },
+    }
+    const dispose = registerTools(ctx, { codexHome, pathlessHostSkills: true, includeDshSkills: false })
+    try {
+      const agent = { id: 'plugin-filter-agent', session: { id: 'plugin-filter-session' } }
+      const all = await tools.get('skills__list').execute({}, { agent, signal: undefined })
+      assert.deepEqual(all.skills.map((entry) => entry.name), ['demo:one', 'demo:two', 'demo:user'])
+      await assert.rejects(
+        () => tools.get('skills__list').execute({ plugin: 'demo' }, { agent, signal: undefined }),
+        /skills\.list plugin name is ambiguous/,
+      )
+      await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n\n[plugins."demo@local"]\nenabled = true\n\n[plugins."other@other"]\nenabled = false\n', 'utf8')
+      const allAfter = await tools.get('skills__list').execute({}, { agent, signal: undefined })
+      assert.deepEqual(allAfter.skills.map((entry) => entry.name), ['demo:one', 'demo:user'])
+      const filtered = await tools.get('skills__list').execute({ plugin: 'demo' }, { agent, signal: undefined })
+      assert.deepEqual(filtered.skills.map((entry) => entry.name), ['demo:one'])
+      for (const plugin of ['demo@local', 'missing', 'demo:user']) {
+        const empty = await tools.get('skills__list').execute({ plugin }, { agent, signal: undefined })
+        assert.deepEqual(empty.skills, [], plugin)
+      }
+      const pluginRead = await tools.get('skills__read').execute({ package: 'demo:one' }, { agent, signal: undefined })
+      assert.match(pluginRead.contents, /PLUGIN-one/)
+      await assert.rejects(
+        () => tools.get('skills__read').execute({ package: 'demo:two' }, { agent, signal: undefined }),
+        /skill package is not available/,
+      )
+    } finally {
+      await dispose()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('ctx.skills list pagination, oversized omission warnings, and mixed host-read service reads use official cursors', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-service-pagination-'))
+  try {
+    const { registerTools } = await import('../src/tools.js')
+    const makeSkill = (name, content = `BODY-${name}`) => ({
+      name,
+      description: `Desc ${name}`,
+      content,
+      invocation: { modelInvocable: true, userInvocable: true },
+      source: 'runtime',
+      provider: 'filesystem',
+      resourceBase: { kind: 'opaque', description: 'opaque' },
+    })
+    const state = {
+      entries: Array.from({ length: 21 }, (_, index) => makeSkill(`bulk-${String(index).padStart(2, '0')}`)),
+      complete: true,
+    }
+    const service = {
+      async snapshot() {
+        return { complete: state.complete, skills: state.entries }
+      },
+      async get(name) {
+        return state.entries.find((entry) => entry.name === name)
+      },
+    }
+    const tools = new Map()
+    const ctx = {
+      tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+      get(name) { return name === 'skills' ? service : undefined },
+      workingDirectory: { async ensure() { return root } },
+    }
+    const dispose = registerTools(ctx, {})
+    try {
+      const agent = { id: 'service-page-agent', session: { id: 'service-page-session' } }
+      const first = await tools.get('skills__list').execute({}, { agent, signal: undefined })
+      assert.equal(first.skills.length, 20)
+      assert.match(first.next_cursor, /^[0-9a-f]{16}:20:524288$/)
+      const expectedListFingerprint = hostListCursorFingerprint({
+        kind: null,
+        plugin: undefined,
+        skills: state.entries.map((entry) => ({
+          authority: { kind: 'host' },
+          package: entry.name,
+          name: entry.name,
+          description: entry.description,
+          main_resource: 'SKILL.md',
+        })),
+      })
+      assert.equal(first.next_cursor, `${expectedListFingerprint}:20:524288`)
+      const second = await tools.get('skills__list').execute({ cursor: first.next_cursor }, { agent, signal: undefined })
+      assert.deepEqual(second.skills.map((entry) => entry.name), ['bulk-20'])
+      assert.equal(second.next_cursor, null)
+      const hostFirst = await tools.get('skills__list').execute({ authority: { kind: 'host' } }, { agent, signal: undefined })
+      assert.notEqual(hostFirst.next_cursor, first.next_cursor)
+      await assert.rejects(
+        () => tools.get('skills__list').execute({ cursor: 'bogus' }, { agent, signal: undefined }),
+        /skills\.list cursor is invalid/,
+      )
+      await assert.rejects(
+        () => tools.get('skills__list').execute({ cursor: '0000000000000000:0:524288' }, { agent, signal: undefined }),
+        /skills\.list cursor is stale; restart from the first page/,
+      )
+
+      // An oversized entry is omitted with the official warning and skipped by continuation offsets.
+      state.entries.push(makeSkill(`bulk-10${'x'.repeat(600_000)}`))
+      const omitted = await tools.get('skills__list').execute({}, { agent, signal: undefined })
+      assert.equal(omitted.skills.length, 20)
+      assert.deepEqual(omitted.warnings, ['Some skills were omitted because their metadata is too large.'])
+      assert.match(omitted.next_cursor, /^[0-9a-f]{16}:21:524288$/)
+      const omittedNext = await tools.get('skills__list').execute({ cursor: omitted.next_cursor }, { agent, signal: undefined })
+      assert.deepEqual(omittedNext.skills.map((entry) => entry.name), ['bulk-20'])
+      assert.deepEqual(omittedNext.warnings, [])
+      const changedBudgetCursor = `${omitted.next_cursor.split(':')[0]}:0:0`
+      const warnedAgain = await tools.get('skills__list').execute({ cursor: changedBudgetCursor }, { agent, signal: undefined })
+      assert.deepEqual(warnedAgain.warnings, ['Some skills were omitted because their metadata is too large.'])
+      assert.equal(warnedAgain.skills.length, 20)
+      assert.equal(warnedAgain.next_cursor, omitted.next_cursor)
+
+      // Provider warnings and omission warnings share the response budget; no room is an error.
+      state.complete = false
+      await assert.rejects(
+        () => tools.get('skills__list').execute({}, { agent, signal: undefined, responseByteBudget: 1 }),
+        /skills\.list response budget leaves no room for discovery warnings/,
+      )
+      state.complete = true
+    } finally {
+      await dispose()
+    }
+
+    // Mixed host-read mode: host fallback entries plus ctx.skills service entries share official read pagination.
+    const codexHome = join(root, 'codex-home')
+    await mkdir(join(codexHome, 'skills/host-skill'), { recursive: true })
+    await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n', 'utf8')
+    await writeFile(join(codexHome, 'skills/host-skill/SKILL.md'), '---\nname: host-skill\ndescription: Host skill.\n---\n\nHOST\n', 'utf8')
+    const big = 'z'.repeat(600_000)
+    const mixedService = {
+      async snapshot() {
+        return { complete: true, skills: [makeSkill('service-big', big), makeSkill('service-small', 'SMALL')] }
+      },
+      async get(name) {
+        return name === 'service-big' ? makeSkill('service-big', big) : (name === 'service-small' ? makeSkill('service-small', 'SMALL') : undefined)
+      },
+    }
+    const mixedTools = new Map()
+    const mixedCtx = {
+      tools: { register(definition) { mixedTools.set(definition.name, definition); return () => {} }, getAll() { return [...mixedTools.values()] } },
+      get(name) { return name === 'skills' ? mixedService : undefined },
+      workingDirectory: { async ensure() { return root } },
+    }
+    const disposeMixed = registerTools(mixedCtx, { codexHome, pathlessHostSkills: true, includeDshSkills: true })
+    try {
+      const agent = { id: 'mixed-page-agent', session: { id: 'mixed-page-session' } }
+      const listed = await mixedTools.get('skills__list').execute({}, { agent, signal: undefined })
+      assert.deepEqual(listed.skills.map((entry) => entry.name), ['host-skill', 'service-big', 'service-small'])
+      const firstRead = await mixedTools.get('skills__read').execute({ package: 'service-big' }, { agent, signal: undefined })
+      assert.match(firstRead.next_cursor, /^[0-9a-f]{16}:\d+$/)
+      assert.equal(
+        firstRead.next_cursor.split(':')[0],
+        hostReadCursorFingerprint({ packagePath: 'service-big', resource: 'SKILL.md', contents: big }),
+      )
+      assert.ok(firstRead.contents.length > 500000 && firstRead.contents.length < 530000)
+      const secondRead = await mixedTools.get('skills__read').execute({ package: 'service-big', cursor: firstRead.next_cursor }, { agent, signal: undefined })
+      assert.equal(secondRead.next_cursor, null)
+      assert.equal(firstRead.contents + secondRead.contents, big)
+      await assert.rejects(
+        () => mixedTools.get('skills__read').execute({ package: 'service-big', cursor: '0000000000000000:0' }, { agent, signal: undefined }),
+        /skills\.read cursor is stale; restart from the first page/,
+      )
+    } finally {
+      await disposeMixed()
+    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }

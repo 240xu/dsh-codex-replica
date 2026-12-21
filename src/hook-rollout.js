@@ -465,6 +465,7 @@ function buildRolloutEntries(session, options = {}) {
     isReview: options.isReview === true,
     dshSkills: options.dshSkills,
     pathlessHostSkills: options.pathlessHostSkills,
+    trustProject: options.trustProject === true,
     exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier,
   })
   const entries = []

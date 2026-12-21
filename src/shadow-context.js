@@ -319,6 +319,7 @@ function skillsInstructionsFor(options) {
     return buildSkillsInstructions(root, true, dshSkills, {
       cwd: options.cwd,
       pathlessHostSkills,
+      trustProject: options.trustProject === true,
     })
   } catch {
     return ''
@@ -353,6 +354,7 @@ export function buildInitialShadowContext(options = {}) {
     cwd,
     dshSkills,
     pathlessHostSkills,
+    trustProject: options.trustProject === true,
   })
   const permissionsText = permissionTextFor(policy)
   const permissionsFragment = `<permissions instructions>\n${permissionsText}\n</permissions instructions>`

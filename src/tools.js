@@ -3209,6 +3209,7 @@ export function registerTools(ctx, config = {}) {
     includeDshSkills: config.includeDshSkills,
     hostSkillsRead: config.hostSkillsRead === true || config.features?.host_skills_read === true,
     pathlessHostSkills: config.pathlessHostSkills === true || config.features?.pathless_host_skills === true,
+    trustProject: config.hooksTrustProject === true,
   }
   let skillsToolsRegistered = false
   const registerSkillsOnce = (target) => {

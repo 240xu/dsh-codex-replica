@@ -419,7 +419,7 @@ function parseTomlHeaderKey(raw) {
 }
 
 function parseSkillsConfigToml(text) {
-  const parsed = { bundledEnabled: true, configs: [], plugins: {}, malformed: false }
+  const parsed = { bundledEnabled: undefined, bundledSpecified: false, configs: [], plugins: {}, malformed: false }
   let section = 'root'
   let currentConfig
   let currentPlugin
@@ -448,7 +448,9 @@ function parseSkillsConfigToml(text) {
       else if (parts.length === 2 && parts[0] === 'plugins' && parts[1].length > 0) {
         section = 'plugins'
         currentPlugin = parts[1]
-        if (parsed.plugins[currentPlugin] === undefined) parsed.plugins[currentPlugin] = { enabled: true }
+        if (parsed.plugins[currentPlugin] === undefined) {
+          parsed.plugins[currentPlugin] = { enabled: true, enabledSpecified: false }
+        }
       } else section = 'other'
       continue
     }
@@ -462,37 +464,44 @@ function parseSkillsConfigToml(text) {
         else currentConfig[key] = value
       }
     } else if (section === 'skills.bundled' && key === 'enabled') {
-      if (typeof value === 'boolean') parsed.bundledEnabled = value
-      else parsed.malformed = true
+      if (typeof value === 'boolean') {
+        parsed.bundledEnabled = value
+        parsed.bundledSpecified = true
+      } else parsed.malformed = true
     } else if (section === 'skills' && key === 'bundled') {
       if (isPlainMapping(value) && typeof value.enabled === 'boolean') {
         parsed.bundledEnabled = value.enabled
+        parsed.bundledSpecified = true
       } else if (value !== undefined) {
         parsed.malformed = true
       }
     } else if (section === 'plugins' && currentPlugin !== undefined && key === 'enabled') {
-      if (typeof value === 'boolean') parsed.plugins[currentPlugin].enabled = value
+      if (typeof value === 'boolean') {
+        parsed.plugins[currentPlugin].enabled = value
+        parsed.plugins[currentPlugin].enabledSpecified = true
+      } else {
+        parsed.malformed = true
+      }
     }
   }
   return parsed
 }
 
-export function readSkillsConfig(codexHome) {
-  const configPath = join(resolve(String(codexHome)), 'config.toml')
+function parseConfigFile(path) {
   let text
   try {
-    text = readFileSync(configPath, 'utf8')
+    text = readFileSync(path, 'utf8')
   } catch {
-    return { bundledEnabled: true, rules: [], plugins: [] }
+    return undefined
   }
   const parsed = parseSkillsConfigToml(text)
-  if (parsed.malformed) return { bundledEnabled: true, rules: [], plugins: [] }
-  const plugins = Object.entries(parsed.plugins)
-    .filter(([, config]) => config.enabled === true)
-    .map(([key]) => key)
+  return parsed.malformed ? undefined : parsed
+}
+
+function rulesFromConfigEntries(entries) {
   const rules = []
-  for (const entry of parsed.configs) {
-    if (typeof entry.enabled !== 'boolean') return { bundledEnabled: true, rules: [], plugins }
+  for (const entry of entries) {
+    if (typeof entry.enabled !== 'boolean') continue
     const hasPath = typeof entry.path === 'string'
     const hasName = typeof entry.name === 'string'
     if (hasPath === hasName) continue
@@ -510,7 +519,48 @@ export function readSkillsConfig(codexHome) {
       rules.push({ kind: 'name', value: name, enabled: entry.enabled })
     }
   }
-  return { bundledEnabled: parsed.bundledEnabled, rules, plugins }
+  return rules
+}
+
+// Read effective skills-related configuration. `skills.config` rules come only
+// from the user layer (matching official skill_config_rules_from_stack), while
+// `skills.bundled.enabled` and enabled plugins follow effective config merging:
+// user config plus trusted project `.codex/config.toml` layers from project
+// root down to cwd (nearest/deepest layer has highest precedence).
+export function readSkillsConfig(codexHome, options = {}) {
+  const codexHomePath = resolve(String(codexHome))
+  const userParsed = parseConfigFile(join(codexHomePath, 'config.toml'))
+  let bundledEnabled = userParsed?.bundledSpecified ? userParsed.bundledEnabled : true
+  const rules = userParsed === undefined ? [] : rulesFromConfigEntries(userParsed.configs ?? [])
+  const plugins = new Map()
+  if (userParsed !== undefined) {
+    for (const [key, entry] of Object.entries(userParsed.plugins ?? {})) {
+      plugins.set(key, { enabled: entry.enabledSpecified ? entry.enabled : true })
+    }
+  }
+  if (options.trustProject === true && typeof options.cwd === 'string' && options.cwd.length > 0) {
+    const configProjectRoot = findProjectRootWith(options.cwd, configGitMarker)
+    if (configProjectRoot !== undefined) {
+      const projectDirs = ancestorsInclusive(options.cwd, configProjectRoot).reverse()
+      for (const dir of projectDirs) {
+        const parsed = parseConfigFile(join(dir, '.codex', 'config.toml'))
+        if (parsed === undefined) continue
+        if (parsed.bundledSpecified) bundledEnabled = parsed.bundledEnabled
+        for (const [key, entry] of Object.entries(parsed.plugins ?? {})) {
+          const existing = plugins.get(key)
+          if (existing === undefined) {
+            plugins.set(key, { enabled: entry.enabledSpecified ? entry.enabled : true })
+          } else if (entry.enabledSpecified) {
+            existing.enabled = entry.enabled
+          }
+        }
+      }
+    }
+  }
+  const enabledPlugins = [...plugins.entries()]
+    .filter(([, entry]) => entry.enabled === true)
+    .map(([key]) => key)
+  return { bundledEnabled, rules, plugins: enabledPlugins }
 }
 
 function canonicalPath(path) {
@@ -638,7 +688,7 @@ export function discoverSkillRoots(codexHome, cwd, home = homedir(), adminRoot =
     seen.add(root.path)
     deduped.push(root)
   }
-  return { roots: deduped, projectRoot }
+  return { roots: deduped, projectRoot, configProjectRoot }
 }
 
 function compareBytes(left, right) {
@@ -792,11 +842,18 @@ function parsePluginKey(key) {
 }
 
 function parseSemver(version) {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version)
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(version)
   if (match === null) return undefined
+  const prerelease = match[4] === undefined ? undefined : match[4].split('.')
+  if (prerelease !== undefined) {
+    for (const identifier of prerelease) {
+      if (identifier.length === 0) return undefined
+      if (/^\d+$/.test(identifier) && identifier.length > 1 && identifier.startsWith('0')) return undefined
+    }
+  }
   return {
     parts: [Number(match[1]), Number(match[2]), Number(match[3])],
-    prerelease: match[4] === undefined ? undefined : match[4].split('.'),
+    prerelease,
   }
 }
 
@@ -983,20 +1040,24 @@ export function discoverHostSkills({
   home = homedir(),
   adminRoot = '/etc/codex/skills',
   bundledEnabled,
+  trustProject = false,
 } = {}) {
   const codexHomePath = resolve(String(codexHome))
-  const config = readSkillsConfig(codexHomePath)
+  const config = readSkillsConfig(codexHomePath, { cwd, trustProject: trustProject === true })
   if (typeof bundledEnabled === 'boolean') config.bundledEnabled = bundledEnabled
-  const { roots } = discoverSkillRoots(codexHomePath, cwd, home, adminRoot)
+  const { roots, projectRoot, configProjectRoot } = discoverSkillRoots(codexHomePath, cwd, home, adminRoot)
   const realCodexHome = safeRealpath(codexHomePath)
   const realCwd = typeof cwd === 'string' && cwd.length > 0 ? safeRealpath(resolve(cwd)) : undefined
+  const realProjectRoot = configProjectRoot !== undefined ? safeRealpath(resolve(configProjectRoot)) : undefined
+  const realAgentsProjectRoot = projectRoot !== undefined ? safeRealpath(resolve(projectRoot)) : undefined
   const realHome = safeRealpath(resolve(home))
   const realAdmin = safeRealpath(resolve(adminRoot))
   const boundaryForRoot = (root) => {
     switch (root.kind) {
       case 'project-codex':
+        return realProjectRoot ?? realCwd
       case 'project-agents':
-        return realCwd
+        return realAgentsProjectRoot ?? realCwd
       case 'codex-home':
       case 'system':
         return realCodexHome
@@ -1089,7 +1150,7 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
   const pathlessHostSkills = options.pathlessHostSkills === true
   const home = typeof options.home === 'string' && options.home.length > 0 ? options.home : homedir()
-  const config = readSkillsConfig(codexHome)
+  const config = readSkillsConfig(codexHome, { cwd, trustProject: options.trustProject === true })
   const { roots, projectRoot } = discoverSkillRoots(codexHome, cwd, home)
   const hostSkills = []
   const seenCanonicalPaths = new Set()

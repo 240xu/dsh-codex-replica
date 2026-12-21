@@ -482,3 +482,90 @@ test('host plugin cache skills expose namespace/plugin metadata and enabled filt
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('trusted project config layers override bundled and plugin config while skills.config stays user-only', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-skills-project-config-'))
+  try {
+    const codexHome = join(root, 'codex')
+    const repo = join(root, 'repo')
+    const deep = join(repo, 'sub', 'deep')
+    await mkdir(deep, { recursive: true })
+    execFileSync('git', ['init', '-q', '-b', 'main', repo], { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } })
+    await putSkill(codexHome, 'skills/.system/sys-skill', frontmatter('sys-skill'))
+    await putSkill(repo, '.codex/skills/proj-skill', frontmatter('proj-skill'))
+    await putSkill(deep, '.codex/skills/deep-proj', frontmatter('deep-proj'))
+    const pluginRoot = join(codexHome, 'plugins/cache/local/demo/1.0.0')
+    await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+    await writeFile(join(pluginRoot, '.codex-plugin/plugin.json'), JSON.stringify({ name: 'demo', version: '1.0.0', skills: ['./skills'] }), 'utf8')
+    await putSkill(pluginRoot, 'skills/demo-skill', frontmatter('demo-skill'))
+    await mkdir(join(repo, '.codex'), { recursive: true })
+    await writeFile(join(repo, '.codex/config.toml'), '[skills.bundled]\nenabled = true\n\n[plugins."demo@local"]\nenabled = true\n\n[[skills.config]]\nname = "deep-proj"\nenabled = false\n', 'utf8')
+    await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n\n[[skills.config]]\nname = "proj-skill"\nenabled = false\n', 'utf8')
+    const { discoverHostSkills, buildSkillsCatalog } = await import('../src/skills-discovery.js')
+
+    const listedNames = (skills) => skills.filter((skill) => skill.enabled).map((skill) => skill.name)
+    const untrusted = discoverHostSkills({ codexHome, cwd: deep, home: join(root, 'home'), trustProject: false })
+    assert.deepEqual(listedNames(untrusted), ['deep-proj'])
+    const untrustedPromptRows = buildSkillsCatalog(codexHome, [], { cwd: deep, pathlessHostSkills: true, trustProject: false }).available
+    assert.equal(untrustedPromptRows.includes('- sys-skill'), false)
+
+    const trusted = discoverHostSkills({ codexHome, cwd: deep, home: join(root, 'home'), trustProject: true })
+    assert.deepEqual(listedNames(trusted).sort(), ['deep-proj', 'demo:demo-skill', 'sys-skill'])
+    const trustedPromptRows = buildSkillsCatalog(codexHome, [], { cwd: deep, pathlessHostSkills: true, trustProject: true }).available
+    assert.equal(trustedPromptRows.includes('- sys-skill'), true)
+
+    // A deeper project layer overrides a shallower one; untrusted project disable is ignored when user default is true.
+    await writeFile(join(deep, '.codex/config.toml'), '[skills.bundled]\nenabled = false\n', 'utf8')
+    const nestedTrusted = discoverHostSkills({ codexHome, cwd: deep, home: join(root, 'home'), trustProject: true })
+    assert.equal(listedNames(nestedTrusted).includes('sys-skill'), false)
+    await writeFile(join(codexHome, 'config.toml'), '', 'utf8')
+    await writeFile(join(repo, '.codex/config.toml'), '[skills.bundled]\nenabled = false\n', 'utf8')
+    await rm(join(deep, '.codex/config.toml'), { force: true })
+    const projectDisableUntrusted = discoverHostSkills({ codexHome, cwd: deep, home: join(root, 'home'), trustProject: false })
+    assert.equal(listedNames(projectDisableUntrusted).includes('sys-skill'), true)
+    const projectDisableTrusted = discoverHostSkills({ codexHome, cwd: deep, home: join(root, 'home'), trustProject: true })
+    assert.equal(listedNames(projectDisableTrusted).includes('sys-skill'), false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('plugin active version selection follows semver ordering and 1.0.0 preference', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-skills-plugin-semver-'))
+  try {
+    const codexHome = join(root, 'codex')
+    const cwd = join(root, 'workspace')
+    await mkdir(codexHome, { recursive: true })
+    await mkdir(cwd, { recursive: true })
+    await writeFile(join(codexHome, 'config.toml'), '[skills.bundled]\nenabled = false\n\n[plugins."demo@local"]\nenabled = true\n', 'utf8')
+    const putVersion = async (version, skillName) => {
+      const pluginRoot = join(codexHome, 'plugins/cache/local/demo', version)
+      await mkdir(join(pluginRoot, '.codex-plugin'), { recursive: true })
+      await writeFile(join(pluginRoot, '.codex-plugin/plugin.json'), JSON.stringify({ name: 'demo', version, skills: ['./skills'] }), 'utf8')
+      await putSkill(pluginRoot, `skills/${skillName}`, frontmatter(skillName))
+    }
+    await putVersion('1.2.0', 'version-1-2')
+    await putVersion('1.10.0', 'version-1-10')
+    const { discoverHostSkills } = await import('../src/skills-discovery.js')
+    assert.deepEqual(
+      discoverHostSkills({ codexHome, cwd, home: join(root, 'home') }).map((skill) => skill.name),
+      ['demo:version-1-10'],
+    )
+    await putVersion('1.0.0', 'version-1-0')
+    assert.deepEqual(
+      discoverHostSkills({ codexHome, cwd, home: join(root, 'home') }).map((skill) => skill.name),
+      ['demo:version-1-0'],
+    )
+    await rm(join(codexHome, 'plugins/cache/local/demo/1.0.0'), { recursive: true, force: true })
+    await rm(join(codexHome, 'plugins/cache/local/demo/1.2.0'), { recursive: true, force: true })
+    await rm(join(codexHome, 'plugins/cache/local/demo/1.10.0'), { recursive: true, force: true })
+    await putVersion('2.0.0-alpha.2', 'version-alpha-2')
+    await putVersion('2.0.0-alpha.10', 'version-alpha-10')
+    assert.deepEqual(
+      discoverHostSkills({ codexHome, cwd, home: join(root, 'home') }).map((skill) => skill.name),
+      ['demo:version-alpha-10'],
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

@@ -35,7 +35,11 @@ export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkill
   const codexHome = skillRoot
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
   const pathlessHostSkills = options.pathlessHostSkills === true
-  const { rootLines, available, hasPackages } = buildSkillsCatalog(codexHome, dshSkills, { cwd, pathlessHostSkills })
+  const { rootLines, available, hasPackages } = buildSkillsCatalog(codexHome, dshSkills, {
+    cwd,
+    pathlessHostSkills,
+    trustProject: options.trustProject === true,
+  })
   const skillRoots = rootLines.join('\n')
   const packageUsage = hasPackages
     ? `\n${PACKAGE_GUIDANCE}`
