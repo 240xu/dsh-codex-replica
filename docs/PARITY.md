@@ -145,10 +145,12 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
   so non-default DSH sandbox/approval policies render their own Codex text.
 - `environment_context` shape: `<cwd>`, `<shell>`, `<current_date>`,
   `<timezone>`, disabled/unrestricted filesystem block, and full-access
-  permission profile. `environmentTimezone` (or `environment_timezone`) on the
-  preset config or a bridge binding overrides the timezone and matching date
-  for deployments whose egress/account zone differs from the host; the default
-  remains the host local timezone.
+  permission profile. Subscription bindings resolve the timezone and matching
+  date automatically from the account proxy's exit location (cached per proxy
+  URL), with each subagent assigned its own proxy from the account candidate
+  rotation; `environmentTimezone` (or `environment_timezone`) may force a
+  static IANA zone or `auto`, while API-key bindings default to the host local
+  timezone.
 - AGENTS.md discovery order (project root → cwd, `AGENTS.override.md` preferred
   over `AGENTS.md`, 32 KiB budget, `--- project-doc ---` separator).
 - Tool names, descriptions and parameter schemas for the implemented tools are
@@ -1904,4 +1906,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 679 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 683 passing)

@@ -43,6 +43,10 @@ import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalToke
 import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
 import { formatAgentModelOverrides, parentModelFromAgent } from './agent-models.js'
 import { lookupSubagentPath, rememberExplicitResume, rememberSubagentPath } from './subagent-paths.js'
+import {
+  aliasSubagentProxyAssignment,
+  beginSubagentProxyAssignment,
+} from './subagent-proxy.js'
 import { aliasChildFork, captureChildForkSnapshot, lookupResponseToolItem } from './fork-history.js'
 import { encodeV2Deliveries, isPlaintextToolCall } from './multiagent-v2-messages.js'
 import { profileFor } from './model-profiles.js'
@@ -2418,6 +2422,7 @@ export function registerTools(ctx, config = {}) {
           dshAgentName = taskNameToDshName(taskName, canonicalTaskPath)
         }
         const reservedChildId = randomUUID()
+        beginSubagentProxyAssignment(reservedChildId, { rootId: rootInfo.rootId })
         if (rliteSpawn) {
           const prePathInfo = {
             taskName,
@@ -2485,6 +2490,14 @@ export function registerTools(ctx, config = {}) {
           ...(rliteSpawn ? { taskName, taskPath: canonicalTaskPath } : {}),
         }
         multiAgents.set(String(activation.childId), entry)
+        aliasSubagentProxyAssignment([
+          reservedChildId,
+          activation.childId,
+          activation.sessionId,
+          activation.childSessionId,
+          activation.handle?.agent?.id,
+          activation.handle?.agent?.session?.id,
+        ], reservedChildId)
         const childPathInfo = {
           taskName: rliteSpawn ? taskName : undefined,
           taskPath: rliteSpawn ? canonicalTaskPath : undefined,

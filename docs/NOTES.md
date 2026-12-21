@@ -728,6 +728,24 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       hook snapshot event differs (official SessionStart vs DSH SessionEnd) while
       compacted records/PostCompact items match; official 0.179.0 still has no
       top-level `compacted.context_window_id`.
+23. [x] **Account-proxy timezone injection and per-subagent proxy assignment**
+    — subscription bindings now resolve the `<environment_context>` timezone
+    (and matching `current_date`, plus hook shadow context) from the active
+    account proxy's exit location instead of a hardcoded zone. Proxy
+    candidates follow the native account-proxy store order (env override →
+    account primary/backup → plugin default → legacy dedicated file). Each
+    subagent spawned by `spawn_agent` receives its own proxy assignment from
+    that candidate rotation (main sessions use candidate 0; children use
+    successive candidates, persisted under
+    `$DSH_HOME/state/codex-replica/subagent-proxies.json` and matched across
+    aliases/restarts), and its model requests and environment timezone use the
+    assigned proxy. Proxy timezones are looked up through the proxy itself
+    (`ipwho.is` with `api.ip.sb` fallback), cached per proxy URL in memory and
+    a hashed disk cache under `$DSH_HOME/state/codex-replica/proxy-timezones.json`,
+    with stale-cache/host fallback. `environmentTimezone` accepts a static
+    override or `auto`; API-key bindings keep host timezone. Added unit tests
+    for candidate precedence, subagent rotation/aliases, cached lookup/stale
+    fallback, and per-subagent proxy timezone selection (unit suite 683 tests).
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

@@ -17,8 +17,25 @@ import {
   parseReviewInput,
   reviewRequestMessageForTarget,
 } from './review.js'
-import { getConfiguredEnvironmentTimezone, getConfiguredReviewModel, resolveAgentProvider } from './preset-config.js'
-import { localDateInTimezone, resolveEnvironmentTimezone } from './environment-timezone.js'
+import {
+  getAnyResolvedEnvironmentTimezone,
+  getConfiguredEnvironmentTimezone,
+  getConfiguredReviewModel,
+  getResolvedEnvironmentTimezone,
+  rememberResolvedEnvironmentTimezone,
+  resolveAgentProvider,
+} from './preset-config.js'
+import {
+  isAutoEnvironmentTimezone,
+  localDateInTimezone,
+  resolveEnvironmentTimezone,
+} from './environment-timezone.js'
+import {
+  rememberSessionEnvironmentTimezone,
+  resolveProxyTimezoneForSession,
+  sessionEnvironmentTimezone,
+} from './proxy-timezone.js'
+import { subagentProxyIndexForSession } from './subagent-proxy.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
@@ -332,24 +349,68 @@ function contextFingerprint(cwd, policy, timezone) {
   return JSON.stringify(contextSnapshot(cwd, policy, timezone))
 }
 
-function configuredEnvironmentTimezoneFor(payload, options) {
+async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
   const raw = options?.rawConfig?.environmentTimezone ?? options?.rawConfig?.environment_timezone
-  if (typeof raw === 'string' && raw.trim().length > 0) return raw
+  if (typeof raw === 'string' && raw.trim().length > 0 && !isAutoEnvironmentTimezone(raw)) return raw
+  let provider
   try {
-    return getConfiguredEnvironmentTimezone(resolveAgentProvider(payload?.agent, payload?.modelSelection))
+    provider = resolveAgentProvider(payload?.agent, payload?.modelSelection)
   } catch {
-    return undefined
+    provider = undefined
   }
+  let configured
+  try {
+    configured = getConfiguredEnvironmentTimezone(provider)
+  } catch {
+    configured = undefined
+  }
+  if (typeof configured === 'string' && configured.trim().length > 0 && !isAutoEnvironmentTimezone(configured)) {
+    return configured
+  }
+  if (!isAutoEnvironmentTimezone(raw) && !isAutoEnvironmentTimezone(configured)) return undefined
+  const session = payload?.agent?.session
+  const sessionId = String(session?.id ?? payload?.agent?.id ?? '')
+  const header = session?.header
+  const isSubagent = header?.origin === 'subagent'
+    || typeof header?.parentSession === 'string'
+    || subagentProxyIndexForSession(sessionId) !== undefined
+  try {
+    const resolved = await resolveProxyTimezoneForSession(ctx, {
+      sessionId,
+      isSubagent,
+      env: options?.rawConfig?.env,
+    })
+    if (typeof resolved === 'string' && resolved.length > 0) {
+      rememberSessionEnvironmentTimezone([payload?.agent?.id, session?.id, sessionId], resolved)
+      if (typeof provider === 'string' && provider.length > 0) {
+        rememberResolvedEnvironmentTimezone(provider, resolved)
+      }
+      return resolved
+    }
+  } catch {
+    // A proxy plan/lookup failure falls back to cached or host-local time.
+  }
+  return sessionEnvironmentTimezone(sessionId)
+    ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
+    ?? getAnyResolvedEnvironmentTimezone()
 }
 
 function environmentTimezoneForAgent(agent, options = {}) {
   const raw = options.rawConfig?.environmentTimezone ?? options.rawConfig?.environment_timezone
-  if (typeof raw === 'string' && raw.trim().length > 0) return raw
+  if (typeof raw === 'string' && raw.trim().length > 0 && !isAutoEnvironmentTimezone(raw)) return raw
+  let provider
   try {
-    return getConfiguredEnvironmentTimezone(resolveAgentProvider(agent))
+    provider = resolveAgentProvider(agent)
   } catch {
-    return undefined
+    provider = undefined
   }
+  const configured = getConfiguredEnvironmentTimezone(provider)
+  if (typeof configured === 'string' && configured.trim().length > 0 && !isAutoEnvironmentTimezone(configured)) {
+    return configured
+  }
+  return sessionEnvironmentTimezone(agent?.session?.id ?? agent?.id)
+    ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
+    ?? getAnyResolvedEnvironmentTimezone()
 }
 
 function makeWorldStateMessage(parts) {
@@ -930,7 +991,7 @@ export function registerContext(ctx, state = {
     // as prompts. Recognize them here so the replica behaves the same on every
     // surface, and keep them out of the model-visible history.
     const agentKey = String(payload.agent.id)
-    const environmentTimezone = configuredEnvironmentTimezoneFor(payload, options)
+    const environmentTimezone = await configuredEnvironmentTimezoneFor(ctx, payload, options)
     const reviewModelSetting = getConfiguredReviewModel(
       resolveAgentProvider(payload.agent, payload.modelSelection),
     )

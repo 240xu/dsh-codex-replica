@@ -95,6 +95,11 @@ import {
   parseMcpToolName,
 } from './mcp-tools.js'
 import { proxyFetch, resolveSubscriptionAuth, resolveSubscriptionProxy, subscriptionEndpoint, subscriptionHeaders } from './subscription-auth.js'
+import {
+  rememberSessionSubscriptionAccount,
+  resolveSubscriptionProxyPlan,
+  sessionLooksLikeSubagent,
+} from './subscription-proxy.js'
 import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING } from './codex-headers.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
@@ -3078,7 +3083,26 @@ export async function* streamResponses(ctx, options, config = {}) {
   let subscriptionAuth
   if (subscription) {
     try {
-      subscriptionAuth = config.__subscriptionAuth ?? await resolveSubscriptionAuth(ctx, { ...config, __signal: options.signal })
+      let authProxy
+      if (config.__proxy === undefined) {
+        try {
+          const plan = await resolveSubscriptionProxyPlan(ctx, {
+            sessionId: options.sessionId,
+            env: config.env ?? process.env,
+          })
+          authProxy = plan.candidates[0]
+        } catch {
+          authProxy = undefined
+        }
+      }
+      subscriptionAuth = config.__subscriptionAuth ?? await resolveSubscriptionAuth(ctx, {
+        ...config,
+        ...(authProxy === undefined ? {} : { __proxy: authProxy }),
+        __signal: options.signal,
+      })
+      if (subscriptionAuth?.accountId !== undefined) {
+        rememberSessionSubscriptionAccount(options.sessionId, subscriptionAuth.accountId)
+      }
     } catch (error) {
       yield failureChunk(error?.message ?? String(error), options.signal)
       return
@@ -3431,7 +3455,18 @@ export async function* streamResponses(ctx, options, config = {}) {
   if (subscription) {
     let proxy
     try {
-      proxy = config.__proxy ?? resolveSubscriptionProxy(config.env ?? process.env)
+      proxy = config.__proxy
+      if (proxy === undefined) {
+        const plan = await resolveSubscriptionProxyPlan(ctx, {
+          sessionId: options.sessionId,
+          accountId: subscriptionAuth?.accountId,
+          isSubagent: sessionLooksLikeSubagent(ctx, options.sessionId),
+          env: config.env ?? process.env,
+        })
+        if (plan.error !== undefined) throw plan.error
+        proxy = plan.proxy ?? plan.candidates[0]
+        if (proxy === undefined) proxy = resolveSubscriptionProxy(config.env ?? process.env)
+      }
     } catch (error) {
       clearIdle()
       yield failChunk(error?.message ?? String(error), options.signal)

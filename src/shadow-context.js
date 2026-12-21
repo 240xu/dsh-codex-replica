@@ -28,8 +28,16 @@ import {
 } from './rlite-tools.js'
 import { contextWindowIdsFor, getTokenBudgetRuntimeConfig, uuidFrom } from './token-budget-runtime.js'
 import { renderContextWindowBlocks } from './token-budget.js'
-import { getDefaultConfiguredEnvironmentTimezone } from './preset-config.js'
-import { localDateInTimezone, resolveEnvironmentTimezone } from './environment-timezone.js'
+import {
+  getAnyResolvedEnvironmentTimezone,
+  getDefaultConfiguredEnvironmentTimezone,
+} from './preset-config.js'
+import {
+  isAutoEnvironmentTimezone,
+  localDateInTimezone,
+  resolveEnvironmentTimezone,
+} from './environment-timezone.js'
+import { sessionEnvironmentTimezone } from './proxy-timezone.js'
 
 function xmlEscape(value) {
   return String(value)
@@ -48,15 +56,25 @@ function localTimeZone(timezone) {
   return resolveEnvironmentTimezone(timezone)
 }
 
+function defaultShadowTimezone(sessionId) {
+  const session = sessionEnvironmentTimezone(sessionId)
+  if (session !== undefined) return session
+  const configured = getDefaultConfiguredEnvironmentTimezone()
+  if (typeof configured === 'string' && configured.trim().length > 0 && !isAutoEnvironmentTimezone(configured)) {
+    return configured
+  }
+  return getAnyResolvedEnvironmentTimezone()
+}
+
 /** Official Codex environment_context fields (context.js-equivalent). */
-export function shadowEnvironmentParts(cwd, policy, timezone = getDefaultConfiguredEnvironmentTimezone()) {
+export function shadowEnvironmentParts(cwd, policy, timezone) {
   const shell = basename(process.env.SHELL || 'bash')
   const roots = normalizedWorkspaceRoots(policy, cwd)
   const renderedRoots = roots.length > 0 ? roots : [cwd]
   const workspaceRoots = renderedRoots.map((root) => `<root>${xmlEscape(root)}</root>`).join('')
   const filesystem = `<filesystem><workspace_roots>${workspaceRoots}</workspace_roots>`
     + `${environmentPermissionParts(policy, cwd)}</filesystem>`
-  const resolvedTimezone = localTimeZone(timezone)
+  const resolvedTimezone = localTimeZone(timezone ?? defaultShadowTimezone())
   return {
     cwd: xmlEscape(cwd),
     rawCwd: cwd,
@@ -448,7 +466,7 @@ export function buildInitialShadowContext(options = {}) {
       metaOptions,
     ),
   }
-  const envParts = shadowEnvironmentParts(cwd, policy)
+  const envParts = shadowEnvironmentParts(cwd, policy, options.environmentTimezone ?? sessionEnvironmentTimezone(sessionId))
   const envContextText = shadowEnvironmentContext(cwd, envParts)
   const agents = options.agentsMd !== undefined ? options.agentsMd : shadowAgentsMd(cwd)
   const catalog = shadowModelCatalogHashes({

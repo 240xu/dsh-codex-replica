@@ -10,6 +10,7 @@ import { codeModeAllToolsSchemaEnabled } from './all-tools.js'
 let presetTransportConfig = {}
 const bridgeReviewModels = new Map()
 const bridgeEnvironmentTimezones = new Map()
+const resolvedEnvironmentTimezones = new Map()
 
 export function registerBridgeEnvironmentTimezone(provider, value) {
   if (typeof provider !== 'string' || provider.length === 0) return () => {}
@@ -45,6 +46,26 @@ export function getDefaultConfiguredEnvironmentTimezone() {
   }
   for (const value of bridgeEnvironmentTimezones.values()) return value
   return undefined
+}
+
+export function rememberResolvedEnvironmentTimezone(provider, timezone) {
+  if (typeof timezone !== 'string' || timezone.trim().length === 0) return
+  if (typeof provider !== 'string' || provider.length === 0) return
+  resolvedEnvironmentTimezones.set(provider, timezone.trim())
+}
+
+export function getResolvedEnvironmentTimezone(provider) {
+  if (typeof provider !== 'string') return undefined
+  return resolvedEnvironmentTimezones.get(provider)
+}
+
+export function getAnyResolvedEnvironmentTimezone() {
+  for (const value of resolvedEnvironmentTimezones.values()) return value
+  return undefined
+}
+
+export function resetResolvedEnvironmentTimezonesForTest() {
+  resolvedEnvironmentTimezones.clear()
 }
 
 export function registerBridgeReviewModel(provider, value) {

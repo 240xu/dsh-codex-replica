@@ -1,0 +1,139 @@
+// Resolve the IANA timezone of a subscription proxy's exit IP. Results are
+// cached per proxy URL (memory + hashed disk cache) so context assembly does
+// not repeatedly query geolocation services.
+
+import { createHash } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { normalizeSubscriptionProxyUrl, dshHomeDir } from './account-proxy.js'
+import { proxyFetch } from './subscription-auth.js'
+import { normalizeEnvironmentTimezone, hostTimeZone } from './environment-timezone.js'
+import { resolveSubscriptionProxyPlan } from './subscription-proxy.js'
+
+const PROXY_TIMEZONE_TTL_MS = 6 * 60 * 60 * 1000
+const LOOKUP_TIMEOUT_MS = 4000
+const cache = new Map()
+const sessionTimezones = new Map()
+let diskLoaded = false
+
+function cacheKey(proxy) {
+  return createHash('sha256').update(String(proxy)).digest('hex').slice(0, 32)
+}
+
+function diskCachePath(env = process.env) {
+  return join(dshHomeDir(env), 'state', 'codex-replica', 'proxy-timezones.json')
+}
+
+function loadDiskCache(env = process.env) {
+  if (diskLoaded) return
+  diskLoaded = true
+  try {
+    const parsed = JSON.parse(readFileSync(diskCachePath(env), 'utf8'))
+    if (parsed && typeof parsed === 'object') {
+      for (const [key, value] of Object.entries(parsed)) {
+        if (value && typeof value.timezone === 'string' && typeof value.checkedAt === 'number') {
+          cache.set(key, { timezone: value.timezone, checkedAt: value.checkedAt })
+        }
+      }
+    }
+  } catch {
+    // No disk cache yet.
+  }
+}
+
+function saveDiskCache(env = process.env) {
+  try {
+    const file = diskCachePath(env)
+    mkdirSync(dirname(file), { recursive: true })
+    const temp = `${file}.${process.pid}.${Date.now()}.tmp`
+    writeFileSync(temp, JSON.stringify(Object.fromEntries(cache)), { encoding: 'utf8', mode: 0o600 })
+    renameSync(temp, file)
+  } catch {
+    // Disk caching is best effort; memory cache remains authoritative.
+  }
+}
+
+function extractTimezone(payload) {
+  const value = payload?.timezone?.id
+    ?? payload?.timezone
+    ?? payload?.time_zone
+    ?? payload?.timeZone
+  return normalizeEnvironmentTimezone(typeof value === 'string' ? value : undefined)
+}
+
+const LOOKUP_ENDPOINTS = [
+  { url: 'https://ipwho.is/', pick: (payload) => payload?.timezone?.id },
+  { url: 'https://api.ip.sb/geoip', pick: (payload) => payload?.timezone },
+]
+
+export async function lookupProxyTimezone(proxy, {
+  env = process.env,
+  fetchImpl = proxyFetch,
+  now = Date.now(),
+  force = false,
+} = {}) {
+  const normalized = normalizeSubscriptionProxyUrl(proxy)
+  if (normalized === undefined) return undefined
+  loadDiskCache(env)
+  const key = cacheKey(normalized)
+  const cached = cache.get(key)
+  if (cached !== undefined && !force && now - cached.checkedAt < PROXY_TIMEZONE_TTL_MS) return cached.timezone
+  for (const endpoint of LOOKUP_ENDPOINTS) {
+    try {
+      const signal = AbortSignal.timeout(LOOKUP_TIMEOUT_MS)
+      const response = await fetchImpl(endpoint.url, {
+        headers: { accept: 'application/json' },
+        signal,
+      }, normalized)
+      if (response === undefined || response === null || response.ok === false) continue
+      const payload = typeof response.json === 'function' ? await response.json() : JSON.parse(await response.text())
+      const timezone = normalizeEnvironmentTimezone(endpoint.pick(payload) ?? extractTimezone(payload))
+      if (timezone !== undefined) {
+        cache.set(key, { timezone, checkedAt: now })
+        saveDiskCache(env)
+        return timezone
+      }
+    } catch {
+      // Try the next lookup endpoint or fall back to the stale cached zone.
+    }
+  }
+  return cached?.timezone
+}
+
+export function rememberSessionEnvironmentTimezone(sessionIds, timezone) {
+  if (typeof timezone !== 'string' || timezone.length === 0) return
+  for (const id of Array.isArray(sessionIds) ? sessionIds : [sessionIds]) {
+    if (id === undefined || id === null) continue
+    sessionTimezones.set(String(id), timezone)
+  }
+}
+
+export function sessionEnvironmentTimezone(sessionId) {
+  if (sessionId === undefined || sessionId === null) return undefined
+  return sessionTimezones.get(String(sessionId))
+}
+
+export function resetProxyTimezoneCacheForTest() {
+  cache.clear()
+  sessionTimezones.clear()
+  diskLoaded = true
+}
+
+export async function resolveProxyTimezoneForSession(ctx, {
+  sessionId,
+  isSubagent,
+  accountId,
+  env = process.env,
+  profileDir,
+  fetchImpl,
+} = {}) {
+  const plan = await resolveSubscriptionProxyPlan(ctx, { sessionId, isSubagent, accountId, env, profileDir })
+  if (plan.error !== undefined) throw plan.error
+  if (plan.proxy === undefined) return undefined
+  return lookupProxyTimezone(plan.proxy, { env, fetchImpl })
+}
+
+export function fallbackEnvironmentTimezone(override) {
+  const normalized = normalizeEnvironmentTimezone(override)
+  return normalized ?? hostTimeZone()
+}

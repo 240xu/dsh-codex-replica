@@ -23,6 +23,11 @@ export function normalizeEnvironmentTimezone(value) {
   }
 }
 
+export function isAutoEnvironmentTimezone(value) {
+  if (typeof value !== 'string') return false
+  return ['auto', 'proxy', 'from-proxy', 'proxy-timezone'].includes(value.trim().toLowerCase())
+}
+
 export function resolveEnvironmentTimezone(override) {
   return normalizeEnvironmentTimezone(override) ?? hostTimeZone()
 }

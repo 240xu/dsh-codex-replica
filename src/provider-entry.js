@@ -284,7 +284,12 @@ export function apply(ctx, config = {}) {
     for (const binding of bindings) {
       if (binding.enabled === false) continue
       disposers.push(registerBridgeReviewModel(binding.provider, binding.reviewModel ?? binding.review_model))
-      disposers.push(registerBridgeEnvironmentTimezone(binding.provider, binding.environmentTimezone ?? binding.environment_timezone))
+      disposers.push(registerBridgeEnvironmentTimezone(
+        binding.provider,
+        binding.environmentTimezone
+          ?? binding.environment_timezone
+          ?? (binding.auth === 'subscription' ? 'auto' : undefined),
+      ))
       const transport = resolveTransport(binding)
       if (transport === 'responses') {
         const adapter = createCodexResponsesAdapter(ctx, { ...binding, provider: binding.provider })
