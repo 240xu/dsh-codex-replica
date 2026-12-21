@@ -788,6 +788,18 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     model-override removal, and wait-disabled role text); extended
     `rlite-multiagent-config-role` with role developer instructions (unit suite
     691 tests).
+26. [x] **Round 12 role feature restrictions and spawn usage hint** — Role
+    config `features.shell_tool = false` now filters `exec_command` and
+    `write_stdin` from child requests (classic top-level tools and the RLite
+    Code Mode nested-tool catalog/sections), with role feature flags stored
+    per spawned child session. `[features.multi_agent_v2] usage_hint_text`
+    appends the configured hint to the V2 `spawn_agent` description using the
+    official leading-whitespace/newline format. Extended
+    `rlite-multiagent-config-role` with role shell-tool restriction and
+    `rlite-multiagent-config-hints` with `usage_hint_text`; verified classic
+    V1 wait timeout schema keeps its fixed defaults even when V2 wait timeout
+    config is present. Added unit tests for role feature propagation and
+    Code Mode section stripping (unit suite 693 tests).
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

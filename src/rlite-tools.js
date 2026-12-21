@@ -186,6 +186,19 @@ export function codeModeExecEntries(tools, config, skillsToolsVisible) {
   return entries
 }
 
+export function removeCodeModeToolSection(description, name) {
+  if (typeof description !== 'string' || description.length === 0) return description
+  const marker = `### \`${name}\`\n`
+  const index = description.indexOf(marker)
+  if (index === -1) return description
+  let start = index
+  if (start >= 2 && description.slice(start - 2, start) === '\n\n') start -= 2
+  const restStart = index + marker.length
+  const next = /\n\n(?:### `|## )/.exec(description.slice(restStart))
+  const end = next === null ? description.length : restStart + next.index
+  return `${description.slice(0, start)}${description.slice(end)}`
+}
+
 // Codex's V1 multi-agent surface exposes list_agent_models as a nested code
 // mode tool inside exec (not as a direct RLite additional tool). Port the
 // missing exec description section for classic-session -> RLite switches.
@@ -347,7 +360,12 @@ export function buildRliteAdditionalTools({
         return {
           ...namespace,
           tools: (namespace.tools ?? []).map((tool) => (tool.name === 'exec'
-            ? { ...tool, description: augmentCodeModeExecDescription(tool.description, entries, config, prefixes, { builtinNamespaces }) }
+            ? {
+              ...tool,
+              description: (Array.isArray(options.disabledNestedTools) ? options.disabledNestedTools : [])
+                .reduce((text, name) => removeCodeModeToolSection(text, name),
+                  augmentCodeModeExecDescription(tool.description, entries, config, prefixes, { builtinNamespaces })),
+            }
             : tool)),
         }
       })

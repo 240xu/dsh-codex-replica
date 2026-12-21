@@ -21,6 +21,7 @@ import {
   serviceTierForSession,
   spawnedAgentSettings,
 } from '../src/multi-agent-runtime.js'
+import { removeCodeModeToolSection } from '../src/rlite-tools.js'
 
 test('parseTomlDocument reads sections, quoted role names, arrays, and inline tables', () => {
   const parsed = parseTomlDocument(`
@@ -168,13 +169,73 @@ test('spawned agent runtime settings follow aliases and reset per test', () => {
   rememberSpawnedAgentSettings(['reserved', 'child-session'], {
     serviceTier: 'priority',
     roleName: 'researcher',
+    features: { shell_tool: false, apps: true },
   })
   assert.equal(serviceTierForSession('child-session'), 'priority')
   assert.equal(spawnedAgentSettings('reserved').roleName, 'researcher')
+  assert.deepEqual(spawnedAgentSettings('reserved').features, { shell_tool: false, apps: true })
   rememberSpawnedAgentSettings('child-session', {})
   assert.equal(serviceTierForSession('child-session'), undefined)
   assert.equal(serviceTierForSession('reserved'), 'priority')
   resetSpawnedAgentSettingsForTest()
+})
+
+test('Code Mode exec description drops disabled nested tool sections', () => {
+  const description = [
+    'Intro',
+    '',
+    '### `apply_patch`',
+    'Patch.',
+    '',
+    'exec tool declaration:',
+    '```ts',
+    'declare const tools: { apply_patch(input: string): Promise<unknown>; };',
+    '```',
+    '',
+    '### `exec_command`',
+    'Shell.',
+    '',
+    'exec tool declaration:',
+    '```ts',
+    'declare const tools: { exec_command(args: {}): Promise<unknown>; };',
+    '```',
+    '',
+    '### `write_stdin`',
+    'Stdin.',
+    '',
+    'exec tool declaration:',
+    '```ts',
+    'declare const tools: { write_stdin(args: {}): Promise<unknown>; };',
+    '```',
+    '',
+    '## clock',
+    'Time.',
+  ].join('\n')
+  const withoutShell = removeCodeModeToolSection(removeCodeModeToolSection(description, 'exec_command'), 'write_stdin')
+  assert.equal(withoutShell.includes('### `exec_command`'), false)
+  assert.equal(withoutShell.includes('### `write_stdin`'), false)
+  assert.equal(withoutShell.includes('### `apply_patch`'), true)
+  assert.equal(withoutShell.includes('## clock'), true)
+  assert.equal(withoutShell.includes('```\n\n\n## clock'), false)
+})
+
+test('V2 spawn description appends configured usage hint after model guidance handling', async () => {
+  const asset = JSON.parse(await readFile(new URL('../assets/gpt-6.3-astra/additional_tools.json', import.meta.url), 'utf8'))
+  let spawn
+  for (const namespace of asset) {
+    for (const tool of namespace.tools ?? []) {
+      if (tool.name === 'spawn_agent') spawn = tool
+    }
+  }
+  const home = await mkdtemp(join(tmpdir(), 'multi-agent-usage-'))
+  await writeFile(join(home, 'config.toml'), `[features.multi_agent_v2]
+usage_hint_text = "CUSTOM-USAGE-HINT"
+expose_spawn_agent_model_overrides = false
+`)
+  const updated = applyV2SpawnToolSpec(spawn, loadMultiAgentConfig({ codexHome: home, env: {} }))
+  assert.equal(updated.description.startsWith('\n        \n        Spawns an agent'), true)
+  assert.equal(updated.description.endsWith('\nCUSTOM-USAGE-HINT'), true)
+  assert.equal(updated.description.includes('inherit your current model'), false)
 })
 
 test('role instructions apply wait, concurrency, and model-override flags', async () => {

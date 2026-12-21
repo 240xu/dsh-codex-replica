@@ -527,6 +527,9 @@ export function applyV2SpawnToolSpec(tool, config) {
   } else {
     delete properties.service_tier
   }
+  if (typeof config?.v2?.usageHintText === 'string') {
+    next.description = `\n        ${next.description}\n${config.v2.usageHintText}`
+  }
   return next
 }
 

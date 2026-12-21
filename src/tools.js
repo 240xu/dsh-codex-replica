@@ -2474,6 +2474,7 @@ export function registerTools(ctx, config = {}) {
           serviceTier: effectiveServiceTier,
           roleName: role.name,
           developerInstructions: role.config?.developer_instructions,
+          features: role.config?.features,
         }
         const rootInfo = await resolveRootInfo(exec.agent, manager)
         const callerId = agentIdOf(exec.agent)

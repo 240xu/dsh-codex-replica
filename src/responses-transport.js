@@ -1194,6 +1194,24 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const isSubagent = !isReview
     && (sessionOrigin === 'subagent'
       || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0))
+  const spawnedSettings = spawnedAgentSettings(options.sessionId)
+  if (isSubagent && spawnedSettings?.features !== undefined) {
+    const disabledTools = new Set()
+    if (spawnedSettings.features.shell_tool === false) {
+      disabledTools.add('exec_command')
+      disabledTools.add('write_stdin')
+    }
+    if (spawnedSettings.features.request_permissions_tool === false) {
+      disabledTools.add('request_permissions')
+    }
+    if (disabledTools.size > 0 && Array.isArray(options.tools)) {
+      options = {
+        ...options,
+        tools: options.tools.filter((tool) => !disabledTools.has(tool?.name)),
+        disabledNestedTools: [...disabledTools],
+      }
+    }
+  }
   const isCompaction = options.purpose === 'compaction'
   const forkSnapshot = isSubagent && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2'
     ? lookupChildFork(options.sessionId)
@@ -1252,7 +1270,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     if (permissions !== undefined) {
       const content = []
-      const roleDeveloperInstructions = spawnedAgentSettings(options.sessionId)?.developerInstructions
+      const roleDeveloperInstructions = spawnedSettings?.developerInstructions
         ?? (isSubagent ? multiAgentConfig.v2.subagentDeveloperInstructions : undefined)
       if (typeof roleDeveloperInstructions === 'string' && roleDeveloperInstructions.length > 0) {
         content.push({ type: 'input_text', text: roleDeveloperInstructions })

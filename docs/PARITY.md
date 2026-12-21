@@ -489,7 +489,10 @@ execution:
   false` removes the tool; `expose_spawn_agent_model_overrides = false`
   removes `list_agent_models`, model overrides, and the fork/model wording;
   `max_concurrent_threads_per_session` updates role slot counts. Remaining
-  role/environment gaps: role feature/skills restrictions, nickname
+  role/environment gaps: role `skills` restrictions (role
+  `features.shell_tool = false` removes `exec_command`/`write_stdin` from child
+  top-level tools and the RLite `exec` nested-tool description; `usage_hint_text`
+  replaces/appends the V2 spawn description), nickname
   candidates, execution-environment filtering when `environment_ids` is
   enabled, fork-history role instruction replacement, and a true queue-only
   cold `send_message`. DSH skills with non-local hosts are treated as
@@ -1923,4 +1926,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 691 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 693 passing)

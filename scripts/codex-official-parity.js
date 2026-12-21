@@ -4159,6 +4159,7 @@ config_file = "./researcher.toml"
   }
 }
 
+
 function rliteMultiAgentConfigRoleScenario() {
   const childMeta = '"agent_name":"/root/worker"'
   const rootMeta = '"agent_name":"/root"'
@@ -4182,7 +4183,7 @@ expose_spawn_agent_model_overrides = true
 description = "Research-focused role."
 config_file = "./researcher.toml"
 `,
-      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\n',
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\nfeatures = { shell_tool = false }\n',
     },
     fixture: {
       maxRequests: 20,
@@ -4288,6 +4289,7 @@ multi_agent_mode_hint_text = "Custom mode."
 root_agent_usage_hint_text = "Root hint."
 subagent_usage_hint_text = "Sub hint."
 subagent_developer_instructions = "SUB-DEV-INSTRUCTIONS"
+usage_hint_text = "CUSTOM-USAGE-HINT"
 `,
     },
     fixture: {

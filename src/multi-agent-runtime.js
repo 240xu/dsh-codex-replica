@@ -12,11 +12,18 @@ export function rememberSpawnedAgentSettings(ids, settings) {
     developerInstructions: typeof settings?.developerInstructions === 'string' && settings.developerInstructions.length > 0
       ? settings.developerInstructions
       : undefined,
+    features: settings?.features !== null && typeof settings?.features === 'object' && !Array.isArray(settings.features)
+      ? Object.fromEntries(Object.entries(settings.features).filter((entry) => typeof entry[1] === 'boolean'))
+      : undefined,
   }
+  if (normalized.features !== undefined && Object.keys(normalized.features).length === 0) normalized.features = undefined
   for (const id of Array.isArray(ids) ? ids : [ids]) {
     if (id === undefined || id === null) continue
     const key = String(id)
-    if (normalized.serviceTier === undefined && normalized.roleName === undefined && normalized.developerInstructions === undefined) {
+    if (normalized.serviceTier === undefined
+      && normalized.roleName === undefined
+      && normalized.developerInstructions === undefined
+      && normalized.features === undefined) {
       sessions.delete(key)
     } else {
       sessions.set(key, normalized)
