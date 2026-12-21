@@ -1524,6 +1524,18 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     if (message.role === 'user') {
       if (message.source?.kind === 'codex-skills') continue
+      if (message.source?.kind === 'codex-content-filter') {
+        const text = textOfContent(message.content)
+        if (text.length > 0) {
+          input.push({
+            type: 'message',
+            id: typeof message.id === 'string' && message.id.length > 0 ? message.id : stableId('msg', text),
+            role: 'developer',
+            content: [{ type: 'input_text', text }],
+          })
+        }
+        continue
+      }
       if (message.source?.kind === 'codex-hook-prompt') {
         const sourceFragments = Array.isArray(message.source.fragments) && message.source.fragments.length > 0
           ? message.source.fragments
@@ -1793,9 +1805,13 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     if (message.role === 'developer') {
       const text = textOfContent(message.content)
       if (text.length > 0) {
+        const messageId = message.source?.kind === 'codex-content-filter'
+          && typeof message.id === 'string' && message.id.length > 0
+          ? message.id
+          : stableId('msg', text)
         input.push({
           type: 'message',
-          id: stableId('msg', text),
+          id: messageId,
           role: 'developer',
           content: [{ type: 'input_text', text }],
         })
@@ -2791,6 +2807,18 @@ function failureChunk(message, signal, options = {}) {
   }
 }
 
+function formatRetryAtUtc(headers, retryAfterMs) {
+  let base = Date.now()
+  const rawDate = headers?.get?.('date')
+  if (typeof rawDate === 'string' && rawDate.length > 0) {
+    const parsed = Date.parse(rawDate)
+    if (Number.isFinite(parsed)) base = parsed
+  }
+  const at = new Date(base + retryAfterMs)
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${at.getUTCFullYear()}-${pad(at.getUTCMonth() + 1)}-${pad(at.getUTCDate())} ${pad(at.getUTCHours())}:${pad(at.getUTCMinutes())}:${pad(at.getUTCSeconds())}`
+}
+
 function retryAfterMsFromHeaders(headers) {
   if (headers === undefined || headers === null) return undefined
   const rawMs = headers.get?.('retry-after-ms')
@@ -2976,6 +3004,64 @@ function canonicalImageGenerationCallItem(item) {
   if (typeof item?.revised_prompt === 'string') out.revised_prompt = item.revised_prompt
   if (typeof item?.result === 'string') out.result = item.result
   return out
+}
+
+const CONTENT_FILTER_GUIDANCE = '<content_filter_guidance>\nYour previous response was blocked by a content filter. Do not treat this as a transient failure or try to reproduce or work around the blocked content through repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later wakes. Briefly explain the limitation and offer a permitted alternative. Continue unrelated authorized work.\n</content_filter_guidance>'
+
+/**
+ * Mirror official Codex's content-filter retry history: each failed attempt
+ * commits its partial assistant message followed by the content-filter
+ * guidance developer message, so the next retry request includes them.
+ */
+function appendContentFilterRetryHistory(ctx, options, config, partialMessages) {
+  try {
+    if (options?.sessionId === undefined || options.sessionId === null) return
+    const session = ctx?.get?.('sessions')?.get?.(String(options.sessionId))
+    if (typeof session?.append !== 'function') return
+    const events = session.snapshotEvents?.() ?? []
+    let turn = 1
+    let step = 1
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      if (events[index]?.type !== 'step/start') continue
+      turn = Number.isSafeInteger(events[index].data?.turn) ? events[index].data.turn : turn
+      step = Number.isSafeInteger(events[index].data?.step) ? events[index].data.step : step
+      break
+    }
+    const provider = typeof config.provider === 'string' && config.provider.length > 0 ? config.provider : 'codex-replica'
+    const model = typeof options.model === 'string' && options.model.length > 0
+      ? options.model
+      : (typeof config.model === 'string' && config.model.length > 0 ? config.model : 'unknown')
+    for (const entry of partialMessages) {
+      if (entry === null || typeof entry !== 'object') continue
+      const text = typeof entry.text === 'string' ? entry.text : ''
+      if (text.length === 0) continue
+      const id = typeof entry.id === 'string' && entry.id.length > 0 ? entry.id : `msg_${randomUUID()}`
+      session.append('assistant/message', {
+        turn,
+        step,
+        message: {
+          id,
+          role: 'assistant',
+          source: {
+            kind: 'model',
+            provider,
+            model,
+            replayState: { response: { messageItems: [{ id, text }] } },
+          },
+          content: [{ type: 'text', text }],
+        },
+        stream: [],
+      }, { surfaceOp: 'append' })
+    }
+    session.append('user/message', {
+      id: `msg_${randomUUID()}`,
+      role: 'user',
+      source: { kind: 'codex-content-filter' },
+      content: [{ type: 'text', text: CONTENT_FILTER_GUIDANCE }],
+    }, { surfaceOp: 'append' })
+  } catch {
+    // Best effort: never fail the model request because retry history could not be persisted.
+  }
 }
 
 /**
@@ -3404,13 +3490,19 @@ export async function* streamResponses(ctx, options, config = {}) {
     } catch {
       // Non-JSON error body; fall back to the raw truncated text.
     }
-    const messageOverride = upstreamMessage === undefined
+    const retryLimitMessage = response.status === 429
+      ? retryAfterMs !== undefined
+        ? `exceeded retry limit, last status: 429 Too Many Requests. Try again at ${formatRetryAtUtc(response.headers, retryAfterMs)} UTC.`
+        : 'exceeded retry limit, last status: 429 Too Many Requests. Try again later. If this keeps happening, check your provider\'s rate limits.'
+      : undefined
+    const messageOverride = retryLimitMessage ?? (upstreamMessage === undefined
       ? undefined
       : response.status >= 500
         ? `stream disconnected before completion: ${upstreamMessage}`
-        : upstreamMessage
+        : upstreamMessage)
     yield failChunk(`Responses error ${response.status}: ${redacted}`, options.signal, {
       status: response.status,
+      ...(response.status === 429 && retryAfterMs === undefined ? { code: 'PI_AI_ERROR' } : {}),
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       ...(upstreamCode !== undefined ? { errorCode: upstreamCode } : {}),
       ...(upstreamMessage !== undefined ? { errorMessage: upstreamMessage } : {}),
@@ -3855,6 +3947,12 @@ export async function* streamResponses(ctx, options, config = {}) {
             responseId: typeof responseInfo.id === 'string' ? responseInfo.id : null,
           }
           modelHook.responseOutput = Array.isArray(responseInfo.output) ? responseInfo.output : undefined
+        }
+        if (contentFilter) {
+          const partialMessages = messageItems
+            .filter((entry) => typeof entry.text === 'string' && entry.text.length > 0)
+            .map((entry) => ({ id: entry.id, text: entry.text }))
+          appendContentFilterRetryHistory(ctx, options, config, partialMessages)
         }
         push(failChunk(message, options.signal, contentFilter ? { code: 'TRANSPORT' } : {}))
         finished = true

@@ -8458,6 +8458,37 @@ function responseIncompleteScenario() {
   }
 }
 
+function responseIncompleteContentFilterScenario() {
+  const msg = messageOutput('msg_partial_filter', 'PARTIAL')
+  const response = {
+    id: 'resp_filter', object: 'response', created_at: 1700000000, status: 'incomplete', error: null,
+    incomplete_details: { reason: 'content_filter' }, instructions: null, max_output_tokens: null, model: 'gpt-5.5',
+    output: [msg], parallel_tool_calls: true, previous_response_id: null, reasoning: { effort: null, summary: null }, store: false,
+    temperature: 1, text: { format: { type: 'text' } }, tool_choice: 'auto', tools: [], top_p: 1, truncation: 'disabled',
+    usage: { input_tokens: 6, input_tokens_details: { cached_tokens: 0 }, output_tokens: 1, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 7 },
+  }
+  const attempt = { done: true, sse: [
+    { type: 'response.created', response: { ...response, status: 'in_progress', output: [], usage: null } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...msg, status: 'in_progress', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'PARTIAL' },
+    { type: 'response.output_item.done', output_index: 0, item: msg },
+    { type: 'response.incomplete', response },
+  ] }
+  return {
+    name: 'response-incomplete-content-filter',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Trigger incomplete filter.',
+    expectCommandFailure: true,
+    fixture: {
+      maxRequests: 20,
+      responses: Array.from({ length: 12 }, () => attempt),
+    },
+  }
+}
+
 function http500RetryScenario() {
   return {
     name: 'http-500-retry',
@@ -8470,6 +8501,24 @@ function http500RetryScenario() {
     fixture: {
       maxRequests: 20,
       responses: Array.from({ length: 12 }, () => ({ status: 'failed', error: { code: 'server_error', message: 'boom' } })),
+    },
+  }
+}
+
+function http429RetryLimitScenario() {
+  return {
+    name: 'http-429-retry-limit',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Trigger HTTP 429 retry limit.',
+    expectCommandFailure: true,
+    fixture: {
+      maxRequests: 1,
+      responses: [
+        { status: 'failed', error: { code: 'server_error', message: 'boom' } },
+      ],
     },
   }
 }
@@ -8783,6 +8832,10 @@ const scenarios = args.scenario === 'tools'
     ? [responseIncompleteScenario()]
   : args.scenario === 'http-500-retry'
     ? [http500RetryScenario()]
+  : args.scenario === 'response-incomplete-content-filter'
+    ? [responseIncompleteContentFilterScenario()]
+  : args.scenario === 'http-429-retry-limit'
+    ? [http429RetryLimitScenario()]
   : args.scenario === 'rlite-async-pending'
     ? [rliteAsyncPendingScenario()]
   : args.scenario === 'rlite-async-answered'

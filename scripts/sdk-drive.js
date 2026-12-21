@@ -437,8 +437,10 @@ async function main() {
     await request('session/wait', { sessionId: activeSessionId })
   }
   if (turnFailure !== undefined) process.stderr.write(`ERROR: ${turnFailure.message}\n`)
+  const suppressContentFilterUsage = turnFailure?.code === 'TRANSPORT'
+    && /Incomplete response returned, reason: content_filter/.test(turnFailure.message ?? '')
   const totalTokens = [...usageByStep.values()].reduce((sum, usage) => sum + usage.inputTokens + usage.outputTokens, 0)
-  if (totalTokens > 0) process.stdout.write(`tokens used\n${totalTokens}\n`)
+  if (totalTokens > 0 && !suppressContentFilterUsage) process.stdout.write(`tokens used\n${totalTokens}\n`)
   await finish()
   if (turnFailure !== undefined) process.exitCode = 1
 }

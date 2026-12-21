@@ -67,6 +67,7 @@ const CODEX_VISIBLE_SOURCE_KINDS = new Set([
   'codex-goal-budget',
   'codex-goal-objective',
   'codex-hook-prompt',
+  'codex-content-filter',
   'codex-model-switch',
   'codex-token-budget',
   'codex-token-budget-reminder',

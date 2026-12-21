@@ -1120,12 +1120,18 @@ test('HTTP failures map to Codex-compatible error codes with status and redactio
     return chunks.find((chunk) => chunk.type === 'finish')
   }
   try {
-    const rate = await run(429, 'too many requests', { 'retry-after-ms': '1500' })
+    const rate = await run(429, 'too many requests', { 'retry-after-ms': '1500', date: 'Mon, 21 Dec 2026 05:00:00 GMT' })
     assert.equal(rate.reason.kind, 'error')
     assert.equal(rate.reason.failure.code, 'RATE_LIMIT')
     assert.equal(rate.reason.failure.status, 429)
     assert.equal(rate.reason.failure.providerRetryAfterMs, 1500)
-    assert.match(rate.reason.failure.message, /429/)
+    assert.equal(rate.reason.failure.message, 'exceeded retry limit, last status: 429 Too Many Requests. Try again at 2026-12-21 05:00:01 UTC.')
+
+    const rateNoRetry = await run(429, '{"error":{"code":"fixture_limit","message":"fixture max requests exceeded"}}')
+    assert.equal(rateNoRetry.reason.kind, 'error')
+    assert.equal(rateNoRetry.reason.failure.code, 'PI_AI_ERROR')
+    assert.equal(rateNoRetry.reason.failure.status, 429)
+    assert.equal(rateNoRetry.reason.failure.message, 'exceeded retry limit, last status: 429 Too Many Requests. Try again later. If this keeps happening, check your provider\'s rate limits.')
 
     const server = await run(500, 'upstream exploded')
     assert.equal(server.reason.failure.code, 'SERVER')
@@ -1799,6 +1805,25 @@ test('image_generation_call replay keeps only items with a string result in outp
   ])
   assert.equal(replayed[0].status, 'failed')
   assert.equal(replayed[1].result, '')
+})
+
+test('content-filter guidance context lifts to a developer item with its preserved id', () => {
+  const guidance = '<content_filter_guidance>\nblocked by filter\n</content_filter_guidance>'
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'prompt' }] },
+      { role: 'user', id: 'msg_guidance_1', source: { kind: 'codex-content-filter' }, content: [{ type: 'text', text: guidance }] },
+    ],
+  }, {})
+  const lifted = body.input.find((item) => item.role === 'developer' && item.content?.[0]?.text === guidance)
+  assert.deepEqual(lifted, {
+    type: 'message',
+    id: 'msg_guidance_1',
+    role: 'developer',
+    content: [{ type: 'input_text', text: guidance }],
+  })
+  assert.equal(body.input.some((item) => item.role === 'user' && item.content?.[0]?.text === guidance), false)
 })
 
 test('subagent sessions carry Codex collab_spawn metadata, child tool set and V1 notification', () => {
