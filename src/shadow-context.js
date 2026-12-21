@@ -28,6 +28,8 @@ import {
 } from './rlite-tools.js'
 import { contextWindowIdsFor } from './token-budget-runtime.js'
 import { renderContextWindowBlocks } from './token-budget.js'
+import { getDefaultConfiguredEnvironmentTimezone } from './preset-config.js'
+import { localDateInTimezone, resolveEnvironmentTimezone } from './environment-timezone.js'
 
 function xmlEscape(value) {
   return String(value)
@@ -38,38 +40,31 @@ function xmlEscape(value) {
     .replaceAll("'", '&apos;')
 }
 
-function localDate() {
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = String(now.getMonth() + 1).padStart(2, '0')
-  const day = String(now.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
+function localDate(timezone) {
+  return localDateInTimezone(timezone)
 }
 
-function localTimeZone() {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Etc/UTC'
-  } catch {
-    return 'Etc/UTC'
-  }
+function localTimeZone(timezone) {
+  return resolveEnvironmentTimezone(timezone)
 }
 
 /** Official Codex environment_context fields (context.js-equivalent). */
-export function shadowEnvironmentParts(cwd, policy) {
+export function shadowEnvironmentParts(cwd, policy, timezone = getDefaultConfiguredEnvironmentTimezone()) {
   const shell = basename(process.env.SHELL || 'bash')
   const roots = normalizedWorkspaceRoots(policy, cwd)
   const renderedRoots = roots.length > 0 ? roots : [cwd]
   const workspaceRoots = renderedRoots.map((root) => `<root>${xmlEscape(root)}</root>`).join('')
   const filesystem = `<filesystem><workspace_roots>${workspaceRoots}</workspace_roots>`
     + `${environmentPermissionParts(policy, cwd)}</filesystem>`
+  const resolvedTimezone = localTimeZone(timezone)
   return {
     cwd: xmlEscape(cwd),
     rawCwd: cwd,
     shell: xmlEscape(shell),
     rawShell: shell,
-    current_date: localDate(),
-    timezone: xmlEscape(localTimeZone()),
-    rawTimezone: localTimeZone(),
+    current_date: localDate(resolvedTimezone),
+    timezone: xmlEscape(resolvedTimezone),
+    rawTimezone: resolvedTimezone,
     filesystem,
   }
 }

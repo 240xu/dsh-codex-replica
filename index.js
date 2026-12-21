@@ -60,6 +60,7 @@ export function apply(ctx, config = {}) {
     functionsNamespaceFunctionPrefixes: config.functionsNamespaceFunctionPrefixes ?? config.functions_namespace_functions_description_prefixes,
     namespaceDescriptions: config.namespaceDescriptions ?? config.namespace_descriptions,
     reviewModel: config.reviewModel ?? config.review_model,
+    environmentTimezone: config.environmentTimezone ?? config.environment_timezone,
     hooksEnabled: config.hooks !== false,
     hookModel: config.hookModel,
     hooksTrustProject: config.hooksTrustProject,

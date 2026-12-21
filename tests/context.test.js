@@ -35,6 +35,26 @@ test('environment context carries Codex cwd, shell, date and full-access filesys
   assert.match(text, /<\/environment_context>$/)
 })
 
+test('environment context honors configured environment timezone overrides', async () => {
+  const { environmentContextParts } = await import('../src/context.js')
+  const { localDateInTimezone } = await import('../src/environment-timezone.js')
+  const {
+    registerBridgeEnvironmentTimezone,
+    getConfiguredEnvironmentTimezone,
+    resetPresetTransportConfig,
+  } = await import('../src/preset-config.js')
+  const parts = environmentContextParts('/tmp/example', undefined, 'America/Los_Angeles')
+  assert.equal(parts.timezone, 'America/Los_Angeles')
+  assert.equal(parts.current_date, localDateInTimezone('America/Los_Angeles'))
+  const invalid = environmentContextParts('/tmp/example', undefined, 'Not/A_Zone')
+  assert.ok(invalid.timezone.length > 0 && invalid.timezone !== 'Not/A_Zone')
+  resetPresetTransportConfig()
+  const dispose = registerBridgeEnvironmentTimezone('codex-replica-subscription', 'America/Los_Angeles')
+  assert.equal(getConfiguredEnvironmentTimezone('codex-replica-subscription'), 'America/Los_Angeles')
+  dispose()
+  assert.equal(getConfiguredEnvironmentTimezone('codex-replica-subscription'), undefined)
+})
+
 test('environment context reflects a confined sandbox policy', async () => {
   const { environmentContextParts } = await import('../src/context.js')
   const parts = environmentContextParts('/tmp/example', { mode: 'workspace-write' })

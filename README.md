@@ -124,8 +124,13 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
 
 - The subscription bridge depends on the installed WSL043
   `dsh-codex-subscription` plugin for login/settings UI and the model catalog;
-  its dedicated proxy file must be configured (`DSH_CODEX_SUBSCRIPTION_PROXY` or
-  `$DSH_HOME/codex-subscription.proxy`, fail-closed).
+  its native account-proxy isolation (or the legacy
+  `DSH_CODEX_SUBSCRIPTION_PROXY` / `$DSH_HOME/codex-subscription.proxy`
+  override) must be configured, fail-closed.
+- Set `environmentTimezone` (or `environment_timezone`) on the `codex-replica`
+  preset config or a bridge binding to override the `<environment_context>`
+  timezone (and matching `current_date`, plus shadow rollouts) without changing
+  the host clock; it defaults to the host local timezone.
 - Model requests shaped by the Codex Responses transport are sent to the
   configured upstream endpoint (ChatGPT backend for subscription bindings or
   the configured OpenAI-compatible endpoint for API-key bindings). The optional

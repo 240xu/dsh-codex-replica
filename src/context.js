@@ -17,7 +17,8 @@ import {
   parseReviewInput,
   reviewRequestMessageForTarget,
 } from './review.js'
-import { getConfiguredReviewModel, resolveAgentProvider } from './preset-config.js'
+import { getConfiguredEnvironmentTimezone, getConfiguredReviewModel, resolveAgentProvider } from './preset-config.js'
+import { localDateInTimezone, resolveEnvironmentTimezone } from './environment-timezone.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
@@ -68,20 +69,12 @@ function deepFreeze(value) {
   return Object.freeze(value)
 }
 
-function localDate() {
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = String(now.getMonth() + 1).padStart(2, '0')
-  const day = String(now.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
+function localDate(timezone) {
+  return localDateInTimezone(timezone)
 }
 
-function localTimeZone() {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Etc/UTC'
-  } catch {
-    return 'Etc/UTC'
-  }
+function localTimeZone(timezone) {
+  return resolveEnvironmentTimezone(timezone)
 }
 
 function findProjectRoot(cwd) {
@@ -159,18 +152,19 @@ export function buildAgentsInstructions(cwd) {
   return `# AGENTS.md instructions for ${cwd}\n\n<INSTRUCTIONS>\n${pieces.join(PROJECT_DOC_SEPARATOR)}\n</INSTRUCTIONS>`
 }
 
-export function environmentContextParts(cwd, policy) {
+export function environmentContextParts(cwd, policy, timezone) {
   const shell = basename(process.env.SHELL || 'bash')
   const roots = normalizedWorkspaceRoots(policy, cwd)
   const renderedRoots = roots.length > 0 ? roots : [cwd]
   const workspaceRoots = renderedRoots.map((root) => `<root>${xmlEscape(root)}</root>`).join('')
   const filesystem = `<filesystem><workspace_roots>${workspaceRoots}</workspace_roots>`
     + `${environmentPermissionParts(policy, cwd)}</filesystem>`
+  const resolvedTimezone = localTimeZone(timezone)
   return {
     cwd: xmlEscape(cwd),
     shell: xmlEscape(shell),
-    current_date: localDate(),
-    timezone: xmlEscape(localTimeZone()),
+    current_date: localDate(resolvedTimezone),
+    timezone: xmlEscape(resolvedTimezone),
     filesystem,
   }
 }
@@ -236,11 +230,11 @@ export function buildAgentsUpdate(previousAgents, nextAgents, cwd) {
   return `${header}\n\n<INSTRUCTIONS>\n${AGENTS_REPLACEMENT_NOTICE}\n\n${inner}\n</INSTRUCTIONS>`
 }
 
-function makeCodexContextMessage(cwd, policy) {
+function makeCodexContextMessage(cwd, policy, timezone) {
   const content = []
   const agents = buildAgentsInstructions(cwd)
   if (agents !== undefined) content.push({ type: 'text', text: agents })
-  content.push({ type: 'text', text: buildEnvironmentContext(cwd, environmentContextParts(cwd, policy)) })
+  content.push({ type: 'text', text: buildEnvironmentContext(cwd, environmentContextParts(cwd, policy, timezone)) })
   return deepFreeze({
     id: randomUUID(),
     role: 'user',
@@ -249,11 +243,11 @@ function makeCodexContextMessage(cwd, policy) {
   })
 }
 
-function contextSnapshot(cwd, policy) {
+function contextSnapshot(cwd, policy, timezone) {
   return {
     cwd,
     agents: buildAgentsInstructions(cwd),
-    environment: environmentContextParts(cwd, policy),
+    environment: environmentContextParts(cwd, policy, timezone),
   }
 }
 
@@ -334,8 +328,28 @@ export function snapshotFromSessionEvents(events) {
   }
 }
 
-function contextFingerprint(cwd, policy) {
-  return JSON.stringify(contextSnapshot(cwd, policy))
+function contextFingerprint(cwd, policy, timezone) {
+  return JSON.stringify(contextSnapshot(cwd, policy, timezone))
+}
+
+function configuredEnvironmentTimezoneFor(payload, options) {
+  const raw = options?.rawConfig?.environmentTimezone ?? options?.rawConfig?.environment_timezone
+  if (typeof raw === 'string' && raw.trim().length > 0) return raw
+  try {
+    return getConfiguredEnvironmentTimezone(resolveAgentProvider(payload?.agent, payload?.modelSelection))
+  } catch {
+    return undefined
+  }
+}
+
+function environmentTimezoneForAgent(agent, options = {}) {
+  const raw = options.rawConfig?.environmentTimezone ?? options.rawConfig?.environment_timezone
+  if (typeof raw === 'string' && raw.trim().length > 0) return raw
+  try {
+    return getConfiguredEnvironmentTimezone(resolveAgentProvider(agent))
+  } catch {
+    return undefined
+  }
 }
 
 function makeWorldStateMessage(parts) {
@@ -803,10 +817,12 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
     if (preStop !== undefined) throw new Error(preStop)
   }
   const fresh = []
+  const environmentTimezone = options.environmentTimezone
+    ?? environmentTimezoneForAgent(agent, options)
   if (contextEnabled) {
     fresh.push(makeTokenBudgetContextMessage(agent, tokenBudget, windowNumber, { agentPath: options.agentPath }))
   }
-  fresh.push(makeCodexContextMessage(cwd, resolvedPolicy))
+  fresh.push(makeCodexContextMessage(cwd, resolvedPolicy, environmentTimezone))
   const compactionId = randomUUID()
   markCompactionHooksHandled(compactionId)
   const lifecycle = {
@@ -914,6 +930,7 @@ export function registerContext(ctx, state = {
     // as prompts. Recognize them here so the replica behaves the same on every
     // surface, and keep them out of the model-visible history.
     const agentKey = String(payload.agent.id)
+    const environmentTimezone = configuredEnvironmentTimezoneFor(payload, options)
     const reviewModelSetting = getConfiguredReviewModel(
       resolveAgentProvider(payload.agent, payload.modelSelection),
     )
@@ -1059,10 +1076,11 @@ export function registerContext(ctx, state = {
           signal: payload.signal,
           hookOptions: options.hookOptions,
           model,
+          environmentTimezone,
         })
         if (reset !== undefined) {
-          state.fingerprints?.set(agentKey, contextFingerprint(reset.cwd, reset.policy))
-          state.snapshots?.set(agentKey, contextSnapshot(reset.cwd, reset.policy))
+          state.fingerprints?.set(agentKey, contextFingerprint(reset.cwd, reset.policy, environmentTimezone))
+          state.snapshots?.set(agentKey, contextSnapshot(reset.cwd, reset.policy, environmentTimezone))
           state.startInjected.add(agentKey)
           return { ...decision, messages }
         }
@@ -1101,11 +1119,11 @@ export function registerContext(ctx, state = {
       const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
       messages = [
         ...(tokenBudgetContextMessage === undefined ? [] : [tokenBudgetContextMessage]),
-        makeCodexContextMessage(cwd, policy),
+        makeCodexContextMessage(cwd, policy, environmentTimezone),
         ...messages,
       ]
-      state.fingerprints?.set(agentKey, contextFingerprint(cwd, policy))
-      state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
+      state.fingerprints?.set(agentKey, contextFingerprint(cwd, policy, environmentTimezone))
+      state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone))
       state.startInjected.add(agentKey)
     } else if (!hasContext && !state.startInjected.has(agentKey) && hasUserMessage) {
       let cwd
@@ -1115,7 +1133,7 @@ export function registerContext(ctx, state = {
         cwd = process.cwd()
       }
       const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
-      const fingerprint = contextFingerprint(cwd, policy)
+      const fingerprint = contextFingerprint(cwd, policy, environmentTimezone)
       if (sessionHasCodexContext(payload.agent)) {
         // Resumed session already carries Codex context; restore the effective
         // snapshot from the durable transcript instead of forgetting it, so
@@ -1131,16 +1149,16 @@ export function registerContext(ctx, state = {
           state.snapshots?.set(agentKey, previous)
         } else {
           state.fingerprints?.set(agentKey, fingerprint)
-          state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
+          state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone))
         }
       } else {
         messages = [
           ...(tokenBudgetContextMessage === undefined ? [] : [tokenBudgetContextMessage]),
-          makeCodexContextMessage(cwd, policy),
+          makeCodexContextMessage(cwd, policy, environmentTimezone),
           ...messages,
         ]
         state.fingerprints?.set(agentKey, fingerprint)
-        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy))
+        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone))
       }
       state.startInjected.add(agentKey)
     } else if (hasUserMessage) {
@@ -1154,11 +1172,11 @@ export function registerContext(ctx, state = {
         cwd = process.cwd()
       }
       const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
-      const fingerprint = contextFingerprint(cwd, policy)
+      const fingerprint = contextFingerprint(cwd, policy, environmentTimezone)
       const previousFingerprint = state.fingerprints?.get(agentKey)
       const previous = state.snapshots?.get(agentKey)
       if (previousFingerprint !== undefined && previousFingerprint !== fingerprint) {
-        const current = contextSnapshot(cwd, policy)
+        const current = contextSnapshot(cwd, policy, environmentTimezone)
         const updateParts = []
         const agentsUpdate = buildAgentsUpdate(previous?.agents, current.agents, cwd)
         if (agentsUpdate !== undefined) updateParts.push(agentsUpdate)

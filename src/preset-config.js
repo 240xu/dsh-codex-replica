@@ -9,6 +9,43 @@ import { codeModeAllToolsSchemaEnabled } from './all-tools.js'
 
 let presetTransportConfig = {}
 const bridgeReviewModels = new Map()
+const bridgeEnvironmentTimezones = new Map()
+
+export function registerBridgeEnvironmentTimezone(provider, value) {
+  if (typeof provider !== 'string' || provider.length === 0) return () => {}
+  const normalized = typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+  const had = bridgeEnvironmentTimezones.has(provider)
+  const previous = bridgeEnvironmentTimezones.get(provider)
+  if (normalized !== undefined) bridgeEnvironmentTimezones.set(provider, normalized)
+  else bridgeEnvironmentTimezones.delete(provider)
+  return () => {
+    if (normalized !== undefined) {
+      if (bridgeEnvironmentTimezones.get(provider) !== normalized) return
+      if (had) bridgeEnvironmentTimezones.set(provider, previous)
+      else bridgeEnvironmentTimezones.delete(provider)
+    } else if (had && !bridgeEnvironmentTimezones.has(provider)) {
+      bridgeEnvironmentTimezones.set(provider, previous)
+    }
+  }
+}
+
+export function getConfiguredEnvironmentTimezone(provider) {
+  if (Object.prototype.hasOwnProperty.call(presetTransportConfig, 'environmentTimezone')) {
+    return presetTransportConfig.environmentTimezone
+  }
+  if (typeof provider === 'string' && bridgeEnvironmentTimezones.has(provider)) {
+    return bridgeEnvironmentTimezones.get(provider)
+  }
+  return undefined
+}
+
+export function getDefaultConfiguredEnvironmentTimezone() {
+  if (Object.prototype.hasOwnProperty.call(presetTransportConfig, 'environmentTimezone')) {
+    return presetTransportConfig.environmentTimezone
+  }
+  for (const value of bridgeEnvironmentTimezones.values()) return value
+  return undefined
+}
 
 export function registerBridgeReviewModel(provider, value) {
   if (typeof provider !== 'string' || provider.length === 0) return () => {}
@@ -79,6 +116,10 @@ export function setPresetTransportConfig(config = {}) {
   if (config.codeModeAllToolsSchema !== undefined || config.features?.code_mode_all_tools_schema !== undefined) {
     next.codeModeAllToolsSchema = codeModeAllToolsSchemaEnabled(config)
   }
+  const environmentTimezone = config.environmentTimezone ?? config.environment_timezone
+  if (typeof environmentTimezone === 'string' && environmentTimezone.trim().length > 0) {
+    next.environmentTimezone = environmentTimezone.trim()
+  }
   const reviewModel = config.reviewModel ?? config.review_model
   // Preserve the exact configured slug: official model lookup is case- and
   // whitespace-sensitive (longest prefix / namespaced suffix matching).
@@ -110,6 +151,7 @@ export function presetConfigOverrides(config = {}) {
   const overrides = {}
   for (const key of [
     'mcpTools', 'extraTools', 'includeDshSkills', 'hostSkillsRead', 'pathlessHostSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel', 'indirectDescriptionPrefixes', 'functionsNamespaceFunctionPrefixes', 'namespaceDescriptions',
+    'environmentTimezone',
     'hooksEnabled', 'hookModel', 'hooksTrustProject', 'hooksBypassTrust', 'hookStates', 'hookOutputDir',
     'codexProfile', 'sessionFlagsToml', 'requirementsLayers', 'requirementsPath',
   ]) {
