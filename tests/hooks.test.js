@@ -4183,3 +4183,61 @@ test('Round 8 RLite initial items, custom model catalog, and compaction sidecar 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('Round 9 compaction sidecar cold-resumes/recovers and token-budget initial context matches official', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-round9-'))
+  try {
+    const outputs = join(dir, 'outputs')
+    rememberCompactionResponseId('sess-r9-multi', 'resp-a', { hookOutputDir: outputs })
+    clearCompactionResponseIds('sess-r9-multi')
+    rememberCompactionResponseId('sess-r9-multi', 'resp-b', { hookOutputDir: outputs })
+    const sidecar = join(outputs, '.state', 'compaction-response-ids', 'sess-r9-multi.json')
+    assert.deepEqual(JSON.parse(await readFile(sidecar, 'utf8')), {
+      version: 1,
+      responseIds: ['resp-a', 'resp-b'],
+    })
+    clearCompactionResponseIds('sess-r9-multi')
+    assert.equal(compactionResponseIdFor('sess-r9-multi', 0, { hookOutputDir: outputs }), 'resp-a')
+    assert.equal(compactionResponseIdFor('sess-r9-multi', 1, { hookOutputDir: outputs }), 'resp-b')
+    assert.equal(compactionResponseIdFor('sess-r9-multi', 2, { hookOutputDir: outputs }), null)
+    const sidecarDir = dirname(sidecar)
+    const { readdir } = await import('node:fs/promises')
+    assert.equal((await readdir(sidecarDir)).some((name) => name.includes('.tmp-')), false)
+
+    const corruptSidecar = join(outputs, '.state', 'compaction-response-ids', 'sess-r9-corrupt.json')
+    await mkdir(dirname(corruptSidecar), { recursive: true, mode: 0o700 })
+    await writeFile(corruptSidecar, '{bad json', 'utf8')
+    clearCompactionResponseIds('sess-r9-corrupt')
+    assert.equal(compactionResponseIdFor('sess-r9-corrupt', 0, { hookOutputDir: outputs }), null)
+    rememberCompactionResponseId('sess-r9-corrupt', 'resp-c', { hookOutputDir: outputs })
+    clearCompactionResponseIds('sess-r9-corrupt')
+    assert.equal(compactionResponseIdFor('sess-r9-corrupt', 0, { hookOutputDir: outputs }), 'resp-c')
+    assert.deepEqual(JSON.parse(await readFile(corruptSidecar, 'utf8')).responseIds, ['resp-c'])
+
+    const { resetTokenBudgetRuntime, setTokenBudgetRuntimeConfig } = await import('../src/token-budget-runtime.js')
+    setTokenBudgetRuntimeConfig({ enabled: true, contextWindowAsToolOutput: true })
+    try {
+      const context = buildInitialShadowContext({
+        sessionId: 'sess-r9-tb',
+        cwd: dir,
+        model: 'gpt-5.5',
+        policy: { mode: 'read-only', workspaceRoot: dir, approval: 'ask' },
+        turnId: '11111111-1111-4111-8111-111111111111',
+        time: 1700000000.5,
+      })
+      assert.equal(context.worldState.state.context_window, '/root')
+      const last = context.initialResponseItems.at(-1)
+      assert.equal(last.type, 'function_call_output')
+      assert.equal(last.name, 'thread_hint')
+      assert.equal(last.namespace, 'agent')
+      assert.match(last.output, /^Agent name: \/root\nFirst context window id: /)
+      assert.equal(last.internal_chat_message_metadata_passthrough.turn_id, '11111111-1111-4111-8111-111111111111')
+      assert.equal(last.internal_chat_message_metadata_passthrough.create_time, 1700000000.5)
+      assert.equal(context.initialTokenBudgetItem, last)
+    } finally {
+      resetTokenBudgetRuntime()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

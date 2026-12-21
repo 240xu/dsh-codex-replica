@@ -674,6 +674,61 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       assertions; official 0.179.0 still has no top-level
       `compacted.context_window_id`.
 
+22. [x] **Round 9 shadow residual convergence (resumed model-switch items,
+    RLite compaction replacement history, item_completed rows, token-budget
+    notices/context, compaction response-ID retries)** — implemented from
+    official 0.179.0 cold-resume probes:
+    - RLite resumed model switches now materialize the official SessionStart
+      sequence (`thread_settings_applied`, `task_started`, separate developer
+      items `model.instructions` 18288 / `multi_agent.role_instructions` 2160 /
+      `multi_agent.mode_instructions` 271, `world_state` patch, `turn_context`);
+      classic resumed `<model_switch>` also appears at SessionStart. The
+      pending pre-model `codex-model-switch` message is suppressed when the
+      synthetic items were already emitted, and classic/RLite model-switch
+      strict scenarios compare per-snapshot line sequences, developer
+      items/metadata, item_completed, and response items.
+    - RLite cold-resume compaction (`shadow-compaction-comp-hash-change`
+      classic→RLite and `shadow-compaction-model-downshift` RLite→RLite) builds
+      the official developer replacement shape: legacy vs full RLite
+      `additional_tools`, `model.base_instructions`, skills/permissions/tools
+      using the session tools map, role/mode only for v2 sessions,
+      environment, retained user and summary, with official history-sequence
+      base and RLite post-compaction `world_state` (including
+      `top_level_tools` and legacy `multi_agent_mode: {}`), and
+      `latest_token_usage_record.model` following the active compaction model.
+      Both scenarios pass strict compacted-record comparison.
+    - Shadow now emits official line-level `item_completed` rows: UserMessage
+      after user messages, AgentMessage before assistant text items,
+      CommandExecution parsed from exec tool output (command/cwd/parsed_cmd/
+      exit_code/aggregated_output/source/duration), and ContextCompaction after
+      compaction context (including token-budget rollovers); item
+      payloads/order are compared in strict scenarios, including post-turn and
+      mid-turn transcripts.
+    - Token-budget context/notice alignment: `world_state.context_window`
+      (`/root`), initial `function_call_output` (`thread_hint`/agent) synthesis
+      for `context_window_as_tool_output`, repeated environment_context
+      suppression after compaction, reminder/fallback developer notices with
+      `token_budget.reminder`/`compaction.auto_fallback_prompt` kinds relocated
+      to the prior turn end in final transcripts, and `shadow-token-budget-
+      fallback-reminder` strict verifier (no compacted record; initial/final
+      line-for-line, intermediate stable fields; notice timing remains a
+      documented cold-resume residual).
+    - Compaction response IDs: transport records at most one ID/window advance
+      per stream even when both `response.completed` and `response.done`/`[DONE]`
+      arrive; sidecar writes use temp+rename atomic replacement, retain index
+      alignment across multiple cold resumes, and recover from malformed files.
+      Added unit tests for multi-compaction/corruption sidecar behavior,
+      token-budget initial context, and duplicate completion events (unit suite
+      667 tests). Hook parity suite now 35 strict scenarios including the three
+      new Round 9 scenarios.
+    - Residuals: token_count row placement during compaction/tool-result
+      streams still differs; token-budget reminder/fallback notices appear only
+      after DSH's next pre-step, so intermediate cold-resume snapshots lack
+      notices that final rebuilt transcripts match; manual warm-followup final
+      hook snapshot event differs (official SessionStart vs DSH SessionEnd) while
+      compacted records/PostCompact items match; official 0.179.0 still has no
+      top-level `compacted.context_window_id`.
+
 ## Host-change-only residuals (not required for model-perceived correctness)
 
 - Goal durable `budget_limited` phase/UI enum (model-facing responses are

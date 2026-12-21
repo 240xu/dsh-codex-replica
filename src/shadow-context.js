@@ -26,7 +26,7 @@ import {
   topLevelToolsHashes,
   wrapMultiAgentTag,
 } from './rlite-tools.js'
-import { contextWindowIdsFor } from './token-budget-runtime.js'
+import { contextWindowIdsFor, getTokenBudgetRuntimeConfig, uuidFrom } from './token-budget-runtime.js'
 import { renderContextWindowBlocks } from './token-budget.js'
 import { getDefaultConfiguredEnvironmentTimezone } from './preset-config.js'
 import { localDateInTimezone, resolveEnvironmentTimezone } from './environment-timezone.js'
@@ -412,7 +412,9 @@ export function buildInitialShadowContext(options = {}) {
   })
   const permissionsText = permissionTextFor(policy)
   const permissionsFragment = `<permissions instructions>\n${permissionsText}\n</permissions instructions>`
-  const toolsMap = deferredToolsMap(model, profile, isSubagent, isReview)
+  const toolsMap = options.toolsMapOverride !== undefined && options.toolsMapOverride !== null
+    ? { ...options.toolsMapOverride }
+    : deferredToolsMap(model, profile, isSubagent, isReview)
   const toolLines = Object.entries(toolsMap).map(([name, description]) => `- ${name}: ${description}`)
   const toolsText = toolLines.length > 0
     ? `<tools>\nDeferred tool namespaces:\n${toolLines.join('\n')}\n</tools>`
@@ -454,14 +456,20 @@ export function buildInitialShadowContext(options = {}) {
     ...catalogOptions,
   })
   const responsesLite = profile?.useResponsesLite === true
+  const legacyRliteSurface = responsesLite
+    && !isReview
+    && profile?.multiAgentVersion === 'v2'
+    && options.legacyRliteSurface === true
   let rliteAssets
   let rliteUsageHintHash
   if (responsesLite) {
     try {
       rliteAssets = loadGpt6Assets(model)
-      const roleRoot = rliteAssets?.roleRoot ?? ''
-      const wrapped = wrapMultiAgentTag(roleRoot, 'multi_agent_role')
-      rliteUsageHintHash = shadowFragmentHash('developer', wrapped)
+      if (!legacyRliteSurface) {
+        const roleRoot = rliteAssets?.roleRoot ?? ''
+        const wrapped = wrapMultiAgentTag(roleRoot, 'multi_agent_role')
+        rliteUsageHintHash = shadowFragmentHash('developer', wrapped)
+      }
     } catch {
       rliteUsageHintHash = undefined
     }
@@ -478,10 +486,6 @@ export function buildInitialShadowContext(options = {}) {
   const hostSkillsRead = transportConfig.hostSkillsRead === true
     || options.pathlessHostSkills === true
   const skillsToolsVisible = (pathlessHostSkills || hostSkillsRead) && transportConfig.skillsInstructions !== false
-  const legacyRliteSurface = responsesLite
-    && !isReview
-    && profile?.multiAgentVersion === 'v2'
-    && options.legacyRliteSurface === true
   const rliteAdditionalTools = responsesLite
     ? buildRliteAdditionalTools({
         rlite: rliteAssets,
@@ -509,6 +513,9 @@ export function buildInitialShadowContext(options = {}) {
     filesystem: envParts.filesystem,
   }
   const agentsSnapshot = agents?.snapshot ?? {}
+  const tokenBudgetRuntime = getTokenBudgetRuntimeConfig()
+  const tokenBudgetActive = tokenBudgetRuntime !== undefined
+  const contextWindowAsToolOutput = tokenBudgetRuntime?.contextWindowAsToolOutput === true
   const worldState = {
     full: true,
     state: {
@@ -519,6 +526,7 @@ export function buildInitialShadowContext(options = {}) {
         model,
         instructions: collaborationInstructions,
       },
+      ...(tokenBudgetActive ? { context_window: options.agentPath ?? '/root' } : {}),
       context_window_guidance: '',
       environments: environmentsState,
       environments_instructions: false,
@@ -597,7 +605,7 @@ export function buildInitialShadowContext(options = {}) {
   if (responsesLite && rliteAdditionalTools.length > 0) {
     initialResponseItems.push({
       type: 'additional_tools',
-      id: `at_${createHash('sha1').update(`shadow-additional-tools\0${sessionId}\0${model}`).digest('hex')}`,
+      id: `at_${uuidFrom(`shadow-additional-tools\0${sessionId}\0${model}`)}`,
       role: 'developer',
       tools: rliteAdditionalTools,
     })
@@ -648,9 +656,31 @@ export function buildInitialShadowContext(options = {}) {
       ),
     })
   }
+  let initialTokenBudgetItem
+  if (tokenBudgetActive && contextWindowAsToolOutput) {
+    const windowIds = contextWindowIdsFor(sessionId, 0)
+    const output = renderContextWindowBlocks({
+      agentPath: options.agentPath ?? '/root',
+      ...windowIds,
+      contextWindowAsToolOutput: true,
+    }).join('\n')
+    initialTokenBudgetItem = {
+      type: 'function_call_output',
+      id: `fco_${uuidFrom(`shadow-token-budget\0${sessionId}\0initial`)}`,
+      name: 'thread_hint',
+      namespace: 'agent',
+      output,
+      internal_chat_message_metadata_passthrough: {
+        ...(typeof options.turnId === 'string' && options.turnId.length > 0 ? { turn_id: options.turnId } : {}),
+        ...(Number.isFinite(options.time) ? { create_time: options.time } : {}),
+      },
+    }
+    initialResponseItems.push(initialTokenBudgetItem)
+  }
   return {
     developerMessage,
     initialResponseItems,
+    initialTokenBudgetItem,
     rliteAdditionalTools,
     rliteModelInstructions,
     envContextText,

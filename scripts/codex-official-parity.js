@@ -966,7 +966,7 @@ function verifyHooksTranscriptRichCaptures({ official, dsh, fail, label }) {
       fail(`${sideLabel}: rich transcript hook sequence mismatch: ${JSON.stringify(entries.map((entry) => entry.event))}`)
     }
     const projected = []
-    for (const entry of entries) {
+    for (const [entryIndex, entry] of entries.entries()) {
       if (entry.transcript_exists !== true || entry.transcript_path_kind !== 'rollout') {
         fail(`${sideLabel}: ${entry.event} transcript missing or not rollout-shaped`)
       }
@@ -1048,8 +1048,92 @@ function canonicalizeShadowCompactedValue(value, key = '') {
   return out
 }
 
+function sortShadowKeys(value) {
+  if (Array.isArray(value)) return value.map(sortShadowKeys)
+  if (value === null || typeof value !== 'object') return value
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortShadowKeys(value[key])]))
+}
+
+function canonicalizeShadowItemCompletedEvent(payload) {
+  const item = payload?.item
+  let canonicalItem
+  if (item?.type === 'UserMessage') {
+    canonicalItem = {
+      type: 'UserMessage',
+      id: '<user-id>',
+      content: canonicalizeShadowCompactedValue(item.content),
+    }
+  } else if (item?.type === 'AgentMessage') {
+    canonicalItem = {
+      type: 'AgentMessage',
+      id: '<agent-id>',
+      content: canonicalizeShadowCompactedValue(item.content),
+    }
+  } else if (item?.type === 'ContextCompaction') {
+    canonicalItem = { type: 'ContextCompaction', id: '<compaction-id>' }
+  } else if (item?.type === 'CommandExecution') {
+    canonicalItem = {
+      ...canonicalizeShadowCompactedValue(item),
+      process_id: '<pid>',
+      duration: '<duration>',
+    }
+  } else {
+    canonicalItem = canonicalizeShadowCompactedValue(item)
+  }
+  return sortShadowKeys({
+    type: payload?.type,
+    thread_id: '<uuid>',
+    turn_id: '<uuid>',
+    item: canonicalItem,
+    started_at_ms: typeof payload?.started_at_ms === 'number' ? '<ms>' : payload?.started_at_ms,
+    completed_at_ms: typeof payload?.completed_at_ms === 'number' ? '<ms>' : payload?.completed_at_ms,
+  })
+}
+
+function canonicalizeShadowItemCompletedEvents(entry, sideLabel, fail) {
+  const assistantIds = new Set(
+    (Array.isArray(entry?.assistant_response_item_ids) ? entry.assistant_response_item_ids : [])
+      .filter((id) => typeof id === 'string' && id.length > 0),
+  )
+  const events = Array.isArray(entry?.item_completed_events) ? entry.item_completed_events : []
+  const canonical = []
+  for (const payload of events) {
+    if (payload?.type !== 'item_completed') {
+      fail(`${sideLabel}: unexpected item_completed payload type: ${JSON.stringify(payload?.type)}`)
+    }
+    if (typeof payload.thread_id !== 'string' || typeof payload.turn_id !== 'string') {
+      fail(`${sideLabel}: item_completed missing thread_id/turn_id`)
+    }
+    if (!Number.isInteger(payload.started_at_ms) || !Number.isInteger(payload.completed_at_ms)) {
+      fail(`${sideLabel}: item_completed timestamps must be integers: ${JSON.stringify(payload)}`)
+    }
+    const item = payload.item
+    if (item === null || typeof item !== 'object' || typeof item.type !== 'string') {
+      fail(`${sideLabel}: item_completed missing item payload`)
+    }
+    if (item.type === 'AgentMessage') {
+      if (typeof item.id !== 'string' || !assistantIds.has(item.id)) {
+        fail(`${sideLabel}: AgentMessage item_completed id does not match an assistant response item: ${JSON.stringify(item.id)}`)
+      }
+    } else if (item.type === 'UserMessage' || item.type === 'ContextCompaction') {
+      if (!UUID_RE.test(String(item.id ?? ''))) {
+        fail(`${sideLabel}: ${item.type} item_completed id is not a UUID: ${JSON.stringify(item.id)}`)
+      }
+    } else if (item.type === 'CommandExecution') {
+      if (typeof item.id !== 'string' || item.id.length === 0) {
+        fail(`${sideLabel}: CommandExecution item_completed missing call id`)
+      }
+    } else {
+      fail(`${sideLabel}: unexpected item_completed item type: ${item.type}`)
+    }
+    canonical.push(canonicalizeShadowItemCompletedEvent(payload))
+  }
+  return canonical
+}
+
 function verifyShadowCompactionCaptures({ official, dsh, fail, label }) {
   const sides = {}
+  const finalSnapshots = {}
   for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
     const sideLabel = `${label} ${side}`
     const entries = parseCaptureJsonl(captures, 'transcript-log.jsonl', sideLabel)
@@ -1141,19 +1225,46 @@ function verifyShadowCompactionCaptures({ official, dsh, fail, label }) {
     } else if (JSON.stringify(postItems) !== JSON.stringify(preItems)) {
       fail(`${sideLabel}: token-budget rollover must not append a compaction-summary response item`)
     }
+    const postEntry = postCompact.at(-1) ?? latestEntry
+    const postItemCompleted = canonicalizeShadowItemCompletedEvents(postEntry, sideLabel, fail)
+    const hasContextCompactionItem = postItemCompleted.some((payload) => payload.item?.type === 'ContextCompaction')
+    if (!hasContextCompactionItem) {
+      fail(`${sideLabel}: PostCompact transcript must contain a ContextCompaction item_completed event`)
+    }
+    const finalEntry = entries.at(-1)
+    finalSnapshots[side] = {
+      event: finalEntry?.event,
+      item_completed_events: canonicalizeShadowItemCompletedEvents(finalEntry, sideLabel, fail),
+    }
     sides[side] = {
       compacted: canonical,
       postcompact_has_compacted: postCompact.some((entry) => (entry.compacted?.length ?? 0) > 0),
       precompact_turn_matches: preCompact.map((entry) => entry.turn_matches_transcript),
       postcompact_turn_matches: postCompact.map((entry) => entry.turn_matches_transcript),
-      precompact_response_items: preCompact.map((entry) => canonicalizeShadowCompactedValue(entry.response_items)),
-      postcompact_response_items: postCompact.map((entry) => canonicalizeShadowCompactedValue(entry.response_items)),
+      precompact_response_items: preCompact.map((entry) => sortShadowKeys(canonicalizeShadowCompactedValue(entry.response_items))),
+      postcompact_response_items: postCompact.map((entry) => sortShadowKeys(canonicalizeShadowCompactedValue(entry.response_items))),
+      postcompact_item_completed_events: postItemCompleted,
       pre_compact_turn_ids_equal: preIds.length > 0 && preIds.every((id) => id === preIds[0]),
       post_compact_turn_ids_equal: postIds.length > 0 && postIds.every((id) => id === postIds[0]),
     }
   }
   if (JSON.stringify(sides.official) !== JSON.stringify(sides.dsh)) {
     fail(`${label}: compacted shadow record mismatch\n- official: ${JSON.stringify(sides.official)}\n- dsh: ${JSON.stringify(sides.dsh)}`)
+  }
+  const truncateThroughContextCompaction = (events) => {
+    const index = events.findIndex((payload) => payload.item?.type === 'ContextCompaction')
+    return index === -1 ? events : events.slice(0, index + 1)
+  }
+  const officialFinal = finalSnapshots.official
+  const dshFinal = finalSnapshots.dsh
+  const officialFinalEvents = officialFinal.event === dshFinal.event
+    ? officialFinal.item_completed_events
+    : truncateThroughContextCompaction(officialFinal.item_completed_events)
+  const dshFinalEvents = officialFinal.event === dshFinal.event
+    ? dshFinal.item_completed_events
+    : truncateThroughContextCompaction(dshFinal.item_completed_events)
+  if (JSON.stringify(officialFinalEvents) !== JSON.stringify(dshFinalEvents)) {
+    fail(`${label}: final item_completed events mismatch\n- official: ${JSON.stringify(officialFinalEvents)}\n- dsh: ${JSON.stringify(dshFinalEvents)}`)
   }
 }
 
@@ -1189,7 +1300,7 @@ function verifyShadowModelSwitchCaptures({ official, dsh, fail, label }) {
       fail(`${sideLabel}: model-switch hook sequence mismatch: ${JSON.stringify(entries.map((entry) => entry.event))}`)
     }
     const projected = []
-    for (const entry of entries) {
+    for (const [entryIndex, entry] of entries.entries()) {
       if (entry.transcript_exists !== true || entry.transcript_path_kind !== 'rollout') {
         fail(`${sideLabel}: ${entry.event} transcript missing or not rollout-shaped`)
       }
@@ -1250,6 +1361,22 @@ function verifyShadowModelSwitchCaptures({ official, dsh, fail, label }) {
         || entry.additional_tools_items[0].digest !== 'e1258cfb450b345b3e42e97388deb973314ac377') {
         fail(`${sideLabel}: ${entry.event} RLite additional_tools item mismatch: ${JSON.stringify(entry.additional_tools_items)}`)
       }
+      if (entryIndex >= 6 && entry.event === 'SessionStart') {
+        if (entry.developer_item_texts.length !== 7
+          || entry.developer_item_texts[4].length !== 18288
+          || entry.developer_item_texts[5].length !== 2160
+          || entry.developer_item_texts[6].length !== 271
+          || JSON.stringify(entry.developer_item_metadata.slice(4).map((item) => item.kinds)) !== JSON.stringify([
+            ['model.instructions'],
+            ['multi_agent.role_instructions'],
+            ['multi_agent.mode_instructions'],
+          ])) {
+          fail(`${sideLabel}: ${entry.event} RLite resumed model-switch developer items mismatch: ${JSON.stringify({
+            lengths: entry.developer_item_texts.map((text) => text.length),
+            kinds: entry.developer_item_metadata.map((item) => item.kinds),
+          })}`)
+        }
+      }
       const worldStates = entry.world_states.map((state) => ({
         full: state.full,
         keys: state.keys,
@@ -1280,12 +1407,16 @@ function verifyShadowModelSwitchCaptures({ official, dsh, fail, label }) {
         hook_model: entry.hook_model,
         base_instructions_model: entry.session_meta_base_instructions_model,
         initial_shape: entry.initial_shape,
+        line_sequence: entry.line_sequence,
         initial_developer_items: entry.developer_item_texts.slice(0, 4),
-        initial_developer_item_metadata: entry.developer_item_metadata.slice(0, 4),
+        developer_item_texts: entry.developer_item_texts,
+        developer_item_metadata: entry.developer_item_metadata,
+        item_completed_events: canonicalizeShadowItemCompletedEvents(entry, sideLabel, fail),
         initial_env_text: entry.initial_env_text,
+        initial_world_state: sortShadowKeys(entry.initial_world_state),
         additional_tools_items: entry.additional_tools_items,
         world_states: worldStates,
-        response_items: entry.response_items,
+        response_items: sortShadowKeys(canonicalizeShadowCompactedValue(entry.response_items)),
       })
     }
     const final = projected.at(-1)
@@ -1393,11 +1524,15 @@ function verifyShadowClassicModelSwitchCaptures({ official, dsh, fail, label }) 
         base_instructions_text: entry.initial_base_instructions_text,
         base_instructions_provenance: entry.initial_base_instructions_provenance,
         initial_shape: entry.initial_shape,
+        line_sequence: entry.line_sequence,
+        developer_item_texts: entry.developer_item_texts,
+        developer_item_metadata: entry.developer_item_metadata,
+        item_completed_events: canonicalizeShadowItemCompletedEvents(entry, sideLabel, fail),
         initial_developer_metadata: entry.developer_item_metadata.slice(0, 1),
-        initial_world_state: entry.initial_world_state,
+        initial_world_state: sortShadowKeys(entry.initial_world_state),
         initial_world_state_keys: entry.initial_world_state_keys,
         world_states: worldStates,
-        response_items: entry.response_items,
+        response_items: sortShadowKeys(canonicalizeShadowCompactedValue(entry.response_items)),
       })
     }
     const finalEntry = entries.at(-1)
@@ -1440,6 +1575,113 @@ function verifyShadowClassicModelSwitchCaptures({ official, dsh, fail, label }) 
   }
   if (JSON.stringify(sides.official) !== JSON.stringify(sides.dsh)) {
     fail(`${label}: classic model-switch shadow transcript mismatch\n- official: ${JSON.stringify(sides.official)}\n- dsh: ${JSON.stringify(sides.dsh)}`)
+  }
+}
+
+function verifyShadowTokenBudgetFallbackReminderCaptures({ official, dsh, fail, label }) {
+  const expectedEvents = ['SessionStart', 'SessionEnd', 'SessionStart', 'SessionEnd']
+  const sides = {}
+  for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
+    const sideLabel = `${label} ${side}`
+    const entries = parseCaptureJsonl(captures, 'transcript-log.jsonl', sideLabel)
+    if (entries.length !== expectedEvents.length
+      || JSON.stringify(entries.map((entry) => entry.event)) !== JSON.stringify(expectedEvents)) {
+      fail(`${sideLabel}: fallback-reminder hook sequence mismatch: ${JSON.stringify(entries.map((entry) => entry.event))}`)
+    }
+    const stable = []
+    const full = []
+    for (const entry of entries) {
+      if (entry.transcript_exists !== true || entry.transcript_path_kind !== 'rollout') {
+        fail(`${sideLabel}: ${entry.event} transcript missing or not rollout-shaped`)
+      }
+      if (side === 'dsh' && entry.transcript_private_mode !== true) {
+        fail(`${sideLabel}: ${entry.event} shadow transcript is not mode 0600`)
+      }
+      if (entry.hook_turn_id !== null && entry.turn_matches_transcript === false) {
+        fail(`${sideLabel}: ${entry.event} hook turn_id does not match transcript turn_context`)
+      }
+      if (Array.isArray(entry.compacted) && entry.compacted.length > 0) {
+        fail(`${sideLabel}: ${entry.event} fallback-reminder must not emit a compacted record`)
+      }
+      if (entry.initial_base_instructions_provenance?.type !== 'model'
+        || entry.initial_base_instructions_provenance?.model !== 'gpt-5.5'
+        || entry.session_meta_base_instructions_model !== 'gpt-5.5') {
+        fail(`${sideLabel}: ${entry.event} base_instructions provenance/model mismatch`)
+      }
+      if (JSON.stringify(entry.initial_world_state_keys) !== JSON.stringify([
+        'agents_md', 'apps_instructions', 'collaboration_mode', 'context_window',
+        'context_window_guidance', 'environments', 'environments_instructions',
+        'git_attribution', 'host_skills', 'managed_developer_instructions', 'model',
+        'model_catalog', 'model_catalog_change', 'multi_agent_mode', 'permissions',
+        'persistent_mode', 'plugins_instructions', 'realtime', 'skills', 'tools',
+      ])) {
+        fail(`${sideLabel}: ${entry.event} fallback-reminder initial world_state keys mismatch: ${JSON.stringify(entry.initial_world_state_keys)}`)
+      }
+      if (entry.initial_world_state?.context_window !== '/root'
+        || entry.initial_world_state?.model !== 'gpt-5.5'
+        || entry.initial_world_state?.model_catalog !== 'ea1a55de2973a50e2e404222c5499c24df5591ed'
+        || entry.initial_world_state?.model_catalog_change !== '1249afa31bb6ca3f3209d8debe2bd75f03e223a0') {
+        fail(`${sideLabel}: ${entry.event} fallback-reminder world_state mismatch: ${JSON.stringify({
+          context_window: entry.initial_world_state?.context_window,
+          model: entry.initial_world_state?.model,
+          model_catalog: entry.initial_world_state?.model_catalog,
+          model_catalog_change: entry.initial_world_state?.model_catalog_change,
+        })}`)
+      }
+      stable.push({
+        event: entry.event,
+        hook_model: entry.hook_model,
+        initial_shape: entry.initial_shape,
+        initial_base_instructions_text: entry.initial_base_instructions_text,
+        initial_world_state: sortShadowKeys(entry.initial_world_state),
+        initial_world_state_keys: entry.initial_world_state_keys,
+        response_items: sortShadowKeys(canonicalizeShadowCompactedValue(entry.response_items)),
+        item_completed_events: canonicalizeShadowItemCompletedEvents(entry, sideLabel, fail),
+        world_states: sortShadowKeys(canonicalizeShadowCompactedValue(entry.world_states)),
+      })
+      full.push({
+        line_sequence: entry.line_sequence,
+        developer_item_texts: entry.developer_item_texts,
+        developer_item_metadata: entry.developer_item_metadata,
+        turn_context_models: entry.turn_contexts.map((context) => `${context.model}:${context.comp_hash}`),
+        response_items: sortShadowKeys(canonicalizeShadowCompactedValue(entry.response_items)),
+        item_completed_events: canonicalizeShadowItemCompletedEvents(entry, sideLabel, fail),
+        world_states: sortShadowKeys(canonicalizeShadowCompactedValue(entry.world_states)),
+      })
+    }
+    const finalEntry = entries.at(-1)
+    const finalDeveloperTexts = finalEntry.developer_item_texts
+    if (!finalDeveloperTexts.includes('Reminder: 0 left')
+      || !finalDeveloperTexts.includes('Save state now.')
+      || JSON.stringify(finalEntry.developer_item_metadata.map((item) => item.kinds)) !== JSON.stringify([
+        ['host_skills.instructions', 'permissions.instructions', 'tools.deferred_namespaces'],
+        ['token_budget.reminder'],
+        ['compaction.auto_fallback_prompt'],
+      ])) {
+      fail(`${sideLabel}: fallback-reminder developer notices mismatch: ${JSON.stringify({
+        texts: finalDeveloperTexts,
+        kinds: finalEntry.developer_item_metadata.map((item) => item.kinds),
+      })}`)
+    }
+    const finalItemTypes = full.at(-1).item_completed_events.map((payload) => payload.item?.type)
+    if (JSON.stringify(finalItemTypes) !== JSON.stringify(['UserMessage', 'AgentMessage', 'UserMessage', 'AgentMessage'])) {
+      fail(`${sideLabel}: fallback-reminder item_completed sequence mismatch: ${JSON.stringify(finalItemTypes)}`)
+    }
+    if (entries.some((entry) => Array.isArray(entry.compacted) && entry.compacted.length > 0)) {
+      fail(`${sideLabel}: fallback-reminder unexpectedly contains compacted records`)
+    }
+    sides[side] = {
+      // The initial SessionStart and final SessionEnd transcripts are
+      // line-for-line comparable. Between them DSH generates token-budget
+      // notices/started-turn context lazily on the next pre-step, so the
+      // intermediate snapshots are compared on stable item/world fields only.
+      initial: { stable: stable[0], full: full[0] },
+      intermediate: stable.slice(1, -1),
+      final: { stable: stable.at(-1), full: full.at(-1) },
+    }
+  }
+  if (JSON.stringify(sides.official) !== JSON.stringify(sides.dsh)) {
+    fail(`${label}: fallback-reminder shadow transcript mismatch\n- official: ${JSON.stringify(sides.official)}\n- dsh: ${JSON.stringify(sides.dsh)}`)
   }
 }
 
@@ -5318,6 +5560,9 @@ const summary = {
   last_turn_context_turn_id: null,
   turn_matches_transcript: null,
   has_task_complete: false,
+  item_completed_events: [],
+  assistant_response_item_ids: [],
+  line_sequence: null,
 }
 const transcript = payload.transcript_path
 if (typeof transcript === 'string' && transcript.length > 0) {
@@ -5327,6 +5572,12 @@ if (typeof transcript === 'string' && transcript.length > 0) {
     summary.transcript_path_kind = /\\/sessions\\/[0-9]{4}\\/[0-9]{2}\\/[0-9]{2}\\/rollout-.*\\.jsonl$/.test(transcript) ? 'rollout' : 'other'
     try { summary.transcript_private_mode = (statSync(transcript).mode & 0o777) === 0o600 } catch {}
     const lines = text.split('\\n').filter((line) => line.length > 0).map((line) => JSON.parse(line))
+    summary.line_sequence = lines.map((line) => {
+      if (line.type === 'response_item') return 'response_item:' + (line.payload?.type ?? '') + ':' + (line.payload?.role ?? '')
+      if (line.type === 'event_msg') return 'event_msg:' + (line.payload?.type ?? '') + (line.payload?.item?.type ? ':' + line.payload.item.type : '')
+      if (line.type === 'world_state') return 'world_state:' + (line.payload?.full ? 'full' : 'patch')
+      return line.type
+    })
     const firstSeven = lines.slice(0, 7).map((line) => {
       if (line.type === 'response_item') return 'response_item:' + (line.payload?.type ?? '') + ':' + (line.payload?.role ?? '')
       if (line.type === 'event_msg') return 'event_msg:' + (line.payload?.type ?? '')
@@ -5351,7 +5602,7 @@ if (typeof transcript === 'string' && transcript.length > 0) {
     if (worldState !== undefined) {
       const selected = {}
       for (const key of [
-        'agents_md', 'apps_instructions', 'collaboration_mode', 'context_window_guidance',
+        'agents_md', 'apps_instructions', 'collaboration_mode', 'context_window', 'context_window_guidance',
         'environments', 'environments_instructions', 'git_attribution', 'host_skills',
         'managed_developer_instructions', 'model', 'multi_agent_mode', 'permissions',
         'multi_agent_usage_hint', 'top_level_tools',
@@ -5391,9 +5642,15 @@ if (typeof transcript === 'string' && transcript.length > 0) {
         })
       }
       if (line.type === 'compacted') summary.compacted.push(line.payload ?? null)
+      if (line.type === 'event_msg' && line.payload?.type === 'item_completed') {
+        summary.item_completed_events.push(line.payload)
+      }
       if (line.type !== 'response_item') continue
       const item = line.payload ?? {}
       summary.response_item_types.push(item.type)
+      if (item.type === 'message' && item.role === 'assistant') {
+        summary.assistant_response_item_ids.push(typeof item.id === 'string' ? item.id : null)
+      }
       if (item.type === 'additional_tools') {
         summary.additional_tools_items.push({
           role: item.role ?? null,
@@ -7228,6 +7485,21 @@ function shadowTokenBudgetAutoResetScenario() {
   return withShadowCompactionHooks(tokenBudgetAutoResetScenario(), 'shadow-token-budget-auto-reset')
 }
 
+function shadowCompactionCompHashChangeScenario() {
+  return withShadowCompactionHooks(compactionCompHashChangeScenario(), 'shadow-compaction-comp-hash-change')
+}
+
+function shadowCompactionModelDownshiftScenario() {
+  return withShadowCompactionHooks(compactionModelDownshiftScenario(), 'shadow-compaction-model-downshift')
+}
+
+function shadowTokenBudgetFallbackReminderScenario() {
+  return {
+    ...withShadowCompactionHooks(tokenBudgetFallbackReminderScenario(), 'shadow-token-budget-fallback-reminder'),
+    verifyCaptures: verifyShadowTokenBudgetFallbackReminderCaptures,
+  }
+}
+
 function shadowTokenBudgetToolOutputRolloverScenario() {
   return withShadowCompactionHooks(tokenBudgetToolOutputRolloverScenario(), 'shadow-token-budget-tool-output-rollover')
 }
@@ -8869,6 +9141,9 @@ function hooksScenarios() {
     shadowCompactionMidTurnScenario(),
     shadowTokenBudgetAutoResetScenario(),
     shadowTokenBudgetToolOutputRolloverScenario(),
+    shadowCompactionCompHashChangeScenario(),
+    shadowCompactionModelDownshiftScenario(),
+    shadowTokenBudgetFallbackReminderScenario(),
     shadowModelSwitchRliteScenario(),
     shadowModelSwitchClassicScenario(),
     hooksEnvExactScenario(),
@@ -9029,6 +9304,12 @@ const scenarios = args.scenario === 'tools'
     ? [shadowTokenBudgetAutoResetScenario()]
   : args.scenario === 'shadow-token-budget-tool-output-rollover'
     ? [shadowTokenBudgetToolOutputRolloverScenario()]
+  : args.scenario === 'shadow-compaction-comp-hash-change'
+    ? [shadowCompactionCompHashChangeScenario()]
+  : args.scenario === 'shadow-compaction-model-downshift'
+    ? [shadowCompactionModelDownshiftScenario()]
+  : args.scenario === 'shadow-token-budget-fallback-reminder'
+    ? [shadowTokenBudgetFallbackReminderScenario()]
   : args.scenario === 'shadow-model-switch-rlite'
     ? [shadowModelSwitchRliteScenario()]
   : args.scenario === 'shadow-model-switch-classic'

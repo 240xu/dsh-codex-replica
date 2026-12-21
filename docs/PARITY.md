@@ -1269,49 +1269,52 @@ provider.
      developer/environment/world_state/base_instructions fields across
      exec_command + apply_patch + reasoning + final message; `hooks-transcript-rich`
      adds AGENTS.md world_state grouping and full `tool_search_output.tools`
-     equality; `shadow-compaction-{auto,manual,token-budget,post-turn,mid-turn}` and
+     equality; `shadow-compaction-{auto,manual,token-budget,post-turn,mid-turn,
+     comp-hash-change,model-downshift}` and
      `shadow-token-budget-{auto-reset,tool-output-rollover}` assert canonical
      compacted records (IDs/sequences normalized, structure/relationships and
-     all deterministic text/usage/model fields strict) plus PreCompact/
-     PostCompact response items; `shadow-model-switch-rlite` asserts RLite
+     all deterministic text/usage/model fields strict), PreCompact/PostCompact
+     response items, and `item_completed` event rows (including
+     ContextCompaction and CommandExecution); `shadow-token-budget-fallback-
+     reminder` asserts the non-compacting token-budget path (no compacted
+     record, tool-output `thread_hint` context, `context_window` world_state,
+     reminder/fallback developer notices, line-level ordering at initial/final
+     snapshots, and item_completed). `shadow-model-switch-rlite` asserts RLite
      initial `additional_tools` response item (digest/namespace/tool list),
-     separate developer response items for model instructions/skills/role/mode,
-     `internal_chat_message_metadata_passthrough` kinds/provenance, initial
-     world_state exact 21 keys and all 15 `top_level_tools` SHA-1 declaration
-     hashes, model-switch world_state patch, per-turn `turn_context`
-     model/`comp_hash` history, response items, and base_instructions
-     provenance across cold resume. `shadow-model-switch-classic` points
-     `$CODEX_HOME/config.toml` at the official `model_catalog_json` fixture and
-     asserts the 21299-character custom template `base_instructions`, catalog
-     change hash `ac203c…`, classic world_state/patch, `turn_context` history,
-     `<model_switch>` developer item/metadata, and base_instructions provenance
-     across cold resume. Model tracking uses DSH `model/selection` events; RLite
+     separate initial developer response items for model
+     instructions/skills/role/mode, `internal_chat_message_metadata_passthrough`
+     kinds/provenance, initial world_state exact 21 keys and all 15
+     `top_level_tools` SHA-1 declaration hashes, per-snapshot line sequence,
+     resumed SessionStart model-switch developer items (18288/2160/271 with
+     `model.instructions`/role/mode kinds), model-switch world_state patch,
+     per-turn `turn_context` model/`comp_hash` history, response items, and
+     base_instructions provenance across cold resume.
+     `shadow-model-switch-classic` points `$CODEX_HOME/config.toml` at the
+     official `model_catalog_json` fixture and asserts the 21299-character
+     custom template `base_instructions`, catalog change hash `ac203c…`,
+     classic world_state/patch, per-snapshot `<model_switch>` developer
+     item/metadata, line sequence, and base_instructions provenance across cold
+     resume. Model tracking uses DSH `model/selection` events; RLite
      `world_state.model` is the official `{model, instructions}` hash object
      with `multi_agent_mode`/`multi_agent_usage_hint` and model-switch patches;
      `turn_context` carries `comp_hash`. Compaction response IDs are persisted
-     to an owner-only `.state/compaction-response-ids/<session>.json` sidecar
-     outside the SessionEnd-cleaned session directory so cold-resumed processes
-     rebuild historical compacted records. Residuals: the shadow is
-     schema/conversation-equivalent, not byte-identical (official
-     item-completed event rows and line-level sequence metadata remain
-     simplified; token metadata now carries official rate_limits shape and
-     model_context_window where the profile provides it; RLite cold-resume
-     compaction `replacement_history` for a classic→RLite or RLite→RLite model
-     switch still uses the classic developer replacement shape and
-     `latest_token_usage_record.model` follows the compaction turn model; token
-     budget reminder/fallback notices are omitted from shadow response items to
-     match official rollout; classic developer text
-     matches); compaction response-id lookup is in-process completion order and
-     can drift after retries/cold resume; official 0.179.0 has no top-level
+     atomically to an owner-only `.state/compaction-response-ids/<session>.json`
+     sidecar outside the SessionEnd-cleaned session directory so cold-resumed
+     processes rebuild historical compacted records; duplicate completion
+     events in one stream record at most one ID/window advance. Residuals: the
+     shadow is schema/conversation-equivalent, not byte-identical (token_count
+     row placement during compaction/tool-result streams still differs from
+     official; token-budget reminder/fallback notices are only materialized once
+     DSH emits them in the next pre-step, so intermediate cold-resume snapshots
+     lack the notices/context that the final rebuilt SessionEnd transcript
+     matches; RLite classic→RLite compaction uses the legacy RLite surface
+     matching official; official 0.179.0 has no top-level
      `compacted.context_window_id` — window identity is represented by
      `first_window_id`/`previous_window_id`/`window_id` and token-budget
-     `context_window` developer messages; a custom official
-     `model_catalog_json` instructions template is not reflected in shadow
-     `base_instructions`; the host-private path
-     prefix differs; official rollout files persist while the shadow is cleaned
-     up; the child shadow emits the initial context before child events exist
-     but its policy/model come from the parent/session defaults at
-     `SubagentStart` time).
+     `context_window` messages; the host-private path prefix differs; official
+     rollout files persist while the shadow is cleaned up; the child shadow
+     emits the initial context before child events exist but its policy/model
+     come from the parent/session defaults at `SubagentStart` time).
    - `turn_id` is a deterministic UUID (SHA-256 of session id + DSH numeric
      turn, formatted as UUID v4) shared by lifecycle/tool/model-request hooks
      and the transcript's `turn_context`; the Responses transport adopts the
@@ -1901,4 +1904,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 677 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 679 passing)

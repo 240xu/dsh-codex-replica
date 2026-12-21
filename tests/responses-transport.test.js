@@ -1069,6 +1069,48 @@ test('compaction window advances only after a completed stream response', async 
   }
 })
 
+test('duplicate compaction completion events record one response id and advance one window', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'test-key'
+  const previousFetch = globalThis.fetch
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { clearCompactionResponseIds, compactionResponseIdFor } = await import('../src/hook-rollout.js')
+  const outputs = await mkdtemp(join(tmpdir(), 'codex-compaction-dup-'))
+  const state = { sessions: new Map() }
+  const options = {
+    model: 'm', sessionId: 'sess-dup', purpose: 'compaction',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+  }
+  const ctx = { get() { return undefined } }
+  try {
+    const completion = { id: 'r-dup', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } }
+    globalThis.fetch = async () => sseResponse([
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'summary' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'summary' }] } },
+      { type: 'response.completed', response: completion },
+      { type: 'response.done', response: completion },
+    ])
+    for await (const _ of streamResponses(ctx, options, { __state: state, hookOutputDir: outputs })) { /* drain */ }
+    assert.equal(compactionResponseIdFor('sess-dup', 0, { hookOutputDir: outputs }), 'r-dup')
+    assert.equal(compactionResponseIdFor('sess-dup', 1, { hookOutputDir: outputs }), null)
+    const next = buildResponsesRequest({ model: 'm', sessionId: 'sess-dup', messages: options.messages }, { __state: state })
+    const meta = JSON.parse(next.client_metadata['x-codex-turn-metadata'])
+    assert.equal(meta.window_number, 1)
+    const sidecar = join(outputs, '.state', 'compaction-response-ids', 'sess-dup.json')
+    assert.deepEqual(JSON.parse(await readFile(sidecar, 'utf8')).responseIds, ['r-dup'])
+    clearCompactionResponseIds('sess-dup')
+  } finally {
+    clearCompactionResponseIds('sess-dup')
+    await rm(outputs, { recursive: true, force: true })
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
 test('side and rewind session headers are not treated as collab_spawn subagents', () => {
   const tools = [
     { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },

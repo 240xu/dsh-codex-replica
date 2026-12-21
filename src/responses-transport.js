@@ -3591,6 +3591,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   let nextIndex = 0
   let finished = false
+  let compactionResponseRemembered = false
   let sawToolCall = false
   const advanceCompactionWindow = () => {
     if (options.purpose !== 'compaction') return
@@ -3598,6 +3599,18 @@ export async function* streamResponses(ctx, options, config = {}) {
     sessionState.windowNumber = (sessionState.windowNumber ?? 0) + 1
     sessionState.contextWindowId = uuidFrom(`${String(options.sessionId)}:${sessionState.windowNumber}`)
     delete sessionState.compactionMetadata
+  }
+  const recordCompactionCompletion = (responseId) => {
+    if (compactionResponseRemembered) return
+    compactionResponseRemembered = true
+    advanceCompactionWindow()
+    if (options.sessionId !== undefined) {
+      rememberCompactionResponseId(
+        String(options.sessionId),
+        responseId,
+        { hookOutputDir: config.hookOutputDir },
+      )
+    }
   }
   const FLAT_NAMESPACE_PREFIXES = new Set(['functions', 'clock', 'collaboration', 'multi_agent_v1', 'goals', 'message_user'])
   const normalizeToolName = (item, fallback) => {
@@ -3966,14 +3979,9 @@ export async function* streamResponses(ctx, options, config = {}) {
         return
       }
       if ((type === 'response.completed' || type === 'response.done') && options.purpose === 'compaction') {
-        advanceCompactionWindow()
-        if (options.sessionId !== undefined) {
-          rememberCompactionResponseId(
-            String(options.sessionId),
-            typeof responseInfo.id === 'string' ? responseInfo.id : (modelHook?.latestResponseId ?? null),
-            { hookOutputDir: config.hookOutputDir },
-          )
-        }
+        recordCompactionCompletion(
+          typeof responseInfo.id === 'string' ? responseInfo.id : (modelHook?.latestResponseId ?? null),
+        )
       }
       let reason
       if (sawToolCall) {
@@ -4035,14 +4043,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         if (blocks.size > 0 || imageGenerationItems.length > 0) {
           if (imageGenerationItems.length > 0) ensureImageGenerationCarrierBlock()
           if (options.purpose === 'compaction') {
-            advanceCompactionWindow()
-            if (options.sessionId !== undefined) {
-              rememberCompactionResponseId(
-                String(options.sessionId),
-                modelHook?.latestResponseId ?? null,
-                { hookOutputDir: config.hookOutputDir },
-              )
-            }
+            recordCompactionCompletion(modelHook?.latestResponseId ?? null)
           }
           persistResponseToolItems()
           const replayState = reasoningReplayState()

@@ -10,10 +10,11 @@
 //      hook consumers, rebuilt from DSH's live session events (plus the
 //      just-completed assistant response at PostModelRequest time).
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
   buildCompactedRecord,
   buildInitialShadowContext,
@@ -26,6 +27,7 @@ import {
   shadowTokenBudgetContext,
 } from './shadow-context.js'
 import { loadGpt6Assets, profileFor } from './model-profiles.js'
+import { buildModelSwitchBlocks } from './model-switch.js'
 import { contextWindowIdsFor, getTokenBudgetRuntimeConfig, uuidFrom } from './token-budget-runtime.js'
 import { deferredToolNamesFromSearchOutput, toolSearchOutputPayload } from './tool-search-output.js'
 import { CODEX_TRANSPORT_DEFAULTS } from './rlite-tools.js'
@@ -157,11 +159,15 @@ function readPersistedCompactionResponseIds(sessionId, options = {}) {
 
 function persistCompactionResponseIds(sessionId, list, options = {}) {
   const path = compactionResponseSidecarPath(sessionId, options)
+  const tempPath = `${path}.tmp-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    writeFileSync(path, `${JSON.stringify({ version: 1, responseIds: list })}\n`, { encoding: 'utf8', mode: 0o600 })
+    writeFileSync(tempPath, `${JSON.stringify({ version: 1, responseIds: list })}\n`, { encoding: 'utf8', mode: 0o600 })
+    try { chmodSync(tempPath, 0o600) } catch { /* best effort */ }
+    renameSync(tempPath, path)
     try { chmodSync(path, 0o600) } catch { /* best effort */ }
   } catch {
+    try { rmSync(tempPath, { force: true }) } catch { /* best effort */ }
     // Persistence is best effort; in-process compaction response ids still work.
   }
 }
@@ -592,6 +598,9 @@ function buildRolloutEntries(session, options = {}) {
   let lastWorldStateModel = initialModel
   let turnActive = false
   const syntheticTurnContextIds = new Set()
+  const syntheticTurnStartedIds = new Set()
+  const syntheticModelSwitchTurnIds = new Set()
+  const callInputs = new Map()
   let currentTurnId = initialTurnId
   let sawTurnStart = false
   let initialContextEmitted = false
@@ -684,7 +693,14 @@ function buildRolloutEntries(session, options = {}) {
       },
     })
   }
-  const pushTurnContext = (turnId, timestampMs, contextModel = turnModel) => {
+  const pushThreadSettingsApplied = (contextModel, timestampMs) => {
+    push(timestampMs, 'event_msg', {
+      type: 'thread_settings_applied',
+      thread_id: sessionId,
+      thread_settings: { model: contextModel, model_provider_id: provider, cwd, reasoning_effort: effort },
+    })
+  }
+  const pushTurnContext = (turnId, timestampMs, contextModel = turnModel, options = {}) => {
     push(timestampMs, 'turn_context', {
       turn_id: turnId,
       root_turn_id: turnId,
@@ -694,11 +710,58 @@ function buildRolloutEntries(session, options = {}) {
       comp_hash: shadowCompHash(contextModel, catalogOptions),
       effort,
     })
-    push(timestampMs, 'event_msg', {
-      type: 'thread_settings_applied',
+    if (options.withThreadSettings !== false) pushThreadSettingsApplied(contextModel, timestampMs)
+  }
+  const pushItemCompleted = (turnId, item, startedMs, completedMs = startedMs) => {
+    push(completedMs, 'event_msg', {
+      type: 'item_completed',
       thread_id: sessionId,
-      thread_settings: { model: contextModel, model_provider_id: provider, cwd, reasoning_effort: effort },
+      turn_id: turnId,
+      item,
+      started_at_ms: Math.round(Number(startedMs) || 0),
+      completed_at_ms: Math.round(Number(completedMs) || 0),
     })
+  }
+  const modelSwitchFollowedByCompaction = (startIndex) => {
+    if (options.preCompact === true) return true
+    for (let index = startIndex + 1; index < events.length; index += 1) {
+      const candidate = events[index]
+      if (candidate?.type === 'compaction/start') return true
+      if (candidate?.type === 'user/message') {
+        const sourceKind = candidate?.data?.source?.kind
+        if (sourceKind === undefined || sourceKind === 'user') return false
+      }
+    }
+    return false
+  }
+  const pushModelSwitchDeveloperBlocks = (blocks, turnId, timestampMs, modelName) => {
+    if (!Array.isArray(blocks) || blocks.length === 0) return false
+    let emitted = false
+    for (const [blockIndex, block] of blocks.entries()) {
+      const kind = block.startsWith('<model_instructions>')
+        ? 'model.instructions'
+        : block.startsWith('<multi_agent_role>')
+          ? 'multi_agent.role_instructions'
+          : block.startsWith('<multi_agent_mode>')
+            ? 'multi_agent.mode_instructions'
+            : 'model_switch.instructions'
+      const provenance = kind === 'multi_agent.role_instructions' || kind === 'multi_agent.mode_instructions'
+        ? [{ type: 'tool', namespace: 'collaboration' }]
+        : [{ type: 'harness', hook: false }]
+      push(timestampMs, 'response_item', {
+        type: 'message',
+        id: `msg_${uuidFrom(`shadow-model-switch\0${sessionId}\0${turnId}\0${blockIndex}\0${modelName}`)}`,
+        role: 'developer',
+        content: [{ type: 'input_text', text: block }],
+        internal_chat_message_metadata_passthrough: responseItemMetadata(
+          [kind],
+          provenance,
+          { turnId, time: timestampMs / 1000 },
+        ),
+      })
+      emitted = true
+    }
+    return emitted
   }
   const pushTurnStarted = (turn, turnId, timestampMs, initial = false) => {
     pushTaskStarted(turnId, timestampMs)
@@ -743,6 +806,14 @@ function buildRolloutEntries(session, options = {}) {
         ? 'apply_patch'
         : isToolSearch(block.name) ? 'tool_search' : String(block.name ?? '')
       callKinds.set(String(block.id ?? ''), kind)
+      const callKey = String(mapped.call_id ?? block.id ?? '')
+      if (callKey.length > 0) {
+        callInputs.set(callKey, {
+          name: String(mapped.name ?? block.name ?? ''),
+          arguments: String(block.arguments ?? ''),
+          timestampMs,
+        })
+      }
       if (isToolSearch(block.name)) callKinds.set(String(mapped.call_id ?? ''), 'tool_search')
     }
     push(timestampMs, 'response_item', mapped)
@@ -989,16 +1060,51 @@ function buildRolloutEntries(session, options = {}) {
     const isSummary = activeCompaction.summary !== undefined
     const startSeq = activeCompaction.startSeq
     const seenTokenBudget = tokenBudgetContextSeen || activeCompaction.tokenBudgetMessage !== undefined
-    const replacement = [initialDeveloperReplacement(compactionTurnId)]
-    if (seenTokenBudget) {
-      replacement.push(initialTokenBudgetReplacement(compactionTurnId, isSummary ? windowNumber - 1 : windowNumber))
+    const replacementIsRlite = profileFor(activeModel)?.useResponsesLite === true
+    const historySequenceStart = 6 + Math.max(0, (initialContext.initialResponseItems?.length ?? 1) - 1)
+    let replacementWorldState = initialContext.worldState
+    const replacement = []
+    if (replacementIsRlite) {
+      const sessionV2 = shadowMultiAgentVersion(model, catalogOptions) === 'v2'
+      const replacementContext = buildInitialShadowContext({
+        sessionId,
+        cwd,
+        model: activeModel,
+        policy: options.policy,
+        events,
+        codexHome: options.codexHome,
+        isSubagent,
+        isReview: options.isReview === true,
+        dshSkills: options.dshSkills,
+        pathlessHostSkills: options.pathlessHostSkills,
+        trustProject: options.trustProject === true,
+        exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier,
+        tools: requestTools,
+        transportConfig,
+        effort,
+        turnId: compactionTurnId,
+        legacyRliteSurface: !sessionV2,
+        toolsMapOverride: initialContext.toolsMap,
+        ...catalogOptions,
+      })
+      replacement.push(...(replacementContext.initialResponseItems ?? []))
+      if (seenTokenBudget) {
+        replacement.push(initialTokenBudgetReplacement(compactionTurnId, isSummary ? windowNumber - 1 : windowNumber))
+      }
+      replacement.push(initialEnvironmentReplacement(compactionTurnId, replacementContext.envContextUserMessage))
+      replacementWorldState = replacementContext.worldState
+    } else {
+      replacement.push(initialDeveloperReplacement(compactionTurnId))
+      if (seenTokenBudget) {
+        replacement.push(initialTokenBudgetReplacement(compactionTurnId, isSummary ? windowNumber - 1 : windowNumber))
+      }
+      const envMessage = isSummary
+        ? initialEnvironmentReplacement(compactionTurnId)
+        : initialEnvironmentReplacement(compactionTurnId, activeCompaction.freshContextMessage)
+      replacement.push(envMessage)
     }
-    const envMessage = isSummary
-      ? initialEnvironmentReplacement(compactionTurnId)
-      : initialEnvironmentReplacement(compactionTurnId, activeCompaction.freshContextMessage)
-    replacement.push(envMessage)
     const metadataEntries = replacement.map((_, index) => ({
-      history_sequence: 6 + index,
+      history_sequence: historySequenceStart + index,
       sampled_through_sequence: isSummary ? startSeq : startSeq,
       client_authored: false,
     }))
@@ -1055,7 +1161,7 @@ function buildRolloutEntries(session, options = {}) {
         content_item_metadata: [{ provenance: { type: 'harness', hook: false } }],
       }))
       metadataEntries.push({
-        history_sequence: 6 + replacement.length - 1,
+        history_sequence: historySequenceStart + replacement.length - 1,
         sampled_through_sequence: startSeq,
         client_authored: false,
       })
@@ -1077,6 +1183,7 @@ function buildRolloutEntries(session, options = {}) {
       replacementHistoryMetadata: metadataEntries,
       retainedContext,
       entriesById,
+      worldState: replacementWorldState,
     }
   }
 
@@ -1090,16 +1197,37 @@ function buildRolloutEntries(session, options = {}) {
     if (event?.type === 'model/selection') {
       const nextModel = event?.data?.model
       if (typeof nextModel === 'string' && nextModel.length > 0 && nextModel !== activeModel) {
+        const previousModel = activeModel
         activeModel = nextModel
         if (initialContextEmitted && activeModel !== lastWorldStateModel) {
-          pushModelWorldStatePatch(timestampMs, activeModel)
-          lastWorldStateModel = activeModel
           if (!turnActive) {
             const nextTurnId = hookTurnIdForSession(sessionId, currentTurn + 1)
             if (!entries.some((entry) => entry.type === 'turn_context' && entry.payload?.turn_id === nextTurnId)) {
-              pushTurnContext(nextTurnId, timestampMs, activeModel)
-              syntheticTurnContextIds.add(nextTurnId)
+              const compactionFollows = modelSwitchFollowedByCompaction(eventIndex)
+              pushThreadSettingsApplied(activeModel, timestampMs)
+              pushTaskStarted(nextTurnId, timestampMs)
+              syntheticTurnStartedIds.add(nextTurnId)
+              if (!compactionFollows) {
+                const blocks = buildModelSwitchBlocks({
+                  previousModel,
+                  currentModel: activeModel,
+                  previousEffort: effort,
+                  currentEffort: effort,
+                  isSubagent,
+                  updatePlanEnabled: transportConfig.updatePlanEnabled === true,
+                })
+                if (pushModelSwitchDeveloperBlocks(blocks, nextTurnId, timestampMs, activeModel)) {
+                  syntheticModelSwitchTurnIds.add(nextTurnId)
+                }
+                pushModelWorldStatePatch(timestampMs, activeModel)
+                pushTurnContext(nextTurnId, timestampMs, activeModel, { withThreadSettings: false })
+                syntheticTurnContextIds.add(nextTurnId)
+              }
+              lastWorldStateModel = activeModel
             }
+          } else {
+            pushModelWorldStatePatch(timestampMs, activeModel)
+            lastWorldStateModel = activeModel
           }
         }
       }
@@ -1128,6 +1256,9 @@ function buildRolloutEntries(session, options = {}) {
       sawTurnStart = true
       if (!initialContextEmitted) {
         pushTurnStarted(turn, currentTurnId, timestampMs, true)
+      } else if (syntheticTurnStartedIds.has(currentTurnId)) {
+        syntheticTurnStartedIds.delete(currentTurnId)
+        syntheticTurnContextIds.delete(currentTurnId)
       } else if (syntheticTurnContextIds.has(currentTurnId)) {
         syntheticTurnContextIds.delete(currentTurnId)
         pushTaskStarted(currentTurnId, timestampMs)
@@ -1141,20 +1272,12 @@ function buildRolloutEntries(session, options = {}) {
       const message = event?.data ?? {}
       const sourceKind = message?.source?.kind
       if (sourceKind === 'codex-model-switch') {
-        const blocks = textParts(message.content)
-        if (blocks.length > 0) {
-          push(timestampMs, 'response_item', {
-            type: 'message',
-            id: officialMessageId(message.id ?? `model_switch_${event.seq ?? eventIndex}`),
-            role: 'developer',
-            content: blocks.map((text) => ({ type: 'input_text', text })),
-            internal_chat_message_metadata_passthrough: responseItemMetadata(
-              ['model_switch.instructions'],
-              [{ type: 'harness', hook: false }],
-              { turnId: currentTurnId, time: timestampMs / 1000 },
-            ),
-          })
+        if (syntheticModelSwitchTurnIds.has(currentTurnId)) {
+          syntheticModelSwitchTurnIds.delete(currentTurnId)
+          continue
         }
+        const blocks = textParts(message.content)
+        if (blocks.length > 0) pushModelSwitchDeveloperBlocks(blocks, currentTurnId, timestampMs, activeModel)
         continue
       }
       if (sourceKind === 'codex-skills') continue
@@ -1164,6 +1287,15 @@ function buildRolloutEntries(session, options = {}) {
         continue
       }
       if (sourceKind === 'codex-token-budget') {
+        const initialSynthetic = initialContext.initialTokenBudgetItem
+        if (initialSynthetic !== undefined
+          && activeCompaction === null
+          && message.source?.form === 'tool-output'
+          && textParts(message.content).join('\n') === initialSynthetic.output) {
+          tokenBudgetContextSeen = true
+          tokenBudgetMessageSeen = initialSynthetic
+          continue
+        }
         tokenBudgetContextSeen = true
         const runtimeConfig = getTokenBudgetRuntimeConfig()
         const contextWindowAsToolOutput = options.contextWindowAsToolOutput === true
@@ -1177,7 +1309,10 @@ function buildRolloutEntries(session, options = {}) {
               name: 'thread_hint',
               namespace: 'agent',
               output: textParts(message.content).join('\n'),
-              internal_chat_message_metadata_passthrough: { turn_id: currentTurnId },
+              internal_chat_message_metadata_passthrough: {
+                turn_id: currentTurnId,
+                create_time: timestampMs / 1000,
+              },
             }
           : {
               type: 'message',
@@ -1195,18 +1330,68 @@ function buildRolloutEntries(session, options = {}) {
           activeCompaction.tokenBudgetMessage = tokenBudgetItem
           continue
         }
-        push(timestampMs, 'response_item', tokenBudgetItem)
+        const envIndex = contextWindowAsToolOutput
+          ? entries.findIndex((entry) =>
+            entry.type === 'response_item'
+            && entry.payload?.role === 'user'
+            && entry.payload?.content?.[0]?.text?.startsWith('<environment_context>'))
+          : -1
+        if (envIndex >= 0) {
+          entries.splice(envIndex, 0, {
+            timestamp: iso(timestampMs),
+            ordinal: 0,
+            type: 'response_item',
+            payload: tokenBudgetItem,
+          })
+        } else {
+          push(timestampMs, 'response_item', tokenBudgetItem)
+        }
         continue
       }
       if (sourceKind === 'codex-token-budget-reminder' || sourceKind === 'codex-token-budget-fallback') {
+        const text = textParts(message.content).join('\n')
+        if (text.length > 0) {
+          const kind = sourceKind === 'codex-token-budget-reminder'
+            ? 'token_budget.reminder'
+            : 'compaction.auto_fallback_prompt'
+          const priorCompleteIndex = entries.findLastIndex((entry) =>
+            entry.type === 'event_msg' && entry.payload?.type === 'task_complete')
+          const priorTurnId = priorCompleteIndex >= 0 ? entries[priorCompleteIndex].payload?.turn_id : undefined
+          const noticeTurnId = typeof priorTurnId === 'string' && priorTurnId.length > 0
+            ? priorTurnId
+            : currentTurnId
+          const noticeItem = {
+            type: 'message',
+            id: officialMessageId(message.id ?? `notice_${event.seq ?? eventIndex}`),
+            role: 'developer',
+            content: [{ type: 'input_text', text }],
+            internal_chat_message_metadata_passthrough: responseItemMetadata(
+              [kind],
+              [{ type: 'harness', hook: false }],
+              { turnId: noticeTurnId, time: timestampMs / 1000 },
+            ),
+          }
+          if (priorCompleteIndex >= 0 && noticeTurnId !== currentTurnId) {
+            entries.splice(priorCompleteIndex, 0, {
+              timestamp: iso(timestampMs),
+              ordinal: 0,
+              type: 'response_item',
+              payload: noticeItem,
+            })
+          } else {
+            push(timestampMs, 'response_item', noticeItem)
+          }
+        }
         continue
       }
-      if (sourceKind === 'codex-context' && !skippedInitialEnvMessage) {
+      if (sourceKind === 'codex-context' && activeCompaction === null) {
         const rawText = textParts(message.content).join('\n')
         if (rawText.startsWith('<environment_context>') || rawText.startsWith('# AGENTS.md instructions')) {
-          skippedInitialEnvMessage = true
-          if (initialContext.agentsUserMessage !== undefined) {
-            pushDeferredAgentsContext(timestampMs)
+          if (!skippedInitialEnvMessage) {
+            skippedInitialEnvMessage = true
+            if (initialContext.agentsUserMessage !== undefined) {
+              pushDeferredAgentsContext(timestampMs)
+            }
           }
           continue
         }
@@ -1230,12 +1415,13 @@ function buildRolloutEntries(session, options = {}) {
         .map(() => ({ type: 'input_image', image_url: '' }))
       if (texts.length === 0 && images.length === 0) continue
       if (deferredTurnContext !== null) {
-        pushTurnContext(deferredTurnContext.turnId, timestampMs)
+        pushTurnContext(deferredTurnContext.turnId, timestampMs, turnModel, { withThreadSettings: false })
         deferredTurnContext = null
       }
+      const userMessageId = String(message.id ?? `user_${event.seq ?? eventIndex}`)
       push(timestampMs, 'response_item', {
         type: 'message',
-        id: String(message.id ?? `user_${event.seq ?? eventIndex}`),
+        id: userMessageId,
         role: 'user',
         content: [
           ...texts.map((text) => ({ type: 'input_text', text })),
@@ -1247,11 +1433,18 @@ function buildRolloutEntries(session, options = {}) {
           { turnId: currentTurnId, time: timestampMs / 1000 },
         ),
       })
+      if (texts.length > 0) {
+        pushItemCompleted(currentTurnId, {
+          type: 'UserMessage',
+          id: uuidFrom(`shadow-user-item\0${sessionId}\0${userMessageId}`),
+          content: texts.map((text) => ({ type: 'text', text, text_elements: [] })),
+        }, timestampMs, timestampMs)
+      }
       conversationMessages.push({
         seq: event.seq,
         role: 'user',
         text: texts.join('\n'),
-        id: String(message.id ?? `user_${event.seq ?? eventIndex}`),
+        id: userMessageId,
         turn: currentTurn,
         turnId: currentTurnId,
         timestampMs,
@@ -1270,6 +1463,12 @@ function buildRolloutEntries(session, options = {}) {
           if (emittedText) continue
           emittedText = true
           if (texts.length > 0) {
+            const assistantTurnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
+            pushItemCompleted(assistantTurnId, {
+              type: 'AgentMessage',
+              id: baseId,
+              content: texts.map((text) => ({ type: 'Text', text })),
+            }, timestampMs, timestampMs)
             push(timestampMs, 'response_item', {
               type: 'message',
               status: 'completed',
@@ -1279,7 +1478,7 @@ function buildRolloutEntries(session, options = {}) {
               internal_chat_message_metadata_passthrough: responseItemMetadata(
                 ['unknown'],
                 null,
-                { turnId: hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn) },
+                { turnId: assistantTurnId },
               ),
             })
             lastAssistantText = texts.join('')
@@ -1390,6 +1589,45 @@ function buildRolloutEntries(session, options = {}) {
         })
         continue
       }
+      const callInfo = callInputs.get(callId)
+      if (callInfo?.name === 'exec_command') {
+        let parsedArgs = {}
+        try {
+          parsedArgs = JSON.parse(callInfo.arguments || '{}') ?? {}
+        } catch {
+          parsedArgs = {}
+        }
+        const exitMatch = /Process exited with code (-?\d+)/.exec(output)
+        const wallMatch = /Wall time: ([0-9.]+) seconds/.exec(output)
+        const outputMatch = /\nOutput:\n([\s\S]*)$/.exec(output)
+        const exitCode = exitMatch === null ? undefined : Number(exitMatch[1])
+        const wallSeconds = wallMatch === null ? 0 : Number(wallMatch[1])
+        const durationSeconds = Number.isFinite(wallSeconds) ? Math.max(0, wallSeconds) : 0
+        const durationSecs = Math.floor(durationSeconds)
+        const durationNanos = Math.round((durationSeconds - durationSecs) * 1e9)
+        const commandText = typeof parsedArgs.cmd === 'string' ? parsedArgs.cmd : ''
+        const shell = typeof parsedArgs.shell === 'string' && parsedArgs.shell.length > 0
+          ? parsedArgs.shell
+          : '/bin/bash'
+        const shellFlag = parsedArgs.login === false ? '-c' : '-lc'
+        const workdir = typeof parsedArgs.workdir === 'string' && parsedArgs.workdir.length > 0
+          ? resolve(cwd, parsedArgs.workdir)
+          : cwd
+        const turnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
+        pushItemCompleted(turnId, {
+          type: 'CommandExecution',
+          id: callId,
+          process_id: String(process.pid),
+          command: [shell, shellFlag, commandText],
+          cwd: pathToFileURL(workdir).href,
+          parsed_cmd: [{ type: 'unknown', cmd: commandText }],
+          source: 'unified_exec_startup',
+          status: exitCode === undefined || exitCode === 0 ? 'completed' : 'failed',
+          aggregated_output: outputMatch === null ? output : outputMatch[1],
+          ...(exitCode === undefined ? {} : { exit_code: exitCode }),
+          duration: { secs: durationSecs, nanos: durationNanos },
+        }, callInfo.timestampMs ?? timestampMs, timestampMs)
+      }
       push(timestampMs, 'response_item', {
         type: kind === 'apply_patch' ? 'custom_tool_call_output' : 'function_call_output',
         id: `out_${event.seq ?? eventIndex}`,
@@ -1419,6 +1657,7 @@ function buildRolloutEntries(session, options = {}) {
         activeCompaction = {
           startSeq: event.seq ?? 0,
           turnId: compactionTurnIds[compactionStartIndex] ?? compactionTurnIds.at(-1) ?? currentTurnId,
+          startTime: timestampMs,
           summary: undefined,
           shadowedSeqs: [],
           tokenBudgetMessage: undefined,
@@ -1434,9 +1673,7 @@ function buildRolloutEntries(session, options = {}) {
       compactionSummaryIndex += 1
       const responseId = compactionResponseIdFor(sessionId, summaryIndex, options)
       activeCompaction.responseId = responseId
-      const summaryModel = typeof event?.data?.model === 'string' && event.data.model.length > 0
-        ? event.data.model
-        : activeModel
+      const summaryModel = activeModel
       activeCompaction.summaryModel = summaryModel
       const completedAssistantText = conversationMessages.some((message) =>
         message.role === 'assistant'
@@ -1486,6 +1723,7 @@ function buildRolloutEntries(session, options = {}) {
       activeCompaction = {
         startSeq: event.seq ?? 0,
         turnId: compactionTurnId,
+        startTime: timestampMs,
         summary: undefined,
         shadowedSeqs: [],
         tokenBudgetMessage: undefined,
@@ -1544,8 +1782,12 @@ function buildRolloutEntries(session, options = {}) {
           latestTokenUsageRecord,
           resumeMetadata: buildResumeMetadata(compactionTurnId),
         }))
-        push(timestampMs, 'world_state', initialContext.worldState)
+        push(timestampMs, 'world_state', replacement.worldState ?? initialContext.worldState)
         pushTurnContext(compactionTurnId, timestampMs)
+        pushItemCompleted(compactionTurnId, {
+          type: 'ContextCompaction',
+          id: uuidFrom(`shadow-context-compaction\0${sessionId}\0${windowNumber}\0${compactionTurnId}`),
+        }, activeCompaction.startTime ?? timestampMs, timestampMs)
       }
       if (event?.data?.error === undefined) lastCompactionEndSeq = event.seq ?? lastCompactionEndSeq
       activeCompaction = null
@@ -1580,6 +1822,19 @@ function buildRolloutEntries(session, options = {}) {
           ...(assistant ? {} : { time: now / 1000 }),
         },
       )
+      if (assistant) {
+        const pendingTexts = (Array.isArray(mapped.content) ? mapped.content : [])
+          .filter((part) => part?.type === 'output_text' || part?.type === 'text')
+          .map((part) => String(part.text ?? ''))
+          .filter((text) => text.length > 0)
+        if (pendingTexts.length > 0) {
+          pushItemCompleted(currentTurnId, {
+            type: 'AgentMessage',
+            id: String(mapped.id ?? ''),
+            content: pendingTexts.map((text) => ({ type: 'Text', text })),
+          }, now, now)
+        }
+      }
     }
     push(now, 'response_item', mapped)
   }
