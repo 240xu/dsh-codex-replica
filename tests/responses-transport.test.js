@@ -1237,6 +1237,36 @@ test('streamResponses parses function_call, custom_tool_call and tool_search_cal
   }
 })
 
+test('response.incomplete maps max_output_tokens to an official error finish', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.created', response: { id: 'r-inc', status: 'in_progress', output: [], usage: null } },
+    { type: 'response.output_item.done', output_index: 0, item: { id: 'msg_partial', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'PARTIAL', annotations: [] }] } },
+    { type: 'response.incomplete', response: { id: 'r-inc', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-incomplete',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    const usage = chunks.find((chunk) => chunk.type === 'usage')
+    assert.equal(usage.usage.inputTokens, 10)
+    assert.equal(usage.usage.outputTokens, 2)
+    assert.equal(usage.usage.totalTokens, 12)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.equal(finish.reason.failure.message, 'Incomplete response returned, reason: max_output_tokens')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
 test('response.failed maps upstream error codes to failure categories', async () => {
   const previousKey = process.env.WBCN_API_KEY
   const previousFetch = globalThis.fetch
@@ -2789,6 +2819,30 @@ test('Responses Lite history replays tool namespaces with CODEX fallback and omi
   assert.equal(byName.get('get_goal').namespace, 'goals')
   assert.equal(byName.get('update_goal').namespace, 'goals')
   assert.equal(byName.get('request_user_input').namespace, 'message_user')
+})
+
+test('request_user_input history preserves the raw response item namespace', () => {
+  const tools = [{ name: 'request_user_input', description: 'ask', parameters: { type: 'object', properties: {} } }]
+  const make = (toolItem) => buildResponsesRequest({
+    model: 'gpt-5.5',
+    system: 'BASE',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'ask' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model', replayState: { response: { toolItems: [toolItem] } } },
+        content: [{ type: 'tool-call', id: 'call_rui', name: 'request_user_input', arguments: '{"questions":[]}' }],
+      },
+      { role: 'tool', source: { kind: 'tool', callId: 'call_rui' }, toolCallId: 'call_rui', content: [{ type: 'text', text: 'request_user_input is unavailable in Default mode' }] },
+    ],
+    tools,
+  }, { toolsContext: false, skillsInstructions: false, freeformApplyPatch: false })
+  const bare = make({ id: 'fc_rui', call_id: 'call_rui', type: 'function_call', name: 'request_user_input' })
+  const bareCall = bare.input.find((item) => item.type === 'function_call' && item.name === 'request_user_input')
+  assert.equal(Object.hasOwn(bareCall, 'namespace'), false)
+  const namespaced = make({ id: 'fc_rui', call_id: 'call_rui', type: 'function_call', name: 'request_user_input', namespace: 'message_user' })
+  const namespacedCall = namespaced.input.find((item) => item.type === 'function_call' && item.name === 'request_user_input')
+  assert.equal(namespacedCall.namespace, 'message_user')
 })
 
 test('node_repl metadata follows the model profile', () => {

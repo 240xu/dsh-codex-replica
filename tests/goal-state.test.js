@@ -67,6 +67,25 @@ test('goalTokensUsed skips assistant usage recorded while Plan mode is active', 
   assert.equal(goalTokensUsed(makeAgent(events)), 15)
 })
 
+test('goalTokensUsed excludes an in-flight assistant response when requested', () => {
+  const events = [
+    { seq: 1, type: 'goal/change', data: { operation: 'create' } },
+    { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 8, outputTokens: 0 } } },
+    { seq: 3, type: 'assistant/message', data: { usage: { inputTokens: 4, outputTokens: 0 } } },
+  ]
+  assert.equal(goalTokensUsed(makeAgent(events)), 12)
+  assert.equal(goalTokensUsed(makeAgent(events), undefined, { excludeInFlightAssistant: true }), 8)
+  // An assistant message recorded before the latest goal/change transition is
+  // already complete and must remain counted (e.g. get_goal after complete).
+  const completed = [
+    { seq: 1, type: 'goal/change', data: { operation: 'create' } },
+    { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 8, outputTokens: 0 } } },
+    { seq: 3, type: 'goal/change', data: { operation: 'complete', goal: { id: 'g', phase: 'complete' } } },
+    { seq: 4, type: 'assistant/message', data: { usage: { inputTokens: 4, outputTokens: 0 } } },
+  ]
+  assert.equal(goalTokensUsed(makeAgent(completed), undefined, { excludeInFlightAssistant: true }), 8)
+})
+
 test('goalTimeUsedSeconds uses active intervals and falls back to view timestamps', () => {
   const events = [
     { seq: 1, time: 1000, type: 'goal/change', data: { operation: 'create', goal: { id: 'g-t' } } },

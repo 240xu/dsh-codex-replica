@@ -331,6 +331,33 @@ test('request_user_input rejects calls outside Plan mode like Codex', async () =
   )
 })
 
+test('request_user_input reports the root-thread error in review turns', async () => {
+  const tools = new Map()
+  const ctx = {
+    tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+    get(name) { return name === 'userQuestions' ? { async ask() { return { answers: [] } } } : undefined },
+    effect() {},
+  }
+  registerTools(ctx, {})
+  const agent = {
+    id: 'review-agent',
+    session: {
+      id: 'review-session',
+      header: {},
+      snapshotEvents: () => [
+        { type: 'user/message', data: { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'review prompt' }] } },
+      ],
+    },
+  }
+  await assert.rejects(
+    () => tools.get('request_user_input').execute(
+      { questions: [{ id: 'q1', header: 'H', question: 'Q?', options: [{ label: 'A', description: 'd' }] }] },
+      { agent, callId: 'call-rui-review', signal: undefined },
+    ),
+    /request_user_input can only be used by the root thread/,
+  )
+})
+
 test('spawn_agent passes Codex multi-agent options and supports image items', async () => {
   const tools = new Map()
   const specs = []
@@ -920,7 +947,7 @@ test('goal tools track token_budget, token usage and Codex goal errors', async (
       stored = { id: `goal-${++sequence}`, revision: 1, objective: request.objective, phase: 'active', roundsStarted: 0, maxGoalRounds: 256, createdAt: 1700000000000, updatedAt: 1700000000000, activation: 'armed' }
       return stored
     },
-    complete(_agent, ref) { stored = { ...stored, revision: ref.revision + 1, phase: 'complete', updatedAt: 1700000010000 }; return stored },
+    complete(_agent, ref) { stored = { ...stored, revision: ref.revision + 1, phase: 'complete', updatedAt: 1700000010000 }; events.push({ seq: events.length + 1, time: 1700000010000, type: 'goal/change', data: { operation: 'complete', goal: { id: stored.id, phase: 'complete' } } }); return stored },
     pause(_agent, ref) { stored = { ...stored, revision: ref.revision + 1, phase: 'paused', updatedAt: 1700000002000 }; return stored },
     resume(_agent, ref) { stored = { ...stored, revision: ref.revision + 1, phase: 'active', updatedAt: 1700000003000 }; return stored },
     block(_agent, ref, reason) { stored = { ...stored, revision: ref.revision + 1, phase: 'blocked', blockedReason: reason, updatedAt: 1700000004000 }; return stored },
@@ -931,17 +958,16 @@ test('goal tools track token_budget, token usage and Codex goal errors', async (
     effect() {},
   }
   registerTools(ctx, {})
+  const events = [
+    { seq: 1, type: 'goal/change', data: { operation: 'create' } },
+    { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 50 } } },
+    { seq: 3, type: 'assistant/message', data: { usage: { inputTokens: 10, outputTokens: 5 } } },
+  ]
   const exec = {
     agent: {
       id: 'a', session: {
         id: 'thread-2',
-        snapshotEvents() {
-          return [
-            { seq: 1, type: 'goal/change', data: { operation: 'create' } },
-            { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 50 } } },
-            { seq: 3, type: 'assistant/message', data: { usage: { inputTokens: 10, outputTokens: 5 } } },
-          ]
-        },
+        snapshotEvents() { return events },
       },
     },
   }
@@ -953,8 +979,8 @@ test('goal tools track token_budget, token usage and Codex goal errors', async (
   assert.equal(goalTokensUsed(exec.agent), 135)
   assert.ok(Number.isInteger(goalTimeUsedSeconds(stored)) && goalTimeUsedSeconds(stored) >= 0)
   const got = JSON.parse(await tools.get('get_goal').execute({}, exec))
-  assert.equal(got.goal.tokensUsed, 135)
-  assert.equal(got.remainingTokens, 365)
+  assert.equal(got.goal.tokensUsed, 120)
+  assert.equal(got.remainingTokens, 380)
   await assert.rejects(
     () => tools.get('create_goal').execute({ objective: 'Second' }, exec),
     /cannot create a new goal because this thread has an unfinished goal; complete the existing goal first/,
@@ -1038,6 +1064,7 @@ test('goal tools report budgetLimited once token usage reaches token_budget', as
           return [
             { seq: 1, type: 'goal/change', data: { operation: 'create' } },
             { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 80, outputTokens: 30 } } },
+            { seq: 3, type: 'assistant/message', data: { usage: { inputTokens: 0, outputTokens: 0 } } },
           ]
         },
       },
@@ -2035,8 +2062,31 @@ test('request_user_input_async validates schema, returns accepted, and delivers 
   await new Promise((resolve) => setImmediate(resolve))
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.equal(replies.length, 1)
-  assert.match(replies[0].content[0].text, /question_1/)
-  assert.match(replies[0].content[0].text, /"A"/)
+  assert.equal(
+    replies[0].content[0].text,
+    '<send_user_message_question_reply>\n[{"answer":"A","question":"Pick?","questionItemId":"[\\"request_user_input_async\\",\\"call-ask-2\\",0]"}]\n</send_user_message_question_reply>',
+  )
+  await answered.dispose()
+})
+
+test('send_message_to_user_async forwards a human reply as a raw user message', async () => {
+  const replies = []
+  const answered = makeMultiAgentHarness({
+    config: { enableExecTool: true },
+    services: {
+      userQuestions: {
+        askTimed() {
+          return Promise.resolve({ answers: [{ id: 'message_1', selected: ['Yes, please look'] }] })
+        },
+      },
+    },
+  })
+  const idleAgent = { id: 'user-agent-msg', session: { id: 'user-session-msg' }, status: 'idle', followup(message) { replies.push(message) } }
+  assert.equal(await answered.tools.get('send_message_to_user_async').execute({ message: 'Need attention?' }, { agent: idleAgent, callId: 'call-msg-1', signal: undefined }), '{"accepted":true}')
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].content[0].text, 'Yes, please look')
   await answered.dispose()
 })
 

@@ -266,13 +266,24 @@ export function goalTokensUsedCached(agent, ctx, goalId = undefined) {
   return live + extra
 }
 
-function rootGoalTokensUsed(agent, events) {
+function rootGoalTokensUsed(agent, events, options = {}) {
   let createIndex = -1
   let currentId
   let active = false
   let planActive = false
   let tokens = 0
+  let lastGoalChangeIndex = -1
+  let lastAssistantIndex = -1
+  if (options.excludeInFlightAssistant === true) {
+    for (let index = 0; index < events.length; index++) {
+      if (events[index]?.type === 'goal/change') lastGoalChangeIndex = index
+      else if (events[index]?.type === 'assistant/message') lastAssistantIndex = index
+    }
+  }
+  const skipInFlight = options.excludeInFlightAssistant === true
+    && lastAssistantIndex > lastGoalChangeIndex
   for (let index = 0; index < events.length; index++) {
+    if (skipInFlight && index === lastAssistantIndex) continue
     const event = events[index]
     if (event?.type === 'goal/change') {
       const operation = event.data?.operation
@@ -342,7 +353,7 @@ function descendantGoalTokensUsed(agent, events, descendants) {
   return tokens
 }
 
-export function goalTokensUsed(agent, ctxOrOptions) {
+export function goalTokensUsed(agent, ctxOrOptions, options = {}) {
   const events = sessionEvents(agent)
   // Aggregate descendant subagent usage while the root goal is active.
   let descendants = []
@@ -357,11 +368,11 @@ export function goalTokensUsed(agent, ctxOrOptions) {
     if (Array.isArray(explicit)) descendants = explicit
     else descendants = descendantEvents(ctxOrOptions, agent)
   }
-  return rootGoalTokensUsed(agent, events) + descendantGoalTokensUsed(agent, events, descendants)
+  return rootGoalTokensUsed(agent, events, options) + descendantGoalTokensUsed(agent, events, descendants)
 }
 
-export async function goalTokensUsedIncludingPersisted(agent, ctx, signal) {
-  const liveTokens = goalTokensUsed(agent, ctx)
+export async function goalTokensUsedIncludingPersisted(agent, ctx, signal, options = {}) {
+  const liveTokens = goalTokensUsed(agent, ctx, options)
   if (ctx === null || typeof ctx !== 'object' || typeof ctx.get !== 'function') return liveTokens
   const rootId = String(agent?.session?.id ?? agent?.id ?? '')
   if (rootId.length === 0) return liveTokens

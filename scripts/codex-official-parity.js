@@ -208,7 +208,7 @@ function handleTerminationSignal(signal) {
 process.once('SIGINT', () => handleTerminationSignal('SIGINT'))
 process.once('SIGTERM', () => handleTerminationSignal('SIGTERM'))
 
-function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
+function runCommand(command, args, { cwd, env, timeoutMs, onSpawn, allowFailure = false }) {
   const child = spawn(command, args, {
     cwd,
     env,
@@ -258,13 +258,13 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
       reapProcessGroup(child)
       if (activeResources.child === child) activeResources.child = undefined
       if (timedOut) settle(rejectPromise, new Error(`command timed out after ${timeoutMs}ms (code=${code}, signal=${signal})\n${stdout}\n${stderr}`))
-      else if (code !== 0) settle(rejectPromise, new Error(`command exited ${code}${signal ? ` (signal ${signal})` : ''}\n${stdout}\n${stderr}`))
-      else settle(resolvePromise, { stdout, stderr })
+      else if (code !== 0 && !allowFailure) settle(rejectPromise, new Error(`command exited ${code}${signal ? ` (signal ${signal})` : ''}\n${stdout}\n${stderr}`))
+      else settle(resolvePromise, { stdout, stderr, code, signal, failed: code !== 0 })
     })
   })
 }
 
-function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, hooksEnvMode, tokenBudget, hookConfig) {
+function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, hooksEnvMode, tokenBudget, hookConfig, updatePlanEnabled = false) {
   const bundlePatch = readFileSync(join(root, 'cordis.patch.yml'), 'utf8')
   const lines = bundlePatch.split('\n')
   const start = lines.findIndex((line) => /^    - id: preset-codex$/.test(line))
@@ -293,6 +293,10 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
     }
   }
   block = block.replace('includeDshSkills: true', trustConfig.join('\n'))
+  if (updatePlanEnabled === true) {
+    if (!block.includes('enableUpdatePlan: false')) fail('preset-codex row has no enableUpdatePlan: false')
+    block = block.replace('enableUpdatePlan: false', 'enableUpdatePlan: true')
+  }
   if (compactionConfig !== undefined) {
     const needle = "name: '@deepseek-ai/dsh-compaction-basic'"
     const index = block.indexOf(needle)
@@ -328,7 +332,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, tokenBudget, hookConfig }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, tokenBudget, hookConfig, updatePlanEnabled = false }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -371,7 +375,7 @@ ${additionalWritableRoots.map((root) => `      - ${JSON.stringify(root)}`).join(
         args: [${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]
         failOnStartupError: true`).join('\n    ')}
 `
-  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, codeModeAllToolsSchema, hooksEnvMode, tokenBudget, hookConfig)}
+  return `${mcpRows}${presetOverrideYaml(compactionConfig, bypassHookTrust, hookStates, reviewModel, codexCompactionConfig, hostSkillsRead, pathlessHostSkills, codeModeAllToolsSchema, hooksEnvMode, tokenBudget, hookConfig, updatePlanEnabled)}
 ${sandboxPolicyConfig}
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
@@ -6559,6 +6563,135 @@ async function runOfficialManualCompaction({ officialBin, workspace, env, provid
   })
 }
 
+async function runOfficialAppServerAsyncAnswer({ officialBin, workspace, env, providerConfig, model, prompt, answerText, waitForRequests, gateway, timeoutMs, onSpawn }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(officialBin, ['app-server', '--stdio', ...providerConfig], {
+      cwd: workspace,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: !IS_WINDOWS,
+    })
+    activeResources.child = child
+    onSpawn?.(child)
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdin.on('error', () => { /* child exited while replying to a server request */ })
+    let stderr = ''
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    const rl = createInterface({ input: child.stdout })
+    const pending = new Map()
+    const notifications = []
+    let nextId = 1
+    let settled = false
+    const rejectPending = (error) => {
+      for (const waiter of pending.values()) waiter.reject(error)
+      pending.clear()
+    }
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(watchdog)
+      try { rl.close() } catch { /* ignore */ }
+      killProcessTree(child, 'SIGKILL')
+      reapProcessGroup(child)
+      if (activeResources.child === child) activeResources.child = undefined
+      fn(value)
+    }
+    const watchdog = setTimeout(() => {
+      finish(rejectPromise, new Error(`official app-server async answer timed out after ${timeoutMs}ms\n${stderr}`))
+    }, timeoutMs)
+    child.once('error', (error) => {
+      finish(rejectPromise, new Error(`failed to spawn official app-server: ${error.message}`))
+    })
+    child.once('exit', (code, signal) => {
+      rejectPending(new Error(`official app-server exited before answering async question (code=${code}, signal=${signal ?? 'none'})\n${stderr}`))
+    })
+    rl.on('line', (line) => {
+      let frame
+      try { frame = JSON.parse(line) } catch { return }
+      if (frame.id !== undefined && frame.method !== undefined) {
+        try {
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: {} })}\n`)
+        } catch { /* ignore */ }
+        return
+      }
+      if (frame.id !== undefined) {
+        const waiter = pending.get(frame.id)
+        if (waiter !== undefined) {
+          pending.delete(frame.id)
+          if (frame.error) waiter.reject(new Error(JSON.stringify(frame.error)))
+          else waiter.resolve(frame.result)
+        }
+        return
+      }
+      if (typeof frame.method === 'string') notifications.push(frame)
+    })
+    const send = (method, params) => new Promise((resolve, reject) => {
+      const id = nextId++
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(new Error(`official app-server ${method} timed out\n${stderr}`))
+      }, 30000)
+      pending.set(id, {
+        resolve: (value) => { clearTimeout(timer); resolve(value) },
+        reject: (error) => { clearTimeout(timer); reject(error) },
+      })
+      try {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+      } catch (error) {
+        clearTimeout(timer)
+        pending.delete(id)
+        reject(error)
+      }
+    })
+    const waitNotification = async (predicate, label) => {
+      const start = Date.now()
+      while (Date.now() - start < 30000) {
+        for (const notification of notifications) {
+          if (predicate(notification)) return notification
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error(`official app-server timed out waiting for ${label}\n${stderr}`)
+    }
+    ;(async () => {
+      try {
+        await send('initialize', { clientInfo: { name: 'codex_exec', version: '0.179.0' } })
+        const threadResult = await send('thread/start', {
+          model,
+          cwd: workspace,
+          approvalPolicy: 'never',
+          threadSource: 'user',
+        })
+        const threadId = threadResult?.thread?.id
+        if (typeof threadId !== 'string' || threadId.length === 0) fail('official app-server thread/start returned no thread id')
+        const turn = await send('turn/start', {
+          threadId,
+          turnTrigger: 'exec',
+          input: [{ type: 'text', text: prompt }],
+        })
+        const turnId = turn?.turn?.id
+        if (typeof turnId !== 'string' || turnId.length === 0) fail('official app-server turn/start returned no turn id')
+        const desired = Number.isInteger(waitForRequests) && waitForRequests > 0 ? waitForRequests : 2
+        const started = Date.now()
+        while (gateway.requests.length < desired) {
+          if (Date.now() - started > 15000) throw new Error(`official app-server timed out waiting for ${desired} model requests (got ${gateway.requests.length})\n${stderr}`)
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+        await send('turn/steer', {
+          threadId,
+          expectedTurnId: turnId,
+          input: [{ type: 'text', text: answerText }],
+        })
+        await waitNotification((notification) => notification.method === 'turn/completed' && notification.params?.turn?.id === turnId, 'answered async turn completion')
+        finish(resolvePromise, undefined)
+      } catch (error) {
+        finish(rejectPromise, error)
+      }
+    })()
+  })
+}
+
 async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {}) {
   const {
     name: scenarioName,
@@ -6588,7 +6721,10 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     codexCompactionConfig,
     modelConfig,
     tokenBudget,
+    updatePlanEnabled,
     officialConfigArgs,
+    officialAppServerAsyncAnswer,
+    compareAsyncAnswerTail = false,
     review,
     reviewModel,
     officialReviewArgs,
@@ -6612,6 +6748,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     pluginsEnabled,
     officialCatalogCompHashChange,
     resumeCodexCompactionConfig,
+    expectCommandFailure = false,
   } = scenario
   const scenarioCwd = scenario.cwd
   const workRoot = await createIsolatedWorkRoot('codex-official-parity-')
@@ -6619,8 +6756,15 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
   activeResources.keep = keep === true
   let activeChild
   let gateway
+  const officialCommandResults = []
+  const dshCommandResults = []
   try {
     const officialBin = resolveOfficialBinary(workRoot)
+    const runOfficialCommand = async (args, options) => {
+      const result = await runCommand(officialBin, args, { ...options, allowFailure: expectCommandFailure })
+      officialCommandResults.push(result)
+      return result
+    }
     const home = join(workRoot, 'home')
     const codexHome = join(workRoot, 'codex-home')
     const dshHome = join(workRoot, 'dsh-home')
@@ -6678,7 +6822,23 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         '-c', `mcp_servers.${server.name}.args=[${(server.args ?? []).map((arg) => JSON.stringify(arg)).join(', ')}]`,
       ]),
     ]
-    if (manualCompaction) {
+    if (officialAppServerAsyncAnswer !== undefined) {
+      const answerText = resolveReviewValue(officialAppServerAsyncAnswer.answerText) ?? officialAppServerAsyncAnswer.answerText
+      await runOfficialAppServerAsyncAnswer({
+        officialBin,
+        workspace: runCwd,
+        env: officialEnv,
+        providerConfig,
+        model,
+        prompt,
+        answerText,
+        waitForRequests: officialAppServerAsyncAnswer.waitForRequests,
+        gateway,
+        timeoutMs: 120000,
+        onSpawn: (child) => { activeChild = child },
+      })
+      activeChild = undefined
+    } else if (manualCompaction) {
       await runOfficialManualCompaction({
         officialBin,
         workspace: runCwd,
@@ -6697,7 +6857,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         'exec', 'review', '--skip-git-repo-check', '-m', model,
         ...providerConfig, ...reviewArgs,
       ]
-      await runCommand(officialBin, officialArgs, {
+      await runOfficialCommand(officialArgs, {
         cwd: runCwd,
         env: officialEnv,
         timeoutMs: 120000,
@@ -6716,18 +6876,18 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         ...(officialImageArgs.length > 0 ? ['--'] : []),
         prompt,
       ]
-      await runCommand(officialBin, officialArgs, {
+      const officialRunResult = await runOfficialCommand(officialArgs, {
         cwd: runCwd,
         env: officialEnv,
         timeoutMs: 120000,
         onSpawn: (child) => { activeChild = child },
       })
       activeChild = undefined
-      if (followup !== undefined) {
+      if (followup !== undefined && officialRunResult?.failed !== true) {
         if (officialCatalogPath !== undefined) {
           await writeOfficialCatalogCompHash(officialCatalogPath, officialCatalogCompHashChange.resumed)
         }
-        await runCommand(officialBin, [
+        await runOfficialCommand([
           'exec', 'resume', '--last', '--skip-git-repo-check', '-m', resumeModel ?? model,
           ...providerConfig,
           ...resolvedFollowupImages.flatMap((image) => ['-i', image.arg]),
@@ -6790,6 +6950,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       codexCompactionConfig,
       modelConfig,
       tokenBudget,
+      updatePlanEnabled,
       reviewModel,
       bypassHookTrust,
       hookStates,
@@ -6853,11 +7014,16 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         delete dshEnv.CODEX_SDK_FOLLOWUP
       }
     }
+    const runDshCommand = async (input, options) => {
+      const result = await runCommand(process.execPath, [sdkDrive, input], { ...options, allowFailure: expectCommandFailure })
+      dshCommandResults.push(result)
+      return result
+    }
     const dshInput = resolveReviewValue(dshPrompt) ?? prompt
     if (coldResume) {
       const sessionId = `codex-${randomUUID()}`
       const firstEnv = { ...dshEnv, CODEX_SDK_SESSION_ID: sessionId }
-      await runCommand(process.execPath, [sdkDrive, dshInput], {
+      const firstDshResult = await runDshCommand(dshInput, {
         cwd: runCwd,
         env: firstEnv,
         timeoutMs: 150000,
@@ -6872,15 +7038,17 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       }
       const resumeEnv = { ...firstEnv, CODEX_SDK_RESUME: '1' }
       if (resumeModel !== undefined) resumeEnv.CODEX_SDK_MODEL = resumeModel
-      await runCommand(process.execPath, [sdkDrive, followup], {
-        cwd: runCwd,
-        env: resumeEnv,
-        timeoutMs: 150000,
-        onSpawn: (child) => { activeChild = child },
-      })
-      activeChild = undefined
+      if (firstDshResult?.failed !== true) {
+        await runDshCommand(followup, {
+          cwd: runCwd,
+          env: resumeEnv,
+          timeoutMs: 150000,
+          onSpawn: (child) => { activeChild = child },
+        })
+        activeChild = undefined
+      }
     } else {
-      await runCommand(process.execPath, [sdkDrive, dshInput], {
+      await runDshCommand(dshInput, {
         cwd: runCwd,
         env: dshEnv,
         timeoutMs: 150000,
@@ -7090,6 +7258,28 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       return orderDiffs
     }
     const comparePair = (officialIndex, dshIndex) => {
+      if (compareAsyncAnswerTail) {
+        if (officialIndex === 0) return { diffs: [], contractErrors: [], orderDiffs: [] }
+        const tailOf = (body) => {
+          const input = Array.isArray(body?.input) ? body.input : []
+          const startIndex = input.findIndex((item) => item?.type === 'function_call' && item?.name === 'request_user_input_async')
+          return startIndex === -1 ? undefined : input.slice(startIndex)
+        }
+        const officialTail = tailOf(officialBodies[officialIndex])
+        const dshTail = tailOf(dshBodies[dshIndex])
+        if (officialTail === undefined || dshTail === undefined) {
+          return {
+            diffs: [{ path: 'input', golden: officialTail, actual: dshTail }],
+            contractErrors: [],
+            orderDiffs: [],
+          }
+        }
+        const golden = canonicalize({ ...officialBodies[officialIndex], input: officialTail }, { side: 'official', opaqueItemIds: true }, createCanonicalState()).input
+        const actual = canonicalize({ ...dshBodies[dshIndex], input: dshTail }, { side: 'dsh', opaqueItemIds: true }, createCanonicalState()).input
+        const diffs = []
+        diffValues(golden, actual, 'input', diffs)
+        return { diffs, contractErrors: [], orderDiffs: [] }
+      }
       const diffs = []
       diffValues(canonicalOfficialBodies[officialIndex], canonicalDshBodies[dshIndex], '', diffs)
       diffValues(canonicalOfficialHeaders[officialIndex], canonicalDshHeaders[dshIndex], 'headers', diffs)
@@ -7146,12 +7336,48 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
         }
       }
     }
+    let compareNote = ''
+    if (compareAsyncAnswerTail) {
+      compareNote = '; compared request_user_input_async answer-history suffix for requests 2-3 (official app-server entrypoint envelope/headers excluded)'
+    }
+    let failureNote = ''
+    if (expectCommandFailure) {
+      const summarize = (results) => {
+        const failed = results.filter((result) => result?.failed === true)
+        const errorLines = [...new Set(failed
+          .flatMap((result) => [result.stdout, result.stderr])
+          .flatMap((text) => [...String(text ?? '').matchAll(/^ERROR: (.+)$/gm)].map((match) => match[1].trim())))].sort()
+        const tokens = failed
+          .flatMap((result) => [...`${result.stdout ?? ''}\n${result.stderr ?? ''}`.matchAll(/^tokens used\s*\n\s*(\d+)\s*$/gm)].map((match) => Number(match[1])))
+        return {
+          exitCodes: [...new Set(failed.map((result) => result.code))].sort((a, b) => a - b),
+          errorLines,
+          tokensUsed: tokens.length === 0 ? undefined : tokens.at(-1),
+        }
+      }
+      const officialFailure = summarize(officialCommandResults)
+      const dshFailure = summarize(dshCommandResults)
+      if (officialFailure.exitCodes.length === 0 || dshFailure.exitCodes.length === 0) {
+        fail(`expected command failure for ${displayName}: official exits=${JSON.stringify(officialFailure.exitCodes)} dsh exits=${JSON.stringify(dshFailure.exitCodes)}`)
+      }
+      if (JSON.stringify(officialFailure.exitCodes) !== JSON.stringify(dshFailure.exitCodes)) {
+        fail(`command failure exit code mismatch for ${displayName}: official=${JSON.stringify(officialFailure.exitCodes)} dsh=${JSON.stringify(dshFailure.exitCodes)}`)
+      }
+      if (officialFailure.errorLines.length === 0 || JSON.stringify(officialFailure.errorLines) !== JSON.stringify(dshFailure.errorLines)) {
+        fail(`command failure error mismatch for ${displayName}: official=${JSON.stringify(officialFailure.errorLines)} dsh=${JSON.stringify(dshFailure.errorLines)}`)
+      }
+      if (officialFailure.tokensUsed !== dshFailure.tokensUsed) {
+        fail(`command failure token usage mismatch for ${displayName}: official=${JSON.stringify(officialFailure.tokensUsed)} dsh=${JSON.stringify(dshFailure.tokensUsed)}`)
+      }
+      failureNote = `; expected command failure matched (exit ${officialFailure.exitCodes.join(',')}; ${officialFailure.errorLines[0]}; tokens used ${officialFailure.tokensUsed ?? 'n/a'})`
+    }
     const resumeNote = resumeKind === 'warm'
       ? '; official cold_resume explicitly mapped to warm DSH follow-up/compaction new'
       : resumeKind === 'cold'
         ? '; both sides cold-resumed'
         : ''
-    process.stdout.write(`codex-official-parity ${displayName}: PASS (${officialBodies.length} request(s), body and functional headers exact after ID/time canonicalization${scenario.unorderedRequests === true ? '; concurrent request arrival order aligned by body' : ''}${resumeNote}${strictKeyOrder ? '; key order and turn-metadata serialization exact (client_metadata map order excepted)' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
+    const exactPhrase = compareAsyncAnswerTail ? 'shared async-answer suffix exact after ID/time canonicalization' : 'body and functional headers exact after ID/time canonicalization'
+    process.stdout.write(`codex-official-parity ${displayName}: PASS (${officialBodies.length} request(s), ${exactPhrase}${scenario.unorderedRequests === true ? '; concurrent request arrival order aligned by body' : ''}${resumeNote}${compareNote}${failureNote}${strictKeyOrder && !compareAsyncAnswerTail ? '; key order and turn-metadata serialization exact (client_metadata map order excepted)' : ''}; transport-exempt: ${[...HEADER_TRANSPORT_EXEMPT].join(', ')}; host/content-length framing verified)\n`)
   } finally {
     try {
       await terminateProcessTree(activeChild, 500)
@@ -7163,6 +7389,170 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     activeResources.gateway = undefined
     activeResources.workRoot = undefined
     activeResources.keep = false
+  }
+}
+
+function goalLifecycleScenario() {
+  return {
+    name: 'goal-lifecycle',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Track a goal with token budget.',
+    fixture: {
+      maxRequests: 12,
+      responses: [
+        { output: [{ id: 'tsc_goal', type: 'tool_search_call', status: 'completed', call_id: 'call_ts_goal', execution: 'client', arguments: { query: 'goal budget token' } }] },
+        { output: [{ id: 'fc_get_0', type: 'function_call', status: 'completed', call_id: 'call_get_0', namespace: 'goals', name: 'get_goal', arguments: '{}' }] },
+        { output: [{ id: 'fc_create', type: 'function_call', status: 'completed', call_id: 'call_create', namespace: 'goals', name: 'create_goal', arguments: JSON.stringify({ objective: 'Lifecycle goal', token_budget: 200 }) }] },
+        { output: [{ id: 'fc_get_1', type: 'function_call', status: 'completed', call_id: 'call_get_1', namespace: 'goals', name: 'get_goal', arguments: '{}' }] },
+        { output: [{ id: 'fc_update', type: 'function_call', status: 'completed', call_id: 'call_update', namespace: 'goals', name: 'update_goal', arguments: JSON.stringify({ status: 'complete' }) }] },
+        { output: [{ id: 'fc_get_2', type: 'function_call', status: 'completed', call_id: 'call_get_2', namespace: 'goals', name: 'get_goal', arguments: '{}' }] },
+        { output: [messageOutput('msg_done', 'GOAL-DONE')] },
+      ],
+    },
+  }
+}
+
+function requestUserInputDefaultScenario() {
+  return {
+    name: 'request-user-input-default',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Ask the user a question.',
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'fc_rui', type: 'function_call', status: 'completed', call_id: 'call_rui', name: 'request_user_input', arguments: JSON.stringify({ questions: [{ id: 'q1', header: 'Choice', question: 'Pick one?', options: [{ label: 'A (Recommended)', description: 'Pick A' }, { label: 'B', description: 'Pick B' }] }] }) }] },
+        { output: [messageOutput('msg_done', 'RUI-DONE')] },
+      ],
+    },
+  }
+}
+
+function reviewRequestUserInputScenario() {
+  const reviewOutput = JSON.stringify({ findings: [], overall_correctness: 'patch is correct', overall_explanation: 'Differential review fixture.', overall_confidence_score: 0.9 })
+  return {
+    name: 'review-request-user-input',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    review: true,
+    dshPrompt: '/codex-review',
+    gitWorkspace: {
+      initial: { 'review.txt': 'original line\n' },
+      dirty: { 'review.txt': 'changed line\n', 'untracked.txt': 'new file\n' },
+    },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'fc_rui', type: 'function_call', status: 'completed', call_id: 'call_rui', name: 'request_user_input', arguments: JSON.stringify({ questions: [{ id: 'q1', header: 'Choice', question: 'Pick one?', options: [{ label: 'A (Recommended)', description: 'Pick A' }, { label: 'B', description: 'Pick B' }] }] }) }] },
+        { output: [messageOutput('msg_review', reviewOutput)] },
+      ],
+    },
+  }
+}
+
+function responseIncompleteScenario() {
+  const msg = { id: 'msg_partial', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'PARTIAL', annotations: [] }] }
+  const response = {
+    id: 'resp_inc_1', object: 'response', created_at: 1700000000, status: 'incomplete', error: null,
+    incomplete_details: { reason: 'max_output_tokens' }, instructions: null, max_output_tokens: null, model: 'gpt-5.5',
+    output: [msg], parallel_tool_calls: true, previous_response_id: null, reasoning: { effort: null, summary: null }, store: false,
+    temperature: 1, text: { format: { type: 'text' } }, tool_choice: 'auto', tools: [], top_p: 1, truncation: 'disabled',
+    usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 2, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 12 },
+  }
+  return {
+    name: 'response-incomplete',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Reply PARTIAL.',
+    expectCommandFailure: true,
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { done: true, sse: [
+          { type: 'response.created', response: { ...response, status: 'in_progress', output: [], usage: null } },
+          { type: 'response.output_item.added', output_index: 0, item: { ...msg, status: 'in_progress', content: [] } },
+          { type: 'response.content_part.added', item_id: msg.id, output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } },
+          { type: 'response.output_text.delta', item_id: msg.id, output_index: 0, content_index: 0, delta: 'PARTIAL' },
+          { type: 'response.output_text.done', item_id: msg.id, output_index: 0, content_index: 0, text: 'PARTIAL' },
+          { type: 'response.content_part.done', item_id: msg.id, output_index: 0, content_index: 0, part: { type: 'output_text', text: 'PARTIAL', annotations: [] } },
+          { type: 'response.output_item.done', output_index: 0, item: msg },
+          { type: 'response.incomplete', response },
+        ] },
+      ],
+    },
+  }
+}
+
+function rliteAsyncPendingScenario() {
+  return {
+    name: 'rlite-async-pending',
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    opaqueItemIds: true,
+    prompt: 'Ask the user asynchronously, then send an async message, then reply ASYNC-PENDING-DONE.',
+    hostEnv: { CODEX_SDK_AUTO_ANSWER_QUESTIONS: 'none' },
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'fc_async_ask', type: 'function_call', status: 'completed', call_id: 'call_async_ask', namespace: 'functions', name: 'request_user_input_async', arguments: JSON.stringify({ questions: [{ title: 'Need input?', options: ['Yes', 'No'] }] }) }] },
+        { output: [{ id: 'fc_async_msg', type: 'function_call', status: 'completed', call_id: 'call_async_msg', namespace: 'functions', name: 'send_message_to_user_async', arguments: JSON.stringify({ message: 'Need attention?' }) }] },
+        { output: [messageOutput('msg_done', 'ASYNC-PENDING-DONE')] },
+      ],
+    },
+  }
+}
+
+function rliteAsyncAnsweredScenario() {
+  const answerText = '<send_user_message_question_reply>\n[{"answer":"Yes","question":"Need input?","questionItemId":"[\\"request_user_input_async\\",\\"call_async_ask\\",0]"}]\n</send_user_message_question_reply>'
+  return {
+    name: 'rlite-async-answered',
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    sandbox: 'workspace-write',
+    opaqueItemIds: true,
+    prompt: 'Ask the user asynchronously, keep working while waiting, then report ASYNC-ANSWERED-DONE.',
+    hostEnv: {
+      CODEX_SDK_AUTO_ANSWER_QUESTIONS: 'first',
+      CODEX_SDK_AUTO_ANSWER_DELAY_MS: '1000',
+    },
+    officialAppServerAsyncAnswer: { answerText, waitForRequests: 2 },
+    compareAsyncAnswerTail: true,
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'fc_async_ask', type: 'function_call', status: 'completed', call_id: 'call_async_ask', namespace: 'functions', name: 'request_user_input_async', arguments: JSON.stringify({ questions: [{ title: 'Need input?', options: ['Yes', 'No'] }] }) }] },
+        { output: [{ id: 'fc_async_sleep', type: 'function_call', status: 'completed', call_id: 'call_async_sleep', namespace: 'clock', name: 'sleep', arguments: JSON.stringify({ duration_ms: 4000 }) }] },
+        { output: [messageOutput('msg_done', 'ASYNC-ANSWERED-DONE')] },
+      ],
+    },
+  }
+}
+
+function updatePlanScenario() {
+  return {
+    name: 'update-plan',
+    model: 'gpt-5.5',
+    opaqueItemIds: true,
+    effort: 'medium',
+    sandbox: 'read-only',
+    prompt: 'Create a short plan and report.',
+    updatePlanEnabled: true,
+    officialConfigArgs: ['-c', 'tools.update_plan.enabled=true'],
+    fixture: {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'fc_plan', type: 'function_call', status: 'completed', call_id: 'call_plan', namespace: 'functions', name: 'update_plan', arguments: JSON.stringify({ explanation: 'start', plan: [{ step: 'One', status: 'in_progress' }, { step: 'Two', status: 'pending' }] }) }] },
+        { output: [messageOutput('msg_done', 'PLAN-DONE')] },
+      ],
+    },
   }
 }
 
@@ -7293,6 +7683,20 @@ const scenarios = args.scenario === 'tools'
     ? [tokenBudgetHistoryNotesScenario()]
   : args.scenario === 'goal-budget-limit-steering'
     ? [goalBudgetLimitSteeringScenario()]
+  : args.scenario === 'goal-lifecycle'
+    ? [goalLifecycleScenario()]
+  : args.scenario === 'request-user-input-default'
+    ? [requestUserInputDefaultScenario()]
+  : args.scenario === 'review-request-user-input'
+    ? [reviewRequestUserInputScenario()]
+  : args.scenario === 'response-incomplete'
+    ? [responseIncompleteScenario()]
+  : args.scenario === 'rlite-async-pending'
+    ? [rliteAsyncPendingScenario()]
+  : args.scenario === 'rlite-async-answered'
+    ? [rliteAsyncAnsweredScenario()]
+  : args.scenario === 'update-plan'
+    ? [updatePlanScenario()]
   : args.scenario === 'token-budget-rlite-code-mode'
     ? [tokenBudgetRliteCodeModeScenario()]
   : args.scenario === 'token-budget-rlite-new-context'

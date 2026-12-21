@@ -2053,13 +2053,37 @@ export function registerTools(ctx, config = {}) {
       const message = error?.message ?? String(error)
       return new Error(message)
     }
-    const deliverAsyncUserReply = (agent, result, toolName) => {
+    const deliverAsyncUserReply = (exec, result, toolName, questions) => {
+      const agent = exec?.agent
       if (agent === undefined || result === undefined || result === null) return
-      let payload
-      try { payload = mapAskAnswers(result) } catch { return }
+      const answers = Array.isArray(result?.answers) ? result.answers : []
+      const answerById = new Map(answers.map((answer) => [answer?.id, answer]))
+      const entries = []
+      for (let index = 0; index < questions.length; index += 1) {
+        const question = questions[index]
+        const answer = answerById.get(question.id)
+        if (answer === undefined) continue
+        const selected = Array.isArray(answer.selected) ? answer.selected.map(String) : []
+        const custom = typeof answer.custom === 'string' ? answer.custom : ''
+        let text
+        if (toolName === 'request_user_input_async') {
+          if (selected.length > 0) text = selected.join(', ')
+          else if (custom.length > 0) text = custom
+          if (selected.length > 0 && custom.length > 0) text = `${text}\n${custom}`
+        } else {
+          text = custom.length > 0 ? custom : selected.join(' ')
+        }
+        if (text === undefined || text.length === 0) continue
+        entries.push({
+          answer: text,
+          question: question.question,
+          questionItemId: JSON.stringify([toolName, String(exec?.callId ?? ''), index]),
+        })
+      }
+      if (entries.length === 0) return
       const text = toolName === 'request_user_input_async'
-        ? `User answered the async question:\n${JSON.stringify(payload)}`
-        : `User replied to the async message:\n${JSON.stringify(payload)}`
+        ? `<send_user_message_question_reply>\n${JSON.stringify(entries)}\n</send_user_message_question_reply>`
+        : entries.map((entry) => entry.answer).join('\n')
       const message = {
         id: randomUUID(),
         role: 'user',
@@ -2090,7 +2114,7 @@ export function registerTools(ctx, config = {}) {
         if (outcome === undefined) outcome = { ok: true, value }
         pendingAsyncAsks.delete(controller)
         if (value !== undefined && value !== null && value.pending !== true) {
-          deliverAsyncUserReply(exec.agent, value, toolName)
+          deliverAsyncUserReply(exec, value, toolName, questions)
         }
       }
       const onFailure = (error) => {
@@ -3212,6 +3236,20 @@ export function registerTools(ctx, config = {}) {
       return 'default'
     }
   }
+  const isReviewTurn = (agent) => {
+    try {
+      const events = agent?.session?.snapshotEvents?.() ?? []
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index]
+        if (event?.type !== 'user/message') continue
+        const kind = event.data?.source?.kind
+        if (kind === undefined || kind === 'user' || kind === 'codex-review') return kind === 'codex-review'
+      }
+    } catch {
+      // Fall through to Default-mode handling when the session log is unavailable.
+    }
+    return false
+  }
 
   registerTool({
     name: 'request_user_input',
@@ -3237,6 +3275,12 @@ export function registerTools(ctx, config = {}) {
     }, ['questions']),
     output: textOutput(),
     async execute(args, exec) {
+      // Codex's review sub-agent runs outside the root thread and rejects
+      // request_user_input with the root-thread error before considering the
+      // Default/Plan mode gate.
+      if (isReviewTurn(exec?.agent)) {
+        throw new Error('request_user_input can only be used by the root thread')
+      }
       // Codex's `request_user_input_available_modes` is [Plan] by default
       // (`default_mode_request_user_input` is off), and the handler rejects
       // calls outside the available modes with this message.
@@ -3349,7 +3393,7 @@ export function registerTools(ctx, config = {}) {
       async execute(_args, exec) {
         const { goals, agent } = requireGoalAgent(exec)
         const view = goals.get(agent)
-        return goalResponse(view, goalThreadId(agent), 'omit', await goalTokensUsedIncludingPersisted(agent, ctx), agent)
+        return goalResponse(view, goalThreadId(agent), 'omit', await goalTokensUsedIncludingPersisted(agent, ctx, undefined, { excludeInFlightAssistant: true }), agent)
       },
     })
 

@@ -1765,4 +1765,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 642 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 650 passing)

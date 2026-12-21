@@ -2217,7 +2217,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
                   : undefined))
             const namespace = typeof replayTool?.namespace === 'string' && replayTool.namespace.length > 0
               ? replayTool.namespace
-              : mapped?.namespace
+              : (replayTool === undefined ? mapped?.namespace : undefined)
             const itemName = mapped?.name ?? name
             input.push({
               type: 'function_call',
@@ -4160,6 +4160,25 @@ export async function* streamResponses(ctx, options, config = {}) {
       }
       const usage = mapUsage(responseInfo.usage)
       if (usage !== undefined) push({ type: 'usage', usage })
+      if (type === 'response.incomplete' || responseInfo.status === 'incomplete') {
+        const incompleteReason = typeof responseInfo.incomplete_details?.reason === 'string'
+          && responseInfo.incomplete_details.reason.length > 0
+          ? responseInfo.incomplete_details.reason
+          : 'unknown'
+        const message = `Incomplete response returned, reason: ${incompleteReason}`
+        if (modelHook !== undefined) {
+          modelHook.outcome = {
+            status: 'failed',
+            error: message,
+            tokenUsage: officialHookTokenUsage(responseInfo.usage),
+            responseId: typeof responseInfo.id === 'string' ? responseInfo.id : null,
+          }
+          modelHook.responseOutput = Array.isArray(responseInfo.output) ? responseInfo.output : undefined
+        }
+        push(failChunk(message, options.signal))
+        finished = true
+        return
+      }
       if (blocks.size === 0 && !sawToolCall) {
         push(failChunk('Responses stream completed without output', options.signal, { empty: true }))
         finished = true
@@ -4169,9 +4188,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         advanceCompactionWindow()
       }
       let reason
-      if (responseInfo.status === 'incomplete' && responseInfo.incomplete_details?.reason === 'max_output_tokens') {
-        reason = { kind: 'max-tokens' }
-      } else if (sawToolCall) {
+      if (sawToolCall) {
         reason = { kind: 'tool-calls' }
       } else {
         reason = { kind: 'stop' }

@@ -948,6 +948,159 @@ setInterval(() => {}, 1000)
   }
 })
 
+test('sdk-drive can disable or script async user-question auto answers', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sdk-drive-questions-'))
+  try {
+    const replyFile = join(dir, 'replies.jsonl')
+    const binDir = await writeFakeDsh(dir, `
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+const respond = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n')
+rl.on('line', (line) => {
+  let frame
+  try { frame = JSON.parse(line) } catch { return }
+  if (frame.id === 900) {
+    appendFileSync(process.env.REPLY_FILE, JSON.stringify(frame) + '\\n')
+    return
+  }
+  if (frame.method === 'initialize') respond({ id: frame.id, result: {} })
+  else if (frame.method === 'session/query') {
+    respond({ id: frame.id, result: { messageId: 'm1' } })
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 900, method: 'user-question/ask', params: { questions: [{ id: 'q1', title: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }] } }) + '\\n')
+  } else if (frame.method === 'session/wait' || frame.method === 'shutdown') respond({ id: frame.id, result: {} })
+})
+`)
+    const baseEnv = {
+      PATH: `${binDir}:${process.env.PATH}`,
+      HOME: dir,
+      TMPDIR: dir,
+      REPLY_FILE: replyFile,
+      CODEX_SDK_PROFILE: 'codesdk',
+      CODEX_SDK_CWD: dir,
+      CODEX_SDK_TIMEOUT_MS: '5000',
+      CODEX_SDK_SETTLE_MS: '0',
+    }
+    const pending = await runSdkDriveWithFake(['work'], { ...baseEnv, CODEX_SDK_AUTO_ANSWER_QUESTIONS: 'none' }, dir)
+    assert.equal(pending.code, 0, pending.stderr)
+    let replies = ''
+    try { replies = await readFile(replyFile, 'utf8') } catch { replies = '' }
+    assert.equal(replies.trim(), '')
+    const scripted = await runSdkDriveWithFake(['work'], {
+      ...baseEnv,
+      CODEX_SDK_AUTO_ANSWER_QUESTIONS: 'script',
+      CODEX_SDK_QUESTION_ANSWERS: JSON.stringify({ q1: ['B'] }),
+    }, dir)
+    assert.equal(scripted.code, 0, scripted.stderr)
+    const frames = (await readFile(replyFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.deepEqual(frames.at(-1).result, { answers: [{ id: 'q1', selected: ['B'] }] })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('sdk-drive delays scripted async question answers when configured', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sdk-drive-question-delay-'))
+  try {
+    const logFile = join(dir, 'events.jsonl')
+    const binDir = await writeFakeDsh(dir, String.raw`
+import { appendFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+const respond = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
+let waitFrame
+let replied = false
+const maybeFinish = () => {
+  if (replied && waitFrame !== undefined) {
+    const frame = waitFrame
+    waitFrame = undefined
+    respond({ id: frame.id, result: {} })
+  }
+}
+rl.on('line', (line) => {
+  let frame
+  try { frame = JSON.parse(line) } catch { return }
+  if (frame.id === 900) {
+    appendFileSync(process.env.LOG_FILE, JSON.stringify({ type: 'reply', time: Date.now(), frame }) + '\n')
+    replied = true
+    maybeFinish()
+    return
+  }
+  if (frame.method === 'initialize') respond({ id: frame.id, result: {} })
+  else if (frame.method === 'session/query') {
+    respond({ id: frame.id, result: { messageId: 'm1' } })
+    appendFileSync(process.env.LOG_FILE, JSON.stringify({ type: 'ask', time: Date.now() }) + '\n')
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 900, method: 'user-question/ask', params: { questions: [{ id: 'q1', title: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }] } }) + '\n')
+  } else if (frame.method === 'session/wait') {
+    waitFrame = frame
+    maybeFinish()
+    setTimeout(() => { if (waitFrame === frame) { waitFrame = undefined; respond({ id: frame.id, result: {} }) } }, 2000).unref?.()
+  } else if (frame.method === 'shutdown') respond({ id: frame.id, result: {} })
+})
+`)
+    const env = {
+      PATH: `${binDir}:${process.env.PATH}`,
+      HOME: dir,
+      TMPDIR: dir,
+      LOG_FILE: logFile,
+      CODEX_SDK_PROFILE: 'codesdk',
+      CODEX_SDK_CWD: dir,
+      CODEX_SDK_TIMEOUT_MS: '5000',
+      CODEX_SDK_SETTLE_MS: '0',
+      CODEX_SDK_AUTO_ANSWER_QUESTIONS: 'script',
+      CODEX_SDK_QUESTION_ANSWERS: JSON.stringify({ q1: ['B'] }),
+      CODEX_SDK_AUTO_ANSWER_DELAY_MS: '120',
+    }
+    const result = await runSdkDriveWithFake(['work'], env, dir)
+    assert.equal(result.code, 0, result.stderr)
+    const entries = (await readFile(logFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    const ask = entries.find((entry) => entry.type === 'ask')
+    const reply = entries.find((entry) => entry.type === 'reply')
+    assert.ok(ask !== undefined && reply !== undefined)
+    assert.ok(reply.time - ask.time >= 80, `answer arrived after ${reply.time - ask.time}ms`)
+    assert.deepEqual(reply.frame.result, { answers: [{ id: 'q1', selected: ['B'] }] })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('sdk-drive reports turn errors with official ERROR text, usage and exit code', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sdk-drive-turn-error-'))
+  try {
+    const binDir = await writeFakeDsh(dir, `
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+const respond = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n')
+const event = (e) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session.event', params: { event: e } }) + '\\n')
+rl.on('line', (line) => {
+  let frame
+  try { frame = JSON.parse(line) } catch { return }
+  if (frame.method === 'initialize') respond({ id: frame.id, result: {} })
+  else if (frame.method === 'session/query') {
+    respond({ id: frame.id, result: { messageId: 'm1' } })
+    event({ seq: 1, type: 'assistant/message', data: { usage: { inputTokens: 10, outputTokens: 2 }, message: { role: 'assistant', content: [{ type: 'text', text: 'PARTIAL' }] } } })
+    event({ seq: 2, type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { message: 'Incomplete response returned, reason: max_output_tokens', code: 'PI_AI_ERROR' } } } })
+  } else if (frame.method === 'session/wait' || frame.method === 'shutdown') respond({ id: frame.id, result: {} })
+})
+`)
+    const env = {
+      PATH: `${binDir}:${process.env.PATH}`,
+      HOME: dir,
+      TMPDIR: dir,
+      CODEX_SDK_PROFILE: 'codesdk',
+      CODEX_SDK_CWD: dir,
+      CODEX_SDK_TIMEOUT_MS: '5000',
+      CODEX_SDK_SETTLE_MS: '0',
+    }
+    const result = await runSdkDriveWithFake(['work'], env, dir)
+    assert.equal(result.code, 1, result.stderr)
+    assert.match(result.stderr, /^ERROR: Incomplete response returned, reason: max_output_tokens$/m)
+    assert.match(result.stdout, /^tokens used\n12$/m)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('sdk-drive overall timeout SIGKILLs the process group and exits 124', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sdk-drive-timeout-'))
   try {

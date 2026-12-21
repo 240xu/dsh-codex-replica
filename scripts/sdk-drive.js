@@ -50,7 +50,26 @@ let nextId = 1
 const activeSessionId = process.env.CODEX_SDK_SESSION_ID || `codex-${randomUUID()}`
 const shouldResume = process.env.CODEX_SDK_RESUME === '1' || process.env.CODEX_SDK_RESUME === 'true'
 const usePromptMethod = process.env.CODEX_SDK_USE_PROMPT === '1'
+const rawQuestionAnswerMode = process.env.CODEX_SDK_AUTO_ANSWER_QUESTIONS
+const questionAnswerMode = (rawQuestionAnswerMode ?? 'first').trim().toLowerCase()
+const autoAnswerQuestions = !['none', 'off', '0', 'false', 'disabled'].includes(questionAnswerMode)
+const parsedAnswerDelay = Number(process.env.CODEX_SDK_AUTO_ANSWER_DELAY_MS ?? '0')
+const autoAnswerDelayMs = Number.isFinite(parsedAnswerDelay) && parsedAnswerDelay > 0 ? parsedAnswerDelay : 0
+const pendingQuestionTimers = new Set()
+let scriptedQuestionAnswers
+if (questionAnswerMode === 'script' || questionAnswerMode === 'scripted' || questionAnswerMode === 'json') {
+  try {
+    const parsed = JSON.parse(process.env.CODEX_SDK_QUESTION_ANSWERS ?? '{}')
+    if (parsed === null || typeof parsed !== 'object') throw new Error('expected a JSON object or array')
+    scriptedQuestionAnswers = parsed
+  } catch (error) {
+    console.error(`sdk-drive failed: invalid CODEX_SDK_QUESTION_ANSWERS: ${error?.message ?? error}`)
+    process.exit(1)
+  }
+}
 const events = []
+const usageByStep = new Map()
+let turnFailure
 let exited = false
 let exitInfo
 let spawnError
@@ -190,11 +209,43 @@ rl.on('line', (line) => {
     // Server -> client request.
     if (frame.method === 'user-question/ask') {
       const questions = frame.params?.questions ?? []
-      const answers = questions.map((question) => ({
-        id: question.id,
-        selected: question.options?.[0] ? [question.options[0].label] : [],
-      }))
-      reply({ id: frame.id, result: { answers } })
+      if (!autoAnswerQuestions) return
+      const answers = questions.map((question, index) => {
+        let entry
+        if (Array.isArray(scriptedQuestionAnswers)) entry = scriptedQuestionAnswers[index]
+        else if (scriptedQuestionAnswers !== null && typeof scriptedQuestionAnswers === 'object') {
+          if (Object.hasOwn(scriptedQuestionAnswers, question.id)) entry = scriptedQuestionAnswers[question.id]
+          else if (Object.hasOwn(scriptedQuestionAnswers, question.title)) entry = scriptedQuestionAnswers[question.title]
+          else if (Object.hasOwn(scriptedQuestionAnswers, String(index))) entry = scriptedQuestionAnswers[String(index)]
+        }
+        let selected
+        let custom
+        if (Array.isArray(entry)) selected = entry.map(String)
+        else if (typeof entry === 'string') { selected = []; custom = entry }
+        else if (entry !== null && typeof entry === 'object') {
+          selected = Array.isArray(entry.selected) ? entry.selected.map(String) : []
+          if (typeof entry.custom === 'string') custom = entry.custom
+        }
+        if (selected === undefined) selected = question.options?.[0]?.label !== undefined ? [String(question.options[0].label)] : []
+        return {
+          id: question.id,
+          selected,
+          ...(custom !== undefined ? { custom } : {}),
+        }
+      })
+      const sendAnswer = () => {
+        reply({ id: frame.id, result: { answers } })
+      }
+      if (autoAnswerDelayMs > 0) {
+        const timer = setTimeout(() => {
+          pendingQuestionTimers.delete(timer)
+          sendAnswer()
+        }, autoAnswerDelayMs)
+        timer.unref?.()
+        pendingQuestionTimers.add(timer)
+      } else {
+        sendAnswer()
+      }
     } else if (frame.method === 'approval/request') {
       reply({ id: frame.id, result: { outcome: 'allowed-once' } })
     } else {
@@ -216,12 +267,40 @@ rl.on('line', (line) => {
     events.push(event)
     const type = event?.type
     if (type === 'assistant/message') {
+      const usage = event.data?.usage
+      if (usage !== null && typeof usage === 'object') {
+        usageByStep.set(`${event.data?.turn ?? ''}:${event.data?.step ?? ''}`, {
+          inputTokens: Number.isFinite(usage.inputTokens) ? usage.inputTokens : 0,
+          outputTokens: Number.isFinite(usage.outputTokens) ? usage.outputTokens : 0,
+        })
+      }
       const message = event.data?.message
       const text = (message?.content ?? [])
         .filter((part) => part.type === 'text')
         .map((part) => part.text)
         .join('')
       if (text) process.stdout.write(`[assistant] ${text}\n`)
+    } else if (type === 'assistant/attempt') {
+      const key = `${event.data?.turn ?? ''}:${event.data?.step ?? ''}`
+      if (!usageByStep.has(key) && Array.isArray(event.data?.stream)) {
+        for (const entry of event.data.stream) {
+          const chunk = entry?.type === 'chunk' ? entry.chunk : entry
+          if (chunk?.type !== 'usage' || chunk.usage === null || typeof chunk.usage !== 'object') continue
+          usageByStep.set(key, {
+            inputTokens: Number.isFinite(chunk.usage.inputTokens) ? chunk.usage.inputTokens : 0,
+            outputTokens: Number.isFinite(chunk.usage.outputTokens) ? chunk.usage.outputTokens : 0,
+          })
+        }
+      }
+    } else if (type === 'turn/end') {
+      const reason = event.data?.reason
+      if (reason?.kind === 'error') {
+        const failure = reason.error ?? reason.failure
+        turnFailure = {
+          message: typeof failure?.message === 'string' && failure.message.length > 0 ? failure.message : 'model error',
+          code: typeof failure?.code === 'string' ? failure.code : undefined,
+        }
+      }
     } else if (type === 'tool/call') {
       process.stdout.write(`[tool_call] ${event.data?.name} ${String(event.data?.arguments).slice(0, 240)}\n`)
     } else if (type === 'tool/result') {
@@ -257,6 +336,8 @@ function waitForExit(timeoutMs) {
 }
 
 async function finish() {
+  for (const timer of pendingQuestionTimers) clearTimeout(timer)
+  pendingQuestionTimers.clear()
   try {
     await request('shutdown', undefined, shutdownTimeoutMs)
   } catch {
@@ -355,7 +436,11 @@ async function main() {
     }
     await request('session/wait', { sessionId: activeSessionId })
   }
+  if (turnFailure !== undefined) process.stderr.write(`ERROR: ${turnFailure.message}\n`)
+  const totalTokens = [...usageByStep.values()].reduce((sum, usage) => sum + usage.inputTokens + usage.outputTokens, 0)
+  if (totalTokens > 0) process.stdout.write(`tokens used\n${totalTokens}\n`)
   await finish()
+  if (turnFailure !== undefined) process.exitCode = 1
 }
 
 const overallTimeout = setTimeout(() => {
