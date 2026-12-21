@@ -633,6 +633,22 @@ function translateResourceError(error, method, server, uri) {
   return new Error(`${operation} failed: ${operation} failed for ${target}: Mcp error: ${match[2]}: ${match[3]}`)
 }
 
+async function requestResourceFromProvider(provider, request, exec, extraStore = {}) {
+  const bridge = await getHostMcpBridge()
+  if (bridge === undefined) return await provider.request(request, exec)
+  const store = { ...extraStore }
+  let result
+  let thrown
+  try {
+    result = await bridge.als.run(store, () => provider.request(request, exec))
+  } catch (error) {
+    thrown = error
+  }
+  if (Object.hasOwn(store, 'rawResult')) return store.rawResult
+  if (thrown !== undefined) throw thrown
+  return result
+}
+
 async function executeResourceTool(name, args, exec, service) {
   const servers = resourceServers(service, exec)
   const requestedServer = normalizeOptionalString(args?.server)
@@ -644,7 +660,7 @@ async function executeResourceTool(name, args, exec, service) {
     if (provider === undefined) throw new Error(`unknown MCP server '${requestedServer}' for the selected environment`)
     let result
     try {
-      result = await provider.request({ method: 'resources/read', uri }, exec)
+      result = await requestResourceFromProvider(provider, { method: 'resources/read', uri }, exec)
     } catch (error) {
       throw translateResourceError(error, 'resources/read', requestedServer, uri)
     }
@@ -665,17 +681,17 @@ async function executeResourceTool(name, args, exec, service) {
     const request = { method, ...(pageCursor === undefined ? {} : { cursor: pageCursor }) }
     let result
     try {
-      const bridge = await getHostMcpBridge()
-      result = bridge === undefined
-        ? await provider.request(request, exec)
-        : await bridge.als.run({ singlePageResources: true }, () => provider.request(request, exec))
+      result = await requestResourceFromProvider(provider, request, exec, { singlePageResources: true })
     } catch (error) {
       throw translateResourceError(error, method, server)
     }
     if (result?.nextCursor !== undefined && result?.nextCursor !== null && typeof result.nextCursor !== 'string') {
       throw new Error(`${method} failed: ${method} failed for \`${server}\`: Unexpected response type`)
     }
-    const rawList = Array.isArray(result?.[key]) ? result[key] : []
+    if (!Array.isArray(result?.[key])) {
+      throw new Error(`${method} failed: ${method} failed for \`${server}\`: Unexpected response type`)
+    }
+    const rawList = result[key]
     const list = []
     for (const item of rawList) {
       const normalized = normalizeResourceListItem(template, server, item)

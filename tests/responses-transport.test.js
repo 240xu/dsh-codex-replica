@@ -4,6 +4,15 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { deflateSync } from 'node:zlib'
+import { resolveHostPackageEntry } from '../src/mcp-host-bridge.js'
+import { estimateCompressedAudioTokens } from '../src/audio-duration.js'
+import {
+  HIGH_DETAIL_LIMITS,
+  ORIGINAL_DETAIL_LIMITS,
+  inspectImageBytes,
+  promptImageOutputDimensions,
+} from '../src/image-history.js'
 import {
   applyCodexTransportDefaults,
   buildResponsesRequest,
@@ -3636,4 +3645,129 @@ test('MCP image history resolves codex/imageDetail per model and applies unified
     { type: 'input_text', text: header },
     ...Array.from({ length: 5 }, () => ({ type: 'input_image', image_url: url })),
   ])
+})
+
+const ROUND8_METADATA_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/qH1jAAABP2lDQ1BpY2MAABiVfZC/SwJxGMY/11WWWA05NBQcJU0FUUtTgYZOEfgj1Kbz/FGgdt33QprLoaloiEZrCaLZxhz6A4KgIQqirdWghpKLrw5aUM/yfnh4Xt6XB5TnvFEQ3RoUirYVDvm1eCKpuV5Q8dLPIGO6IczlSDAKIPSSMGwrzw+936PIeTe9rhfTO6/Xq8kFpbo7UY4FP1Yu+F/udEYYwBfgM0zLBkUDxku2KXkJ8BrrehqUODBlxRNJUPakn2vxieRUiy8lW9FwAJQaoOU6ONXBhfy2vCslv/dkirEI0AeMIggTwv9HpreZCRBgBmRfv3sQ2bnZ1pZnEXqeHOdtElyH0DhynM9Tx2mcgfoIta32/mYF5uugHrS91DFc7cPIQ9vzVWCoDNUbU7f0pqUCXdkNqJ/DQAKGb8G99g3j4l+x2lMbhgAAAMhlWElmSUkqAAgAAAAHAA4BAgAHAAAAcgAAABIBAwABAAAABgAAABoBBQABAAAAYgAAABsBBQABAAAAagAAACgBAwABAAAAAgAAABMCAwABAAAAAQAAAGmHBAABAAAAegAAAAAAAAA4YwAA6AMAADhjAADoAwAAUjhNRVRBAAAGAACQBwAEAAAAMDIxMAGRBwAEAAAAAQIDAACgBwAEAAAAMDEwMAGgAwABAAAA//8AAAKgBAABAAAABAAAAAOgBAABAAAAAgAAAAAAAACKT6IQAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEklEQVQImWP4z8DwHxkzoAsAAA8hD/E58b5bAAAAAElFTkSuQmCC'
+const ROUND8_GIF_BASE64 = 'R0lGODlhAgACAIAAAExpcf8AACH5BAUAAAAALAAAAAACAAIAAAICjFMAOw=='
+const ROUND8_OGG_1199_BASE64 = 'T2dnUwACAAAAAAAAAAB4VjQSAAAAAKXi7EYBE09wdXNIZWFkAQEAAIC7AAAAAABPZ2dTAAAAAAAAAAAAAHhWNBIBAAAAIaSoNAEQT3B1c1RhZ3MAAAAAAAAAAE9nZ1MABIAsbgMAAAAAeFY0EgIAAADyy7hCAQP8//4='
+const ROUND8_OGG_1200_BASE64 = 'T2dnUwACAAAAAAAAAAB4VjQSAAAAACaS91UBE09wdXNIZWFkAQEAAAAAu4AAAABPZ2dTAAAAAAAAAAAAAHhWNBIBAAAAIaSoNAEQT3B1c1RhZ3MAAAAAAAAAAE9nZ1MABADobgMAAAAAeFY0EgIAAAAyCVt4AQP8//4='
+const ROUND8_MP4_1200_BASE64 = 'AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAAiltb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoABJPgAABAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAABtXRyYWsAAABcdGtoZAAAAAcAAAAAAAAAAAAAAAEAAAAAABJPgAAAAAAAAAAAAAAAAAEAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAVFtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAAAPoABJPgFXEAAAAAAAtaGRscgAAAAAAAAAAc291bgAAAAAAAAAAAAAAAFNvdW5kSGFuZGxlcgAAAAD8bWluZgAAABBzbWhkAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADAc3RibAAAAFhzdHNkAAAAAAAAAAEAAABIbXA0YQAAAAAAAAABAAAAAAAAAAAAAgAQAAAAAKxEAAAAAAAkZXNkcwAAAAADFgABAAQRQBUAAAAAAAAAAAAAAAUCEhAAAAAYc3R0cwAAAAAAAAABAAAAAQAAAAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAGHN0c3oAAAAAAAAAAAAAAAEAAAAAAAAAFHN0Y28AAAAAAAAAAQAAAAA='
+const ROUND8_WEBM_1200_BASE64 = 'GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQRChYECGFOAZ+YVSalmkirXsYMPQkBEiYhBMk+AAAAAABZUrmu5rrfXgQFzxYEBg4EChoZBX09QVVNjopNPcHVzSGVhZAEBAAAAALuAAAAA4Y21iEDncAAAAAAAn4EBH0O2dYzngQCjh4EAAAD8//4='
+
+function testCrc32(bytes) {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1))
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+function testPngChunk(type, data) {
+  const out = Buffer.alloc(12 + data.length)
+  out.writeUInt32BE(data.length, 0)
+  out.write(type, 4, 'ascii')
+  data.copy(out, 8)
+  out.writeUInt32BE(testCrc32(out.subarray(4, 8 + data.length)), 8 + data.length)
+  return out
+}
+
+function solidPngBase64(width, height) {
+  const row = Buffer.alloc(1 + width * 4)
+  for (let x = 0; x < width; x += 1) {
+    row[1 + x * 4] = 0x12
+    row[2 + x * 4] = 0x34
+    row[3 + x * 4] = 0x56
+    row[4 + x * 4] = 0xff
+  }
+  const raw = Buffer.concat(Array.from({ length: height }, () => row))
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    testPngChunk('IHDR', ihdr),
+    testPngChunk('IDAT', deflateSync(raw, { level: 9 })),
+    testPngChunk('IEND', Buffer.alloc(0)),
+  ]).toString('base64')
+}
+
+function mp3Fixture() {
+  const header = (0xffe00000 | (1 << 17) | (1 << 16) | (1 << 12) | (2 << 10)) >>> 0
+  const frame = Buffer.alloc(72)
+  frame.writeUInt32BE(header, 0)
+  return Buffer.concat(Array.from({ length: 140 }, () => frame))
+}
+
+test('image history validates real payloads, preserves metadata, and approximates official resizes', () => {
+  assert.deepEqual(promptImageOutputDimensions(2048, 2048, HIGH_DETAIL_LIMITS), [1600, 1600])
+  assert.deepEqual(promptImageOutputDimensions(7000, 100, ORIGINAL_DETAIL_LIMITS), [6000, 86])
+  assert.deepEqual(promptImageOutputDimensions(7000, 100, HIGH_DETAIL_LIMITS), [2048, 29])
+  assert.deepEqual(promptImageOutputDimensions(2048, 2048, ORIGINAL_DETAIL_LIMITS), [2048, 2048])
+
+  const pngSize = `data:image/png;base64,${solidPngBase64(2048, 2048)}`
+  const original = prepareToolImageForHistory(pngSize, { resizeLimits: ORIGINAL_DETAIL_LIMITS })
+  assert.equal(original.type, 'image')
+  assert.equal(original.imageUrl, pngSize)
+
+  const hasSharp = resolveHostPackageEntry('sharp') !== undefined
+  const gifUrl = `data:image/gif;base64,${ROUND8_GIF_BASE64}`
+  const gif = prepareToolImageForHistory(gifUrl)
+  assert.equal(gif.type, 'image')
+  if (hasSharp) {
+    const gifBytes = Buffer.from(gif.imageUrl.split(',')[1], 'base64')
+    assert.deepEqual(inspectImageBytes(gifBytes), { format: 'png', mime: 'image/png', width: 2, height: 2 })
+  } else {
+    assert.equal(gif.imageUrl, gifUrl)
+  }
+  if (hasSharp) {
+    const high = prepareToolImageForHistory(pngSize, { resizeLimits: HIGH_DETAIL_LIMITS })
+    assert.equal(high.type, 'image')
+    const highBytes = Buffer.from(high.imageUrl.split(',')[1], 'base64')
+    assert.deepEqual(inspectImageBytes(highBytes), { format: 'png', mime: 'image/png', width: 1600, height: 1600 })
+    const wide = prepareToolImageForHistory(`data:image/png;base64,${solidPngBase64(7000, 100)}`, { resizeLimits: ORIGINAL_DETAIL_LIMITS })
+    assert.equal(wide.type, 'image')
+    assert.deepEqual(
+      inspectImageBytes(Buffer.from(wide.imageUrl.split(',')[1], 'base64')),
+      { format: 'png', mime: 'image/png', width: 6000, height: 86 },
+    )
+  }
+
+  // BMP/TIFF are unsupported by the official image crate feature set; corrupt
+  // payloads also become the processing placeholder.
+  for (const [data, mime] of [
+    ['Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAATCwAAEwsAAAAAAAAAAAAAAP8AAP8AAAAA/wAA/wAAAA==', 'image/bmp'],
+    ['SUkqADYAAAD/2P/AABEIAAIAAgMBIgACEQEDEQH/2gAMAwEAAhEDEQA/APnuiiiv6RPHP//ZEQAAAQMAAQAAAAIAAAABAQMAAQAAAAIAAAACAQMAAwAAABgBAAADAQMAAQAAAAcAAAAGAQMAAQAAAAYAAAARAQQAAQAAAAgAAAASAQMAAQAAAAEAAAAVAQMAAQAAAAMAAAAWAQMAAQAAAAABAAAXAQQAAQAAAC4AAAAaAQUAAQAAAAgBAAAbAQUAAQAAABABAAAcAQMAAQAAAAEAAAAoAQMAAQAAAAIAAABTAQMAAwAAAB4BAABbAQcAPgIAAFQBAAAUAgUABgAAACQBAAAAAAAAMzPLAAAACAAzM8sAAAAIAAgACAAIAAEAAQABAAAAAAABAAAA/wAAAAEAAACAAAAAAQAAAP8AAAABAAAAgAAAAAEAAAD/AAAAAQAAAP/Y/9sAQwAGBAUGBQQGBgUGBwcGCAoQCgoJCQoUDg8MEBcUGBgXFBYWGh0lHxobIxwWFiAsICMmJykqKRkfLTAtKDAlKCko/9sAQwEHBwcKCAoTCgoTKBoWGigoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9k=', 'image/tiff'],
+    ['iVBORw0KGgpiYWQ=', 'image/png'],
+    ['iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB', 'image/png'],
+    ['aGVsbG8=', 'image/png'],
+  ]) {
+    assert.deepEqual(
+      prepareToolImageForHistory(`data:${mime};base64,${data}`),
+      { type: 'text', text: 'image content omitted because it could not be processed' },
+    )
+  }
+  // Legacy base64 payload bound is the same 1 GiB limit as decoded bytes.
+  assert.deepEqual(prepareToolImageForHistory(`data:image/png;base64,${ROUND8_METADATA_PNG_BASE64}`, { maxBytes: 100 }), {
+    type: 'text',
+    text: 'image content omitted because it exceeded the supported size limit; use a smaller image',
+  })
+  assert.deepEqual(
+    prepareToolImageForHistory(`data:image/png;base64,${ROUND8_METADATA_PNG_BASE64}`),
+    { type: 'image', imageUrl: `data:image/png;base64,${ROUND8_METADATA_PNG_BASE64}` },
+  )
+})
+
+test('compressed audio duration probes match official MP3 and Ogg token boundaries', () => {
+  assert.equal(estimateCompressedAudioTokens('audio/mpeg', mp3Fixture()), 101)
+  assert.equal(estimateCompressedAudioTokens('audio/ogg', Buffer.from(ROUND8_OGG_1199_BASE64, 'base64')), 11_990)
+  assert.equal(estimateCompressedAudioTokens('audio/ogg', Buffer.from(ROUND8_OGG_1200_BASE64, 'base64')), 12_000)
+  assert.equal(estimateCompressedAudioTokens('audio/mp4', Buffer.from(ROUND8_MP4_1200_BASE64, 'base64')), 12_000)
+  assert.equal(estimateCompressedAudioTokens('audio/webm', Buffer.from(ROUND8_WEBM_1200_BASE64, 'base64')), 12_000)
+  assert.equal(estimateCompressedAudioTokens('audio/mpeg', Buffer.from('not an mp3')), undefined)
+  assert.equal(estimateCompressedAudioTokens('audio/ogg', Buffer.from('not an ogg')), undefined)
+  const invalid = `data:audio/mpeg;base64,${Buffer.from('not an mp3').toString('base64')}`
+  assert.equal(estimateToolAudioTokensForHistory(invalid), Math.ceil(Buffer.byteLength(invalid) / 4))
 })

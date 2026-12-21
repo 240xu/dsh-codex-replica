@@ -27,6 +27,12 @@ export { canonicalizeJsonSchema, canonicalizeToolSpec }
 import { reviewRubricText } from './modes.js'
 import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
 import { applyStructuredExecDescription, codeModeAllToolsSchemaEnabled } from './all-tools.js'
+import { estimateCompressedAudioTokens } from './audio-duration.js'
+import {
+  IMAGE_LOW_DETAIL_PLACEHOLDER,
+  prepareImageDataUrl,
+  resolveImageResizeLimits,
+} from './image-history.js'
 import {
   CODEX_NESTED_BLOCKED_TOOLS,
   CODEX_NESTED_TOOL_NAME_MAP,
@@ -133,14 +139,8 @@ const HISTORY_TOOL_OUTPUT_TOKENS = 12_000
 const AUDIO_PROCESSING_PLACEHOLDER = 'audio content omitted because it could not be processed'
 const AUDIO_UNSUPPORTED_FORMAT_PLACEHOLDER = 'audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg'
 const AUDIO_TOO_LARGE_PLACEHOLDER = 'audio content omitted because it exceeded the supported size limit; use a smaller audio file'
-const IMAGE_PROCESSING_PLACEHOLDER = 'image content omitted because it could not be processed'
-const IMAGE_REMOTE_PLACEHOLDER = 'image content omitted because remote image URLs are not supported'
-const IMAGE_TOO_LARGE_PLACEHOLDER = 'image content omitted because it exceeded the supported size limit; use a smaller image'
-const IMAGE_LOW_DETAIL_PLACEHOLDER = "image content omitted because detail 'low' is not supported; use 'high', 'original', or 'auto'"
 const MAX_PROMPT_AUDIO_INPUT_BYTES = 50 * 1024 * 1024
 const MAX_PROMPT_AUDIO_BASE64_BYTES = Math.ceil(MAX_PROMPT_AUDIO_INPUT_BYTES / 3) * 4
-const MAX_PROMPT_IMAGE_INPUT_BYTES = 1024 * 1024 * 1024
-const MAX_PROMPT_IMAGE_BASE64_BYTES = Math.ceil(MAX_PROMPT_IMAGE_INPUT_BYTES / 3) * 4
 const RESPONSES_AUDIO_SAMPLE_RATE = 24_000
 const AUDIO_TOKENS_PER_SECOND = 10
 const AUDIO_SAMPLES_PER_TOKEN = RESPONSES_AUDIO_SAMPLE_RATE / AUDIO_TOKENS_PER_SECOND
@@ -165,49 +165,7 @@ function decodeCanonicalBase64(payload) {
   return bytes.toString('base64') === payload ? bytes : undefined
 }
 
-function sniffImageMime(bytes) {
-  if (bytes.length >= 8
-    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
-    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
-    return 'image/png'
-  }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
-  if (bytes.length >= 6) {
-    const head = bytes.subarray(0, 6).toString('ascii')
-    if (head === 'GIF87a' || head === 'GIF89a') return 'image/gif'
-  }
-  if (bytes.length >= 12
-    && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
-    && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
-    return 'image/webp'
-  }
-  return undefined
-}
-
-export function prepareToolImageForHistory(imageUrl, limits = {}) {
-  const processed = () => ({ type: 'text', text: IMAGE_PROCESSING_PLACEHOLDER })
-  const maxBytes = limits.maxBytes ?? MAX_PROMPT_IMAGE_INPUT_BYTES
-  const maxBase64Bytes = limits.maxBase64Bytes ?? (limits.maxBytes === undefined
-    ? MAX_PROMPT_IMAGE_BASE64_BYTES
-    : Math.ceil(limits.maxBytes / 3) * 4)
-  if (typeof imageUrl !== 'string' || imageUrl.length === 0) return processed()
-  if (/^https?:/i.test(imageUrl)) return { type: 'text', text: IMAGE_REMOTE_PLACEHOLDER }
-  if (!/^data:/i.test(imageUrl)) return processed()
-  const comma = imageUrl.indexOf(',')
-  if (comma < 0) return processed()
-  const metadata = imageUrl.slice('data:'.length, comma)
-  const parts = metadata.split(';')
-  parts.shift()
-  if (!parts.some((part) => part.toLowerCase() === 'base64')) return processed()
-  const payload = imageUrl.slice(comma + 1)
-  if (payload.length > maxBase64Bytes) return { type: 'text', text: IMAGE_TOO_LARGE_PLACEHOLDER }
-  const bytes = decodeCanonicalBase64(payload)
-  if (bytes === undefined || bytes.length === 0) return processed()
-  if (bytes.length > maxBytes) return { type: 'text', text: IMAGE_TOO_LARGE_PLACEHOLDER }
-  const mime = sniffImageMime(bytes)
-  if (mime === undefined) return processed()
-  return { type: 'image', imageUrl: `data:${mime};base64,${payload}` }
-}
+export const prepareToolImageForHistory = prepareImageDataUrl
 
 function decodeCanonicalAudioDataUrl(audioUrl, limits = {}) {
   const maxBytes = limits.maxBytes ?? MAX_PROMPT_AUDIO_INPUT_BYTES
@@ -348,6 +306,9 @@ export function estimateToolAudioTokensForHistory(audioUrl) {
         samples = wavPcmSamples24k(decoded.bytes, false)
         if (samples === undefined) samples = wavPcmSamples24k(decoded.bytes, true)
         if (samples === undefined) samples = shortPcm16RiffSamples(decoded.bytes)
+      } else {
+        const compressed = estimateCompressedAudioTokens(decoded.mime, decoded.bytes)
+        if (compressed !== undefined) return compressed
       }
       if (samples !== undefined) return audioTokensForSamples(samples)
     }
@@ -1042,13 +1003,14 @@ function truncateMcpContentItems(items) {
 }
 
 function resolveToolImageDetailForHistory(block, rlite, modelProfile) {
-  if (rlite !== undefined) return { detail: undefined }
+  const resizeLimits = resolveImageResizeLimits(rlite, modelProfile)
+  if (rlite !== undefined) return { detail: undefined, resizeLimits }
   const unified = modelProfile?.supportsImageDetailOriginal !== false
-  if (unified) return { detail: 'original' }
+  if (unified) return { detail: 'original', resizeLimits }
   let detail = block?.detail ?? 'high'
   if (detail === 'original') detail = 'high'
-  if (detail === 'low') return { placeholder: IMAGE_LOW_DETAIL_PLACEHOLDER }
-  return { detail }
+  if (detail === 'low') return { placeholder: IMAGE_LOW_DETAIL_PLACEHOLDER, resizeLimits }
+  return { detail, resizeLimits }
 }
 
 const RESULT_DELIVERY_GUIDANCE =
@@ -2192,7 +2154,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               continue
             }
             if (item.rawImageUrl !== undefined) {
-              const prepared = prepareToolImageForHistory(item.rawImageUrl)
+              const prepared = prepareToolImageForHistory(item.rawImageUrl, { resizeLimits: detailResult.resizeLimits })
               if (prepared.type === 'image') preparedItems.push(inputImageItem(prepared.imageUrl, detailResult.detail))
               else preparedItems.push({ type: 'input_text', text: prepared.text })
             } else if (item.rawImageResolved !== undefined) {
@@ -2216,7 +2178,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               : resolveImage?.(block.attachment)
             if (resolved !== undefined) {
               if (typeof block.dataUrl === 'string' && block.dataUrl.length > 0) {
-                const prepared = prepareToolImageForHistory(resolved)
+                const prepared = prepareToolImageForHistory(resolved, { resizeLimits: resolveImageResizeLimits(rlite, modelProfile) })
                 if (prepared.type === 'image') items.push(inputImageItem(prepared.imageUrl, imageDetail))
                 else items.push({ type: 'input_text', text: prepared.text })
               } else {

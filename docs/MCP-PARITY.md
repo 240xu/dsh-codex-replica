@@ -243,6 +243,11 @@ raw result:
    `JSONRPCMessageSchema.parse` (plus a transport `onmessage` fallback) to
    dispatch a schema-safe copy mapped back to the original raw result; the
    Codex wrapper then emits the official `Unexpected response type` error.
+   Likewise, host `resources/list`, `resources/templates/list`, and
+   `resources/read` normally validate results with Zod schemas (yielding
+   `INVALID_RESULT` errors and rejecting null `nextCursor`); the bridge wraps
+   those methods' codec `validateResult`/`decodeResult` under the resource
+   call's ALS store and the replica normalizes/errors from the raw result.
 
 The bundle bridge resolves all six for the Codex replica's own calls. The
 formerly `*-host-limits` and pagination scenarios now compare with **no**
@@ -345,10 +350,84 @@ The Round-7 residual scenarios add:
   `rlite-mcp-audio-budget`, `classic-mcp-image-edges`,
   `rlite-mcp-image-edges`, `classic-mcp-typed-validation`,
   `rlite-mcp-typed-validation`, `classic-mcp-rich-resources`, and
-  `rlite-mcp-rich-resources` (8 new commands; 34 total MCP commands in
+  `rlite-mcp-rich-resources` (8 new commands; 33 total MCP commands in
   `test:parity:mcp`). Unit tests cover the same WAV token estimates,
   two-pass truncation, placeholders, per-model image detail, rmcp top-level
   validation, and resource field ordering.
+
+The Round-8 residual scenarios add:
+
+- **Image pipeline probes and approximation**: official `codex-utils-image`
+  enables only the `jpeg`, `png`, `gif`, and `webp` image-crate features, so
+  BMP/TIFF/other formats fail decoding and become the processing placeholder;
+  GIF is always decoded and re-encoded to PNG (never source-preserved), while
+  PNG/JPEG/WebP bytes are preserved verbatim when they fit the model budget.
+  The default unified image budget uses original-detail limits
+  (`max_dimension: 6000`, `max_patches: 10000`); non-unified profiles use
+  high-detail limits (`2048`, `2500`). Official probes measured
+  `7000x100` → `6000x86` (classic/unified) and `2048x29` (non-unified), and
+  `2048x2048` → `1600x1600` (non-unified), with output formats PNG/JPEG/WebP
+  preserved (JPEG quality 85, lossless WebP) and GIF→PNG. Re-encoded outputs
+  retain RGB ICC profiles and EXIF metadata; small PNG/JPEG/WebP files with
+  ICC/EXIF are preserved byte-for-byte. Legacy `decode_data_url` bounds both
+  the base64 payload and decoded bytes at 1 GiB; the
+  `SafeImageDecoder` sanitizer (79 MiB / 10,240,000 pixels / quality 90 /
+  metadata-stripping) is disabled by default.
+  DSH's host `@deepseek-ai/dsh-attachment-local` ships `sharp`, which can
+  decode PNG/JPEG/WebP/GIF, resize (`linear` kernel), encode PNG/JPEG/WebP,
+  and keep metadata, but has no `triangle` kernel and cannot reproduce Rust
+  `image` crate encoders byte-for-byte. The bundle uses a bounded synchronous
+  sharp helper (resolved from the host install) to approximate official
+  resize dimensions/format/metadata; when sharp is unavailable it falls back
+  to the original bytes. `classic/rlite-mcp-image-formats` cover exact
+  metadata preservation and unsupported/corrupt placeholders; resize/GIF
+  approximations are unit-tested for dimensions/format.
+- **Compressed audio duration probing**: official `estimate_tool_audio_tokens`
+  uses symphonia duration for compressed containers. Probes established
+  exact token boundaries: 140 MPEG-2.5 Layer III 8 kbps/8 kHz frames
+  (10.08 s) cost 101 tokens (text 47,560 bytes kept; 47,561 bytes omitted);
+  an Ogg Opus page with granule 1199 s costs 11,990 tokens (kept), 1200 s
+  costs 12,000 (omitted), and Opus pre-skip is not subtracted from the
+  granule. Portable parsers now cover MP3 frame headers/Xing-Info, Ogg
+  Opus/Vorbis last granule, MP4 `mdhd` declared audio duration, and WebM EBML
+  `Info` duration; unparseable inputs keep the data-URL fallback.
+  `rlite-mcp-audio-compressed` verifies the MP3/Ogg token boundaries exactly;
+  `classic-mcp-audio-compressed` verifies unsupported-modality sanitization.
+  Minimal handcrafted MP4/WebM containers fell back in official symphonia
+  probes, so the MP4/WebM parsers are portable declared-duration
+  approximations rather than verified byte-level matches; fragmented MP4
+  sample counting and WebM Opus packet counting are not reproduced.
+  `MAX_AUDIO_SECONDS` (20 min) is not applied to inline audio (official
+  inline estimates are uncapped); it caps file-audio token estimates and
+  drives provider `RecordingTooLong` compaction retries. Admission belongs to
+  the Responses API; `FileBackedToolAudio` is disabled by default and needs a
+  host attachment/transcription surface that the replica does not expose.
+- **Extended rmcp validation and malformed resource errors**: probes of
+  annotations (`null`, empty object `{}`, null fields, duplicate audience,
+  wrong types), icons (`src` empty/null, theme null/uppercase/empty,
+  null sizes/mimeType, non-array), resource links (size 0/u32 accepted,
+  float/negative rejected, null URI, missing name, array `_meta`/annotations),
+  resources (empty text vs blob precedence, null text/blob fallback, missing
+  URI, bad MIME, null resource), content blocks (null entries, missing/null/
+  numeric type, missing/numeric text, empty image MIME/data) and top-level
+  fields (`isError` number, array `_meta`, null `content`) all match official
+  rmcp behavior. Malformed resource results return exact official errors:
+  `resources/list failed: resources/list failed for \`mock\`: Unexpected
+  response type` (and the template equivalent) and `resources/read failed:
+  resources/read failed for \`mock\` (uri): Unexpected response type`; null
+  `nextCursor` is omitted while `""` is retained, and valid reads drop
+  unknown fields while keeping `_meta` and preferring `text` over `blob`.
+  The host bridge now bypasses SDK result validation for
+  `resources/list`, `resources/templates/list`, and `resources/read`
+  (capturing raw results through the same scoped codec/ALS bridge as
+  `tools/call`), so the replica's rmcp normalization/error text is used.
+  `classic/rlite-mcp-resource-edge-errors` cover the full malformed set.
+- **New differential scenarios**: `classic-mcp-typed-validation-extended`,
+  `rlite-mcp-typed-validation-extended`, `classic-mcp-resource-edge-errors`,
+  `rlite-mcp-resource-edge-errors`, `classic-mcp-image-formats`,
+  `rlite-mcp-image-formats`, `classic-mcp-audio-compressed`, and
+  `rlite-mcp-audio-compressed` (8 new commands; 41 total MCP commands in
+  `test:parity:mcp`).
 
 ## Residual edge cases
 
@@ -374,30 +453,42 @@ The Round-7 residual scenarios add:
   MCP field order observed from official Codex; arbitrary non-standard field
   order chosen by a server is canonicalized rather than preserved (matching
   official typed-block normalization).
-- **Image preparation scope**: the replica now applies per-model
-  `codex/imageDetail` rules, canonical base64/MIME/format detection, empty MIME
-  normalization, remote/processing/too-large placeholders, and the legacy
-  1 GiB byte limit. It still does not reproduce the official image pipeline's
-  resize/re-encode behavior (2048/6000 max dimensions, patch budgets,
-  image-resize notices, preserving PNG/JPEG/WebP bytes while re-encoding
-  GIF/BMP/TIFF and other formats to PNG/JPEG, metadata/ICC/EXIF handling,
-  `SafeImageDecoder`'s 79 MiB sanitizer/pixel limits, or the full pixel
-  budget). A valid GIF is preserved as `image/gif` rather than re-encoded to
-  the official PNG bytes; parity scenarios cover PNG/JPEG/WebP only.
+- **Image preparation scope**: the replica implements per-model
+  `codex/imageDetail` rules, structural PNG/JPEG/GIF/WebP validation (CRC/
+  chunk bounds/zlib inflate, JPEG markers, GIF blocks, WebP chunks), official
+  format support (BMP/TIFF/unknown → processing placeholder), exact legacy
+  1 GiB base64/decoded byte limits, resize target math, GIF→PNG and resize
+  approximation through host sharp, and metadata preservation on preserved
+  sources. It cannot reproduce Rust `image` crate resize pixels or PNG/JPEG/
+  WebP/GIF encoder bytes exactly; sharp's resize kernel (`linear`), JPEG
+  encoder, PNG filters/compression, and WebP output differ from official
+  bytes, so resized/re-encoded scenarios are unit-tested for dimensions/
+  format rather than exact parity. Sharp is optional: when host resolution
+  fails, oversized PNG/JPEG/WebP and GIF fall back to raw bytes. Official
+  resize notices, `SafeImageDecoder` (79 MiB/10.24 M pixels, quality 90,
+  JPEG output, sRGB ICC conversion), CMYK ICC dropping, animated GIF frame
+  handling, and full corrupt-payload decode validation (JPEG entropy/WebP
+  bitstreams) remain residual.
 - **Audio preparation scope**: the replica mirrors
   `prepare_inline_audio`'s data-URL, canonical MIME, base64, empty/size, and
   placeholder behavior, keeps short valid clips in MCP history (no Code Mode
-  25 ms helper omission), and now reproduces WAV duration token estimation,
-  encoded-size fallback, and two-pass history truncation. Duration probing for
-  compressed formats (MP3/MP4/WebM/OGG) is not implemented, so those formats
-  use the data-URL encoded-size fallback; `MAX_AUDIO_SECONDS` admission and
-  file-backed audio/transcripts remain outside the bundle surface.
+  25 ms helper omission), and reproduces WAV/MP3/Ogg duration token
+  estimation, encoded-size fallback, and two-pass history truncation. The
+  MP4 (`mdhd`) and WebM (`Info` Duration) parsers are portable
+  declared-duration approximations; minimal crafted containers that symphonia
+  rejects can be accepted by these lightweight parsers, and fragmented MP4
+  sample counting, WebM Opus packet counting, VBR/seek-table edge cases, and
+  other codecs are not replicated. `MAX_AUDIO_SECONDS` admission and
+  file-backed audio/transcription remain outside the bundle surface.
 - **Resource/MCP validation edge wording**: malformed resource list/read
-  results use the replica's `Unexpected response type` wrapper error; rmcp's
-  exact host/transport error text for malformed resource payloads and
-  protocol-level `environment_id`/deferred-server fields are not exposed by
-  the DSH resource surface. Future rmcp field/theme additions not covered by
-  the probes may still differ.
+  errors now match official `Unexpected response type` wording and the host
+  bridge captures raw resource results. Protocol-level `environment_id`
+  (only emitted for environment-qualified multi-environment catalogs) and
+  all-server `deferredServers` (deferred/on-demand MCP catalog entries) are
+  not exposed by the DSH live resource-provider surface, so those fields are
+  not produced; single-environment parity schemas match official exactly.
+  Future rmcp field/theme additions not covered by the probes may still
+  differ.
 - **Code Mode raw wrapped values**: protocol translation applies before the
   Code Mode result, including unsupported-modality sanitization; raw `_meta`
   fields remain on content blocks, and the separate `content()` helper still

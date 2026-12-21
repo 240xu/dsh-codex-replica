@@ -638,3 +638,88 @@ test('resource tools normalize rmcp item order, drop unknown fields, and validat
   await assert.rejects(() => read.execute({ server: 'mock', uri: '   ' }, {}), /^Error: uri must be provided$/)
   await assert.rejects(() => read.execute({ server: '   ', uri: 'mock://r' }, {}), /^Error: server must be provided$/)
 })
+
+test('resource tools reject malformed results with official wording and keep rmcp-normalized reads', async () => {
+  const provider = {
+    async request(request) {
+      if (request.method === 'resources/list') {
+        if (request.cursor === 'missing') return {}
+        if (request.cursor === 'bad-theme') {
+          return { resources: [{ uri: 'mock://x', name: 'x', icons: [{ src: 's', theme: 'sepia' }] }] }
+        }
+        if (request.cursor === 'null-cursor') return { resources: [], nextCursor: null }
+        if (request.cursor === 'empty-cursor') return { resources: [], nextCursor: '' }
+        return { resources: [{ uri: 'mock://x', name: 'x', extra: 1 }] }
+      }
+      if (request.method === 'resources/templates/list') {
+        if (request.cursor === 'missing') return {}
+        return { resourceTemplates: [{ uriTemplate: 'mock://t/{id}', name: 't', extra: 1 }] }
+      }
+      if (request.method === 'resources/read') {
+        if (request.uri === 'mock://missing-contents') return {}
+        if (request.uri === 'mock://missing-text') return { contents: [{ uri: 'mock://x' }] }
+        if (request.uri === 'mock://bad-meta') return { contents: [{ uri: 'mock://x', text: 'x' }], _meta: 'bad' }
+        if (request.uri === 'mock://both') {
+          return {
+            extra: 'DROP',
+            _meta: { keep: 1 },
+            contents: [{ uri: 'mock://x', mimeType: 'text/plain', text: 'T', blob: 'WA==', annotations: { priority: 0.5 } }],
+          }
+        }
+      }
+      throw new Error('unexpected request')
+    },
+  }
+  const service = resourceService(new Map([['mock', provider]]))
+  const overrides = createMcpResourceToolOverrides(service)
+  const list = overrides.get('list_mcp_resources')
+  const templates = overrides.get('list_mcp_resource_templates')
+  const read = overrides.get('read_mcp_resource')
+  await assert.rejects(
+    () => list.execute({ server: 'mock', cursor: 'missing' }, {}),
+    /^Error: resources\/list failed: resources\/list failed for `mock`: Unexpected response type$/,
+  )
+  await assert.rejects(
+    () => list.execute({ server: 'mock', cursor: 'bad-theme' }, {}),
+    /^Error: resources\/list failed: resources\/list failed for `mock`: Unexpected response type$/,
+  )
+  assert.equal(
+    await list.execute({ server: 'mock', cursor: 'null-cursor' }, {}),
+    JSON.stringify({ server: 'mock', resources: [] }),
+  )
+  assert.equal(
+    await list.execute({ server: 'mock', cursor: 'empty-cursor' }, {}),
+    JSON.stringify({ server: 'mock', resources: [], nextCursor: '' }),
+  )
+  assert.equal(
+    await list.execute({ server: 'mock' }, {}),
+    JSON.stringify({ server: 'mock', resources: [{ server: 'mock', uri: 'mock://x', name: 'x' }] }),
+  )
+  await assert.rejects(
+    () => templates.execute({ server: 'mock', cursor: 'missing' }, {}),
+    /^Error: resources\/templates\/list failed: resources\/templates\/list failed for `mock`: Unexpected response type$/,
+  )
+  assert.equal(
+    await templates.execute({ server: 'mock' }, {}),
+    JSON.stringify({ server: 'mock', resourceTemplates: [{ server: 'mock', uriTemplate: 'mock://t/{id}', name: 't' }] }),
+  )
+  for (const [uri, error] of [
+    ['mock://missing-contents', 'missing-contents'],
+    ['mock://missing-text', 'missing-text'],
+    ['mock://bad-meta', 'bad-meta'],
+  ]) {
+    await assert.rejects(
+      () => read.execute({ server: 'mock', uri }, {}),
+      new RegExp(`^Error: resources/read failed: resources/read failed for \`mock\` \\(${uri.replace(/[/.]/g, '\\$&')}\\): Unexpected response type$`),
+    )
+  }
+  assert.equal(
+    await read.execute({ server: 'mock', uri: 'mock://both' }, {}),
+    JSON.stringify({
+      server: 'mock',
+      uri: 'mock://both',
+      contents: [{ uri: 'mock://x', mimeType: 'text/plain', text: 'T' }],
+      _meta: { keep: 1 },
+    }),
+  )
+})

@@ -16,6 +16,13 @@ const instructions = noInstructions
 
 // 1x1 transparent PNG and a 100 ms 8 kHz mono 8-bit PCM WAV (deterministic).
 const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+const ROUND8_JPG_META_BASE64 = '/9j/4QDQRXhpZgAASUkqAAgAAAAHAA4BAgAHAAAAcgAAABIBAwABAAAABgAAABoBBQABAAAAYgAAABsBBQABAAAAagAAACgBAwABAAAAAgAAABMCAwABAAAAAQAAAGmHBAABAAAAegAAAAAAAAA4YwAA6AMAADhjAADoAwAAUjhNRVRBAAAGAACQBwAEAAAAMDIxMAGRBwAEAAAAAQIDAACgBwAEAAAAMDEwMAGgAwABAAAA//8AAAKgBAABAAAABAAAAAOgBAABAAAAAgAAAAAAAAD/4gHwSUNDX1BST0ZJTEUAAQEAAAHgbGNtcwQgAABtbnRyUkdCIFhZWiAH4gADABQACQAOAB1hY3NwTVNGVAAAAABzYXdzY3RybAAAAAAAAAAAAAAAAAAA9tYAAQAAAADTLWhhbmR56b9WWj4BtoMjhVVG90+qAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApkZXNjAAAA/AAAACRjcHJ0AAABIAAAACJ3dHB0AAABRAAAABRjaGFkAAABWAAAACxyWFlaAAABhAAAABRnWFlaAAABmAAAABRiWFlaAAABrAAAABRyVFJDAAABwAAAACBnVFJDAAABwAAAACBiVFJDAAABwAAAACBtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAYAAAAcAEMAQwAwAABYWVogAAAAAAAA9tYAAQAAAADTLXNmMzIAAAAAAAEMPwAABd3///MmAAAHkAAA/ZL///uh///9ogAAA9wAAMBxWFlaIAAAAAAAAG+gAAA48gAAA49YWVogAAAAAAAAYpYAALeJAAAY2lhZWiAAAAAAAAAkoAAAD4UAALbEcGFyYQAAAAAAAwAAAAJmaQAA8qcAAA1ZAAAT0AAAClv/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABgj/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCdABykX//Z'
+const ROUND8_PNG_META_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/qH1jAAABP2lDQ1BpY2MAABiVfZC/SwJxGMY/11WWWA05NBQcJU0FUUtTgYZOEfgj1Kbz/FGgdt33QprLoaloiEZrCaLZxhz6A4KgIQqirdWghpKLrw5aUM/yfnh4Xt6XB5TnvFEQ3RoUirYVDvm1eCKpuV5Q8dLPIGO6IczlSDAKIPSSMGwrzw+936PIeTe9rhfTO6/Xq8kFpbo7UY4FP1Yu+F/udEYYwBfgM0zLBkUDxku2KXkJ8BrrehqUODBlxRNJUPakn2vxieRUiy8lW9FwAJQaoOU6ONXBhfy2vCslv/dkirEI0AeMIggTwv9HpreZCRBgBmRfv3sQ2bnZ1pZnEXqeHOdtElyH0DhynM9Tx2mcgfoIta32/mYF5uugHrS91DFc7cPIQ9vzVWCoDNUbU7f0pqUCXdkNqJ/DQAKGb8G99g3j4l+x2lMbhgAAAMhlWElmSUkqAAgAAAAHAA4BAgAHAAAAcgAAABIBAwABAAAABgAAABoBBQABAAAAYgAAABsBBQABAAAAagAAACgBAwABAAAAAgAAABMCAwABAAAAAQAAAGmHBAABAAAAegAAAAAAAAA4YwAA6AMAADhjAADoAwAAUjhNRVRBAAAGAACQBwAEAAAAMDIxMAGRBwAEAAAAAQIDAACgBwAEAAAAMDEwMAGgAwABAAAA//8AAAKgBAABAAAABAAAAAOgBAABAAAAAgAAAAAAAACKT6IQAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEklEQVQImWP4z8DwHxkzoAsAAA8hD/E58b5bAAAAAElFTkSuQmCC'
+const ROUND8_WEBP_META_BASE64 = 'UklGRgwDAABXRUJQVlA4WAoAAAAoAAAAAwAAAQAASUNDUOABAAAAAAHgbGNtcwQgAABtbnRyUkdCIFhZWiAH4gADABQACQAOAB1hY3NwTVNGVAAAAABzYXdzY3RybAAAAAAAAAAAAAAAAAAA9tYAAQAAAADTLWhhbmR56b9WWj4BtoMjhVVG90+qAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApkZXNjAAAA/AAAACRjcHJ0AAABIAAAACJ3dHB0AAABRAAAABRjaGFkAAABWAAAACxyWFlaAAABhAAAABRnWFlaAAABmAAAABRiWFlaAAABrAAAABRyVFJDAAABwAAAACBnVFJDAAABwAAAACBiVFJDAAABwAAAACBtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAYAAAAcAEMAQwAwAABYWVogAAAAAAAA9tYAAQAAAADTLXNmMzIAAAAAAAEMPwAABd3///MmAAAHkAAA/ZL///uh///9ogAAA9wAAMBxWFlaIAAAAAAAAG+gAAA48gAAA49YWVogAAAAAAAAYpYAALeJAAAY2lhZWiAAAAAAAAAkoAAAD4UAALbEcGFyYQAAAAAAAwAAAAJmaQAA8qcAAA1ZAAAT0AAACltWUDggMAAAANABAJ0BKgQAAgABQCYloAJ0ugH4AAOwAP7y63/82BXNc+/3/9Lg/S4P0uD/0pAAAEVYSUbOAAAARXhpZgAASUkqAAgAAAAHAA4BAgAHAAAAcgAAABIBAwABAAAABgAAABoBBQABAAAAYgAAABsBBQABAAAAagAAACgBAwABAAAAAgAAABMCAwABAAAAAQAAAGmHBAABAAAAegAAAAAAAAA4YwAA6AMAADhjAADoAwAAUjhNRVRBAAAGAACQBwAEAAAAMDIxMAGRBwAEAAAAAQIDAACgBwAEAAAAMDEwMAGgAwABAAAA//8AAAKgBAABAAAABAAAAAOgBAABAAAAAgAAAAAAAAA='
+const ROUND8_BMP_BASE64 = 'Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAATCwAAEwsAAAAAAAAAAAAAAP8AAP8AAAAA/wAA/wAAAA=='
+const ROUND8_TIFF_BASE64 = 'SUkqADYAAAD/2P/AABEIAAIAAgMBIgACEQEDEQH/2gAMAwEAAhEDEQA/APnuiiiv6RPHP//ZEQAAAQMAAQAAAAIAAAABAQMAAQAAAAIAAAACAQMAAwAAABgBAAADAQMAAQAAAAcAAAAGAQMAAQAAAAYAAAARAQQAAQAAAAgAAAASAQMAAQAAAAEAAAAVAQMAAQAAAAMAAAAWAQMAAQAAAAABAAAXAQQAAQAAAC4AAAAaAQUAAQAAAAgBAAAbAQUAAQAAABABAAAcAQMAAQAAAAEAAAAoAQMAAQAAAAIAAABTAQMAAwAAAB4BAABbAQcAPgIAAFQBAAAUAgUABgAAACQBAAAAAAAAMzPLAAAACAAzM8sAAAAIAAgACAAIAAEAAQABAAAAAAABAAAA/wAAAAEAAACAAAAAAQAAAP8AAAABAAAAgAAAAAEAAAD/AAAAAQAAAP/Y/9sAQwAGBAUGBQQGBgUGBwcGCAoQCgoJCQoUDg8MEBcUGBgXFBYWGh0lHxobIxwWFiAsICMmJykqKRkfLTAtKDAlKCko/9sAQwEHBwcKCAoTCgoTKBoWGigoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9k='
+const ROUND8_CORRUPT_PNG_BASE64 = 'iVBORw0KGgpiYWQ='
+const ROUND8_TRUNCATED_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB'
 const TINY_WAV_BASE64 = 'UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eoCGjJGTk5GNh4B6dHBtbW9zeX+Fi5CTk5KOiIF8dXBtbW5yd36Eio+Tk5KPiYN9dnFubG5xdn2DiY+Sk5OPioR+d3JubW1wdXyBiI6Sk5OQi4V/eXNvbW1wdHqAh42Rk5ORjIaAenRvbW1vc3mAhoyQk5ORjYeBe3VwbW1ucnh/hIuQk5OSjomCfHZxbW1ucXd9g4qPkpSSj4qDfXdxbm1tcXZ8gomOkpOTkIuEf3hybm1tcHV7gYeNkZOTkIyGgHlzb21tb3R6gIaMkZOTkY2HgHp0cG1tb3N5f4WLkJOTko6IgXx1cG1tbnJ3foSKj5OTko+Jg312cW5sbnF2fYOJj5KTk4+KhH53cm5tbXB1fIGIjpKTk5CLhX95c29tbXB0eoCHjZGTk5GMhoB6dG9tbW9zeYCGjJCTk5GNh4F7dXBtbW5yeH+Ei5CTk5KOiYJ8dnFtbW5xd32Dio+SlJKPioN9d3FubW1xdnyCiY6Sk5OQi4R/eHJubW1wdXuBh42Rk5OQjIaAeXNvbW1vdHqAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eg=='
 function makeShortWavBase64() {
   const data = Buffer.alloc(80)
@@ -36,6 +43,63 @@ function makeShortWavBase64() {
   return Buffer.concat([header, data]).toString('base64')
 }
 const SHORT_WAV_BASE64 = makeShortWavBase64()
+function makeRound8Mp3Base64() {
+  const header = (0xFFE00000 | (0 << 19) | (1 << 17) | (1 << 16) | (1 << 12) | (2 << 10) | (0 << 9) | (0 << 8) | (3 << 6)) >>> 0
+  const frame = Buffer.alloc(72)
+  frame.writeUInt32BE(header, 0)
+  const frames = []
+  for (let index = 0; index < 140; index += 1) frames.push(frame)
+  return Buffer.concat(frames).toString('base64')
+}
+const ROUND8_MP3_10S_BASE64 = makeRound8Mp3Base64()
+const ROUND8_OGG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let index = 0; index < 256; index += 1) {
+    let value = index << 24
+    for (let bit = 0; bit < 8; bit += 1) value = (value & 0x80000000) ? ((value << 1) ^ 0x04c11db7) : (value << 1)
+    table[index] = value >>> 0
+  }
+  return table
+})()
+function round8OggCrc(bytes) {
+  let crc = 0
+  for (const byte of bytes) crc = (((crc << 8) & 0xffffffff) ^ ROUND8_OGG_CRC_TABLE[((crc >>> 24) & 0xff) ^ byte]) >>> 0
+  return crc
+}
+function round8OggPage({ headerType, granule, serial, seq, payload }) {
+  const segments = []
+  let remaining = payload.length
+  while (remaining >= 255) { segments.push(255); remaining -= 255 }
+  segments.push(remaining)
+  const header = Buffer.alloc(27 + segments.length)
+  header.write('OggS', 0, 'ascii')
+  header[5] = headerType
+  header.writeBigInt64LE(BigInt(granule), 6)
+  header.writeUInt32LE(serial >>> 0, 14)
+  header.writeUInt32LE(seq >>> 0, 18)
+  header[26] = segments.length
+  segments.forEach((size, index) => { header[27 + index] = size })
+  const page = Buffer.concat([header, payload])
+  page.writeUInt32LE(round8OggCrc(page), 22)
+  return page
+}
+function makeRound8OggBase64(granule) {
+  const serial = 0x12345678
+  const head = Buffer.alloc(19)
+  head.write('OpusHead', 0, 'ascii')
+  head[8] = 1
+  head[9] = 1
+  head.writeUInt32LE(48000, 12)
+  const tags = Buffer.concat([Buffer.from('OpusTags', 'ascii'), Buffer.alloc(8)])
+  const audio = Buffer.from([0xfc, 0xff, 0xfe])
+  return Buffer.concat([
+    round8OggPage({ headerType: 0x02, granule: 0, serial, seq: 0, payload: head }),
+    round8OggPage({ headerType: 0x00, granule: 0, serial, seq: 1, payload: tags }),
+    round8OggPage({ headerType: 0x04, granule, serial, seq: 2, payload: audio }),
+  ]).toString('base64')
+}
+const ROUND8_OGG_1199_BASE64 = makeRound8OggBase64(1199 * 48000)
+const ROUND8_OGG_1200_BASE64 = makeRound8OggBase64(1200 * 48000)
 function makeLowRateWavBase64(frames) {
   const data = Buffer.alloc(frames * 2)
   const header = Buffer.alloc(44)
@@ -514,6 +578,29 @@ const TOOLS = [
     name: 'unannotated',
     description: 'Tool without a read-only annotation',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'image_metadata_formats',
+    description: 'Return small PNG/JPEG/WebP images carrying ICC and EXIF metadata',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'image_residual_formats',
+    description: 'Return unsupported or malformed image blocks',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'audio_compressed',
+    description: 'Return compressed audio clips around the token budget',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: { kind: { type: 'string' }, textBytes: { type: 'integer' } },
+      required: ['kind'],
+      additionalProperties: false,
+    },
   },
 ]
 
@@ -1226,6 +1313,53 @@ function handleRequest(message) {
         reply({ content: [{ type: 'text', text: 'A' }], structuredContent: null, isError: false })
         return
       }
+      const round8Variants = {
+        annotations_null: { content: [{ type: 'text', text: 'A', annotations: null }], isError: false },
+        annotations_last_modified_number: { content: [{ type: 'text', text: 'A', annotations: { lastModified: 123 } }], isError: false },
+        annotations_priority_null: { content: [{ type: 'text', text: 'A', annotations: { priority: null } }], isError: false },
+        annotations_priority_string: { content: [{ type: 'text', text: 'A', annotations: { priority: 'high' } }], isError: false },
+        annotations_audience_null: { content: [{ type: 'text', text: 'A', annotations: { audience: null } }], isError: false },
+        annotations_audience_extra: { content: [{ type: 'text', text: 'A', annotations: { audience: ['user', 'assistant', 'user'] } }], isError: false },
+        annotations_extra_only: { content: [{ type: 'text', text: 'A', annotations: { extra: 1 } }], isError: false },
+        icons_src_empty: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: '' }] }], isError: false },
+        icons_src_missing: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ theme: 'dark' }] }], isError: false },
+        icons_src_null: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: null }] }], isError: false },
+        icons_theme_null: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', theme: null }] }], isError: false },
+        icons_theme_upper: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', theme: 'LIGHT' }] }], isError: false },
+        icons_theme_empty: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', theme: '' }] }], isError: false },
+        icons_sizes_null: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', sizes: null }] }], isError: false },
+        icons_mimetype_null: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', mimeType: null }] }], isError: false },
+        icons_not_array: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: {} }], isError: false },
+        resource_link_size_zero: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', size: 0 }], isError: false },
+        resource_link_size_float: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', size: 1.5 }], isError: false },
+        resource_link_size_negative: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', size: -1 }], isError: false },
+        resource_link_size_u32: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', size: 4294967296 }], isError: false },
+        resource_link_uri_null: { content: [{ type: 'resource_link', uri: null, name: 'i' }], isError: false },
+        resource_link_missing_name: { content: [{ type: 'resource_link', uri: 'mock://i' }], isError: false },
+        resource_link_meta_array: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', _meta: [] }], isError: false },
+        resource_link_annotations_array: { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', annotations: [] }], isError: false },
+        resource_text_empty_blob: { content: [{ type: 'resource', resource: { uri: 'mock://x', text: '', blob: 'WA==' } }], isError: false },
+        resource_text_null_blob: { content: [{ type: 'resource', resource: { uri: 'mock://x', text: null, blob: 'WA==' } }], isError: false },
+        resource_blob_null_text: { content: [{ type: 'resource', resource: { uri: 'mock://x', blob: null, text: 'T' } }], isError: false },
+        resource_uri_missing: { content: [{ type: 'resource', resource: { text: 'T' } }], isError: false },
+        resource_mime_number: { content: [{ type: 'resource', resource: { uri: 'mock://x', mimeType: 1, text: 'T' } }], isError: false },
+        resource_resource_null: { content: [{ type: 'resource', resource: null }], isError: false },
+        content_null_entry: { content: [null], isError: false },
+        type_missing: { content: [{ text: 'A' }], isError: false },
+        type_null: { content: [{ type: null, text: 'A' }], isError: false },
+        type_number: { content: [{ type: 1, text: 'A' }], isError: false },
+        text_missing: { content: [{ type: 'text' }], isError: false },
+        text_number: { content: [{ type: 'text', text: 1 }], isError: false },
+        image_mime_empty: { content: [{ type: 'image', data: TINY_PNG_BASE64, mimeType: '' }], isError: false },
+        image_data_empty: { content: [{ type: 'image', data: '', mimeType: 'image/png' }], isError: false },
+        top_iserror_number: { content: [{ type: 'text', text: 'A' }], isError: 1 },
+        top_meta_array: { content: [{ type: 'text', text: 'A' }], _meta: [], isError: false },
+        top_content_null: { content: null, isError: false },
+      }
+      if (Object.hasOwn(round8Variants, variant)) {
+        reply(round8Variants[variant])
+        return
+      }
       fail(-32602, `unknown validation variant: ${String(variant)}`)
       return
     }
@@ -1241,10 +1375,72 @@ function handleRequest(message) {
       reply({ content: [{ type: 'text', text: 'UNANNOTATED-OK' }], isError: false })
       return
     }
+    if (name === 'image_metadata_formats') {
+      reply({
+        content: [
+          { type: 'image', data: ROUND8_JPG_META_BASE64, mimeType: 'image/jpeg' },
+          { type: 'image', data: ROUND8_PNG_META_BASE64, mimeType: 'image/png' },
+          { type: 'image', data: ROUND8_WEBP_META_BASE64, mimeType: 'image/webp' },
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'image_residual_formats') {
+      reply({
+        content: [
+          { type: 'image', data: ROUND8_BMP_BASE64, mimeType: 'image/bmp' },
+          { type: 'image', data: ROUND8_TIFF_BASE64, mimeType: 'image/tiff' },
+          { type: 'image', data: ROUND8_CORRUPT_PNG_BASE64, mimeType: 'image/png' },
+          { type: 'image', data: ROUND8_TRUNCATED_PNG_BASE64, mimeType: 'image/png' },
+          { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' },
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'audio_compressed') {
+      const fixture = args?.kind === 'mp3'
+        ? { b64: ROUND8_MP3_10S_BASE64, mime: 'audio/mpeg' }
+        : args?.kind === 'ogg1199'
+          ? { b64: ROUND8_OGG_1199_BASE64, mime: 'audio/ogg' }
+          : args?.kind === 'ogg1200'
+            ? { b64: ROUND8_OGG_1200_BASE64, mime: 'audio/ogg' }
+            : undefined
+      if (fixture === undefined) { fail(-32602, `unknown audio fixture: ${String(args?.kind)}`); return }
+      const content = []
+      if (typeof args?.textBytes === 'number' && args.textBytes > 0) {
+        content.push({ type: 'text', text: 'x'.repeat(args.textBytes) })
+      }
+      content.push({ type: 'audio', data: fixture.b64, mimeType: fixture.mime })
+      reply({ content, isError: false })
+      return
+    }
     fail(-32602, `unknown tool: ${String(name)}`)
     return
   }
   if (method === 'resources/list') {
+    if (typeof params?.cursor === 'string' && params.cursor.startsWith('malformed:')) {
+      const v = params.cursor.slice('malformed:'.length)
+      const malformed = {
+        'missing-resources': {},
+        'null-resources': { resources: null },
+        'resources-string': { resources: 'bad' },
+        'item-missing-uri': { resources: [{ name: 'x' }] },
+        'item-missing-name': { resources: [{ uri: 'mock://x' }] },
+        'item-bad-name': { resources: [{ uri: 'mock://x', name: 123 }] },
+        'item-bad-icons': { resources: [{ uri: 'mock://x', name: 'x', icons: 'bad' }] },
+        'item-bad-theme': { resources: [{ uri: 'mock://x', name: 'x', icons: [{ src: 's', theme: 'sepia' }] }] },
+        'item-bad-annotations': { resources: [{ uri: 'mock://x', name: 'x', annotations: { priority: 'bad' } }] },
+        'item-extra': { resources: [{ uri: 'mock://x', name: 'x', extra: 1 }] },
+        'bad-next-cursor': { resources: [], nextCursor: 123 },
+        'null-next-cursor': { resources: [], nextCursor: null },
+        'empty-next-cursor': { resources: [], nextCursor: '' },
+      }[v]
+      if (malformed !== undefined) { reply(malformed); return }
+      fail(-32602, `unknown malformed cursor: ${v}`)
+      return
+    }
     if (!paginate) { reply({ resources: RESOURCES }); return }
     const cursor = params?.cursor
     if (cursor === undefined || cursor === null) {
@@ -1259,6 +1455,23 @@ function handleRequest(message) {
     return
   }
   if (method === 'resources/templates/list') {
+    if (typeof params?.cursor === 'string' && params.cursor.startsWith('malformed:')) {
+      const v = params.cursor.slice('malformed:'.length)
+      const malformed = {
+        'missing-templates': {},
+        'null-templates': { resourceTemplates: null },
+        'templates-string': { resourceTemplates: 'bad' },
+        'item-missing-uri': { resourceTemplates: [{ name: 't' }] },
+        'item-missing-name': { resourceTemplates: [{ uriTemplate: 'mock://t/{id}' }] },
+        'item-bad-icons': { resourceTemplates: [{ uriTemplate: 'mock://t/{id}', name: 't', icons: 'bad' }] },
+        'item-bad-theme': { resourceTemplates: [{ uriTemplate: 'mock://t/{id}', name: 't', icons: [{ src: 's', theme: 'sepia' }] }] },
+        'item-extra': { resourceTemplates: [{ uriTemplate: 'mock://t/{id}', name: 't', extra: 1 }] },
+        'bad-next-cursor': { resourceTemplates: [], nextCursor: 123 },
+      }[v]
+      if (malformed !== undefined) { reply(malformed); return }
+      fail(-32602, `unknown malformed cursor: ${v}`)
+      return
+    }
     if (!paginate) { reply({ resourceTemplates: RESOURCE_TEMPLATES }); return }
     const cursor = params?.cursor
     if (cursor === undefined || cursor === null) {
@@ -1274,6 +1487,25 @@ function handleRequest(message) {
   }
   if (method === 'resources/read') {
     const uri = params?.uri
+    if (typeof uri === 'string' && uri.startsWith('mock://malformed/')) {
+      const v = uri.slice('mock://malformed/'.length)
+      const malformed = {
+        'missing-contents': {},
+        'null-contents': { contents: null },
+        'contents-string': { contents: 'bad' },
+        'item-missing-uri': { contents: [{ text: 'x' }] },
+        'item-missing-text': { contents: [{ uri: 'mock://x' }] },
+        'item-text-number': { contents: [{ uri: 'mock://x', text: 123 }] },
+        'item-meta-string': { contents: [{ uri: 'mock://x', text: 'x', _meta: 'bad' }] },
+        'result-meta-string': { contents: [{ uri: 'mock://x', text: 'x' }], _meta: 'bad' },
+        'result-extra': { contents: [{ uri: 'mock://x', text: 'x' }], _meta: { keep: 1 }, extra: 1 },
+        'both-text-blob': { contents: [{ uri: 'mock://x', mimeType: 'text/plain', text: 'T', blob: 'WA==' }] },
+        'content-annotations': { contents: [{ uri: 'mock://x', text: 'x', annotations: { priority: 0.5 } }] },
+      }[v]
+      if (malformed !== undefined) { reply(malformed); return }
+      fail(-32602, `unknown malformed read: ${v}`)
+      return
+    }
     if (uri === 'mock://rich') {
       reply({
         extra: 'DROP',

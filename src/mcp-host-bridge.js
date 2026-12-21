@@ -128,6 +128,17 @@ export function resolveHostCoreInternalUrl() {
   return undefined
 }
 
+export function resolveHostPackageEntry(specifier) {
+  for (const anchor of hostAnchorCandidates()) {
+    try {
+      return createRequire(anchor).resolve(specifier)
+    } catch {
+      // Try the next anchor.
+    }
+  }
+  return undefined
+}
+
 function toolCaptureCodec(codec, store) {
   return new Proxy(codec, {
     get(target, property, receiver) {
@@ -148,6 +159,28 @@ function toolCaptureCodec(codec, store) {
             && raw.resultType !== undefined && raw.resultType !== 'complete') {
             return target.decodeResult(method, raw)
           }
+          let result = raw
+          if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && raw.resultType === 'complete') {
+            result = { ...raw }
+            delete result.resultType
+          }
+          store.rawResult = sdkRawResultBySafe.has(result) ? sdkRawResultBySafe.get(result) : result
+          return { kind: 'complete', result }
+        }
+      }
+      return Reflect.get(target, property, receiver)
+    },
+  })
+}
+
+function resourceCaptureCodec(codec, store) {
+  return new Proxy(codec, {
+    get(target, property, receiver) {
+      if (property === 'validateResult') {
+        return (_method, raw) => ({ ok: true, value: raw })
+      }
+      if (property === 'decodeResult') {
+        return (method, raw) => {
           let result = raw
           if (raw !== null && typeof raw === 'object' && !Array.isArray(raw) && raw.resultType === 'complete') {
             result = { ...raw }
@@ -252,8 +285,12 @@ export function patchHostMcpModule(module) {
 
   prototype._resolveOutboundCodec = function resolveCodec(method) {
     const codec = originalResolveCodec.call(this, method)
-    if (method !== 'tools/call') return codec
     const store = als.getStore()
+    if (store !== undefined && (method === 'resources/list'
+      || method === 'resources/templates/list' || method === 'resources/read')) {
+      return resourceCaptureCodec(codec, store)
+    }
+    if (method !== 'tools/call') return codec
     if (store !== undefined && this?._transport !== null && typeof this._transport === 'object'
       && !wrappedTransports.has(this._transport) && typeof this._transport.onmessage === 'function') {
       this._transport.onmessage = wrapTransportOnMessage(this._transport.onmessage)
