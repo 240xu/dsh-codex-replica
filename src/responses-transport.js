@@ -23,6 +23,17 @@ import {
   canonicalizeToolSpec,
   toolSearchOutputPayload,
 } from './tool-search-output.js'
+import {
+  CODEX_TRANSPORT_DEFAULTS,
+  RLITE_ONLY_TOOLS,
+  RLITE_TOOL_NAMESPACES,
+  REVIEW_BLOCKED_TOOLS,
+  SUBAGENT_BLOCKED_TOOLS,
+  buildRliteAdditionalTools,
+  mcpToolMode,
+  mcpToolsDeferred,
+} from './rlite-tools.js'
+export { CODEX_TRANSPORT_DEFAULTS }
 export { canonicalizeJsonSchema, canonicalizeToolSpec }
 import { reviewRubricText } from './modes.js'
 import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
@@ -54,6 +65,7 @@ import {
   uuidFrom,
 } from './token-budget-runtime.js'
 import { resolveModelCompactionProfile } from './compaction-policy.js'
+import { customInstructionsTemplate } from './model-catalog.js'
 import { resolveTranscriptPath, runModelRequestHook } from './hooks.js'
 import {
   currentTurnNumber as currentHookTurnNumber,
@@ -316,25 +328,6 @@ export function estimateToolAudioTokensForHistory(audioUrl) {
   return Math.ceil(Buffer.byteLength(String(audioUrl ?? ''), 'utf8') / 4)
 }
 
-const RLITE_ONLY_TOOLS = new Set([
-  'exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'sleep',
-  'followup_task', 'interrupt_agent', 'list_agents', 'send_message',
-])
-
-const RLITE_TOOL_NAMESPACES = new Map([
-  ['wait', 'functions'],
-  ['request_user_input_async', 'functions'],
-  ['send_message_to_user_async', 'functions'],
-  ['list_agent_models', 'functions'],
-  ['sleep', 'clock'],
-  ['followup_task', 'collaboration'],
-  ['interrupt_agent', 'collaboration'],
-  ['list_agents', 'collaboration'],
-  ['send_message', 'collaboration'],
-  ['spawn_agent', 'collaboration'],
-  ['wait_agent', 'collaboration'],
-])
-
 // Codex serializes turn metadata through its ASCII-only JSON formatter
 // (`to_ascii_json_string`), escaping every non-ASCII UTF-16 code unit as
 // lowercase `\uXXXX`. JSON.stringify already produces the same escape style
@@ -368,74 +361,15 @@ const SYNTHETIC_TOOL_ORDER = Object.freeze([
   'resume_agent',
 ])
 
-const REVIEW_BLOCKED_TOOLS = new Set([
-  'web_search',
-  'list_agent_models',
-  'spawn_agent',
-  'send_input',
-  'wait_agent',
-  'close_agent',
-  'resume_agent',
-  'get_goal',
-  'create_goal',
-  'update_goal',
-  'request_user_input',
-  'request_user_input_async',
-  'send_message_to_user_async',
-])
-
-const SUBAGENT_BLOCKED_TOOLS = new Set([
-  'list_agent_models',
-  'spawn_agent',
-  'send_input',
-  'wait_agent',
-  'close_agent',
-  'resume_agent',
-])
-
-// Responses Lite collaboration tools (and list_agent_models) are disabled for
-// review threads and spawned children; exec/wait/async user-message/sleep
-// remain available.
-const RLITE_BLOCKED_TOOLS = new Set([
-  'list_agent_models',
-  'followup_task',
-  'interrupt_agent',
-  'list_agents',
-  'send_message',
-  'spawn_agent',
-  'wait_agent',
-])
-
-// A non-forked V2 child cannot ask the user or send async user messages;
-// Codex omits these two entries from the child's fresh additional_tools list.
-// Full-history fork children inherit the parent's additional_tools item and
-// instead receive the incremental "tools are no longer available" notice.
-const V2_NON_FORK_CHILD_BLOCKED_TOOLS = new Set([
-  'request_user_input_async',
-  'send_message_to_user_async',
-])
-
 function wrapMultiAgentTag(text, tag) {
   const value = String(text ?? '')
   if (value.includes(`<${tag}>`) || value.includes(`</${tag}>`)) return value
   return `<${tag}>${value}</${tag}>`
 }
 
-function mcpToolMode(config = {}) {
-  if (config.mcpTools === 'off' || config.mcpTools === false) return 'off'
-  if (config.mcpTools === 'direct') return 'direct'
-  return 'auto'
-}
-
 function mcpToolsAllowed(tools, config = {}) {
   if (mcpToolMode(config) === 'off') return []
   return (Array.isArray(tools) ? tools : []).filter((tool) => isMcpToolName(tool?.name))
-}
-
-function mcpToolsDeferred(config = {}) {
-  return mcpToolMode(config) === 'auto'
-    && config.deferTools === true
-    && config.toolSearch !== false
 }
 
 function mcpNamespaceEntries(tools, config = {}) {
@@ -464,92 +398,6 @@ function mergeNamespaceEntries(baseEntries, tools, config = {}, includeMcp = tru
     .map(([namespace, description]) => (description.trim().length > 0
       ? `- ${namespace}: ${description}`
       : `- ${namespace}`))
-}
-
-function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent, v2 = false, forkChild = false, legacyMultiAgent = false) {
-  const available = new Set((options.tools ?? [])
-    .map((tool) => tool?.name)
-    .filter((name) => typeof name === 'string'))
-  // MultiAgentV2 children remain able to delegate (and list models), so the
-  // collaboration surface stays visible; only V1 children lose those tools.
-  const restricted = isReview || (isSubagent && !v2)
-  const filtered = []
-  for (const namespace of additionalTools ?? []) {
-    if (legacyMultiAgent && namespace.name === 'collaboration') continue
-    const tools = (namespace.tools ?? []).filter((tool) =>
-      available.has(tool.name)
-      && !(legacyMultiAgent && tool.name === 'list_agent_models')
-      && !(restricted && RLITE_BLOCKED_TOOLS.has(tool.name))
-      && !(isSubagent && v2 && !forkChild && V2_NON_FORK_CHILD_BLOCKED_TOOLS.has(tool.name))
-      && !(isReview && REVIEW_BLOCKED_TOOLS.has(tool.name)))
-    if (tools.length === 0) continue
-    filtered.push(canonicalizeToolSpec({ ...namespace, type: namespace.type ?? 'namespace', tools }))
-  }
-  return filtered
-}
-
-function codeModeExecEntries(tools, config, skillsToolsVisible) {
-  const list = Array.isArray(tools) ? tools : []
-  const builtinNamespaces = new Set(['clock', 'functions'])
-  for (const tool of list) {
-    const dshName = tool?.name
-    if (typeof dshName !== 'string' || dshName.length === 0) continue
-    if (isMcpToolName(dshName)) continue
-    if (Array.isArray(config.extraTools) && config.extraTools.includes(dshName)) continue
-    const exposed = CODEX_NESTED_TOOL_NAME_MAP.get(dshName) ?? dshName
-    builtinNamespaces.add(namespaceForCodeModeName(exposed).namespace)
-  }
-  const prefixes = resolveDescriptionPrefixes(config, { builtinNamespaces })
-  const entries = []
-  const seen = new Set()
-  const deferredMcp = mcpToolMode(config) !== 'direct'
-  for (const tool of list) {
-    const dshName = tool?.name
-    if (typeof dshName !== 'string' || dshName.length === 0) continue
-    if (CODEX_NESTED_BLOCKED_TOOLS.has(dshName)) continue
-    if ((dshName === 'skills__list' || dshName === 'skills__read') && !skillsToolsVisible) continue
-    if (dshName.startsWith('mcp__') && deferredMcp) continue
-    const resolved = resolveCodeModeToolMeta({
-      dshName,
-      description: tool.description,
-      tool,
-      config,
-      prefixes,
-      builtinNamespaces,
-    })
-    if (resolved.namespace === 'goals' || resolved.namespace === 'message_user') continue
-    const exposedName = CODEX_NESTED_TOOL_NAME_MAP.get(dshName) ?? dshName
-    if (seen.has(exposedName)) continue
-    seen.add(exposedName)
-    entries.push({
-      ...resolved,
-      exposedName,
-      builtinNamespaces,
-      thirdParty: isMcpToolName(dshName)
-        || (Array.isArray(config.extraTools) && config.extraTools.includes(dshName)),
-    })
-  }
-  return entries
-}
-
-// Codex's V1 multi-agent surface exposes list_agent_models as a nested code
-// mode tool inside exec (not as a direct RLite additional tool). Port the
-// missing exec description section for classic-session -> RLite switches.
-function addLegacyCodeModeToolSection(description, tool) {
-  if (typeof description !== 'string' || tool?.name !== 'list_agent_models') return description
-  if (description.includes('### `list_agent_models`')) return description
-  const section = '### `list_agent_models`\n' + `${tool.description ?? ''}\n\nexec tool declaration:\n\`\`\`ts\ndeclare const tools: { list_agent_models(args: {}): Promise<unknown>; };\n\`\`\`\n\n`
-  const headings = [...description.matchAll(/^### `([^`]+)`/gm)]
-  const next = headings.find((match) => match[1] > 'list_agent_models')
-  if (next !== undefined) {
-    return `${description.slice(0, next.index)}${section}${description.slice(next.index)}`
-  }
-  const top = /^## /m.exec(description.slice(description.search(/^### /m)))
-  if (top !== null) {
-    const offset = description.search(/^### /m) + top.index
-    return `${description.slice(0, offset)}${section}${description.slice(offset)}`
-  }
-  return `${description}${description.endsWith('\n') ? '' : '\n'}${section}`
 }
 
 function buildAllowedToolDefs(options, isReview, isSubagent, config = {}) {
@@ -1367,7 +1215,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   if (systemText.length > 0) {
     const parts = splitBaseAndPermissions(systemText)
     if (parts.length > 0) {
-      const base = isReview ? reviewRubricText() : baseRlite ? baseRlite.instructions : normalizeBasePrompt(parts[0], config.updatePlanEnabled === true)
+      const customInstructions = isReview ? undefined : customInstructionsTemplate(effectiveModel)
+      const base = isReview
+        ? reviewRubricText()
+        : customInstructions ?? (baseRlite ? baseRlite.instructions : normalizeBasePrompt(parts[0], config.updatePlanEnabled === true))
       input.push({
         type: 'message',
         id: stableId('msg', base),
@@ -2376,109 +2227,17 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     input.push(item)
   }
   if (rlite !== undefined) {
-    const v2Surface = modelProfile?.multiAgentVersion === 'v2'
-    let additionalTools = filterRliteAdditionalTools(
-      rlite.additionalTools,
+    const additionalTools = buildRliteAdditionalTools({
+      rlite,
       options,
+      config,
       isReview,
       isSubagent,
-      v2Surface,
-      forkSnapshot !== undefined,
+      forkSnapshot,
+      modelProfile,
       legacyRliteSurface,
-    )
-    const newContextTool = (options.tools ?? []).find((tool) => tool?.name === 'new_context')
-    if (newContextTool !== undefined) {
-      const spec = canonicalizeToolSpec({
-        type: 'function',
-        name: 'new_context',
-        description: newContextTool.description,
-        strict: false,
-        parameters: newContextTool.parameters,
-      })
-      additionalTools = additionalTools.map((namespace) => {
-        if (namespace.name !== 'functions') return namespace
-        if ((namespace.tools ?? []).some((tool) => tool.name === 'new_context')) return namespace
-        const tools = [...namespace.tools]
-        const listIndex = tools.findIndex((tool) => tool.name === 'list_agent_models')
-        if (listIndex === -1) tools.push(spec)
-        else tools.splice(listIndex, 0, spec)
-        return { ...namespace, tools }
-      })
-    }
-    if (legacyRliteSurface) {
-      const listAgentTool = (options.tools ?? []).find((tool) => tool?.name === 'list_agent_models')
-      if (listAgentTool !== undefined) {
-        additionalTools = additionalTools.map((namespace) => namespace.name !== 'functions'
-          ? namespace
-          : {
-            ...namespace,
-            tools: namespace.tools.map((tool) => tool.name !== 'exec'
-              ? tool
-              : { ...tool, description: addLegacyCodeModeToolSection(tool.description, listAgentTool) }),
-          })
-      }
-    }
-    if (codeModeAllToolsSchemaEnabled(config)) {
-      additionalTools = additionalTools.map((namespace) => {
-        if (namespace.name !== 'functions') return namespace
-        return {
-          ...namespace,
-          tools: (namespace.tools ?? []).map((tool) => (tool.name === 'exec'
-            ? { ...tool, description: applyStructuredExecDescription(tool.description) }
-            : tool)),
-        }
-      })
-    }
-    const availableTools = new Map((options.tools ?? []).map((tool) => [tool?.name, tool]))
-    const directNames = new Set()
-    for (const name of Array.isArray(config.extraTools) ? config.extraTools : []) {
-      if (typeof name === 'string' && name.length > 0) directNames.add(name)
-    }
-    const represented = new Set(additionalTools.flatMap((namespace) => (namespace.tools ?? []).map((tool) => tool.name)))
-    const directTools = []
-    for (const name of directNames) {
-      if (represented.has(name)) continue
-      if (name.startsWith('mcp__') || name.startsWith('skills__') || RLITE_ONLY_TOOLS.has(name)) continue
-      if (isReview && REVIEW_BLOCKED_TOOLS.has(name)) continue
-      if (isSubagent && !v2Surface && SUBAGENT_BLOCKED_TOOLS.has(name)) continue
-      const tool = availableTools.get(name)
-      if (tool === undefined) continue
-      represented.add(name)
-      directTools.push({
-        type: 'function',
-        name,
-        description: tool.description,
-        strict: false,
-        parameters: tool.parameters,
-      })
-    }
-    if (directTools.length > 0) {
-      const functionsIndex = additionalTools.findIndex((namespace) => namespace.name === 'functions')
-      if (functionsIndex === -1) {
-        additionalTools = [...additionalTools, { type: 'namespace', name: 'functions', description: '', tools: directTools }]
-      } else {
-        additionalTools = additionalTools.map((namespace, index) => index === functionsIndex
-          ? { ...namespace, tools: [...namespace.tools, ...directTools] }
-          : namespace)
-      }
-    }
-    if (skillsToolsVisible || additionalTools.some((namespace) => namespace.name === 'functions')) {
-      const entries = codeModeExecEntries(options.tools, config, skillsToolsVisible)
-      if (entries.length > 0) {
-        const builtinNamespaces = entries[0].builtinNamespaces
-        const prefixes = resolveDescriptionPrefixes(config, { builtinNamespaces })
-        additionalTools = additionalTools.map((namespace) => {
-          if (namespace.name !== 'functions') return namespace
-          return {
-            ...namespace,
-            tools: (namespace.tools ?? []).map((tool) => (tool.name === 'exec'
-              ? { ...tool, description: augmentCodeModeExecDescription(tool.description, entries, config, prefixes, { builtinNamespaces }) }
-              : tool)),
-          }
-        })
-      }
-    }
-    additionalTools = additionalTools.map(canonicalizeToolSpec)
+      skillsToolsVisible,
+    })
     if (additionalTools.length > 0) {
       input.unshift({
         type: 'additional_tools',
@@ -4112,6 +3871,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           rememberCompactionResponseId(
             String(options.sessionId),
             typeof responseInfo.id === 'string' ? responseInfo.id : (modelHook?.latestResponseId ?? null),
+            { hookOutputDir: config.hookOutputDir },
           )
         }
       }
@@ -4177,7 +3937,11 @@ export async function* streamResponses(ctx, options, config = {}) {
           if (options.purpose === 'compaction') {
             advanceCompactionWindow()
             if (options.sessionId !== undefined) {
-              rememberCompactionResponseId(String(options.sessionId), modelHook?.latestResponseId ?? null)
+              rememberCompactionResponseId(
+                String(options.sessionId),
+                modelHook?.latestResponseId ?? null,
+                { hookOutputDir: config.hookOutputDir },
+              )
             }
           }
           persistResponseToolItems()
@@ -4274,19 +4038,6 @@ export async function* streamResponses(ctx, options, config = {}) {
     await finishModelRequestHook()
   }
 }
-
-export const CODEX_TRANSPORT_DEFAULTS = Object.freeze({
-  freeformApplyPatch: true,
-  namespaces: true,
-  toolSearch: true,
-  toolSearchCall: true,
-  toolSearchOutput: true,
-  goalObjectiveContext: true,
-  hostedWebSearch: true,
-  toolsContext: true,
-  skillsInstructions: true,
-  deferTools: true,
-})
 
 export function applyCodexTransportDefaults(config = {}) {
   return { ...CODEX_TRANSPORT_DEFAULTS, ...config }

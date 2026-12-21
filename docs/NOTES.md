@@ -627,6 +627,53 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       `first/previous/window_id` and token-budget context messages); shadow
       remains schema/conversation-equivalent, not byte-identical.
 
+21. [x] **Round 8 RLite initial items/top_level_tools, custom model_catalog_json,
+    compaction response sidecar, token metadata, and additional compacted variants**
+    — implemented from official 0.179.0 probes/source:
+    - RLite initial transcript now materializes the official response items in
+      order: `additional_tools` (digest `e1258cfb…`, functions/clock/
+      collaboration namespaces), `model.base_instructions`, developer
+      skills/permissions/tools (skills usage instructions gated by the model
+      profile; gpt-6.2-sol 595-char body), `multi_agent_role` (2400),
+      `multi_agent_mode` (271), environment context — with
+      `internal_chat_message_metadata_passthrough` kinds/provenance; initial
+      `world_state` includes `top_level_tools` with the exact 15 SHA-1
+      declaration hashes (21 total keys). Shared `src/rlite-tools.js` now backs
+      both transport request shaping and shadow materialization.
+    - `src/model-catalog.js` reads official `model_catalog_json` from
+      `$CODEX_HOME/config.toml` (relative/absolute, cached by mtime) or preset
+      options, normalizes entries (instructions_template, comp_hash,
+      multi_agent_version, skills flag, context window, picker metadata), and
+      feeds `profileFor`, shadow `base_instructions`, catalog change hash, and
+      transport base instructions. New strict scenario
+      `shadow-model-switch-classic` passes (21299 template, catalog change
+      `ac203c90…`, classic world_state/patch, model_switch item/metadata).
+    - `compaction_response_id` (and `latest_token_usage_record.response_id`) is
+      persisted atomically (0600 file, 0700 dir) under
+      `hook_outputs/.state/compaction-response-ids/<session>.json`, outside the
+      SessionEnd-cleaned session directory, and hydrated by cold-resumed
+      processes. New strict scenario `shadow-compaction-post-turn` passes
+      cold-resume response IDs and verifies post-turn compaction omits the
+      summary assistant response item (unlike auto/manual/mid-turn).
+    - Added message/item metadata passthrough for user/assistant/developer/
+      model-switch/compaction summary/token-budget items; `token_count` now
+      emits official `rate_limits` shape and `model_context_window`
+      (profile contextWindow × 0.95); token-budget tool-output rollover emits
+      `function_call_output` (`thread_hint`/namespace `agent`) with `turn_id`
+      metadata in rollout and replacement history; token-budget notices are
+      excluded from shadow response items. New strict scenarios
+      `shadow-compaction-mid-turn`, `shadow-token-budget-auto-reset`, and
+      `shadow-token-budget-tool-output-rollover` pass; hook unit suite now
+      63 tests.
+    - Residuals: official post-turn/mid-turn line-level `item_completed` events
+      are not emitted by shadow; RLite cold-resume compaction
+      `replacement_history` after classic→RLite / RLite→RLite model switches
+      still uses the classic developer replacement shape; token-budget
+      reminder/fallback notice scenarios have no official compacted record and
+      remain covered by request-body parity rather than shadow compacted
+      assertions; official 0.179.0 still has no top-level
+      `compacted.context_window_id`.
+
 ## Host-change-only residuals (not required for model-perceived correctness)
 
 - Goal durable `budget_limited` phase/UI enum (model-facing responses are

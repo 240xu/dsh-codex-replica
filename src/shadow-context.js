@@ -15,6 +15,17 @@ import {
   permissionTextFor,
 } from './policy.js'
 import { classicInstructionsText, loadGpt6Assets, profileFor } from './model-profiles.js'
+import {
+  customInstructionsTemplate,
+  customModelCatalogEntries,
+  customModelCatalogEntry,
+} from './model-catalog.js'
+import {
+  CODEX_TRANSPORT_DEFAULTS,
+  buildRliteAdditionalTools,
+  topLevelToolsHashes,
+  wrapMultiAgentTag,
+} from './rlite-tools.js'
 import { contextWindowIdsFor } from './token-budget-runtime.js'
 import { renderContextWindowBlocks } from './token-budget.js'
 
@@ -124,7 +135,13 @@ export function shadowModelCatalogHashes(options = {}) {
     'developer',
     '<model_catalog>\nThe previous spawn_agent model catalog no longer applies.\n</model_catalog>',
   )
-  const profiles = loadModelCatalogProfiles()
+  const customEntries = customModelCatalogEntries({
+    codexHome: options.codexHome,
+    modelCatalogJson: options.modelCatalogJson,
+  })
+  const profiles = customEntries === undefined
+    ? loadModelCatalogProfiles()
+    : Object.fromEntries(customEntries.map((entry) => [entry.slug, entry.profile]))
   const visible = Object.entries(profiles)
     .filter(([, entry]) => entry?.visibility === 'list' && entry?.showInPicker !== false)
     .map(([slug, entry]) => ({ slug, ...entry }))
@@ -152,8 +169,17 @@ export function shadowModelCatalogHashes(options = {}) {
 }
 
 /** Official base_instructions text for the rollout session_meta record. */
-export function shadowBaseInstructions(model) {
-  const profile = profileFor(model)
+export function shadowBaseInstructions(model, options = {}) {
+  const customTemplate = customInstructionsTemplate(model, {
+    codexHome: options.codexHome,
+    modelCatalogJson: options.modelCatalogJson,
+  })
+  if (customTemplate !== undefined) return customTemplate
+  const customEntry = customModelCatalogEntry(model, {
+    codexHome: options.codexHome,
+    modelCatalogJson: options.modelCatalogJson,
+  })
+  const profile = customEntry === undefined ? profileFor(model) : { ...profileFor(model), ...customEntry.profile }
   if (profile?.useResponsesLite === true) {
     try {
       const instructions = loadGpt6Assets(model)?.instructions
@@ -184,14 +210,28 @@ export function shadowSummaryMessage(summary) {
   return `${shadowSummaryPrefix()}\n${String(summary ?? '')}`
 }
 
-export function shadowCompHash(model) {
+export function shadowCompHash(model, options = {}) {
+  const customEntry = customModelCatalogEntry(model, {
+    codexHome: options.codexHome,
+    modelCatalogJson: options.modelCatalogJson,
+  })
+  if (typeof customEntry?.profile?.compHash === 'string' && customEntry.profile.compHash.length > 0) {
+    return customEntry.profile.compHash
+  }
   const profiles = loadModelCatalogProfiles()
   const entry = profiles[model]
   if (typeof entry?.compHash === 'string' && entry.compHash.length > 0) return entry.compHash
   return profileFor(model)?.compHash ?? null
 }
 
-export function shadowMultiAgentVersion(model) {
+export function shadowMultiAgentVersion(model, options = {}) {
+  const customEntry = customModelCatalogEntry(model, {
+    codexHome: options.codexHome,
+    modelCatalogJson: options.modelCatalogJson,
+  })
+  if (customEntry !== undefined) {
+    return customEntry.profile?.multiAgentVersion === 'v2' ? 'v2' : 'v1'
+  }
   const entry = loadModelCatalogProfiles()[model]
   const version = entry?.multiAgentVersion ?? profileFor(model)?.multiAgentVersion
   return version === 'v2' ? 'v2' : 'v1'
@@ -316,13 +356,22 @@ function skillsInstructionsFor(options) {
   const dshSkills = Array.isArray(options.dshSkills) ? options.dshSkills : []
   const pathlessHostSkills = options.pathlessHostSkills === true
   try {
-    return buildSkillsInstructions(root, true, dshSkills, {
+    return buildSkillsInstructions(root, options.includeUsage !== false, dshSkills, {
       cwd: options.cwd,
       pathlessHostSkills,
       trustProject: options.trustProject === true,
     })
   } catch {
     return ''
+  }
+}
+
+function shadowMessageMetadata(kinds, provenances, options = {}) {
+  return {
+    ...(typeof options.turnId === 'string' && options.turnId.length > 0 ? { turn_id: options.turnId } : {}),
+    ...(Number.isFinite(options.time) ? { create_time: options.time } : {}),
+    content_item_kinds: kinds,
+    content_item_metadata: provenances.map((provenance) => ({ provenance })),
   }
 }
 
@@ -333,7 +382,14 @@ function skillsInstructionsFor(options) {
 export function buildInitialShadowContext(options = {}) {
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : process.cwd()
   const model = typeof options.model === 'string' && options.model.length > 0 ? options.model : 'gpt-5.5'
-  const profile = options.profile ?? profileFor(model)
+  const catalogOptions = {
+    codexHome: options.codexHome,
+    modelCatalogJson: options.modelCatalogJson,
+  }
+  const customProfile = customModelCatalogEntry(model, catalogOptions)
+  const profile = options.profile ?? (customProfile === undefined
+    ? profileFor(model)
+    : { ...profileFor(model), ...customProfile.profile })
   const isSubagent = options.isSubagent === true
   const isReview = options.isReview === true
   const policy = options.policy ?? {
@@ -354,6 +410,7 @@ export function buildInitialShadowContext(options = {}) {
     cwd,
     dshSkills,
     pathlessHostSkills,
+    includeUsage: profile?.includeSkillsUsageInstructions !== false,
     trustProject: options.trustProject === true,
   })
   const permissionsText = permissionTextFor(policy)
@@ -367,27 +424,46 @@ export function buildInitialShadowContext(options = {}) {
   if (skillsInstructions.length > 0) content.push({ type: 'input_text', text: skillsInstructions })
   content.push({ type: 'input_text', text: permissionsFragment })
   if (toolsText.length > 0) content.push({ type: 'input_text', text: toolsText })
+  const metaOptions = { turnId: options.turnId, time: Number.isFinite(options.time) ? options.time : undefined }
+  const developerKinds = []
+  const developerProvenances = []
+  if (skillsInstructions.length > 0) {
+    developerKinds.push('host_skills.instructions')
+    developerProvenances.push({ type: 'skills' })
+  }
+  developerKinds.push('permissions.instructions')
+  developerProvenances.push({ type: 'harness', hook: false })
+  if (toolsText.length > 0) {
+    developerKinds.push('tools.deferred_namespaces')
+    developerProvenances.push({ type: 'tool', namespace: 'tool_search' })
+  }
   const developerId = `msg_${createHash('sha1').update(`shadow-developer\0${sessionId}\0${model}`).digest('hex')}`
   const developerMessage = {
     type: 'message',
     id: developerId,
     role: 'developer',
     content,
+    internal_chat_message_metadata_passthrough: shadowMessageMetadata(
+      developerKinds,
+      developerProvenances,
+      metaOptions,
+    ),
   }
   const envParts = shadowEnvironmentParts(cwd, policy)
   const envContextText = shadowEnvironmentContext(cwd, envParts)
   const agents = options.agentsMd !== undefined ? options.agentsMd : shadowAgentsMd(cwd)
   const catalog = shadowModelCatalogHashes({
     exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier === true,
+    ...catalogOptions,
   })
   const responsesLite = profile?.useResponsesLite === true
+  let rliteAssets
   let rliteUsageHintHash
   if (responsesLite) {
     try {
-      const roleRoot = loadGpt6Assets(model)?.roleRoot ?? ''
-      const wrapped = roleRoot.includes('<multi_agent_role>')
-        ? roleRoot
-        : `<multi_agent_role>${roleRoot}</multi_agent_role>`
+      rliteAssets = loadGpt6Assets(model)
+      const roleRoot = rliteAssets?.roleRoot ?? ''
+      const wrapped = wrapMultiAgentTag(roleRoot, 'multi_agent_role')
       rliteUsageHintHash = shadowFragmentHash('developer', wrapped)
     } catch {
       rliteUsageHintHash = undefined
@@ -401,6 +477,28 @@ export function buildInitialShadowContext(options = {}) {
   }
   const collaborationInstructions = shadowFragmentHash('developer', '<collaboration_mode></collaboration_mode>')
   const permissionsHash = shadowFragmentHash('developer', permissionsFragment)
+  const transportConfig = { ...CODEX_TRANSPORT_DEFAULTS, ...(options.transportConfig ?? {}) }
+  const hostSkillsRead = transportConfig.hostSkillsRead === true
+    || options.pathlessHostSkills === true
+  const skillsToolsVisible = (pathlessHostSkills || hostSkillsRead) && transportConfig.skillsInstructions !== false
+  const legacyRliteSurface = responsesLite
+    && !isReview
+    && profile?.multiAgentVersion === 'v2'
+    && options.legacyRliteSurface === true
+  const rliteAdditionalTools = responsesLite
+    ? buildRliteAdditionalTools({
+        rlite: rliteAssets,
+        options: { tools: Array.isArray(options.tools) ? options.tools : [] },
+        config: transportConfig,
+        isReview,
+        isSubagent,
+        modelProfile: profile,
+        legacyRliteSurface,
+        skillsToolsVisible,
+      })
+    : []
+  const topLevelTools = responsesLite ? topLevelToolsHashes(rliteAdditionalTools) : undefined
+  const rliteModelInstructions = responsesLite ? shadowBaseInstructions(model, catalogOptions) : undefined
   const environmentsState = {
     environments: {
       local: {
@@ -433,7 +531,7 @@ export function buildInitialShadowContext(options = {}) {
         : { host_skills: { body: hostSkillsBody, includeInstructions: true } }),
       managed_developer_instructions: {},
       model: responsesLite
-        ? { model, instructions: shadowFragmentHash('developer', shadowBaseInstructions(model)) }
+        ? { model, instructions: shadowFragmentHash('developer', rliteModelInstructions) }
         : model,
       model_catalog: catalog.modelCatalog,
       model_catalog_change: catalog.modelCatalogChange,
@@ -450,6 +548,7 @@ export function buildInitialShadowContext(options = {}) {
       realtime: { active: false },
       skills: { includeInstructions: skillsInstructions.length > 0 },
       tools: toolsMap,
+      ...(responsesLite ? { top_level_tools: topLevelTools } : {}),
     },
   }
   const envUserMessageId = `msg_${createHash('sha1').update(`shadow-env\0${sessionId}\0${model}`).digest('hex')}`
@@ -458,6 +557,11 @@ export function buildInitialShadowContext(options = {}) {
     id: envUserMessageId,
     role: 'user',
     content: [{ type: 'input_text', text: envContextText }],
+    internal_chat_message_metadata_passthrough: shadowMessageMetadata(
+      ['environments.environment_context'],
+      [{ type: 'harness', hook: false }],
+      metaOptions,
+    ),
   }
   const worldStateWithoutInput = agents === undefined
     ? undefined
@@ -486,9 +590,72 @@ export function buildInitialShadowContext(options = {}) {
           { type: 'input_text', text: agents.userMessageText },
           { type: 'input_text', text: envContextText },
         ],
+        internal_chat_message_metadata_passthrough: shadowMessageMetadata(
+          ['agents_md.instructions', 'environments.environment_context'],
+          [{ type: 'agents_md' }, { type: 'harness', hook: false }],
+          metaOptions,
+        ),
       }
+  const initialResponseItems = []
+  if (responsesLite && rliteAdditionalTools.length > 0) {
+    initialResponseItems.push({
+      type: 'additional_tools',
+      id: `at_${createHash('sha1').update(`shadow-additional-tools\0${sessionId}\0${model}`).digest('hex')}`,
+      role: 'developer',
+      tools: rliteAdditionalTools,
+    })
+  }
+  if (responsesLite) {
+    initialResponseItems.push({
+      type: 'message',
+      id: `msg_${createHash('sha1').update(`shadow-model-instructions\0${sessionId}\0${model}`).digest('hex')}`,
+      role: 'developer',
+      content: [{ type: 'input_text', text: rliteModelInstructions }],
+      internal_chat_message_metadata_passthrough: shadowMessageMetadata(
+        ['model.base_instructions'],
+        [{ type: 'harness', hook: false }],
+        metaOptions,
+      ),
+    })
+  }
+  initialResponseItems.push(developerMessage)
+  if (responsesLite && profile?.multiAgentVersion === 'v2' && !isReview && !legacyRliteSurface) {
+    const roleText = wrapMultiAgentTag(rliteAssets?.roleRoot ?? '', 'multi_agent_role')
+    const effort = typeof options.effort === 'string' && options.effort.length > 0
+      ? options.effort
+      : (profile?.defaultReasoningLevel ?? 'medium')
+    const modeText = wrapMultiAgentTag(
+      effort === 'ultra' ? (rliteAssets?.modeProactive ?? '') : (rliteAssets?.modeExplicit ?? ''),
+      'multi_agent_mode',
+    )
+    initialResponseItems.push({
+      type: 'message',
+      id: `msg_${createHash('sha1').update(`shadow-multi-agent-role\0${sessionId}\0${model}`).digest('hex')}`,
+      role: 'developer',
+      content: [{ type: 'input_text', text: roleText }],
+      internal_chat_message_metadata_passthrough: shadowMessageMetadata(
+        ['multi_agent.role_instructions'],
+        [{ type: 'tool', namespace: 'collaboration' }],
+        metaOptions,
+      ),
+    })
+    initialResponseItems.push({
+      type: 'message',
+      id: `msg_${createHash('sha1').update(`shadow-multi-agent-mode\0${sessionId}\0${model}`).digest('hex')}`,
+      role: 'developer',
+      content: [{ type: 'input_text', text: modeText }],
+      internal_chat_message_metadata_passthrough: shadowMessageMetadata(
+        ['multi_agent.mode_instructions'],
+        [{ type: 'tool', namespace: 'collaboration' }],
+        metaOptions,
+      ),
+    })
+  }
   return {
     developerMessage,
+    initialResponseItems,
+    rliteAdditionalTools,
+    rliteModelInstructions,
     envContextText,
     envContextUserMessage,
     agentsMd: agents,

@@ -23,7 +23,13 @@ import {
   modelRequestHookCharge,
   parseOfficialHookStatesToml,
 } from '../src/hooks.js'
-import { ensureShadowTranscript, hookTurnUuid, rememberCompactionResponseId, clearCompactionResponseIds } from '../src/hook-rollout.js'
+import {
+  clearCompactionResponseIds,
+  compactionResponseIdFor,
+  ensureShadowTranscript,
+  hookTurnUuid,
+  rememberCompactionResponseId,
+} from '../src/hook-rollout.js'
 import {
   legacyPluginTrustPath,
   parseHooksTomlDocument,
@@ -33,10 +39,13 @@ import {
   buildInitialShadowContext,
   shadowAgentsMd,
   shadowBaseInstructions,
+  shadowCompHash,
   shadowFragmentHash,
   shadowModelCatalogHashes,
   shadowSummaryMessage,
 } from '../src/shadow-context.js'
+import { topLevelToolsHashes } from '../src/rlite-tools.js'
+import { resetCustomModelCatalogCache } from '../src/model-catalog.js'
 import { deferredToolNamesFromSearchOutput, toolSearchOutputPayload } from '../src/tool-search-output.js'
 import { hookChildEnv } from '../src/env.js'
 
@@ -3600,7 +3609,7 @@ test('shadow rollout emits official initial developer context, world_state, and 
       snapshotEvents: () => events,
     }
     const outputs = join(dir, 'outputs')
-    rememberCompactionResponseId('sess-context', 'resp-compaction-1')
+    rememberCompactionResponseId('sess-context', 'resp-compaction-1', { hookOutputDir: outputs })
     const path = ensureShadowTranscript(session, {
       hookOutputDir: outputs,
       cwd: dir,
@@ -4087,6 +4096,90 @@ test('Round 7 shadow context hashes, RLite world state, AGENTS.md, and tool sear
     assert.equal(payload[0].tools[0].name, 'spawn_agent')
     assert.equal(payload[0].tools[0].type, 'function')
   } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Round 8 RLite initial items, custom model catalog, and compaction sidecar persistence', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-round8-'))
+  const previousCodexHome = process.env.CODEX_HOME
+  try {
+    const codexHome = join(dir, 'codex-home')
+    await mkdir(codexHome, { recursive: true })
+    const template = await readFile(new URL('../assets/gpt-5.5/instructions.md', import.meta.url), 'utf8')
+    const fixture = JSON.parse(await readFile(new URL('../scripts/fixtures/models-catalog-gpt-5.5.json', import.meta.url), 'utf8'))
+    fixture.models[0].comp_hash = '2911'
+    fixture.models[0].model_messages = { instructions_template: template }
+    const catalogPath = join(codexHome, 'models-catalog.json')
+    await writeFile(catalogPath, JSON.stringify(fixture), 'utf8')
+    await writeFile(join(codexHome, 'config.toml'), `model_catalog_json = ${JSON.stringify(catalogPath)}\n`, 'utf8')
+    resetCustomModelCatalogCache()
+    assert.equal(shadowBaseInstructions('gpt-5.5-alt', { codexHome }).length, 21299)
+    assert.equal(shadowCompHash('gpt-5.5-alt', { codexHome }), '2911')
+    assert.deepEqual(shadowModelCatalogHashes({ codexHome }), {
+      modelCatalog: 'ea1a55de2973a50e2e404222c5499c24df5591ed',
+      modelCatalogChange: 'ac203c904e8ea2b62419de56ecd37acd45a7eeaa',
+    })
+    resetCustomModelCatalogCache()
+
+    const rlite = buildInitialShadowContext({
+      sessionId: 'round8-rlite',
+      cwd: dir,
+      model: 'gpt-6.2-sol',
+      policy: { mode: 'read-only', workspaceRoot: dir, approval: 'ask' },
+      turnId: '11111111-1111-4111-8111-111111111111',
+      time: 1700000000.5,
+    })
+    assert.equal(rlite.worldState.state.top_level_tools !== undefined, true)
+    assert.equal(rlite.worldState.state.skills.includeInstructions, true)
+    assert.equal(rlite.developerMessage.content[0].text.includes('### How to use skills'), false)
+    assert.deepEqual(rlite.initialResponseItems.map((item) => item.type), ['message', 'message', 'message', 'message'])
+    assert.equal(rlite.initialResponseItems[0].internal_chat_message_metadata_passthrough.content_item_kinds[0], 'model.base_instructions')
+    assert.equal(rlite.initialResponseItems[1].internal_chat_message_metadata_passthrough.content_item_kinds[0], 'host_skills.instructions')
+    assert.equal(rlite.initialResponseItems[2].internal_chat_message_metadata_passthrough.content_item_kinds[0], 'multi_agent.role_instructions')
+    assert.equal(rlite.initialResponseItems[3].internal_chat_message_metadata_passthrough.content_item_kinds[0], 'multi_agent.mode_instructions')
+    const classic = buildInitialShadowContext({
+      sessionId: 'round8-classic',
+      cwd: dir,
+      model: 'gpt-5.5',
+      policy: { mode: 'read-only', workspaceRoot: dir, approval: 'ask' },
+    })
+    assert.equal(classic.developerMessage.content[0].text.includes('### How to use skills'), true)
+    assert.equal(classic.worldState.state.top_level_tools, undefined)
+
+    const sortDeep = (value) => {
+      if (Array.isArray(value)) return value.map(sortDeep)
+      if (value !== null && typeof value === 'object') {
+        return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortDeep(value[key])]))
+      }
+      return value
+    }
+    const sample = {
+      type: 'namespace',
+      name: 'ns',
+      description: '',
+      tools: [{ type: 'function', name: 't', description: 'd', parameters: { type: 'object', properties: {} } }],
+    }
+    const hashes = topLevelToolsHashes([sample])
+    assert.deepEqual(Object.keys(hashes), ['ns', 'ns.t'])
+    assert.equal(hashes.ns, createHash('sha1').update(JSON.stringify(sortDeep({ type: 'namespace', name: 'ns', description: '' }))).digest('hex'))
+    assert.equal(hashes['ns.t'], createHash('sha1').update(JSON.stringify(sortDeep(sample.tools[0]))).digest('hex'))
+
+    const outputs = join(dir, 'outputs')
+    rememberCompactionResponseId('sess-round8-cold', 'resp-cold-1', { hookOutputDir: outputs })
+    const sidecar = join(outputs, '.state', 'compaction-response-ids', 'sess-round8-cold.json')
+    assert.equal((await stat(sidecar)).mode & 0o777, 0o600)
+    assert.equal((await stat(dirname(sidecar))).mode & 0o777, 0o700)
+    clearCompactionResponseIds('sess-round8-cold')
+    assert.equal(compactionResponseIdFor('sess-round8-cold', 0, { hookOutputDir: outputs }), 'resp-cold-1')
+    rememberCompactionResponseId('sess-round8-cold', 'resp-cold-2', { hookOutputDir: outputs })
+    clearCompactionResponseIds('sess-round8-cold')
+    assert.equal(compactionResponseIdFor('sess-round8-cold', 1, { hookOutputDir: outputs }), 'resp-cold-2')
+    clearCompactionResponseIds('sess-round8-cold')
+  } finally {
+    resetCustomModelCatalogCache()
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previousCodexHome
     await rm(dir, { recursive: true, force: true })
   }
 })

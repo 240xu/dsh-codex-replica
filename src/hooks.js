@@ -2521,6 +2521,19 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     }
   }
   let resolvedOptions = options
+  if (resolvedOptions.tools === undefined && ctx !== undefined) {
+    try {
+      const agent = resolvedOptions.agent
+        ?? ctx.get?.('agents')?.list?.().find((candidate) => candidate?.session?.id === id)
+      const toolsService = ctx.get?.('tools') ?? ctx.tools
+      if (agent !== undefined && typeof toolsService?.getAll === 'function') {
+        const tools = toolsService.getAll(agent)
+        if (Array.isArray(tools)) resolvedOptions = { ...resolvedOptions, tools }
+      }
+    } catch {
+      // Tool lookup is best effort; the request header may still carry tools.
+    }
+  }
   if (resolvedOptions.policy === undefined) {
     try {
       resolvedOptions = {
@@ -3022,6 +3035,7 @@ export function registerHooks(ctx, options = {}) {
       cwd,
       model: currentModelFor(agent, model),
       session: agent?.session,
+      agent,
       permissionMode: hookPermissionMode(ctx, agent, cwd),
     })
     const payload = {
@@ -3074,6 +3088,7 @@ export function registerHooks(ctx, options = {}) {
       cwd,
       model: currentModelFor(agent, model),
       session: agent?.session,
+      agent,
       permissionMode: hookPermissionMode(ctx, agent, cwd),
     })
     const payload = {
@@ -3346,6 +3361,7 @@ export function registerHooks(ctx, options = {}) {
         cwd,
         model: currentModelFor(payload.agent, model, payload.modelSelection),
         session: payload.agent?.session,
+        agent: payload.agent,
         permissionMode: hookPermissionMode(ctx, payload.agent, cwd),
       })
       const hookPayload = {

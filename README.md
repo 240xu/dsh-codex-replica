@@ -218,7 +218,9 @@ normalization and `{{match.N}}` fixture matching. The hooks scenarios
 `hooks-permission-allow`, `hooks-permission-deny`, `hooks-mcp-tool`,
 `hooks-transcript`, `hooks-transcript-rich`, `shadow-compaction-auto`,
 `shadow-compaction-manual`, `shadow-compaction-token-budget`,
-`shadow-model-switch-rlite`, `hooks-env-exact`, `hooks-trust-config`,
+`shadow-compaction-post-turn`, `shadow-compaction-mid-turn`,
+`shadow-token-budget-auto-reset`, `shadow-token-budget-tool-output-rollover`,
+`shadow-model-switch-rlite`, `shadow-model-switch-classic`, `hooks-env-exact`, `hooks-trust-config`,
 `hooks-toml-config`, `hooks-plugin-layer`, `hooks-plugin-mcp`,
 `hooks-session-flags`, `hooks-profile-config`, `hooks-subagent`) cover hook
 additional context, deny, `updatedInput` rewrites, post-tool blocking, Stop
@@ -231,12 +233,16 @@ execution, Codex plugin hook bundles with plugin env, plugin MCP hook
 execution with plugin/config env injection, `-c` session-flag TOML hooks,
 profile-specific user config layers with profile state trust, strict shadow
 initial developer/environment/world_state parity, and parent/child
-SubagentStart/SubagentStop shadow rollout transcripts; the Round 7 additions
-assert AGENTS.md/base_instructions/model_catalog/agents_md/tool_search_output
-parity, strict compacted records (replacement history/metadata,
-retained_context, window IDs/number, compaction response ID, latest token
-usage, resume metadata) for manual/auto/token-budget rollover, and RLite
-model-switch transcript/world-state history. They pair the
+SubagentStart/SubagentStop shadow rollout transcripts; the Round 7/8
+additions assert AGENTS.md/base_instructions/model_catalog/agents_md/
+tool_search_output parity, strict compacted records (replacement history/
+metadata, retained_context, window IDs/number, compaction response ID, latest
+token usage, resume metadata) for manual/auto/post-turn/mid-turn and
+token-budget rollover/new-context/auto-reset/tool-output variants, RLite
+initial developer items and `world_state.top_level_tools` declaration hashes,
+and custom `model_catalog_json` classic model-switch history. Compaction
+response IDs persist in a private `.state/compaction-response-ids` sidecar so
+cold-resumed transcripts keep historical `compaction_response_id` values. They pair the
 official `--dangerously-bypass-hook-trust` flag with the replica preset's
 `hooksBypassTrust` (and `hookStates`), so `hooks-untrusted` verifies that both
 sides skip untrusted hooks; captured hook logs are validated and written by

@@ -1215,22 +1215,38 @@ provider.
      developer/environment/world_state/base_instructions fields across
      exec_command + apply_patch + reasoning + final message; `hooks-transcript-rich`
      adds AGENTS.md world_state grouping and full `tool_search_output.tools`
-     equality; `shadow-compaction-{auto,manual,token-budget}` assert canonical
+     equality; `shadow-compaction-{auto,manual,token-budget,post-turn,mid-turn}` and
+     `shadow-token-budget-{auto-reset,tool-output-rollover}` assert canonical
      compacted records (IDs/sequences normalized, structure/relationships and
      all deterministic text/usage/model fields strict) plus PreCompact/
      PostCompact response items; `shadow-model-switch-rlite` asserts RLite
-     initial model instructions/world_state hashes, model-switch world_state
-     patch, per-turn `turn_context` model/`comp_hash` history, response items,
-     and base_instructions provenance across cold resume. Model tracking uses
-     DSH `model/selection` events; RLite `world_state.model` is the official
-     `{model, instructions}` hash object with `multi_agent_mode`/
-     `multi_agent_usage_hint` and model-switch patches; `turn_context` carries
-     `comp_hash`. Residuals: the shadow is schema/conversation-equivalent, not
-     byte-identical (official item-completed metadata passthrough and some
-     token metadata are omitted or simplified; RLite `world_state` does not
-     materialize the `top_level_tools` declaration hash map and RLite initial
-     developer response items for model instructions/`multi_agent_role`/
-     `multi_agent_mode` are not emitted separately (classic developer text
+     initial `additional_tools` response item (digest/namespace/tool list),
+     separate developer response items for model instructions/skills/role/mode,
+     `internal_chat_message_metadata_passthrough` kinds/provenance, initial
+     world_state exact 21 keys and all 15 `top_level_tools` SHA-1 declaration
+     hashes, model-switch world_state patch, per-turn `turn_context`
+     model/`comp_hash` history, response items, and base_instructions
+     provenance across cold resume. `shadow-model-switch-classic` points
+     `$CODEX_HOME/config.toml` at the official `model_catalog_json` fixture and
+     asserts the 21299-character custom template `base_instructions`, catalog
+     change hash `ac203c…`, classic world_state/patch, `turn_context` history,
+     `<model_switch>` developer item/metadata, and base_instructions provenance
+     across cold resume. Model tracking uses DSH `model/selection` events; RLite
+     `world_state.model` is the official `{model, instructions}` hash object
+     with `multi_agent_mode`/`multi_agent_usage_hint` and model-switch patches;
+     `turn_context` carries `comp_hash`. Compaction response IDs are persisted
+     to an owner-only `.state/compaction-response-ids/<session>.json` sidecar
+     outside the SessionEnd-cleaned session directory so cold-resumed processes
+     rebuild historical compacted records. Residuals: the shadow is
+     schema/conversation-equivalent, not byte-identical (official
+     item-completed event rows and line-level sequence metadata remain
+     simplified; token metadata now carries official rate_limits shape and
+     model_context_window where the profile provides it; RLite cold-resume
+     compaction `replacement_history` for a classic→RLite or RLite→RLite model
+     switch still uses the classic developer replacement shape and
+     `latest_token_usage_record.model` follows the compaction turn model; token
+     budget reminder/fallback notices are omitted from shadow response items to
+     match official rollout; classic developer text
      matches); compaction response-id lookup is in-process completion order and
      can drift after retries/cold resume; official 0.179.0 has no top-level
      `compacted.context_window_id` — window identity is represented by
@@ -1825,4 +1841,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 664 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 665 passing)

@@ -3,6 +3,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { customModelCatalogEntry } from './model-catalog.js'
 
 const PROFILES_URL = new URL('../assets/model-profiles.json', import.meta.url)
 const profiled = JSON.parse(readFileSync(fileURLToPath(PROFILES_URL), 'utf8'))
@@ -89,6 +90,11 @@ export function resolveReviewModelProfile(model) {
 
 export function getModelProfile(model) {
   if (typeof model !== 'string' || model.length === 0) return null
+  const custom = customModelCatalogEntry(model)
+  if (custom !== undefined) {
+    const base = matchModelProfile(model)
+    return base === null ? custom.profile : { ...base, ...custom.profile }
+  }
   return matchModelProfile(model)
 }
 
