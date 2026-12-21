@@ -234,8 +234,17 @@ raw result:
    which runs `_listAllPages`, hiding the first page's `nextCursor`; DSH's
    provider surface only exposes `{ request }`, `ctx.mcpManager` exposes no raw
    connection, and the tool definition closure exposes no client.
+6. **malformed top-level result shapes**: the host MCP SDK's stdio transport
+   validates each inbound JSON-RPC message with `JSONRPCMessageSchema.parse`
+   before dispatch; a result with a non-object `_meta` (or other malformed
+   top-level field) fails that parse, so the SDK treats the response as
+   unknown and leaves the pending call to time out. The bundle resolves the
+   host's `@modelcontextprotocol/core/internal` module and patches
+   `JSONRPCMessageSchema.parse` (plus a transport `onmessage` fallback) to
+   dispatch a schema-safe copy mapped back to the original raw result; the
+   Codex wrapper then emits the official `Unexpected response type` error.
 
-The bundle bridge resolves all five for the Codex replica's own calls. The
+The bundle bridge resolves all six for the Codex replica's own calls. The
 formerly `*-host-limits` and pagination scenarios now compare with **no**
 allowed differences; `scripts/codex-official-mcp-parity.js` has no
 host-limitation allowlist.
@@ -277,6 +286,70 @@ The Round-6 content scenarios add:
   runs the edge set on `gpt-6.2-sol` to verify unsupported-modality audio
   sanitization reaches the Code Mode raw result as well as history.
 
+The Round-7 residual scenarios add:
+
+- **Audio duration token budgeting and history preparation order**: official
+  `McpToolOutput::response_payload` truncates content items with the
+  serialization-allowance policy (`tokens: 10000` → 12,000 tokens) and
+  `estimate_tool_audio_tokens`: inline audio costs 10 tokens/second
+  (`ceil(24 kHz samples / 2400)`), derived from the WAV container duration
+  (including streamed and short-RIFF recovery), or falls back to
+  `approx_token_count(data_url)` when the container cannot be probed. History
+  recording applies the same budget a second time (unless file-backed audio
+  metadata marks it applied), so boundary notices can themselves be truncated
+  (`[o…6 tokens truncated….]`) and omitted items append
+  `[omitted N text items ...]` / `[omitted N audio items ...]`.
+  `prepare_inline_audio` validation/canonicalization runs during history media
+  preparation *after* truncation: a large unreadable or invalid-base64 data
+  URL is omitted by the token budget before it can become a processing
+  placeholder, while small invalid audio gets the official placeholder. Under
+  the 12,000-token history budget a >50 MiB audio data URL is likewise omitted
+  before `prepare_inline_audio` can emit its too-large placeholder; the helper
+  still enforces the official 50 MiB acceptance/base64 bounds and too-large
+  placeholder for direct/other contexts.
+  The 20-minute `MAX_AUDIO_SECONDS` limit is not a local inline duration
+  placeholder; inline duration drives the token budget and omission notice.
+  Code Mode raw `CallToolResult` JSON is not truncated or placeholder-rewritten.
+- **Image detail and size edges**: `_meta.codex/imageDetail` is propagated from
+  `from_mcp_content_block`. With the default unified image budget, known
+  classic profiles always emit `detail: "original"` regardless of low/auto/
+  original metadata; Responses Lite omits `detail`. For non-unified profiles
+  (synthetic/unknown classic profile fallback), `auto` is preserved, `high`
+  stays `high`, `original` is downgraded to `high`, and `low` produces the
+  official `detail 'low' is not supported` placeholder. MCP image history
+  preparation runs after truncation and validates canonical base64, normalized
+  data-URL MIME casing, PNG/JPEG/WebP/GIF magic bytes, empty MIME
+  normalization, remote-URL and unreadable placeholders, and the official
+  legacy `MAX_PROMPT_IMAGE_INPUT_BYTES` (1 GiB) size placeholder.
+- **rmcp typed validation completion**: `icons[].theme` is restricted to
+  `light`/`dark`; top-level `_meta` must be an object (or null/absent);
+  top-level `isError` must be boolean (or null/absent); null/absent `isError`
+  is omitted from Code Mode raw results while `structuredContent: null` is
+  retained; unknown top-level/content fields are dropped. The host MCP SDK's
+  transport schema and `CallToolResult` guard otherwise drop malformed result
+  messages (causing request timeouts); the bundle's host bridge installs a
+  schema-safe copy at `JSONRPCMessageSchema.parse`/transport dispatch mapped
+  back to the raw result, so the wrapper can emit the official
+  `Unexpected response type` error.
+- **Resource tool audit**: single-server and aggregate resource/template items
+  use rmcp field order `server, uri/uriTemplate, name, title, description,
+  mimeType, [size], icons, _meta, annotations`, normalize icons/annotations,
+  and drop unknown fields. `read_mcp_resource` normalizes `server, uri,
+  contents, _meta` and nested `uri, mimeType, text|blob, _meta`, drops unknown
+  fields, rejects blank server/URI with `server must be provided` / `uri must
+  be provided`, and includes ` (uri)` in translated JSON-RPC read errors.
+  `classic-mcp-rich-resources` and `rlite-mcp-rich-resources` cover paginated
+  rich items, templates, multi-content/blob reads, missing-resource errors,
+  and blank-argument errors.
+- **New differential scenarios**: `classic-mcp-audio-budget`,
+  `rlite-mcp-audio-budget`, `classic-mcp-image-edges`,
+  `rlite-mcp-image-edges`, `classic-mcp-typed-validation`,
+  `rlite-mcp-typed-validation`, `classic-mcp-rich-resources`, and
+  `rlite-mcp-rich-resources` (8 new commands; 34 total MCP commands in
+  `test:parity:mcp`). Unit tests cover the same WAV token estimates,
+  two-pass truncation, placeholders, per-model image detail, rmcp top-level
+  validation, and resource field ordering.
+
 ## Residual edge cases
 
 - **Rotated/historical credential values**: redaction resolves current
@@ -301,17 +374,30 @@ The Round-6 content scenarios add:
   MCP field order observed from official Codex; arbitrary non-standard field
   order chosen by a server is canonicalized rather than preserved (matching
   official typed-block normalization).
-- **Image preparation scope**: the replica validates canonical base64 data
-  URLs and detects PNG/JPEG/GIF/WebP magic bytes, normalizing an empty MIME
-  type and replacing unreadable payloads with the official processing
-  placeholder. It does not reproduce the official full image pipeline
-  (decoding, resize/re-encode, pixel/byte limits, `detail: "low"` rejection,
-  other image formats, or remote-URL handling for non-MCP images).
+- **Image preparation scope**: the replica now applies per-model
+  `codex/imageDetail` rules, canonical base64/MIME/format detection, empty MIME
+  normalization, remote/processing/too-large placeholders, and the legacy
+  1 GiB byte limit. It still does not reproduce the official image pipeline's
+  resize/re-encode behavior (2048/6000 max dimensions, patch budgets,
+  image-resize notices, preserving PNG/JPEG/WebP bytes while re-encoding
+  GIF/BMP/TIFF and other formats to PNG/JPEG, metadata/ICC/EXIF handling,
+  `SafeImageDecoder`'s 79 MiB sanitizer/pixel limits, or the full pixel
+  budget). A valid GIF is preserved as `image/gif` rather than re-encoded to
+  the official PNG bytes; parity scenarios cover PNG/JPEG/WebP only.
 - **Audio preparation scope**: the replica mirrors
   `prepare_inline_audio`'s data-URL, canonical MIME, base64, empty/size, and
-  placeholder behavior, and does not apply the Code Mode 25 ms short-clip
-  omission to MCP tool results. Duration-derived audio token budgeting and
-  truncation of very large audio content are not reproduced.
+  placeholder behavior, keeps short valid clips in MCP history (no Code Mode
+  25 ms helper omission), and now reproduces WAV duration token estimation,
+  encoded-size fallback, and two-pass history truncation. Duration probing for
+  compressed formats (MP3/MP4/WebM/OGG) is not implemented, so those formats
+  use the data-URL encoded-size fallback; `MAX_AUDIO_SECONDS` admission and
+  file-backed audio/transcripts remain outside the bundle surface.
+- **Resource/MCP validation edge wording**: malformed resource list/read
+  results use the replica's `Unexpected response type` wrapper error; rmcp's
+  exact host/transport error text for malformed resource payloads and
+  protocol-level `environment_id`/deferred-server fields are not exposed by
+  the DSH resource surface. Future rmcp field/theme additions not covered by
+  the probes may still differ.
 - **Code Mode raw wrapped values**: protocol translation applies before the
   Code Mode result, including unsupported-modality sanitization; raw `_meta`
   fields remain on content blocks, and the separate `content()` helper still

@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline'
 const SUPPORTED = new Set(['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05', '2024-10-07'])
 const noInstructions = process.argv.includes('--no-instructions')
 const paginate = process.argv.includes('--paginate')
+const richResources = process.argv.includes('--rich-resources')
 const prefixArg = process.argv.find((arg) => arg.startsWith('--resource-prefix='))
 const resourcePrefix = prefixArg === undefined ? 'mock' : prefixArg.slice('--resource-prefix='.length)
 const instructions = noInstructions
@@ -35,6 +36,30 @@ function makeShortWavBase64() {
   return Buffer.concat([header, data]).toString('base64')
 }
 const SHORT_WAV_BASE64 = makeShortWavBase64()
+function makeLowRateWavBase64(frames) {
+  const data = Buffer.alloc(frames * 2)
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0)
+  header.writeUInt32LE(36 + data.length, 4)
+  header.write('WAVE', 8)
+  header.write('fmt ', 12)
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(1, 22)
+  header.writeUInt32LE(1, 24)
+  header.writeUInt32LE(2, 28)
+  header.writeUInt16LE(2, 32)
+  header.writeUInt16LE(16, 34)
+  header.write('data', 36)
+  header.writeUInt32LE(data.length, 40)
+  return Buffer.concat([header, data]).toString('base64')
+}
+const WAV_1210S_BASE64 = makeLowRateWavBase64(1210)
+const WAV_1199S_BASE64 = makeLowRateWavBase64(1199)
+const LARGE_UNREADABLE_AUDIO_BASE64 = Buffer.alloc(60_000, 0x41).toString('base64')
+const LARGE_INVALID_AUDIO_URL = `data:audio/wav;base64,${'!'.repeat(60_000)}`
+const TINY_JPEG_BASE64 = '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAACAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABgj/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCdABykX//Z'
+const TINY_WEBP_BASE64 = 'UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoCAAIAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA='
 const RESOURCE_LINK = {
   type: 'resource_link',
   uri: 'mock://linked',
@@ -389,6 +414,65 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
+    name: 'audio_large_unreadable',
+    description: 'Return a large unreadable audio data URL',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'audio_large_mixed',
+    description: 'Return text around large and small audio blocks',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'audio_duration_boundary',
+    description: 'Return low-rate WAV clips around the duration token budget',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'audio_large_invalid',
+    description: 'Return an oversized audio data URL with invalid base64',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'audio_data_url_edges',
+    description: 'Return audio blocks exercising data URL validation edges',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'image_detail_variants',
+    description: 'Return image blocks with imageDetail metadata variants',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'image_data_edges',
+    description: 'Return image blocks exercising data URL validation edges',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'image_formats',
+    description: 'Return PNG, JPEG, and WebP image blocks',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'validation_variant',
+    description: 'Return one MCP typed validation variant',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: { variant: { type: 'string' } },
+      required: ['variant'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'rpc_error',
     description: 'Fail with a JSON-RPC error',
     annotations: { readOnlyHint: true },
@@ -433,27 +517,75 @@ const TOOLS = [
   },
 ]
 
-const RESOURCES = [
+const RICH_RESOURCE = {
+  annotations: { priority: 0.5, audience: ['user'], lastModified: '2026-01-02T03:04:05Z', extra: 'DROP' },
+  extra: 'DROP',
+  _meta: { keep: 1, nested: { b: 1, a: 2 } },
+  size: 123,
+  mimeType: 'text/plain',
+  description: 'Rich resource description',
+  title: 'Rich Resource',
+  name: 'rich-resource',
+  uri: 'mock://rich',
+  icons: [{ sizes: ['48x48'], src: 'mock://icon', mimeType: 'image/png', theme: 'light', extra: 'DROP' }],
+}
+const RICH_TEMPLATE = {
+  annotations: { priority: 0.5, audience: ['user'], lastModified: '2026-01-02T03:04:05Z', extra: 'DROP' },
+  extra: 'DROP',
+  _meta: { keep: 2, nested: { b: 2, a: 1 } },
+  mimeType: 'text/plain',
+  description: 'Rich template description',
+  title: 'Rich Template',
+  name: 'rich-template',
+  uriTemplate: 'mock://rich/{id}',
+  icons: [{ sizes: ['48x48'], src: 'mock://icon', mimeType: 'image/png', theme: 'light', extra: 'DROP' }],
+}
+const SECOND_RICH_RESOURCE = {
+  uri: 'mock://rich-second',
+  name: 'rich-second',
+  title: 'Second Rich Resource',
+  description: 'Second page rich resource',
+  mimeType: 'text/plain',
+  size: 456,
+  annotations: { audience: ['assistant'], priority: 0.25 },
+}
+const SECOND_RICH_TEMPLATE = {
+  uriTemplate: 'mock://rich/{id}/second',
+  name: 'rich-template-second',
+  title: 'Second Rich Template',
+  description: 'Second page rich template',
+  mimeType: 'text/plain',
+  annotations: { audience: ['assistant'], priority: 0.25 },
+}
+const RESOURCES = richResources ? [RICH_RESOURCE] : [
   { uri: 'mock://greeting', name: 'greeting', description: 'Greeting resource', mimeType: 'text/plain' },
   { uri: 'mock://second', name: 'second', description: 'Second resource', mimeType: 'text/plain' },
 ]
-const RESOURCE_TEMPLATES = [
+const RESOURCE_TEMPLATES = richResources ? [RICH_TEMPLATE] : [
   { uriTemplate: 'mock://item/{id}', name: 'item', description: 'Item by id', mimeType: 'text/plain' },
 ]
 const PAGINATED_RESOURCES = {
   first: [
-    { uri: `${resourcePrefix}://page1`, name: `${resourcePrefix}-page1`, description: 'First page resource', mimeType: 'text/plain' },
+    richResources
+      ? RICH_RESOURCE
+      : { uri: `${resourcePrefix}://page1`, name: `${resourcePrefix}-page1`, description: 'First page resource', mimeType: 'text/plain' },
   ],
   second: [
-    { uri: `${resourcePrefix}://page2`, name: `${resourcePrefix}-page2`, description: 'Second page resource', mimeType: 'text/plain' },
+    richResources
+      ? SECOND_RICH_RESOURCE
+      : { uri: `${resourcePrefix}://page2`, name: `${resourcePrefix}-page2`, description: 'Second page resource', mimeType: 'text/plain' },
   ],
 }
 const PAGINATED_TEMPLATES = {
   first: [
-    { uriTemplate: `${resourcePrefix}://item/{id}`, name: `${resourcePrefix}-item`, description: 'Item template', mimeType: 'text/plain' },
+    richResources
+      ? RICH_TEMPLATE
+      : { uriTemplate: `${resourcePrefix}://item/{id}`, name: `${resourcePrefix}-item`, description: 'Item template', mimeType: 'text/plain' },
   ],
   second: [
-    { uriTemplate: `${resourcePrefix}://thing/{id}`, name: `${resourcePrefix}-thing`, description: 'Thing template', mimeType: 'text/plain' },
+    richResources
+      ? SECOND_RICH_TEMPLATE
+      : { uriTemplate: `${resourcePrefix}://thing/{id}`, name: `${resourcePrefix}-thing`, description: 'Thing template', mimeType: 'text/plain' },
   ],
 }
 
@@ -887,6 +1019,216 @@ function handleRequest(message) {
       reply({ content: [{ type: 'resource', resource: { uri: 'mock://x' } }], isError: false })
       return
     }
+    if (name === 'audio_large_unreadable') {
+      reply({
+        content: [{ type: 'audio', data: LARGE_UNREADABLE_AUDIO_BASE64, mimeType: 'audio/wav' }],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'audio_large_mixed') {
+      reply({
+        content: [
+          { type: 'text', text: 'AUDIO-BEFORE' },
+          { type: 'audio', data: LARGE_UNREADABLE_AUDIO_BASE64, mimeType: 'audio/wav' },
+          { type: 'audio', data: TINY_WAV_BASE64, mimeType: 'audio/wav' },
+          { type: 'text', text: 'AUDIO-AFTER' },
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'audio_duration_boundary') {
+      reply({
+        content: [
+          { type: 'audio', data: WAV_1210S_BASE64, mimeType: 'audio/wav' },
+          { type: 'audio', data: WAV_1199S_BASE64, mimeType: 'audio/wav' },
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'audio_large_invalid') {
+      reply({
+        content: [{ type: 'audio', data: LARGE_INVALID_AUDIO_URL, mimeType: 'audio/wav' }],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'audio_data_url_edges') {
+      reply({
+        content: [
+          { type: 'audio', data: 'data:audio/wav;base64', mimeType: 'audio/wav' },
+          { type: 'audio', data: 'data:audio/wav,not-base64', mimeType: 'audio/wav' },
+          { type: 'audio', data: 'data:audio/wav;base64,', mimeType: 'audio/wav' },
+          { type: 'audio', data: `data:AUDIO/X-WAV;BASE64,${TINY_WAV_BASE64}`, mimeType: 'audio/wav' },
+          { type: 'audio', data: `data:audio/wav;base64,${TINY_WAV_BASE64.slice(0, 8)} ${TINY_WAV_BASE64.slice(8)}`, mimeType: 'audio/wav' },
+          { type: 'audio', data: TINY_WAV_BASE64, mimeType: 'audio/x-wav' },
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'image_detail_variants') {
+      reply({
+        content: [
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'low' } },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'auto' } },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'high' } },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'original' } },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'bogus' } },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png', _meta: { 'codex/imageDetail': 42 } },
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'image_data_edges') {
+      reply({
+        content: [
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/jpeg' },
+          { type: 'image', data: `data:IMAGE/PNG;BASE64,${TINY_PNG_BASE64}`, mimeType: 'image/png' },
+          { type: 'image', data: `data:image/png;base64,${TINY_PNG_BASE64.slice(0, 8)} ${TINY_PNG_BASE64.slice(8)}`, mimeType: 'image/png' },
+          { type: 'image', data: 'https://example.invalid/image.png', mimeType: 'image/png' },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/x-png' },
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'auto' } },
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'image_formats') {
+      reply({
+        content: [
+          { type: 'image', data: TINY_PNG_BASE64, mimeType: 'image/png' },
+          { type: 'image', data: TINY_JPEG_BASE64, mimeType: 'image/jpeg' },
+          { type: 'image', data: TINY_WEBP_BASE64, mimeType: 'image/webp' },
+        ],
+        isError: false,
+      })
+      return
+    }
+    if (name === 'validation_variant') {
+      const variant = args?.variant
+      if (variant === 'annotations_last_modified_arbitrary') {
+        reply({ content: [{ type: 'text', text: 'A', annotations: { lastModified: 'not-a-date' } }], isError: false })
+        return
+      }
+      if (variant === 'annotations_priority_out_of_range') {
+        reply({ content: [{ type: 'text', text: 'A', annotations: { priority: 2 } }], isError: false })
+        return
+      }
+      if (variant === 'annotations_priority_negative') {
+        reply({ content: [{ type: 'text', text: 'A', annotations: { priority: -1 } }], isError: false })
+        return
+      }
+      if (variant === 'annotations_audience_empty') {
+        reply({ content: [{ type: 'text', text: 'A', annotations: { audience: [] } }], isError: false })
+        return
+      }
+      if (variant === 'icons_theme_bogus') {
+        reply({ content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', theme: 'sepia' }] }], isError: false })
+        return
+      }
+      if (variant === 'icons_theme_dark') {
+        reply({ content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', theme: 'dark' }] }], isError: false })
+        return
+      }
+      if (variant === 'icons_sizes_empty') {
+        reply({ content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', sizes: [] }] }], isError: false })
+        return
+      }
+      if (variant === 'icons_sizes_bad') {
+        reply({ content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', sizes: [48] }] }], isError: false })
+        return
+      }
+      if (variant === 'icons_null') {
+        reply({ content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: null }], isError: false })
+        return
+      }
+      if (variant === 'resource_link_empty_strings') {
+        reply({
+          content: [{
+            type: 'resource_link',
+            uri: '',
+            name: '',
+            title: '',
+            description: '',
+            mimeType: '',
+          }],
+          isError: false,
+        })
+        return
+      }
+      if (variant === 'resource_link_nulls') {
+        reply({
+          content: [{
+            type: 'resource_link',
+            uri: 'mock://i',
+            name: 'i',
+            title: null,
+            description: null,
+            mimeType: null,
+            size: null,
+            icons: null,
+            annotations: null,
+            _meta: null,
+          }],
+          isError: false,
+        })
+        return
+      }
+      if (variant === 'resource_text_nonstring_blob') {
+        reply({ content: [{ type: 'resource', resource: { uri: 'mock://x', text: 123, blob: 'WA==' } }], isError: false })
+        return
+      }
+      if (variant === 'resource_mime_null') {
+        reply({ content: [{ type: 'resource', resource: { uri: 'mock://x', mimeType: null, text: 'X' } }], isError: false })
+        return
+      }
+      if (variant === 'resource_meta_bad') {
+        reply({ content: [{ type: 'resource', resource: { uri: 'mock://x', text: 'X', _meta: 'bad' } }], isError: false })
+        return
+      }
+      if (variant === 'top_iserror_string') {
+        reply({ content: [{ type: 'text', text: 'A' }], isError: 'true' })
+        return
+      }
+      if (variant === 'top_iserror_null') {
+        reply({ content: [{ type: 'text', text: 'A' }], isError: null })
+        return
+      }
+      if (variant === 'top_iserror_missing') {
+        reply({ content: [{ type: 'text', text: 'A' }] })
+        return
+      }
+      if (variant === 'top_meta_string') {
+        reply({ content: [{ type: 'text', text: 'A' }], _meta: 'bad', isError: false })
+        return
+      }
+      if (variant === 'top_meta_object') {
+        reply({ content: [{ type: 'text', text: 'A' }], _meta: { keep: 1 }, isError: false })
+        return
+      }
+      if (variant === 'top_content_string') {
+        reply({ content: 'bad', isError: false })
+        return
+      }
+      if (variant === 'top_content_object') {
+        reply({ content: {}, isError: false })
+        return
+      }
+      if (variant === 'top_unknown_field') {
+        reply({ content: [{ type: 'text', text: 'A' }], extra: 'DROP', isError: false })
+        return
+      }
+      if (variant === 'top_structured_null') {
+        reply({ content: [{ type: 'text', text: 'A' }], structuredContent: null, isError: false })
+        return
+      }
+      fail(-32602, `unknown validation variant: ${String(variant)}`)
+      return
+    }
     if (name === 'rpc_error') {
       fail(-32000, 'MCP-RPC-BOOM')
       return
@@ -932,6 +1274,34 @@ function handleRequest(message) {
   }
   if (method === 'resources/read') {
     const uri = params?.uri
+    if (uri === 'mock://rich') {
+      reply({
+        extra: 'DROP',
+        _meta: { keepTop: 1, nested: { b: 2, a: 1 } },
+        contents: [
+          {
+            extra: 'DROP',
+            _meta: { keep: 1 },
+            text: 'RICH-TEXT',
+            mimeType: 'text/plain',
+            uri: 'mock://rich',
+          },
+          {
+            uri: 'mock://rich-blob',
+            mimeType: 'application/octet-stream',
+            blob: 'QkxPQg==',
+            _meta: { keep: 2 },
+            extra: 'DROP',
+          },
+          {
+            uri: 'mock://rich-nomime',
+            text: 'NO-MIME',
+            extra: 'DROP',
+          },
+        ],
+      })
+      return
+    }
     if (paginate) {
       const page = /^(.+):\/\/page([12])$/.exec(String(uri))
       if (page !== null && page[1] === resourcePrefix) {

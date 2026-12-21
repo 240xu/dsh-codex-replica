@@ -953,6 +953,232 @@ function rliteMcpAudioUnsupportedScenario() {
   return mcpContentEdgesScenario('gpt-6.2-sol')
 }
 
+function mcpAudioBudgetScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.prompt = 'Exercise MCP audio data URLs and history budgeting.'
+  const directTools = [
+    'audio_large_unreadable',
+    'audio_large_mixed',
+    'audio_data_url_edges',
+    'audio_duration_boundary',
+    'audio_large_invalid',
+  ]
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      'const large = await tools.mcp__mock__audio_large_unreadable({})',
+      'text("large=" + JSON.stringify({ dataLen: large.content[0].data.length, mime: large.content[0].mimeType, isError: large.isError }))',
+      'const mixed = await tools.mcp__mock__audio_large_mixed({})',
+      'text("mixed=" + JSON.stringify(mixed.content.map((b) => b.type === "audio" ? { type: b.type, dataLen: b.data.length, mimeType: b.mimeType } : b)))',
+      'const edges = await tools.mcp__mock__audio_data_url_edges({})',
+      'text("edges=" + JSON.stringify(edges))',
+      'const boundary = await tools.mcp__mock__audio_duration_boundary({})',
+      'text("boundary=" + JSON.stringify(boundary.content.map((b) => b.type === "audio" ? { type: b.type, dataLen: b.data.length, mimeType: b.mimeType } : b)))',
+      'const invalid = await tools.mcp__mock__audio_large_invalid({})',
+      'text("invalid=" + JSON.stringify(invalid.content.map((b) => b.type === "audio" ? { type: b.type, dataLen: b.data.length, mimeType: b.mimeType } : b)))',
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 12,
+      responses: [
+        { output: [{ id: 'ctc_mcp_audio_budget', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_audio_budget', name: 'exec', input: source }] },
+        ...directTools.map((name) => ({
+          output: [{
+            id: `fc_audio_${name}`,
+            type: 'function_call',
+            status: 'completed',
+            call_id: `call_rlite_audio_${name}`,
+            namespace: 'mcp__mock',
+            name,
+            arguments: '{}',
+          }],
+        })),
+        okResponse('MCP-RLITE-AUDIO-BUDGET-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const call = (id, callId, name) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, namespace: 'mcp__mock', name, arguments: '{}',
+  })
+  scenario.fixture = {
+    maxRequests: 12,
+    responses: [
+      ...directTools.map((name) => ({ output: [call(`fc_audio_${name}`, `call_audio_${name}`, name)] })),
+      okResponse('MCP-AUDIO-BUDGET-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpAudioBudgetScenario() {
+  return mcpAudioBudgetScenario('gpt-5.5')
+}
+
+function rliteMcpAudioBudgetScenario() {
+  return mcpAudioBudgetScenario('gpt-6.3-astra')
+}
+
+function mcpImageEdgesScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.prompt = 'Exercise MCP image validation and detail edges.'
+  const tools = ['image_detail_variants', 'image_data_edges', 'image_formats']
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      ...tools.map((name) => `text(${JSON.stringify(`${name}=`)} + JSON.stringify(await tools.mcp__mock__${name}({})))`),
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 12,
+      responses: [
+        { output: [{ id: 'ctc_mcp_image_edges', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_image_edges', name: 'exec', input: source }] },
+        ...tools.map((name) => ({
+          output: [{
+            id: `fc_image_direct_${name}`,
+            type: 'function_call',
+            status: 'completed',
+            call_id: `call_rlite_image_${name}`,
+            namespace: 'mcp__mock',
+            name,
+            arguments: '{}',
+          }],
+        })),
+        okResponse('MCP-RLITE-IMAGE-EDGES-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const call = (id, callId, name) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, namespace: 'mcp__mock', name, arguments: '{}',
+  })
+  scenario.fixture = {
+    maxRequests: 10,
+    responses: [
+      ...tools.map((name) => ({ output: [call(`fc_image_${name}`, `call_image_${name}`, name)] })),
+      okResponse('MCP-IMAGE-EDGES-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpImageEdgesScenario() {
+  return mcpImageEdgesScenario('gpt-5.5')
+}
+
+function rliteMcpImageEdgesScenario() {
+  return mcpImageEdgesScenario('gpt-6.3-astra')
+}
+
+const MCP_TYPED_VALIDATION_VARIANTS = [
+  'icons_theme_bogus',
+  'icons_theme_dark',
+  'icons_sizes_empty',
+  'icons_sizes_bad',
+  'resource_text_nonstring_blob',
+  'resource_meta_bad',
+  'top_iserror_string',
+  'top_iserror_null',
+  'top_iserror_missing',
+  'top_meta_string',
+  'top_meta_object',
+  'top_unknown_field',
+  'top_structured_null',
+]
+
+function mcpTypedValidationScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.prompt = 'Exercise MCP typed result validation variants.'
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      ...MCP_TYPED_VALIDATION_VARIANTS.map((variant) => `try { text(${JSON.stringify(`${variant}=`)} + JSON.stringify(await tools.mcp__mock__validation_variant({ variant: ${JSON.stringify(variant)} }))) } catch (e) { text(${JSON.stringify(`${variant}_err=`)} + String((e && e.message) || e)) }`),
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_mcp_typed_validation', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_typed_validation', name: 'exec', input: source }] },
+        okResponse('MCP-RLITE-TYPED-VALIDATION-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const call = (id, callId, variant) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, namespace: 'mcp__mock', name: 'validation_variant', arguments: JSON.stringify({ variant }),
+  })
+  scenario.fixture = {
+    maxRequests: 28,
+    responses: [
+      ...MCP_TYPED_VALIDATION_VARIANTS.map((variant) => ({ output: [call(`fc_tv_${variant}`, `call_tv_${variant}`, variant)] })),
+      okResponse('MCP-TYPED-VALIDATION-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpTypedValidationScenario() {
+  return mcpTypedValidationScenario('gpt-5.5')
+}
+
+function rliteMcpTypedValidationScenario() {
+  return mcpTypedValidationScenario('gpt-6.3-astra')
+}
+
+function mcpRichResourcesScenario(model) {
+  const scenario = mcpFlowBase(model)
+  scenario.prompt = 'Exercise rich MCP resource listing, pagination, and read errors.'
+  scenario.mcpServers = [{ name: 'mock', command: process.execPath, args: [mockMcpParityServer, '--paginate', '--rich-resources'] }]
+  if (model.startsWith('gpt-6')) {
+    const source = [
+      'text("all=" + JSON.stringify(await tools.list_mcp_resources({})))',
+      'text("server=" + JSON.stringify(await tools.list_mcp_resources({ server: "mock" })))',
+      'text("page2=" + JSON.stringify(await tools.list_mcp_resources({ server: "mock", cursor: "res-page-2" })))',
+      'text("allTemplates=" + JSON.stringify(await tools.list_mcp_resource_templates({})))',
+      'text("templates=" + JSON.stringify(await tools.list_mcp_resource_templates({ server: "mock" })))',
+      'text("templatePage2=" + JSON.stringify(await tools.list_mcp_resource_templates({ server: "mock", cursor: "tpl-page-2" })))',
+      'text("read=" + JSON.stringify(await tools.read_mcp_resource({ server: "mock", uri: "mock://rich" })))',
+      'try { await tools.read_mcp_resource({ server: "mock", uri: "mock://missing" }) } catch (e) { text("missingErr=" + String((e && e.message) || e)) }',
+      'try { await tools.list_mcp_resources({ server: "   " }) } catch (e) { text("blankServerErr=" + String((e && e.message) || e)) }',
+      'try { await tools.read_mcp_resource({ server: "mock", uri: "   " }) } catch (e) { text("blankUriErr=" + String((e && e.message) || e)) }',
+      '',
+    ].join('\n')
+    scenario.fixture = {
+      maxRequests: 8,
+      responses: [
+        { output: [{ id: 'ctc_mcp_rich_resources', type: 'custom_tool_call', status: 'completed', call_id: 'call_rlite_mcp_rich_resources', name: 'exec', input: source }] },
+        okResponse('MCP-RLITE-RICH-RESOURCES-DONE'),
+      ],
+    }
+    return scenario
+  }
+  const call = (id, callId, name, args) => ({
+    id, type: 'function_call', status: 'completed', call_id: callId, name, arguments: JSON.stringify(args),
+  })
+  scenario.fixture = {
+    maxRequests: 20,
+    responses: [
+      { output: [call('fc_rr_all', 'call_rr_all', 'list_mcp_resources', {})] },
+      { output: [call('fc_rr_server', 'call_rr_server', 'list_mcp_resources', { server: 'mock' })] },
+      { output: [call('fc_rr_page2', 'call_rr_page2', 'list_mcp_resources', { server: 'mock', cursor: 'res-page-2' })] },
+      { output: [call('fc_rt_all', 'call_rt_all', 'list_mcp_resource_templates', {})] },
+      { output: [call('fc_rt_server', 'call_rt_server', 'list_mcp_resource_templates', { server: 'mock' })] },
+      { output: [call('fc_rt_page2', 'call_rt_page2', 'list_mcp_resource_templates', { server: 'mock', cursor: 'tpl-page-2' })] },
+      { output: [call('fc_read_rich', 'call_read_rich', 'read_mcp_resource', { server: 'mock', uri: 'mock://rich' })] },
+      { output: [call('fc_read_missing', 'call_read_missing', 'read_mcp_resource', { server: 'mock', uri: 'mock://missing' })] },
+      { output: [call('fc_blank_server', 'call_blank_server', 'list_mcp_resources', { server: '   ' })] },
+      { output: [call('fc_blank_uri', 'call_blank_uri', 'read_mcp_resource', { server: 'mock', uri: '   ' })] },
+      okResponse('MCP-RICH-RESOURCES-DONE'),
+    ],
+  }
+  return scenario
+}
+
+function classicMcpRichResourcesScenario() {
+  return mcpRichResourcesScenario('gpt-5.5')
+}
+
+function rliteMcpRichResourcesScenario() {
+  return mcpRichResourcesScenario('gpt-6.3-astra')
+}
+
 function resourcePaginationScenario(model) {
   const scenario = mcpFlowBase(model)
   scenario.mcpServers = [{ name: 'mock', command: process.execPath, args: [mockMcpParityServer, '--paginate'] }]
@@ -1393,6 +1619,22 @@ const scenarios = args.scenario === 'mcp-baseline'
                                               ? [rliteMcpContentEdgesScenario()]
                                               : args.scenario === 'rlite-mcp-audio-unsupported'
                                                 ? [rliteMcpAudioUnsupportedScenario()]
+                                                : args.scenario === 'classic-mcp-audio-budget'
+                                                  ? [classicMcpAudioBudgetScenario()]
+                                                  : args.scenario === 'rlite-mcp-audio-budget'
+                                                    ? [rliteMcpAudioBudgetScenario()]
+                                                    : args.scenario === 'classic-mcp-image-edges'
+                                                      ? [classicMcpImageEdgesScenario()]
+                                                      : args.scenario === 'rlite-mcp-image-edges'
+                                                        ? [rliteMcpImageEdgesScenario()]
+                                                        : args.scenario === 'classic-mcp-typed-validation'
+                                                          ? [classicMcpTypedValidationScenario()]
+                                                          : args.scenario === 'rlite-mcp-typed-validation'
+                                                            ? [rliteMcpTypedValidationScenario()]
+                                                            : args.scenario === 'classic-mcp-rich-resources'
+                                                              ? [classicMcpRichResourcesScenario()]
+                                                              : args.scenario === 'rlite-mcp-rich-resources'
+                                                                ? [rliteMcpRichResourcesScenario()]
             : args.scenario === 'classic-mcp-no-instructions'
               ? [classicMcpNoInstructionsScenario()]
               : args.scenario === 'rlite-mcp-no-instructions'

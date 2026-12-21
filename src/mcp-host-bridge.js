@@ -29,14 +29,14 @@ let bridgePromise
 let cachedBridge
 let latestBridgeState
 
-function packageRootOf(resolvedPath) {
+function packageRootOf(resolvedPath, packageName = '@modelcontextprotocol/client') {
   let current = dirname(resolvedPath)
   for (let depth = 0; depth < 6; depth += 1) {
     const candidate = join(current, 'package.json')
     if (existsSync(candidate)) {
       try {
         const pkg = JSON.parse(readFileSync(candidate, 'utf8'))
-        if (pkg?.name === '@modelcontextprotocol/client') return current
+        if (pkg?.name === packageName) return current
       } catch {
         // Keep walking up.
       }
@@ -112,6 +112,22 @@ export function resolveHostMcpModuleUrl() {
   return resolveHostModuleUrl('.')
 }
 
+export function resolveHostCoreInternalUrl() {
+  for (const anchor of hostAnchorCandidates()) {
+    try {
+      const require = createRequire(anchor)
+      const resolved = require.resolve('@modelcontextprotocol/core/internal')
+      const root = packageRootOf(resolved, '@modelcontextprotocol/core') ?? dirname(dirname(resolved))
+      const esm = esmEntryForPackage(root, './internal')
+      const target = esm ?? resolved
+      return pathToFileURL(realpathSync(target)).href
+    } catch {
+      // Try the next anchor.
+    }
+  }
+  return undefined
+}
+
 function toolCaptureCodec(codec, store) {
   return new Proxy(codec, {
     get(target, property, receiver) {
@@ -137,13 +153,84 @@ function toolCaptureCodec(codec, store) {
             result = { ...raw }
             delete result.resultType
           }
-          store.rawResult = result
+          store.rawResult = sdkRawResultBySafe.has(result) ? sdkRawResultBySafe.get(result) : result
           return { kind: 'complete', result }
         }
       }
       return Reflect.get(target, property, receiver)
     },
   })
+}
+
+// The host SDK's transport checks every inbound JSON-RPC result with a schema
+// before dispatching it. Some malformed top-level shapes (for example a string
+// `_meta`) fail that check, so the SDK treats the message as unknown and never
+// settles the pending call. Keep the original payload for the bundle's rmcp
+// validation and give the SDK a schema-safe copy mapped back to the original.
+const sdkRawResultBySafe = new WeakMap()
+const wrappedTransports = new WeakSet()
+
+function sdkSafeToolResult(result) {
+  if (result === null || typeof result !== 'object' || Array.isArray(result)) {
+    return { content: [] }
+  }
+  const safe = {}
+  safe.content = Array.isArray(result.content) ? result.content : []
+  if (result.structuredContent !== undefined) safe.structuredContent = result.structuredContent
+  if (typeof result.isError === 'boolean') safe.isError = result.isError
+  if (result._meta !== null && typeof result._meta === 'object' && !Array.isArray(result._meta)) {
+    safe._meta = result._meta
+  }
+  return safe
+}
+
+function needsSdkToolResultSanitization(result) {
+  if (result === null || typeof result !== 'object' || Array.isArray(result)) return true
+  if (!Array.isArray(result.content)) return true
+  if (result.isError !== undefined && result.isError !== null && typeof result.isError !== 'boolean') return true
+  if (result._meta !== undefined && result._meta !== null
+    && (typeof result._meta !== 'object' || Array.isArray(result._meta))) return true
+  return false
+}
+
+function wrapTransportOnMessage(handler) {
+  if (typeof handler !== 'function') return handler
+  return (message, extra) => {
+    if (message !== null && typeof message === 'object' && !Array.isArray(message)
+      && message.jsonrpc === '2.0' && Object.hasOwn(message, 'result')
+      && needsSdkToolResultSanitization(message.result)) {
+      const safe = sdkSafeToolResult(message.result)
+      sdkRawResultBySafe.set(safe, message.result)
+      return handler({ ...message, result: safe }, extra)
+    }
+    return handler(message, extra)
+  }
+}
+
+function patchHostMessageSchema(messageSchema) {
+  const schemaPatched = Symbol.for('dsh-codex-replica.mcp-host-bridge.message-schema')
+  if (messageSchema === null || typeof messageSchema !== 'object'
+    || typeof messageSchema.parse !== 'function' || messageSchema[schemaPatched] === true) {
+    return
+  }
+  const originalParse = messageSchema.parse.bind(messageSchema)
+  try {
+    Object.defineProperty(messageSchema, schemaPatched, { value: true })
+    messageSchema.parse = (value) => {
+      try {
+        return originalParse(value)
+      } catch (error) {
+        if (value !== null && typeof value === 'object' && !Array.isArray(value)
+          && value.jsonrpc === '2.0' && Object.hasOwn(value, 'result')
+          && needsSdkToolResultSanitization(value.result)) {
+          const safe = sdkSafeToolResult(value.result)
+          sdkRawResultBySafe.set(safe, value.result)
+          return { ...value, result: safe }
+        }
+        throw error
+      }
+    }
+  } catch { /* best effort */ }
 }
 
 export function patchHostMcpModule(module) {
@@ -167,6 +254,11 @@ export function patchHostMcpModule(module) {
     const codec = originalResolveCodec.call(this, method)
     if (method !== 'tools/call') return codec
     const store = als.getStore()
+    if (store !== undefined && this?._transport !== null && typeof this._transport === 'object'
+      && !wrappedTransports.has(this._transport) && typeof this._transport.onmessage === 'function') {
+      this._transport.onmessage = wrapTransportOnMessage(this._transport.onmessage)
+      wrappedTransports.add(this._transport)
+    }
     return store === undefined ? codec : toolCaptureCodec(codec, store)
   }
 
@@ -449,6 +541,15 @@ export async function getHostMcpBridge() {
           patchHostAjvModule(await import(ajvUrl))
         } catch {
           // Ajv patching is best effort; the tools/call capture still works.
+        }
+      }
+      const coreUrl = resolveHostCoreInternalUrl()
+      if (coreUrl !== undefined) {
+        try {
+          const core = await import(coreUrl)
+          patchHostMessageSchema(core?.JSONRPCMessageSchema)
+        } catch {
+          // Message schema patching is best effort; valid results still decode.
         }
       }
       return state

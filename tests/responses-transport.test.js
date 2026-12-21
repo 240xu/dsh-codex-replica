@@ -4,7 +4,15 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { applyCodexTransportDefaults, buildResponsesRequest, createCodexResponsesAdapter, streamResponses } from '../src/responses-transport.js'
+import {
+  applyCodexTransportDefaults,
+  buildResponsesRequest,
+  createCodexResponsesAdapter,
+  estimateToolAudioTokensForHistory,
+  prepareToolAudioForHistory,
+  prepareToolImageForHistory,
+  streamResponses,
+} from '../src/responses-transport.js'
 import { bindStandaloneCompactionTurnId, clearStandaloneCompactionTurnId } from '../src/hook-rollout.js'
 
 function sseResponse(events, status = 200) {
@@ -3386,5 +3394,192 @@ test('codex-hook-prompt fragments render as one user message with multiple items
   assert.deepEqual(body.input[0].content, [
     { type: 'input_text', text: '<hook_prompt hook_run_id="stop:0:/tmp/hooks.json">first</hook_prompt>' },
     { type: 'input_text', text: '<hook_prompt hook_run_id="stop:1:/tmp/hooks.json">second &lt;&amp;&gt;</hook_prompt>' },
+  ])
+})
+
+const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+const TINY_WAV_BASE64 = 'UklGRkQDAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YSADAACAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eoCGjJGTk5GNh4B6dHBtbW9zeX+Fi5CTk5KOiIF8dXBtbW5yd36Eio+Tk5KPiYN9dnFubG5xdn2DiY+Sk5OPioR+d3JubW1wdXyBiI6Sk5OQi4V/eXNvbW1wdHqAh42Rk5ORjIaAenRvbW1vc3mAhoyQk5ORjYeBe3VwbW1ucnh/hIuQk5OSjomCfHZxbW1ucXd9g4qPkpSSj4qDfXdxbm1tcXZ8gomOkpOTkIuEf3hybm1tcHV7gYeNkZOTkIyGgHlzb21tb3R6gIaMkZOTkY2HgHp0cG1tb3N5f4WLkJOTko6IgXx1cG1tbnJ3foSKj5OTko+Jg312cW5sbnF2fYOJj5KTk4+KhH53cm5tbXB1fIGIjpKTk5CLhX95c29tbXB0eoCHjZGTk5GMhoB6dG9tbW9zeYCGjJCTk5GNh4F7dXBtbW5yeH+Ei5CTk5KOiYJ8dnFtbW5xd32Dio+SlJKPioN9d3FubW1xdnyCiY6Sk5OQi4R/eHJubW1wdXuBh42Rk5OQjIaAeXNvbW1vdHqAhoyRk5ORjYeAenRwbW1vc3l/hYuQk5OSjoiBfHVwbW1ucnd+hIqPk5OSj4mDfXZxbmxucXZ9g4mPkpOTj4qEfndybm1tcHV8gYiOkpOTkIuFf3lzb21tcHR6gIeNkZOTkYyGgHp0b21tb3N5gIaMkJOTkY2HgXt1cG1tbnJ4f4SLkJOTko6Jgnx2cW1tbnF3fYOKj5KUko+Kg313cW5tbXF2fIKJjpKTk5CLhH94cm5tbXB1e4GHjZGTk5CMhoB5c29tbW90eg=='
+
+function lowRateWavBase64(frames, shortenRiff = false) {
+  const data = Buffer.alloc(frames * 2)
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0)
+  header.writeUInt32LE(shortenRiff ? 36 + data.length - 4 : 36 + data.length, 4)
+  header.write('WAVE', 8)
+  header.write('fmt ', 12)
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(1, 22)
+  header.writeUInt32LE(1, 24)
+  header.writeUInt32LE(2, 28)
+  header.writeUInt16LE(2, 32)
+  header.writeUInt16LE(16, 34)
+  header.write('data', 36)
+  header.writeUInt32LE(data.length, 40)
+  return Buffer.concat([header, data]).toString('base64')
+}
+
+function mcpHistoryBody({ model, name, content }) {
+  return buildResponsesRequest({
+    model,
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'run' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_1', name, arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'call_1', name, content },
+    ],
+    tools: [],
+  }, {})
+}
+
+test('MCP audio history uses duration token estimates, two-pass truncation, and omits before validation', () => {
+  const header = 'Wall time: 0.0000 seconds\nOutput:'
+  const wav1210 = lowRateWavBase64(1210)
+  const wav1199 = lowRateWavBase64(1199)
+  const boundary = mcpHistoryBody({
+    model: 'gpt-6.3-astra',
+    name: 'mcp__mock__audio_duration_boundary',
+    content: [
+      { type: 'text', text: header },
+      { type: 'audio', audioUrl: `data:audio/wav;base64,${wav1210}` },
+      { type: 'audio', audioUrl: `data:audio/wav;base64,${wav1199}` },
+    ],
+  })
+  assert.deepEqual(boundary.input[2].output, [
+    { type: 'input_text', text: header },
+    { type: 'input_audio', audio_url: `data:audio/wav;base64,${wav1199}` },
+    { type: 'input_text', text: '[o…6 tokens truncated….]' },
+  ])
+
+  const large = Buffer.alloc(60_000, 0x41).toString('base64')
+  const omitted = mcpHistoryBody({
+    model: 'gpt-6.3-astra',
+    name: 'mcp__mock__audio_large_unreadable',
+    content: [
+      { type: 'text', text: header },
+      { type: 'audio', audioUrl: `data:audio/wav;base64,${large}` },
+    ],
+  })
+  assert.deepEqual(omitted.input[2].output, [
+    { type: 'input_text', text: header },
+    { type: 'input_text', text: '[omitted 1 audio items ...]' },
+  ])
+
+  const mixed = mcpHistoryBody({
+    model: 'gpt-6.3-astra',
+    name: 'mcp__mock__audio_large_mixed',
+    content: [
+      { type: 'text', text: header },
+      { type: 'text', text: 'AUDIO-BEFORE' },
+      { type: 'audio', audioUrl: `data:audio/wav;base64,${large}` },
+      { type: 'audio', audioUrl: `data:audio/wav;base64,${TINY_WAV_BASE64}` },
+      { type: 'text', text: 'AUDIO-AFTER' },
+    ],
+  })
+  assert.deepEqual(mixed.input[2].output, [
+    { type: 'input_text', text: header },
+    { type: 'input_text', text: 'AUDIO-BEFORE' },
+    { type: 'input_audio', audio_url: `data:audio/wav;base64,${TINY_WAV_BASE64}` },
+    { type: 'input_text', text: 'AUDIO-AFTER' },
+    { type: 'input_text', text: '[omitted 1 audio items ...]' },
+  ])
+
+  const largeInvalid = mcpHistoryBody({
+    model: 'gpt-6.3-astra',
+    name: 'mcp__mock__audio_large_invalid',
+    content: [
+      { type: 'text', text: header },
+      { type: 'audio', audioUrl: `data:audio/wav;base64,${'!'.repeat(60_000)}` },
+    ],
+  })
+  assert.deepEqual(largeInvalid.input[2].output, [
+    { type: 'input_text', text: header },
+    { type: 'input_text', text: '[omitted 1 audio items ...]' },
+  ])
+})
+
+test('MCP audio/image preparation matches Codex validation placeholders and size limits', () => {
+  assert.equal(estimateToolAudioTokensForHistory(`data:audio/wav;base64,${TINY_WAV_BASE64}`), 1)
+  assert.equal(estimateToolAudioTokensForHistory(`data:audio/wav;base64,${lowRateWavBase64(1210)}`), 12_100)
+  assert.equal(estimateToolAudioTokensForHistory(`data:audio/wav;base64,${lowRateWavBase64(1199)}`), 11_990)
+  assert.equal(estimateToolAudioTokensForHistory(`data:audio/wav;base64,${lowRateWavBase64(1210, true)}`), 12_100)
+  const unreadable = `data:audio/wav;base64,${Buffer.from('not audio').toString('base64')}`
+  assert.equal(estimateToolAudioTokensForHistory(unreadable), Math.ceil(Buffer.byteLength(unreadable) / 4))
+
+  assert.deepEqual(
+    prepareToolAudioForHistory(`data:AUDIO/X-WAV;BASE64,${TINY_WAV_BASE64}`),
+    { type: 'audio', audioUrl: `data:audio/wav;base64,${TINY_WAV_BASE64}` },
+  )
+  for (const bad of [
+    'data:audio/wav;base64',
+    'data:audio/wav,not-base64',
+    'data:audio/wav;base64,',
+    `data:audio/wav;base64,${TINY_WAV_BASE64.slice(0, 8)} ${TINY_WAV_BASE64.slice(8)}`,
+  ]) {
+    assert.deepEqual(prepareToolAudioForHistory(bad), { type: 'text', text: 'audio content omitted because it could not be processed' })
+  }
+  assert.deepEqual(prepareToolAudioForHistory(`data:audio/aac;base64,${TINY_WAV_BASE64}`), {
+    type: 'text',
+    text: 'audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg',
+  })
+  assert.deepEqual(prepareToolAudioForHistory(`data:audio/wav;base64,${'A'.repeat(20)}`, { maxBytes: 10 }), {
+    type: 'text',
+    text: 'audio content omitted because it exceeded the supported size limit; use a smaller audio file',
+  })
+  assert.deepEqual(prepareToolAudioForHistory(`data:audio/wav;base64,${Buffer.alloc(12).toString('base64')}`, { maxBytes: 10 }), {
+    type: 'text',
+    text: 'audio content omitted because it exceeded the supported size limit; use a smaller audio file',
+  })
+
+  const pngUrl = `data:image/png;base64,${TINY_PNG_BASE64}`
+  assert.deepEqual(prepareToolImageForHistory(`data:IMAGE/PNG;BASE64,${TINY_PNG_BASE64}`), { type: 'image', imageUrl: pngUrl })
+  assert.deepEqual(prepareToolImageForHistory(TINY_PNG_BASE64, {}), { type: 'text', text: 'image content omitted because it could not be processed' })
+  assert.deepEqual(prepareToolImageForHistory(`data:image/jpeg;base64,${TINY_PNG_BASE64}`), { type: 'image', imageUrl: pngUrl })
+  assert.deepEqual(prepareToolImageForHistory('https://example.invalid/image.png'), {
+    type: 'text',
+    text: 'image content omitted because remote image URLs are not supported',
+  })
+  assert.deepEqual(prepareToolImageForHistory(`data:image/png;base64,${TINY_PNG_BASE64.slice(0, 8)} ${TINY_PNG_BASE64.slice(8)}`), {
+    type: 'text',
+    text: 'image content omitted because it could not be processed',
+  })
+  assert.deepEqual(prepareToolImageForHistory(`data:image/png;base64,${'A'.repeat(20)}`, { maxBytes: 10 }), {
+    type: 'text',
+    text: 'image content omitted because it exceeded the supported size limit; use a smaller image',
+  })
+  assert.deepEqual(prepareToolImageForHistory(`data:image/png;base64,${Buffer.alloc(12).toString('base64')}`, { maxBytes: 10 }), {
+    type: 'text',
+    text: 'image content omitted because it exceeded the supported size limit; use a smaller image',
+  })
+})
+
+test('MCP image history resolves codex/imageDetail per model and applies unified budget rules', () => {
+  const header = 'Wall time: 0.0000 seconds\nOutput:'
+  const url = `data:image/png;base64,${TINY_PNG_BASE64}`
+  const content = [
+    { type: 'text', text: header },
+    { type: 'image', dataUrl: url, detail: 'low' },
+    { type: 'image', dataUrl: url, detail: 'auto' },
+    { type: 'image', dataUrl: url, detail: 'high' },
+    { type: 'image', dataUrl: url, detail: 'original' },
+    { type: 'image', dataUrl: url },
+  ]
+  const unknown = mcpHistoryBody({ model: 'deepseek-v4.1-flash', name: 'mcp__mock__image_detail_variants', content })
+  assert.deepEqual(unknown.input[2].output, [
+    { type: 'input_text', text: header },
+    { type: 'input_text', text: "image content omitted because detail 'low' is not supported; use 'high', 'original', or 'auto'" },
+    { type: 'input_image', image_url: url, detail: 'auto' },
+    { type: 'input_image', image_url: url, detail: 'high' },
+    { type: 'input_image', image_url: url, detail: 'high' },
+    { type: 'input_image', image_url: url, detail: 'high' },
+  ])
+  const classic = mcpHistoryBody({ model: 'gpt-5.5', name: 'mcp__mock__image_detail_variants', content })
+  assert.deepEqual(classic.input[2].output, [
+    { type: 'input_text', text: header },
+    ...Array.from({ length: 5 }, () => ({ type: 'input_image', image_url: url, detail: 'original' })),
+  ])
+  const rlite = mcpHistoryBody({ model: 'gpt-6.3-astra', name: 'mcp__mock__image_detail_variants', content })
+  assert.deepEqual(rlite.input[2].output, [
+    { type: 'input_text', text: header },
+    ...Array.from({ length: 5 }, () => ({ type: 'input_image', image_url: url })),
   ])
 })

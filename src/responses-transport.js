@@ -127,8 +127,15 @@ const AUDIO_UNSUPPORTED_FORMAT_PLACEHOLDER = 'audio content omitted because its 
 const AUDIO_TOO_LARGE_PLACEHOLDER = 'audio content omitted because it exceeded the supported size limit; use a smaller audio file'
 const IMAGE_PROCESSING_PLACEHOLDER = 'image content omitted because it could not be processed'
 const IMAGE_REMOTE_PLACEHOLDER = 'image content omitted because remote image URLs are not supported'
+const IMAGE_TOO_LARGE_PLACEHOLDER = 'image content omitted because it exceeded the supported size limit; use a smaller image'
+const IMAGE_LOW_DETAIL_PLACEHOLDER = "image content omitted because detail 'low' is not supported; use 'high', 'original', or 'auto'"
 const MAX_PROMPT_AUDIO_INPUT_BYTES = 50 * 1024 * 1024
 const MAX_PROMPT_AUDIO_BASE64_BYTES = Math.ceil(MAX_PROMPT_AUDIO_INPUT_BYTES / 3) * 4
+const MAX_PROMPT_IMAGE_INPUT_BYTES = 1024 * 1024 * 1024
+const MAX_PROMPT_IMAGE_BASE64_BYTES = Math.ceil(MAX_PROMPT_IMAGE_INPUT_BYTES / 3) * 4
+const RESPONSES_AUDIO_SAMPLE_RATE = 24_000
+const AUDIO_TOKENS_PER_SECOND = 10
+const AUDIO_SAMPLES_PER_TOKEN = RESPONSES_AUDIO_SAMPLE_RATE / AUDIO_TOKENS_PER_SECOND
 const CANONICAL_AUDIO_MIMES = new Map([
   ['audio/wav', 'audio/wav'],
   ['audio/x-wav', 'audio/wav'],
@@ -169,8 +176,12 @@ function sniffImageMime(bytes) {
   return undefined
 }
 
-function prepareToolImageForHistory(imageUrl) {
+export function prepareToolImageForHistory(imageUrl, limits = {}) {
   const processed = () => ({ type: 'text', text: IMAGE_PROCESSING_PLACEHOLDER })
+  const maxBytes = limits.maxBytes ?? MAX_PROMPT_IMAGE_INPUT_BYTES
+  const maxBase64Bytes = limits.maxBase64Bytes ?? (limits.maxBytes === undefined
+    ? MAX_PROMPT_IMAGE_BASE64_BYTES
+    : Math.ceil(limits.maxBytes / 3) * 4)
   if (typeof imageUrl !== 'string' || imageUrl.length === 0) return processed()
   if (/^https?:/i.test(imageUrl)) return { type: 'text', text: IMAGE_REMOTE_PLACEHOLDER }
   if (!/^data:/i.test(imageUrl)) return processed()
@@ -181,32 +192,159 @@ function prepareToolImageForHistory(imageUrl) {
   parts.shift()
   if (!parts.some((part) => part.toLowerCase() === 'base64')) return processed()
   const payload = imageUrl.slice(comma + 1)
+  if (payload.length > maxBase64Bytes) return { type: 'text', text: IMAGE_TOO_LARGE_PLACEHOLDER }
   const bytes = decodeCanonicalBase64(payload)
   if (bytes === undefined || bytes.length === 0) return processed()
+  if (bytes.length > maxBytes) return { type: 'text', text: IMAGE_TOO_LARGE_PLACEHOLDER }
   const mime = sniffImageMime(bytes)
   if (mime === undefined) return processed()
   return { type: 'image', imageUrl: `data:${mime};base64,${payload}` }
 }
 
-function prepareToolAudioForHistory(audioUrl) {
-  const processed = () => ({ type: 'text', text: AUDIO_PROCESSING_PLACEHOLDER })
-  if (typeof audioUrl !== 'string' || !/^data:/i.test(audioUrl)) return processed()
+function decodeCanonicalAudioDataUrl(audioUrl, limits = {}) {
+  const maxBytes = limits.maxBytes ?? MAX_PROMPT_AUDIO_INPUT_BYTES
+  const maxBase64Bytes = limits.maxBase64Bytes ?? (limits.maxBytes === undefined
+    ? MAX_PROMPT_AUDIO_BASE64_BYTES
+    : Math.ceil(limits.maxBytes / 3) * 4)
+  if (typeof audioUrl !== 'string' || !/^data:/i.test(audioUrl)) return { kind: 'invalid' }
   const comma = audioUrl.indexOf(',')
-  if (comma < 0) return processed()
+  if (comma < 0) return { kind: 'invalid' }
   const metadata = audioUrl.slice('data:'.length, comma)
   const parts = metadata.split(';')
   const mime = parts.shift()
-  if (typeof mime !== 'string' || mime.length === 0) return processed()
+  if (typeof mime !== 'string' || mime.length === 0) return { kind: 'invalid' }
   const canonical = CANONICAL_AUDIO_MIMES.get(mime.toLowerCase())
-  if (canonical === undefined) return { type: 'text', text: AUDIO_UNSUPPORTED_FORMAT_PLACEHOLDER }
-  if (!parts.some((part) => part.toLowerCase() === 'base64')) return processed()
+  if (canonical === undefined) return { kind: 'unsupported' }
+  if (!parts.some((part) => part.toLowerCase() === 'base64')) return { kind: 'invalid' }
   const payload = audioUrl.slice(comma + 1)
-  if (payload.length === 0) return processed()
-  if (payload.length > MAX_PROMPT_AUDIO_BASE64_BYTES) return { type: 'text', text: AUDIO_TOO_LARGE_PLACEHOLDER }
+  if (payload.length === 0) return { kind: 'invalid' }
+  if (payload.length > maxBase64Bytes) return { kind: 'tooLarge' }
   const bytes = decodeCanonicalBase64(payload)
-  if (bytes === undefined || bytes.length === 0) return processed()
-  if (bytes.length > MAX_PROMPT_AUDIO_INPUT_BYTES) return { type: 'text', text: AUDIO_TOO_LARGE_PLACEHOLDER }
-  return { type: 'audio', audioUrl: `data:${canonical};base64,${payload}` }
+  if (bytes === undefined || bytes.length === 0) return { kind: 'invalid' }
+  if (bytes.length > maxBytes) return { kind: 'tooLarge' }
+  return { kind: 'ok', mime: canonical, bytes, payload }
+}
+
+export function prepareToolAudioForHistory(audioUrl, limits = {}) {
+  const decoded = decodeCanonicalAudioDataUrl(audioUrl, limits)
+  if (decoded.kind === 'ok') {
+    return { type: 'audio', audioUrl: `data:${decoded.mime};base64,${decoded.payload}` }
+  }
+  if (decoded.kind === 'unsupported') return { type: 'text', text: AUDIO_UNSUPPORTED_FORMAT_PLACEHOLDER }
+  if (decoded.kind === 'tooLarge') return { type: 'text', text: AUDIO_TOO_LARGE_PLACEHOLDER }
+  return { type: 'text', text: AUDIO_PROCESSING_PLACEHOLDER }
+}
+
+function normalizedAudioSamples(frames, sampleRate) {
+  if (typeof frames !== 'bigint' || typeof sampleRate !== 'bigint' || sampleRate === 0n) return undefined
+  const numerator = frames * BigInt(RESPONSES_AUDIO_SAMPLE_RATE)
+  const quotient = numerator / sampleRate
+  const samples = numerator % sampleRate === 0n ? quotient : quotient + 1n
+  return samples > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(samples)
+}
+
+function audioTokensForSamples(samples) {
+  return Math.ceil(samples / AUDIO_SAMPLES_PER_TOKEN)
+}
+
+function wavPcmSamples24k(bytes, streamed) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 12) return undefined
+  if (bytes.subarray(0, 4).toString('ascii') !== 'RIFF'
+    || bytes.subarray(8, 12).toString('ascii') !== 'WAVE') {
+    return undefined
+  }
+  let offset = 12
+  let format
+  while (offset + 8 <= bytes.length) {
+    const chunkId = bytes.subarray(offset, offset + 4).toString('ascii')
+    const size = bytes.readUInt32LE(offset + 4)
+    const remaining = bytes.subarray(offset + 8)
+    if (!streamed && size > remaining.length) return undefined
+    const chunk = remaining.subarray(0, Math.min(size, remaining.length))
+    if (chunkId === 'fmt ') {
+      if (chunk.length < 16) return undefined
+      let encoding = chunk.readUInt16LE(0)
+      if (encoding === 0xfffe) {
+        if (chunk.length < 40) return undefined
+        const guid = chunk.subarray(26, 40)
+        const expected = Buffer.from([0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71])
+        if (Buffer.compare(Buffer.from(guid), expected) !== 0) return undefined
+        encoding = chunk.readUInt16LE(24)
+      }
+      if (encoding !== 1 && encoding !== 3) return undefined
+      const sampleRate = chunk.readUInt32LE(4)
+      const blockAlign = chunk.readUInt16LE(12)
+      if (sampleRate === 0 || blockAlign === 0) return undefined
+      if (streamed) {
+        const channels = chunk.readUInt16LE(2)
+        const byteRate = chunk.readUInt32LE(8)
+        const bits = chunk.readUInt16LE(14)
+        if (encoding === 3 && bits !== 32 && bits !== 64) return undefined
+        if (channels * Math.ceil(bits / 8) !== blockAlign) return undefined
+        if (sampleRate * blockAlign !== byteRate) return undefined
+      }
+      format = { sampleRate, blockAlign }
+    } else if (chunkId === 'data') {
+      if (format === undefined) return undefined
+      const stride = format.blockAlign
+      if (streamed) {
+        const riffSize = bytes.readUInt32LE(4)
+        if (size !== 0xffffffff) return undefined
+        if (riffSize !== 0xffffffff && riffSize !== bytes.length - 8) return undefined
+        if (chunk.length === 0 || chunk.length % stride !== 0) return undefined
+      }
+      const frames = BigInt(Math.floor(chunk.length / stride))
+      return normalizedAudioSamples(frames, BigInt(format.sampleRate))
+    }
+    const advance = size + (size % 2)
+    if (advance > remaining.length) return undefined
+    offset += 8 + advance
+  }
+  return undefined
+}
+
+function shortPcm16RiffSamples(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length <= 44) return undefined
+  if (bytes.subarray(0, 4).toString('ascii') !== 'RIFF'
+    || bytes.subarray(8, 16).toString('ascii') !== 'WAVEfmt '
+    || bytes.subarray(36, 40).toString('ascii') !== 'data') {
+    return undefined
+  }
+  const channels = bytes.readUInt16LE(22)
+  const rate = bytes.readUInt32LE(24)
+  const stride = bytes.readUInt16LE(32)
+  const dataLen = bytes.readUInt32LE(40)
+  const size = bytes.length - 8
+  if (bytes.readUInt32LE(4) !== size - 4
+    || bytes.readUInt32LE(16) !== 16
+    || bytes.readUInt16LE(20) !== 1
+    || bytes.readUInt16LE(34) !== 16
+    || channels === 0
+    || channels * 2 !== stride
+    || rate === 0
+    || rate * stride !== bytes.readUInt32LE(28)
+    || dataLen !== size - 36
+    || dataLen % stride !== 0) {
+    return undefined
+  }
+  const frames = BigInt(dataLen / stride)
+  return normalizedAudioSamples(frames, BigInt(rate))
+}
+
+export function estimateToolAudioTokensForHistory(audioUrl) {
+  if (typeof audioUrl === 'string') {
+    const decoded = decodeCanonicalAudioDataUrl(audioUrl)
+    if (decoded.kind === 'ok') {
+      let samples
+      if (decoded.mime === 'audio/wav') {
+        samples = wavPcmSamples24k(decoded.bytes, false)
+        if (samples === undefined) samples = wavPcmSamples24k(decoded.bytes, true)
+        if (samples === undefined) samples = shortPcm16RiffSamples(decoded.bytes)
+      }
+      if (samples !== undefined) return audioTokensForSamples(samples)
+    }
+  }
+  return Math.ceil(Buffer.byteLength(String(audioUrl ?? ''), 'utf8') / 4)
 }
 
 const RLITE_ONLY_TOOLS = new Set([
@@ -962,9 +1100,10 @@ function ceilUtf8Boundary(buffer, index) {
  * Codex's `truncate_text` for Tokens(n): retain the head and tail of the byte
  * budget and insert `…N tokens truncated…` outside the retained budget.
  */
-function truncateHistoryOutput(text) {
+function truncateTextWithTokenBudget(text, maxTokens) {
+  if (maxTokens <= 0) return ''
   const buffer = Buffer.from(text, 'utf8')
-  const maxBytes = HISTORY_TOOL_OUTPUT_TOKENS * 4
+  const maxBytes = maxTokens * 4
   if (buffer.length <= maxBytes) return text
   const left = Math.floor(maxBytes / 2)
   const right = maxBytes - left
@@ -972,6 +1111,74 @@ function truncateHistoryOutput(text) {
   const suffix = buffer.subarray(ceilUtf8Boundary(buffer, buffer.length - right)).toString('utf8')
   const removed = Math.ceil((buffer.length - maxBytes) / 4)
   return `${prefix}…${removed} tokens truncated…${suffix}`
+}
+
+function truncateHistoryOutput(text) {
+  return truncateTextWithTokenBudget(text, HISTORY_TOOL_OUTPUT_TOKENS)
+}
+
+/**
+ * One pass of Codex's `truncate_measured_output_iter` for Tokens(n) content
+ * items: text consumes approx bytes/4 tokens, audio consumes its duration or
+ * encoded-size estimate, and images/encrypted items are free.
+ */
+function truncateContentItemsOnce(items) {
+  let remaining = HISTORY_TOOL_OUTPUT_TOKENS
+  let omittedText = 0
+  let omittedAudio = 0
+  const out = []
+  for (const item of items) {
+    if (item?.type === 'input_text') {
+      const text = typeof item.text === 'string' ? item.text : ''
+      if (text.length === 0) continue
+      if (remaining === 0) {
+        omittedText += 1
+        continue
+      }
+      const cost = Math.ceil(Buffer.byteLength(text, 'utf8') / 4)
+      if (cost <= remaining) {
+        remaining -= cost
+        out.push(item)
+        continue
+      }
+      const snippet = truncateTextWithTokenBudget(text, remaining)
+      if (snippet.length === 0) omittedText += 1
+      else out.push({ type: 'input_text', text: snippet })
+      remaining = 0
+      continue
+    }
+    if (item?.type === 'input_audio') {
+      const cost = estimateToolAudioTokensForHistory(item.audio_url)
+      if (cost <= remaining) {
+        remaining -= cost
+        out.push(item)
+      } else {
+        omittedAudio += 1
+      }
+      continue
+    }
+    out.push(item)
+  }
+  if (omittedText > 0) out.push({ type: 'input_text', text: `[omitted ${omittedText} text items ...]` })
+  if (omittedAudio > 0) out.push({ type: 'input_text', text: `[omitted ${omittedAudio} audio items ...]` })
+  return out
+}
+
+// Inline MCP tool outputs are budgeted once when the tool result is produced
+// (`McpToolOutput::response_payload`) and again when history records the
+// response item. Both passes use the same 12,000-token policy.
+function truncateMcpContentItems(items) {
+  return truncateContentItemsOnce(truncateContentItemsOnce(items))
+}
+
+function resolveToolImageDetailForHistory(block, rlite, modelProfile) {
+  if (rlite !== undefined) return { detail: undefined }
+  const unified = modelProfile?.supportsImageDetailOriginal !== false
+  if (unified) return { detail: 'original' }
+  let detail = block?.detail ?? 'high'
+  if (detail === 'original') detail = 'high'
+  if (detail === 'low') return { placeholder: IMAGE_LOW_DETAIL_PLACEHOLDER }
+  return { detail }
 }
 
 const RESULT_DELIVERY_GUIDANCE =
@@ -2049,18 +2256,80 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const text = truncateHistoryOutput(normalizedText)
       let output = text
       let mcpOutputHandled = false
-      if (!hasContentItems && name !== undefined && isMcpToolName(name)) {
+      const isMcpTool = name !== undefined && isMcpToolName(name)
+      if (!hasContentItems && isMcpTool) {
         const textBlocks = content.filter((block) => (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') && typeof block.text === 'string')
         const first = textBlocks[0]?.text
         if (textBlocks.length === 1 && typeof first === 'string' && /^Wall time: [0-9.]+ seconds\nOutput:\n/.test(first)) {
-          output = truncateHistoryOutput(first)
+          // Tool output serialization truncates Text bodies once, then history
+          // recording applies the same token budget a second time.
+          output = truncateHistoryOutput(truncateHistoryOutput(first))
           mcpOutputHandled = true
         } else if (textBlocks.length > 0 && typeof first === 'string' && /^Wall time: [0-9.]+ seconds\nOutput:/.test(first)) {
-          output = textBlocks.map((block) => ({ type: 'input_text', text: truncateHistoryOutput(block.text) }))
+          const rawItems = textBlocks.map((block) => ({ type: 'input_text', text: block.text }))
+          output = truncateMcpContentItems(rawItems)
           mcpOutputHandled = true
         }
       }
-      if (hasContentItems) {
+      if (hasContentItems && isMcpTool) {
+        const rawItems = []
+        for (const block of content) {
+          if (block?.type === 'image') {
+            if (block.offloaded === true) {
+              rawItems.push({ type: 'input_text', text: offloadedImagePlaceholder(block.attachment) })
+              continue
+            }
+            const dataUrl = typeof block.dataUrl === 'string' && block.dataUrl.length > 0 ? block.dataUrl : undefined
+            if (dataUrl !== undefined) {
+              rawItems.push({ type: 'input_image', rawImageUrl: dataUrl, rawImageBlock: block })
+              continue
+            }
+            const resolved = resolveImage?.(block.attachment)
+            if (resolved !== undefined) {
+              rawItems.push({ type: 'input_image', rawImageResolved: resolved, rawImageBlock: block })
+            }
+          } else if (block?.type === 'audio') {
+            const audioUrl = typeof block.audioUrl === 'string' && block.audioUrl.length > 0
+              ? block.audioUrl
+              : (typeof block.url === 'string' && block.url.length > 0 ? block.url : undefined)
+            if (audioUrl === undefined) continue
+            if (supportsAudio) rawItems.push({ type: 'input_audio', audio_url: audioUrl })
+            else rawItems.push({ type: 'input_text', text: '<audio content omitted because you do not support audio input>' })
+          } else if (block?.type === 'encrypted_content') {
+            if (typeof block.encrypted_content === 'string') {
+              rawItems.push({ type: 'encrypted_content', encrypted_content: block.encrypted_content })
+            }
+          } else if (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') {
+            rawItems.push({ type: 'input_text', text: block.text ?? '' })
+          }
+        }
+        const preparedItems = []
+        for (const item of truncateMcpContentItems(rawItems)) {
+          if (item.type === 'input_audio') {
+            const prepared = prepareToolAudioForHistory(item.audio_url)
+            if (prepared.type === 'audio') preparedItems.push({ type: 'input_audio', audio_url: prepared.audioUrl })
+            else preparedItems.push({ type: 'input_text', text: prepared.text })
+            continue
+          }
+          if (item.type === 'input_image') {
+            const detailResult = resolveToolImageDetailForHistory(item.rawImageBlock, rlite, modelProfile)
+            if (detailResult.placeholder !== undefined) {
+              preparedItems.push({ type: 'input_text', text: detailResult.placeholder })
+              continue
+            }
+            if (item.rawImageUrl !== undefined) {
+              const prepared = prepareToolImageForHistory(item.rawImageUrl)
+              if (prepared.type === 'image') preparedItems.push(inputImageItem(prepared.imageUrl, detailResult.detail))
+              else preparedItems.push({ type: 'input_text', text: prepared.text })
+            } else if (item.rawImageResolved !== undefined) {
+              preparedItems.push(inputImageItem(item.rawImageResolved, detailResult.detail))
+            }
+            continue
+          }
+          preparedItems.push(item)
+        }
+        if (preparedItems.length > 0) output = preparedItems
+      } else if (hasContentItems) {
         const items = []
         for (const block of content) {
           if (block?.type === 'image') {

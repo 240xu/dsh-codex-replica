@@ -70,8 +70,20 @@ function normalizeMcpIcon(value) {
     out.sizes = [...value.sizes]
   }
   if (value.theme !== undefined && value.theme !== null) {
-    if (typeof value.theme !== 'string') return INVALID_MCP_CONTENT
+    if (value.theme !== 'light' && value.theme !== 'dark') return INVALID_MCP_CONTENT
     out.theme = value.theme
+  }
+  return out
+}
+
+function normalizeMcpIcons(value) {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value)) return INVALID_MCP_CONTENT
+  const out = []
+  for (const icon of value) {
+    const normalized = normalizeMcpIcon(icon)
+    if (normalized === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    out.push(normalized)
   }
   return out
 }
@@ -127,16 +139,8 @@ function normalizeTypedMcpBlock(block) {
       }
       size = block.size
     }
-    let icons
-    if (block.icons !== undefined && block.icons !== null) {
-      if (!Array.isArray(block.icons)) return INVALID_MCP_CONTENT
-      icons = []
-      for (const icon of block.icons) {
-        const normalized = normalizeMcpIcon(icon)
-        if (normalized === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
-        icons.push(normalized)
-      }
-    }
+    const icons = normalizeMcpIcons(block.icons)
+    if (icons === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
     const meta = normalizeMcpMeta(block._meta)
     if (meta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
     const annotations = normalizeMcpAnnotations(block.annotations)
@@ -231,9 +235,13 @@ function mcpContentItemForRender(block) {
       return { type: 'text', text: JSON.stringify(block) }
     }
     const url = mcpMediaDataUrl(block)
-    return block.type === 'image'
-      ? { type: 'image', dataUrl: url }
-      : { type: 'audio', audioUrl: url }
+    if (block.type === 'image') {
+      const detail = isPlainObject(block._meta) ? block._meta['codex/imageDetail'] : undefined
+      const out = { type: 'image', dataUrl: url }
+      if (detail === 'auto' || detail === 'low' || detail === 'high' || detail === 'original') out.detail = detail
+      return out
+    }
+    return { type: 'audio', audioUrl: url }
   }
   if (block.type === 'resource_link' || block.type === 'resource') {
     try {
@@ -359,7 +367,25 @@ function canonicalMcpResultValue(rawResult, content) {
   if (rawResult !== null && typeof rawResult === 'object' && rawResult.structuredContent !== undefined) {
     out.structuredContent = rawResult.structuredContent
   }
-  out.isError = rawResult?.isError === true
+  if (typeof rawResult?.isError === 'boolean') out.isError = rawResult.isError
+  return out
+}
+
+function normalizeTopLevelMcpResult(rawResult) {
+  if (!isPlainObject(rawResult)) return INVALID_MCP_CONTENT
+  const content = normalizeMcpContentBlocks(rawResult.content)
+  if (content === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+  let isError
+  if (rawResult.isError !== undefined && rawResult.isError !== null) {
+    if (typeof rawResult.isError !== 'boolean') return INVALID_MCP_CONTENT
+    isError = rawResult.isError
+  }
+  const meta = normalizeMcpMeta(rawResult._meta)
+  if (meta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+  const out = { content }
+  if (rawResult.structuredContent !== undefined) out.structuredContent = rawResult.structuredContent
+  if (isError !== undefined) out.isError = isError
+  if (meta !== undefined) out._meta = meta
   return out
 }
 
@@ -420,10 +446,9 @@ export function wrapMcpToolDefinition(definition, knownServers = [], hostContext
     const modelProfile = modelProfileForExecution(exec)
     let rawResult = store?.rawResult
     const thrownText = thrown === undefined ? undefined : String(thrown?.message ?? thrown)
-    if (rawResult !== null && typeof rawResult === 'object' && !Array.isArray(rawResult)) {
-      const normalizedContent = normalizeMcpContentBlocks(rawResult.content)
-      if (normalizedContent === INVALID_MCP_CONTENT) return invalidMcpContentResult(parsed, started)
-      rawResult = { ...rawResult, content: normalizedContent }
+    if (rawResult !== undefined) {
+      rawResult = normalizeTopLevelMcpResult(rawResult)
+      if (rawResult === INVALID_MCP_CONTENT) return invalidMcpContentResult(parsed, started)
       if (rawResult.isError === true) {
         const redaction = await redactHostMcpResult(rawResult, parsed.server, hostContext)
         if (redaction.active) {
@@ -453,11 +478,13 @@ export function wrapMcpToolDefinition(definition, knownServers = [], hostContext
       }
     }
     if (thrown !== undefined) return mcpErrorResult(thrown, parsed, started)
-    const normalizedContent = normalizeMcpContentBlocks(value?.content)
-    if (normalizedContent === INVALID_MCP_CONTENT) return invalidMcpContentResult(parsed, started)
+    const normalizedValue = value === null || typeof value !== 'object' || Array.isArray(value)
+      ? { content: [] }
+      : normalizeTopLevelMcpResult(value)
+    if (normalizedValue === INVALID_MCP_CONTENT) return invalidMcpContentResult(parsed, started)
     const out = canonicalMcpResultValue(
-      value !== null && typeof value === 'object' ? { ...value, isError: false } : { content: [], isError: false },
-      sanitizeMcpContentForModel(normalizedContent, modelProfile),
+      normalizedValue,
+      sanitizeMcpContentForModel(normalizedValue.content, modelProfile),
     )
     wallTimes.set(out, (Date.now() - started) / 1000)
     return out
@@ -523,30 +550,109 @@ function normalizeOptionalString(value) {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
-function translateResourceError(error, method, server) {
+function normalizeResourceListItem(template, server, item) {
+  if (!isPlainObject(item)) return INVALID_MCP_CONTENT
+  const uriKey = template ? 'uriTemplate' : 'uri'
+  if (typeof item[uriKey] !== 'string' || typeof item.name !== 'string') return INVALID_MCP_CONTENT
+  const title = optionalMcpString(item, 'title')
+  const description = optionalMcpString(item, 'description')
+  const mimeType = optionalMcpString(item, 'mimeType')
+  if (title === INVALID_MCP_CONTENT || description === INVALID_MCP_CONTENT || mimeType === INVALID_MCP_CONTENT) {
+    return INVALID_MCP_CONTENT
+  }
+  let size
+  if (!template && item.size !== undefined && item.size !== null) {
+    if (typeof item.size !== 'number' || !Number.isInteger(item.size) || item.size < 0) {
+      return INVALID_MCP_CONTENT
+    }
+    size = item.size
+  }
+  const icons = normalizeMcpIcons(item.icons)
+  if (icons === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+  const meta = normalizeMcpMeta(item._meta)
+  if (meta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+  const annotations = normalizeMcpAnnotations(item.annotations)
+  if (annotations === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+  const out = { server, [uriKey]: item[uriKey], name: item.name }
+  if (title !== undefined) out.title = title
+  if (description !== undefined) out.description = description
+  if (mimeType !== undefined) out.mimeType = mimeType
+  if (size !== undefined) out.size = size
+  if (icons !== undefined) out.icons = icons
+  if (meta !== undefined) out._meta = meta
+  if (annotations !== undefined) out.annotations = annotations
+  return out
+}
+
+function normalizeReadResourceContents(item) {
+  if (!isPlainObject(item) || typeof item.uri !== 'string') return INVALID_MCP_CONTENT
+  const mimeType = optionalMcpString(item, 'mimeType')
+  if (mimeType === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+  let contentField
+  let contentValue
+  if (typeof item.text === 'string') {
+    contentField = 'text'
+    contentValue = item.text
+  } else if (typeof item.blob === 'string') {
+    contentField = 'blob'
+    contentValue = item.blob
+  } else {
+    return INVALID_MCP_CONTENT
+  }
+  const meta = normalizeMcpMeta(item._meta)
+  if (meta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+  const out = { uri: item.uri }
+  if (mimeType !== undefined) out.mimeType = mimeType
+  out[contentField] = contentValue
+  if (meta !== undefined) out._meta = meta
+  return out
+}
+
+function normalizeReadResourceResult(result) {
+  if (!isPlainObject(result) || !Array.isArray(result.contents)) return INVALID_MCP_CONTENT
+  const contents = []
+  for (const item of result.contents) {
+    const normalized = normalizeReadResourceContents(item)
+    if (normalized === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+    contents.push(normalized)
+  }
+  const meta = normalizeMcpMeta(result._meta)
+  if (meta === INVALID_MCP_CONTENT) return INVALID_MCP_CONTENT
+  const out = { contents }
+  if (meta !== undefined) out._meta = meta
+  return out
+}
+
+function translateResourceError(error, method, server, uri) {
   const message = String(error?.message ?? error)
   const match = /^MCP (resources\/list|resources\/templates\/list|resources\/read) failed: JSON-RPC error (-?\d+): ([\s\S]*)$/.exec(message)
   if (match === null) return error
   const operation = match[1]
   if (method !== undefined && operation !== method) return error
-  return new Error(`${operation} failed: ${operation} failed for \`${server}\`: Mcp error: ${match[2]}: ${match[3]}`)
+  const target = uri === undefined ? `\`${server}\`` : `\`${server}\` (${uri})`
+  return new Error(`${operation} failed: ${operation} failed for ${target}: Mcp error: ${match[2]}: ${match[3]}`)
 }
 
 async function executeResourceTool(name, args, exec, service) {
   const servers = resourceServers(service, exec)
   const requestedServer = normalizeOptionalString(args?.server)
   if (name === 'read_mcp_resource') {
-    if (requestedServer === undefined) throw new Error('invalid arguments: server is required')
+    if (requestedServer === undefined) throw new Error('server must be provided')
+    const uri = normalizeOptionalString(args?.uri)
+    if (uri === undefined) throw new Error('uri must be provided')
     const provider = servers.get(requestedServer)
     if (provider === undefined) throw new Error(`unknown MCP server '${requestedServer}' for the selected environment`)
-    const uri = normalizeOptionalString(args?.uri) ?? ''
     let result
     try {
       result = await provider.request({ method: 'resources/read', uri }, exec)
     } catch (error) {
-      throw translateResourceError(error, 'resources/read', requestedServer)
+      throw translateResourceError(error, 'resources/read', requestedServer, uri)
     }
-    return JSON.stringify({ server: requestedServer, uri, ...result })
+    const normalized = normalizeReadResourceResult(result)
+    if (normalized === INVALID_MCP_CONTENT) {
+      throw new Error(`resources/read failed: resources/read failed for \`${requestedServer}\` (${uri}): Unexpected response type`)
+    }
+    return JSON.stringify({ server: requestedServer, uri, ...normalized })
   }
   const key = resourceListKey(name)
   const method = resourceListMethod(name)
@@ -554,21 +660,7 @@ async function executeResourceTool(name, args, exec, service) {
   if (requestedServer === undefined && cursor !== undefined) {
     throw new Error('cursor can only be used when a server is specified')
   }
-  const itemOrder = name === 'list_mcp_resource_templates'
-    ? ['uriTemplate', 'name', 'title', 'description', 'mimeType', 'annotations', '_meta']
-    : ['uri', 'name', 'title', 'description', 'mimeType', 'size', 'annotations', '_meta']
-  const orderItem = (server, item) => {
-    const ordered = { server }
-    if (item !== null && typeof item === 'object') {
-      for (const field of itemOrder) {
-        if (Object.hasOwn(item, field)) ordered[field] = item[field]
-      }
-      for (const field of Object.keys(item)) {
-        if (!Object.hasOwn(ordered, field)) ordered[field] = item[field]
-      }
-    }
-    return ordered
-  }
+  const template = name === 'list_mcp_resource_templates'
   const fetchServerPage = async (server, provider, pageCursor) => {
     const request = { method, ...(pageCursor === undefined ? {} : { cursor: pageCursor }) }
     let result
@@ -580,7 +672,18 @@ async function executeResourceTool(name, args, exec, service) {
     } catch (error) {
       throw translateResourceError(error, method, server)
     }
-    const list = Array.isArray(result?.[key]) ? result[key].map((item) => orderItem(server, item)) : []
+    if (result?.nextCursor !== undefined && result?.nextCursor !== null && typeof result.nextCursor !== 'string') {
+      throw new Error(`${method} failed: ${method} failed for \`${server}\`: Unexpected response type`)
+    }
+    const rawList = Array.isArray(result?.[key]) ? result[key] : []
+    const list = []
+    for (const item of rawList) {
+      const normalized = normalizeResourceListItem(template, server, item)
+      if (normalized === INVALID_MCP_CONTENT) {
+        throw new Error(`${method} failed: ${method} failed for \`${server}\`: Unexpected response type`)
+      }
+      list.push(normalized)
+    }
     return { list, nextCursor: result?.nextCursor }
   }
   if (requestedServer !== undefined) {

@@ -451,3 +451,190 @@ test('single-server resource listing forwards cursor and translates JSON-RPC err
     { method: 'resources/list', cursor: 'bad' },
   ])
 })
+
+test('rmcp typed validation restricts icon themes, top-level metadata, and isError shapes', async () => {
+  const invalidResult = {
+    content: [{
+      type: 'text',
+      text: 'tool call error: tool call failed for `mock/content_blocks`\n\nCaused by:\n    Unexpected response type',
+    }],
+    isError: true,
+  }
+  const invalidResults = [
+    { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://i', theme: 'sepia' }] }], isError: false },
+    { content: [{ type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://i', sizes: [48] }] }], isError: false },
+    { content: [{ type: 'text', text: 'A' }], isError: 'true' },
+    { content: [{ type: 'text', text: 'A' }], _meta: 'bad', isError: false },
+    { content: 'bad', isError: false },
+  ]
+  for (const result of invalidResults) {
+    const wrapped = wrapMcpToolDefinition(deferredTool(async () => result))
+    assert.deepEqual(await wrapped.execute({}, {}), invalidResult)
+  }
+
+  const valid = await wrapMcpToolDefinition(deferredTool(async () => ({
+    content: [
+      { type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', mimeType: 'image/png', sizes: [], theme: 'light' }] },
+      { type: 'resource_link', uri: 'mock://j', name: 'j', icons: [{ src: 'mock://icon', theme: 'dark' }] },
+    ],
+    _meta: { dropped: true },
+    extra: 'DROP',
+    isError: false,
+  }))).execute({}, {})
+  assert.equal(JSON.stringify(valid), JSON.stringify({
+    content: [
+      { type: 'resource_link', uri: 'mock://i', name: 'i', icons: [{ src: 'mock://icon', mimeType: 'image/png', sizes: [], theme: 'light' }] },
+      { type: 'resource_link', uri: 'mock://j', name: 'j', icons: [{ src: 'mock://icon', theme: 'dark' }] },
+    ],
+    isError: false,
+  }))
+
+  const missingIsError = await wrapMcpToolDefinition(deferredTool(async () => ({
+    content: [{ type: 'text', text: 'A' }],
+    isError: null,
+    _meta: { dropped: true },
+  }))).execute({}, {})
+  assert.equal(JSON.stringify(missingIsError), JSON.stringify({ content: [{ type: 'text', text: 'A' }] }))
+
+  const structuredNull = await wrapMcpToolDefinition(deferredTool(async () => ({
+    content: [{ type: 'text', text: 'A' }],
+    structuredContent: null,
+    isError: false,
+  }))).execute({}, {})
+  assert.equal(JSON.stringify(structuredNull), JSON.stringify({
+    content: [{ type: 'text', text: 'A' }],
+    structuredContent: null,
+    isError: false,
+  }))
+})
+
+test('wrapped MCP render carries valid codex/imageDetail metadata for per-model resolution', async () => {
+  const wrapped = wrapMcpToolDefinition(deferredTool(async () => ({
+    content: [
+      { type: 'image', data: TINY_PNG, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'low' } },
+      { type: 'image', data: TINY_PNG, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'auto' } },
+      { type: 'image', data: TINY_PNG, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'original' } },
+      { type: 'image', data: TINY_PNG, mimeType: 'image/png', _meta: { 'codex/imageDetail': 'bogus' } },
+      { type: 'image', data: TINY_PNG, mimeType: 'image/png' },
+    ],
+    isError: false,
+  })))
+  const value = await wrapped.execute({}, {})
+  const blocks = wrapped.output.render({}, value)
+  const url = `data:image/png;base64,${TINY_PNG}`
+  assert.deepEqual(blocks.slice(1), [
+    { type: 'image', dataUrl: url, detail: 'low' },
+    { type: 'image', dataUrl: url, detail: 'auto' },
+    { type: 'image', dataUrl: url, detail: 'original' },
+    { type: 'image', dataUrl: url },
+    { type: 'image', dataUrl: url },
+  ])
+})
+
+test('resource tools normalize rmcp item order, drop unknown fields, and validate read arguments', async () => {
+  const provider = {
+    async request(request) {
+      if (request.method === 'resources/list') {
+        return {
+          resources: [{
+            annotations: { extra: 'DROP', lastModified: 'x', priority: 0.5, audience: ['user'] },
+            extra: 'DROP',
+            _meta: { keep: 1 },
+            size: 123,
+            mimeType: 'text/plain',
+            description: 'desc',
+            title: 'Title',
+            name: 'r',
+            uri: 'mock://r',
+            icons: [{ theme: 'light', sizes: ['48x48'], mimeType: 'image/png', src: 'mock://i', extra: 'DROP' }],
+          }],
+        }
+      }
+      if (request.method === 'resources/templates/list') {
+        return {
+          resourceTemplates: [{
+            extra: 'DROP',
+            annotations: { extra: 'DROP', priority: 0.25, audience: ['assistant'] },
+            _meta: { keep: 2 },
+            mimeType: 'text/plain',
+            description: 'tdesc',
+            title: 'TT',
+            name: 't',
+            uriTemplate: 'mock://t/{id}',
+            icons: [{ theme: 'dark', src: 'mock://ti', extra: 'DROP' }],
+          }],
+        }
+      }
+      if (request.method === 'resources/read') {
+        if (request.uri === 'mock://missing') {
+          throw new Error('MCP resources/read failed: JSON-RPC error -32002: resource not found: mock://missing')
+        }
+        return {
+          extra: 'DROP',
+          _meta: { keepTop: 1 },
+          contents: [
+            { extra: 'DROP', _meta: { keep: 1 }, text: 'TXT', mimeType: 'text/plain', uri: 'mock://r' },
+            { uri: 'mock://b', blob: 'WA==' },
+          ],
+        }
+      }
+      throw new Error('unexpected request')
+    },
+  }
+  const service = resourceService(new Map([['mock', provider]]))
+  const overrides = createMcpResourceToolOverrides(service)
+  assert.equal(
+    await overrides.get('list_mcp_resources').execute({ server: 'mock' }, {}),
+    JSON.stringify({
+      server: 'mock',
+      resources: [{
+        server: 'mock',
+        uri: 'mock://r',
+        name: 'r',
+        title: 'Title',
+        description: 'desc',
+        mimeType: 'text/plain',
+        size: 123,
+        icons: [{ src: 'mock://i', mimeType: 'image/png', sizes: ['48x48'], theme: 'light' }],
+        _meta: { keep: 1 },
+        annotations: { audience: ['user'], priority: 0.5, lastModified: 'x' },
+      }],
+    }),
+  )
+  assert.equal(
+    await overrides.get('list_mcp_resource_templates').execute({ server: 'mock' }, {}),
+    JSON.stringify({
+      server: 'mock',
+      resourceTemplates: [{
+        server: 'mock',
+        uriTemplate: 'mock://t/{id}',
+        name: 't',
+        title: 'TT',
+        description: 'tdesc',
+        mimeType: 'text/plain',
+        icons: [{ src: 'mock://ti', theme: 'dark' }],
+        _meta: { keep: 2 },
+        annotations: { audience: ['assistant'], priority: 0.25 },
+      }],
+    }),
+  )
+  const read = overrides.get('read_mcp_resource')
+  assert.equal(
+    await read.execute({ server: 'mock', uri: '  mock://r  ' }, {}),
+    JSON.stringify({
+      server: 'mock',
+      uri: 'mock://r',
+      contents: [
+        { uri: 'mock://r', mimeType: 'text/plain', text: 'TXT', _meta: { keep: 1 } },
+        { uri: 'mock://b', blob: 'WA==' },
+      ],
+      _meta: { keepTop: 1 },
+    }),
+  )
+  await assert.rejects(
+    () => read.execute({ server: 'mock', uri: 'mock://missing' }, {}),
+    /^Error: resources\/read failed: resources\/read failed for `mock` \(mock:\/\/missing\): Mcp error: -32002: resource not found: mock:\/\/missing$/,
+  )
+  await assert.rejects(() => read.execute({ server: 'mock', uri: '   ' }, {}), /^Error: uri must be provided$/)
+  await assert.rejects(() => read.execute({ server: '   ', uri: 'mock://r' }, {}), /^Error: server must be provided$/)
+})
