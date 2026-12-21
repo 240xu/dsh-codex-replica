@@ -800,6 +800,21 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     V1 wait timeout schema keeps its fixed defaults even when V2 wait timeout
     config is present. Added unit tests for role feature propagation and
     Code Mode section stripping (unit suite 693 tests).
+27. [x] **Round 13 role skills instructions, direct-message hiding, and tool
+    namespace** — Role config `skills.include_instructions = false` now
+    suppresses the child `<skills_instructions>` block while keeping role
+    developer instructions and permissions; role skill config entries and
+    bundled flags are parsed into spawned child settings. Multi-agent V2
+    `disable_direct_message = true` removes `send_message`/`followup_task`
+    from the RLite collaboration tool list. `tool_namespace` renames the RLite
+    collaboration namespace in `additional_tools` (role text matches official
+    under the custom namespace in the new parity scenario). Extended
+    `rlite-multiagent-config-role` with skills.include_instructions and
+    `rlite-multiagent-config-wait-disabled` with disable_direct_message; added
+    `rlite-multiagent-config-namespace` parity scenario and unit tests (suite
+    694 tests). Remaining: role skill enable-list filtering in DSH catalogs,
+    custom namespace tool-call history replay, and execution-environment
+    filtering when environment_ids is enabled.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

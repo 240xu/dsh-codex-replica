@@ -318,6 +318,22 @@ function parseRoleConfigFile(path) {
       }
       if (Object.keys(flags).length > 0) config.features = flags
     }
+    if (key === 'skills' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      const skills = {}
+      if (typeof value.include_instructions === 'boolean') skills.includeInstructions = value.include_instructions
+      if (value.bundled !== null && typeof value.bundled === 'object' && typeof value.bundled.enabled === 'boolean') {
+        skills.bundledEnabled = value.bundled.enabled
+      }
+      const disabledNames = []
+      if (Array.isArray(value.config)) {
+        for (const entry of value.config) {
+          if (entry === null || typeof entry !== 'object' || entry.enabled !== false) continue
+          if (typeof entry.name === 'string' && entry.name.length > 0) disabledNames.push(entry.name)
+        }
+      }
+      if (disabledNames.length > 0) skills.disabledNames = [...new Set(disabledNames)]
+      if (Object.keys(skills).length > 0) config.skills = skills
+    }
   }
   return { config, text }
 }
@@ -442,6 +458,10 @@ export function loadMultiAgentConfig(options = {}) {
       ? v2Table.subagent_developer_instructions.trim()
       : undefined,
     preserveForkPrefix: v2Table.preserve_fork_prefix !== false,
+    disableDirectMessage: v2Table.disable_direct_message === true,
+    toolNamespace: typeof v2Table.tool_namespace === 'string' && v2Table.tool_namespace.length > 0
+      ? v2Table.tool_namespace
+      : undefined,
     multiAgentModeHintText: typeof v2Table.multi_agent_mode_hint_text === 'string' ? v2Table.multi_agent_mode_hint_text : undefined,
     raw: v2Table,
   }

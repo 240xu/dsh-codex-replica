@@ -170,10 +170,16 @@ test('spawned agent runtime settings follow aliases and reset per test', () => {
     serviceTier: 'priority',
     roleName: 'researcher',
     features: { shell_tool: false, apps: true },
+    skills: { includeInstructions: false, disabledNames: ['demo'] },
   })
   assert.equal(serviceTierForSession('child-session'), 'priority')
   assert.equal(spawnedAgentSettings('reserved').roleName, 'researcher')
   assert.deepEqual(spawnedAgentSettings('reserved').features, { shell_tool: false, apps: true })
+  assert.deepEqual(spawnedAgentSettings('reserved').skills, {
+    includeInstructions: false,
+    bundledEnabled: undefined,
+    disabledNames: ['demo'],
+  })
   rememberSpawnedAgentSettings('child-session', {})
   assert.equal(serviceTierForSession('child-session'), undefined)
   assert.equal(serviceTierForSession('reserved'), 'priority')
@@ -236,6 +242,29 @@ expose_spawn_agent_model_overrides = false
   assert.equal(updated.description.startsWith('\n        \n        Spawns an agent'), true)
   assert.equal(updated.description.endsWith('\nCUSTOM-USAGE-HINT'), true)
   assert.equal(updated.description.includes('inherit your current model'), false)
+})
+
+test('role config parses skills and multi_agent_v2 namespace/direct-message flags', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'multi-agent-r13-'))
+  await writeFile(join(home, 'config.toml'), `[features.multi_agent_v2]
+tool_namespace = "agents"
+disable_direct_message = true
+
+[agents.researcher]
+description = "Research role."
+config_file = "./researcher.toml"
+`)
+  await writeFile(join(home, 'researcher.toml'), `skills = { include_instructions = false, bundled = { enabled = false }, config = [{ name = "demo", enabled = false }, { name = "keep", enabled = true }] }
+`)
+  const loaded = loadMultiAgentConfig({ codexHome: home, env: {} })
+  assert.equal(loaded.v2.toolNamespace, 'agents')
+  assert.equal(loaded.v2.disableDirectMessage, true)
+  const role = resolveAgentRole(loaded, 'researcher')
+  assert.deepEqual(role.config.skills, {
+    includeInstructions: false,
+    bundledEnabled: false,
+    disabledNames: ['demo'],
+  })
 })
 
 test('role instructions apply wait, concurrency, and model-override flags', async () => {

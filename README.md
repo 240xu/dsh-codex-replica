@@ -154,9 +154,10 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   instructions and host prompt sections are suppressed by the complete Codex
   persona, Codex multi-agent `agent_type` roles/service tiers/environment ids
   are implemented for config-driven schema/validation, role model/effort/
-  service-tier/developer-instruction/`features.shell_tool` overrides, custom
-  usage/mode hints, wait timeouts, and wait-tool/override exposure (role
-  skills restrictions and execution-environment filtering remain partial), the full asynchronous
+  service-tier/developer-instruction/`features.shell_tool`/`skills.include_instructions`
+  overrides, custom usage/mode hints, wait timeouts, wait-tool/override exposure,
+  `disable_direct_message`, and `tool_namespace` (role skill enable lists and
+  execution-environment filtering remain partial), the full asynchronous
   user-question/message UI flow remains partial, and a hostile-code V8 isolate (the Code Mode runtime is
   isolated from host objects/cancelable but not a separate OS sandbox) remains
   a limitation. Hook-bridge host-only residuals (DSH transcript paths and

@@ -1275,7 +1275,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       if (typeof roleDeveloperInstructions === 'string' && roleDeveloperInstructions.length > 0) {
         content.push({ type: 'input_text', text: roleDeveloperInstructions })
       }
-      const skills = typeof config.skillsInstructions === 'string'
+      const skillsSuppressed = isSubagent && spawnedSettings?.skills?.includeInstructions === false
+      const skills = skillsSuppressed ? '' : typeof config.skillsInstructions === 'string'
         ? config.skillsInstructions
         : config.skillsInstructions === true
           ? buildSkillsInstructions(

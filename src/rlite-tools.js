@@ -253,6 +253,9 @@ export function buildRliteAdditionalTools({
     sessionFlagsToml: config.sessionFlagsToml,
   })
   if (v2Surface) {
+    const multiAgentNamespace = typeof multiAgentConfig.v2.toolNamespace === 'string' && multiAgentConfig.v2.toolNamespace.length > 0
+      ? multiAgentConfig.v2.toolNamespace
+      : 'collaboration'
     additionalTools = additionalTools
       .map((namespace) => {
         if (namespace.name === 'functions' && multiAgentConfig.v2.exposeSpawnAgentModelOverrides === false) {
@@ -266,8 +269,11 @@ export function buildRliteAdditionalTools({
       ? namespace
       : {
         ...namespace,
+        name: multiAgentNamespace,
         tools: (namespace.tools ?? [])
           .filter((tool) => !(multiAgentConfig.v2.waitAgentEnabled === false && tool?.name === 'wait_agent'))
+          .filter((tool) => !(multiAgentConfig.v2.disableDirectMessage === true
+            && (tool?.name === 'send_message' || tool?.name === 'followup_task')))
           .map((tool) => applyV2WaitToolSpec(applyV2SpawnToolSpec(tool, multiAgentConfig), multiAgentConfig)),
       })
     if (multiAgentConfig.v2.waitAgentEnabled === false) {

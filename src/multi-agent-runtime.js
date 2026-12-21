@@ -15,15 +15,29 @@ export function rememberSpawnedAgentSettings(ids, settings) {
     features: settings?.features !== null && typeof settings?.features === 'object' && !Array.isArray(settings.features)
       ? Object.fromEntries(Object.entries(settings.features).filter((entry) => typeof entry[1] === 'boolean'))
       : undefined,
+    skills: settings?.skills !== null && typeof settings?.skills === 'object' && !Array.isArray(settings.skills)
+      ? {
+        includeInstructions: typeof settings.skills.includeInstructions === 'boolean' ? settings.skills.includeInstructions : undefined,
+        bundledEnabled: typeof settings.skills.bundledEnabled === 'boolean' ? settings.skills.bundledEnabled : undefined,
+        disabledNames: Array.isArray(settings.skills.disabledNames)
+          ? settings.skills.disabledNames.filter((name) => typeof name === 'string' && name.length > 0)
+          : undefined,
+      }
+      : undefined,
   }
   if (normalized.features !== undefined && Object.keys(normalized.features).length === 0) normalized.features = undefined
+  if (normalized.skills !== undefined
+    && normalized.skills.includeInstructions === undefined
+    && normalized.skills.bundledEnabled === undefined
+    && normalized.skills.disabledNames === undefined) normalized.skills = undefined
   for (const id of Array.isArray(ids) ? ids : [ids]) {
     if (id === undefined || id === null) continue
     const key = String(id)
     if (normalized.serviceTier === undefined
       && normalized.roleName === undefined
       && normalized.developerInstructions === undefined
-      && normalized.features === undefined) {
+      && normalized.features === undefined
+      && normalized.skills === undefined) {
       sessions.delete(key)
     } else {
       sessions.set(key, normalized)

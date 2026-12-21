@@ -4183,7 +4183,7 @@ expose_spawn_agent_model_overrides = true
 description = "Research-focused role."
 config_file = "./researcher.toml"
 `,
-      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\nfeatures = { shell_tool = false }\n',
+      'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\nfeatures = { shell_tool = false }\nskills = { include_instructions = false }\n',
     },
     fixture: {
       maxRequests: 20,
@@ -4371,11 +4371,29 @@ function rliteMultiAgentConfigWaitDisabledScenario() {
 wait_agent_enabled = false
 max_concurrent_threads_per_session = 5
 expose_spawn_agent_model_overrides = false
+disable_direct_message = true
 `,
     },
     fixture: {
       maxRequests: 2,
       responses: [{ output: okResponse('WAIT-DISABLED-OK').output }],
+    },
+  }
+}
+
+function rliteMultiAgentConfigNamespaceScenario() {
+  return {
+    model: 'gpt-6.3-astra',
+    effort: 'low',
+    prompt: 'Reply with exactly NAMESPACE-OK.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+tool_namespace = "agents"
+`,
+    },
+    fixture: {
+      maxRequests: 2,
+      responses: [{ output: okResponse('NAMESPACE-OK').output }],
     },
   }
 }
@@ -9739,6 +9757,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMultiAgentConfigWaitTimeoutScenario()]
   : args.scenario === 'rlite-multiagent-config-wait-disabled'
     ? [rliteMultiAgentConfigWaitDisabledScenario()]
+  : args.scenario === 'rlite-multiagent-config-namespace'
+    ? [rliteMultiAgentConfigNamespaceScenario()]
   : args.scenario === 'multiagent'
     ? [
       classicMultiAgentScenario(),
@@ -9760,6 +9780,7 @@ const scenarios = args.scenario === 'tools'
       rliteMultiAgentConfigHintsScenario(),
       rliteMultiAgentConfigWaitTimeoutScenario(),
       rliteMultiAgentConfigWaitDisabledScenario(),
+      rliteMultiAgentConfigNamespaceScenario(),
     ]
   : args.scenario === 'tty'
     ? [ttyScenario()]
