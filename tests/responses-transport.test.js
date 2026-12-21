@@ -1542,6 +1542,63 @@ test('tool_search history maps to tool_search_call/tool_search_output with names
   assert.equal(multi.tools[0].name, 'spawn_agent')
 })
 
+test('tool_search error output does not expose tool_search itself', () => {
+  const toolSearch = {
+    name: 'tool_search',
+    description: 'search',
+    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+  }
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'search empty' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', id: 'call_ts', name: 'tool_search', arguments: '{"query":""}' }] },
+      { role: 'tool', source: { kind: 'tool', callId: 'call_ts' }, toolCallId: 'call_ts', content: [{ type: 'text', text: 'Error: tool_search requires a non-empty query' }] },
+    ],
+    tools: [toolSearch],
+  }, { toolSearchOutput: true, deferTools: true })
+  const output = body.input.find((item) => item.type === 'tool_search_output')
+  assert.equal(output.call_id, 'call_ts')
+  assert.equal(output.execution, 'client')
+  assert.deepEqual(output.tools, [])
+})
+
+test('web_search_call and image_generation_call replay as native response items', () => {
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'search and draw' }] },
+      {
+        role: 'assistant',
+        source: {
+          kind: 'model',
+          replayState: {
+            response: {
+              webSearchItems: [{ id: 'ws_1', text: 'Web search: codex parity', item: { id: 'ws_1', type: 'web_search_call', status: 'completed', action: { type: 'search', query: 'codex parity' } } }],
+              imageGenerationItems: [{ id: 'ig_1', type: 'image_generation_call', status: 'completed', revised_prompt: 'a tiny dot', result: 'AAAA' }],
+              messageItems: [{ id: 'msg_1', text: 'DONE' }],
+            },
+          },
+        },
+        content: [
+          { type: 'text', text: 'Web search: codex parity' },
+          { type: 'text', text: 'DONE' },
+        ],
+      },
+    ],
+  }, {})
+  const web = body.input.find((item) => item.type === 'web_search_call')
+  assert.deepEqual(Object.keys(web), ['type', 'id', 'status', 'action'])
+  assert.equal(web.id, 'ws_1')
+  assert.deepEqual(web.action, { type: 'search', query: 'codex parity' })
+  assert.equal(body.input.some((item) => item.type === 'message' && item.content?.[0]?.text === 'Web search: codex parity'), false)
+  const image = body.input.find((item) => item.type === 'image_generation_call')
+  assert.deepEqual(Object.keys(image), ['type', 'id', 'status', 'revised_prompt', 'result'])
+  assert.equal(image.result, 'AAAA')
+  const message = body.input.find((item) => item.type === 'message' && item.role === 'assistant')
+  assert.equal(message.content[0].text, 'DONE')
+})
+
 test('subagent sessions carry Codex collab_spawn metadata, child tool set and V1 notification', () => {
   const parentId = 'parent-1'
   const state = {
@@ -2412,6 +2469,9 @@ test('response.completed with only response.output synthesizes blocks, usage and
         { id: 'fc_out', call_id: 'call_f1', type: 'function_call', name: 'exec_command' },
         { id: 'ctc_out', call_id: 'call_f2', type: 'custom_tool_call', name: 'apply_patch' },
         { id: 'tsc_out', call_id: 'call_f3', type: 'tool_search_call', name: 'tool_search' },
+      ],
+      webSearchItems: [
+        { id: 'ws_out', text: 'Web search: codex', item: { id: 'ws_out', type: 'web_search_call', status: 'completed', action: { type: 'search', query: 'codex' } } },
       ],
     } })
     assert.equal(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'error'), false)

@@ -1932,12 +1932,28 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           }
         }
       }
+      const replayImageGenerationItems = Array.isArray(message.source?.replayState?.response?.imageGenerationItems)
+        ? message.source.replayState.response.imageGenerationItems.filter((item) => item !== null && typeof item === 'object' && item.type === 'image_generation_call')
+        : []
+      for (const item of replayImageGenerationItems) {
+        input.push(canonicalImageGenerationCallItem(item))
+      }
+      const replayWebSearchItems = Array.isArray(message.source?.replayState?.response?.webSearchItems)
+        ? message.source.replayState.response.webSearchItems.filter((entry) => entry !== null && typeof entry === 'object' && entry.item?.type === 'web_search_call')
+        : []
+      const usedWebSearchItems = new Set()
       const replayMessageItems = Array.isArray(message.source?.replayState?.response?.messageItems)
         ? message.source.replayState.response.messageItems.filter((item) => item !== null && typeof item === 'object' && typeof item.id === 'string' && item.id.length > 0)
         : []
       const usedMessageItems = new Set()
       for (const block of message.content ?? []) {
         if (block.type === 'text' && typeof block.text === 'string') {
+          const webSearchIndex = replayWebSearchItems.findIndex((entry, index) => !usedWebSearchItems.has(index) && entry.text === block.text)
+          if (webSearchIndex !== -1) {
+            usedWebSearchItems.add(webSearchIndex)
+            input.push(canonicalWebSearchCallItem(replayWebSearchItems[webSearchIndex].item))
+            continue
+          }
           const messageIndex = replayMessageItems.findIndex((item, index) => !usedMessageItems.has(index) && item.text === block.text)
           if (messageIndex !== -1) usedMessageItems.add(messageIndex)
           input.push({
@@ -2096,11 +2112,18 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         // tool_search_output with the matched tools payload. The compat tool
         // result text lists the matched names; expand them back to their
         // registered definitions.
-        const matched = String(text)
-          .replace(/^Available deferred tools:\s*/i, '')
-          .split(/[,\s]+/)
-          .map((value) => value.trim())
-          .filter((value) => value.length > 0 && value !== 'No')
+        const toolSearchText = String(text)
+        // Only a successful deferred-tool list may activate tools. Error text
+        // (for example "tool_search requires a non-empty query") can contain
+        // the word tool_search, which must not expose tool_search itself in
+        // tool_search_output.tools.
+        const matched = /^Available deferred tools:/i.test(toolSearchText.trimStart())
+          ? toolSearchText.trimStart()
+            .replace(/^Available deferred tools:\s*/i, '')
+            .split(/[,\s]+/)
+            .map((value) => value.trim())
+            .filter((value) => value.length > 0 && value !== 'No')
+          : []
         const toolDefs = buildAllowedToolDefs(options, isReview, isSubagent, config)
         const tools = toolSearchOutputPayload(matched, toolDefs, config)
         input.push({
@@ -3035,6 +3058,23 @@ function webSearchText(item) {
   return 'Web search'
 }
 
+function canonicalWebSearchCallItem(item) {
+  const out = { type: 'web_search_call' }
+  if (typeof item?.id === 'string' && item.id.length > 0) out.id = item.id
+  out.status = typeof item?.status === 'string' ? item.status : 'completed'
+  if (item?.action !== undefined) out.action = item.action
+  return out
+}
+
+function canonicalImageGenerationCallItem(item) {
+  const out = { type: 'image_generation_call' }
+  if (typeof item?.id === 'string' && item.id.length > 0) out.id = item.id
+  out.status = typeof item?.status === 'string' ? item.status : 'completed'
+  if (typeof item?.revised_prompt === 'string') out.revised_prompt = item.revised_prompt
+  if (typeof item?.result === 'string') out.result = item.result
+  return out
+}
+
 /**
  * Stream a Codex-shaped Responses request and translate SSE events into DSH
  * StreamChunks.
@@ -3477,6 +3517,25 @@ export async function* streamResponses(ctx, options, config = {}) {
   const toolItemsByCallId = new Map()
   const fullToolItemsByCallId = new Map()
   const messageItems = []
+  const webSearchItems = []
+  const imageGenerationItems = []
+  const rememberWebSearchItem = (item) => {
+    if (item === null || typeof item !== 'object' || item.type !== 'web_search_call') return
+    const id = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
+    const text = webSearchText(item)
+    const existing = id === undefined ? -1 : webSearchItems.findIndex((entry) => entry.id === id)
+    const entry = { id, text, item: JSON.parse(JSON.stringify(item)) }
+    if (existing === -1) webSearchItems.push(entry)
+    else webSearchItems[existing] = entry
+  }
+  const rememberImageGenerationItem = (item) => {
+    if (item === null || typeof item !== 'object' || item.type !== 'image_generation_call') return
+    const id = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
+    const existing = id === undefined ? -1 : imageGenerationItems.findIndex((entry) => entry.id === id)
+    const entry = { id, item: JSON.parse(JSON.stringify(item)) }
+    if (existing === -1) imageGenerationItems.push(entry)
+    else imageGenerationItems[existing] = entry
+  }
   const rememberMessageItem = (item) => {
     if (item === null || typeof item !== 'object' || item.type !== 'message') return
     if (typeof item.id !== 'string' || item.id.length === 0) return
@@ -3590,6 +3649,8 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (items.length > 0) response.reasoningItems = items
     if (messageItems.length > 0) response.messageItems = messageItems
     if (toolItemsByCallId.size > 0) response.toolItems = [...toolItemsByCallId.values()]
+    if (webSearchItems.length > 0) response.webSearchItems = webSearchItems.map((entry) => ({ ...entry, item: entry.item }))
+    if (imageGenerationItems.length > 0) response.imageGenerationItems = imageGenerationItems.map((entry) => entry.item)
     return Object.keys(response).length > 0 ? { response } : undefined
   }
   // Some compatible endpoints only return the final items in
@@ -3664,6 +3725,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           })
         }
       } else if (item.type === 'web_search_call') {
+        rememberWebSearchItem(item)
         const block = ensureBlock(outputIndex, 'text', item)
         block.webSearch = true
         push(yieldBlockStart(block))
@@ -3671,6 +3733,8 @@ export async function* streamResponses(ctx, options, config = {}) {
         block.text = full
         recordStreamEvent(config.captureFile, { item })
         push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
+      } else if (item.type === 'image_generation_call') {
+        rememberImageGenerationItem(item)
       }
     }
   }
@@ -3739,6 +3803,10 @@ export async function* streamResponses(ctx, options, config = {}) {
       const item = event.item
       if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
         rememberToolItem(item)
+      } else if (item?.type === 'web_search_call') {
+        rememberWebSearchItem(item)
+      } else if (item?.type === 'image_generation_call') {
+        rememberImageGenerationItem(item)
       }
       let block = blocks.get(event.output_index)
       if (block === undefined && (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call')) {
@@ -3814,6 +3882,8 @@ export async function* streamResponses(ctx, options, config = {}) {
           if (item?.type === 'reasoning') rememberReasoning(Number.isInteger(item.output_index) ? item.output_index : index, item)
           else if (item?.type === 'message') rememberMessageItem(item)
           else if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') rememberToolItem(item)
+          else if (item?.type === 'web_search_call') rememberWebSearchItem(item)
+          else if (item?.type === 'image_generation_call') rememberImageGenerationItem(item)
         })
       }
       if (blocks.size === 0 && !sawToolCall && Array.isArray(responseInfo.output) && responseInfo.output.length > 0) {
