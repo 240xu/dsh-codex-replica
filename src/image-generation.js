@@ -30,7 +30,7 @@ import {
   resolveSubscriptionProxyPlan,
   sessionLooksLikeSubagent,
 } from './subscription-proxy.js'
-import { currentTurnNumber, hookTurnIdForSession } from './hook-rollout.js'
+import { currentTurnNumber, hookTurnIdForSession, noteHookTurnTimes } from './hook-rollout.js'
 
 export const IMAGEGEN_TOOL_NAME = 'image_gen__imagegen'
 export const IMAGEGEN_NAMESPACE = 'image_gen'
@@ -595,6 +595,11 @@ export function createImageGenerationTool(ctx, config = {}) {
       }
       const callId = exec?.callId
       const session = agent?.session
+      try {
+        noteHookTurnTimes(sessionId, session?.snapshotEvents?.() ?? [])
+      } catch {
+        // Best effort for the image turn id.
+      }
       const turnId = hookTurnIdForSession(sessionId, currentTurnNumber(session))
       const attachments = ctx?.get?.('attachments')
       const result = await runImageGeneration(args, {

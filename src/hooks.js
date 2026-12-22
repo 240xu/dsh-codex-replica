@@ -34,6 +34,7 @@ import {
   ensureShadowTranscript,
   forgetShadowTranscript,
   hookTurnIdForSession,
+  noteHookTurnTimes,
 } from './hook-rollout.js'
 import { resolveShadowEnvironmentTimezone } from './shadow-context.js'
 
@@ -2717,6 +2718,11 @@ function resolveHookTurnId(agent, turnId) {
   if (turnId === undefined || turnId === null) return undefined
   const sessionId = String(agent?.session?.id ?? agent?.id ?? '')
   if (sessionId.length === 0) return String(turnId)
+  try {
+    noteHookTurnTimes(sessionId, agent?.session?.snapshotEvents?.() ?? [])
+  } catch {
+    // Best effort: turn ids remain stable UUIDv7 values.
+  }
   const numeric = Number(turnId)
   if (String(turnId).trim().length > 0 && Number.isFinite(numeric) && numeric >= 1) {
     return hookTurnIdForSession(sessionId, Math.trunc(numeric))

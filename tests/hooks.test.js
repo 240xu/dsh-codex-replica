@@ -2417,13 +2417,14 @@ process.stdout.write(JSON.stringify({ systemMessage: 'INTERRUPT-WARN' }))
       Interrupt: [{ hooks: [{ type: 'command', command }] }],
     })
     const listeners = new Map()
+    const turnTime = Date.now() - 1000
     const agent = {
       id: 'agent-int',
       session: {
         id: 'sess-int',
         header: { cwd: dir, agentPreset: 'codex' },
         snapshotEvents: () => [
-          { seq: 0, time: Date.now() - 1000, type: 'turn/start', data: { turn: 2 } },
+          { seq: 0, time: turnTime, type: 'turn/start', data: { turn: 2 } },
           { seq: 1, time: Date.now() - 900, type: 'user/message', data: { id: 'u-int', role: 'user', content: [{ type: 'text', text: 'stop me' }] } },
           { seq: 2, time: Date.now() - 800, type: 'assistant/message', data: { message: { id: 'a-int', content: [{ type: 'text', text: 'working' }] } } },
         ],
@@ -2448,7 +2449,7 @@ process.stdout.write(JSON.stringify({ systemMessage: 'INTERRUPT-WARN' }))
     assert.equal(entries.length, 1)
     assert.equal(entries[0].hook_event_name, 'Interrupt')
     assert.equal(entries[0].session_id, 'sess-int')
-    assert.equal(entries[0].turn_id, hookTurnUuid('sess-int', 2))
+    assert.equal(entries[0].turn_id, hookTurnUuid('sess-int', 2, turnTime))
     assert.equal(entries[0].cwd, dir)
     assert.equal(entries[0].model, 'gpt-5.5')
     assert.equal(entries[0].permission_mode, 'default')
@@ -2458,7 +2459,7 @@ process.stdout.write(JSON.stringify({ systemMessage: 'INTERRUPT-WARN' }))
     assert.match(entries[0].transcript_path, /outputs[/\\]sess-int[/\\]sessions[/\\].*rollout-.*-sess-int\.jsonl$/)
     const rollout = (await readFile(entries[0].transcript_path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
     assert.equal(rollout[0].payload.id, 'sess-int')
-    assert.equal(rollout.find((entry) => entry.type === 'turn_context').payload.turn_id, hookTurnUuid('sess-int', 2))
+    assert.equal(rollout.find((entry) => entry.type === 'turn_context').payload.turn_id, hookTurnUuid('sess-int', 2, turnTime))
     assert.equal(rollout.some((entry) => entry.type === 'response_item' && entry.payload.role === 'user'), true)
     assert.equal(rollout.some((entry) => entry.type === 'response_item' && entry.payload.role === 'assistant'), true)
 

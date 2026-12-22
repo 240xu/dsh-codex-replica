@@ -23,6 +23,7 @@ import {
   renderPersistentTurnBudget,
   syntheticInstructionsText,
 } from './model-profiles.js'
+import { hookTurnUuid } from './hook-turn.js'
 import {
   customInstructionsTemplate,
   customModelCatalogEntries,
@@ -115,16 +116,8 @@ function shadowTurnStartMs(options, events) {
   return Date.now()
 }
 
-function shadowTurnUuid(sessionId, turnNumber) {
-  const turn = Number.isFinite(Number(turnNumber)) ? Math.max(1, Math.trunc(Number(turnNumber))) : 1
-  const digest = createHash('sha256')
-    .update(`codex-hook-turn\0${String(sessionId ?? '')}\0${turn}`)
-    .digest()
-  const bytes = Buffer.from(digest.subarray(0, 16))
-  bytes[6] = (bytes[6] & 0x0f) | 0x40
-  bytes[8] = (bytes[8] & 0x3f) | 0x80
-  const hex = bytes.toString('hex')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+function shadowTurnUuid(sessionId, turnNumber, timeMs) {
+  return hookTurnUuid(sessionId, turnNumber, timeMs)
 }
 
 function shadowTurnNumber(options, events) {
@@ -709,7 +702,7 @@ export function buildInitialShadowContext(options = {}) {
           persistentBudgetText = `<developer_instructions>${rendered.instructions}</developer_instructions>\n\n${rendered.deadlineMessage}`
           const turnId = typeof options.turnId === 'string' && options.turnId.length > 0
             ? options.turnId
-            : shadowTurnUuid(sessionId, shadowTurnNumber(options, events))
+            : shadowTurnUuid(sessionId, shadowTurnNumber(options, events), shadowTurnStartMs(options, events))
           persistentBudgetSnapshot = {
             instructions: createHash('sha1')
               .update(JSON.stringify([turnId, rendered.instructions]), 'utf8')

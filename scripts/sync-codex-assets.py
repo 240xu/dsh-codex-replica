@@ -219,6 +219,7 @@ def main() -> int:
               extraTools: []
               includeDshSkills: true
               environmentTimezone: auto
+              hooksBypassTrust: false
           - id: codex-prompt-instructions
             name: '@local/dsh-codex-replica/prompt-instructions'
           - id: compaction

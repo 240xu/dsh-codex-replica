@@ -71,6 +71,7 @@ import { resolveTranscriptPath, runModelRequestHook } from './hooks.js'
 import {
   currentTurnNumber as currentHookTurnNumber,
   hookTurnIdForSession,
+  noteHookTurnTimes,
   rememberCompactionResponseId,
   standaloneCompactionTurnIdFor,
 } from './hook-rollout.js'
@@ -3779,6 +3780,13 @@ export async function* streamResponses(ctx, options, config = {}) {
       }
     } catch {
       // Best effort: request shaping falls back to the current model profile.
+    }
+  }
+  if (config.hooksEnabled === true && options.sessionId !== undefined) {
+    try {
+      noteHookTurnTimes(String(options.sessionId), session?.snapshotEvents?.() ?? [])
+    } catch {
+      // Best effort: fall back to a deterministic UUIDv7 turn id.
     }
   }
   const hookTurnId = config.hooksEnabled === true

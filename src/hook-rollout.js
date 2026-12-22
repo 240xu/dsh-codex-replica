@@ -32,11 +32,19 @@ import { contextWindowIdsFor, getTokenBudgetRuntimeConfig, uuidFrom } from './to
 import { deferredToolNamesFromSearchOutput, toolSearchOutputPayload } from './tool-search-output.js'
 import { CODEX_TRANSPORT_DEFAULTS } from './rlite-tools.js'
 import { presetConfigOverrides } from './preset-config.js'
+import {
+  bindHookTurnId,
+  clearHookTurnOverrides as clearHookTurnIds,
+  hookTurnIdForSession,
+  hookTurnUuid,
+  noteHookTurnTimes,
+} from './hook-turn.js'
+
+export { bindHookTurnId, hookTurnIdForSession, hookTurnUuid, noteHookTurnTimes }
 
 const DEFAULT_HOOK_OUTPUT_DIR = join(tmpdir(), 'hook_outputs')
 const MAX_SHADOW_STATES = 500
 const RESULT_DELIVERY_GUIDANCE = 'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.'
-const turnIdOverrides = new Map()
 const standaloneCompactionTurnIds = new Map()
 const compactionResponseIds = new Map()
 const shadowStates = new Map()
@@ -56,23 +64,6 @@ function hookOutputRoot(options = {}) {
     : DEFAULT_HOOK_OUTPUT_DIR
 }
 
-function formatUuid(bytes) {
-  const hex = Buffer.from(bytes).toString('hex')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-}
-
-/** Stable Codex-shaped turn UUID for one DSH session turn. */
-export function hookTurnUuid(sessionId, turnNumber) {
-  const turn = Number.isFinite(Number(turnNumber)) ? Math.max(1, Math.trunc(Number(turnNumber))) : 1
-  const digest = createHash('sha256')
-    .update(`codex-hook-turn\0${String(sessionId ?? '')}\0${turn}`)
-    .digest()
-  const bytes = Buffer.from(digest.subarray(0, 16))
-  bytes[6] = (bytes[6] & 0x0f) | 0x40
-  bytes[8] = (bytes[8] & 0x3f) | 0x80
-  return formatUuid(bytes)
-}
-
 export function currentTurnNumber(session) {
   try {
     const events = session?.snapshotEvents?.() ?? []
@@ -88,38 +79,10 @@ export function currentTurnNumber(session) {
   return 1
 }
 
-export function hookTurnIdForSession(sessionId, turnNumber) {
-  const id = String(sessionId ?? '')
-  const turn = Number.isFinite(Number(turnNumber)) ? Math.max(1, Math.trunc(Number(turnNumber))) : 1
-  const override = turnIdOverrides.get(id)?.get(turn)
-  return override ?? hookTurnUuid(id, turn)
-}
-
-/**
- * Bind a transport-generated turn UUID (for example a standalone manual
- * compaction turn with no DSH turn/start event) to the session turn.
- */
-export function bindHookTurnId(sessionId, turnNumber, turnId) {
-  const id = String(sessionId ?? '')
-  if (id.length === 0 || typeof turnId !== 'string' || turnId.length === 0) return turnId
-  const turn = Number.isFinite(Number(turnNumber)) ? Math.max(1, Math.trunc(Number(turnNumber))) : 1
-  let byTurn = turnIdOverrides.get(id)
-  if (byTurn === undefined) {
-    byTurn = new Map()
-    turnIdOverrides.set(id, byTurn)
-  }
-  byTurn.set(turn, turnId)
-  return turnId
-}
-
 export function clearHookTurnOverrides(sessionId) {
-  if (sessionId === undefined || sessionId === null) {
-    turnIdOverrides.clear()
-    standaloneCompactionTurnIds.clear()
-  } else {
-    turnIdOverrides.delete(String(sessionId))
-    standaloneCompactionTurnIds.delete(String(sessionId))
-  }
+  clearHookTurnIds(sessionId)
+  if (sessionId === undefined || sessionId === null) standaloneCompactionTurnIds.clear()
+  else standaloneCompactionTurnIds.delete(String(sessionId))
 }
 
 /** Bind the fresh turn UUID allocated for a standalone manual compaction. */
@@ -475,6 +438,7 @@ function buildRolloutEntries(session, options = {}) {
     }
   })()
   const now = Date.now()
+  noteHookTurnTimes(sessionId, events)
   const createdAt = Number.isFinite(Number(events[0]?.time)) ? Number(events[0].time) : now
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0
     ? options.cwd
