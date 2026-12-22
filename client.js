@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
       save: '保存配置',
       saving: '保存中…',
       saved: '配置已保存，桥接插件将重新加载。',
-      discard: '重置修改',
+      discard: '放弃修改',
       add: '添加绑定',
       remove: '移除',
       noBindings: '尚未配置供应商绑定。',
@@ -29,7 +29,7 @@ window.__ModuleLoader__.load({
       source: '来源供应商',
       sourceHint: '模型目录与认证来源，例如 openai-codex 或 wbcn',
       provider: '桥接路由 ID',
-      providerHint: '新 provider id，不能是 openai-codex',
+      providerHint: '唯一的桥接路由 ID，不能是 openai-codex',
       displayName: '显示名称',
       auth: '认证方式',
       authApiKey: 'API Key',
@@ -44,6 +44,16 @@ window.__ModuleLoader__.load({
       toolsContext: '开发者工具上下文',
       skills: 'skills 指令',
       error: '操作失败',
+      errorProviderInvalid: '桥接路由 ID 格式无效：请以字母或数字开头，只能包含字母、数字、点、下划线或连字符（最长 80 个字符）。',
+      errorProviderReserved: '不能使用 openai-codex 作为桥接路由 ID，请换一个别名。',
+      errorProviderSame: '桥接路由 ID 不能与来源供应商相同。',
+      errorDuplicateProvider: '桥接路由 ID 重复，请为每个绑定使用唯一的路由 ID。',
+      errorSourceInvalid: '来源供应商格式无效。',
+      errorBaseURLRequired: '上游 Base URL 不能为空。',
+      errorBaseURLInvalid: '上游 Base URL 必须是有效的 http(s) 地址。',
+      errorBaseURLHTTPS: 'ChatGPT 订阅认证必须使用 https 地址。',
+      errorAPIKeyRequired: 'API Key 认证需要填写凭证引用。',
+      errorFields: '无法保存配置，请检查标出的字段。',
     }
     const en = {
       nav: 'Codex Replica',
@@ -67,7 +77,7 @@ window.__ModuleLoader__.load({
       source: 'Source provider',
       sourceHint: 'Model catalog and auth source, e.g. openai-codex or wbcn',
       provider: 'Bridge route ID',
-      providerHint: 'New provider id; must not be openai-codex',
+      providerHint: 'Unique bridge route id; must not be openai-codex',
       displayName: 'Display name',
       auth: 'Authentication',
       authApiKey: 'API key',
@@ -75,34 +85,59 @@ window.__ModuleLoader__.load({
       baseURL: 'Upstream base URL',
       apiKeyEnv: 'API key credential reference',
       shaping: 'Codex protocol shaping',
-      applyPatch: 'custom apply_patch',
-      toolSearch: 'native tool_search',
-      webSearch: 'hosted web_search',
+      applyPatch: 'Custom apply_patch',
+      toolSearch: 'Native tool_search',
+      webSearch: 'Hosted web_search',
       deferTools: 'Deferred tools',
       toolsContext: 'Developer tools context',
       skills: 'Skills instructions',
       error: 'Operation failed',
+      errorProviderInvalid: 'Bridge route id must start with a letter or digit and contain only letters, digits, dots, underscores, or hyphens (up to 80 characters).',
+      errorProviderReserved: 'openai-codex is owned by another provider; choose an alias bridge route id.',
+      errorProviderSame: 'Bridge route id must differ from the source provider.',
+      errorDuplicateProvider: 'Bridge route ids must be unique.',
+      errorSourceInvalid: 'Source provider format is invalid.',
+      errorBaseURLRequired: 'Upstream base URL is required.',
+      errorBaseURLInvalid: 'Upstream base URL must be a valid http(s) URL.',
+      errorBaseURLHTTPS: 'ChatGPT subscription auth requires an https URL.',
+      errorAPIKeyRequired: 'API key auth requires a credential reference.',
+      errorFields: 'Could not save. Check the highlighted fields.',
     }
     const css = `
-      .crb-page{display:flex;flex-direction:column;gap:16px;max-width:920px}
-      .crb-head h2{font-size:18px;font-weight:600;margin:0 0 4px;color:var(--dsw-alias-label-primary)}
-      .crb-head p,.crb-muted{font-size:12px;line-height:1.5;margin:0;color:var(--dsw-alias-label-secondary)}
-      .crb-card{border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-lg);padding:14px;display:flex;flex-direction:column;gap:12px;background:var(--dsw-alias-bg-module-platform)}
-      .crb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
-      .crb-field{display:flex;flex-direction:column;gap:3px;min-width:0}
-      .crb-label{font-size:12px;font-weight:500;color:var(--dsw-alias-label-primary)}
-      .crb-input{box-sizing:border-box;width:100%;height:32px;padding:0 9px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px}
+      .crb-page{display:flex;flex-direction:column;gap:24px;max-width:720px}
+      .crb-head h2{font-size:16px;line-height:24px;font-weight:500;margin:0 0 4px;color:var(--dsw-alias-label-primary)}
+      .crb-head p{margin:0;font-size:14px;line-height:22px;color:var(--dsw-alias-label-tertiary)}
+      .crb-head .crb-muted{margin-top:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+      .crb-card{border:0;border-radius:var(--dsw-radius-lg);padding:14px 16px;display:flex;flex-direction:column;gap:14px;background:var(--dsw-alias-bg-module-platform)}
+      .crb-cardTitle{font-size:14px;line-height:22px;font-weight:500;margin:0;color:var(--dsw-alias-label-primary)}
+      .crb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;align-items:start}
+      .crb-field{display:flex;flex-direction:column;gap:6px;min-width:0}
+      .crb-label{font-size:12px;line-height:18px;font-weight:500;color:var(--dsw-alias-label-secondary)}
+      .crb-input{box-sizing:border-box;width:100%;height:32px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:22px}
       .crb-input:focus{outline:none;border-color:var(--dsw-alias-state-business-primary)}
-      .crb-hint{font-size:11px;line-height:1.4;color:var(--dsw-alias-label-tertiary)}
-      .crb-checks{display:flex;flex-wrap:wrap;gap:6px}
-      .crb-check{display:flex;align-items:center;gap:6px;padding:5px 8px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);font-size:12px;color:var(--dsw-alias-label-primary)}
-      .crb-check input{accent-color:var(--dsw-alias-brand-primary)}
+      .crb-input[aria-invalid='true']{border-color:var(--dsw-alias-state-error-primary)}
+      .crb-input:disabled{opacity:.6;cursor:default}
+      .crb-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+      .crb-checks{display:flex;flex-wrap:wrap;gap:8px}
+      .crb-check{display:flex;align-items:center;gap:8px;padding:5px 8px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary)}
+      .crb-check input{width:16px;height:16px;margin:0;accent-color:var(--dsw-alias-button-primary-fill)}
       .crb-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-      .crb-btn{box-sizing:border-box;cursor:pointer;border:none;border-radius:var(--dsw-radius-md);height:32px;padding:0 12px;font:inherit;font-size:13px;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground)}
+      .crb-footer{position:sticky;bottom:0;z-index:2;gap:8px 12px;margin-top:4px;padding:12px 0 10px;border-top:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-settings-card-fill)}
+      .crb-footer::after{content:'';position:absolute;top:100%;left:0;right:0;height:100vh;background:inherit;pointer-events:none}
+      .crb-footer .crb-status{flex:1 1 200px;min-width:0}
+      .crb-page :is(input,select,button){scroll-margin-bottom:84px}
+      .crb-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;cursor:pointer;border:none;border-radius:var(--dsw-radius-md);height:36px;padding:0 14px;font:inherit;font-size:14px;line-height:22px;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground)}
+      @media (hover:hover){.crb-btn:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}}
+      .crb-btn:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
       .crb-btn:disabled{opacity:.4;cursor:default}
       .crb-btnGhost{background:0 0;color:var(--dsw-alias-label-primary);border:.5px solid var(--dsw-alias-border-l3)}
-      .crb-status{font-size:12px;color:var(--dsw-alias-label-secondary)}
-      .crb-error{font-size:12px;color:var(--dsw-alias-state-error-primary)}
+      @media (hover:hover){.crb-btnGhost:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}
+      .crb-btnSmall{height:28px;padding:0 10px;border-radius:var(--dsw-radius-sm);font-size:12px;line-height:18px}
+      .crb-btnDanger{color:var(--dsw-alias-state-error-primary)}
+      @media (hover:hover){.crb-btnDanger:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger)}}
+      .crb-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+      .crb-notice{font-size:12px;line-height:18px;margin:0;color:var(--dsw-alias-state-warn-label)}
+      .crb-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
     `
     function defaultBinding(existing) {
       const base = 'codex-replica-custom'
@@ -140,10 +175,45 @@ window.__ModuleLoader__.load({
       if (source.name && source.name !== source.id) return `${source.name} (${source.id})`
       return source.id
     }
+    function decodeBridgeError(raw, t, bindings) {
+      const message = typeof raw === 'string' ? raw : String(raw ?? '')
+      const fieldError = (index, field, key) => ({
+        message: t(key),
+        field: { index, field },
+      })
+      let match = /^bindings\[(\d+)\]\.provider must be a provider id matching /.exec(message)
+      if (match) return fieldError(Number(match[1]), 'provider', 'errorProviderInvalid')
+      match = /^bindings\[(\d+)\]\.upstreamProvider must be a provider id matching /.exec(message)
+      if (match) return fieldError(Number(match[1]), 'source', 'errorSourceInvalid')
+      match = /^bindings\[(\d+)\]\.provider "(.+)" is owned by another provider plugin/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'provider', 'errorProviderReserved')
+      match = /^bindings\[(\d+)\]\.provider must differ from upstreamProvider/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'provider', 'errorProviderSame')
+      match = /^duplicate bridge provider id "(.+)"$/.exec(message)
+      if (match) {
+        const indexes = []
+        for (let index = 0; index < bindings.length; index += 1) {
+          if (bindings[index]?.provider === match[1]) indexes.push(index)
+        }
+        const index = indexes.length > 1 ? indexes[1] : indexes[0]
+        if (index !== undefined) return fieldError(index, 'provider', 'errorDuplicateProvider')
+      }
+      match = /^bindings\[(\d+)\]\.baseURL is required$/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'baseURL', 'errorBaseURLRequired')
+      match = /^bindings\[(\d+)\]\.baseURL must be an absolute URL$/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'baseURL', 'errorBaseURLInvalid')
+      match = /^bindings\[(\d+)\]\.baseURL must be an http\(s\) URL$/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'baseURL', 'errorBaseURLInvalid')
+      match = /^bindings\[(\d+)\]\.baseURL must be an https URL for subscription auth$/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'baseURL', 'errorBaseURLHTTPS')
+      match = /^bindings\[(\d+)\]\.apiKeyEnv is required for api-key auth$/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'apiKeyEnv', 'errorAPIKeyRequired')
+      return { message, field: null }
+    }
     function BridgeSection(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => zh[key] ?? key
       const [state, setState] = React.useState({
-        loading: true, error: null, saving: false, saved: false, dirty: false,
+        loading: true, error: null, fieldError: null, saving: false, saved: false, dirty: false,
         writable: false, bindings: [], sources: [], account: null, revision: 0,
       })
       const fetchBridge = React.useCallback(() => {
@@ -156,7 +226,7 @@ window.__ModuleLoader__.load({
       }, [])
       const load = React.useCallback(() => {
         let cancelled = false
-        setState((previous) => ({ ...previous, loading: true, error: null, saved: false, dirty: false }))
+        setState((previous) => ({ ...previous, loading: true, error: null, fieldError: null, saved: false, dirty: false }))
         fetchBridge()
           .then((payload) => {
             if (cancelled) return
@@ -168,6 +238,7 @@ window.__ModuleLoader__.load({
               sources: Array.isArray(payload.sources) ? payload.sources : [],
               account: payload.account ?? null,
               error: null,
+              fieldError: null,
               dirty: false,
               saved: false,
               revision: previous.revision + 1,
@@ -175,11 +246,18 @@ window.__ModuleLoader__.load({
           })
           .catch((error) => {
             if (cancelled) return
-            setState((previous) => ({ ...previous, loading: false, error: error.message || String(error) }))
+            setState((previous) => ({ ...previous, loading: false, error: error.message || String(error), fieldError: null }))
           })
         return () => { cancelled = true }
       }, [fetchBridge])
       React.useEffect(() => load(), [load])
+      React.useEffect(() => {
+        if (state.fieldError === null) return
+        const node = globalThis.document?.getElementById(`crb-${state.fieldError.index}-${state.fieldError.field}`)
+        if (typeof node?.focus !== 'function') return
+        node.focus()
+        if (typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'center' })
+      }, [state.fieldError])
       const update = (index, patch) => {
         setState((previous) => {
           if (!previous.writable || previous.saving) return previous
@@ -191,7 +269,7 @@ window.__ModuleLoader__.load({
             }
             return next
           })
-          return { ...previous, bindings, dirty: true, saved: false, error: null, revision: previous.revision + 1 }
+          return { ...previous, bindings, dirty: true, saved: false, error: null, fieldError: null, revision: previous.revision + 1 }
         })
       }
       const updateSource = (index, value) => {
@@ -223,6 +301,7 @@ window.__ModuleLoader__.load({
             dirty: true,
             saved: false,
             error: null,
+            fieldError: null,
             revision: previous.revision + 1,
           }
         })
@@ -236,6 +315,7 @@ window.__ModuleLoader__.load({
             dirty: true,
             saved: false,
             error: null,
+            fieldError: null,
             revision: previous.revision + 1,
           }
         })
@@ -244,7 +324,7 @@ window.__ModuleLoader__.load({
         if (!state.writable || state.saving) return
         const submitted = state.bindings
         const submittedRevision = state.revision
-        setState((previous) => ({ ...previous, saving: true, error: null, saved: false }))
+        setState((previous) => ({ ...previous, saving: true, error: null, fieldError: null, saved: false }))
         try {
           const response = await fetch('/api/codex-replica/bridge', {
             method: 'POST',
@@ -295,7 +375,17 @@ window.__ModuleLoader__.load({
             }
           })
         } catch (error) {
-          setState((previous) => ({ ...previous, saving: false, error: error.message || String(error) }))
+          const raw = error.message || String(error)
+          const decoded = decodeBridgeError(raw, t, submitted)
+          const fieldError = decoded.field === null
+            ? null
+            : { ...decoded.field, message: decoded.message }
+          setState((previous) => ({
+            ...previous,
+            saving: false,
+            error: fieldError === null ? decoded.message : t('errorFields'),
+            fieldError,
+          }))
         }
       }
       const reset = () => load()
@@ -303,7 +393,7 @@ window.__ModuleLoader__.load({
         ? `${t('signedIn')}${state.account.email ? `: ${state.account.email}` : ''}${state.account.expiresAt ? ` · ${t('expires')} ${new Date(state.account.expiresAt).toLocaleString()}` : ''}`
         : t('signedOut')
       const locked = !state.writable || state.saving
-      return h('div', { className: 'crb-page' },
+      return h('div', { className: 'crb-page', 'aria-busy': state.loading },
         h('style', null, css),
         h('div', { className: 'crb-head' },
           h('h2', null, t('title')),
@@ -317,52 +407,105 @@ window.__ModuleLoader__.load({
                 h('p', { className: 'crb-error', role: 'alert' }, `${t('error')}: ${state.error}`),
                 h('button', { className: 'crb-btn crb-btnGhost', type: 'button', onClick: reset }, t('retry')))
             : h(React.Fragment, null,
-                !state.writable && h('p', { className: 'crb-error' }, t('readonly')),
+                !state.writable && h('p', { className: 'crb-notice' }, t('readonly')),
                 state.bindings.length === 0 && h('p', { className: 'crb-status' }, t('noBindings')),
-                state.bindings.map((binding, index) => h('section', { className: 'crb-card', key: index },
-                  h('div', { className: 'crb-row', style: { justifyContent: 'space-between' } },
-                    h('strong', null, `${binding.displayName || binding.provider || `#${index + 1}`}`),
-                    h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: locked, onClick: () => remove(index) }, t('remove'))),
-                  h('div', { className: 'crb-grid' },
-                    h('label', { className: 'crb-field' },
-                      h('span', { className: 'crb-label' }, t('source')),
-                      h('select', { className: 'crb-input', value: binding.upstreamProvider ?? '', disabled: locked, onChange: (event) => updateSource(index, event.target.value) },
-                        sourceOptions(binding, state.sources).map((source) => h('option', { key: source.id, value: source.id }, sourceLabel(source)))),
-                      h('span', { className: 'crb-hint' }, t('sourceHint'))),
-                    h('label', { className: 'crb-field' },
-                      h('span', { className: 'crb-label' }, t('provider')),
-                      h('input', { className: 'crb-input', value: binding.provider ?? '', disabled: locked, onChange: (event) => update(index, { provider: event.target.value }) }),
-                      h('span', { className: 'crb-hint' }, t('providerHint'))),
-                    h('label', { className: 'crb-field' },
-                      h('span', { className: 'crb-label' }, t('displayName')),
-                      h('input', { className: 'crb-input', value: binding.displayName ?? '', disabled: locked, onChange: (event) => update(index, { displayName: event.target.value }) })),
-                    h('label', { className: 'crb-field' },
-                      h('span', { className: 'crb-label' }, t('auth')),
-                      h('select', { className: 'crb-input', value: binding.auth ?? 'api-key', disabled: locked, onChange: (event) => updateAuth(index, event.target.value) },
-                        h('option', { value: 'subscription' }, t('authSubscription')),
-                        h('option', { value: 'api-key' }, t('authApiKey')))),
-                    h('label', { className: 'crb-field' },
-                      h('span', { className: 'crb-label' }, t('baseURL')),
-                      h('input', { className: 'crb-input', value: binding.baseURL ?? '', disabled: locked, onChange: (event) => update(index, { baseURL: event.target.value }) })),
-                    (binding.auth ?? 'api-key') === 'api-key' && h('label', { className: 'crb-field' },
-                      h('span', { className: 'crb-label' }, t('apiKeyEnv')),
-                      h('input', { className: 'crb-input', value: binding.apiKeyEnv ?? '', disabled: locked, onChange: (event) => update(index, { apiKeyEnv: event.target.value }) })),
-                  ),
-                  h('div', { className: 'crb-field' },
-                    h('span', { className: 'crb-label' }, t('shaping')),
-                    h('div', { className: 'crb-checks' },
-                      [['freeformApplyPatch', 'applyPatch'], ['toolSearch', 'toolSearch'], ['hostedWebSearch', 'webSearch'], ['deferTools', 'deferTools'], ['toolsContext', 'toolsContext'], ['skillsInstructions', 'skills']].map(([field, label]) =>
-                        h('label', { className: 'crb-check', key: field },
-                          h('input', { type: 'checkbox', checked: binding[field] !== false, disabled: locked, onChange: (event) => update(index, { [field]: event.target.checked }) }),
-                          t(label))))
+                state.bindings.map((binding, index) => {
+                  const title = `${binding.displayName || binding.provider || `#${index + 1}`}`
+                  const titleId = `crb-${index}-title`
+                  const shapingId = `crb-${index}-shaping`
+                  const field = (name, label, control, hint) => {
+                    const id = `crb-${index}-${name}`
+                    const hintId = `${id}-hint`
+                    const errorId = `${id}-error`
+                    const fieldError = state.fieldError !== null
+                      && state.fieldError.index === index
+                      && state.fieldError.field === name
+                      ? state.fieldError.message
+                      : undefined
+                    const describedBy = [
+                      hint === undefined ? undefined : hintId,
+                      fieldError === undefined ? undefined : errorId,
+                    ].filter(Boolean).join(' ') || undefined
+                    return h('div', { className: 'crb-field' },
+                      h('label', { className: 'crb-label', htmlFor: id }, t(label)),
+                      control(id, describedBy, fieldError !== undefined),
+                      hint === undefined ? null : h('span', { className: 'crb-hint', id: hintId }, t(hint)),
+                      fieldError === undefined ? null : h('span', { className: 'crb-error', id: errorId }, fieldError))
+                  }
+                  return h('section', { className: 'crb-card', key: index, 'aria-labelledby': titleId },
+                    h('div', { className: 'crb-row', style: { justifyContent: 'space-between' } },
+                      h('h3', { className: 'crb-cardTitle', id: titleId }, title),
+                      h('button', { className: 'crb-btn crb-btnGhost crb-btnSmall crb-btnDanger', type: 'button', disabled: locked, 'aria-label': `${t('remove')} ${title}`, onClick: () => remove(index) }, t('remove'))),
+                    h('div', { className: 'crb-grid' },
+                      field('source', 'source', (id, describedBy, invalid) => h('select', {
+                        id,
+                        className: 'crb-input',
+                        value: binding.upstreamProvider ?? '',
+                        disabled: locked,
+                        'aria-describedby': describedBy,
+                        'aria-invalid': invalid ? 'true' : undefined,
+                        onChange: (event) => updateSource(index, event.target.value),
+                      }, sourceOptions(binding, state.sources).map((source) => h('option', { key: source.id, value: source.id }, sourceLabel(source)))), 'sourceHint'),
+                      field('provider', 'provider', (id, describedBy, invalid) => h('input', {
+                        id,
+                        className: 'crb-input',
+                        value: binding.provider ?? '',
+                        disabled: locked,
+                        'aria-describedby': describedBy,
+                        'aria-invalid': invalid ? 'true' : undefined,
+                        onChange: (event) => update(index, { provider: event.target.value }),
+                      }), 'providerHint'),
+                      field('displayName', 'displayName', (id, _describedBy, invalid) => h('input', {
+                        id,
+                        className: 'crb-input',
+                        value: binding.displayName ?? '',
+                        disabled: locked,
+                        'aria-invalid': invalid ? 'true' : undefined,
+                        onChange: (event) => update(index, { displayName: event.target.value }),
+                      })),
+                      field('auth', 'auth', (id, _describedBy, invalid) => h('select', {
+                        id,
+                        className: 'crb-input',
+                        value: binding.auth ?? 'api-key',
+                        disabled: locked,
+                        'aria-invalid': invalid ? 'true' : undefined,
+                        onChange: (event) => updateAuth(index, event.target.value),
+                      },
+                      h('option', { value: 'subscription' }, t('authSubscription')),
+                      h('option', { value: 'api-key' }, t('authApiKey')))),
+                      field('baseURL', 'baseURL', (id, _describedBy, invalid) => h('input', {
+                        id,
+                        className: 'crb-input',
+                        value: binding.baseURL ?? '',
+                        disabled: locked,
+                        'aria-invalid': invalid ? 'true' : undefined,
+                        onChange: (event) => update(index, { baseURL: event.target.value }),
+                      })),
+                      (binding.auth ?? 'api-key') === 'api-key' && field('apiKeyEnv', 'apiKeyEnv', (id, _describedBy, invalid) => h('input', {
+                        id,
+                        className: 'crb-input',
+                        value: binding.apiKeyEnv ?? '',
+                        disabled: locked,
+                        'aria-invalid': invalid ? 'true' : undefined,
+                        onChange: (event) => update(index, { apiKeyEnv: event.target.value }),
+                      })),
+                    ),
+                    h('div', { className: 'crb-field', role: 'group', 'aria-labelledby': shapingId },
+                      h('span', { className: 'crb-label', id: shapingId }, t('shaping')),
+                      h('div', { className: 'crb-checks' },
+                        [['freeformApplyPatch', 'applyPatch'], ['toolSearch', 'toolSearch'], ['hostedWebSearch', 'webSearch'], ['deferTools', 'deferTools'], ['toolsContext', 'toolsContext'], ['skillsInstructions', 'skills']].map(([fieldName, label]) =>
+                          h('label', { className: 'crb-check', key: fieldName },
+                            h('input', { type: 'checkbox', checked: binding[fieldName] !== false, disabled: locked, onChange: (event) => update(index, { [fieldName]: event.target.checked }) }),
+                            t(label))))
+                    )
                   )
-                )),
-                h('div', { className: 'crb-row' },
+                }),
+                h('div', { className: 'crb-row crb-footer' },
                   h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: locked, onClick: add }, t('add')),
-                  h('button', { className: 'crb-btn', type: 'button', disabled: state.saving || !state.dirty || !state.writable, onClick: save }, state.saving ? t('saving') : t('save')),
+                  h('span', { className: 'crb-status', role: state.error ? 'alert' : 'status', 'aria-live': state.error ? 'assertive' : 'polite' },
+                    state.saved ? t('saved') : state.error ? `${t('error')}: ${state.error}` : ''),
                   h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: !state.writable || state.saving || !state.dirty, onClick: reset }, t('discard')),
-                  h('span', { className: 'crb-status', role: 'status', 'aria-live': 'polite' },
-                    state.saved ? t('saved') : state.error ? `${t('error')}: ${state.error}` : ''))
+                  h('button', { className: 'crb-btn', type: 'button', disabled: state.saving || !state.dirty || !state.writable, onClick: save }, state.saving ? t('saving') : t('save')))
               )
       )
     }

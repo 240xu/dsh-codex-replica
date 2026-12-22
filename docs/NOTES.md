@@ -953,6 +953,20 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     shared transcript-log JSON race, not a protocol diff). Unit suite 707
     tests pass, mock E2E 4/4 pass. All known model-visible parity residuals are
     closed; only the documented host-change-only residuals remain.
+38. [x] **UI verification and settings-page polish** — Tested the plugin UI in
+    an isolated DSH Web 0.3.0-rc.3 instance (separate `DSH_HOME`, mock gateway)
+    in Chinese and English, light and dark themes, at 1280 px and 390 px:
+    Settings → Codex Replica and the Plugins-page configuration entry both
+    render; load/edit/add/remove, source auto-fill, validation errors,
+    Discard, Save (configEditor persistence plus reload), and a post-save
+    model request all work with no console errors. The settings section now
+    uses host-aligned typography/borderless module cards, a sticky footer with
+    Discard before Save, hover/focus-visible/disabled control states, labelled
+    field/card/group semantics, binding-specific Remove names, and localized
+    per-field validation errors (focus moves to the invalid field). English
+    shaping labels follow sentence case, zh discard reads 放弃修改, and the
+    provider-id hint no longer says “新”. Unit suite 708 tests pass; mock E2E
+    4/4 pass.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

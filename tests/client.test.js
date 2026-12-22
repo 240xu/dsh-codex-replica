@@ -51,3 +51,16 @@ test('client locks edit controls while read-only or saving and refreshes state a
   assert.match(source, /patch\.apiKeyEnv = undefined/)
   assert.ok(source.includes("fetch('/api/codex-replica/bridge', { credentials: 'same-origin'"))
 })
+
+test('client settings markup exposes accessible field, card, and error labels', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /h\('label', \{ className: 'crb-label', htmlFor: id \}/)
+  assert.match(source, /'aria-describedby': describedBy/)
+  assert.match(source, /'aria-labelledby': titleId/)
+  assert.match(source, /'aria-label': `\$\{t\('remove'\)\} \$\{title\}`/)
+  assert.match(source, /'aria-invalid': invalid \? 'true' : undefined/)
+  assert.match(source, /role: 'group', 'aria-labelledby': shapingId/)
+  assert.match(source, /role: state\.error \? 'alert' : 'status'/)
+  assert.match(source, /function decodeBridgeError\(raw, t, bindings\)/)
+  assert.match(source, /error: fieldError === null \? decoded\.message : t\('errorFields'\)/)
+})
