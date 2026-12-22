@@ -3,7 +3,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
-import { getModelProfile, profileFor, requiresResponsesLite, loadGpt6Assets } from '../src/model-profiles.js'
+import {
+  classicInstructionsText,
+  codexInstructionsForModel,
+  getModelProfile,
+  profileFor,
+  requiresResponsesLite,
+  loadGpt6Assets,
+} from '../src/model-profiles.js'
 
 test('official model profiles distinguish classic gpt-5.5 from gpt-6 Responses Lite models', () => {
   const gpt6 = getModelProfile('gpt-6.3-astra')
@@ -69,6 +76,19 @@ test('pinned GPT-6 assets carry the official instructions, multi-agent blocks, a
   const sol = loadGpt6Assets('gpt-6.2-sol')
   assert.ok(sol.roleRoot.includes('There are 4 available concurrency slots'))
   assert.ok(sol.roleRoot.endsWith('set `fork_turns` to `"none"`.'))
+})
+
+test('model-visible Codex base instructions follow the selected model profile', () => {
+  const classic = classicInstructionsText(false)
+  assert.ok(classic.startsWith('You are Codex, a coding agent based on GPT-5.'))
+  assert.ok(codexInstructionsForModel('gpt-6-luna').startsWith('You are Codex, an agent based on GPT-6.'))
+  assert.equal(codexInstructionsForModel('gpt-6.3-astra'), loadGpt6Assets('gpt-6.3-astra').instructions)
+  assert.equal(codexInstructionsForModel('gpt-5.5'), classic)
+  assert.equal(codexInstructionsForModel('unknown-model'), classic)
+  assert.equal(
+    codexInstructionsForModel('gpt-5.5', { updatePlanEnabled: true }),
+    classicInstructionsText(true),
+  )
 })
 
 test('all official RLite models are covered and provenance hashes match the assets', async () => {

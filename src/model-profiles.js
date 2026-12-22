@@ -3,7 +3,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { customModelCatalogEntry } from './model-catalog.js'
+import { customInstructionsTemplate, customModelCatalogEntry } from './model-catalog.js'
 
 const PROFILES_URL = new URL('../assets/model-profiles.json', import.meta.url)
 const profiled = JSON.parse(readFileSync(fileURLToPath(PROFILES_URL), 'utf8'))
@@ -182,6 +182,27 @@ export function profileFor(model) {
 
 export function requiresResponsesLite(model) {
   return getModelProfile(model)?.useResponsesLite === true
+}
+
+/**
+ * Model-visible Codex base instructions for one selected model.
+ *
+ * Official Codex selects `model_messages.instructions_template` from the
+ * model profile: classic models use the pinned GPT-5.5 prompt, while
+ * Responses Lite models (GPT-6.x / GPT-5.6) use the pinned per-model GPT-6
+ * prompt. A custom `model_catalog_json` instructions template takes precedence
+ * just as it does in the Responses transport.
+ */
+export function codexInstructionsForModel(model, options = {}) {
+  const custom = customInstructionsTemplate(model, options)
+  if (custom !== undefined) return custom
+  const customEntry = customModelCatalogEntry(model, options)
+  const profile = customEntry === undefined
+    ? profileFor(model)
+    : { ...profileFor(model), ...customEntry.profile }
+  return profile?.useResponsesLite === true
+    ? loadGpt6Assets(model).instructions
+    : classicInstructionsText(options.updatePlanEnabled === true)
 }
 
 const CLASSIC_INSTRUCTIONS_PATH = fileURLToPath(

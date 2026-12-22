@@ -139,6 +139,12 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
   Codex CLI 0.179.0 golden capture (21,299 chars; `without_update_plan_instructions`
   removes the checklist-tool line because Codex 0.179 defaults
   `update_plan` off). Provenance is in `assets/gpt-5.5/provenance.json`.
+- The DSH preset system prompt resolves model-specific base instructions through
+  a `systemPrompt.variable` provider: classic models use the pinned GPT-5.5
+  prompt while Responses Lite models (`gpt-6.x`/`gpt-5.6`) use the pinned
+  per-model GPT-6 prompt, so native `openai-codex`/stock provider sessions and
+  DSH `system/message` records match the selected model instead of staying on
+  GPT-5.5.
 - Permissions wording for the active DSH policy (`danger-full-access` +
   approval `never` by default), rendered by `src/policy.js` from Codex's
   `permissions/sandbox_mode/*` and `permissions/approval_policy/*` templates

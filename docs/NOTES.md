@@ -979,6 +979,20 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     restored the bridge row to `active` and the live settings API/UI to 200
     without restarting `dsh-web`. Unit suite 708 tests pass; mock E2E 4/4
     pass.
+40. [x] **Model-specific DSH system prompt via prompt variable** — The Codex
+    preset's complete persona prefix now resolves `{{codex_instructions}}`
+    through DSH's `systemPrompt.variable` API, driven by the step's
+    `AssembleContext.modelSelection`. Classic `gpt-5.5` gets the pinned GPT-5.5
+    base prompt, while GPT-6/Responses Lite models (for example `gpt-6-luna`)
+    get the pinned per-model GPT-6 prompt; custom model-catalog instruction
+    templates still take precedence. This fixes the DSH session
+    `system/message` for native `openai-codex`/stock provider routes, which
+    previously always carried the GPT-5.5 prompt even when a GPT-6 model was
+    selected. Verified in an isolated SDK run (`gpt-6-luna` system prompt starts
+    `You are Codex, an agent based on GPT-6.`, `gpt-5.5` stays GPT-5.5);
+    unit suite 709 tests pass, mock E2E 4/4 pass, and
+    `model-switch-rlite`/`model-switch-classic`/`rlite-yield` parity scenarios
+    pass.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
