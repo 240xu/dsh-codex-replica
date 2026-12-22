@@ -1116,7 +1116,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       Guardian checkpoints, network confinement, token-budget rollover
       no-summary snapshot ordering/notice timing, and upstream default-off
       experimental features.
-    Verification: unit suite 817 pass, mock E2E 4/4; full parity matrix
+    Verification: unit suite 824 pass, mock E2E 4/4; full parity matrix
     unchanged at 184/184 plus new strict unit/integration coverage.
 47. [x] **Experimental feature feasibility ruling (continued strict wave)** —
     Re-audited every upstream default-disabled feature against the bundle

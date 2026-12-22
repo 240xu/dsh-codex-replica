@@ -35,7 +35,7 @@ Install through DSH's plugin manager — from the official npm registry so a lag
 # confirm the version exists first
 npm view @240xu/dsh-codex-replica version --registry=https://registry.npmjs.org
 
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.0 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.1 --registry=https://registry.npmjs.org
 ```
 
 Then restart the DSH process so both the Host plugin and client bundle are loaded.
@@ -78,7 +78,7 @@ For subscription-backed routes, `<environment_context>` derives `<timezone>` and
 ## Verification
 
 ```bash
-npm test                 # 817 unit tests
+npm test                 # 824 unit tests
 npm run test:mock         # 4 deterministic mock-gateway E2E suites (classic, RLite, DSH MCP/skills)
 npm run test:parity       # full 184-scenario differential matrix vs official Codex 0.179.0
 npm run test:parity:hooks # hooks scenarios only

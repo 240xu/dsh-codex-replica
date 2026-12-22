@@ -35,7 +35,7 @@
 # 先确认版本已发布
 npm view @240xu/dsh-codex-replica version --registry=https://registry.npmjs.org
 
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.0 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.1 --registry=https://registry.npmjs.org
 ```
 
 安装后重启 DSH 进程，让 Host 插件与客户端 bundle 全部加载。
@@ -76,7 +76,7 @@ Codex 预设行支持以下常用选项：
 ## 验证
 
 ```bash
-npm test                  # 817 个单元测试
+npm test                  # 824 个单元测试
 npm run test:mock         # 4 组确定性 mock gateway E2E（classic、RLite、DSH MCP/skills）
 npm run test:parity       # 对照官方 Codex 0.179.0 的 184 个场景全量差分矩阵
 npm run test:parity:hooks # 仅 hooks 场景
