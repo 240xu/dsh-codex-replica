@@ -102,6 +102,18 @@ test('V1 environment context renders legacy subagent references with nicknames',
     const context = result.messages.find((message) => message.source?.kind === 'codex-context')
     assert.ok(context)
     assert.match(contextText(context), /  <subagents>\n    - child-thread-1: Atlas\n  <\/subagents>\n<\/environment_context>$/)
+    const childAgent = agentFor('child-session-v1', 'child-session-v1', 'gpt-5.5')
+    childAgent.session.header.origin = 'subagent'
+    const childResult = await harness.listeners.get('agent/pre-step')(
+      { agent: childAgent, modelSelection: { provider: 'codex-replica' }, messages: [], signal: undefined },
+      async () => ({
+        kind: 'enter',
+        messages: [{ id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'child' }] }],
+      }),
+    )
+    const childContext = childResult.messages.find((message) => message.source?.kind === 'codex-context')
+    assert.ok(childContext)
+    assert.doesNotMatch(contextText(childContext), /<subagents>/)
   } finally {
     resetSubagentPaths()
     await rm(dir, { recursive: true, force: true })

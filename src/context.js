@@ -189,6 +189,9 @@ function subagentEnvironmentLinesFor(agent) {
     // Unknown model profiles keep the classic legacy subagent line format.
   }
   const parentInfo = lookupSubagentPath(agent?.id) ?? lookupSubagentPath(agent?.session?.id)
+  const selfIds = new Set()
+  if (agent?.id !== undefined && agent?.id !== null) selfIds.add(String(agent.id))
+  if (agent?.session?.id !== undefined && agent?.session?.id !== null) selfIds.add(String(agent.session.id))
   const parentPath = typeof parentInfo?.taskPath === 'string' && parentInfo.taskPath.length > 0
     ? parentInfo.taskPath
     : '/root'
@@ -197,6 +200,7 @@ function subagentEnvironmentLinesFor(agent) {
     const children = new Map()
     for (const entry of entries) {
       if (typeof entry.taskPath !== 'string' || typeof entry.parentPath !== 'string') continue
+      if (selfIds.has(String(entry.id)) || (entry.reference !== undefined && selfIds.has(String(entry.reference)))) continue
       if (entry.parentPath !== parentPath) continue
       const prefix = parentPath === '/' ? '/' : `${parentPath}/`
       if (!entry.taskPath.startsWith(prefix)) continue
@@ -220,9 +224,13 @@ function subagentEnvironmentLinesFor(agent) {
     }
     return lines.length > 0 ? lines.join('\n') : undefined
   }
+  // V1 thread-spawn children cannot spawn further children (agent_max_depth=1),
+  // so a non-root child never has a legacy subagent list of its own.
+  if (parentInfo?.parentPath !== undefined) return undefined
   const children = new Map()
   for (const entry of entries) {
     if (entry.taskPath !== undefined) continue
+    if (selfIds.has(String(entry.id)) || (entry.reference !== undefined && selfIds.has(String(entry.reference)))) continue
     if (entry.parentPath !== parentPath) continue
     const reference = typeof entry.reference === 'string' && entry.reference.length > 0
       ? entry.reference

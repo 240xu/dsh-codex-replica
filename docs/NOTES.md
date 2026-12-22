@@ -943,6 +943,16 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     (spawn/wait in one process, cold-resume root, queue-only send_message,
     list_agents) and a cold-load unit test (suite 707 tests); mock E2E remains
     green. Remaining: full parity rerun for final strict-diff evidence.
+37. [x] **Round 24 V1 child self-subagent regression fix and full parity
+    verification** — The new `<subagents>` environment block incorrectly
+    listed a V1 child (or its siblings) under the root path because V1 has no
+    task paths; V1 child agents now render no legacy subagent list (matching
+    `agent_max_depth=1`) and self/sibling aliases are excluded. Full parity
+    rerun completed: 136/136 scenarios pass (135 in the parallel run, and the
+    `hooks` scenario passed on sequential rerun; its parallel failure was a
+    shared transcript-log JSON race, not a protocol diff). Unit suite 707
+    tests pass, mock E2E 4/4 pass. All known model-visible parity residuals are
+    closed; only the documented host-change-only residuals remain.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
