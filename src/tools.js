@@ -1598,7 +1598,7 @@ export function registerTools(ctx, config = {}) {
             hookToolInput,
             hookCwd: launchCwd,
           }
-          const reviewBytes = Buffer.byteLength(JSON.stringify(hookToolInput), 'utf8')
+          const reviewBytes = Buffer.byteLength(JSON.stringify(hookToolInput, null, 2), 'utf8')
             + Buffer.byteLength(requirement.reason, 'utf8')
           if (reviewBytes > MAX_STDIN_APPROVAL_BYTES) {
             throw new Error('write_stdin rejected: terminal input and permission details are too large to review safely; use a smaller input or start a new terminal with fewer grants')
@@ -2137,19 +2137,25 @@ export function registerTools(ctx, config = {}) {
       }
       // Explicit legacy fallback for compositions/tests without ctx.tools.execute.
       const nestedExec = callId === undefined ? exec : { ...exec, callId }
+      const rewrite = typeof callId === 'string' && callId.length > 0
+        ? consumeHookInputRewrite(callId, sessionKey)
+        : undefined
+      const fallbackArgs = rewrite === undefined
+        ? (args ?? {})
+        : applyHookInputRewrite(dshName, args ?? {}, rewrite)
       if (dshName === 'exec_command') {
-        const text = await executeExecCommand(nestedExec, args ?? {}, signal)
+        const text = await executeExecCommand(nestedExec, fallbackArgs, signal)
         return parseExecResult(text)
       }
       if (dshName === 'write_stdin') {
-        const text = await executeWriteStdin(nestedExec, args ?? {}, signal)
+        const text = await executeWriteStdin(nestedExec, fallbackArgs, signal)
         return parseExecResult(text)
       }
       if (dshName === 'apply_patch') {
-        return await executeApplyPatch(nestedExec, String(args?.input ?? ''), signal)
+        return await executeApplyPatch(nestedExec, String(fallbackArgs?.input ?? ''), signal)
       }
       if (dshName === 'view_image') {
-        const loaded = await readViewImageFile(ctx, exec, String(args?.path ?? ''), cwd, { saveAttachment: false })
+        const loaded = await readViewImageFile(ctx, exec, String(fallbackArgs?.path ?? ''), cwd, { saveAttachment: false })
         return { image_url: `data:${loaded.mediaType};base64,${loaded.data.toString('base64')}` }
       }
       throw new Error(`${dshName} is unavailable without ctx.tools.execute in this composition`)

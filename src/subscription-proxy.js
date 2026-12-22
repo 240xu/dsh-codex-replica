@@ -52,10 +52,16 @@ export async function resolveSubscriptionProxyPlan(ctx, {
   env = process.env,
   profileDir,
 } = {}) {
+  const activeAccount = await resolveActiveSubscriptionAccountId(ctx)
   const resolvedAccount = accountId
-    ?? await resolveActiveSubscriptionAccountId(ctx)
+    ?? activeAccount
     ?? sessionSubscriptionAccountId(sessionId)
-  const plan = resolveAccountProxyCandidates({ env, profileDir, ctx, accountId: resolvedAccount })
+  let plan = resolveAccountProxyCandidates({ env, profileDir, ctx, accountId: resolvedAccount })
+  if (plan.source !== 'account-proxy' && plan.source !== 'env'
+    && typeof activeAccount === 'string' && activeAccount.length > 0
+    && activeAccount !== resolvedAccount) {
+    plan = resolveAccountProxyCandidates({ env, profileDir, ctx, accountId: activeAccount })
+  }
   const subagent = isSubagent ?? sessionLooksLikeSubagent(ctx, sessionId)
   return {
     ...plan,

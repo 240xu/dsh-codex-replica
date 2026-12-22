@@ -3643,8 +3643,8 @@ export async function* streamResponses(ctx, options, config = {}) {
         ...(authProxy === undefined ? {} : { __proxy: authProxy }),
         __signal: options.signal,
       })
-      if (subscriptionAuth?.accountId !== undefined) {
-        rememberSessionSubscriptionAccount(options.sessionId, subscriptionAuth.accountId)
+      if (typeof subscriptionAuth?.vaultAccountId === 'string' && subscriptionAuth.vaultAccountId.length > 0) {
+        rememberSessionSubscriptionAccount(options.sessionId, subscriptionAuth.vaultAccountId)
       }
     } catch (error) {
       yield failureChunk(error?.message ?? String(error), options.signal)
@@ -4017,7 +4017,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (proxy === undefined) {
         const plan = await resolveSubscriptionProxyPlan(ctx, {
           sessionId: options.sessionId,
-          accountId: subscriptionAuth?.accountId,
+          accountId: subscriptionAuth?.vaultAccountId,
           isSubagent: sessionLooksLikeSubagent(ctx, options.sessionId),
           env: config.env ?? process.env,
         })

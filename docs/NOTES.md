@@ -1147,7 +1147,11 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     account's proxy candidates. Added regression coverage for active-vault
     credential switching, stale session-cache proxy precedence, end-to-end
     `streamResponses` header/token switching, and per-call imagegen auth/proxy
-    resolution.
+    resolution. The transport now carries the vault account id separately
+    from the OpenAI JWT `chatgpt-account-id` (`auth.vaultAccountId`) when
+    selecting account proxies and populating the session cache, and an
+    explicit/proxy-id namespace miss falls back to the active vault account
+    entry instead of silently using the default proxy.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

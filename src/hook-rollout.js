@@ -1824,6 +1824,7 @@ function buildRolloutEntries(session, options = {}) {
       activeCompaction = {
         startSeq: event.seq ?? 0,
         turnId: compactionTurnId,
+        synthetic: syntheticCompactionTurn,
         startTime: timestampMs,
         summary: undefined,
         shadowedSeqs: [],
@@ -1911,6 +1912,15 @@ function buildRolloutEntries(session, options = {}) {
         }
       }
       if (event?.data?.error === undefined) lastCompactionEndSeq = event.seq ?? lastCompactionEndSeq
+      if (event?.data?.error !== undefined && activeCompaction?.synthetic === true
+        && typeof activeCompaction.turnId === 'string' && activeCompaction.turnId.length > 0) {
+        push(timestampMs, 'event_msg', {
+          type: 'task_complete',
+          root_turn_id: activeCompaction.turnId,
+          turn_id: activeCompaction.turnId,
+          last_agent_message: null,
+        })
+      }
       activeCompaction = null
       compactionSummaryText = undefined
       compactionCheckpointText = undefined

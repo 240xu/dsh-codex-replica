@@ -167,6 +167,7 @@ test('resolveSubscriptionAuth follows active-vault account switches between requ
   const fetchImpl = async () => { fetched += 1; throw new Error('must not refresh a fresh switched account') }
   const first = await resolveSubscriptionAuthWithCredentials(credentials, { env: ENV, now: 1_000_000, fetchImpl })
   assert.equal(first.email, 'first@example.com')
+  assert.equal(first.vaultAccountId, 'account-1')
   await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, (record) => {
     record.payload.activeId = 'account-2'
     return record
@@ -174,6 +175,7 @@ test('resolveSubscriptionAuth follows active-vault account switches between requ
   const second = await resolveSubscriptionAuthWithCredentials(credentials, { env: ENV, now: 1_000_000, fetchImpl })
   assert.equal(second.email, 'second@example.com')
   assert.equal(second.accountId, 'acct_second')
+  assert.equal(second.vaultAccountId, 'account-2')
   assert.equal(second.access, secondCredential.access)
   assert.equal(fetched, 0)
 })
@@ -211,6 +213,13 @@ test('resolveSubscriptionProxyPlan prefers the current active account and proxy 
       const second = await resolveSubscriptionProxyPlan(ctx, { sessionId: 'sess-switch', env: {} })
       assert.equal(second.accountId, 'account-2')
       assert.equal(second.proxy, 'http://127.0.0.1:32222/')
+      const mismatched = await resolveSubscriptionProxyPlan(ctx, {
+        sessionId: 'sess-switch',
+        accountId: 'acct_openai_not_vault_id',
+        env: {},
+      })
+      assert.equal(mismatched.source, 'account-proxy')
+      assert.equal(mismatched.proxy, 'http://127.0.0.1:32222/')
     } finally {
       resetSessionSubscriptionAccountsForTest()
     }

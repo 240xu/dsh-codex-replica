@@ -168,7 +168,6 @@ test('streamResponses subscription follows active account and account proxy swit
     const stateFile = join(stateDir, 'account-proxies.json')
     const writeProxies = async () => writeFile(stateFile, JSON.stringify({
       version: 1,
-      defaultProxy: 'http://127.0.0.1:27891',
       accounts: {
         'account-1': { primary: 'http://127.0.0.1:31111' },
         'account-2': { primary: 'http://127.0.0.1:32222' },
@@ -219,7 +218,10 @@ test('streamResponses subscription follows active account and account proxy swit
       auth: 'subscription',
       provider: 'codex-replica-subscription',
       baseURL: 'https://chatgpt.com/backend-api',
-      env: {},
+      env: {
+        DSH_HOME: dir,
+        DSH_CODEX_SUBSCRIPTION_PROXY_FILE: join(dir, 'missing.proxy'),
+      },
       __fetch: async (url, init) => {
         calls.push({ url, init })
         return sseResponse([

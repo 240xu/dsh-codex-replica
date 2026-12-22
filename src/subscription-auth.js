@@ -701,6 +701,9 @@ export async function resolveSubscriptionAuthWithCredentials(credentials, option
     return {
       access: credential.access,
       accountId,
+      ...(resolved.source === 'vault' && typeof resolved.accountId === 'string'
+        ? { vaultAccountId: resolved.accountId }
+        : {}),
       email: credential.email ?? emailFromAccessToken(credential.access),
       expires: credential.expires,
       fedramp: isFedrampAccessToken(credential.access),
