@@ -38,7 +38,15 @@ import {
   resolveEnvironmentTimezone,
 } from './environment-timezone.js'
 import { sessionEnvironmentTimezone } from './proxy-timezone.js'
-import { applyRoleTextConfig, loadMultiAgentConfig } from './multi-agent-config.js'
+import * as multiAgentConfigModule from './multi-agent-config.js'
+
+// HMR can re-import this file while the Host still has the previous
+// multi-agent-config namespace; keep the import link safe and degrade to the
+// default role text when the newer helper is absent.
+const loadMultiAgentConfig = multiAgentConfigModule.loadMultiAgentConfig
+const applyRoleTextConfig = typeof multiAgentConfigModule.applyRoleTextConfig === 'function'
+  ? multiAgentConfigModule.applyRoleTextConfig
+  : (text) => text
 
 function xmlEscape(value) {
   return String(value)

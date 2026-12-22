@@ -967,6 +967,18 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     shaping labels follow sentence case, zh discard reads 放弃修改, and the
     provider-id hint no longer says “新”. Unit suite 708 tests pass; mock E2E
     4/4 pass.
+39. [x] **Live Host HMR stale-namespace recovery** — A long-lived `dsh-web`
+    process started before `multi-agent-config.js` gained
+    `applyRoleTextConfig` kept the older cached namespace. After HMR
+    re-imported `responses-transport.js`, the bridge row failed to link
+    (`does not provide an export named 'applyRoleTextConfig'`), showed 未运行,
+    and made `/api/codex-replica/bridge` return 404 in the live UI.
+    `responses-transport.js` and `shadow-context.js` now use HMR-safe namespace
+    imports with an identity fallback for older cached namespaces (matching
+    the existing `exec-sessions` pattern); recomposing the live profile
+    restored the bridge row to `active` and the live settings API/UI to 200
+    without restarting `dsh-web`. Unit suite 708 tests pass; mock E2E 4/4
+    pass.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

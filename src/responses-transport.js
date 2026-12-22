@@ -101,7 +101,7 @@ import {
   sessionLooksLikeSubagent,
 } from './subscription-proxy.js'
 import { serviceTierForSession, spawnedAgentSettings } from './multi-agent-runtime.js'
-import { applyRoleTextConfig, loadMultiAgentConfig } from './multi-agent-config.js'
+import * as multiAgentConfigModule from './multi-agent-config.js'
 import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING } from './codex-headers.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
@@ -109,6 +109,13 @@ import * as execSessionsModule from './exec-sessions.js'
 const commandSessionsSnapshot = typeof execSessionsModule.commandSessionsSnapshot === 'function'
   ? execSessionsModule.commandSessionsSnapshot
   : () => []
+// Same HMR-safe pattern for multi-agent-config: an already-running Host may
+// still hold the previous namespace while a re-imported transport needs newer
+// exports. Missing role-text shaping degrades to the default role text.
+const loadMultiAgentConfig = multiAgentConfigModule.loadMultiAgentConfig
+const applyRoleTextConfig = typeof multiAgentConfigModule.applyRoleTextConfig === 'function'
+  ? multiAgentConfigModule.applyRoleTextConfig
+  : (text) => text
 
 const APPLY_PATCH_GRAMMAR_PATH = fileURLToPath(
   new URL('../assets/gpt-5.5/apply_patch.lark', import.meta.url),
