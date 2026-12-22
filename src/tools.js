@@ -1165,6 +1165,8 @@ export function registerTools(ctx, config = {}) {
         entry?.activation?.childId,
         entry?.activation?.sessionId,
         entry?.activation?.childSessionId,
+        entry?.handle?.agent?.id,
+        entry?.handle?.agent?.session?.id,
       ]
       if (childIds.some((id) => id !== undefined && ids.has(String(id)))) {
         trackedChild = true
@@ -1173,6 +1175,7 @@ export function registerTools(ctx, config = {}) {
     }
     if (!trackedChild) {
       for (const id of ids) {
+        try { multiAgents.get(id)?.disposeEvents?.() } catch { /* ignore */ }
         multiAgents.delete(id)
         pendingDeliveries.delete(id)
         nicknamePools.delete(id)
@@ -1195,6 +1198,7 @@ export function registerTools(ctx, config = {}) {
         const parentId = entry.parentId === undefined ? '' : String(entry.parentId)
         const rootId = entry.rootId === undefined ? '' : String(entry.rootId)
         if (ids.has(parentId) || ids.has(rootId)) {
+          try { entry.disposeEvents?.() } catch { /* ignore */ }
           multiAgents.delete(childId)
           pendingDeliveries.delete(childId)
           codeModeStores.delete(childId)
@@ -3229,6 +3233,7 @@ export function registerTools(ctx, config = {}) {
         for (const id of targets.reverse()) {
           const owned = multiAgents.get(id)
           if (owned === undefined) continue
+          try { owned.disposeEvents?.() } catch { /* ignore */ }
           if (owned.handle !== undefined) await owned.handle.dispose()
           else await owned.activation.dispose()
           multiAgents.delete(id)
@@ -3370,8 +3375,13 @@ export function registerTools(ctx, config = {}) {
             else if (typeof parent.inject === 'function') parent.inject(message)
           }
           try {
-            if (typeof resumedAgent?.ctx?.on === 'function') resumedAgent.ctx.on('session/event', onResumedEvent)
-            else if (typeof ctx.on === 'function') ctx.on('session/event', onResumedEvent)
+            let disposeResumedEvent
+            if (typeof resumedAgent?.ctx?.on === 'function') disposeResumedEvent = resumedAgent.ctx.on('session/event', onResumedEvent)
+            else if (typeof ctx.on === 'function') disposeResumedEvent = ctx.on('session/event', onResumedEvent)
+            if (typeof disposeResumedEvent === 'function') {
+              const current = multiAgents.get(id)
+              if (current !== undefined) current.disposeEvents = disposeResumedEvent
+            }
           } catch {
             // Best-effort completion notification for an explicitly resumed agent.
           }
@@ -4062,6 +4072,9 @@ export function registerTools(ctx, config = {}) {
       try { controller.abort() } catch { /* ignore */ }
     }
     pendingAsyncAsks.clear()
+    for (const entry of multiAgents.values()) {
+      try { entry?.disposeEvents?.() } catch { /* ignore */ }
+    }
     const results = []
     for (const dispose of disposers.reverse()) {
       try { results.push(dispose()) } catch { /* ignore */ }
