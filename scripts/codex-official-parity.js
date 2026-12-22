@@ -5382,6 +5382,55 @@ function rliteMultiAgentFollowupScenario() {
   }
 }
 
+function rliteMultiAgentEnvironmentIdsScenario(environmentIds = [], { forkTurns } = {}) {
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'workspace-write',
+    prompt: 'Spawn a child with an explicit environment grant, wait for it, and report.',
+    codexHomeFiles: {
+      'config.toml': `[features.multi_agent_v2]
+expose_spawn_agent_environment_ids = true
+`,
+    },
+    fixture: {
+      maxRequests: 20,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_wait_env_1' },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_spawn_env_1', notContains: 'call_wait_env_1' },
+          output: [{
+            id: 'fc_wait_env_1', type: 'function_call', status: 'completed', call_id: 'call_wait_env_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', notContains: 'call_spawn_env_1' },
+          output: [{
+            id: 'fc_spawn_env_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_env_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({
+              task_name: 'worker',
+              environment_ids: environmentIds,
+              ...(forkTurns === undefined ? {} : { fork_turns: forkTurns }),
+              message: 'Reply with exactly CHILD-OK. Do not call any tools.',
+            }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
 function ttyScenario() {
   const writeStdin = (step, extra) => ({
     when: { toolOutputRegex: 'Process running with session ID (\\d+)' },
@@ -10207,6 +10256,12 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMultiAgentScenario()]
   : args.scenario === 'rlite-multiagent-followup'
     ? [rliteMultiAgentFollowupScenario()]
+  : args.scenario === 'rlite-multiagent-environment-ids'
+    ? [rliteMultiAgentEnvironmentIdsScenario(['missing-environment'])]
+  : args.scenario === 'rlite-multiagent-environment-ids-empty'
+    ? [rliteMultiAgentEnvironmentIdsScenario([])]
+  : args.scenario === 'rlite-multiagent-environment-ids-none-fork'
+    ? [rliteMultiAgentEnvironmentIdsScenario([], { forkTurns: 'none' })]
   : args.scenario === 'rlite-multiagent-list'
     ? [rliteMultiAgentListScenario()]
   : args.scenario === 'rlite-multiagent-messages'
@@ -10262,6 +10317,9 @@ const scenarios = args.scenario === 'tools'
       classicMultiAgentResumeScenario(),
       rliteMultiAgentScenario(),
       rliteMultiAgentFollowupScenario(),
+      rliteMultiAgentEnvironmentIdsScenario(['missing-environment']),
+      rliteMultiAgentEnvironmentIdsScenario([]),
+      rliteMultiAgentEnvironmentIdsScenario([], { forkTurns: 'none' }),
       rliteMultiAgentListScenario(),
       rliteMultiAgentMessagesScenario(),
       rliteMultiAgentMessagesPlaintextScenario(),

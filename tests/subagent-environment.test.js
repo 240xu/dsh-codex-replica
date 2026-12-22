@@ -150,3 +150,41 @@ test('subagent-only changes do not trigger an environment diff, but env changes 
     await rm(dir2, { recursive: true, force: true })
   }
 })
+
+test('a child with an empty environment grant renders the no-environment context', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const { rememberSubagentPath, resetSubagentPaths } = await import('../src/subagent-paths.js')
+  resetSubagentPaths()
+  const dir = await mkdtemp(join(tmpdir(), 'codex-no-environment-'))
+  try {
+    rememberSubagentPath('root-no-env', { taskPath: '/root', rootId: 'root-no-env', name: 'root' })
+    rememberSubagentPath('child-no-env', {
+      taskPath: '/root/worker',
+      parentPath: '/root',
+      rootId: 'root-no-env',
+      name: 'worker',
+      nickname: 'Atlas',
+      reference: 'child-1',
+      environmentIds: [],
+    })
+    const harness = createHarness({ current: dir }, 'gpt-6.3-astra')
+    registerContext(harness.ctx, harness.state)
+    const agent = agentFor('child-no-env', 'child-session-no-env', 'gpt-6.3-astra')
+    agent.session.header.origin = 'subagent'
+    const result = await harness.listeners.get('agent/pre-step')(
+      { agent, modelSelection: { provider: 'codex-replica' }, messages: [], signal: undefined },
+      async () => ({
+        kind: 'enter',
+        messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    )
+    const context = result.messages.find((message) => message.source?.kind === 'codex-context')
+    assert.ok(context)
+    const text = contextText(context)
+    assert.match(text, /^<environment_context>\n  <current_date>\d{4}-\d{2}-\d{2}<\/current_date>\n  <timezone>[^<]+<\/timezone>\n<\/environment_context>$/)
+    assert.doesNotMatch(text, /<cwd>|<shell>|<filesystem>|<environments>/)
+  } finally {
+    resetSubagentPaths()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

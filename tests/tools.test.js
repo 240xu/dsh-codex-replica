@@ -3449,3 +3449,56 @@ test('view_image consumes a PreToolUse updatedInput rewrite before reading the f
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('spawn_agent validates environment_ids and propagates empty grants to the child', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const codexHome = await mkdtemp(join(tmpdir(), 'codex-env-ids-'))
+  try {
+    await writeFile(join(codexHome, 'config.toml'), '[features.multi_agent_v2]\nexpose_spawn_agent_environment_ids = true\n')
+    const tools = new Map()
+    let activations = 0
+    const ctx = {
+      tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+      get(name) {
+        if (name === 'subagents') {
+          return {
+            async startActivation() {
+              activations += 1
+              return { childId: `env-child-${activations}`, name: `env-agent-${activations}`, result: new Promise(() => {}), async dispose() {} }
+            },
+          }
+        }
+        return undefined
+      },
+      effect() {},
+    }
+    registerTools(ctx, { codexHome })
+    const spawn = tools.get('spawn_agent')
+    const agent = { id: 'env-parent', session: { id: 'env-parent-session' } }
+    await assert.rejects(
+      () => spawn.execute({
+        task_name: 'worker',
+        fork_turns: 'none',
+        environment_ids: ['missing-environment'],
+        message: 'do it',
+      }, { agent, signal: undefined }),
+      /unknown turn environment id `missing-environment`/,
+    )
+    assert.equal(activations, 0)
+    const result = await spawn.execute({
+      task_name: 'worker',
+      fork_turns: 'none',
+      environment_ids: [],
+      message: 'do it',
+    }, { agent, signal: undefined })
+    assert.deepEqual(JSON.parse(result).task_name, '/root/worker')
+    const { lookupSubagentPath } = await import('../src/subagent-paths.js')
+    const { spawnedAgentSettings } = await import('../src/multi-agent-runtime.js')
+    assert.deepEqual(lookupSubagentPath('env-child-1')?.environmentIds, [])
+    assert.deepEqual(spawnedAgentSettings('env-child-1')?.environmentIds, [])
+  } finally {
+    await rm(codexHome, { recursive: true, force: true })
+  }
+})

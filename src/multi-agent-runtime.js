@@ -27,6 +27,9 @@ export function rememberSpawnedAgentSettings(ids, settings) {
           : undefined,
       }
       : undefined,
+    environmentIds: Array.isArray(settings?.environmentIds)
+      ? settings.environmentIds.filter((id) => typeof id === 'string')
+      : undefined,
   }
   if (normalized.features !== undefined && Object.keys(normalized.features).length === 0) normalized.features = undefined
   if (normalized.skills !== undefined
@@ -41,7 +44,8 @@ export function rememberSpawnedAgentSettings(ids, settings) {
       && normalized.roleName === undefined
       && normalized.developerInstructions === undefined
       && normalized.features === undefined
-      && normalized.skills === undefined) {
+      && normalized.skills === undefined
+      && normalized.environmentIds === undefined) {
       sessions.delete(key)
     } else {
       sessions.set(key, normalized)

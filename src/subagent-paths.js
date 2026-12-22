@@ -20,6 +20,7 @@ export function rememberSubagentPath(id, info) {
     name: info?.name,
     nickname: info?.nickname,
     reference: info?.reference,
+    environmentIds: Array.isArray(info?.environmentIds) ? [...info.environmentIds] : undefined,
   })
 }
 

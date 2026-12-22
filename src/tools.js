@@ -2412,6 +2412,19 @@ export function registerTools(ctx, config = {}) {
         if (args.environment_ids !== undefined && !multiAgentConfig.v2.exposeSpawnAgentEnvironmentIds) {
           throw new Error('environment_ids is disabled')
         }
+        if (args.environment_ids !== undefined) {
+          if (!Array.isArray(args.environment_ids)) {
+            throw new Error('environment_ids must be an array of strings')
+          }
+          for (const environmentId of args.environment_ids) {
+            if (typeof environmentId !== 'string') {
+              throw new Error('environment_ids must be an array of strings')
+            }
+            if (environmentId !== 'local') {
+              throw new Error(`unknown turn environment id \`${environmentId}\``)
+            }
+          }
+        }
         let content
         let labelText
         let provider
@@ -2511,6 +2524,14 @@ export function registerTools(ctx, config = {}) {
         rememberSubagentPath(callerId, callerPathInfo)
         if (callerSessionId !== undefined && callerSessionId !== callerId) {
           rememberSubagentPath(callerSessionId, callerPathInfo)
+        }
+        const callerGrantInfo = lookupSubagentPath(callerId)
+          ?? (callerSessionId !== undefined ? lookupSubagentPath(callerSessionId) : undefined)
+        const effectiveEnvironmentIds = args.environment_ids !== undefined
+          ? [...new Set(args.environment_ids)]
+          : (Array.isArray(callerGrantInfo?.environmentIds) ? [...callerGrantInfo.environmentIds] : undefined)
+        if (effectiveEnvironmentIds !== undefined) {
+          spawnedSettings.environmentIds = effectiveEnvironmentIds
         }
         let dshAgentName
         if (rliteSpawn) {
@@ -2632,6 +2653,7 @@ export function registerTools(ctx, config = {}) {
           name: activation.name,
           nickname: agentNickname,
           reference: activation.sessionId ?? activation.childId ?? reservedChildId,
+          environmentIds: effectiveEnvironmentIds,
         }
         for (const childKey of [
           reservedChildId,

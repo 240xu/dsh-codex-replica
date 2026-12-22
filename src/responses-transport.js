@@ -1226,6 +1226,21 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     && (sessionOrigin === 'subagent'
       || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0))
   const spawnedSettings = spawnedAgentSettings(options.sessionId)
+  const childNoEnvironment = isSubagent
+    && Array.isArray(spawnedSettings?.environmentIds)
+    && !spawnedSettings.environmentIds.includes('local')
+  const noEnvironmentPermissionPolicy = () => {
+    const parentApproval = typeof config.__permissionText === 'string'
+      && config.__permissionText.includes('# Escalation Requests')
+      ? 'ask'
+      : (config.__policy?.approval ?? 'never')
+    return {
+      ...(config.__policy ?? {}),
+      approval: parentApproval,
+      workspaceRoot: undefined,
+      additionalWritableRoots: [],
+    }
+  }
   if (isSubagent && spawnedSettings?.features !== undefined) {
     const disabledTools = new Set()
     if (spawnedSettings.features.shell_tool === false) {
@@ -1304,6 +1319,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       // the escalation instructions with the "Approval policy is currently
       // never..." template.
       permissions = permissionTextFor({ ...config.__policy, approval: 'never' })
+    }
+    if (childNoEnvironment) {
+      permissions = permissionTextFor(noEnvironmentPermissionPolicy())
     }
     if (permissions !== undefined) {
       const content = []
@@ -1604,6 +1622,51 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         id: stableId('msg', removedText),
         role: 'developer',
         content: [{ type: 'input_text', text: removedText }],
+      })
+    }
+    if (childNoEnvironment) {
+      const permissions = permissionTextFor(noEnvironmentPermissionPolicy())
+      const permissionBlock = `<permissions instructions>\n${permissions}\n</permissions instructions>`
+      input.push({
+        type: 'message',
+        id: stableId('msg', permissionBlock),
+        role: 'developer',
+        content: [{ type: 'input_text', text: permissionBlock }],
+      })
+      let timezone
+      let currentDate
+      for (const item of parentInput) {
+        if (!Array.isArray(item?.content)) continue
+        for (const part of item.content) {
+          if (typeof part?.text !== 'string' || !part.text.includes('<environment_context>')) continue
+          const timezoneMatch = /<timezone>([^<]*)<\/timezone>/.exec(part.text)
+          const dateMatch = /<current_date>([^<]*)<\/current_date>/.exec(part.text)
+          if (timezoneMatch !== null && timezone === undefined) timezone = timezoneMatch[1]
+          if (dateMatch !== null && currentDate === undefined) currentDate = dateMatch[1]
+        }
+      }
+      if (timezone === undefined) {
+        try {
+          timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Etc/UTC'
+        } catch {
+          timezone = 'Etc/UTC'
+        }
+      }
+      if (currentDate === undefined) currentDate = new Date().toISOString().slice(0, 10)
+      const environmentBlock = [
+        '<environment_context>',
+        '  <environments>',
+        '    <environment id="local" status="unavailable" />',
+        '  </environments>',
+        `  <current_date>${currentDate}</current_date>`,
+        `  <timezone>${timezone}</timezone>`,
+        '</environment_context>',
+      ].join('\n')
+      input.push({
+        type: 'message',
+        id: stableId('msg', environmentBlock),
+        role: 'user',
+        content: [{ type: 'input_text', text: environmentBlock }],
       })
     }
     const forkSkillsParts = []

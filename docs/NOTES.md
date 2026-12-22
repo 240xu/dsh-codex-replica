@@ -914,6 +914,22 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     history normalization and probe-time history mapping) verifying a
     multi-turn parent/child flow. Remaining: environment filtering with
     environment_ids, queue-only cold send_message.
+35. [x] **Round 22 MultiAgentV2 environment_ids filtering** — `spawn_agent`
+    now validates explicit `environment_ids` against the ready local
+    environment (`local`), returning the official
+    `unknown turn environment id \`<id>\`` error for unknown IDs and rejecting
+    non-array values. Empty grants propagate through spawned settings and the
+    shared subagent path registry to descendants. Children with an empty grant
+    render official no-environment contexts: full-history fork children append
+    a no-root permissions developer message plus the
+    `<environments><environment id="local" status="unavailable" /></environments>`
+    context before role/mode/task blocks; non-fork children render only
+    current_date/timezone and use the no-workspace-root permission text in their
+    base developer block. Added unit tests (suite 706 tests) and parity
+    scenarios `rlite-multiagent-environment-ids` (invalid grant),
+    `rlite-multiagent-environment-ids-empty` (full-history fork), and
+    `rlite-multiagent-environment-ids-none-fork`; all pass along with role and
+    followup scenarios. Remaining: queue-only cold send_message.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
