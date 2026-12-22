@@ -44,7 +44,30 @@ export function formatAgentModelOverrides(parentModel, options = {}) {
 }
 
 export function parentModelFromAgent(agent) {
-  return agent?.session?.header?.config?.model
-    ?? agent?.session?.model
-    ?? agent?.model
+  const candidates = []
+  try {
+    const current = agent?.model?.current?.()
+    if (typeof current === 'string' && current.length > 0) candidates.push(current)
+    if (typeof current?.model === 'string' && current.model.length > 0) candidates.push(current.model)
+  } catch {
+    // Real DSH AgentModel accessors may throw while the agent is detaching.
+  }
+  try {
+    const headerModel = agent?.session?.requestHeader?.()?.config?.model
+    if (typeof headerModel === 'string' && headerModel.length > 0) candidates.push(headerModel)
+  } catch {
+    // Fall through to the durable session header.
+  }
+  try {
+    const headerModel = agent?.session?.header?.config?.model
+    if (typeof headerModel === 'string' && headerModel.length > 0) candidates.push(headerModel)
+  } catch {
+    // Best effort only.
+  }
+  const sessionModel = agent?.session?.model
+  if (typeof sessionModel === 'string' && sessionModel.length > 0) candidates.push(sessionModel)
+  if (typeof agent?.model === 'string' && agent.model.length > 0) candidates.push(agent.model)
+  const optionsModel = agent?.options?.model
+  if (typeof optionsModel === 'string' && optionsModel.length > 0) candidates.push(optionsModel)
+  return candidates[0]
 }

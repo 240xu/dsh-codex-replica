@@ -13,12 +13,13 @@
 // after compaction-basic's listener in this preset.
 
 import { randomUUID } from 'node:crypto'
-import { performTokenBudgetReset } from './context.js'
+import { performTokenBudgetReset, resolveEnvironmentTimezoneForReset } from './context.js'
 import { getTokenBudgetRuntimeConfig, getTokenBudgetRuntimeRawConfig, resolveTokenBudgetForModel, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
 import {
   clearCompactionHooksHandledForSession,
   markCompactionHooksHandled,
   markCompactionHooksHandledForSession,
+  queueSessionStartSource,
   runCompactionHook,
 } from './hooks.js'
 import {
@@ -614,6 +615,7 @@ export function apply(ctx, config = {}) {
     engine.compactRegion = async function compactRegion(start, end, agent, signal) {
       const trigger = currentTrigger ?? 'auto'
       const cwd = cwdFor(agent)
+      const compactSessionId = String(agent?.session?.id ?? agent?.id ?? '')
       const pre = await runCompactionHook(agent, 'PreCompact', trigger, {
         ...hookOptions,
         cwd,
@@ -647,6 +649,9 @@ export function apply(ctx, config = {}) {
       } else {
         result = await callOriginalCompactRegion(start, end)
       }
+      if (result !== null && result !== undefined && compactSessionId.length > 0) {
+        queueSessionStartSource(compactSessionId, 'compact')
+      }
       setCompactionCarryover(agentKey(agent), carryover)
       const post = await runCompactionHook(agent, 'PostCompact', trigger, {
         ...hookOptions,
@@ -671,6 +676,15 @@ export function apply(ctx, config = {}) {
         const effectiveTokenBudget = resolveTokenBudgetForModel(budgetModel, {
           config: getTokenBudgetRuntimeRawConfig(),
         }) ?? getTokenBudgetRuntimeConfig()
+        let resetEnvironmentTimezone
+        try {
+          resetEnvironmentTimezone = await resolveEnvironmentTimezoneForReset(agent, ctx, {})
+        } catch {
+          resetEnvironmentTimezone = undefined
+        }
+        const timezoneOption = resetEnvironmentTimezone === undefined
+          ? {}
+          : { environmentTimezone: resetEnvironmentTimezone }
         try {
           const reset = () => performTokenBudgetReset(agent, ctx, {
             trigger: 'manual',
@@ -680,6 +694,7 @@ export function apply(ctx, config = {}) {
             hookOptions,
             model: budgetModel,
             flush: true,
+            ...timezoneOption,
           })
           if (typeof agent?.runMaintenance === 'function') {
             task = agent.runMaintenance(async (agentSignal) => {
@@ -694,6 +709,7 @@ export function apply(ctx, config = {}) {
                   hookOptions,
                   model: budgetModel,
                   flush: true,
+                  ...timezoneOption,
                 })
               } catch (error) {
                 if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) {
@@ -812,6 +828,7 @@ export function apply(ctx, config = {}) {
                   })
                   const endEvent = session.append('compaction/end', lifecycle)
                   closed = true
+                  queueSessionStartSource(manualSessionId, 'compact')
                   committed = {
                     compactionId,
                     ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
@@ -873,6 +890,7 @@ export function apply(ctx, config = {}) {
           }
         }
         if (result === null || result === undefined) return result
+        queueSessionStartSource(String(manualSessionId), 'compact')
         setCompactionCarryover(agentKey(agent), carryover)
         const post = await runCompactionHook(agent, 'PostCompact', 'manual', {
           ...hookOptions,

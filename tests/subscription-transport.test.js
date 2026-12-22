@@ -3,9 +3,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { streamResponses } from '../src/responses-transport.js'
 
-function sseResponse(events) {
+function sseResponse(events, headers = {}) {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
-  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream', ...headers } })
 }
 
 const baseOptions = {
@@ -61,7 +61,8 @@ test('streamResponses subscription mode posts the Codex-shaped body to ChatGPT w
   assert.equal(calls[0].url, 'https://chatgpt.com/backend-api/codex/responses')
   assert.equal(calls[0].init.headers.Authorization, 'Bearer sub-token')
   assert.equal(calls[0].init.headers['chatgpt-account-id'], 'acct-sub')
-  assert.equal(calls[0].init.headers['OpenAI-Beta'], 'responses=experimental')
+  assert.equal(calls[0].init.headers['OpenAI-Beta'], undefined)
+  assert.equal(calls[0].init.headers['x-codex-routing-hint'], 'model=gpt-6.3-astra')
   assert.equal(calls[0].init.headers['session-id'], 'session-sub-test')
   assert.equal(calls[0].init.headers['x-openai-internal-codex-responses-lite'], 'true')
   const body = JSON.parse(calls[0].init.body)
@@ -84,6 +85,64 @@ test('streamResponses subscription mode posts the Codex-shaped body to ChatGPT w
   assert.equal(body.input[4].role, 'developer')
   assert.ok(body.input[4].content[0].text.startsWith('<multi_agent_mode>'))
   assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'))
+})
+
+test('streamResponses subscription replays x-codex-turn-state within a turn and resets on the next turn', async () => {
+  const calls = []
+  const okEvents = () => [
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+    { type: 'response.output_item.done', output_index: 0, item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }], status: 'completed' } },
+    { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+  ]
+  const responses = [
+    sseResponse(okEvents(), { 'x-codex-turn-state': 'ts-1' }),
+    sseResponse(okEvents(), { 'x-codex-turn-state': 'ts-2' }),
+    sseResponse(okEvents(), { 'x-codex-turn-state': 'ts-3' }),
+    sseResponse(okEvents()),
+  ]
+  const config = {
+    auth: 'subscription',
+    provider: 'codex-replica-subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+    __state: { sessions: new Map() },
+    __subscriptionAuth: { access: 'sub-token', accountId: 'acct-sub', fedramp: false },
+    __proxy: new URL('http://127.0.0.1:27891'),
+    __fetch: async (url, init) => {
+      calls.push({ url, init })
+      return responses.shift()
+    },
+  }
+  const ctx = { get() { return undefined } }
+  const first = [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'run' }] }]
+  const followUp = [
+    ...first,
+    { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', id: 'call_1', name: 'exec_command', arguments: '{}' }] },
+    { role: 'tool', source: { kind: 'tool', callId: 'call_1' }, toolCallId: 'call_1', content: [{ type: 'text', text: 'ok' }] },
+  ]
+  const nextTurn = [{ role: 'user', source: { kind: 'user' }, id: 'u2', content: [{ type: 'text', text: 'again' }] }]
+  const nextFollowUp = [
+    ...nextTurn,
+    { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'tool-call', id: 'call_2', name: 'exec_command', arguments: '{}' }] },
+    { role: 'tool', source: { kind: 'tool', callId: 'call_2' }, toolCallId: 'call_2', content: [{ type: 'text', text: 'ok' }] },
+  ]
+  const run = async (messages) => {
+    for await (const _ of streamResponses(ctx, {
+      model: 'gpt-6.3-astra',
+      sessionId: 'session-turn-state',
+      messages,
+      tools: [],
+    }, config)) { /* drain */ }
+  }
+  await run(first)
+  await run(followUp)
+  await run(nextTurn)
+  await run(nextFollowUp)
+  assert.equal(calls.length, 4)
+  assert.equal(calls[0].init.headers['x-codex-turn-state'], undefined)
+  assert.equal(calls[1].init.headers['x-codex-turn-state'], 'ts-1')
+  assert.equal(calls[2].init.headers['x-codex-turn-state'], undefined)
+  assert.equal(calls[3].init.headers['x-codex-turn-state'], 'ts-3')
 })
 
 test('streamResponses subscription mode reports proxy failure before dispatch', async () => {

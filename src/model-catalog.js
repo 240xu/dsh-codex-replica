@@ -72,6 +72,56 @@ function normalizeReasoningEfforts(levels) {
     }))
 }
 
+function normalizeStringArray(value) {
+  if (!Array.isArray(value)) return []
+  return value.filter((item) => typeof item === 'string' && item.length > 0)
+}
+
+function normalizeMultiAgentVersion(value) {
+  if (typeof value !== 'string') return null
+  const normalized = value.toLowerCase()
+  return normalized === 'disabled' || normalized === 'v1' || normalized === 'v2' || normalized === 'v3'
+    ? normalized
+    : null
+}
+
+function normalizePersistentTurnBudget(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const instructions = raw.instructions
+  const deadlineTemplate = raw.deadlineTemplate ?? raw.deadline_template
+  const budgetSeconds = raw.budgetSeconds ?? raw.budget_seconds
+  if (typeof instructions !== 'string' || typeof deadlineTemplate !== 'string'
+    || !Number.isFinite(budgetSeconds)) {
+    return null
+  }
+  const refresh = raw.refreshIntervalSeconds ?? raw.refresh_interval_seconds
+  return {
+    instructions,
+    deadlineTemplate,
+    budgetSeconds,
+    ...(Number.isFinite(refresh) ? { refreshIntervalSeconds: refresh } : {}),
+  }
+}
+
+function normalizeMultiAgentRole(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const role = {}
+  for (const key of ['root', 'subagent']) {
+    if (typeof raw[key] === 'string') role[key] = raw[key]
+  }
+  return Object.keys(role).length > 0 ? role : null
+}
+
+function normalizeMultiAgentMode(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const mode = {}
+  if (typeof raw.explicit === 'string') mode.explicit = raw.explicit
+  if (typeof raw.proactive === 'string') mode.proactive = raw.proactive
+  const hint = raw.hintText ?? raw.hint_text
+  if (typeof hint === 'string') mode.hintText = hint
+  return Object.keys(mode).length > 0 ? mode : null
+}
+
 function normalizeCatalogProfile(entry) {
   if (entry === null || typeof entry !== 'object' || typeof entry.slug !== 'string' || entry.slug.length === 0) {
     return undefined
@@ -81,9 +131,25 @@ function normalizeCatalogProfile(entry) {
     ? (entry.service_tiers ?? entry.serviceTiers).filter((tier) => tier !== null && typeof tier === 'object')
     : []
   const modelMessages = entry.model_messages ?? entry.modelMessages ?? {}
+  const multiAgent = modelMessages?.multi_agent ?? modelMessages?.multiAgent ?? entry.multi_agent ?? entry.multiAgent ?? {}
   const instructionsTemplate = typeof modelMessages?.instructions_template === 'string'
     ? modelMessages.instructions_template
     : (typeof modelMessages?.instructionsTemplate === 'string' ? modelMessages.instructionsTemplate : undefined)
+  const persistentInstructions = typeof modelMessages?.persistent_instructions === 'string'
+    ? modelMessages.persistent_instructions
+    : (typeof modelMessages?.persistentInstructions === 'string'
+      ? modelMessages.persistentInstructions
+      : (typeof entry.persistent_instructions === 'string'
+        ? entry.persistent_instructions
+        : (typeof entry.persistentInstructions === 'string' ? entry.persistentInstructions : null)))
+  const persistentTurnBudget = normalizePersistentTurnBudget(
+    modelMessages?.persistent_turn_budget
+      ?? modelMessages?.persistentTurnBudget
+      ?? entry.persistent_turn_budget
+      ?? entry.persistentTurnBudget,
+  )
+  const multiAgentRole = normalizeMultiAgentRole(multiAgent?.role ?? entry.multi_agent_role ?? entry.multiAgentRole)
+  const multiAgentMode = normalizeMultiAgentMode(multiAgent?.mode ?? entry.multi_agent_mode ?? entry.multiAgentMode)
   return {
     useResponsesLite: entry.use_responses_lite === true || entry.useResponsesLite === true,
     supportsImageDetailOriginal: entry.supports_image_detail_original !== false,
@@ -91,9 +157,24 @@ function normalizeCatalogProfile(entry) {
       ? [...(entry.input_modalities ?? entry.inputModalities)]
       : ['text', 'image'],
     toolMode: entry.tool_mode ?? entry.toolMode ?? null,
-    multiAgentVersion: entry.multi_agent_version ?? entry.multiAgentVersion ?? null,
+    multiAgentVersion: normalizeMultiAgentVersion(entry.multi_agent_version ?? entry.multiAgentVersion),
+    multiAgentReasoningEffort: entry.multi_agent_reasoning_effort ?? entry.multiAgentReasoningEffort ?? null,
+    multiAgentToolsInCodeMode: typeof (entry.multi_agent_tools_in_code_mode ?? entry.multiAgentToolsInCodeMode) === 'boolean'
+      ? (entry.multi_agent_tools_in_code_mode ?? entry.multiAgentToolsInCodeMode)
+      : null,
+    experimentalSupportedTools: normalizeStringArray(entry.experimental_supported_tools ?? entry.experimentalSupportedTools),
     includeSkillsUsageInstructions: entry.include_skills_usage_instructions !== false
       && entry.includeSkillsUsageInstructions !== false,
+    includePluginUsageInstructions: entry.include_plugin_usage_instructions === true
+      || entry.includePluginUsageInstructions === true,
+    includeAppsUsageInstructions: entry.include_apps_usage_instructions !== false
+      && entry.includeAppsUsageInstructions !== false,
+    supportsReasoningSummaryParameter: entry.supports_reasoning_summary_parameter !== false
+      && entry.supportsReasoningSummaryParameter !== false,
+    supportsSearchTool: entry.supports_search_tool === true || entry.supportsSearchTool === true,
+    deferredMessageUserTools: entry.deferred_message_user_tools === true || entry.deferredMessageUserTools === true,
+    deferEnvironmentContext: entry.defer_environment_context === true || entry.deferEnvironmentContext === true,
+    supportsExperimentalContext: entry.supports_experimental_context === true || entry.supportsExperimentalContext === true,
     defaultReasoningLevel: entry.default_reasoning_level ?? entry.defaultReasoningLevel ?? null,
     defaultReasoningSummary: entry.default_reasoning_summary ?? entry.defaultReasoningSummary ?? 'none',
     defaultVerbosity: entry.default_verbosity ?? entry.defaultVerbosity ?? 'low',
@@ -102,6 +183,10 @@ function normalizeCatalogProfile(entry) {
     truncationPolicy: entry.truncation_policy ?? entry.truncationPolicy ?? { mode: 'bytes', limit: 10000 },
     contextWindow: entry.context_window ?? entry.contextWindow,
     maxContextWindow: entry.max_context_window ?? entry.maxContextWindow,
+    autoCompactTokenLimit: entry.auto_compact_token_limit ?? entry.autoCompactTokenLimit ?? null,
+    effectiveContextWindowPercent: Number.isFinite(entry.effective_context_window_percent ?? entry.effectiveContextWindowPercent)
+      ? (entry.effective_context_window_percent ?? entry.effectiveContextWindowPercent)
+      : 95,
     compHash: entry.comp_hash ?? entry.compHash,
     visibility: entry.visibility ?? 'list',
     showInPicker: entry.show_in_picker ?? entry.showInPicker ?? true,
@@ -116,6 +201,20 @@ function normalizeCatalogProfile(entry) {
     defaultServiceTier: entry.default_service_tier ?? entry.defaultServiceTier ?? null,
     serviceTiers,
     instructionsTemplate,
+    modelSpecialty: entry.model_specialty ?? entry.modelSpecialty ?? null,
+    codeModeAllToolsSchema: typeof (entry.code_mode_all_tools_schema ?? entry.codeModeAllToolsSchema) === 'boolean'
+      ? (entry.code_mode_all_tools_schema ?? entry.codeModeAllToolsSchema)
+      : null,
+    compressSkillPaths: typeof (entry.compress_skill_paths ?? entry.compressSkillPaths) === 'boolean'
+      ? (entry.compress_skill_paths ?? entry.compressSkillPaths)
+      : null,
+    pathlessHostSkills: typeof (entry.pathless_host_skills ?? entry.pathlessHostSkills) === 'boolean'
+      ? (entry.pathless_host_skills ?? entry.pathlessHostSkills)
+      : null,
+    persistentInstructions,
+    persistentTurnBudget,
+    multiAgentRole,
+    multiAgentMode,
   }
 }
 

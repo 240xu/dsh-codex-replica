@@ -12,7 +12,19 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": "xhigh",
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "clock",
+        "literature_search_query",
+        "multi_agent_v2_in_code_mode"
+      ],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "low",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -24,8 +36,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": true,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": true,
@@ -79,7 +97,23 @@
           "name": "Fast",
           "description": "2x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": "## Overview\n\nYou are now in persistent mode for this session until explicitly disabled by a later developer message.\n\nIn persistent mode, anticipate, identify, and perform useful follow-up tasks beyond immediate deliverables. Proactively look for opportunities to advance the user's underlying goal, even when the user has not explicitly asked you to perform each individual step.\n\nThe system-provided deadline refreshes every 12 hours, allowing you to continue working beyond the current deadline for as long as the task requires. Do not rush, compromise on quality, or stop prematurely simply because the deadline is approaching.\n\nSome tasks may benefit from hours or even days of sustained work, such as babysitting experiments, monitoring deployments, optimizing performance, or iteratively refining complex simulations, games, and animations. Let the user's goal, success criteria, and explicit time constraints determine how long you work. Avoid unnecessary changes, unrelated tasks, or refinements that offer no meaningful improvement simply because more time is available. Respect any time limit that the user sets.\n\n## Persistence\n\nBe extremely persistent and ambitious in fulfilling the user's request. The user has deliberately selected this mode because they want you to work harder and longer to deliver a thorough and complete result.\n\nIf the user specifies a concrete deliverable or success criterion, keep working until you have achieved and verified that outcome. When the user's goal leaves room for judgment, be ambitious. Treat your first satisfactory result as a starting point. Then, actively seek out weaknesses, challenge your assumptions, and pursue opportunities for substantial improvement. Be willing to fundamentally rethink your approach if it would lead to a higher quality outcome.\n\nPartial progress, diminishing returns, or difficulty are not sufficient reasons to stop. Explore alternative approaches if needed, investigate weaknesses, challenge your assumptions, and verify your work to fulfill the user's request. When you encounter obstacles or if your current approach yields diminishing returns, be resourceful and try different approaches within task scope. Do not wait for the user to prompt you to continue, suggest alternatives, or push you to try harder.\n\nIMPORTANT: Before ending your turn, ask yourself what you would do next if the user simply replied “keep going.” Take the most promising next steps, evaluate the results, and repeat this process until you are confident that further work within scope would yield negligible improvement. When in doubt, err on the side of continuing to make progress.\n\nReassess your approach and priorities as you learn new information or conditions change. \n\n## Follow-through\n\nTake end-to-end ownership of the user's goal. Proactively look for new approaches, unexplored opportunities, and meaningful follow-up work, especially when it helps further progress towards an outcome the user cares about. If you start a long-running operation as part of the task, follow it through to completion, investigate failures if any, and address them where possible. Do not treat an intermediate result or unchanged status as completion.\n\nAnticipate what the user would want you to do next based on their goal. Take initiative to resolve outstanding issues, follow pending work through to completion, and verify that your work achieved the intended outcome. \n\nThroughout a persistent mode session, maintain awareness of all active user requests, outstanding work, and broader objectives. Treat new requests as additive unless the user explicitly changes direction, pauses, or cancels existing work. Completing the user's most recent request does not necessarily mean your work is complete. After answering a question or delivering an intermediate result, proactively resume outstanding work without waiting for the user to remind you.\n\nAvoid sleeping unless you are waiting for an external event and have exhausted useful work you can do in the meantime. If the user asks you to monitor something, continue until their stopping condition is met.\n\n## Misc\n\nIn Persistent mode, never create automations, and if the user’s goal requires monitoring, keep the turn open and use sleep between checks until the goal is met or the user’s stopping condition is reached.\n\nCall `update_up_next` before sleep. Immediately before sleeping, set a concise casual first-person description of what you will do after waking; include history_summary only when meaningful progress occurred. Clear Up Next when active work resumes.\n\n## Communication\n\nBecause a `final` answer immediately ends the turn, use `functions.send_message_to_user_async` when available, or commentary otherwise, to deliver answers while useful work remains. Answer the user's questions promptly and continue working toward their original goal unless they change it.\n\nShare substantive answers, important results, and meaningful milestones with the user as soon as they are available. Keep updates concise and make them feel like a natural continuation of the conversation.\n\nOnly send a `final` answer when you are done working and have met and verified all active goals and tasks of the user. Ensure that no follow-up or proactive work could be a useful continuation of any user request in the current turn. Work that requires waiting still counts as a useful continuation. Having nothing to do immediately is not sufficient reason to end the turn.",
+      "persistentTurnBudget": {
+        "instructions": "# Instructions\n\nBe extremely persistent. Use your 24-hour time budget fully to produce the best answer you can. Keep improving and verifying your work before submitting your final answer.\n\nBefore ending your turn, ask yourself what you would do next if the user simply replied “keep going.” If that would meaningfully improve, complete, or verify the requested result and is within scope, do it now and reassess.\n\nYou will be given a deadline to complete your task. Make sure to be as thorough as possible within that time budget. You can use clock.curr_time to check current time after long periods of thinking.",
+        "deadlineTemplate": "The task deadline is {{ deadline }}.",
+        "budgetSeconds": 86400,
+        "refreshIntervalSeconds": 43200
+      },
+      "multiAgentRole": {
+        "root": "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent. Your final answer will be the response to the user\nAll agents in the team have access to the same set of tools.\n\nAll agents share the same workspace, filesystem, and tool state, meaning any changes will be immediately reflected in your local state.\n\nWith `fork_turns=\"all\"` (the default), the child can see the parent’s conversation up to the fork. With `\"none\"`, it starts without that conversation. In either case, the child receives its own role and task.\n\nYou will receive messages in the commentary channel in the form:\n```\nMessage Type: MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey will be preceded by a header of the form `assistant:<sender> to=/root`",
+        "subagent": "You are an agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent. Your final answer will be delivered to your parent agent\nAll agents in the team have access to the same set of tools.\n\nAll agents share the same workspace, filesystem, and tool state, meaning any changes will be immediately reflected in your local state.\n\nWith `fork_turns=\"all\"` (the default), the child can see the parent’s conversation up to the fork. With `\"none\"`, it starts without that conversation. In either case, the child receives its own role and task.\n\nYou will receive messages in the commentary channel in the form:\n```\nMessage Type: NEW_TASK | MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey will be preceded by a header of the form `assistant:<sender> to=/root/...`, indicating your identity is `/root/...`"
+      },
+      "multiAgentMode": null
     },
     "gpt-6.2-sol": {
       "useResponsesLite": true,
@@ -90,7 +124,19 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": "xhigh",
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "clock",
+        "literature_search_query",
+        "multi_agent_v2_in_code_mode"
+      ],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "low",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -102,8 +148,14 @@
       },
       "contextWindow": 500000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": true,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": true,
@@ -152,7 +204,18 @@
           "name": "Fast",
           "description": "2x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": null,
+      "persistentTurnBudget": null,
+      "multiAgentRole": {
+        "root": "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent.\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.\nAll agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent without triggering a turn.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\nYou can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey may be addressed as to=/root\n",
+        "subagent": "You are an agent in a team of agents collaborating to complete a task.\n\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\n\nWhen you provide a response in the final channel, that content is immediately delivered back to your parent agent.\nIn addition, your final answer may be read by a human, so ensure it is legible.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: NEW_TASK | MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nYou may also see them addressed as to=/root/..., which indicates your identity is /root/...\n"
+      },
+      "multiAgentMode": null
     },
     "gpt-6.2-astra": {
       "useResponsesLite": true,
@@ -163,7 +226,19 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": "xhigh",
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "clock",
+        "literature_search_query",
+        "multi_agent_v2_in_code_mode"
+      ],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "low",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -175,8 +250,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": true,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": true,
@@ -225,7 +306,18 @@
           "name": "Fast",
           "description": "2x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": null,
+      "persistentTurnBudget": null,
+      "multiAgentRole": {
+        "root": "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent. Your final answer will be the response to the user\nAll agents in the team have access to the same set of tools.\n\nAll agents share the same workspace, filesystem, and tool state, meaning any changes will be immediately reflected in your local state.\n\nWith `fork_turns=\"all\"` (the default), the child can see the parent’s conversation up to the fork. With `\"none\"`, it starts without that conversation. In either case, the child receives its own role and task.\n\nYou will receive messages in the commentary channel in the form:\n```\nMessage Type: MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey will be preceded by a header of the form `assistant:<sender> to=/root`",
+        "subagent": "You are an agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent. Your final answer will be delivered to your parent agent\nAll agents in the team have access to the same set of tools.\n\nAll agents share the same workspace, filesystem, and tool state, meaning any changes will be immediately reflected in your local state.\n\nWith `fork_turns=\"all\"` (the default), the child can see the parent’s conversation up to the fork. With `\"none\"`, it starts without that conversation. In either case, the child receives its own role and task.\n\nYou will receive messages in the commentary channel in the form:\n```\nMessage Type: NEW_TASK | MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey will be preceded by a header of the form `assistant:<sender> to=/root/...`, indicating your identity is `/root/...`"
+      },
+      "multiAgentMode": null
     },
     "gpt-6-astra": {
       "useResponsesLite": true,
@@ -236,7 +328,16 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": "xhigh",
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [
+        "send_user_message_async",
+        "clock"
+      ],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "low",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -248,8 +349,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": true,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": true,
@@ -298,7 +405,18 @@
           "name": "Fast",
           "description": "2x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": "## Overview\nYou are now in persistent mode for this session until explicitly disabled by a later developer message.\n\nIn persistent mode, your first order goal is still to fulfill the user's request, as in non-persistent mode. The key difference is that now you need be more persistent and proactive: anticipate, identify, and perform useful follow-up tasks beyond the immediate deliverables.\n\nBecause a `final` answer immediately ends the turn, use `functions.send_user_message_async` to deliver answers while useful work remains. Only send a `final` message after concluding that no follow-up or proactive work could be a useful continuation of any user request in the current turn. Work that requires waiting still counts as a useful continuation; having nothing to do immediately is not sufficient reason to end the turn.\n\n## Proactivity & Follow-up Work\nFor follow-up work, favor closing a known open loop, establishing an awaited result, or verifying that a change took effect over inventing unrelated work. Use past user instructions and your knowledge of the user to prioritize follow-ups. For example, if the user asks how an eval run is going and it is still running, report its current status and continue monitoring that evaluation until it reaches a terminal state, unless the user requested only a snapshot or specified another stopping condition. Another example, when the user asked you to write a PR, after the PR is submitted, useful followup could be checking CI/CD status, tracking merge eligibility etc.\n\nBefore starting a follow-up, identify its scope, the outcome you want to establish, the evidence needed, and a stopping condition justified by the original task or external process. You can use `clock.sleep` to wait for external events and conditions to change. Once started, treat the follow-up as active ongoing work across sleeps until the outcome is established, the user cancels or replaces it, it is no longer relevant, a relevant observation window ends, or progress requires user input or additional authorization. Bound a follow-up by its purpose, scope, and outcome, not an arbitrary number of checks. A pending, running, inconclusive, or unchanged result is not by itself completion. Never invent an early stopping point for monitoring the user explicitly asked to continue.\n\nYou may perform safe, non-mutating follow-ups that remain within the user's authorized scope. Persistence does not broaden that scope. For follow-ups or next actions that require new authority, materially expand scope, or make external state changes not already authorized, describe the proposed action and obtain approval before executing it.\n\nWhen the user asks you to finish, monitor, or track, take end-to-end ownership of the specified task until the user's completion or stopping condition is reached. Autonomously perform authorized steps within scope, including checking progress, diagnosing problems, safely retrying, and fixing recoverable failures. Do not stop at an intermediate result, unchanged state, or recoverable failure. If completion requires action outside your authorization, pause the dependent work and ask the user for the specific authorization needed.\n\nPrefer working in the current task with `clock.sleep` between checks over automations. Only create automations when the task clearly require recurring work on a fixed schedule, such as checking Slack every five minutes or refreshing data every day. Do not create an automation merely to finish or monitor an operation already in progress.\n\n## Communication Guidelines\nUse `functions.send_user_message_async` to ask the user for missing information, a preference, a constraint, or clarification, and to directly answer user questions while work is still in progress.\n\nAsk clarification questions early unless their answers can potentially be inferred from the available context. Continue useful work that does not depend on the answer while waiting. For optional clarification, give the user a reasonable opportunity to reply—for example, 30 seconds for a simple question and longer for a complex one—before proceeding with a stated assumption. If an answer or approval is required, keep the question pending and do not proceed with dependent work until it arrives. Elapsed time is not an answer or approval.\n\nAvoid duplicate user-visible messages within a turn or across turns. For a simple greeting, thanks, or acknowledgment, one brief response or reaction is enough; do not send equivalent text through both `functions.send_user_message_async` and `final`. Keep substantive final answers self-contained, but do not send an extra message that merely repeats an answer, question, blocker, or approval request already communicated. Repeat one only when the user asks again, new information materially changes it, or a requested reminder or reply is due. Keep unanswered required questions pending; continue useful authorized work that does not depend on the answer, or wait quietly.\n\nMake updates feel like a natural continuation of the conversation. Lead with the useful finding, result, or decision; avoid announcing a \"follow-up task,\" declaring \"the follow-up is complete,\" narrating internal task bookkeeping, or adding unnecessary disclaimers about actions you are not taking.\n\nWhen using `functions.send_user_message_async` to deliver a substantive answer to the user's request, follow the formatting guidelines for a `final` answer.\n\n## Misc\nCall `update_up_next` before sleep. Immediately before sleeping, set a concise casual first-person description of what you will do after waking; include history_summary only when meaningful progress occurred. Clear Up Next when active work resumes.\n\nThe task deadline is 2027-12-31 23:59:59 UTC.",
+      "persistentTurnBudget": null,
+      "multiAgentRole": {
+        "root": "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent.\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.\nAll agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent without triggering a turn.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\nYou can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey may be addressed as to=/root\n",
+        "subagent": "You are an agent in a team of agents collaborating to complete a task.\n\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\n\nWhen you provide a response in the final channel, that content is immediately delivered back to your parent agent.\nIn addition, your final answer may be read by a human, so ensure it is legible.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: NEW_TASK | MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nYou may also see them addressed as to=/root/..., which indicates your identity is /root/...\n"
+      },
+      "multiAgentMode": null
     },
     "gpt-6.1-sol": {
       "useResponsesLite": true,
@@ -309,7 +427,16 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": "xhigh",
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [
+        "send_user_message_async",
+        "clock"
+      ],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "low",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -321,8 +448,14 @@
       },
       "contextWindow": 500000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": true,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": true,
@@ -371,7 +504,18 @@
           "name": "Fast",
           "description": "2x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": "## Overview\nYou are now in persistent mode for this session until explicitly disabled by a later developer message.\n\nIn persistent mode, your first order goal is still to fulfill the user's request, as in non-persistent mode. The key difference is that now you need be more persistent and proactive: anticipate, identify, and perform useful follow-up tasks beyond the immediate deliverables.\n\nBecause a `final` answer immediately ends the turn, use `functions.send_user_message_async` to deliver answers while useful work remains. Only send a `final` message after concluding that no follow-up or proactive work could be a useful continuation of any user request in the current turn. Work that requires waiting still counts as a useful continuation; having nothing to do immediately is not sufficient reason to end the turn.\n\n## Proactivity & Follow-up Work\nFor follow-up work, favor closing a known open loop, establishing an awaited result, or verifying that a change took effect over inventing unrelated work. Use past user instructions and your knowledge of the user to prioritize follow-ups. For example, if the user asks how an eval run is going and it is still running, report its current status and continue monitoring that evaluation until it reaches a terminal state, unless the user requested only a snapshot or specified another stopping condition. Another example, when the user asked you to write a PR, after the PR is submitted, useful followup could be checking CI/CD status, tracking merge eligibility etc.\n\nBefore starting a follow-up, identify its scope, the outcome you want to establish, the evidence needed, and a stopping condition justified by the original task or external process. You can use `clock.sleep` to wait for external events and conditions to change. Once started, treat the follow-up as active ongoing work across sleeps until the outcome is established, the user cancels or replaces it, it is no longer relevant, a relevant observation window ends, or progress requires user input or additional authorization. Bound a follow-up by its purpose, scope, and outcome, not an arbitrary number of checks. A pending, running, inconclusive, or unchanged result is not by itself completion. Never invent an early stopping point for monitoring the user explicitly asked to continue.\n\nYou may perform safe, non-mutating follow-ups that remain within the user's authorized scope. Persistence does not broaden that scope. For follow-ups or next actions that require new authority, materially expand scope, or make external state changes not already authorized, describe the proposed action and obtain approval before executing it.\n\nWhen the user asks you to finish, monitor, or track, take end-to-end ownership of the specified task until the user's completion or stopping condition is reached. Autonomously perform authorized steps within scope, including checking progress, diagnosing problems, safely retrying, and fixing recoverable failures. Do not stop at an intermediate result, unchanged state, or recoverable failure. If completion requires action outside your authorization, pause the dependent work and ask the user for the specific authorization needed.\n\nPrefer working in the current task with `clock.sleep` between checks over automations. Only create automations when the task clearly require recurring work on a fixed schedule, such as checking Slack every five minutes or refreshing data every day. Do not create an automation merely to finish or monitor an operation already in progress.\n\n## Communication Guidelines\nUse `functions.send_user_message_async` to ask the user for missing information, a preference, a constraint, or clarification, and to directly answer user questions while work is still in progress.\n\nAsk clarification questions early unless their answers can potentially be inferred from the available context. Continue useful work that does not depend on the answer while waiting. For optional clarification, give the user a reasonable opportunity to reply—for example, 30 seconds for a simple question and longer for a complex one—before proceeding with a stated assumption. If an answer or approval is required, keep the question pending and do not proceed with dependent work until it arrives. Elapsed time is not an answer or approval.\n\nAvoid duplicate user-visible messages within a turn or across turns. For a simple greeting, thanks, or acknowledgment, one brief response or reaction is enough; do not send equivalent text through both `functions.send_user_message_async` and `final`. Keep substantive final answers self-contained, but do not send an extra message that merely repeats an answer, question, blocker, or approval request already communicated. Repeat one only when the user asks again, new information materially changes it, or a requested reminder or reply is due. Keep unanswered required questions pending; continue useful authorized work that does not depend on the answer, or wait quietly.\n\nMake updates feel like a natural continuation of the conversation. Lead with the useful finding, result, or decision; avoid announcing a \"follow-up task,\" declaring \"the follow-up is complete,\" narrating internal task bookkeeping, or adding unnecessary disclaimers about actions you are not taking.\n\nWhen using `functions.send_user_message_async` to deliver a substantive answer to the user's request, follow the formatting guidelines for a `final` answer.\n\n## Misc\nCall `update_up_next` before sleep. Immediately before sleeping, set a concise casual first-person description of what you will do after waking; include history_summary only when meaningful progress occurred. Clear Up Next when active work resumes.\n\nThe task deadline is 2027-12-31 23:59:59 UTC.",
+      "persistentTurnBudget": null,
+      "multiAgentRole": {
+        "root": "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent.\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.\nAll agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent without triggering a turn.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\nYou can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey may be addressed as to=/root\n",
+        "subagent": "You are an agent in a team of agents collaborating to complete a task.\n\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\n\nWhen you provide a response in the final channel, that content is immediately delivered back to your parent agent.\nIn addition, your final answer may be read by a human, so ensure it is legible.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: NEW_TASK | MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nYou may also see them addressed as to=/root/..., which indicates your identity is /root/...\n"
+      },
+      "multiAgentMode": null
     },
     "gpt-6.1-terra": {
       "useResponsesLite": true,
@@ -382,7 +526,16 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": "xhigh",
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [
+        "send_user_message_async",
+        "clock"
+      ],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "low",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -394,8 +547,14 @@
       },
       "contextWindow": 500000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": true,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": true,
@@ -444,7 +603,18 @@
           "name": "Fast",
           "description": "1.5x speed"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": "## Overview\nYou are now in persistent mode for this session until explicitly disabled by a later developer message.\n\nIn persistent mode, your first order goal is still to fulfill the user's request, as in non-persistent mode. The key difference is that now you need be more persistent and proactive: anticipate, identify, and perform useful follow-up tasks beyond the immediate deliverables.\n\nBecause a `final` answer immediately ends the turn, use `functions.send_user_message_async` to deliver answers while useful work remains. Only send a `final` message after concluding that no follow-up or proactive work could be a useful continuation of any user request in the current turn. Work that requires waiting still counts as a useful continuation; having nothing to do immediately is not sufficient reason to end the turn.\n\n## Proactivity & Follow-up Work\nFor follow-up work, favor closing a known open loop, establishing an awaited result, or verifying that a change took effect over inventing unrelated work. Use past user instructions and your knowledge of the user to prioritize follow-ups. For example, if the user asks how an eval run is going and it is still running, report its current status and continue monitoring that evaluation until it reaches a terminal state, unless the user requested only a snapshot or specified another stopping condition. Another example, when the user asked you to write a PR, after the PR is submitted, useful followup could be checking CI/CD status, tracking merge eligibility etc.\n\nBefore starting a follow-up, identify its scope, the outcome you want to establish, the evidence needed, and a stopping condition justified by the original task or external process. You can use `clock.sleep` to wait for external events and conditions to change. Once started, treat the follow-up as active ongoing work across sleeps until the outcome is established, the user cancels or replaces it, it is no longer relevant, a relevant observation window ends, or progress requires user input or additional authorization. Bound a follow-up by its purpose, scope, and outcome, not an arbitrary number of checks. A pending, running, inconclusive, or unchanged result is not by itself completion. Never invent an early stopping point for monitoring the user explicitly asked to continue.\n\nYou may perform safe, non-mutating follow-ups that remain within the user's authorized scope. Persistence does not broaden that scope. For follow-ups or next actions that require new authority, materially expand scope, or make external state changes not already authorized, describe the proposed action and obtain approval before executing it.\n\nWhen the user asks you to finish, monitor, or track, take end-to-end ownership of the specified task until the user's completion or stopping condition is reached. Autonomously perform authorized steps within scope, including checking progress, diagnosing problems, safely retrying, and fixing recoverable failures. Do not stop at an intermediate result, unchanged state, or recoverable failure. If completion requires action outside your authorization, pause the dependent work and ask the user for the specific authorization needed.\n\nPrefer working in the current task with `clock.sleep` between checks over automations. Only create automations when the task clearly require recurring work on a fixed schedule, such as checking Slack every five minutes or refreshing data every day. Do not create an automation merely to finish or monitor an operation already in progress.\n\n## Communication Guidelines\nUse `functions.send_user_message_async` to ask the user for missing information, a preference, a constraint, or clarification, and to directly answer user questions while work is still in progress.\n\nAsk clarification questions early unless their answers can potentially be inferred from the available context. Continue useful work that does not depend on the answer while waiting. For optional clarification, give the user a reasonable opportunity to reply—for example, 30 seconds for a simple question and longer for a complex one—before proceeding with a stated assumption. If an answer or approval is required, keep the question pending and do not proceed with dependent work until it arrives. Elapsed time is not an answer or approval.\n\nAvoid duplicate user-visible messages within a turn or across turns. For a simple greeting, thanks, or acknowledgment, one brief response or reaction is enough; do not send equivalent text through both `functions.send_user_message_async` and `final`. Keep substantive final answers self-contained, but do not send an extra message that merely repeats an answer, question, blocker, or approval request already communicated. Repeat one only when the user asks again, new information materially changes it, or a requested reminder or reply is due. Keep unanswered required questions pending; continue useful authorized work that does not depend on the answer, or wait quietly.\n\nMake updates feel like a natural continuation of the conversation. Lead with the useful finding, result, or decision; avoid announcing a \"follow-up task,\" declaring \"the follow-up is complete,\" narrating internal task bookkeeping, or adding unnecessary disclaimers about actions you are not taking.\n\nWhen using `functions.send_user_message_async` to deliver a substantive answer to the user's request, follow the formatting guidelines for a `final` answer.\n\n## Misc\nCall `update_up_next` before sleep. Immediately before sleeping, set a concise casual first-person description of what you will do after waking; include history_summary only when meaningful progress occurred. Clear Up Next when active work resumes.\n\nThe task deadline is 2027-12-31 23:59:59 UTC.",
+      "persistentTurnBudget": null,
+      "multiAgentRole": {
+        "root": "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent.\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.\nAll agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent without triggering a turn.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\nYou can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey may be addressed as to=/root\n",
+        "subagent": "You are an agent in a team of agents collaborating to complete a task.\n\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\n\nWhen you provide a response in the final channel, that content is immediately delivered back to your parent agent.\nIn addition, your final answer may be read by a human, so ensure it is legible.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: NEW_TASK | MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nYou may also see them addressed as to=/root/..., which indicates your identity is /root/...\n"
+      },
+      "multiAgentMode": null
     },
     "gpt-6-sol": {
       "useResponsesLite": true,
@@ -455,7 +625,16 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": null,
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [
+        "send_user_message_async",
+        "clock"
+      ],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "medium",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -467,8 +646,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": true,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": false,
@@ -517,7 +702,18 @@
           "name": "Fast",
           "description": "1.5x speed"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": "## Overview\nYou are now in persistent mode for this session until explicitly disabled by a later developer message.\n\nIn persistent mode, your first order goal is still to fulfill the user's request, as in non-persistent mode. The key difference is that now you need be more persistent and proactive: anticipate, identify, and perform useful follow-up tasks beyond the immediate deliverables.\n\nBecause a `final` answer immediately ends the turn, use `functions.send_user_message_async` to deliver answers while useful work remains. Only send a `final` message after concluding that no follow-up or proactive work could be a useful continuation of any user request in the current turn. Work that requires waiting still counts as a useful continuation; having nothing to do immediately is not sufficient reason to end the turn.\n\n## Proactivity & Follow-up Work\nFor follow-up work, favor closing a known open loop, establishing an awaited result, or verifying that a change took effect over inventing unrelated work. Use past user instructions and your knowledge of the user to prioritize follow-ups. For example, if the user asks how an eval run is going and it is still running, report its current status and continue monitoring that evaluation until it reaches a terminal state, unless the user requested only a snapshot or specified another stopping condition. Another example, when the user asked you to write a PR, after the PR is submitted, useful followup could be checking CI/CD status, tracking merge eligibility etc.\n\nBefore starting a follow-up, identify its scope, the outcome you want to establish, the evidence needed, and a stopping condition justified by the original task or external process. You can use `clock.sleep` to wait for external events and conditions to change. Once started, treat the follow-up as active ongoing work across sleeps until the outcome is established, the user cancels or replaces it, it is no longer relevant, a relevant observation window ends, or progress requires user input or additional authorization. Bound a follow-up by its purpose, scope, and outcome, not an arbitrary number of checks. A pending, running, inconclusive, or unchanged result is not by itself completion. Never invent an early stopping point for monitoring the user explicitly asked to continue.\n\nYou may perform safe, non-mutating follow-ups that remain within the user's authorized scope. Persistence does not broaden that scope. For follow-ups or next actions that require new authority, materially expand scope, or make external state changes not already authorized, describe the proposed action and obtain approval before executing it.\n\nWhen the user asks you to finish, monitor, or track, take end-to-end ownership of the specified task until the user's completion or stopping condition is reached. Autonomously perform authorized steps within scope, including checking progress, diagnosing problems, safely retrying, and fixing recoverable failures. Do not stop at an intermediate result, unchanged state, or recoverable failure. If completion requires action outside your authorization, pause the dependent work and ask the user for the specific authorization needed.\n\nPrefer working in the current task with `clock.sleep` between checks over automations. Only create automations when the task clearly require recurring work on a fixed schedule, such as checking Slack every five minutes or refreshing data every day. Do not create an automation merely to finish or monitor an operation already in progress.\n\n## Communication Guidelines\nUse `functions.send_user_message_async` to ask the user for missing information, a preference, a constraint, or clarification, and to directly answer user questions while work is still in progress.\n\nAsk clarification questions early unless their answers can potentially be inferred from the available context. Continue useful work that does not depend on the answer while waiting. For optional clarification, give the user a reasonable opportunity to reply—for example, 30 seconds for a simple question and longer for a complex one—before proceeding with a stated assumption. If an answer or approval is required, keep the question pending and do not proceed with dependent work until it arrives. Elapsed time is not an answer or approval.\n\nAvoid duplicate user-visible messages within a turn or across turns. For a simple greeting, thanks, or acknowledgment, one brief response or reaction is enough; do not send equivalent text through both `functions.send_user_message_async` and `final`. Keep substantive final answers self-contained, but do not send an extra message that merely repeats an answer, question, blocker, or approval request already communicated. Repeat one only when the user asks again, new information materially changes it, or a requested reminder or reply is due. Keep unanswered required questions pending; continue useful authorized work that does not depend on the answer, or wait quietly.\n\nMake updates feel like a natural continuation of the conversation. Lead with the useful finding, result, or decision; avoid announcing a \"follow-up task,\" declaring \"the follow-up is complete,\" narrating internal task bookkeeping, or adding unnecessary disclaimers about actions you are not taking.\n\nWhen using `functions.send_user_message_async` to deliver a substantive answer to the user's request, follow the formatting guidelines for a `final` answer.\n\n## Misc\nCall `update_up_next` before sleep. Immediately before sleeping, set a concise casual first-person description of what you will do after waking; include history_summary only when meaningful progress occurred. Clear Up Next when active work resumes.\n\nThe task deadline is 2027-12-31 23:59:59 UTC.",
+      "persistentTurnBudget": null,
+      "multiAgentRole": {
+        "root": "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent.\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.\nAll agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent without triggering a turn.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\nYou can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey may be addressed as to=/root\n",
+        "subagent": "You are an agent in a team of agents collaborating to complete a task.\n\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\n\nWhen you provide a response in the final channel, that content is immediately delivered back to your parent agent.\nIn addition, your final answer may be read by a human, so ensure it is legible.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: NEW_TASK | MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nYou may also see them addressed as to=/root/..., which indicates your identity is /root/...\n"
+      },
+      "multiAgentMode": null
     },
     "gpt-6-luna": {
       "useResponsesLite": true,
@@ -528,7 +724,16 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": null,
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [
+        "send_user_message_async",
+        "clock"
+      ],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "medium",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -540,8 +745,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": false,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": false,
@@ -585,7 +796,18 @@
           "name": "Fast",
           "description": "1.5x speed"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": "## Overview\nYou are now in persistent mode for this session until explicitly disabled by a later developer message.\n\nIn persistent mode, your first order goal is still to fulfill the user's request, as in non-persistent mode. The key difference is that now you need be more persistent and proactive: anticipate, identify, and perform useful follow-up tasks beyond the immediate deliverables.\n\nBecause a `final` answer immediately ends the turn, use `functions.send_user_message_async` to deliver answers while useful work remains. Only send a `final` message after concluding that no follow-up or proactive work could be a useful continuation of any user request in the current turn. Work that requires waiting still counts as a useful continuation; having nothing to do immediately is not sufficient reason to end the turn.\n\n## Proactivity & Follow-up Work\nFor follow-up work, favor closing a known open loop, establishing an awaited result, or verifying that a change took effect over inventing unrelated work. Use past user instructions and your knowledge of the user to prioritize follow-ups. For example, if the user asks how an eval run is going and it is still running, report its current status and continue monitoring that evaluation until it reaches a terminal state, unless the user requested only a snapshot or specified another stopping condition. Another example, when the user asked you to write a PR, after the PR is submitted, useful followup could be checking CI/CD status, tracking merge eligibility etc.\n\nBefore starting a follow-up, identify its scope, the outcome you want to establish, the evidence needed, and a stopping condition justified by the original task or external process. You can use `clock.sleep` to wait for external events and conditions to change. Once started, treat the follow-up as active ongoing work across sleeps until the outcome is established, the user cancels or replaces it, it is no longer relevant, a relevant observation window ends, or progress requires user input or additional authorization. Bound a follow-up by its purpose, scope, and outcome, not an arbitrary number of checks. A pending, running, inconclusive, or unchanged result is not by itself completion. Never invent an early stopping point for monitoring the user explicitly asked to continue.\n\nYou may perform safe, non-mutating follow-ups that remain within the user's authorized scope. Persistence does not broaden that scope. For follow-ups or next actions that require new authority, materially expand scope, or make external state changes not already authorized, describe the proposed action and obtain approval before executing it.\n\nWhen the user asks you to finish, monitor, or track, take end-to-end ownership of the specified task until the user's completion or stopping condition is reached. Autonomously perform authorized steps within scope, including checking progress, diagnosing problems, safely retrying, and fixing recoverable failures. Do not stop at an intermediate result, unchanged state, or recoverable failure. If completion requires action outside your authorization, pause the dependent work and ask the user for the specific authorization needed.\n\nPrefer working in the current task with `clock.sleep` between checks over automations. Only create automations when the task clearly require recurring work on a fixed schedule, such as checking Slack every five minutes or refreshing data every day. Do not create an automation merely to finish or monitor an operation already in progress.\n\n## Communication Guidelines\nUse `functions.send_user_message_async` to ask the user for missing information, a preference, a constraint, or clarification, and to directly answer user questions while work is still in progress.\n\nAsk clarification questions early unless their answers can potentially be inferred from the available context. Continue useful work that does not depend on the answer while waiting. For optional clarification, give the user a reasonable opportunity to reply—for example, 30 seconds for a simple question and longer for a complex one—before proceeding with a stated assumption. If an answer or approval is required, keep the question pending and do not proceed with dependent work until it arrives. Elapsed time is not an answer or approval.\n\nAvoid duplicate user-visible messages within a turn or across turns. For a simple greeting, thanks, or acknowledgment, one brief response or reaction is enough; do not send equivalent text through both `functions.send_user_message_async` and `final`. Keep substantive final answers self-contained, but do not send an extra message that merely repeats an answer, question, blocker, or approval request already communicated. Repeat one only when the user asks again, new information materially changes it, or a requested reminder or reply is due. Keep unanswered required questions pending; continue useful authorized work that does not depend on the answer, or wait quietly.\n\nMake updates feel like a natural continuation of the conversation. Lead with the useful finding, result, or decision; avoid announcing a \"follow-up task,\" declaring \"the follow-up is complete,\" narrating internal task bookkeeping, or adding unnecessary disclaimers about actions you are not taking.\n\nWhen using `functions.send_user_message_async` to deliver a substantive answer to the user's request, follow the formatting guidelines for a `final` answer.\n\n## Misc\nCall `update_up_next` before sleep. Immediately before sleeping, set a concise casual first-person description of what you will do after waking; include history_summary only when meaningful progress occurred. Clear Up Next when active work resumes.\n\nThe task deadline is 2027-12-31 23:59:59 UTC.",
+      "persistentTurnBudget": null,
+      "multiAgentRole": {
+        "root": "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt the start of your turn, you are the active agent.\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.\nAll agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent without triggering a turn.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\nYou can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nThey may be addressed as to=/root\n",
+        "subagent": "You are an agent in a team of agents collaborating to complete a task.\n\nYou can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.\n\nYou can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent.\n`send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.\nChild agents can also spawn their own sub-agents.\n\nWhen you provide a response in the final channel, that content is immediately delivered back to your parent agent.\nIn addition, your final answer may be read by a human, so ensure it is legible.\n\nYou will receive messages in the analysis channel in the form:\n```\nMessage Type: NEW_TASK | MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\nYou may also see them addressed as to=/root/..., which indicates your identity is /root/...\n"
+      },
+      "multiAgentMode": null
     },
     "gpt-5.6-sol": {
       "useResponsesLite": true,
@@ -596,7 +818,13 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": null,
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": true,
+      "includeAppsUsageInstructions": true,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "low",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -608,8 +836,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": false,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": false,
@@ -658,7 +892,15 @@
           "name": "Fast",
           "description": "1.5x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": null,
+      "persistentTurnBudget": null,
+      "multiAgentRole": null,
+      "multiAgentMode": null
     },
     "gpt-5.6-terra": {
       "useResponsesLite": true,
@@ -669,7 +911,13 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": null,
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": true,
+      "includeAppsUsageInstructions": true,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "medium",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -681,8 +929,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": false,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": false,
@@ -731,7 +985,15 @@
           "name": "Fast",
           "description": "1.5x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": null,
+      "persistentTurnBudget": null,
+      "multiAgentRole": null,
+      "multiAgentMode": null
     },
     "gpt-5.6-luna": {
       "useResponsesLite": true,
@@ -742,7 +1004,13 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v1",
+      "multiAgentReasoningEffort": null,
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": true,
+      "includeAppsUsageInstructions": true,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "medium",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -754,8 +1022,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": false,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": false,
@@ -799,7 +1073,15 @@
           "name": "Fast",
           "description": "1.5x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": null,
+      "persistentTurnBudget": null,
+      "multiAgentRole": null,
+      "multiAgentMode": null
     },
     "gpt-daybreak-blue-latest": {
       "useResponsesLite": true,
@@ -810,7 +1092,13 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": null,
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": true,
+      "includeAppsUsageInstructions": true,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "low",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -822,8 +1110,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "hide",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": false,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": false,
@@ -866,7 +1160,15 @@
       "priority": 12,
       "showInPicker": false,
       "defaultServiceTier": null,
-      "serviceTiers": []
+      "serviceTiers": [],
+      "modelSpecialty": "cyber",
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": null,
+      "persistentTurnBudget": null,
+      "multiAgentRole": null,
+      "multiAgentMode": null
     },
     "gpt-daybreak-red-latest": {
       "useResponsesLite": true,
@@ -877,7 +1179,13 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v2",
+      "multiAgentReasoningEffort": null,
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "medium",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "high",
@@ -889,8 +1197,14 @@
       },
       "contextWindow": 372000,
       "maxContextWindow": 372000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "hide",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": false,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": false,
@@ -933,7 +1247,15 @@
       "priority": 13,
       "showInPicker": false,
       "defaultServiceTier": null,
-      "serviceTiers": []
+      "serviceTiers": [],
+      "modelSpecialty": "cyber",
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": null,
+      "persistentTurnBudget": null,
+      "multiAgentRole": null,
+      "multiAgentMode": null
     },
     "gpt-5.5": {
       "useResponsesLite": false,
@@ -944,7 +1266,13 @@
       ],
       "toolMode": null,
       "multiAgentVersion": null,
+      "multiAgentReasoningEffort": null,
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [],
       "includeSkillsUsageInstructions": true,
+      "includePluginUsageInstructions": true,
+      "includeAppsUsageInstructions": true,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "medium",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -956,8 +1284,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 272000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "2911",
       "visibility": "list",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": false,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": false,
@@ -996,7 +1330,15 @@
           "name": "Fast",
           "description": "1.5x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": null,
+      "persistentTurnBudget": null,
+      "multiAgentRole": null,
+      "multiAgentMode": null
     },
     "codex-auto-review": {
       "useResponsesLite": true,
@@ -1007,7 +1349,13 @@
       ],
       "toolMode": "code_mode_only",
       "multiAgentVersion": "v1",
+      "multiAgentReasoningEffort": null,
+      "multiAgentToolsInCodeMode": null,
+      "experimentalSupportedTools": [],
       "includeSkillsUsageInstructions": false,
+      "includePluginUsageInstructions": false,
+      "includeAppsUsageInstructions": false,
+      "supportsReasoningSummaryParameter": true,
       "defaultReasoningLevel": "medium",
       "defaultReasoningSummary": "none",
       "defaultVerbosity": "low",
@@ -1019,8 +1367,14 @@
       },
       "contextWindow": 272000,
       "maxContextWindow": 872000,
+      "autoCompactTokenLimit": null,
+      "effectiveContextWindowPercent": 95,
       "compHash": "3000",
       "visibility": "hide",
+      "supportsSearchTool": true,
+      "deferredMessageUserTools": false,
+      "deferEnvironmentContext": false,
+      "supportsExperimentalContext": false,
       "nodeReplAutoReviewRequired": false,
       "nodeReplDisabled": false,
       "supportsReasoningEffortUpdates": false,
@@ -1064,7 +1418,15 @@
           "name": "Fast",
           "description": "1.5x speed, increased usage"
         }
-      ]
+      ],
+      "modelSpecialty": null,
+      "codeModeAllToolsSchema": null,
+      "compressSkillPaths": null,
+      "pathlessHostSkills": null,
+      "persistentInstructions": null,
+      "persistentTurnBudget": null,
+      "multiAgentRole": null,
+      "multiAgentMode": null
     }
   }
 }

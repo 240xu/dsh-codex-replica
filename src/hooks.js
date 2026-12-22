@@ -26,6 +26,8 @@ import {
 import { callMcpServerTool } from './mcp-hook-client.js'
 import { takeCompletedExecOrigin } from './exec-sessions.js'
 import { resolvePolicy } from './policy.js'
+import { spawnedAgentSettings } from './multi-agent-runtime.js'
+import { getPresetTransportConfig } from './preset-config.js'
 import {
   clearHookTurnOverrides,
   disposeShadowTranscripts,
@@ -33,6 +35,7 @@ import {
   forgetShadowTranscript,
   hookTurnIdForSession,
 } from './hook-rollout.js'
+import { resolveShadowEnvironmentTimezone } from './shadow-context.js'
 
 const DEFAULT_TIMEOUT_MS = 600_000
 const MAX_CAPTURE_BYTES = 1_000_000
@@ -78,6 +81,36 @@ function queueAsyncHookResult(threadId, parsed) {
 
 const directCompactionHookIds = new Set()
 const directCompactionSessionSkips = new Map()
+const pendingSessionStartSources = new Map()
+
+const SESSION_START_SOURCES = new Set(['startup', 'resume', 'clear', 'compact', 'fork'])
+
+/**
+ * Queue a pending SessionStart source for a session's next turn boundary.
+ * Duplicate consecutive sources (for example automatic compaction markers and
+ * direct token-budget resets) collapse into one hook run.
+ */
+export function queueSessionStartSource(sessionId, source) {
+  const id = String(sessionId ?? '')
+  const resolved = SESSION_START_SOURCES.has(source) ? source : 'startup'
+  if (id.length === 0) return
+  const list = pendingSessionStartSources.get(id) ?? []
+  if (list.at(-1) === resolved) return
+  list.push(resolved)
+  pendingSessionStartSources.set(id, list)
+}
+
+export function takePendingSessionStartSources(sessionId) {
+  const id = String(sessionId ?? '')
+  const list = pendingSessionStartSources.get(id)
+  if (list === undefined) return []
+  pendingSessionStartSources.delete(id)
+  return [...list]
+}
+
+export function resetPendingSessionStartSourcesForTest() {
+  pendingSessionStartSources.clear()
+}
 
 /**
  * Record that the caller already ran PreCompact/PostCompact hooks directly
@@ -2500,6 +2533,44 @@ function currentModelFor(agent, fallback, selection) {
   return fallback
 }
 
+function spawnedRoleNameFor(...ids) {
+  for (const id of ids) {
+    if (id === undefined || id === null) continue
+    const settings = spawnedAgentSettings(String(id))
+    if (typeof settings?.roleName === 'string' && settings.roleName.length > 0) {
+      return settings.roleName
+    }
+  }
+  return undefined
+}
+
+function resolvedAgentTypeFor(agent, options = {}) {
+  return options.agentType
+    ?? options.agentRole
+    ?? options.roleName
+    ?? spawnedRoleNameFor(
+      agent?.session?.id,
+      agent?.id,
+      options.agentId,
+      options.childId,
+    )
+    ?? 'default'
+}
+
+function sessionStartSourceFor(agent, source) {
+  if (source === 'fork' || source === 'resume' || source === 'clear' || source === 'compact') {
+    return source
+  }
+  const header = agent?.session?.header
+  if (header?.isSeeded === true) return 'fork'
+  if (!isSubagentSessionHeader(header)
+    && typeof header?.parentSession === 'string'
+    && header.parentSession.length > 0) {
+    return 'fork'
+  }
+  return 'startup'
+}
+
 function hookPermissionMode(ctx, agent, cwd) {
   try {
     const policy = resolvePolicy(ctx, agent?.session, cwd)
@@ -2544,9 +2615,44 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
       resolvedOptions = options
     }
   }
+  const shadowAgent = resolvedOptions.agent
+  const transcriptAgentId = resolvedOptions.agentId
+    ?? (shadowAgent !== undefined
+      && String(shadowAgent.session?.id ?? shadowAgent.id) === id
+      ? (shadowAgent.id ?? shadowAgent.session?.id)
+      : undefined)
+  let shadowEnvironmentTimezone = resolvedOptions.environmentTimezone
+  if (shadowEnvironmentTimezone === undefined) {
+    try {
+      shadowEnvironmentTimezone = await resolveShadowEnvironmentTimezone(ctx, id, {
+        agent: shadowAgent,
+        session: resolvedOptions.session ?? session,
+        isSubagent: resolvedOptions.isSubagent,
+        rawConfig: resolvedOptions.rawConfig,
+        env: resolvedOptions.env,
+      })
+    } catch {
+      shadowEnvironmentTimezone = undefined
+    }
+  }
+  const shadowPreset = getPresetTransportConfig() ?? {}
+  const shadowOptions = {
+    ...resolvedOptions,
+    ...(transcriptAgentId === undefined ? {} : { agentId: transcriptAgentId }),
+    ...(shadowEnvironmentTimezone === undefined ? {} : { environmentTimezone: shadowEnvironmentTimezone }),
+    ...(resolvedOptions.codexHome === undefined && typeof shadowPreset.codexHome === 'string'
+      ? { codexHome: shadowPreset.codexHome }
+      : {}),
+    ...(resolvedOptions.modelCatalogJson === undefined && shadowPreset.modelCatalogJson !== undefined
+      ? { modelCatalogJson: shadowPreset.modelCatalogJson }
+      : {}),
+    ...(resolvedOptions.codexProfile === undefined && typeof shadowPreset.codexProfile === 'string'
+      ? { codexProfile: shadowPreset.codexProfile }
+      : {}),
+  }
   if (session !== undefined && session !== null) {
     try {
-      return ensureShadowTranscript(session, { ...resolvedOptions, sessionId: id })
+      return ensureShadowTranscript(session, { ...shadowOptions, sessionId: id })
     } catch {
       // Fall through to the persistence path if shadow materialization fails.
     }
@@ -2555,7 +2661,7 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     try {
       return ensureShadowTranscript(
         { id, header: { id, cwd: options.cwd }, snapshotEvents: () => [] },
-        { ...resolvedOptions, sessionId: id },
+        { ...shadowOptions, sessionId: id },
       )
     } catch {
       // Fall through to the persistence path.
@@ -2601,7 +2707,7 @@ function hookBase(agent, event, model, cwd, turnId, options = {}) {
     ...(isSubagentSessionHeader(header)
       ? {
           agent_id: String(agent?.session?.id ?? agent?.id ?? ''),
-          agent_type: options.agentType ?? 'default',
+          agent_type: resolvedAgentTypeFor(agent, options),
         }
       : {}),
   }
@@ -2682,6 +2788,11 @@ function permissionHookToolInput(rawName, args) {
  */
 export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signal, options = {}) {
   const model = options.model ?? 'gpt-5.5'
+  const agentType = options.agentType
+    ?? options.agentRole
+    ?? options.roleName
+    ?? spawnedRoleNameFor(childId, options.agentId, parentAgent?.session?.id, parentAgent?.id)
+    ?? 'default'
   const config = loadHooksConfig(cwd, {
     trustProject: options.trustProject === true,
     bypassHookTrust: options.bypassHookTrust,
@@ -2709,6 +2820,8 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
         cwd,
         model: currentModelFor(parentAgent, model),
         policy: resolvePolicy(ctx, parentAgent?.session, cwd),
+        agent: parentAgent,
+        isSubagent: true,
       }),
     }),
     session_id: rootId,
@@ -2716,12 +2829,12 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     // child's first-turn UUID (matching its transcript turn_context).
     turn_id: hookTurnIdForSession(String(childId), 1),
     agent_id: String(childId),
-    agent_type: 'default',
+    agent_type: agentType,
   }
   const outcome = await runHookEvent(config, 'SubagentStart', payload, {
     cwd,
     signal,
-    matcherInput: 'default',
+    matcherInput: agentType,
     hookOutputDir: options.hookOutputDir,
     session: parentAgent?.session,
     ctx,
@@ -2872,7 +2985,21 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
     return undefined
   }
   if ((config?.[event]?.length ?? 0) === 0) return undefined
-  const payload = buildModelRequestHookPayload({ ...input, cwd })
+  let agentType = input.agentType
+  if (input.agentId !== undefined || input.agentType !== undefined) {
+    agentType = spawnedRoleNameFor(
+      options.agent?.session?.id,
+      options.agent?.id,
+      options.session?.id,
+      input.threadId,
+      input.agentId,
+    ) ?? agentType
+  }
+  const payload = buildModelRequestHookPayload({
+    ...input,
+    ...(agentType === undefined ? {} : { agentType }),
+    cwd,
+  })
   try {
     const outcome = await runHookEvent(config, event, payload, {
       cwd,
@@ -3083,46 +3210,72 @@ export function registerHooks(ctx, options = {}) {
     // Spawned subagents dispatch SubagentStart (from subagent/start), not
     // SessionStart; Codex skips SessionStart for subagent sessions.
     if (isSubagentSessionHeader(agent?.session?.header)) return
+    const resolvedSource = sessionStartSourceFor(agent, source)
+    queueSessionStartSource(agentStateKey(agent), resolvedSource)
+    // Keep DSH's serial creation contract (stop/deny rejects creation and
+    // additionalContext is injected before the first turn) while tracking the
+    // source through the pending queue consumed at the turn boundary.
+    await consumePendingSessionStartSources(agent, { signal, atCreation: true })
+  })
+
+  async function consumePendingSessionStartSources(agent, { signal, atCreation = false } = {}) {
+    if (isSubagentSessionHeader(agent?.session?.header)) {
+      takePendingSessionStartSources(agentStateKey(agent))
+      return { blockedReason: undefined, contexts: [] }
+    }
+    const stateKey = agentStateKey(agent)
+    const sources = takePendingSessionStartSources(stateKey)
+    if (sources.length === 0) return { blockedReason: undefined, contexts: [] }
     const cwd = await ensureCwd(agent, signal)
     const config = configFor(cwd)
-    const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id, {
-      hookOutputDir: options.hookOutputDir,
-      cwd,
-      model: currentModelFor(agent, model),
-      session: agent?.session,
-      agent,
-      permissionMode: hookPermissionMode(ctx, agent, cwd),
-    })
-    const payload = {
-      ...hookBase(agent, 'SessionStart', currentModelFor(agent, model), cwd, undefined, {
+    const contexts = []
+    for (const source of sources) {
+      const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id, {
+        hookOutputDir: options.hookOutputDir,
+        cwd,
+        model: currentModelFor(agent, model),
+        session: agent?.session,
+        agent,
         permissionMode: hookPermissionMode(ctx, agent, cwd),
-        transcriptPath,
-      }),
-      source: source === 'resume' ? 'resume' : source === 'compact' ? 'compact' : 'startup',
+      })
+      const payload = {
+        ...hookBase(agent, 'SessionStart', currentModelFor(agent, model), cwd, undefined, {
+          permissionMode: hookPermissionMode(ctx, agent, cwd),
+          transcriptPath,
+        }),
+        source,
+      }
+      const outcome = await runHookEvent(config, 'SessionStart', payload, {
+        cwd,
+        signal,
+        matcherInput: source,
+        hookOutputDir: options.hookOutputDir,
+        session: agent?.session,
+        ctx,
+        agent,
+      })
+      if (outcome.stop || outcome.decision === 'deny') {
+        const reason = outcome.reason ?? 'Session start stopped by hook'
+        if (atCreation) {
+          startBlocked.set(stateKey, reason)
+          // DSH's agent/created dispatch is serial and its listener failure
+          // rejects AgentRegistry.register (dsh-agent/lib/index.js:640-673,746-763),
+          // so throwing prevents the agent from being created/announced like
+          // Codex's SessionStart stop/continue:false decision.
+          const error = new Error(reason)
+          error.code = 'HOOK_SESSION_START_BLOCKED'
+          throw error
+        }
+        return { blockedReason: reason, contexts }
+      }
+      const context = hookContextMessage(outcome.additionalContexts)
+      if (context !== undefined) {
+        if (atCreation) agent.inject?.(context)
+        else contexts.push(context)
+      }
     }
-    const outcome = await runHookEvent(config, 'SessionStart', payload, {
-      cwd,
-      signal,
-      matcherInput: payload.source,
-      hookOutputDir: options.hookOutputDir,
-      session: agent?.session,
-      ctx,
-      agent,
-    })
-    if (outcome.stop || outcome.decision === 'deny') {
-      const reason = outcome.reason ?? 'Session start stopped by hook'
-      startBlocked.set(agentStateKey(agent), reason)
-      // DSH's agent/created dispatch is serial and its listener failure rejects
-      // AgentRegistry.register (dsh-agent/lib/index.js:640-673,746-763), so
-      // throwing prevents the agent from being created/announced like Codex's
-      // SessionStart stop/continue:false decision.
-      const error = new Error(reason)
-      error.code = 'HOOK_SESSION_START_BLOCKED'
-      throw error
-    }
-    const context = hookContextMessage(outcome.additionalContexts)
-    if (context !== undefined) agent.inject?.(context)
-  })
+    return { blockedReason: undefined, contexts }
+  }
 
   // PreCompact / PostCompact follow DSH's durable compaction markers. The
   // trigger label matches Codex: a manual command carries sourceCommandId.
@@ -3158,6 +3311,7 @@ export function registerHooks(ctx, options = {}) {
           cwd,
           model: currentModelFor(agent, model),
           session,
+          agent,
           permissionMode: hookPermissionMode(ctx, agent, cwd),
         }),
       })
@@ -3171,6 +3325,10 @@ export function registerHooks(ctx, options = {}) {
       return
     }
     if (type !== 'compaction/start' && type !== 'compaction/end') return
+    if (type === 'compaction/end' && event?.data?.error === undefined) {
+      const compactionSessionId = String(session?.id ?? '')
+      if (compactionSessionId.length > 0) queueSessionStartSource(compactionSessionId, 'compact')
+    }
     const directCompactionId = event?.data?.compactionId
     if (type === 'compaction/start') {
       const sessionId = String(session?.id ?? '')
@@ -3208,6 +3366,7 @@ export function registerHooks(ctx, options = {}) {
           cwd,
           model: currentModelFor(agent, model),
           session,
+          agent,
         }),
       }),
       session_id: String(session?.id ?? ''),
@@ -3235,6 +3394,8 @@ export function registerHooks(ctx, options = {}) {
     pendingAsyncHookResults.delete(stateKey)
     subagentStartContexts.delete(stateKey)
     subagentStartBlocked.delete(stateKey)
+    pendingSessionStartSources.delete(stateKey)
+    if (sessionId !== stateKey) pendingSessionStartSources.delete(sessionId)
     const cleanupSpill = () => {
       try {
         rmSync(join(hookOutputRoot(options), safeThreadComponent(sessionId)), { recursive: true, force: true })
@@ -3257,6 +3418,7 @@ export function registerHooks(ctx, options = {}) {
         cwd,
         model: currentModelFor(agent, model),
         session,
+        agent,
       }),
       cwd,
       hook_event_name: 'SessionEnd',
@@ -3286,17 +3448,26 @@ export function registerHooks(ctx, options = {}) {
     const agent = agents?.get?.(info.id)
     const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
     const config = configFor(cwd)
+    const agentType = resolvedAgentTypeFor(agent, {
+      agentId: info.id,
+      childId: info.id,
+      roleName: info.roleName,
+      agentRole: info.agentType,
+    })
     const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId, {
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(agent, model),
       session: ctx.get?.('sessions')?.get?.(String(info.parentSessionId)),
+      ...(agent === undefined ? {} : { agent }),
     })
     const agentTranscript = await resolveTranscriptPath(ctx, info.id, {
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(agent, model),
       session: agent?.session,
+      ...(agent === undefined ? {} : { agent }),
+      isSubagent: true,
     })
     const payload = {
       ...hookBase(agent, 'SubagentStop', currentModelFor(agent, model), cwd, currentTurnNumber(agent), {
@@ -3305,15 +3476,15 @@ export function registerHooks(ctx, options = {}) {
       }),
       session_id: rootSessionId(info.parentSessionId),
       agent_id: String(info.id),
-      agent_type: 'default',
+      agent_type: agentType,
       agent_transcript_path: agentTranscript,
       stop_hook_active: false,
       last_assistant_message: contentText(info.lastAssistantMessage) || lastAssistantText(agent),
-      ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', 'default') ? { workspace_roots: [cwd] } : {}),
+      ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', agentType) ? { workspace_roots: [cwd] } : {}),
     }
     await runHookEvent(config, 'SubagentStop', payload, {
       cwd,
-      matcherInput: 'default',
+      matcherInput: agentType,
       hookOutputDir: options.hookOutputDir,
       session: agent?.session,
       ctx,
@@ -3349,6 +3520,16 @@ export function registerHooks(ctx, options = {}) {
     }
     const cwd = await ensureCwd(payload.agent, payload.signal)
     const config = configFor(cwd)
+    // SessionStart sources queued after creation (compaction/clear/fork) are
+    // consumed at the turn boundary before UserPromptSubmit.
+    const pendingStart = await consumePendingSessionStartSources(payload.agent, { signal: payload.signal })
+    if (pendingStart.blockedReason !== undefined) {
+      return { kind: 'reject', reason: pendingStart.blockedReason }
+    }
+    const pendingStartContexts = pendingStart.contexts
+    const appendHookContexts = (decision, contexts) => decision.kind === 'enter' && contexts.length > 0
+      ? { ...decision, messages: [...decision.messages, ...contexts] }
+      : decision
     const realUserMessages = (payload.messages ?? []).filter((message) =>
       message?.role === 'user'
       && (message?.source?.kind === undefined || message?.source?.kind === 'user'))
@@ -3395,13 +3576,14 @@ export function registerHooks(ctx, options = {}) {
       }
       const decision = await next()
       if (decision.kind !== 'enter') return decision
+      const hookContexts = [...pendingStartContexts]
       const context = hookContextMessage(outcome.additionalContexts)
-      const withContext = context === undefined
-        ? decision
-        : { ...decision, messages: [...decision.messages, context] }
+      if (context !== undefined) hookContexts.push(context)
+      const withContext = appendHookContexts(decision, hookContexts)
       return withPendingAsyncHooks(payload, withContext)
     }
-    return withPendingAsyncHooks(payload, await next())
+    const decision = await next()
+    return withPendingAsyncHooks(payload, appendHookContexts(decision, pendingStartContexts))
   })
 
   ctx.on('tools/pre-execute', async (exec, next) => {
@@ -3417,6 +3599,7 @@ export function registerHooks(ctx, options = {}) {
       cwd,
       model: currentModelFor(exec.agent, model),
       session: exec.agent?.session,
+      agent: exec.agent,
       permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
     })
     const hookPayload = {
@@ -3514,6 +3697,7 @@ export function registerHooks(ctx, options = {}) {
       cwd,
       model: currentModelFor(exec.agent, model),
       session: exec.agent?.session,
+      agent: exec.agent,
       permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
     })
     const hookPayload = {
@@ -3579,6 +3763,8 @@ export function registerHooks(ctx, options = {}) {
         session: isSubagent
           ? ctx.get?.('sessions')?.get?.(String(parentSessionId))
           : agent?.session,
+        agent,
+        isSubagent,
         permissionMode: hookPermissionMode(ctx, agent, cwd),
       },
     )
@@ -3588,9 +3774,12 @@ export function registerHooks(ctx, options = {}) {
         cwd,
         model: currentModelFor(agent, model),
         session: agent?.session,
+        agent,
+        isSubagent,
         permissionMode: hookPermissionMode(ctx, agent, cwd),
       })
       : null
+    const subagentAgentType = isSubagent ? resolvedAgentTypeFor(agent) : undefined
     const hookPayload = isSubagent
       ? {
           ...hookBase(agent, 'SubagentStop', currentModelFor(agent, model), cwd, turn, {
@@ -3599,11 +3788,11 @@ export function registerHooks(ctx, options = {}) {
           }),
           session_id: rootSessionId(agent?.session?.id),
           agent_id: agentSessionId,
-          agent_type: 'default',
+          agent_type: subagentAgentType,
           agent_transcript_path: agentTranscriptPath,
           stop_hook_active: stopHookActive.get(stateKey) === true,
           last_assistant_message: lastAssistantText(agent),
-          ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', 'default') ? { workspace_roots: [cwd] } : {}),
+          ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', subagentAgentType) ? { workspace_roots: [cwd] } : {}),
         }
       : {
           ...hookBase(agent, 'Stop', currentModelFor(agent, model), cwd, turn, {
@@ -3618,7 +3807,7 @@ export function registerHooks(ctx, options = {}) {
       cwd,
       signal,
       hookOutputDir: options.hookOutputDir,
-      matcherInput: isSubagent ? 'default' : undefined,
+      matcherInput: isSubagent ? subagentAgentType : undefined,
       session: agent?.session,
       ctx,
       agent,

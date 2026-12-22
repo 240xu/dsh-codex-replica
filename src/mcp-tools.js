@@ -145,89 +145,419 @@ function cloneJsonValue(value) {
   }
 }
 
-// Codex's codex-tools JsonSchema model normalizes MCP input schemas: object
-// properties are sorted, only the represented JSON Schema keywords survive,
-// `const` becomes a single-value `enum`, and unsupported metadata is dropped.
+const SCHEMA_DEFINITION_TABLE_KEYS = Object.freeze(['$defs', 'definitions'])
+const SCHEMA_CHILD_KEYS = Object.freeze(['items', 'anyOf', 'oneOf', 'allOf'])
+const SCHEMA_COMPOSITION_KEYS = Object.freeze(['anyOf', 'oneOf', 'allOf'])
+const VALID_SCHEMA_PRIMITIVE_TYPES = new Set([
+  'string', 'number', 'boolean', 'integer', 'object', 'array', 'null',
+])
+const JSON_SCHEMA_KEY_ORDER = Object.freeze([
+  '$ref', 'type', 'description', 'encrypted', 'enum', 'items', 'minItems',
+  'properties', 'required', 'additionalProperties', 'anyOf', 'oneOf', 'allOf',
+  '$defs', 'definitions',
+])
+const DEFAULT_COMPACT_TOOL_SCHEMA_BYTES = 5000
+const MAX_COMPACT_TOOL_SCHEMA_DEPTH = 3
+
+function isSchemaObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function compareSchemaMapKeys(left, right) {
+  return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))
+}
+
+function sortedSchemaMap(value, transform = (child) => child) {
+  const out = {}
+  for (const key of Object.keys(value).sort(compareSchemaMapKeys)) {
+    out[key] = transform(value[key])
+  }
+  return out
+}
+
+function normalizedSchemaTypes(value) {
+  if (typeof value === 'string') {
+    return VALID_SCHEMA_PRIMITIVE_TYPES.has(value) ? [value] : []
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((entry) => typeof entry === 'string' && VALID_SCHEMA_PRIMITIVE_TYPES.has(entry))
+  }
+  return []
+}
+
+// Codex's codex-tools `sanitize_json_schema` converts external tool schemas
+// into the JsonSchema subset: unsupported metadata is dropped, boolean
+// schemas coerce to text, `const` collapses to a single-value `enum`, missing
+// types are inferred from structural keywords, and object/array schemas gain
+// permissive default children.
+function sanitizeSchemaValue(value) {
+  if (typeof value === 'boolean') return { type: 'string' }
+  if (Array.isArray(value)) return value.map(sanitizeSchemaValue)
+  if (!isSchemaObject(value)) return {}
+  const source = value
+  const out = {}
+
+  if (Object.hasOwn(source, 'properties') && isSchemaObject(source.properties)) {
+    out.properties = sortedSchemaMap(source.properties, sanitizeSchemaValue)
+  }
+  for (const tableKey of SCHEMA_DEFINITION_TABLE_KEYS) {
+    if (!Object.hasOwn(source, tableKey)) continue
+    if (isSchemaObject(source[tableKey])) {
+      out[tableKey] = sortedSchemaMap(source[tableKey], sanitizeSchemaValue)
+    }
+  }
+  if (Object.hasOwn(source, 'items')) {
+    const items = source.items
+    out.items = Array.isArray(items)
+      ? items.map(sanitizeSchemaValue)
+      : sanitizeSchemaValue(items)
+  }
+  for (const key of ['anyOf', 'oneOf', 'allOf', 'prefixItems']) {
+    if (!Object.hasOwn(source, key)) continue
+    const child = source[key]
+    if (Array.isArray(child)) out[key] = child.map(sanitizeSchemaValue)
+  }
+  if (Object.hasOwn(source, 'additionalProperties')) {
+    const additional = source.additionalProperties
+    if (typeof additional === 'boolean') out.additionalProperties = additional
+    else if (isSchemaObject(additional)) out.additionalProperties = sanitizeSchemaValue(additional)
+  }
+  if (Object.hasOwn(source, 'const')) {
+    out.enum = [cloneJsonValue(source.const)]
+  } else if (Array.isArray(source.enum)) {
+    out.enum = source.enum.map(cloneJsonValue)
+  }
+  if (typeof source.$ref === 'string') out.$ref = source.$ref
+  if (typeof source.description === 'string') out.description = source.description
+  if (typeof source.encrypted === 'boolean') out.encrypted = source.encrypted
+  if (Number.isInteger(source.minItems) && source.minItems >= 0) out.minItems = source.minItems
+  if (Array.isArray(source.required)) {
+    out.required = source.required.filter((entry) => typeof entry === 'string')
+  }
+
+  let schemaTypes = normalizedSchemaTypes(source.type)
+  const hasRef = out.$ref !== undefined
+  const hasComposition = SCHEMA_COMPOSITION_KEYS.some((key) => Object.hasOwn(out, key))
+  if (schemaTypes.length === 0 && (hasRef || hasComposition)) {
+    return finalizeSchemaNode(out)
+  }
+
+  if (schemaTypes.length === 0) {
+    if (out.properties !== undefined
+      || out.required !== undefined
+      || out.additionalProperties !== undefined) {
+      schemaTypes = ['object']
+    } else if (out.items !== undefined || out.prefixItems !== undefined) {
+      schemaTypes = ['array']
+    } else if (out.enum !== undefined || Object.hasOwn(source, 'format')) {
+      schemaTypes = ['string']
+    } else if (['minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf']
+      .some((key) => Object.hasOwn(source, key))) {
+      schemaTypes = ['number']
+    } else {
+      const empty = {}
+      if (out.encrypted === true) empty.encrypted = true
+      return empty
+    }
+  }
+
+  out.type = schemaTypes.length === 1 ? schemaTypes[0] : schemaTypes
+  if (schemaTypes.includes('object') && out.properties === undefined) out.properties = {}
+  if (schemaTypes.includes('array') && out.items === undefined) out.items = { type: 'string' }
+  delete out.prefixItems
+  return finalizeSchemaNode(out)
+}
+
+function finalizeSchemaNode(value) {
+  if (Array.isArray(value)) return value.map(finalizeSchemaNode)
+  if (!isSchemaObject(value)) return {}
+  const out = {}
+  for (const key of JSON_SCHEMA_KEY_ORDER) {
+    if (!Object.hasOwn(value, key)) continue
+    const child = value[key]
+    switch (key) {
+      case '$ref':
+        if (typeof child === 'string') out.$ref = child
+        break
+      case 'type': {
+        const types = normalizedSchemaTypes(child)
+        if (types.length === 1) out.type = types[0]
+        else if (types.length > 1) out.type = types
+        break
+      }
+      case 'description':
+        if (typeof child === 'string') out.description = child
+        break
+      case 'encrypted':
+        if (typeof child === 'boolean') out.encrypted = child
+        break
+      case 'enum':
+        if (Array.isArray(child)) out.enum = child.map(cloneJsonValue)
+        break
+      case 'items':
+        out.items = finalizeSchemaNode(child)
+        break
+      case 'minItems':
+        if (Number.isInteger(child) && child >= 0) out.minItems = child
+        break
+      case 'properties':
+        if (isSchemaObject(child)) out.properties = sortedSchemaMap(child, finalizeSchemaNode)
+        break
+      case 'required':
+        if (Array.isArray(child)) {
+          out.required = child.filter((entry) => typeof entry === 'string')
+        }
+        break
+      case 'additionalProperties':
+        if (typeof child === 'boolean') out.additionalProperties = child
+        else if (isSchemaObject(child)) out.additionalProperties = finalizeSchemaNode(child)
+        break
+      case 'anyOf':
+      case 'oneOf':
+      case 'allOf':
+        if (Array.isArray(child)) out[key] = child.map(finalizeSchemaNode)
+        break
+      case '$defs':
+      case 'definitions':
+        if (isSchemaObject(child)) out[key] = sortedSchemaMap(child, finalizeSchemaNode)
+        break
+      default:
+        break
+    }
+  }
+  return out
+}
+
+function unescapeJsonPointerToken(token) {
+  return token.replaceAll('~1', '/').replaceAll('~0', '~')
+}
+
+function parseLocalDefinitionRef(ref) {
+  if (typeof ref !== 'string' || !ref.startsWith('#')) return undefined
+  let fragment
+  try {
+    fragment = decodeURIComponent(ref.slice(1))
+  } catch {
+    fragment = ref.slice(1)
+  }
+  if (!fragment.startsWith('/')) return undefined
+  const tokens = fragment.slice(1).split('/').map(unescapeJsonPointerToken)
+  if (tokens.length < 2) return undefined
+  if (!SCHEMA_DEFINITION_TABLE_KEYS.includes(tokens[0])) return undefined
+  return { table: tokens[0], name: tokens[1] }
+}
+
+function collectSchemaRefsOutsideDefinitions(value, refs) {
+  if (Array.isArray(value)) {
+    for (const child of value) collectSchemaRefsOutsideDefinitions(child, refs)
+    return
+  }
+  if (!isSchemaObject(value)) return
+  const local = parseLocalDefinitionRef(value.$ref)
+  if (local !== undefined) refs.push(local)
+  if (isSchemaObject(value.properties)) {
+    for (const child of Object.values(value.properties)) {
+      collectSchemaRefsOutsideDefinitions(child, refs)
+    }
+  }
+  for (const key of SCHEMA_CHILD_KEYS) {
+    if (Object.hasOwn(value, key)) collectSchemaRefsOutsideDefinitions(value[key], refs)
+  }
+  if (Object.hasOwn(value, 'additionalProperties') && typeof value.additionalProperties !== 'boolean') {
+    collectSchemaRefsOutsideDefinitions(value.additionalProperties, refs)
+  }
+}
+
+function collectSchemaRefs(value, refs) {
+  if (Array.isArray(value)) {
+    for (const child of value) collectSchemaRefs(child, refs)
+    return
+  }
+  if (!isSchemaObject(value)) return
+  const local = parseLocalDefinitionRef(value.$ref)
+  if (local !== undefined) refs.push(local)
+  for (const child of Object.values(value)) collectSchemaRefs(child, refs)
+}
+
+function pruneUnreachableDefinitions(root) {
+  if (!isSchemaObject(root)) return
+  const reachable = new Map()
+  const pending = []
+  collectSchemaRefsOutsideDefinitions(root, pending)
+  const markReachable = (pointer) => {
+    let names = reachable.get(pointer.table)
+    if (names === undefined) {
+      names = new Set()
+      reachable.set(pointer.table, names)
+    }
+    if (names.has(pointer.name)) return false
+    names.add(pointer.name)
+    return true
+  }
+  while (pending.length > 0) {
+    const pointer = pending.pop()
+    if (!markReachable(pointer)) continue
+    const definition = isSchemaObject(root[pointer.table]) ? root[pointer.table][pointer.name] : undefined
+    if (definition !== undefined) {
+      const refs = []
+      collectSchemaRefs(definition, refs)
+      pending.push(...refs)
+    }
+  }
+  for (const tableKey of SCHEMA_DEFINITION_TABLE_KEYS) {
+    if (!isSchemaObject(root[tableKey])) continue
+    const names = reachable.get(tableKey)
+    const kept = {}
+    for (const [name, definition] of Object.entries(root[tableKey])) {
+      if (names?.has(name) === true) kept[name] = definition
+    }
+    if (Object.keys(kept).length === 0) delete root[tableKey]
+    else root[tableKey] = kept
+  }
+}
+
+function schemaSerializedBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
 function stripSchemaDescriptions(value) {
   if (Array.isArray(value)) return value.map(stripSchemaDescriptions)
-  if (value === null || typeof value !== 'object') return value
+  if (!isSchemaObject(value)) return value
   const out = {}
   for (const [key, child] of Object.entries(value)) {
     if (key === 'description') continue
-    out[key] = stripSchemaDescriptions(child)
+    if ((key === 'properties' || SCHEMA_DEFINITION_TABLE_KEYS.includes(key)) && isSchemaObject(child)) {
+      const transformed = {}
+      for (const [name, entry] of Object.entries(child)) {
+        transformed[name] = stripSchemaDescriptions(entry)
+      }
+      out[key] = transformed
+    } else if (SCHEMA_CHILD_KEYS.includes(key)) {
+      out[key] = stripSchemaDescriptions(child)
+    } else if (key === 'additionalProperties' && typeof child !== 'boolean') {
+      out[key] = stripSchemaDescriptions(child)
+    } else {
+      out[key] = cloneJsonValue(child)
+    }
+  }
+  return out
+}
+
+function rewriteDefinitionRefsToEmptySchemas(value) {
+  if (Array.isArray(value)) return value.map(rewriteDefinitionRefsToEmptySchemas)
+  if (!isSchemaObject(value)) return value
+  if (parseLocalDefinitionRef(value.$ref) !== undefined) return {}
+  const out = {}
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'properties' && isSchemaObject(child)) {
+      const transformed = {}
+      for (const [name, entry] of Object.entries(child)) {
+        transformed[name] = rewriteDefinitionRefsToEmptySchemas(entry)
+      }
+      out.properties = transformed
+    } else if (SCHEMA_CHILD_KEYS.includes(key)) {
+      out[key] = rewriteDefinitionRefsToEmptySchemas(child)
+    } else if (key === 'additionalProperties' && typeof child !== 'boolean') {
+      out[key] = rewriteDefinitionRefsToEmptySchemas(child)
+    } else {
+      out[key] = cloneJsonValue(child)
+    }
+  }
+  return out
+}
+
+function dropSchemaDefinitions(value) {
+  const rewritten = rewriteDefinitionRefsToEmptySchemas(value)
+  if (!isSchemaObject(rewritten)) return rewritten
+  const out = { ...rewritten }
+  for (const tableKey of SCHEMA_DEFINITION_TABLE_KEYS) delete out[tableKey]
+  return out
+}
+
+function isComplexSchemaObject(map) {
+  return SCHEMA_CHILD_KEYS.some((key) => Object.hasOwn(map, key))
+    || Object.hasOwn(map, 'properties')
+    || Object.hasOwn(map, 'additionalProperties')
+    || Object.hasOwn(map, '$ref')
+}
+
+function collapseDeepSchemaObjects(value, depth) {
+  if (Array.isArray(value)) return value.map((entry) => collapseDeepSchemaObjects(entry, depth))
+  if (!isSchemaObject(value)) return value
+  if (depth >= MAX_COMPACT_TOOL_SCHEMA_DEPTH && isComplexSchemaObject(value)) return {}
+  const out = {}
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'properties' && isSchemaObject(child)) {
+      const transformed = {}
+      for (const [name, entry] of Object.entries(child)) {
+        transformed[name] = collapseDeepSchemaObjects(entry, depth + 1)
+      }
+      out.properties = transformed
+    } else if (SCHEMA_CHILD_KEYS.includes(key)) {
+      out[key] = collapseDeepSchemaObjects(child, depth + 1)
+    } else if (key === 'additionalProperties' && typeof child !== 'boolean') {
+      out[key] = collapseDeepSchemaObjects(child, depth + 1)
+    } else {
+      out[key] = cloneJsonValue(child)
+    }
+  }
+  return out
+}
+
+function pruneSchemaCompositions(value) {
+  if (Array.isArray(value)) return value.map(pruneSchemaCompositions)
+  if (!isSchemaObject(value)) return value
+  if (SCHEMA_COMPOSITION_KEYS.some((key) => Object.hasOwn(value, key))) return {}
+  const out = {}
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'properties' && isSchemaObject(child)) {
+      const transformed = {}
+      for (const [name, entry] of Object.entries(child)) {
+        transformed[name] = pruneSchemaCompositions(entry)
+      }
+      out.properties = transformed
+    } else if (SCHEMA_CHILD_KEYS.includes(key)) {
+      out[key] = pruneSchemaCompositions(child)
+    } else if (key === 'additionalProperties' && typeof child !== 'boolean') {
+      out[key] = pruneSchemaCompositions(child)
+    } else {
+      out[key] = cloneJsonValue(child)
+    }
   }
   return out
 }
 
 export function normalizeMcpSchema(schema, options = {}) {
-  if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) return {}
-  const out = {}
-  let hasType = false
-  if (typeof schema.type === 'string') {
-    out.type = schema.type
-    hasType = true
-  } else if (Array.isArray(schema.type) && schema.type.length > 0 && schema.type.every((entry) => typeof entry === 'string')) {
-    out.type = [...schema.type]
-    hasType = true
-  }
-  const properties = schema.properties !== null && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
-    ? schema.properties
-    : undefined
-  const required = Array.isArray(schema.required)
-    ? schema.required.filter((entry) => typeof entry === 'string')
-    : undefined
-  const additional = schema.additionalProperties !== undefined
-    && (typeof schema.additionalProperties === 'boolean'
-      || (schema.additionalProperties !== null && typeof schema.additionalProperties === 'object' && !Array.isArray(schema.additionalProperties)))
-  const itemsPresent = schema.items !== undefined
-  const enumValues = Array.isArray(schema.enum)
-    ? schema.enum.map(cloneJsonValue)
-    : (schema.const !== undefined ? [cloneJsonValue(schema.const)] : undefined)
-  const anyOf = Array.isArray(schema.anyOf) ? schema.anyOf : undefined
-  const oneOf = Array.isArray(schema.oneOf) ? schema.oneOf : undefined
-  const allOf = Array.isArray(schema.allOf) ? schema.allOf : undefined
-  const minItems = typeof schema.minItems === 'number' ? schema.minItems : undefined
-  const structural = hasType
-    || properties !== undefined
-    || (required !== undefined && required.length > 0)
-    || additional
-    || itemsPresent
-    || enumValues !== undefined
-    || anyOf !== undefined
-    || oneOf !== undefined
-    || allOf !== undefined
-    || minItems !== undefined
-  if (schema.description !== undefined && structural) out.description = String(schema.description)
-  if (properties !== undefined) {
-    const normalizedProperties = {}
-    for (const key of Object.keys(properties).sort()) {
-      normalizedProperties[key] = normalizeMcpSchema(properties[key], { _nested: true })
+  let root = schema
+  if (typeof root === 'boolean') {
+    root = sanitizeSchemaValue(root)
+  } else if (!isSchemaObject(root)) {
+    return {}
+  } else {
+    // parse_mcp_tool inserts an empty properties map when the root MCP schema
+    // omits it (or sets it to null) before running sanitize_json_schema.
+    if (!Object.hasOwn(root, 'properties') || root.properties === undefined || root.properties === null) {
+      root = { ...root, properties: {} }
     }
-    out.properties = normalizedProperties
+    root = sanitizeSchemaValue(root)
   }
-  if (required !== undefined && required.length > 0) out.required = required
-  if (additional) {
-    out.additionalProperties = typeof schema.additionalProperties === 'boolean'
-      ? schema.additionalProperties
-      : normalizeMcpSchema(schema.additionalProperties, { _nested: true })
-  }
-  if (itemsPresent) {
-    out.items = Array.isArray(schema.items)
-      ? schema.items.map((item) => normalizeMcpSchema(item, { _nested: true }))
-      : normalizeMcpSchema(schema.items, { _nested: true })
-  }
-  if (enumValues !== undefined) out.enum = enumValues
-  if (anyOf !== undefined) out.anyOf = anyOf.map((entry) => normalizeMcpSchema(entry, { _nested: true }))
-  if (oneOf !== undefined) out.oneOf = oneOf.map((entry) => normalizeMcpSchema(entry, { _nested: true }))
-  if (allOf !== undefined) out.allOf = allOf.map((entry) => normalizeMcpSchema(entry, { _nested: true }))
-  if (minItems !== undefined) out.minItems = minItems
-  if (options._nested !== true) {
-    const maxSchemaBytes = options.maxSchemaBytes ?? 5000
-    if (maxSchemaBytes > 0 && Buffer.byteLength(JSON.stringify(out), 'utf8') > maxSchemaBytes) {
-      return stripSchemaDescriptions(out)
+  pruneUnreachableDefinitions(root)
+  let result = finalizeSchemaNode(root)
+  const maxSchemaBytes = options.maxSchemaBytes ?? DEFAULT_COMPACT_TOOL_SCHEMA_BYTES
+  if (Number.isFinite(maxSchemaBytes) && maxSchemaBytes > 0) {
+    const passes = [
+      stripSchemaDescriptions,
+      dropSchemaDefinitions,
+      (value) => collapseDeepSchemaObjects(value, 0),
+      pruneSchemaCompositions,
+    ]
+    for (const pass of passes) {
+      if (schemaSerializedBytes(result) <= maxSchemaBytes) break
+      result = finalizeSchemaNode(pass(result))
     }
   }
-  return out
+  return finalizeSchemaNode(result)
 }
 
 function pushSearchPart(parts, part) {

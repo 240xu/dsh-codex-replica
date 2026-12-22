@@ -18,7 +18,7 @@ const mcpTools = [
 test('classic deferred MCP tools stay out of top-level tools and appear in deferred context and tool_search_output', () => {
   const config = { ...applyCodexTransportDefaults({}), skillsInstructions: false, __permissionText: PERMISSIONS }
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
     messages: [
       { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'inspect the design' }] },
@@ -93,7 +93,7 @@ test('classic direct MCP tools serialize as namespace declarations and history r
     toolsContext: true,
   }
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
     messages: [
       { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'inspect the design' }] },

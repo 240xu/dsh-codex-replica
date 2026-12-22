@@ -413,6 +413,76 @@ export function resolveCodexHome(options = {}) {
   return join(homedir(), '.codex')
 }
 
+function featureToggleValue(value) {
+  if (typeof value === 'boolean') return value
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)
+    && typeof value.enabled === 'boolean') {
+    return value.enabled
+  }
+  return undefined
+}
+
+function normalizedVersion(version) {
+  if (typeof version !== 'string') return undefined
+  const lower = version.trim().toLowerCase()
+  if (lower === 'disabled' || lower === 'v1' || lower === 'v2' || lower === 'v3') return lower
+  return undefined
+}
+
+function usesV2Runtime(version) {
+  return version === 'v2' || version === 'v3'
+}
+
+function versionOverride(config, selected) {
+  if (config?.features?.multiAgentV2 === true) {
+    return usesV2Runtime(selected) ? selected : 'v2'
+  }
+  if (config?.agentsEnabled === false) return 'disabled'
+  return undefined
+}
+
+/**
+ * Official `Config::multi_agent_version_for_model` resolution:
+ * - an enabled `features.multi_agent_v2` forces the shared V2 runtime;
+ * - `[agents].enabled = false` disables subagent tools when V2 is off;
+ * - otherwise an explicit model-selected version wins, then
+ *   `features.multi_agent` enables the V1 fallback.
+ */
+export function resolveMultiAgentVersion(config, selectedVersion) {
+  const selected = normalizedVersion(selectedVersion)
+  const override = versionOverride(config, selected)
+  if (override !== undefined) return override
+  if (selected !== undefined) return selected
+  return config?.features?.multiAgent === false ? 'disabled' : 'v1'
+}
+
+export function multiAgentVersionFromFeatures(config) {
+  return resolveMultiAgentVersion(config, undefined)
+}
+
+/**
+ * Official `Features::service_tier_enabled`: flex is always available,
+ * ultrafast follows `features.ultrafast_mode`, and every other routing tier
+ * (including priority/fast) follows `features.fast_mode`. Both feature flags
+ * default on.
+ */
+export function isServiceTierEnabled(configOrFeatures, tier) {
+  const config = configOrFeatures
+  const features = config?.features ?? config ?? {}
+  const readToggle = (camel, snake) => {
+    if (typeof features[camel] === 'boolean') return features[camel]
+    if (typeof features[snake] === 'boolean') return features[snake]
+    if (typeof config?.[camel] === 'boolean') return config[camel]
+    if (typeof config?.[snake] === 'boolean') return config[snake]
+    return undefined
+  }
+  const fastMode = readToggle('fastMode', 'fast_mode') ?? true
+  const ultrafastMode = readToggle('ultrafastMode', 'ultrafast_mode') ?? true
+  if (tier === 'flex') return true
+  if (tier === 'ultrafast') return ultrafastMode
+  return fastMode
+}
+
 export function loadMultiAgentConfig(options = {}) {
   const env = options.env ?? process.env
   const codexHome = resolveCodexHome(options)
@@ -434,10 +504,37 @@ export function loadMultiAgentConfig(options = {}) {
   const features = merged.features ?? {}
   const v2Raw = features.multi_agent_v2
   const v2Table = v2Raw !== null && typeof v2Raw === 'object' && !Array.isArray(v2Raw) ? v2Raw : {}
-  const fastMode = features.fast_mode === true
-    || (features.fast_mode !== null && typeof features.fast_mode === 'object' && features.fast_mode.enabled === true)
+  const fastModeToggle = featureToggleValue(features.fast_mode)
+    ?? featureToggleValue(merged.fast_mode)
+  const fastMode = fastModeToggle === undefined ? true : fastModeToggle
+  const ultrafastModeToggle = featureToggleValue(features.ultrafast_mode)
+    ?? featureToggleValue(merged.ultrafast_mode)
+  const ultrafastMode = ultrafastModeToggle === undefined ? true : ultrafastModeToggle
+  const legacyMultiAgentToggle = featureToggleValue(features.multi_agent)
+    ?? featureToggleValue(merged.multi_agent)
+  const legacyMultiAgentEnabled = legacyMultiAgentToggle === undefined ? true : legacyMultiAgentToggle
+  const agentsTable = merged.agents !== null && typeof merged.agents === 'object' && !Array.isArray(merged.agents)
+    ? merged.agents
+    : {}
+  const agentsEnabled = typeof agentsTable.enabled === 'boolean' ? agentsTable.enabled : true
+  const defaultSubagentModel = typeof agentsTable.default_subagent_model === 'string'
+    && agentsTable.default_subagent_model.length > 0
+    ? agentsTable.default_subagent_model
+    : undefined
+  const defaultSubagentReasoningEffort = typeof agentsTable.default_subagent_reasoning_effort === 'string'
+    && agentsTable.default_subagent_reasoning_effort.length > 0
+    ? agentsTable.default_subagent_reasoning_effort
+    : undefined
+  const goalsTable = merged.goals !== null && typeof merged.goals === 'object' && !Array.isArray(merged.goals)
+    ? merged.goals
+    : {}
+  const rawGoalBudget = goalsTable.max_goal_token_budget
+  const maxGoalTokenBudget = Number.isSafeInteger(rawGoalBudget) && rawGoalBudget > 0
+    ? rawGoalBudget
+    : undefined
+  const v2Enabled = featureToggleValue(v2Raw) === true
   const v2 = {
-    enabled: v2Raw === true || v2Table.enabled === true,
+    enabled: v2Enabled,
     hideSpawnAgentMetadata: typeof v2Table.hide_spawn_agent_metadata === 'boolean'
       ? v2Table.hide_spawn_agent_metadata
       : true,
@@ -468,14 +565,36 @@ export function loadMultiAgentConfig(options = {}) {
     multiAgentModeHintText: typeof v2Table.multi_agent_mode_hint_text === 'string' ? v2Table.multi_agent_mode_hint_text : undefined,
     raw: v2Table,
   }
-  return {
+  const featuresConfig = {
+    multiAgent: legacyMultiAgentEnabled,
+    multiAgentV2: v2Enabled,
+    fastMode,
+    ultrafastMode,
+  }
+  const config = {
     codexHome,
     v2,
     fastMode,
+    ultrafastMode,
+    features: featuresConfig,
+    agentsEnabled,
+    legacyMultiAgentEnabled,
+    multiAgentEnabled: legacyMultiAgentEnabled,
+    collabEnabled: legacyMultiAgentEnabled,
+    defaultSubagentModel,
+    defaultSubagentReasoningEffort,
+    goals: { maxGoalTokenBudget },
+    maxGoalTokenBudget,
+    exposeSpawnAgentServiceTier: v2.exposeSpawnAgentServiceTier,
     userRoles,
     rolesExposed: userRoles.size > 0,
     roles: { userRoles, builtins: BUILTIN_AGENT_ROLES },
+    serviceTierEnabled: (tier) => isServiceTierEnabled(config, tier),
   }
+  config.multiAgentVersion = multiAgentVersionFromFeatures(config)
+  config.effectiveMultiAgentVersion = config.multiAgentVersion
+  config.multiAgentVersionForModel = (modelVersion) => resolveMultiAgentVersion(config, modelVersion)
+  return config
 }
 
 export function resolveAgentRole(config, name) {

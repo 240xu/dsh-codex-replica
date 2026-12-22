@@ -57,7 +57,7 @@ function buildChildEnvironment(workRoot, home, workspace, overrides) {
   env.CODEX_SDK_PROFILE = 'codesdk'
   env.CODEX_SDK_CWD = workspace
   env.CODEX_SDK_PROVIDER = 'codex-replica'
-  env.CODEX_SDK_MODEL = 'deepseek-v4.1-flash'
+  env.CODEX_SDK_MODEL = 'gpt-5.5'
   env.CODEX_SDK_EFFORT = 'high'
   env.CODEX_SDK_TIMEOUT_MS = '120000'
   env.CODEX_SDK_SETTLE_MS = '0'
@@ -213,8 +213,8 @@ async function run() {
         compat:
           supportsReasoningEffort: true
         models:
-          - id: deepseek-v4.1-flash
-            name: deepseek-v4.1-flash
+          - id: gpt-5.5
+            name: gpt-5.5
             contextWindow: 1000000
             maxTokens: 128000
             input:
@@ -231,7 +231,7 @@ async function run() {
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
     provider: codex-replica
-    model: deepseek-v4.1-flash
+    model: gpt-5.5
     reasoningEffort: high
 - id: codex-replica-bridge
   name: '@local/dsh-codex-replica/provider'
@@ -284,7 +284,7 @@ async function run() {
       if (record.headers['x-openai-internal-codex-responses-lite'] !== undefined) {
         fail(`classic request ${index + 1} unexpectedly carried the RLite header`)
       }
-      if (record.body.model !== 'deepseek-v4.1-flash') fail(`request ${index + 1} unexpected model ${record.body.model}`)
+      if (record.body.model !== 'gpt-5.5') fail(`request ${index + 1} unexpected model ${record.body.model}`)
       if (record.body.reasoning?.effort !== 'high') fail(`request ${index + 1} unexpected reasoning effort: ${JSON.stringify(record.body.reasoning)}`)
     }
     const first = requests[0]

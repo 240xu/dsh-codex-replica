@@ -36,11 +36,15 @@ export function registerBridgeEnvironmentTimezone(provider, value) {
 }
 
 export function getConfiguredEnvironmentTimezone(provider) {
+  const bridge = typeof provider === 'string' ? bridgeEnvironmentTimezones.get(provider) : undefined
+  if (typeof bridge === 'string' && bridge.trim().length > 0 && !isAutoEnvironmentTimezone(bridge)) {
+    return bridge
+  }
   if (Object.prototype.hasOwnProperty.call(presetTransportConfig, 'environmentTimezone')) {
     return presetTransportConfig.environmentTimezone
   }
-  if (typeof provider === 'string' && bridgeEnvironmentTimezones.has(provider)) {
-    return bridgeEnvironmentTimezones.get(provider)
+  if (typeof bridge === 'string' && bridge.trim().length > 0) {
+    return bridge
   }
   if (typeof provider === 'string' && nativeSubscriptionProviders.has(provider)) {
     return 'auto'
@@ -61,10 +65,23 @@ export function environmentTimezoneProxyModeForProvider(provider) {
 }
 
 export function getDefaultConfiguredEnvironmentTimezone() {
-  if (Object.prototype.hasOwnProperty.call(presetTransportConfig, 'environmentTimezone')) {
-    return presetTransportConfig.environmentTimezone
+  const preset = Object.prototype.hasOwnProperty.call(presetTransportConfig, 'environmentTimezone')
+    ? presetTransportConfig.environmentTimezone
+    : undefined
+  if (typeof preset === 'string' && preset.trim().length > 0 && !isAutoEnvironmentTimezone(preset)) {
+    return preset
   }
-  for (const value of bridgeEnvironmentTimezones.values()) return value
+  for (const value of bridgeEnvironmentTimezones.values()) {
+    if (typeof value === 'string' && value.trim().length > 0 && !isAutoEnvironmentTimezone(value)) {
+      return value
+    }
+  }
+  if (typeof preset === 'string' && preset.trim().length > 0) {
+    return preset
+  }
+  for (const value of bridgeEnvironmentTimezones.values()) {
+    if (typeof value === 'string' && value.trim().length > 0) return value
+  }
   return undefined
 }
 
@@ -172,6 +189,9 @@ export function setPresetTransportConfig(config = {}) {
   if (config.hookStates !== undefined) next.hookStates = config.hookStates
   if (typeof config.hookOutputDir === 'string') next.hookOutputDir = config.hookOutputDir
   if (typeof config.codexProfile === 'string' && config.codexProfile.length > 0) next.codexProfile = config.codexProfile
+  if (typeof config.codexHome === 'string' && config.codexHome.length > 0) next.codexHome = config.codexHome
+  if (config.modelCatalogJson !== undefined) next.modelCatalogJson = config.modelCatalogJson
+  if (config.env !== undefined) next.env = config.env
   if (typeof config.sessionFlagsToml === 'string') next.sessionFlagsToml = config.sessionFlagsToml
   if (Array.isArray(config.requirementsLayers)) next.requirementsLayers = config.requirementsLayers
   if (typeof config.requirementsPath === 'string') next.requirementsPath = config.requirementsPath

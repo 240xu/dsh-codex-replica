@@ -11,6 +11,8 @@ export const CODEX_BETA_FEATURES = 'remote_compaction_v2'
 export const CODEX_EXCLUDE = 'tools,usage.attribution'
 export const CODEX_EXCLUDE_STREAM_FIELDS = 'delta.sequence_number,reasoning.added.encrypted_content'
 export const CODEX_ACCEPT_ENCODING = 'zstd,gzip'
+export const CODEX_ROUTING_HINT_HEADER = 'x-codex-routing-hint'
+export const CODEX_TURN_STATE_HEADER = 'x-codex-turn-state'
 
 const TRUSTED_OPENAI_HOSTS = new Set([
   'api.openai.com',
@@ -111,6 +113,19 @@ export function isTrustedOpenAIUrl(rawUrl) {
 }
 
 /**
+ * Official Codex's Codex-backend routing hint:
+ *   model=<model>[;tier=<tier>]
+ * Only Codex backend auth (ChatGPT/subscription) sends this header.
+ */
+export function buildCodexRoutingHintHeader({ model, serviceTier } = {}) {
+  if (typeof model !== 'string' || model.length === 0) return undefined
+  if (typeof serviceTier === 'string' && serviceTier.length > 0) {
+    return `model=${model};tier=${serviceTier}`
+  }
+  return `model=${model}`
+}
+
+/**
  * Build Codex's functional Responses request headers. Transport headers
  * (Authorization, Content-Type, Accept, User-Agent, Accept-Encoding) and
  * subscription-specific auth headers are supplied by the caller.
@@ -121,6 +136,7 @@ export function buildCodexResponseHeaders({
   config = {},
   url,
   responsesLite = false,
+  turnState,
 } = {}) {
   const cm = body?.client_metadata && typeof body.client_metadata === 'object'
     ? body.client_metadata
@@ -170,6 +186,9 @@ export function buildCodexResponseHeaders({
   }
   if (responsesLite === true) {
     headers['x-openai-internal-codex-responses-lite'] = 'true'
+  }
+  if (typeof turnState === 'string' && turnState.length > 0) {
+    headers[CODEX_TURN_STATE_HEADER] = turnState
   }
   return headers
 }

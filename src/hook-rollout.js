@@ -527,19 +527,27 @@ function buildRolloutEntries(session, options = {}) {
   const catalogOptions = {
     codexHome: options.codexHome,
     modelCatalogJson: options.modelCatalogJson,
+    codexProfile: options.codexProfile,
+    ...(options.env === undefined ? {} : { env: options.env }),
   }
   const turnStartEvents = events.filter((event) => event?.type === 'turn/start')
   const initialTurn = turnStartEvents.length > 0
     ? Number(turnStartEvents[0]?.data?.turn) || 1
     : 1
   const initialTurnId = hookTurnIdForSession(sessionId, initialTurn)
+  const initialTurnStartTime = Number.isFinite(Number(turnStartEvents[0]?.time))
+    ? Number(turnStartEvents[0].time)
+    : createdAt
   const initialContext = buildInitialShadowContext({
     sessionId,
+    agentId: options.agentId,
     cwd,
     model,
     policy: options.policy,
     events,
     codexHome: options.codexHome,
+    environmentTimezone: options.environmentTimezone,
+    ...(options.environmentIds === undefined ? {} : { environmentIds: options.environmentIds }),
     isSubagent,
     isReview: options.isReview === true,
     dshSkills: options.dshSkills,
@@ -552,6 +560,7 @@ function buildRolloutEntries(session, options = {}) {
     transportConfig,
     effort,
     turnId: initialTurnId,
+    turnStartTime: initialTurnStartTime,
     time: createdAt / 1000,
     ...catalogOptions,
   })
@@ -659,11 +668,11 @@ function buildRolloutEntries(session, options = {}) {
     })
   }
   const pushModelWorldStatePatch = (timestampMs, nextModel) => {
-    const nextProfile = profileFor(nextModel)
+    const nextProfile = profileFor(nextModel, catalogOptions)
     if (nextProfile?.useResponsesLite === true) {
       let usageHint
       try {
-        const roleRoot = loadGpt6Assets(nextModel)?.roleRoot ?? ''
+        const roleRoot = loadGpt6Assets(nextModel, catalogOptions)?.roleRoot ?? ''
         const wrapped = roleRoot.includes('<multi_agent_role>')
           ? roleRoot
           : `<multi_agent_role>${roleRoot}</multi_agent_role>`
@@ -855,7 +864,7 @@ function buildRolloutEntries(session, options = {}) {
   })
 
   const modelContextWindow = (modelName = model) => {
-    const currentProfile = profileFor(modelName)
+    const currentProfile = profileFor(modelName, catalogOptions)
     if (typeof currentProfile?.contextWindow === 'number' && currentProfile.contextWindow > 0) {
       return Math.round(currentProfile.contextWindow * 0.95)
     }
@@ -1060,7 +1069,7 @@ function buildRolloutEntries(session, options = {}) {
     const isSummary = activeCompaction.summary !== undefined
     const startSeq = activeCompaction.startSeq
     const seenTokenBudget = tokenBudgetContextSeen || activeCompaction.tokenBudgetMessage !== undefined
-    const replacementIsRlite = profileFor(activeModel)?.useResponsesLite === true
+    const replacementIsRlite = profileFor(activeModel, catalogOptions)?.useResponsesLite === true
     const historySequenceStart = 6 + Math.max(0, (initialContext.initialResponseItems?.length ?? 1) - 1)
     let replacementWorldState = initialContext.worldState
     const replacement = []
@@ -1068,11 +1077,14 @@ function buildRolloutEntries(session, options = {}) {
       const sessionV2 = shadowMultiAgentVersion(model, catalogOptions) === 'v2'
       const replacementContext = buildInitialShadowContext({
         sessionId,
+        agentId: options.agentId,
         cwd,
         model: activeModel,
         policy: options.policy,
         events,
         codexHome: options.codexHome,
+        environmentTimezone: options.environmentTimezone,
+        ...(options.environmentIds === undefined ? {} : { environmentIds: options.environmentIds }),
         isSubagent,
         isReview: options.isReview === true,
         dshSkills: options.dshSkills,
@@ -1083,6 +1095,14 @@ function buildRolloutEntries(session, options = {}) {
         transportConfig,
         effort,
         turnId: compactionTurnId,
+        turnStartTime: (() => {
+          for (let index = events.length - 1; index >= 0; index -= 1) {
+            const event = events[index]
+            if (event?.type !== 'turn/start') continue
+            if (Number.isFinite(Number(event.time))) return Number(event.time)
+          }
+          return undefined
+        })(),
         legacyRliteSurface: !sessionV2,
         toolsMapOverride: initialContext.toolsMap,
         ...catalogOptions,
@@ -1215,6 +1235,7 @@ function buildRolloutEntries(session, options = {}) {
                   currentEffort: effort,
                   isSubagent,
                   updatePlanEnabled: transportConfig.updatePlanEnabled === true,
+                  ...catalogOptions,
                 })
                 if (pushModelSwitchDeveloperBlocks(blocks, nextTurnId, timestampMs, activeModel)) {
                   syntheticModelSwitchTurnIds.add(nextTurnId)

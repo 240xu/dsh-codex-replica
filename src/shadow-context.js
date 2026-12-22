@@ -14,7 +14,15 @@ import {
   normalizedWorkspaceRoots,
   permissionTextFor,
 } from './policy.js'
-import { classicInstructionsText, loadGpt6Assets, profileFor } from './model-profiles.js'
+import {
+  classicInstructionsText,
+  loadGpt6Assets,
+  persistentTurnBudgetForModel,
+  profileFor,
+  renderPersistentModeInstructions,
+  renderPersistentTurnBudget,
+  syntheticInstructionsText,
+} from './model-profiles.js'
 import {
   customInstructionsTemplate,
   customModelCatalogEntries,
@@ -29,14 +37,26 @@ import {
 import { contextWindowIdsFor, getTokenBudgetRuntimeConfig, uuidFrom } from './token-budget-runtime.js'
 import { renderContextWindowBlocks } from './token-budget.js'
 import {
+  environmentTimezoneProxyModeForProvider,
+  getConfiguredEnvironmentTimezone,
   getDefaultConfiguredEnvironmentTimezone,
+  getPresetTransportConfig,
+  getResolvedEnvironmentTimezone,
+  rememberResolvedEnvironmentTimezone,
+  resolveAgentProvider,
 } from './preset-config.js'
 import {
   isAutoEnvironmentTimezone,
   localDateInTimezone,
   resolveEnvironmentTimezone,
 } from './environment-timezone.js'
-import { sessionEnvironmentTimezone } from './proxy-timezone.js'
+import {
+  rememberSessionEnvironmentTimezone,
+  resolveProxyTimezoneForSession,
+  sessionEnvironmentTimezone,
+} from './proxy-timezone.js'
+import { subagentProxyIndexForSession } from './subagent-proxy.js'
+import { lookupSubagentPath, subagentRosterLines } from './subagent-paths.js'
 import * as multiAgentConfigModule from './multi-agent-config.js'
 
 // HMR can re-import this file while the Host still has the previous
@@ -64,6 +84,63 @@ function localTimeZone(timezone) {
   return resolveEnvironmentTimezone(timezone)
 }
 
+function catalogOptionsFor(options = {}) {
+  const out = {}
+  if (typeof options.codexHome === 'string' && options.codexHome.length > 0) out.codexHome = options.codexHome
+  if (options.modelCatalogJson !== undefined) out.modelCatalogJson = options.modelCatalogJson
+  if (typeof options.codexProfile === 'string' && options.codexProfile.length > 0) out.codexProfile = options.codexProfile
+  if (options.env !== undefined) out.env = options.env
+  return out
+}
+
+function formatPersistentDeadline(ms) {
+  const date = new Date(ms)
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} `
+    + `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())} UTC`
+}
+
+function shadowTurnStartMs(options, events) {
+  const explicit = options.turnStartedAt ?? options.turnStartTime
+  if (Number.isFinite(explicit)) return Number(explicit)
+  if (Number.isFinite(options.time)) {
+    const value = Number(options.time)
+    return value >= 1e12 ? value : value * 1000
+  }
+  for (const event of events ?? []) {
+    if (event?.type === 'turn/start' && Number.isFinite(Number(event.time))) {
+      return Number(event.time)
+    }
+  }
+  return Date.now()
+}
+
+function shadowTurnUuid(sessionId, turnNumber) {
+  const turn = Number.isFinite(Number(turnNumber)) ? Math.max(1, Math.trunc(Number(turnNumber))) : 1
+  const digest = createHash('sha256')
+    .update(`codex-hook-turn\0${String(sessionId ?? '')}\0${turn}`)
+    .digest()
+  const bytes = Buffer.from(digest.subarray(0, 16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = bytes.toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function shadowTurnNumber(options, events) {
+  if (options.turn !== undefined && Number.isFinite(Number(options.turn))) {
+    return Math.max(1, Math.trunc(Number(options.turn)))
+  }
+  for (let index = (events ?? []).length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'turn/start') continue
+    if (Number.isFinite(Number(event.data?.turn))) {
+      return Math.max(1, Math.trunc(Number(event.data.turn)))
+    }
+  }
+  return 1
+}
+
 function defaultShadowTimezone(sessionId) {
   const session = sessionEnvironmentTimezone(sessionId)
   if (session !== undefined) return session
@@ -75,14 +152,34 @@ function defaultShadowTimezone(sessionId) {
 }
 
 /** Official Codex environment_context fields (context.js-equivalent). */
-export function shadowEnvironmentParts(cwd, policy, timezone) {
+export function shadowEnvironmentParts(cwd, policy, timezone, options = {}) {
+  const resolvedTimezone = localTimeZone(
+    timezone
+      ?? options.environmentTimezone
+      ?? defaultShadowTimezone(options.sessionId),
+  )
+  const subagents = typeof options.subagents === 'string' && options.subagents.length > 0
+    ? options.subagents
+    : undefined
+  const noEnvironment = options.unavailableEnvironment === true
+    || options.noEnvironment === true
+    || options.environmentUnavailable === true
+    || (Array.isArray(options.environmentIds) && !options.environmentIds.includes('local'))
+  if (noEnvironment) {
+    return {
+      unavailableEnvironment: true,
+      current_date: localDate(resolvedTimezone),
+      timezone: xmlEscape(resolvedTimezone),
+      rawTimezone: resolvedTimezone,
+      ...(subagents === undefined ? {} : { subagents }),
+    }
+  }
   const shell = basename(process.env.SHELL || 'bash')
   const roots = normalizedWorkspaceRoots(policy, cwd)
   const renderedRoots = roots.length > 0 ? roots : [cwd]
   const workspaceRoots = renderedRoots.map((root) => `<root>${xmlEscape(root)}</root>`).join('')
   const filesystem = `<filesystem><workspace_roots>${workspaceRoots}</workspace_roots>`
     + `${environmentPermissionParts(policy, cwd)}</filesystem>`
-  const resolvedTimezone = localTimeZone(timezone ?? defaultShadowTimezone())
   return {
     cwd: xmlEscape(cwd),
     rawCwd: cwd,
@@ -92,19 +189,113 @@ export function shadowEnvironmentParts(cwd, policy, timezone) {
     timezone: xmlEscape(resolvedTimezone),
     rawTimezone: resolvedTimezone,
     filesystem,
+    ...(subagents === undefined ? {} : { subagents }),
   }
 }
 
 export function shadowEnvironmentContext(cwd, parts = shadowEnvironmentParts(cwd)) {
-  return [
-    '<environment_context>',
-    `  <cwd>${parts.cwd}</cwd>`,
-    `  <shell>${parts.shell}</shell>`,
-    `  <current_date>${parts.current_date}</current_date>`,
-    `  <timezone>${parts.timezone}</timezone>`,
-    `  ${parts.filesystem}`,
-    '</environment_context>',
-  ].join('\n')
+  const lines = ['<environment_context>']
+  if (parts.unavailableEnvironment !== true) {
+    lines.push(`  <cwd>${parts.cwd}</cwd>`)
+    lines.push(`  <shell>${parts.shell}</shell>`)
+  }
+  lines.push(`  <current_date>${parts.current_date}</current_date>`)
+  lines.push(`  <timezone>${parts.timezone}</timezone>`)
+  if (parts.unavailableEnvironment !== true) lines.push(`  ${parts.filesystem}`)
+  if (typeof parts.subagents === 'string' && parts.subagents.length > 0) {
+    lines.push('  <subagents>')
+    for (const line of parts.subagents.split('\n')) lines.push(`    ${line}`)
+    lines.push('  </subagents>')
+  }
+  lines.push('</environment_context>')
+  return lines.join('\n')
+}
+
+/**
+ * Resolve the session environment timezone for hook shadow transcripts.
+ * SessionStart/UserPromptSubmit hooks run before the context pre-step, so
+ * cold-process shadow rollouts resolve the proxy timezone asynchronously from
+ * the existing disk cache (or fall back to static/host zones).
+ */
+export async function resolveShadowEnvironmentTimezone(ctx, sessionId, options = {}) {
+  const id = sessionId === undefined || sessionId === null ? '' : String(sessionId)
+  const preset = getPresetTransportConfig() ?? {}
+  const rawConfig = options.rawConfig ?? preset
+  const raw = rawConfig?.environmentTimezone ?? rawConfig?.environment_timezone
+  const session = options.session
+  const agent = options.agent ?? (session !== undefined ? { session } : undefined)
+  let selection = options.modelSelection
+  if (selection === undefined) {
+    try {
+      const header = session?.requestHeader?.()
+      if (header?.config !== undefined) selection = header.config
+    } catch {
+      selection = undefined
+    }
+  }
+  let provider
+  try {
+    provider = resolveAgentProvider(agent, selection)
+  } catch {
+    provider = undefined
+  }
+  if (typeof provider !== 'string' || provider.length === 0) {
+    try {
+      provider = session?.requestHeader?.()?.config?.provider
+    } catch {
+      provider = undefined
+    }
+  }
+  let configured
+  try {
+    configured = getConfiguredEnvironmentTimezone(provider)
+  } catch {
+    configured = undefined
+  }
+  if (typeof configured === 'string' && configured.trim().length > 0 && !isAutoEnvironmentTimezone(configured)) {
+    return configured.trim()
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0 && !isAutoEnvironmentTimezone(raw)) {
+    return raw.trim()
+  }
+  if (!isAutoEnvironmentTimezone(raw) && !isAutoEnvironmentTimezone(configured)) return undefined
+  if (environmentTimezoneProxyModeForProvider(provider) === undefined) {
+    return sessionEnvironmentTimezone(id)
+      ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
+  }
+  const cached = sessionEnvironmentTimezone(id)
+  if (cached !== undefined) return cached
+  const header = session?.header
+  const isSubagent = options.isSubagent === true
+    || header?.origin === 'subagent'
+    || typeof header?.parentSession === 'string'
+    || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+    || subagentProxyIndexForSession(id) !== undefined
+  const proxyMode = environmentTimezoneProxyModeForProvider(provider)
+  try {
+    const resolved = await resolveProxyTimezoneForSession(ctx, {
+      sessionId: id,
+      isSubagent,
+      env: rawConfig?.env,
+      provider,
+      proxyMode,
+    })
+    if (typeof resolved === 'string' && resolved.length > 0) {
+      rememberSessionEnvironmentTimezone([
+        id,
+        options.agent?.id,
+        options.agent?.session?.id,
+      ], resolved)
+      if (typeof provider === 'string' && provider.length > 0) {
+        rememberResolvedEnvironmentTimezone(provider, resolved)
+      }
+      return resolved
+    }
+  } catch {
+    // Proxy lookup failure falls back to cached or host-local time.
+  }
+  return sessionEnvironmentTimezone(id)
+    ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
 }
 
 function sha1Fragment(role, text) {
@@ -156,10 +347,7 @@ export function shadowModelCatalogHashes(options = {}) {
     'developer',
     '<model_catalog>\nThe previous spawn_agent model catalog no longer applies.\n</model_catalog>',
   )
-  const customEntries = customModelCatalogEntries({
-    codexHome: options.codexHome,
-    modelCatalogJson: options.modelCatalogJson,
-  })
+  const customEntries = customModelCatalogEntries(catalogOptionsFor(options))
   const profiles = customEntries === undefined
     ? loadModelCatalogProfiles()
     : Object.fromEntries(customEntries.map((entry) => [entry.slug, entry.profile]))
@@ -191,23 +379,20 @@ export function shadowModelCatalogHashes(options = {}) {
 
 /** Official base_instructions text for the rollout session_meta record. */
 export function shadowBaseInstructions(model, options = {}) {
-  const customTemplate = customInstructionsTemplate(model, {
-    codexHome: options.codexHome,
-    modelCatalogJson: options.modelCatalogJson,
-  })
+  const catalogOptions = catalogOptionsFor(options)
+  const customTemplate = customInstructionsTemplate(model, catalogOptions)
   if (customTemplate !== undefined) return customTemplate
-  const customEntry = customModelCatalogEntry(model, {
-    codexHome: options.codexHome,
-    modelCatalogJson: options.modelCatalogJson,
-  })
-  const profile = customEntry === undefined ? profileFor(model) : { ...profileFor(model), ...customEntry.profile }
+  const profile = profileFor(model, catalogOptions)
   if (profile?.useResponsesLite === true) {
     try {
-      const instructions = loadGpt6Assets(model)?.instructions
+      const instructions = loadGpt6Assets(model, catalogOptions)?.instructions
       if (typeof instructions === 'string' && instructions.length > 0) return instructions
     } catch {
-      // Fall through to the classic instructions.
+      // Fall through to the synthetic/classic instructions.
     }
+  }
+  if (profile?.synthetic === true) {
+    return syntheticInstructionsText(options.updatePlanEnabled === true)
   }
   return classicInstructionsText(true)
 }
@@ -232,29 +417,25 @@ export function shadowSummaryMessage(summary) {
 }
 
 export function shadowCompHash(model, options = {}) {
-  const customEntry = customModelCatalogEntry(model, {
-    codexHome: options.codexHome,
-    modelCatalogJson: options.modelCatalogJson,
-  })
+  const catalogOptions = catalogOptionsFor(options)
+  const customEntry = customModelCatalogEntry(model, catalogOptions)
   if (typeof customEntry?.profile?.compHash === 'string' && customEntry.profile.compHash.length > 0) {
     return customEntry.profile.compHash
   }
   const profiles = loadModelCatalogProfiles()
   const entry = profiles[model]
   if (typeof entry?.compHash === 'string' && entry.compHash.length > 0) return entry.compHash
-  return profileFor(model)?.compHash ?? null
+  return profileFor(model, catalogOptions)?.compHash ?? null
 }
 
 export function shadowMultiAgentVersion(model, options = {}) {
-  const customEntry = customModelCatalogEntry(model, {
-    codexHome: options.codexHome,
-    modelCatalogJson: options.modelCatalogJson,
-  })
+  const catalogOptions = catalogOptionsFor(options)
+  const customEntry = customModelCatalogEntry(model, catalogOptions)
   if (customEntry !== undefined) {
     return customEntry.profile?.multiAgentVersion === 'v2' ? 'v2' : 'v1'
   }
   const entry = loadModelCatalogProfiles()[model]
-  const version = entry?.multiAgentVersion ?? profileFor(model)?.multiAgentVersion
+  const version = entry?.multiAgentVersion ?? profileFor(model, catalogOptions)?.multiAgentVersion
   return version === 'v2' ? 'v2' : 'v1'
 }
 
@@ -306,6 +487,28 @@ function readAgentsChain(cwd) {
   return chain
 }
 
+function defaultCodexHome(options = {}) {
+  if (typeof options.codexHome === 'string' && options.codexHome.length > 0) return options.codexHome
+  const configured = getPresetTransportConfig()?.codexHome
+  if (typeof configured === 'string' && configured.length > 0) return configured
+  if (typeof process.env.CODEX_HOME === 'string' && process.env.CODEX_HOME.length > 0) return process.env.CODEX_HOME
+  return join(homedir(), '.codex')
+}
+
+function readGlobalAgentsInstructions(codexHome) {
+  for (const name of ['AGENTS.override.md', 'AGENTS.md']) {
+    const file = join(codexHome, name)
+    if (!isFile(file)) continue
+    try {
+      const text = readFileSync(file, 'utf8').trim()
+      if (text.length > 0) return text
+    } catch {
+      // Discovery/read errors fall through to the next candidate.
+    }
+  }
+  return undefined
+}
+
 function utf8Prefix(bytes) {
   let end = bytes.length
   if (end === 0) return bytes
@@ -319,8 +522,9 @@ function utf8Prefix(bytes) {
 }
 
 /** Official AgentsMdSnapshot plus the model-visible AGENTS user message text. */
-export function shadowAgentsMd(cwd) {
+export function shadowAgentsMd(cwd, options = {}) {
   if (typeof cwd !== 'string' || cwd.length === 0) return undefined
+  const globalInstructions = readGlobalAgentsInstructions(defaultCodexHome(options))
   let remaining = PROJECT_DOC_MAX_BYTES
   const pieces = []
   for (const file of readAgentsChain(cwd)) {
@@ -338,11 +542,26 @@ export function shadowAgentsMd(cwd) {
       // Discovery/read errors are best effort.
     }
   }
-  if (pieces.length === 0) return undefined
-  const text = pieces.join(PROJECT_DOC_SEPARATOR)
+  if (globalInstructions === undefined && pieces.length === 0) return undefined
+  const parts = []
+  if (globalInstructions !== undefined) parts.push(globalInstructions)
+  let previousWasProject = false
+  for (const piece of pieces) {
+    if (parts.length > 0) parts.push(previousWasProject ? '\n\n' : PROJECT_DOC_SEPARATOR)
+    parts.push(piece)
+    previousWasProject = true
+  }
+  const text = parts.join('')
+  const hasProject = pieces.length > 0
+  const userMessageText = hasProject
+    ? `# AGENTS.md instructions for ${cwd}\n\n<INSTRUCTIONS>\n${text}\n</INSTRUCTIONS>`
+    : `# AGENTS.md instructions\n\n<INSTRUCTIONS>\n${text}\n</INSTRUCTIONS>`
   return {
-    snapshot: { directory: cwd, text },
-    userMessageText: `# AGENTS.md instructions for ${cwd}\n\n<INSTRUCTIONS>\n${text}\n</INSTRUCTIONS>`,
+    snapshot: {
+      ...(hasProject ? { directory: cwd } : {}),
+      text,
+    },
+    userMessageText,
   }
 }
 
@@ -405,14 +624,8 @@ function shadowMessageMetadata(kinds, provenances, options = {}) {
 export function buildInitialShadowContext(options = {}) {
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : process.cwd()
   const model = typeof options.model === 'string' && options.model.length > 0 ? options.model : 'gpt-5.5'
-  const catalogOptions = {
-    codexHome: options.codexHome,
-    modelCatalogJson: options.modelCatalogJson,
-  }
-  const customProfile = customModelCatalogEntry(model, catalogOptions)
-  const profile = options.profile ?? (customProfile === undefined
-    ? profileFor(model)
-    : { ...profileFor(model), ...customProfile.profile })
+  const catalogOptions = catalogOptionsFor(options)
+  const profile = options.profile ?? profileFor(model, catalogOptions)
   const isSubagent = options.isSubagent === true
   const isReview = options.isReview === true
   const multiAgentConfig = loadMultiAgentConfig({
@@ -427,6 +640,20 @@ export function buildInitialShadowContext(options = {}) {
     approval: 'ask',
   }
   const sessionId = String(options.sessionId ?? 'hook-session')
+  let environmentIds = Array.isArray(options.environmentIds) ? options.environmentIds : undefined
+  if (environmentIds === undefined) {
+    const pathInfo = lookupSubagentPath(options.agentId) ?? lookupSubagentPath(sessionId)
+    if (Array.isArray(pathInfo?.environmentIds)) environmentIds = pathInfo.environmentIds
+  }
+  const noEnvironment = options.noEnvironment === true
+    || options.environmentUnavailable === true
+    || (Array.isArray(environmentIds) && !environmentIds.includes('local'))
+  const multiAgentVersion = shadowMultiAgentVersion(model, catalogOptions)
+  let subagents = options.subagents
+  if (subagents === undefined) {
+    subagents = subagentRosterLines([options.agentId, sessionId], { multiAgentVersion })
+  }
+  if (typeof subagents !== 'string' || subagents.length === 0) subagents = undefined
   const events = Array.isArray(options.events) ? options.events : []
   const skillMessages = events
     .filter((event) => event?.type === 'user/message' && event?.data?.source?.kind === 'codex-skills')
@@ -451,9 +678,57 @@ export function buildInitialShadowContext(options = {}) {
   const toolsText = toolLines.length > 0
     ? `<tools>\nDeferred tool namespaces:\n${toolLines.join('\n')}\n</tools>`
     : ''
+  const effectiveEffort = typeof options.effort === 'string' && options.effort.length > 0
+    ? options.effort
+    : (typeof options.reasoningEffort === 'string' && options.reasoningEffort.length > 0
+      ? options.reasoningEffort
+      : profile?.defaultReasoningLevel)
+  const persistentActive = effectiveEffort === 'persistent'
+  let persistentInstructions
+  if (persistentActive) {
+    try {
+      persistentInstructions = renderPersistentModeInstructions(model, { ...catalogOptions })
+    } catch {
+      persistentInstructions = ''
+    }
+  }
+  const persistentModeText = typeof persistentInstructions === 'string' && persistentInstructions.length > 0
+    ? `<persistent_mode>\n${persistentInstructions}\n</persistent_mode>`
+    : undefined
+  let persistentBudgetText
+  let persistentBudgetSnapshot
+  if (persistentActive) {
+    try {
+      const budgetProfile = persistentTurnBudgetForModel(model, { ...catalogOptions })
+      if (budgetProfile !== null) {
+        const deadline = formatPersistentDeadline(
+          shadowTurnStartMs(options, events) + budgetProfile.budgetSeconds * 1000,
+        )
+        const rendered = renderPersistentTurnBudget(model, deadline, { ...catalogOptions })
+        if (rendered !== null) {
+          persistentBudgetText = `<developer_instructions>${rendered.instructions}</developer_instructions>\n\n${rendered.deadlineMessage}`
+          const turnId = typeof options.turnId === 'string' && options.turnId.length > 0
+            ? options.turnId
+            : shadowTurnUuid(sessionId, shadowTurnNumber(options, events))
+          persistentBudgetSnapshot = {
+            instructions: createHash('sha1')
+              .update(JSON.stringify([turnId, rendered.instructions]), 'utf8')
+              .digest('hex'),
+            deadline: createHash('sha1').update(rendered.deadlineMessage, 'utf8').digest('hex'),
+          }
+        }
+      }
+    } catch {
+      // Persistent budget lookups are best-effort.
+    }
+  }
+  const persistentModeSnapshot = persistentModeText === undefined
+    ? {}
+    : { instructions: shadowFragmentHash('developer', persistentModeText) }
   const content = []
   if (skillsInstructions.length > 0) content.push({ type: 'input_text', text: skillsInstructions })
   content.push({ type: 'input_text', text: permissionsFragment })
+  if (persistentModeText !== undefined) content.push({ type: 'input_text', text: persistentModeText })
   if (toolsText.length > 0) content.push({ type: 'input_text', text: toolsText })
   const metaOptions = { turnId: options.turnId, time: Number.isFinite(options.time) ? options.time : undefined }
   const developerKinds = []
@@ -464,6 +739,10 @@ export function buildInitialShadowContext(options = {}) {
   }
   developerKinds.push('permissions.instructions')
   developerProvenances.push({ type: 'harness', hook: false })
+  if (persistentModeText !== undefined) {
+    developerKinds.push('persistent_mode.instructions')
+    developerProvenances.push({ type: 'harness', hook: false })
+  }
   if (toolsText.length > 0) {
     developerKinds.push('tools.deferred_namespaces')
     developerProvenances.push({ type: 'tool', namespace: 'tool_search' })
@@ -480,9 +759,15 @@ export function buildInitialShadowContext(options = {}) {
       metaOptions,
     ),
   }
-  const envParts = shadowEnvironmentParts(cwd, policy, options.environmentTimezone ?? sessionEnvironmentTimezone(sessionId))
+  const envParts = shadowEnvironmentParts(cwd, policy, options.environmentTimezone, {
+    sessionId,
+    unavailableEnvironment: noEnvironment,
+    subagents,
+  })
   const envContextText = shadowEnvironmentContext(cwd, envParts)
-  const agents = options.agentsMd !== undefined ? options.agentsMd : shadowAgentsMd(cwd)
+  const agents = options.agentsMd !== undefined
+    ? options.agentsMd
+    : shadowAgentsMd(cwd, { codexHome: options.codexHome })
   const catalog = shadowModelCatalogHashes({
     exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier === true,
     ...catalogOptions,
@@ -496,7 +781,7 @@ export function buildInitialShadowContext(options = {}) {
   let rliteUsageHintHash
   if (responsesLite) {
     try {
-      rliteAssets = loadGpt6Assets(model)
+      rliteAssets = loadGpt6Assets(model, catalogOptions)
       if (!legacyRliteSurface) {
         const defaultRole = isSubagent ? (rliteAssets?.roleSubagent ?? '') : (rliteAssets?.roleRoot ?? '')
         const roleRoot = (isSubagent
@@ -535,18 +820,26 @@ export function buildInitialShadowContext(options = {}) {
     : []
   const topLevelTools = responsesLite ? topLevelToolsHashes(rliteAdditionalTools) : undefined
   const rliteModelInstructions = responsesLite ? shadowBaseInstructions(model, catalogOptions) : undefined
-  const environmentsState = {
-    environments: {
-      local: {
-        cwd: envParts.rawCwd,
-        status: 'available',
-        shell: envParts.rawShell,
-      },
-    },
-    current_date: envParts.current_date,
-    timezone: envParts.rawTimezone,
-    filesystem: envParts.filesystem,
-  }
+  const environmentsState = noEnvironment
+    ? {
+        environments: {},
+        current_date: envParts.current_date,
+        timezone: envParts.rawTimezone,
+        ...(subagents === undefined ? {} : { subagents }),
+      }
+    : {
+        environments: {
+          local: {
+            cwd: envParts.rawCwd,
+            status: 'available',
+            shell: envParts.rawShell,
+          },
+        },
+        current_date: envParts.current_date,
+        timezone: envParts.rawTimezone,
+        filesystem: envParts.filesystem,
+        ...(subagents === undefined ? {} : { subagents }),
+      }
   const agentsSnapshot = agents?.snapshot ?? {}
   const tokenBudgetRuntime = getTokenBudgetRuntimeConfig()
   const tokenBudgetActive = tokenBudgetRuntime !== undefined
@@ -583,7 +876,8 @@ export function buildInitialShadowContext(options = {}) {
         instructions: permissionsHash,
         approved_command_prefixes: [],
       },
-      persistent_mode: {},
+      persistent_mode: persistentModeSnapshot,
+      ...(persistentBudgetSnapshot === undefined ? {} : { persistent_turn_budget: persistentBudgetSnapshot }),
       plugins_instructions: false,
       realtime: { active: false },
       skills: { includeInstructions: skillsInstructions.length > 0 },
@@ -697,6 +991,21 @@ export function buildInitialShadowContext(options = {}) {
       ),
     })
   }
+  let persistentBudgetItem
+  if (persistentBudgetText !== undefined) {
+    persistentBudgetItem = {
+      type: 'message',
+      id: `msg_${createHash('sha1').update(`shadow-persistent-budget\0${sessionId}\0${options.turnId ?? ''}`).digest('hex')}`,
+      role: 'developer',
+      content: [{ type: 'input_text', text: persistentBudgetText }],
+      internal_chat_message_metadata_passthrough: shadowMessageMetadata(
+        ['persistent_mode.turn_budget'],
+        [{ type: 'harness', hook: false }],
+        metaOptions,
+      ),
+    }
+    initialResponseItems.push(persistentBudgetItem)
+  }
   let initialTokenBudgetItem
   if (tokenBudgetActive && contextWindowAsToolOutput) {
     const windowIds = contextWindowIdsFor(sessionId, 0)
@@ -722,6 +1031,9 @@ export function buildInitialShadowContext(options = {}) {
     developerMessage,
     initialResponseItems,
     initialTokenBudgetItem,
+    persistentModeText,
+    persistentBudgetText,
+    persistentBudgetItem,
     rliteAdditionalTools,
     rliteModelInstructions,
     envContextText,
@@ -736,6 +1048,8 @@ export function buildInitialShadowContext(options = {}) {
     permissionsText,
     toolsText,
     toolsMap,
+    subagents,
+    environmentUnavailable: noEnvironment,
   }
 }
 

@@ -186,13 +186,23 @@ export function environmentPermissionParts(policy, cwd) {
   const entries = ['<entry access="read"><special>:root</special></entry>']
   if (mode === 'workspace-write') {
     const workspaceRoots = normalizedWorkspaceRoots(policy, cwd)
-    for (const root of workspaceRoots) {
-      entries.push(`<entry access="write"><path>${escapeXml(root)}</path></entry>`)
+    const [primary, ...additionalRoots] = workspaceRoots
+    if (primary !== undefined) {
+      entries.push(`<entry access="write"><path>${escapeXml(primary)}</path></entry>`)
     }
     entries.push('<entry access="write"><special>:slash_tmp</special></entry>')
     entries.push('<entry access="write"><special>:tmpdir</special></entry>')
-    for (const name of PROTECTED_METADATA_PATHS) {
-      for (const root of workspaceRoots) {
+    // Official full format: the primary workspace root's metadata reads follow
+    // the temporary write grants, then each additional writable root is
+    // grouped as its write entry followed by that root's metadata reads.
+    if (primary !== undefined) {
+      for (const name of PROTECTED_METADATA_PATHS) {
+        entries.push(`<entry access="read"><path>${escapeXml(join(primary, name))}</path></entry>`)
+      }
+    }
+    for (const root of additionalRoots) {
+      entries.push(`<entry access="write"><path>${escapeXml(root)}</path></entry>`)
+      for (const name of PROTECTED_METADATA_PATHS) {
         entries.push(`<entry access="read"><path>${escapeXml(join(root, name))}</path></entry>`)
       }
     }

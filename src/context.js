@@ -7,6 +7,7 @@
 // model-visible context instead.
 
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -21,6 +22,7 @@ import {
   environmentTimezoneProxyModeForProvider,
   getConfiguredEnvironmentTimezone,
   getConfiguredReviewModel,
+  getPresetTransportConfig,
   getResolvedEnvironmentTimezone,
   rememberResolvedEnvironmentTimezone,
   resolveAgentProvider,
@@ -39,11 +41,18 @@ import { subagentProxyIndexForSession } from './subagent-proxy.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
-import { buildModelSwitchBlocks, makeModelSwitchMessage } from './model-switch.js'
-import { defaultReasoningLevelFor, profileFor } from './model-profiles.js'
+import { buildModelSwitchBlocks, buildMultiAgentModeBlock, makeModelSwitchMessage } from './model-switch.js'
+import {
+  defaultReasoningLevelFor,
+  multiAgentRoleBlockForModel,
+  persistentTurnBudgetForModel,
+  profileFor,
+  renderPersistentModeInstructions,
+  renderPersistentTurnBudget,
+} from './model-profiles.js'
 import { parentModelFromAgent } from './agent-models.js'
-import { listSubagentPaths, lookupSubagentPath } from './subagent-paths.js'
-import { markCompactionHooksHandled, runCompactionHook } from './hooks.js'
+import { lookupSubagentPath, subagentRosterLines } from './subagent-paths.js'
+import { markCompactionHooksHandled, queueSessionStartSource, runCompactionHook } from './hooks.js'
 import {
   renderAutoCompactFallbackPrompt,
   renderContextWindowBlocks,
@@ -72,6 +81,13 @@ import { resolveModelCompactionProfile } from './compaction-policy.js'
 
 const PROJECT_DOC_MAX_BYTES = 32_768
 const PROJECT_DOC_SEPARATOR = '\n\n--- project-doc ---\n\n'
+
+const PERSISTENT_MODE_REPLACEMENT_NOTICE =
+  'These persistent-mode instructions replace all previously provided persistent-mode instructions.'
+const PERSISTENT_MODE_REMOVAL_NOTICE =
+  'The previously provided persistent-mode instructions no longer apply.'
+const PERSISTENT_BUDGET_REMOVAL_NOTICE =
+  'The previous reasoning budget and deadline no longer apply.'
 
 function xmlEscape(value) {
   return String(value)
@@ -114,6 +130,29 @@ function isFile(path) {
   }
 }
 
+function defaultCodexHome(options = {}) {
+  if (typeof options?.codexHome === 'string' && options.codexHome.length > 0) return options.codexHome
+  const configured = getPresetTransportConfig()?.codexHome
+  if (typeof configured === 'string' && configured.length > 0) return configured
+  const envHome = process.env.CODEX_HOME
+  if (typeof envHome === 'string' && envHome.length > 0) return envHome
+  return join(homedir(), '.codex')
+}
+
+function readGlobalAgentsInstructions(codexHome) {
+  for (const name of ['AGENTS.override.md', 'AGENTS.md']) {
+    const file = join(codexHome, name)
+    if (!isFile(file)) continue
+    try {
+      const text = readFileSync(file, 'utf8').trim()
+      if (text.length > 0) return text
+    } catch {
+      // Discovery/read errors fall through to the next candidate.
+    }
+  }
+  return undefined
+}
+
 function readAgentsChain(cwd) {
   const root = findProjectRoot(cwd)
   const directories = []
@@ -136,9 +175,9 @@ function readAgentsChain(cwd) {
   return chain
 }
 
-export function buildAgentsInstructions(cwd) {
+export function buildAgentsInstructions(cwd, options = {}) {
   const files = readAgentsChain(cwd)
-  if (files.length === 0) return undefined
+  const globalInstructions = readGlobalAgentsInstructions(defaultCodexHome(options))
   let remaining = PROJECT_DOC_MAX_BYTES
   const pieces = []
   const utf8Prefix = (bytes) => {
@@ -167,89 +206,36 @@ export function buildAgentsInstructions(cwd) {
       // Discovery/read errors are best-effort; a missing file contributes nothing.
     }
   }
-  if (pieces.length === 0) return undefined
-  return `# AGENTS.md instructions for ${cwd}\n\n<INSTRUCTIONS>\n${pieces.join(PROJECT_DOC_SEPARATOR)}\n</INSTRUCTIONS>`
+  if (globalInstructions === undefined && pieces.length === 0) return undefined
+  const parts = []
+  if (globalInstructions !== undefined) parts.push(globalInstructions)
+  let previousWasProject = false
+  for (const piece of pieces) {
+    if (parts.length > 0) {
+      // Official Codex only uses the project-doc marker on the transition from
+      // global/internal instructions to project docs; project docs chain with
+      // plain blank lines.
+      parts.push(previousWasProject ? '\n\n' : PROJECT_DOC_SEPARATOR)
+    }
+    parts.push(piece)
+    previousWasProject = true
+  }
+  const header = pieces.length > 0
+    ? `# AGENTS.md instructions for ${cwd}`
+    : '# AGENTS.md instructions'
+  return `${header}\n\n<INSTRUCTIONS>\n${parts.join('')}\n</INSTRUCTIONS>`
 }
 
-function xmlAttribute(value) {
-  return String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-}
-
-function subagentEnvironmentLinesFor(agent) {
+function subagentEnvironmentLinesFor(agent, modelOptions = {}) {
   if (agent === undefined || agent === null) return undefined
-  let version = 'v1'
+  let multiAgentVersion = 'v1'
   try {
     const model = parentModelFromAgent(agent)
-    if (profileFor(model)?.multiAgentVersion === 'v2') version = 'v2'
+    if (profileFor(model, modelOptions)?.multiAgentVersion === 'v2') multiAgentVersion = 'v2'
   } catch {
     // Unknown model profiles keep the classic legacy subagent line format.
   }
-  const parentInfo = lookupSubagentPath(agent?.id) ?? lookupSubagentPath(agent?.session?.id)
-  const selfIds = new Set()
-  if (agent?.id !== undefined && agent?.id !== null) selfIds.add(String(agent.id))
-  if (agent?.session?.id !== undefined && agent?.session?.id !== null) selfIds.add(String(agent.session.id))
-  const parentPath = typeof parentInfo?.taskPath === 'string' && parentInfo.taskPath.length > 0
-    ? parentInfo.taskPath
-    : '/root'
-  const entries = listSubagentPaths()
-  if (version === 'v2') {
-    const children = new Map()
-    for (const entry of entries) {
-      if (typeof entry.taskPath !== 'string' || typeof entry.parentPath !== 'string') continue
-      if (selfIds.has(String(entry.id)) || (entry.reference !== undefined && selfIds.has(String(entry.reference)))) continue
-      if (entry.parentPath !== parentPath) continue
-      const prefix = parentPath === '/' ? '/' : `${parentPath}/`
-      if (!entry.taskPath.startsWith(prefix)) continue
-      const rest = entry.taskPath.slice(prefix.length)
-      if (rest.length === 0 || rest.includes('/')) continue
-      if (!children.has(entry.taskPath)) children.set(entry.taskPath, entry)
-    }
-    const paths = [...children.keys()].sort()
-    if (paths.length === 0) return undefined
-    const maxAgents = 8
-    const maxBytes = 1024
-    let renderedBytes = '  <subagents>\n  </subagents>\n'.length
-    const lines = []
-    for (const path of paths) {
-      if (lines.length === maxAgents) break
-      const line = `<agent name="${xmlAttribute(path)}" />`
-      const lineBytes = '    \n'.length + line.length
-      if (renderedBytes + lineBytes > maxBytes) break
-      renderedBytes += lineBytes
-      lines.push(line)
-    }
-    return lines.length > 0 ? lines.join('\n') : undefined
-  }
-  // V1 thread-spawn children cannot spawn further children (agent_max_depth=1),
-  // so a non-root child never has a legacy subagent list of its own.
-  if (parentInfo?.parentPath !== undefined) return undefined
-  const children = new Map()
-  for (const entry of entries) {
-    if (entry.taskPath !== undefined) continue
-    if (selfIds.has(String(entry.id)) || (entry.reference !== undefined && selfIds.has(String(entry.reference)))) continue
-    if (entry.parentPath !== parentPath) continue
-    const reference = typeof entry.reference === 'string' && entry.reference.length > 0
-      ? entry.reference
-      : (typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : entry.id)
-    if (reference === undefined || reference === null) continue
-    const key = String(reference)
-    const nickname = typeof entry.nickname === 'string' && entry.nickname.length > 0
-      ? entry.nickname
-      : undefined
-    const existing = children.get(key)
-    if (existing === undefined || (existing.nickname === undefined && nickname !== undefined)) {
-      children.set(key, { reference: key, nickname })
-    }
-  }
-  if (children.size === 0) return undefined
-  return [...children.values()]
-    .sort((left, right) => left.reference < right.reference ? -1 : left.reference > right.reference ? 1 : 0)
-    .map(({ reference, nickname }) => nickname === undefined ? `- ${reference}` : `- ${reference}: ${nickname}`)
-    .join('\n')
+  return subagentRosterLines([agent?.id, agent?.session?.id], { multiAgentVersion })
 }
 
 function agentLacksEnvironment(agent) {
@@ -357,15 +343,21 @@ export function buildAgentsUpdate(previousAgents, nextAgents, cwd) {
   }
   if (previousAgents === undefined) return nextAgents
   const inner = agentsInnerText(nextAgents)
-  const header = typeof cwd === 'string' && cwd.length > 0
-    ? `# AGENTS.md instructions for ${cwd}`
-    : '# AGENTS.md instructions'
+  const headerEnd = nextAgents.indexOf('\n\n')
+  const parsedHeader = headerEnd === -1 ? undefined : nextAgents.slice(0, headerEnd)
+  const header = typeof parsedHeader === 'string'
+    && parsedHeader.length > 0
+    && parsedHeader.startsWith('# AGENTS.md instructions')
+    ? parsedHeader
+    : (typeof cwd === 'string' && cwd.length > 0
+      ? `# AGENTS.md instructions for ${cwd}`
+      : '# AGENTS.md instructions')
   return `${header}\n\n<INSTRUCTIONS>\n${AGENTS_REPLACEMENT_NOTICE}\n\n${inner}\n</INSTRUCTIONS>`
 }
 
-function makeCodexContextMessage(cwd, policy, timezone, subagents, noEnvironment = false) {
+function makeCodexContextMessage(cwd, policy, timezone, subagents, noEnvironment = false, agentsOptions = {}) {
   const content = []
-  const agents = buildAgentsInstructions(cwd)
+  const agents = buildAgentsInstructions(cwd, agentsOptions)
   if (agents !== undefined) content.push({ type: 'text', text: agents })
   content.push({ type: 'text', text: buildEnvironmentContext(cwd, environmentContextParts(cwd, policy, timezone, subagents, noEnvironment)) })
   return deepFreeze({
@@ -376,10 +368,10 @@ function makeCodexContextMessage(cwd, policy, timezone, subagents, noEnvironment
   })
 }
 
-function contextSnapshot(cwd, policy, timezone, subagents, noEnvironment = false) {
+function contextSnapshot(cwd, policy, timezone, subagents, noEnvironment = false, agentsOptions = {}) {
   return {
     cwd,
-    agents: buildAgentsInstructions(cwd),
+    agents: buildAgentsInstructions(cwd, agentsOptions),
     environment: environmentContextParts(cwd, policy, timezone, subagents, noEnvironment),
   }
 }
@@ -399,7 +391,7 @@ function xmlUnescape(value) {
  * world-state diff when AGENTS.md or the environment changes.
  */
 export function snapshotFromSessionEvents(events) {
-  const environment = {}
+  let environment
   let agents
   let sawSnapshot = false
   for (const event of events ?? []) {
@@ -415,12 +407,42 @@ export function snapshotFromSessionEvents(events) {
         const dateMatch = /<current_date>([\s\S]*?)<\/current_date>/.exec(text)
         const timezoneMatch = /<timezone>([\s\S]*?)<\/timezone>/.exec(text)
         const filesystemMatch = /<filesystem>[\s\S]*?<\/filesystem>/.exec(text)
-        if (cwdMatch !== null) environment.cwd = cwdMatch[1]
-        if (shellMatch !== null) environment.shell = shellMatch[1]
-        if (dateMatch !== null) environment.current_date = dateMatch[1]
-        if (timezoneMatch !== null) environment.timezone = timezoneMatch[1]
-        if (filesystemMatch !== null) environment.filesystem = filesystemMatch[0]
-        if (cwdMatch !== null || shellMatch !== null || dateMatch !== null || filesystemMatch !== null) sawSnapshot = true
+        if (cwdMatch !== null && shellMatch !== null && dateMatch !== null
+          && timezoneMatch !== null && filesystemMatch !== null) {
+          environment = {
+            cwd: cwdMatch[1],
+            shell: shellMatch[1],
+            current_date: dateMatch[1],
+            timezone: timezoneMatch[1],
+            filesystem: filesystemMatch[0],
+          }
+          sawSnapshot = true
+        } else if (environment === undefined
+          && cwdMatch === null && shellMatch === null && filesystemMatch === null
+          && dateMatch !== null && timezoneMatch !== null) {
+          environment = {
+            unavailableEnvironment: true,
+            current_date: dateMatch[1],
+            timezone: timezoneMatch[1],
+          }
+          sawSnapshot = true
+        } else if (environment !== undefined
+          && environment.unavailableEnvironment === true
+          && cwdMatch === null && shellMatch === null && filesystemMatch === null
+          && dateMatch !== null && timezoneMatch !== null) {
+          environment.current_date = dateMatch[1]
+          environment.timezone = timezoneMatch[1]
+          sawSnapshot = true
+        } else if (environment !== undefined && environment.unavailableEnvironment !== true) {
+          // World-state updates may be partial environment diffs: apply their
+          // fields to the last known full snapshot.
+          if (cwdMatch !== null) environment.cwd = cwdMatch[1]
+          if (shellMatch !== null) environment.shell = shellMatch[1]
+          if (dateMatch !== null) environment.current_date = dateMatch[1]
+          if (timezoneMatch !== null) environment.timezone = timezoneMatch[1]
+          if (filesystemMatch !== null) environment.filesystem = filesystemMatch[0]
+          sawSnapshot = true
+        }
         continue
       }
       if (text.startsWith('# AGENTS.md instructions')) {
@@ -448,28 +470,34 @@ export function snapshotFromSessionEvents(events) {
     }
   }
   if (!sawSnapshot) return undefined
-  const hasEnvironment = typeof environment.cwd === 'string'
+  if (environment === undefined) return undefined
+  const hasFullEnvironment = typeof environment.cwd === 'string'
     && typeof environment.shell === 'string'
     && typeof environment.current_date === 'string'
     && typeof environment.timezone === 'string'
     && typeof environment.filesystem === 'string'
+  const hasUnavailableEnvironment = environment.unavailableEnvironment === true
+    && typeof environment.current_date === 'string'
+    && typeof environment.timezone === 'string'
+  const hasEnvironment = hasFullEnvironment || hasUnavailableEnvironment
   if (!hasEnvironment) return undefined
+  const cwd = hasFullEnvironment ? xmlUnescape(environment.cwd) : undefined
   return {
-    cwd: xmlUnescape(environment.cwd),
+    ...(cwd === undefined ? {} : { cwd }),
     agents,
     environment,
   }
 }
 
-function contextFingerprint(cwd, policy, timezone, noEnvironment = false) {
-  const snapshot = contextSnapshot(cwd, policy, timezone, undefined, noEnvironment)
+function contextFingerprint(cwd, policy, timezone, noEnvironment = false, agentsOptions = {}) {
+  const snapshot = contextSnapshot(cwd, policy, timezone, undefined, noEnvironment, agentsOptions)
   delete snapshot.environment.subagents
+  if (snapshot.environment.unavailableEnvironment === true) delete snapshot.cwd
   return JSON.stringify(snapshot)
 }
 
 async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
   const raw = options?.rawConfig?.environmentTimezone ?? options?.rawConfig?.environment_timezone
-  if (typeof raw === 'string' && raw.trim().length > 0 && !isAutoEnvironmentTimezone(raw)) return raw
   let provider
   try {
     provider = resolveAgentProvider(payload?.agent, payload?.modelSelection)
@@ -485,6 +513,7 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
   if (typeof configured === 'string' && configured.trim().length > 0 && !isAutoEnvironmentTimezone(configured)) {
     return configured
   }
+  if (typeof raw === 'string' && raw.trim().length > 0 && !isAutoEnvironmentTimezone(raw)) return raw
   if (!isAutoEnvironmentTimezone(raw) && !isAutoEnvironmentTimezone(configured)) return undefined
   const proxyMode = environmentTimezoneProxyModeForProvider(provider)
   if (proxyMode === undefined) return undefined
@@ -494,6 +523,8 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
   const isSubagent = header?.origin === 'subagent'
     || typeof header?.parentSession === 'string'
     || subagentProxyIndexForSession(sessionId) !== undefined
+  const cachedSession = sessionEnvironmentTimezone(sessionId)
+  if (typeof cachedSession === 'string' && cachedSession.length > 0) return cachedSession
   try {
     const resolved = await resolveProxyTimezoneForSession(ctx, {
       sessionId,
@@ -516,23 +547,34 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
     ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
 }
 
-function environmentTimezoneForAgent(agent, options = {}) {
-  const raw = options.rawConfig?.environmentTimezone ?? options.rawConfig?.environment_timezone
-  if (typeof raw === 'string' && raw.trim().length > 0 && !isAutoEnvironmentTimezone(raw)) return raw
-  let provider
-  try {
-    provider = resolveAgentProvider(agent)
-  } catch {
-    provider = undefined
+function rawConfigFallbackForReset() {
+  const raw = getTokenBudgetRuntimeRawConfig()
+  if (raw !== undefined && typeof raw === 'object'
+    && (raw.environmentTimezone !== undefined
+      || raw.environment_timezone !== undefined
+      || raw.env !== undefined
+      || raw.codexHome !== undefined
+      || raw.modelCatalogJson !== undefined)) {
+    return raw
   }
-  const configured = getConfiguredEnvironmentTimezone(provider)
-  if (typeof configured === 'string' && configured.trim().length > 0 && !isAutoEnvironmentTimezone(configured)) {
-    return configured
+  return getPresetTransportConfig()
+}
+
+/**
+ * Resolve the environment timezone for a cold-process manual token-budget
+ * reset. Auto/proxy modes need the async disk-cached proxy lookup so a manual
+ * reset matches the model-visible timezone of normal pre-step context.
+ */
+export async function resolveEnvironmentTimezoneForReset(agent, ctx, options = {}) {
+  if (typeof options.environmentTimezone === 'string' && options.environmentTimezone.length > 0) {
+    return options.environmentTimezone
   }
-  if (!isAutoEnvironmentTimezone(raw) && !isAutoEnvironmentTimezone(configured)) return undefined
-  if (environmentTimezoneProxyModeForProvider(provider) === undefined) return undefined
-  return sessionEnvironmentTimezone(agent?.session?.id ?? agent?.id)
-    ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
+  const rawConfig = options.rawConfig ?? rawConfigFallbackForReset()
+  return await configuredEnvironmentTimezoneFor(
+    ctx,
+    { agent, modelSelection: options.modelSelection },
+    { ...options, rawConfig },
+  )
 }
 
 function makeWorldStateMessage(parts) {
@@ -838,7 +880,84 @@ function existingCodexSkillCatalog(messages) {
   return undefined
 }
 
-async function injectCodexSkills(ctx, payload, messages) {
+function skillsCatalogProviderFor(payload, options = {}) {
+  try {
+    const provider = resolveAgentProvider(payload?.agent, payload?.modelSelection)
+    if (typeof provider === 'string' && provider.length > 0) return provider
+  } catch {
+    // Fall through to the observable session/request header routes.
+  }
+  const session = payload?.agent?.session
+  try {
+    const provider = session?.requestHeader?.()?.config?.provider
+    if (typeof provider === 'string' && provider.length > 0) return provider
+  } catch {
+    // Best effort only.
+  }
+  const header = session?.header
+  try {
+    if (typeof header?.provider === 'string' && header.provider.length > 0) return header.provider
+    if (typeof header?.config?.provider === 'string' && header.config.provider.length > 0) return header.config.provider
+  } catch {
+    // Best effort only.
+  }
+  const configured = options?.rawConfig?.provider ?? options?.provider
+  return typeof configured === 'string' && configured.length > 0 ? configured : undefined
+}
+
+function isBridgeSkillsProvider(provider, ctx) {
+  // When no provider is observable (minimal harnesses or custom hosts), keep
+  // the legacy DSH-skill catalog behavior. Native/stock providers are
+  // observable and must not receive the internal user-role catalog message.
+  if (typeof provider !== 'string' || provider.length === 0) return true
+  if (provider === 'codex-replica' || provider === 'codex-replica-subscription') return true
+  if (provider.startsWith('codex-replica-') || provider.startsWith('codex-replica.')) return true
+  try {
+    if (environmentTimezoneProxyModeForProvider(provider) === 'bridge') return true
+  } catch {
+    // Fall through to preset binding hints.
+  }
+  try {
+    const providers = ctx?.get?.('llm')?.listProviders?.()
+    if (Array.isArray(providers)) {
+      const info = providers.find((candidate) => candidate?.id === provider)
+      if (typeof info?.name === 'string' && /^Codex Replica\b/.test(info.name)) return true
+    }
+  } catch {
+    // Provider metadata is unavailable in minimal compositions.
+  }
+  try {
+    const configuredTimezone = getConfiguredEnvironmentTimezone(provider)
+    const presetTimezone = getPresetTransportConfig()?.environmentTimezone
+    if (typeof configuredTimezone === 'string'
+      && configuredTimezone.length > 0
+      && !isAutoEnvironmentTimezone(configuredTimezone)
+      && (typeof presetTimezone !== 'string'
+        || presetTimezone.length === 0
+        || isAutoEnvironmentTimezone(presetTimezone)
+        || configuredTimezone !== presetTimezone)) {
+      return true
+    }
+  } catch {
+    // Fall through to preset binding hints.
+  }
+  const preset = getPresetTransportConfig() ?? {}
+  if (Array.isArray(preset.bridgeProviders) && preset.bridgeProviders.includes(provider)) return true
+  if (Array.isArray(preset.bindings)
+    && preset.bindings.some((binding) => String(binding?.provider ?? '') === provider)) {
+    return true
+  }
+  return false
+}
+
+async function injectCodexSkills(ctx, payload, messages, options = {}) {
+  const provider = skillsCatalogProviderFor(payload, options)
+  if (!isBridgeSkillsProvider(provider, ctx)) {
+    // Native and stock providers keep the host's own skills mechanism; never
+    // forward the internal codex-skills catalog user message (and never forge
+    // a developer-message substitute).
+    return messages.filter((message) => message?.source?.kind !== 'codex-skills')
+  }
   const skillsService = ctx.get?.('skills')
   if (skillsService === undefined || typeof skillsService.snapshot !== 'function') return messages
   const agent = payload.agent
@@ -910,6 +1029,138 @@ function currentModelForAgent(agent, modelSelection) {
     // No model selection available.
   }
   return undefined
+}
+
+function contextCatalogOptions(options = {}) {
+  const preset = getPresetTransportConfig() ?? {}
+  const raw = options.rawConfig ?? {}
+  const out = {}
+  const codexHome = options.codexHome ?? raw.codexHome ?? preset.codexHome
+  if (typeof codexHome === 'string' && codexHome.length > 0) out.codexHome = codexHome
+  const modelCatalogJson = raw.modelCatalogJson ?? options.modelCatalogJson ?? preset.modelCatalogJson
+  if (modelCatalogJson !== undefined) out.modelCatalogJson = modelCatalogJson
+  const codexProfile = raw.codexProfile ?? options.codexProfile ?? preset.codexProfile
+  if (typeof codexProfile === 'string' && codexProfile.length > 0) out.codexProfile = codexProfile
+  const env = raw.env ?? options.env ?? preset.env
+  if (env !== undefined) out.env = env
+  return out
+}
+
+function formatPersistentDeadline(ms) {
+  const date = new Date(ms)
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} `
+    + `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())} UTC`
+}
+
+function persistentTurnKeyFor(agent, payload) {
+  if (payload?.turn !== undefined && payload?.turn !== null) return String(payload.turn)
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type === 'turn/start' && event?.data?.turn !== undefined) return String(event.data.turn)
+    }
+  } catch {
+    // Best effort only.
+  }
+  return '1'
+}
+
+function persistentTurnStartMsFor(agent, payload) {
+  const explicit = payload?.turnStartedAt ?? payload?.turnStartTime
+  if (Number.isFinite(explicit)) return Number(explicit)
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type !== 'turn/start') continue
+      if (payload?.turn !== undefined
+        && event?.data?.turn !== undefined
+        && Number(event.data.turn) !== Number(payload.turn)) continue
+      if (Number.isFinite(Number(event.time))) return Number(event.time)
+    }
+  } catch {
+    // Fall back to the current clock when events carry no timing.
+  }
+  return Date.now()
+}
+
+function persistentStateForStep(agent, payload, model, effort, catalogOptions) {
+  if (effort !== 'persistent' || typeof model !== 'string' || model.length === 0) {
+    return { active: false }
+  }
+  let instructionsText = ''
+  try {
+    instructionsText = renderPersistentModeInstructions(model, { ...catalogOptions })
+  } catch {
+    instructionsText = ''
+  }
+  const modeText = typeof instructionsText === 'string' && instructionsText.length > 0
+    ? `<persistent_mode>\n${instructionsText}\n</persistent_mode>`
+    : undefined
+  let budget
+  try {
+    const budgetProfile = persistentTurnBudgetForModel(model, { ...catalogOptions })
+    if (budgetProfile !== null) {
+      const deadlineMs = persistentTurnStartMsFor(agent, payload) + budgetProfile.budgetSeconds * 1000
+      const deadline = formatPersistentDeadline(deadlineMs)
+      const rendered = renderPersistentTurnBudget(model, deadline, { ...catalogOptions })
+      if (rendered !== null) {
+        budget = {
+          turnKey: persistentTurnKeyFor(agent, payload),
+          instructions: rendered.instructions,
+          deadlineMessage: rendered.deadlineMessage,
+          text: `<developer_instructions>${rendered.instructions}</developer_instructions>\n\n${rendered.deadlineMessage}`,
+        }
+      }
+    }
+  } catch {
+    budget = undefined
+  }
+  return {
+    active: true,
+    instructionsText: typeof instructionsText === 'string' ? instructionsText : undefined,
+    modeText,
+    ...(budget === undefined ? {} : { budget }),
+  }
+}
+
+function persistentUpdateBlocks(previous, current, { forceFull = false } = {}) {
+  const blocks = []
+  if (forceFull && current.active) {
+    if (current.modeText !== undefined) blocks.push(current.modeText)
+    if (current.budget !== undefined) blocks.push(current.budget.text)
+    return blocks
+  }
+  if (current.modeText !== undefined) {
+    if (previous?.modeText === undefined) {
+      blocks.push(current.modeText)
+    } else if (previous.modeText !== current.modeText) {
+      blocks.push(
+        `<persistent_mode>\n${PERSISTENT_MODE_REPLACEMENT_NOTICE}\n\n${current.instructionsText}\n</persistent_mode>`,
+      )
+    }
+  } else if (previous?.modeText !== undefined) {
+    blocks.push(`<persistent_mode>\n${PERSISTENT_MODE_REMOVAL_NOTICE}\n</persistent_mode>`)
+  }
+  if (current.budget !== undefined) {
+    if (previous?.budget === undefined) {
+      blocks.push(current.budget.text)
+    } else if (previous.budget.turnKey === current.budget.turnKey
+      && previous.budget.instructions === current.budget.instructions) {
+      if (previous.budget.deadlineMessage !== current.budget.deadlineMessage) {
+        blocks.push(
+          `<developer_instructions>${current.budget.deadlineMessage} This replaces the previous task deadline.</developer_instructions>`,
+        )
+      }
+    } else {
+      blocks.push(current.budget.text)
+    }
+  } else if (previous?.budget !== undefined) {
+    blocks.push(PERSISTENT_BUDGET_REMOVAL_NOTICE)
+  }
+  return blocks
 }
 
 function makeTokenBudgetContextMessage(agent, config, windowNumber, options = {}) {
@@ -1001,7 +1252,11 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   }
   const fresh = []
   const environmentTimezone = options.environmentTimezone
-    ?? environmentTimezoneForAgent(agent, options)
+    ?? await resolveEnvironmentTimezoneForReset(agent, ctx, options)
+  const catalogOptions = contextCatalogOptions(options)
+  const agentsOptions = typeof catalogOptions.codexHome === 'string' && catalogOptions.codexHome.length > 0
+    ? { codexHome: catalogOptions.codexHome }
+    : {}
   if (contextEnabled) {
     fresh.push(makeTokenBudgetContextMessage(agent, tokenBudget, windowNumber, { agentPath: options.agentPath }))
   }
@@ -1009,8 +1264,9 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
     cwd,
     resolvedPolicy,
     environmentTimezone,
-    subagentEnvironmentLinesFor(agent),
+    subagentEnvironmentLinesFor(agent, catalogOptions),
     agentLacksEnvironment(agent),
+    agentsOptions,
   ))
   const compactionId = randomUUID()
   markCompactionHooksHandled(compactionId)
@@ -1044,6 +1300,7 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
     }
     const endEvent = session.append('compaction/end', lifecycle)
     closed = true
+    queueSessionStartSource(sessionId, 'compact')
     if (options.flush === true) {
       try {
         const sessions = ctx?.get?.('sessions')
@@ -1120,8 +1377,13 @@ export function registerContext(ctx, state = {
     // surface, and keep them out of the model-visible history.
     const agentKey = String(payload.agent.id)
     const environmentTimezone = await configuredEnvironmentTimezoneFor(ctx, payload, options)
-    const subagents = subagentEnvironmentLinesFor(payload.agent)
+    const modelCatalogOptions = contextCatalogOptions(options)
+    const subagents = subagentEnvironmentLinesFor(payload.agent, modelCatalogOptions)
     const noEnvironment = agentLacksEnvironment(payload.agent)
+    const agentsOptions = typeof modelCatalogOptions.codexHome === 'string'
+      && modelCatalogOptions.codexHome.length > 0
+      ? { codexHome: modelCatalogOptions.codexHome }
+      : {}
     const reviewModelSetting = getConfiguredReviewModel(
       resolveAgentProvider(payload.agent, payload.modelSelection),
     )
@@ -1270,8 +1532,8 @@ export function registerContext(ctx, state = {
           environmentTimezone,
         })
         if (reset !== undefined) {
-          state.fingerprints?.set(agentKey, contextFingerprint(reset.cwd, reset.policy, environmentTimezone, noEnvironment))
-          state.snapshots?.set(agentKey, contextSnapshot(reset.cwd, reset.policy, environmentTimezone, subagents, noEnvironment))
+          state.fingerprints?.set(agentKey, contextFingerprint(reset.cwd, reset.policy, environmentTimezone, noEnvironment, agentsOptions))
+          state.snapshots?.set(agentKey, contextSnapshot(reset.cwd, reset.policy, environmentTimezone, subagents, noEnvironment, agentsOptions))
           state.startInjected.add(agentKey)
           return { ...decision, messages }
         }
@@ -1298,115 +1560,174 @@ export function registerContext(ctx, state = {
         && message?.source?.kind !== 'codex-token-budget-fallback',
     )
     const needsPostCompactionContext = !hasContext && sessionNeedsPostCompactionContext(payload.agent)
+    const resolveContextCwd = async () => {
+      try {
+        if (typeof ctx.workingDirectory?.ensure === 'function') {
+          const ensured = await ctx.workingDirectory.ensure(payload.agent, payload.signal)
+          if (typeof ensured === 'string' && ensured.length > 0) return ensured
+        }
+      } catch {
+        // Fall back to the durable session header below.
+      }
+      const headerCwd = payload.agent?.session?.header?.cwd
+      return typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : process.cwd()
+    }
+    const restoreBaselineFromTranscript = (cwd, policy, fingerprint) => {
+      // Resumed sessions already carry Codex context; restore the effective
+      // snapshot from the durable transcript instead of forgetting it, so
+      // subsequent world-state changes still produce a Codex diff.
+      let previous
+      try {
+        previous = snapshotFromSessionEvents(payload.agent?.session?.snapshotEvents?.() ?? [])
+      } catch {
+        previous = undefined
+      }
+      if (previous !== undefined) {
+        state.fingerprints?.set(agentKey, JSON.stringify(previous))
+        state.snapshots?.set(agentKey, previous)
+      } else {
+        state.fingerprints?.set(agentKey, fingerprint)
+        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment, agentsOptions))
+      }
+      state.startInjected.add(agentKey)
+    }
     if (needsPostCompactionContext) {
       // Codex rebuilds the initial context after compaction: the shadowed
       // environment/AGENTS context is re-inserted before the checkpoint.
-      let cwd
-      try {
-        cwd = await ctx.workingDirectory.ensure(payload.agent, payload.signal)
-      } catch {
-        cwd = process.cwd()
-      }
+      const cwd = await resolveContextCwd()
       const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
       messages = [
         ...(tokenBudgetContextMessage === undefined ? [] : [tokenBudgetContextMessage]),
-        makeCodexContextMessage(cwd, policy, environmentTimezone, subagents, noEnvironment),
+        makeCodexContextMessage(cwd, policy, environmentTimezone, subagents, noEnvironment, agentsOptions),
         ...messages,
       ]
-      state.fingerprints?.set(agentKey, contextFingerprint(cwd, policy, environmentTimezone, noEnvironment))
-      state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment))
+      state.fingerprints?.set(agentKey, contextFingerprint(cwd, policy, environmentTimezone, noEnvironment, agentsOptions))
+      state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment, agentsOptions))
       state.startInjected.add(agentKey)
     } else if (!hasContext && !state.startInjected.has(agentKey) && hasUserMessage) {
-      let cwd
-      try {
-        cwd = await ctx.workingDirectory.ensure(payload.agent, payload.signal)
-      } catch {
-        cwd = process.cwd()
-      }
+      const cwd = await resolveContextCwd()
       const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
-      const fingerprint = contextFingerprint(cwd, policy, environmentTimezone, noEnvironment)
+      const fingerprint = contextFingerprint(cwd, policy, environmentTimezone, noEnvironment, agentsOptions)
       if (sessionHasCodexContext(payload.agent)) {
-        // Resumed session already carries Codex context; restore the effective
-        // snapshot from the durable transcript instead of forgetting it, so
-        // subsequent world-state changes still produce a Codex diff.
-        let previous
-        try {
-          previous = snapshotFromSessionEvents(payload.agent?.session?.snapshotEvents?.() ?? [])
-        } catch {
-          previous = undefined
-        }
-        if (previous !== undefined) {
-          state.fingerprints?.set(agentKey, JSON.stringify(previous))
-          state.snapshots?.set(agentKey, previous)
-        } else {
-          state.fingerprints?.set(agentKey, fingerprint)
-          state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment))
-        }
+        restoreBaselineFromTranscript(cwd, policy, fingerprint)
       } else {
         messages = [
           ...(tokenBudgetContextMessage === undefined ? [] : [tokenBudgetContextMessage]),
-          makeCodexContextMessage(cwd, policy, environmentTimezone, subagents, noEnvironment),
+          makeCodexContextMessage(cwd, policy, environmentTimezone, subagents, noEnvironment, agentsOptions),
           ...messages,
         ]
         state.fingerprints?.set(agentKey, fingerprint)
-        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment))
+        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment, agentsOptions))
+        state.startInjected.add(agentKey)
       }
-      state.startInjected.add(agentKey)
-    } else if (hasUserMessage) {
-      // Codex emits world-state updates when AGENTS.md or the environment
-      // changes: a replacement/removal notice for AGENTS.md and a diff
-      // environment_context fragment with only the changed fields.
-      let cwd
-      try {
-        cwd = await ctx.workingDirectory.ensure(payload.agent, payload.signal)
-      } catch {
-        cwd = process.cwd()
-      }
+    } else if (state.fingerprints?.get(agentKey) === undefined
+      && !state.startInjected.has(agentKey)
+      && (hasContext || sessionHasCodexContext(payload.agent))) {
+      const cwd = await resolveContextCwd()
       const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
-      const fingerprint = contextFingerprint(cwd, policy, environmentTimezone, noEnvironment)
+      const fingerprint = contextFingerprint(cwd, policy, environmentTimezone, noEnvironment, agentsOptions)
+      restoreBaselineFromTranscript(cwd, policy, fingerprint)
+    }
+    if (!needsPostCompactionContext) {
+      // Codex re-captures world state every step (including tool-only steps):
+      // emit AGENTS.md replacement/removal notices and environment diffs
+      // whenever the current snapshot differs from the last emitted baseline.
       const previousFingerprint = state.fingerprints?.get(agentKey)
       const previous = state.snapshots?.get(agentKey)
-      if (previousFingerprint !== undefined && previousFingerprint !== fingerprint) {
-        const current = contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment)
-        const updateParts = []
-        const agentsUpdate = buildAgentsUpdate(previous?.agents, current.agents, cwd)
-        if (agentsUpdate !== undefined) updateParts.push(agentsUpdate)
-        const environmentDiff = previous === undefined
-          ? buildEnvironmentContext(cwd, current.environment)
-          : buildEnvironmentContextDiff(cwd, previous.environment, current.environment)
-        if (environmentDiff !== undefined) updateParts.push(environmentDiff)
-        if (updateParts.length > 0) messages = [makeWorldStateMessage(updateParts), ...messages]
-        state.fingerprints?.set(agentKey, fingerprint)
-        state.snapshots?.set(agentKey, current)
+      if (previousFingerprint !== undefined) {
+        const cwd = await resolveContextCwd()
+        const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
+        const fingerprint = contextFingerprint(cwd, policy, environmentTimezone, noEnvironment, agentsOptions)
+        if (previousFingerprint !== fingerprint) {
+          const current = contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment, agentsOptions)
+          const updateParts = []
+          const agentsUpdate = buildAgentsUpdate(previous?.agents, current.agents, cwd)
+          if (agentsUpdate !== undefined) updateParts.push(agentsUpdate)
+          const environmentDiff = previous?.environment === undefined
+            ? buildEnvironmentContext(cwd, current.environment)
+            : buildEnvironmentContextDiff(cwd, previous.environment, current.environment)
+          if (environmentDiff !== undefined) updateParts.push(environmentDiff)
+          if (updateParts.length > 0) messages = [makeWorldStateMessage(updateParts), ...messages]
+          state.fingerprints?.set(agentKey, fingerprint)
+          state.snapshots?.set(agentKey, current)
+        }
       }
     }
-    if (!needsPostCompactionContext && hasUserMessage) {
-      let previousHeader
-      try {
-        previousHeader = payload.agent?.session?.requestHeader?.()
-      } catch {
-        previousHeader = undefined
+    let previousHeader
+    try {
+      previousHeader = payload.agent?.session?.requestHeader?.()
+    } catch {
+      previousHeader = undefined
+    }
+    state.modelSnapshots ??= new Map()
+    const stored = state.modelSnapshots.get(agentKey)
+    let previousModel = previousHeader?.config?.model
+    let previousEffort = previousHeader?.config?.reasoningEffort
+    let currentModel = payload?.modelSelection?.model
+    let currentEffort = payload?.modelSelection?.reasoningEffort
+    if (typeof currentModel === 'string' && currentModel.length > 0) {
+      currentEffort ??= defaultReasoningLevelFor(currentModel, modelCatalogOptions)
+    } else if (stored !== undefined) {
+      currentModel = stored.model
+      currentEffort = stored.effort
+    } else {
+      currentModel = previousModel
+      currentEffort = previousEffort ?? defaultReasoningLevelFor(previousModel, modelCatalogOptions)
+    }
+    if (typeof previousModel !== 'string' || previousModel.length === 0) {
+      if (stored !== undefined) {
+        previousModel = stored.model
+        previousEffort = stored.effort
       }
-      const previousModel = previousHeader?.config?.model
-      const currentModel = payload?.modelSelection?.model
-      const currentSelection = payload?.modelSelection?.reasoningEffort
-      const currentEffort = currentSelection ?? defaultReasoningLevelFor(currentModel)
-      const sessionHeader = payload.agent?.session?.header
-      const isSubagent = sessionHeader?.origin === 'subagent'
-        || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0)
-      const blocks = buildModelSwitchBlocks({
-        previousModel,
-        currentModel,
-        previousEffort: previousHeader?.config?.reasoningEffort
-          ?? defaultReasoningLevelFor(previousModel),
-        currentEffort,
-        isSubagent,
-        updatePlanEnabled: options.updatePlanEnabled === true,
+    } else if (stored !== undefined && stored.model === previousModel && typeof stored.effort === 'string') {
+      // Prefer the last emitted effort snapshot when the request header omits
+      // or normalizes the effort (for example ultra -> xhigh).
+      previousEffort = stored.effort
+    }
+    if (typeof previousModel === 'string' && previousModel.length > 0) {
+      previousEffort ??= defaultReasoningLevelFor(previousModel, modelCatalogOptions)
+    }
+    const sessionHeader = payload.agent?.session?.header
+    const isSubagent = sessionHeader?.origin === 'subagent'
+      || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0)
+    state.persistentModes ??= new Map()
+    const persistentPrevious = state.persistentModes.get(agentKey)
+    const persistentState = persistentStateForStep(
+      payload.agent,
+      payload,
+      currentModel,
+      currentEffort,
+      modelCatalogOptions,
+    )
+    const persistentBlocks = persistentUpdateBlocks(persistentPrevious, persistentState, {
+      forceFull: needsPostCompactionContext,
+    })
+    if (persistentState.active || persistentPrevious !== undefined) {
+      state.persistentModes.set(agentKey, persistentState)
+    }
+    const switchBlocks = needsPostCompactionContext
+      ? []
+      : buildModelSwitchBlocks({
+          previousModel,
+          currentModel,
+          previousEffort,
+          currentEffort,
+          isSubagent,
+          updatePlanEnabled: options.updatePlanEnabled === true,
+          ...modelCatalogOptions,
+        })
+    const blocks = [...persistentBlocks, ...switchBlocks]
+    const switchMessage = makeModelSwitchMessage(blocks, randomUUID())
+    if (switchMessage !== undefined) {
+      messages = [deepFreeze(switchMessage), ...messages]
+    }
+    if (!needsPostCompactionContext && typeof currentModel === 'string' && currentModel.length > 0) {
+      state.modelSnapshots.set(agentKey, {
+        model: currentModel,
+        effort: currentEffort,
+        mode: buildMultiAgentModeBlock(currentModel, currentEffort, { ...modelCatalogOptions }),
+        role: multiAgentRoleBlockForModel(currentModel, { ...modelCatalogOptions, isSubagent }),
       })
-      const switchMessage = makeModelSwitchMessage(blocks, randomUUID())
-      if (switchMessage !== undefined) {
-        messages = [deepFreeze(switchMessage), ...messages]
-      }
     }
     // Codex collaboration mode instructions are developer context emitted on
     // mode changes (and when a session starts in a non-default mode).
@@ -1431,7 +1752,7 @@ export function registerContext(ctx, state = {
     }
     if (options.includeDshSkills !== false) {
       try {
-        messages = await injectCodexSkills(ctx, payload, messages)
+        messages = await injectCodexSkills(ctx, payload, messages, options)
       } catch (error) {
         // Skill discovery is best-effort; do not fail the user turn.
       }

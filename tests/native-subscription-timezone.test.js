@@ -5,6 +5,90 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
+test('hook shadow transcript resolves the proxy timezone before pre-step on first SessionStart', async () => {
+  // SessionStart and UserPromptSubmit hooks run before the context pre-step,
+  // so the shadow transcript must resolve the disk-cached proxy timezone
+  // instead of falling back to the host timezone.
+  process.env.TZ = 'Asia/Shanghai'
+  const proxy = 'http://127.0.0.1:27891/'
+  const profileDir = await mkdtemp(join(process.env.DSH_HOME, 'profile-shadow-tz-'))
+  const stateDir = join(profileDir, 'state', 'codex-subscription')
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(join(stateDir, 'account-proxies.json'), JSON.stringify({
+    version: 1,
+    defaultProxy: proxy,
+    accounts: {},
+  }))
+  const cacheDir = join(process.env.DSH_HOME, 'state', 'codex-replica')
+  await mkdir(cacheDir, { recursive: true })
+  const cacheKey = createHash('sha256').update(proxy).digest('hex').slice(0, 32)
+  await writeFile(join(cacheDir, 'proxy-timezones.json'), JSON.stringify({
+    [cacheKey]: { timezone: 'America/Los_Angeles', checkedAt: Date.now() },
+  }))
+  const hookDir = await mkdtemp(join(process.env.DSH_HOME, 'hook-shadow-tz-'))
+  const codexHome = join(hookDir, 'codex-home')
+  const log = join(hookDir, 'session-start.jsonl')
+  await mkdir(codexHome, { recursive: true })
+  await writeFile(join(codexHome, 'hooks.json'), JSON.stringify({
+    hooks: {
+      SessionStart: [{
+        hooks: [{
+          type: 'command',
+          command: `cat >> ${JSON.stringify(log)}; printf '\\n' >> ${JSON.stringify(log)}; printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"tz-context"}}'`,
+        }],
+      }],
+    },
+  }), 'utf8')
+  const previousCodexHome = process.env.CODEX_HOME
+  process.env.CODEX_HOME = codexHome
+  const {
+    registerHooks,
+  } = await import('../src/hooks.js')
+  const {
+    resetPresetTransportConfig,
+    setPresetTransportConfig,
+  } = await import('../src/preset-config.js')
+  resetPresetTransportConfig()
+  setPresetTransportConfig({ environmentTimezone: 'auto', env: process.env })
+  try {
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return hookDir } },
+      get(name) {
+        if (name === 'profileContext') return { dir: profileDir }
+        if (name === 'credentials') return { async readRecord() { return { payload: {} } } }
+        return undefined
+      },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(hookDir, 'outputs') })
+    const agent = {
+      id: 'shadow-tz-agent',
+      model: { current: () => ({ provider: 'openai-codex', model: 'gpt-5.5' }) },
+      session: {
+        id: 'shadow-tz-session-id',
+        header: { id: 'shadow-tz-session-id', cwd: hookDir, origin: 'user' },
+        snapshotEvents: () => [],
+        requestHeader: () => ({ config: { provider: 'openai-codex', model: 'gpt-5.5' } }),
+      },
+      inject() {},
+      steer() {},
+    }
+    await listeners.get('agent/created')({ agent, source: 'startup', signal: undefined })
+    const payload = JSON.parse((await readFile(log, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(payload.hook_event_name, 'SessionStart')
+    assert.equal(payload.source, 'startup')
+    assert.ok(payload.transcript_path)
+    const transcript = await readFile(payload.transcript_path, 'utf8')
+    assert.match(transcript, /<timezone>America\/Los_Angeles<\/timezone>/)
+    assert.doesNotMatch(transcript, /<timezone>Asia\/Shanghai<\/timezone>/)
+  } finally {
+    resetPresetTransportConfig()
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previousCodexHome
+  }
+})
+
 test('native openai-codex provider resolves environment timezone from the subscription proxy', async () => {
   // The live dsh-web process can retain a host timezone that differs from the
   // account proxy's geography; auto mode must not fall back to that cache.
@@ -120,6 +204,83 @@ test('Codex preset auto resolves proxy timezone for subscription providers but h
 
   const nativeText = await runPreStep('openai-codex', 'preset-auto-native')
   assert.match(nativeText, /<timezone>America\/Los_Angeles<\/timezone>/)
+})
+
+test('manual token-budget reset cold process resolves proxy timezone instead of host fallback', async () => {
+  process.env.TZ = 'Asia/Shanghai'
+  const proxy = 'http://127.0.0.1:27891/'
+  const profileDir = await mkdtemp(join(process.env.DSH_HOME, 'profile-reset-tz-'))
+  const stateDir = join(profileDir, 'state', 'codex-subscription')
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(join(stateDir, 'account-proxies.json'), JSON.stringify({
+    version: 1,
+    defaultProxy: proxy,
+    accounts: {},
+  }))
+  const provider = 'codex-replica-subscription'
+  const {
+    registerBridgeEnvironmentTimezone,
+    resetResolvedEnvironmentTimezonesForTest,
+    resetPresetTransportConfig,
+  } = await import('../src/preset-config.js')
+  resetPresetTransportConfig()
+  resetResolvedEnvironmentTimezonesForTest()
+  const disposeBridge = registerBridgeEnvironmentTimezone(provider, 'auto')
+  const { performTokenBudgetReset } = await import('../src/context.js')
+  const { normalizeTokenBudgetConfig } = await import('../src/token-budget.js')
+  const { resetTokenBudgetRuntime } = await import('../src/token-budget-runtime.js')
+  const dir = await mkdtemp(join(process.env.DSH_HOME, 'reset-tz-work-'))
+  resetTokenBudgetRuntime()
+  try {
+    const appended = []
+    const agent = {
+      id: 'reset-tz-agent',
+      model: { current: () => ({ provider, model: 'gpt-5.5' }) },
+      session: {
+        id: 'reset-tz-cold-session',
+        header: { id: 'reset-tz-cold-session', cwd: dir, origin: 'user' },
+        snapshotEvents: () => appended.slice(),
+        surface: { nodes: [] },
+        eventAt: () => undefined,
+        append(type, data, options = {}) {
+          const event = { type, data, seq: appended.length, ...options }
+          appended.push(event)
+          return event
+        },
+      },
+    }
+    const ctx = {
+      workingDirectory: { async ensure() { return dir } },
+      get(name) {
+        if (name === 'profileContext') return { dir: profileDir }
+        if (name === 'credentials') return { async readRecord() { return { payload: {} } } }
+        return undefined
+      },
+    }
+    const result = await performTokenBudgetReset(agent, ctx, {
+      trigger: 'manual',
+      sourceCommandId: 'manual-cold',
+      tokenBudget: normalizeTokenBudgetConfig({ enabled: true }),
+      hookOptions: { enabled: false },
+      model: 'gpt-5.5',
+      rawConfig: { environmentTimezone: 'auto', env: process.env },
+    })
+    assert.ok(result)
+    assert.equal(result.windowNumber, 1)
+    const contextEvent = appended.find((event) =>
+      event.type === 'user/message'
+      && Array.isArray(event.data?.content)
+      && event.data.content.some((part) => typeof part?.text === 'string' && part.text.includes('<environment_context>')))
+    assert.ok(contextEvent)
+    const text = contextEvent.data.content.map((part) => part.text ?? '').join('\n')
+    assert.match(text, /<timezone>America\/Los_Angeles<\/timezone>/)
+    assert.doesNotMatch(text, /<timezone>Asia\/Shanghai<\/timezone>/)
+  } finally {
+    disposeBridge()
+    resetPresetTransportConfig()
+    resetResolvedEnvironmentTimezonesForTest()
+    resetTokenBudgetRuntime()
+  }
 })
 
 test('environment timezone does not leak across providers when no proxy is configured', async () => {

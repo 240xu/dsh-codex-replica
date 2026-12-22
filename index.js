@@ -27,6 +27,8 @@ export function resetAgentState(state, agentId) {
   state.lastModes?.delete(key)
   state.fingerprints?.delete(key)
   state.snapshots?.delete(key)
+  state.modelSnapshots?.delete(key)
+  state.persistentModes?.delete(key)
   if (state.goalObjectives !== undefined) {
     for (const objectiveKey of [...state.goalObjectives.keys()]) {
       if (objectiveKey.startsWith(`${key}:`)) state.goalObjectives.delete(objectiveKey)
@@ -68,6 +70,9 @@ export function apply(ctx, config = {}) {
     hookStates: config.hookStates,
     hookOutputDir: config.hookOutputDir,
     codexProfile: config.codexProfile,
+    codexHome: config.codexHome,
+    modelCatalogJson: config.modelCatalogJson,
+    env: config.env,
     sessionFlagsToml: config.sessionFlagsToml,
     requirementsLayers: config.requirementsLayers,
   })
@@ -80,6 +85,8 @@ export function apply(ctx, config = {}) {
     lastModes: new Map(),
     fingerprints: new Map(),
     snapshots: new Map(),
+    modelSnapshots: new Map(),
+    persistentModes: new Map(),
     goalObjectives: new Map(),
   }
   // Codex mode needs a dynamic tool predicate (fixed Codex tools plus MCP
@@ -139,6 +146,7 @@ export function apply(ctx, config = {}) {
     updatePlanEnabled: config.enableUpdatePlan === true,
     includeDshSkills: config.includeDshSkills !== false,
     rawConfig: config,
+    codexHome: config.codexHome,
     hookOptions: {
       enabled: config.hooks !== false,
       trustProject: config.hooksTrustProject === true,
@@ -146,6 +154,7 @@ export function apply(ctx, config = {}) {
       hookStates: config.hookStates,
       hookOutputDir: config.hookOutputDir,
       codexProfile: config.codexProfile,
+      codexHome: config.codexHome,
       sessionFlagsToml: config.sessionFlagsToml,
       requirementsLayers: config.requirementsLayers,
     },
@@ -162,7 +171,11 @@ export function apply(ctx, config = {}) {
         if (header?.parentSession === undefined && header?.origin !== 'subagent') {
           // Keep the durable mapping for a later cold resume of the same root
           // session (the transport resolves replayed V2 sender paths from it).
+          const sessionId = agent?.session?.id
           clearSubagentPathsForRoot(id, { persist: false })
+          if (sessionId !== undefined && sessionId !== id) {
+            clearSubagentPathsForRoot(sessionId, { persist: false })
+          }
         }
       }
     })
@@ -175,6 +188,7 @@ export function apply(ctx, config = {}) {
       hookStates: config.hookStates,
       hookOutputDir: config.hookOutputDir,
       codexProfile: config.codexProfile,
+      codexHome: config.codexHome,
       sessionFlagsToml: config.sessionFlagsToml,
       requirementsLayers: config.requirementsLayers,
       hooksEnvMode: config.hooksEnvMode,

@@ -13,6 +13,7 @@
 const budgets = new Map()
 const budgetLimited = new Set()
 const budgetsCleared = new Set()
+const budgetLimitedCleared = new Set()
 
 function keyOf(goalId) {
   return goalId === undefined || goalId === null ? undefined : String(goalId)
@@ -63,6 +64,32 @@ function budgetFromSession(agent, goalId) {
       createIndex = index
     }
   }
+  if (createIndex === -1) {
+    // Older/synthetic logs may omit goal ids on goal/change; only use the
+    // untagged create when no identified goal changes exist in the log.
+    let sawIdentifiedGoalChange = false
+    let untaggedCreateIndex = -1
+    let untaggedCleared = false
+    for (let index = 0; index < events.length; index++) {
+      const event = events[index]
+      if (event?.type !== 'goal/change') continue
+      if (goalIdOfEvent(event) !== undefined) {
+        sawIdentifiedGoalChange = true
+        break
+      }
+      if (event.data?.operation === 'clear') {
+        untaggedCleared = true
+        untaggedCreateIndex = -1
+      } else if (event.data?.operation === 'create') {
+        untaggedCleared = false
+        untaggedCreateIndex = index
+      }
+    }
+    if (!sawIdentifiedGoalChange && untaggedCreateIndex !== -1 && !untaggedCleared) {
+      createIndex = untaggedCreateIndex
+      cleared = false
+    }
+  }
   if (createIndex === -1 || cleared) return undefined
   for (let index = createIndex - 1; index >= 0; index--) {
     const event = events[index]
@@ -77,6 +104,38 @@ function budgetFromSession(agent, goalId) {
     }
     const budget = Number(args?.token_budget)
     if (Number.isFinite(budget) && budget > 0) return budget
+    // `[goals].max_goal_token_budget` supplies a default without adding
+    // token_budget to the tool call. Recover it from the persisted create_goal
+    // tool result when available.
+    const callId = event.data?.callId ?? event.data?.toolCallId
+    if (callId === undefined) return undefined
+    for (let resultIndex = 0; resultIndex < events.length; resultIndex++) {
+      const resultEvent = events[resultIndex]
+      if (resultEvent?.type !== 'tool/result') continue
+      const data = resultEvent.data
+      const resultCallId = data?.message?.toolCallId ?? data?.callId ?? data?.toolCallId
+      if (resultCallId === undefined || String(resultCallId) !== String(callId)) continue
+      const content = data?.message?.content ?? data?.content
+      let text
+      if (typeof content === 'string') text = content
+      else if (Array.isArray(content)) {
+        text = content
+          .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+          .map((part) => part.text)
+          .join('')
+      } else if (typeof data?.output === 'string') {
+        text = data.output
+      }
+      if (typeof text !== 'string' || text.length === 0) return undefined
+      try {
+        const parsed = JSON.parse(text)
+        const resultBudget = Number(parsed?.goal?.tokenBudget ?? parsed?.goal?.token_budget)
+        if (Number.isFinite(resultBudget) && resultBudget > 0) return resultBudget
+      } catch {
+        // Non-JSON tool output cannot carry a budget.
+      }
+      return undefined
+    }
     return undefined
   }
   return undefined
@@ -92,6 +151,7 @@ export function setGoalTokenBudget(agentOrGoalId, goalIdOrBudget, maybeBudget) {
     return
   }
   budgetsCleared.delete(key)
+  budgetLimitedCleared.delete(key)
   budgets.set(key, budget)
 }
 
@@ -111,6 +171,7 @@ export function clearGoalTokenBudget(agentOrGoalId, maybeGoalId) {
   budgets.delete(key)
   budgetsCleared.add(key)
   budgetLimited.delete(key)
+  budgetLimitedCleared.add(key)
 }
 
 /** Codex marks a goal budget_limited once tokens_used reaches token_budget. */
@@ -118,6 +179,7 @@ export function markGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
   const { agent, goalId } = splitAgentArgs(agentOrGoalId, maybeGoalId, undefined)
   const key = keyOf(goalId)
   if (key === undefined) return
+  budgetLimitedCleared.delete(key)
   budgetLimited.add(key)
 }
 
@@ -125,7 +187,16 @@ export function isGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
   const { agent, goalId } = splitAgentArgs(agentOrGoalId, maybeGoalId, undefined)
   const key = keyOf(goalId)
   if (key === undefined) return false
-  return budgetLimited.has(key)
+  if (budgetLimited.has(key)) return true
+  if (budgetsCleared.has(key) || budgetLimitedCleared.has(key)) return false
+  if (agent === undefined) return false
+  // DSH has no budget_limited goal phase; it pauses the goal to stop
+  // automatic continuation. Reconstruct the budget-limited state from the
+  // durable create_goal budget and active-interval token usage after a cold
+  // restore or process restart.
+  const budget = budgetFromSession(agent, key)
+  if (budget === undefined) return false
+  return goalTokensUsed(agent) >= budget
 }
 
 export function clearGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
@@ -133,6 +204,7 @@ export function clearGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
   const key = keyOf(goalId)
   if (key === undefined) return
   budgetLimited.delete(key)
+  budgetLimitedCleared.add(key)
 }
 
 /** Sequence of the most recent goal create operation, or -1. */

@@ -1,0 +1,24 @@
+{
+  "upstream": {
+    "repository": "openai/codex",
+    "tag": "rust-v0.179.0",
+    "commit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+    "source": "codex-rs/models-manager/prompt.md",
+    "promptSha256": "ac8ae107a0d72fe3476b430afb161ea4e67da2e446d778aefc44828160559807",
+    "persistentModeSha256": "919a2d44e70c4033c541662380fa09191db62efa74a304f33bd1e023e18d562c",
+    "sourceSha256": "46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb"
+  },
+  "generatedBy": "scripts/extract-gpt6-assets.py",
+  "assets": {
+    "assets/synthetic/prompt.md": {
+      "sha256": "ac8ae107a0d72fe3476b430afb161ea4e67da2e446d778aefc44828160559807",
+      "source": "codex-rs/models-manager/prompt.md BASE_INSTRUCTIONS",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    },
+    "assets/synthetic/persistent_mode.md": {
+      "sha256": "919a2d44e70c4033c541662380fa09191db62efa74a304f33bd1e023e18d562c",
+      "source": "codex-rs/prompts/templates/persistent_mode.md PERSISTENT_INSTRUCTIONS",
+      "upstreamCommit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b"
+    }
+  }
+}

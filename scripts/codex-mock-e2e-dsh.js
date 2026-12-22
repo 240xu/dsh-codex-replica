@@ -66,7 +66,7 @@ function buildChildEnvironment(workRoot, home, workspace, overrides) {
   env.CODEX_SDK_PROFILE = 'codesdk'
   env.CODEX_SDK_CWD = workspace
   env.CODEX_SDK_PROVIDER = 'codex-replica'
-  env.CODEX_SDK_MODEL = 'deepseek-v4.1-flash'
+  env.CODEX_SDK_MODEL = 'gpt-5.5'
   env.CODEX_SDK_EFFORT = 'high'
   env.CODEX_SDK_TIMEOUT_MS = '120000'
   env.CODEX_SDK_SETTLE_MS = '0'
@@ -261,9 +261,9 @@ async function runClassicScenario() {
       ],
     }
     gateway = await startMockGateway({ fixture })
-    await writeFile(join(profile, 'cordis.patch.yml'), profilePatch(gateway.url, 'deepseek-v4.1-flash'))
+    await writeFile(join(profile, 'cordis.patch.yml'), profilePatch(gateway.url, 'gpt-5.5'))
     const env = buildChildEnvironment(workRoot, home, workspace, {
-      CODEX_SDK_MODEL: 'deepseek-v4.1-flash',
+      CODEX_SDK_MODEL: 'gpt-5.5',
     })
     const prompt = "Use tool_search to find the mock echo MCP tool, call it with MOCK-MCP-OK, then reply MOCK-DSH-OK."
     const e2eTimeoutMs = Number(process.env.CODEX_MOCK_E2E_TIMEOUT_MS || 150000)

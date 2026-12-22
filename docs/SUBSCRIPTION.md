@@ -40,7 +40,8 @@ serialization.
 - SSE parsing into DSH chunks and reasoning replay envelopes (including
   `response.completed.response.output` fallback);
 - subscription authentication headers (`Authorization`, `chatgpt-account-id`,
-  `OpenAI-Beta: responses=experimental`) plus the Codex functional headers
+  the Codex functional headers (`x-codex-routing-hint`, captured/replayed
+  `x-codex-turn-state`) plus
   (`originator`, `session-id`, `thread-id`, `x-client-request-id`,
   `x-codex-beta-features`, `x-codex-exclude`, `x-codex-exclude-stream-fields`,
   `x-codex-turn-metadata`, `x-codex-window-id`, the RLite header for RLite

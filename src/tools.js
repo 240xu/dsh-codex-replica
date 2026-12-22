@@ -54,6 +54,7 @@ import {
 } from './subagent-proxy.js'
 import {
   applyV1SpawnProperties,
+  isServiceTierEnabled,
   loadMultiAgentConfig,
   resolveAgentRole,
 } from './multi-agent-config.js'
@@ -62,7 +63,8 @@ import {
 } from './multi-agent-runtime.js'
 import { aliasChildFork, captureChildForkSnapshot, lookupResponseToolItem } from './fork-history.js'
 import { encodeV2Deliveries, isPlaintextToolCall } from './multiagent-v2-messages.js'
-import { profileFor } from './model-profiles.js'
+import { MODEL_PROFILES, profileFor } from './model-profiles.js'
+import { customModelCatalogEntries } from './model-catalog.js'
 import { runAsCodeModeNestedCall } from './code-mode-call-context.js'
 import { registerSkillsTools } from './skills-tools.js'
 import { renderContextRemainingText, tokenBudgetFromConfig } from './token-budget.js'
@@ -179,6 +181,14 @@ function loadRuntimeMultiAgentConfig(config = {}) {
   })
 }
 
+function runtimeProfileOptions(config = {}) {
+  const options = {}
+  for (const key of ['codexHome', 'codexProfile', 'modelCatalogJson', 'catalogPath', 'env']) {
+    if (config?.[key] !== undefined) options[key] = config[key]
+  }
+  return options
+}
+
 function spawnAgentToolParameters(config = {}) {
   const multiAgentConfig = loadRuntimeMultiAgentConfig(config)
   const properties = {
@@ -199,29 +209,99 @@ function normalizeRoleServiceTier(raw, multiAgentConfig) {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
   if (trimmed.length === 0) return undefined
-  if (trimmed === 'fast' || trimmed === 'priority') return multiAgentConfig?.fastMode === true ? 'priority' : undefined
+  if (trimmed === 'fast' || trimmed === 'priority') {
+    return isServiceTierEnabled(multiAgentConfig, 'priority') ? 'priority' : undefined
+  }
   if (trimmed === 'flex') return 'flex'
   if (trimmed === 'default') return undefined
-  if (trimmed === 'ultrafast') return multiAgentConfig?.v2?.raw?.features?.ultrafast_mode === true ? trimmed : undefined
+  if (trimmed === 'ultrafast') {
+    return isServiceTierEnabled(multiAgentConfig, 'ultrafast') ? trimmed : undefined
+  }
   return trimmed
 }
 
-function requestedServiceTier(args, multiAgentConfig, model) {
+function requestedServiceTier(args, multiAgentConfig, model, config = {}) {
   if (typeof args.service_tier !== 'string') return undefined
-  if (multiAgentConfig?.v2?.exposeSpawnAgentServiceTier !== true) return undefined
+  const exposed = multiAgentConfig?.exposeSpawnAgentServiceTier === true
+    || multiAgentConfig?.v2?.exposeSpawnAgentServiceTier === true
+    || config?.exposeSpawnAgentServiceTier === true
+  if (!exposed) return undefined
   const raw = args.service_tier.trim()
   if (raw.length === 0 || raw === 'default') return { tier: undefined, explicitDefault: true }
   const canonical = raw === 'fast' ? 'priority' : raw
-  const profile = profileFor(model)
-  const supported = Array.isArray(profile?.serviceTiers)
-    && profile.serviceTiers.some((entry) => entry?.id === canonical)
-  const featureEnabled = canonical === 'priority'
-    ? multiAgentConfig?.fastMode === true
-    : true
+  const profile = profileFor(model, runtimeProfileOptions(config))
+  const supported = canonical === 'flex'
+    || (Array.isArray(profile?.serviceTiers)
+      && profile.serviceTiers.some((entry) => entry?.id === canonical))
+  const featureEnabled = isServiceTierEnabled(multiAgentConfig, canonical)
   if (!supported || !featureEnabled) {
     throw new Error(`Service tier \`${args.service_tier}\` is unavailable for model \`${model}\`. Omit service_tier to inherit the usual tier.`)
   }
   return { tier: canonical, explicitDefault: false }
+}
+
+function pickerOrderedProfiles(profileOptions = {}) {
+  const bySlug = new Map()
+  let index = 0
+  for (const [slug, profile] of Object.entries(MODEL_PROFILES)) {
+    bySlug.set(slug, { slug, profile, index: index++ })
+  }
+  for (const entry of customModelCatalogEntries(profileOptions) ?? []) {
+    const existing = bySlug.get(entry.slug)
+    if (existing !== undefined) {
+      bySlug.set(entry.slug, {
+        slug: entry.slug,
+        profile: { ...existing.profile, ...entry.profile },
+        index: existing.index,
+      })
+    } else {
+      bySlug.set(entry.slug, { slug: entry.slug, profile: entry.profile, index: index++ })
+    }
+  }
+  return [...bySlug.values()].sort((left, right) => {
+    const leftPriority = Number.isInteger(left.profile?.priority) ? left.profile.priority : Number.POSITIVE_INFINITY
+    const rightPriority = Number.isInteger(right.profile?.priority) ? right.profile.priority : Number.POSITIVE_INFINITY
+    if (leftPriority !== rightPriority) return leftPriority - rightPriority
+    return left.index - right.index
+  })
+}
+
+function resolveSpawnModel(requestedModel, multiAgentVersion, profileOptions = {}) {
+  const eligible = pickerOrderedProfiles(profileOptions).filter(({ profile }) => (
+    multiAgentVersion !== 'v2' && multiAgentVersion !== 'v3'
+    || profile?.multiAgentVersion !== 'disabled'
+  ))
+  const exact = eligible.find(({ slug }) => slug === requestedModel)
+  if (exact !== undefined) return exact.slug
+  const available = eligible
+    .filter(({ profile }) => profile?.showInPicker === true)
+    .slice(0, 16)
+    .map(({ slug }) => slug)
+    .join(', ')
+  throw new Error(`Unknown model \`${requestedModel}\` for spawn_agent. Available models: ${available}`)
+}
+
+function validateSpawnReasoningEffort(model, effort, profileOptions = {}) {
+  if (effort === undefined) return
+  const profile = profileFor(model, profileOptions)
+  const supported = Array.isArray(profile?.supportedReasoningLevels)
+    ? profile.supportedReasoningLevels
+    : undefined
+  // Unknown/custom models are left to the DSH host's model catalog
+  // (synthetic profiles in official Codex skip this validation too).
+  if (supported === undefined || profile?.synthetic === true) return
+  if (supported.includes(effort)) return
+  throw new Error(`Reasoning effort \`${effort}\` is not supported for model \`${model}\`. Supported reasoning efforts: ${supported.join(', ')}`)
+}
+
+const UUID_PATTERN = /^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}|urn:uuid:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/
+
+function isUuidTarget(value) {
+  return typeof value === 'string' && UUID_PATTERN.test(value)
+}
+
+function invalidAgentIdMessage(target) {
+  return `invalid agent id ${target}: invalid UUID: expected a valid UUID string`
 }
 
 const EXEC_YIELD_DESCRIPTION =
@@ -1399,6 +1479,18 @@ export function registerTools(ctx, config = {}) {
       render: (_args, value) => [{ type: 'image', attachment: value }],
     },
     async execute(args, exec) {
+      const modelProfile = profileFor(parentModelFromAgent(exec?.agent), runtimeProfileOptions(config))
+      const inputModalities = Array.isArray(modelProfile?.inputModalities)
+        ? modelProfile.inputModalities
+        : ['text', 'image']
+      if (!inputModalities.includes('image')) {
+        throw new Error('view_image is not allowed because you do not support image inputs')
+      }
+      if (args.detail !== undefined && args.detail !== null) {
+        if (args.detail !== 'high' && args.detail !== 'original') {
+          throw new Error(`view_image.detail only supports \`high\` or \`original\`; omit \`detail\` for default high resized behavior, got \`${args.detail}\``)
+        }
+      }
       const cwd = await resolveCwd(ctx, exec)
       const requestedPath = String(args.path ?? '')
       const loaded = await readViewImageFile(ctx, exec, requestedPath, cwd, { saveAttachment: true })
@@ -1406,16 +1498,25 @@ export function registerTools(ctx, config = {}) {
     },
   })
 
-  registerTool({
-    name: 'list_agent_models',
-    description: 'List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, and any selectable service tiers. No arguments.',
-    parameters: objectSchema({}, []),
-    isConcurrencySafe: () => true,
-    output: textOutput(),
-    async execute(_args, exec) {
-      return formatAgentModelOverrides(parentModelFromAgent(exec?.agent), { exposeServiceTiers: config.exposeSpawnAgentServiceTier === true })
-    },
-  })
+  if (loadRuntimeMultiAgentConfig(config).multiAgentVersion !== 'disabled') {
+    registerTool({
+      name: 'list_agent_models',
+      description: 'List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, and any selectable service tiers. No arguments.',
+      parameters: objectSchema({}, []),
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(_args, exec) {
+        const multiAgentConfig = loadRuntimeMultiAgentConfig(config)
+        const exposeServiceTiers = config.exposeSpawnAgentServiceTier === true
+          || multiAgentConfig?.exposeSpawnAgentServiceTier === true
+          || multiAgentConfig?.v2?.exposeSpawnAgentServiceTier === true
+        const serviceTierEnabled = isServiceTierEnabled(multiAgentConfig, 'priority')
+        return formatAgentModelOverrides(parentModelFromAgent(exec?.agent), {
+          exposeServiceTiers: exposeServiceTiers && serviceTierEnabled,
+        })
+      },
+    })
+  }
 
   // Codex's gpt-5.5 CLI exposes a client-executed tool_search tool for
   // deferred namespaces (message_user, multi_agent_v1, ...). With deferTools
@@ -2111,7 +2212,6 @@ export function registerTools(ctx, config = {}) {
       name: 'exec',
       description: execSpec?.description ?? 'Run JavaScript code to orchestrate/compose tool calls. Nested tools are available on the global `tools` object; use text(...) to append output.',
       parameters: objectSchema({ input: stringDescription('Raw JavaScript source text.') }, ['input']),
-      isConcurrencySafe: () => true,
       output: codeModeOutput(),
       async execute(args, exec) {
         return runCodeMode(args, exec)
@@ -2257,7 +2357,6 @@ export function registerTools(ctx, config = {}) {
         max_tokens: { type: 'number', description: 'Output token budget for this wait call. Defaults to 10000 tokens.' },
         terminate: { type: 'boolean', description: 'True stops the running exec cell; false or omitted waits for output.' },
       }, ['cell_id']),
-      isConcurrencySafe: () => true,
       output: codeModeOutput(),
       async execute(args, exec) {
         if (codeModeWaitCell === undefined) throw new Error('exec cells are not available in this composition')
@@ -2269,7 +2368,6 @@ export function registerTools(ctx, config = {}) {
       name: 'sleep',
       description: sleepSpec?.description ?? 'Pause execution for a specified duration.',
       parameters: sleepSpec?.parameters ?? objectSchema({ duration_ms: { type: 'number', description: 'How long to sleep in milliseconds.' } }, ['duration_ms']),
-      isConcurrencySafe: () => true,
       output: textOutput(),
       async execute(args, exec) {
         const duration = Number(args?.duration_ms)
@@ -2393,22 +2491,30 @@ export function registerTools(ctx, config = {}) {
   const registerMultiAgentTools = (ctx) => {
     const subagents = () => ctx.get('subagents')
     if (subagents() === undefined) return
+    const registrationConfig = loadRuntimeMultiAgentConfig(config)
+    if (registrationConfig.multiAgentVersion === 'disabled') return
     registerTool({
       name: 'spawn_agent',
       description: spawnAgentDescriptionForConfig(config),
       parameters: spawnAgentToolParameters(config),
-      isConcurrencySafe: () => true,
       output: textOutput(),
       async execute(args, exec) {
         const manager = subagents()
         if (manager === undefined) throw new Error('spawn_agent requires the subagents service')
         if (exec.agent === undefined) throw new Error('spawn_agent requires a calling agent')
         const spawnCwd = await resolveCwd(ctx, exec)
-        const parentProfile = profileFor(parentModelFromAgent(exec.agent))
-        const rliteSpawn = parentProfile?.multiAgentVersion === 'v2'
+        const profileOptions = runtimeProfileOptions(config)
+        const parentProfile = profileFor(parentModelFromAgent(exec.agent), profileOptions)
+        const multiAgentConfig = loadRuntimeMultiAgentConfig(config)
+        const effectiveMultiAgentVersion = typeof multiAgentConfig.multiAgentVersionForModel === 'function'
+          ? multiAgentConfig.multiAgentVersionForModel(parentProfile?.multiAgentVersion)
+          : (parentProfile?.multiAgentVersion === 'v2' ? 'v2' : 'v1')
+        if (effectiveMultiAgentVersion === 'disabled') {
+          throw new Error('multi-agent tools are disabled')
+        }
+        const rliteSpawn = effectiveMultiAgentVersion === 'v2'
           || args.fork_turns !== undefined
           || args.task_name !== undefined
-        const multiAgentConfig = loadRuntimeMultiAgentConfig(config)
         if (args.environment_ids !== undefined && !multiAgentConfig.v2.exposeSpawnAgentEnvironmentIds) {
           throw new Error('environment_ids is disabled')
         }
@@ -2490,13 +2596,23 @@ export function registerTools(ctx, config = {}) {
           && role.config.model_reasoning_effort.length > 0
           ? role.config.model_reasoning_effort
           : undefined
-        const requestedModel = typeof args.model === 'string' && args.model.length > 0 ? args.model : undefined
-        const requestedEffort = typeof args.reasoning_effort === 'string' && args.reasoning_effort.length > 0
-          ? args.reasoning_effort
+        const requestedModel = typeof args.model === 'string' && args.model.trim().length > 0
+          ? args.model.trim()
           : undefined
-        const effectiveModel = roleModel ?? requestedModel ?? parentModelFromAgent(exec.agent)
-        const effectiveEffort = roleEffort ?? requestedEffort
-        const requestedTier = requestedServiceTier(args, multiAgentConfig, effectiveModel)
+        const requestedEffort = typeof args.reasoning_effort === 'string' && args.reasoning_effort.trim().length > 0
+          ? args.reasoning_effort.trim()
+          : undefined
+        const defaultModel = multiAgentConfig.defaultSubagentModel
+        const defaultEffort = multiAgentConfig.defaultSubagentReasoningEffort
+        const candidateModel = requestedModel ?? defaultModel
+        const candidateEffort = requestedEffort ?? defaultEffort
+        const selectedModel = candidateModel === undefined
+          ? undefined
+          : resolveSpawnModel(candidateModel, effectiveMultiAgentVersion, profileOptions)
+        const effectiveModel = roleModel ?? selectedModel ?? parentModelFromAgent(exec.agent)
+        const effectiveEffort = roleEffort ?? candidateEffort
+        validateSpawnReasoningEffort(effectiveModel, effectiveEffort, profileOptions)
+        const requestedTier = requestedServiceTier(args, multiAgentConfig, effectiveModel, config)
         const effectiveServiceTier = requestedTier?.explicitDefault === true
           ? undefined
           : requestedTier?.tier
@@ -2594,7 +2710,7 @@ export function registerTools(ctx, config = {}) {
           requirementsLayers: config.requirementsLayers,
         })
         const agentOptions = {}
-        if (effectiveModel !== undefined && (roleModel !== undefined || requestedModel !== undefined)) {
+        if (effectiveModel !== undefined && (roleModel !== undefined || candidateModel !== undefined)) {
           agentOptions.model = effectiveModel
         }
         if (effectiveEffort !== undefined) {
@@ -2693,7 +2809,6 @@ export function registerTools(ctx, config = {}) {
           description: 'True interrupts the current task and handles this message immediately; false or omitted queues it.',
         },
       }, ['target']),
-      isConcurrencySafe: () => true,
       output: textOutput(),
       async execute(args, exec) {
         const manager = subagents()
@@ -2739,18 +2854,11 @@ export function registerTools(ctx, config = {}) {
           description: 'Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000. Prefer longer waits (minutes) to avoid busy polling.',
         },
       }, ['targets']),
-      isConcurrencySafe: () => true,
       output: textOutput(),
       async execute(args, exec) {
         const manager = subagents()
         if (manager === undefined) throw new Error('wait_agent requires the subagents service')
         if (exec.agent === undefined) throw new Error('wait_agent requires a calling agent')
-        if (args.timeout_ms !== undefined) {
-          const requested = Number(args.timeout_ms)
-          if (!Number.isFinite(requested) || requested <= 0) {
-            throw new Error('timeout_ms must be greater than zero')
-          }
-        }
         const callerId = agentIdOf(exec.agent)
         const rootInfo = await resolveRootInfo(exec.agent, manager)
         const rootEntries = () => {
@@ -2782,6 +2890,12 @@ export function registerTools(ctx, config = {}) {
         if (args.targets === undefined) {
           // RLite / MultiAgentV2 wait: only an optional timeout_ms; waits for
           // new input or for a child in the caller's tree to finish.
+          if (args.timeout_ms !== undefined) {
+            const requested = Number(args.timeout_ms)
+            if (!Number.isFinite(requested) || requested <= 0) {
+              throw new Error('timeout_ms must be greater than zero')
+            }
+          }
           const requestedTimeoutMs = args.timeout_ms === undefined ? undefined : Number(args.timeout_ms)
           const waitConfig = loadRuntimeMultiAgentConfig(config)
           const configuredMin = waitConfig.v2.minWaitTimeoutMs ?? config.minWaitTimeoutMs
@@ -2866,11 +2980,17 @@ export function registerTools(ctx, config = {}) {
           })
         }
         if (!Array.isArray(args.targets)) throw new Error('wait_agent targets must be an array')
-        const ids = args.targets.map(String)
-        if (ids.length === 0) {
-          if (args.timeout_ms === undefined) throw new Error('wait_agent requires at least one target')
-          ids.push(...rootEntries().map(([id]) => id))
-          if (ids.length === 0) return JSON.stringify({ status: {}, timed_out: true })
+        if (args.targets.length === 0) throw new Error('agent ids must be non-empty')
+        const ids = args.targets.map((target) => {
+          const id = String(target)
+          if (!isUuidTarget(id)) throw new Error(invalidAgentIdMessage(id))
+          return id
+        })
+        if (args.timeout_ms !== undefined) {
+          const requested = Number(args.timeout_ms)
+          if (!Number.isFinite(requested) || requested <= 0) {
+            throw new Error('timeout_ms must be greater than zero')
+          }
         }
         const timeoutMs = Math.min(3_600_000, Math.max(10_000, args.timeout_ms === undefined ? 30_000 : Number(args.timeout_ms)))
         if (exec.signal?.aborted) return JSON.stringify({ status: {}, timed_out: true })
@@ -3304,7 +3424,6 @@ export function registerTools(ctx, config = {}) {
         name: 'followup_task',
         description: followupSpec?.description ?? 'Send a follow-up task to an existing non-root target agent.',
         parameters: followupSpec?.parameters ?? objectSchema({ target: stringDescription('Target agent id or task name.'), message: stringDescription('Message text.') }, ['target', 'message']),
-        isConcurrencySafe: () => true,
         output: textOutput(),
         async execute(args, exec) {
           return collabSend(args, exec, 'followup')
@@ -3315,7 +3434,6 @@ export function registerTools(ctx, config = {}) {
         name: 'send_message',
         description: sendMessageSpec?.description ?? 'Send a message to an existing agent.',
         parameters: sendMessageSpec?.parameters ?? objectSchema({ target: stringDescription('Target agent id or task name.'), message: stringDescription('Message text.') }, ['target', 'message']),
-        isConcurrencySafe: () => true,
         output: textOutput(),
         async execute(args, exec) {
           return collabSend(args, exec, 'queue')
@@ -3524,22 +3642,23 @@ export function registerTools(ctx, config = {}) {
     }, ['questions']),
     output: textOutput(),
     async execute(args, exec) {
-      // Codex's review sub-agent runs outside the root thread and rejects
-      // request_user_input with the root-thread error before considering the
-      // Default/Plan mode gate.
-      if (isReviewTurn(exec?.agent)) {
+      // Codex checks root_capabilities_restricted before the mode gate: review
+      // sub-agents, delegated sub-agents, and other restricted threads get the
+      // root-thread error even when they are in Default mode.
+      const agent = exec?.agent
+      const header = agent?.session?.header
+      const restricted = isReviewTurn(agent)
+        || header?.origin === 'subagent'
+        || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+        || (typeof header?.parentSession === 'string' && header.parentSession.length > 0)
+      if (restricted) {
         throw new Error('request_user_input can only be used by the root thread')
       }
       // Codex's `request_user_input_available_modes` is [Plan] by default
       // (`default_mode_request_user_input` is off), and the handler rejects
       // calls outside the available modes with this message.
-      if (modeOf(exec?.agent) !== 'plan') {
+      if (modeOf(agent) !== 'plan') {
         throw new Error('request_user_input is unavailable in Default mode')
-      }
-      const header = exec?.agent?.session?.header
-      if (header?.origin === 'subagent'
-        || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)) {
-        throw new Error('request_user_input can only be used by the root thread')
       }
       const userQuestions = ctx.get('userQuestions')
       if (userQuestions === undefined) {
@@ -3597,9 +3716,10 @@ export function registerTools(ctx, config = {}) {
       const tokenBudget = getGoalTokenBudget(agent, view.id)
       const createdAt = Math.floor((view.createdAt ?? Date.now()) / 1000)
       const updatedAt = Math.floor((view.updatedAt ?? Date.now()) / 1000)
-      const status = isGoalBudgetLimited(agent, view.id) && view.phase !== 'complete'
-        ? 'budgetLimited'
-        : toCodexStatus(view.phase)
+      const budgetLimited = view.phase !== 'complete'
+        && (isGoalBudgetLimited(agent, view.id)
+          || (tokenBudget !== undefined && tokensUsed >= tokenBudget))
+      const status = budgetLimited ? 'budgetLimited' : toCodexStatus(view.phase)
       const goal = {
         threadId,
         objective: view.objective,
@@ -3650,7 +3770,6 @@ export function registerTools(ctx, config = {}) {
       name: 'create_goal',
       description: goalsAssets.create_goal.description,
       parameters: goalsAssets.create_goal.parameters,
-      isConcurrencySafe: () => true,
       output: textOutput(),
       async execute(args, exec) {
         const { goals, agent } = requireGoalAgent(exec)
@@ -3659,6 +3778,17 @@ export function registerTools(ctx, config = {}) {
         if ([...objective].length > 4000) throw new Error('goal objective must be at most 4000 characters')
         if (args.token_budget !== undefined && (!Number.isInteger(args.token_budget) || args.token_budget <= 0)) {
           throw new Error('goal budgets must be positive when provided')
+        }
+        const multiAgentConfig = loadRuntimeMultiAgentConfig(config)
+        const maxGoalTokenBudget = multiAgentConfig?.maxGoalTokenBudget
+          ?? multiAgentConfig?.goals?.maxGoalTokenBudget
+        let effectiveTokenBudget = args.token_budget
+        if (effectiveTokenBudget === undefined && maxGoalTokenBudget !== undefined) {
+          effectiveTokenBudget = maxGoalTokenBudget
+        }
+        if (effectiveTokenBudget !== undefined && maxGoalTokenBudget !== undefined
+          && effectiveTokenBudget > maxGoalTokenBudget) {
+          throw new Error(`goal token budget ${effectiveTokenBudget} exceeds the maximum allowed goal token budget of ${maxGoalTokenBudget}`)
         }
         let view
         try {
@@ -3669,7 +3799,7 @@ export function registerTools(ctx, config = {}) {
           }
           throw error
         }
-        if (args.token_budget !== undefined) setGoalTokenBudget(agent, view.id, args.token_budget)
+        if (effectiveTokenBudget !== undefined) setGoalTokenBudget(agent, view.id, effectiveTokenBudget)
         try {
           const callId = String(exec?.callId ?? '')
           if (callId.includes(':exec:')) {
@@ -3687,7 +3817,6 @@ export function registerTools(ctx, config = {}) {
       name: 'update_goal',
       description: goalsAssets.update_goal.description,
       parameters: goalsAssets.update_goal.parameters,
-      isConcurrencySafe: () => false,
       output: textOutput(),
       async execute(args, exec) {
         const { goals, agent } = requireGoalAgent(exec)

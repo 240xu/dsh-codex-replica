@@ -4241,3 +4241,670 @@ test('Round 9 compaction sidecar cold-resumes/recovers and token-budget initial 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('shadow AGENTS.md matches context global precedence and project-doc separators', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-shadow-agents-'))
+  const codexHome = await mkdtemp(join(tmpdir(), 'codex-hooks-shadow-agents-home-'))
+  const emptyDir = await mkdtemp(join(tmpdir(), 'codex-hooks-shadow-agents-empty-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    await mkdir(join(dir, 'sub'), { recursive: true })
+    await writeFile(join(dir, 'AGENTS.md'), 'project root', 'utf8')
+    await writeFile(join(dir, 'sub', 'AGENTS.md'), 'project sub', 'utf8')
+    await writeFile(join(codexHome, 'AGENTS.md'), 'global default', 'utf8')
+    await writeFile(join(codexHome, 'AGENTS.override.md'), 'global override', 'utf8')
+    const sub = join(dir, 'sub')
+    const agents = shadowAgentsMd(sub, { codexHome })
+    assert.equal(agents.snapshot.directory, sub)
+    assert.equal(agents.snapshot.text, 'global override\n\n--- project-doc ---\n\nproject root\n\nproject sub')
+    assert.equal(
+      agents.userMessageText,
+      `# AGENTS.md instructions for ${sub}\n\n<INSTRUCTIONS>\nglobal override\n\n--- project-doc ---\n\nproject root\n\nproject sub\n</INSTRUCTIONS>`,
+    )
+    const globalOnly = shadowAgentsMd(emptyDir, { codexHome })
+    assert.equal(globalOnly.snapshot.directory, undefined)
+    assert.equal(globalOnly.snapshot.text, 'global override')
+    assert.equal(
+      globalOnly.userMessageText,
+      '# AGENTS.md instructions\n\n<INSTRUCTIONS>\nglobal override\n</INSTRUCTIONS>',
+    )
+    const seeded = buildInitialShadowContext({
+      sessionId: 'round-shadow-global',
+      cwd: sub,
+      model: 'gpt-5.5',
+      policy: { mode: 'read-only', workspaceRoot: sub, approval: 'ask' },
+      codexHome,
+    })
+    assert.equal(
+      seeded.agentsWorldStatePatch.state.agents_md.text,
+      'global override\n\n--- project-doc ---\n\nproject root\n\nproject sub',
+    )
+    assert.equal(
+      seeded.agentsUserMessage.content[0].text,
+      `# AGENTS.md instructions for ${sub}\n\n<INSTRUCTIONS>\nglobal override\n\n--- project-doc ---\n\nproject root\n\nproject sub\n</INSTRUCTIONS>`,
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+    await rm(codexHome, { recursive: true, force: true })
+    await rm(emptyDir, { recursive: true, force: true })
+  }
+})
+
+test('shadow environment context and world state include subagents and handle no-env sessions', async () => {
+  const { rememberSubagentPath, resetSubagentPaths } = await import('../src/subagent-paths.js')
+  resetSubagentPaths()
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-shadow-subagents-'))
+  try {
+    await writeFile(join(dir, 'AGENTS.md'), 'shadow project', 'utf8')
+    rememberSubagentPath('shadow-root', { taskPath: '/root', rootId: 'shadow-root', name: 'root' })
+    rememberSubagentPath('shadow-child', {
+      taskPath: '/root/worker',
+      parentPath: '/root',
+      rootId: 'shadow-root',
+      name: 'worker',
+      nickname: 'Atlas',
+      reference: 'child-1',
+    })
+    const rootCtx = buildInitialShadowContext({
+      sessionId: 'shadow-root',
+      cwd: dir,
+      model: 'gpt-6.3-astra',
+      policy: { mode: 'read-only', workspaceRoot: dir, approval: 'ask' },
+    })
+    assert.match(
+      rootCtx.envContextText,
+      /  <subagents>\n    <agent name="\/root\/worker" \/>\n  <\/subagents>\n<\/environment_context>$/,
+    )
+    assert.equal(rootCtx.worldState.state.environments.subagents, '<agent name="/root/worker" />')
+    assert.equal(rootCtx.worldState.state.environments.environments.local.cwd, dir)
+
+    rememberSubagentPath('shadow-noenv', {
+      taskPath: '/root',
+      rootId: 'shadow-noenv',
+      name: 'root',
+      environmentIds: [],
+    })
+    rememberSubagentPath('shadow-noenv-child', {
+      taskPath: '/root/helper',
+      parentPath: '/root',
+      rootId: 'shadow-noenv',
+      name: 'helper',
+      reference: 'child-2',
+    })
+    const noEnv = buildInitialShadowContext({
+      sessionId: 'shadow-noenv',
+      cwd: dir,
+      model: 'gpt-6.3-astra',
+      policy: { mode: 'workspace-write', workspaceRoot: dir, approval: 'ask' },
+    })
+    assert.match(
+      noEnv.envContextText,
+      /^<environment_context>\n  <current_date>\d{4}-\d{2}-\d{2}<\/current_date>\n  <timezone>[^<]+<\/timezone>\n  <subagents>\n    <agent name="\/root\/helper" \/>\n  <\/subagents>\n<\/environment_context>$/,
+    )
+    assert.doesNotMatch(noEnv.envContextText, /<cwd>|<shell>|<filesystem>/)
+    assert.deepEqual(noEnv.worldState.state.environments.environments, {})
+    assert.equal(noEnv.worldState.state.environments.filesystem, undefined)
+    assert.equal(noEnv.worldState.state.environments.subagents, '<agent name="/root/helper" />')
+    assert.deepEqual(noEnv.agentsWorldStatePatch.state.environments, noEnv.worldState.state.environments)
+
+    const childNoEnv = buildInitialShadowContext({
+      sessionId: 'shadow-child-noenv-session',
+      agentId: 'shadow-child',
+      cwd: dir,
+      model: 'gpt-6.2-sol',
+      policy: { mode: 'read-only', workspaceRoot: dir, approval: 'ask' },
+      environmentIds: [],
+    })
+    assert.match(childNoEnv.envContextText, /<current_date>/)
+    assert.doesNotMatch(childNoEnv.envContextText, /<cwd>|<filesystem>|<subagents>/)
+    assert.deepEqual(childNoEnv.worldState.state.environments.environments, {})
+  } finally {
+    resetSubagentPaths()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('shadow environment timezone honors session cache and configured static zones instead of host time', async () => {
+  const previousTz = process.env.TZ
+  process.env.TZ = 'Asia/Shanghai'
+  const {
+    resetPresetTransportConfig,
+    registerBridgeEnvironmentTimezone,
+  } = await import('../src/preset-config.js')
+  const { rememberSessionEnvironmentTimezone } = await import('../src/proxy-timezone.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-shadow-tz-'))
+  try {
+    resetPresetTransportConfig()
+    rememberSessionEnvironmentTimezone('shadow-tz-session', 'America/New_York')
+    const policy = { mode: 'read-only', workspaceRoot: dir, approval: 'ask' }
+    const cached = buildInitialShadowContext({
+      sessionId: 'shadow-tz-session',
+      cwd: dir,
+      model: 'gpt-5.5',
+      policy,
+    })
+    assert.match(cached.envContextText, /<timezone>America\/New_York<\/timezone>/)
+    const dispose = registerBridgeEnvironmentTimezone('codex-replica', 'Europe/Berlin')
+    try {
+      const staticZone = buildInitialShadowContext({
+        sessionId: 'shadow-tz-static',
+        cwd: dir,
+        model: 'gpt-5.5',
+        policy,
+      })
+      assert.match(staticZone.envContextText, /<timezone>Europe\/Berlin<\/timezone>/)
+      assert.doesNotMatch(staticZone.envContextText, /<timezone>Asia\/Shanghai<\/timezone>/)
+    } finally {
+      dispose()
+    }
+    const explicit = buildInitialShadowContext({
+      sessionId: 'shadow-tz-explicit',
+      cwd: dir,
+      model: 'gpt-5.5',
+      policy,
+      environmentTimezone: 'America/Chicago',
+    })
+    assert.match(explicit.envContextText, /<timezone>America\/Chicago<\/timezone>/)
+  } finally {
+    resetPresetTransportConfig()
+    if (previousTz === undefined) delete process.env.TZ
+    else process.env.TZ = previousTz
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('SessionStart sources map startup/resume/clear/fork and pending compact runs at the next turn', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-session-start-sources-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home, { recursive: true })
+    const logs = {
+      startup: join(dir, 'startup.jsonl'),
+      resume: join(dir, 'resume.jsonl'),
+      clear: join(dir, 'clear.jsonl'),
+      fork: join(dir, 'fork.jsonl'),
+      compact: join(dir, 'compact.jsonl'),
+    }
+    const logCommand = (log, output = '{}') =>
+      `cat >> ${JSON.stringify(log)}; printf '\\n' >> ${JSON.stringify(log)}; printf ${JSON.stringify(output)}`
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        SessionStart: [
+          { matcher: 'startup', hooks: [{ type: 'command', command: logCommand(logs.startup) }] },
+          { matcher: 'resume', hooks: [{ type: 'command', command: logCommand(logs.resume) }] },
+          { matcher: 'clear', hooks: [{ type: 'command', command: logCommand(logs.clear) }] },
+          { matcher: 'fork', hooks: [{ type: 'command', command: logCommand(logs.fork, JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'fork-context' } })) }] },
+          { matcher: 'compact', hooks: [{ type: 'command', command: logCommand(logs.compact, JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: 'compact-context' } })) }] },
+        ],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+      get() { return undefined },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    const lineCount = async (path) => {
+      try {
+        return (await readFile(path, 'utf8')).split('\n').filter(Boolean).length
+      } catch {
+        return 0
+      }
+    }
+    const readLast = async (path) => {
+      const lines = (await readFile(path, 'utf8')).trim().split('\n')
+      return JSON.parse(lines.at(-1))
+    }
+    const injected = []
+    const makeAgent = (id, header = {}) => ({
+      id,
+      session: {
+        id,
+        header: { id, ...header },
+        snapshotEvents: () => [],
+        requestHeader: () => ({ config: { provider: 'codex-replica', model: 'gpt-5.5' } }),
+        append() {},
+      },
+      model: { current: () => ({ provider: 'codex-replica', model: 'gpt-5.5' }) },
+      inject(message) { injected.push({ id, message }) },
+      steer() {},
+    })
+    await listeners.get('agent/created')({ agent: makeAgent('sess-startup'), source: 'startup', signal: undefined })
+    assert.equal((await readLast(logs.startup)).source, 'startup')
+    await listeners.get('agent/created')({ agent: makeAgent('sess-resume'), source: 'resume', signal: undefined })
+    assert.equal((await readLast(logs.resume)).source, 'resume')
+    await listeners.get('agent/created')({ agent: makeAgent('sess-clear'), source: 'clear', signal: undefined })
+    assert.equal((await readLast(logs.clear)).source, 'clear')
+    await listeners.get('agent/created')({ agent: makeAgent('sess-fork', { isSeeded: true }), source: 'startup', signal: undefined })
+    assert.equal((await readLast(logs.fork)).source, 'fork')
+    assert.equal((await lineCount(logs.startup)), 1)
+    assert.equal(injected.some((entry) => entry.id === 'sess-fork' && entry.message.content[0].text === 'fork-context'), true)
+    await listeners.get('agent/created')({ agent: makeAgent('sess-fork-parent', { parentSession: 'parent-sess' }), source: 'startup', signal: undefined })
+    assert.equal((await lineCount(logs.fork)), 2)
+    assert.equal((await readLast(logs.fork)).source, 'fork')
+
+    const compactSession = { id: 'sess-compact-after', header: { id: 'sess-compact-after' } }
+    await listeners.get('session/event')(compactSession, { type: 'compaction/start', data: {} })
+    await listeners.get('session/event')(compactSession, { type: 'compaction/end', data: {} })
+    assert.equal(await lineCount(logs.compact), 0)
+    const compactAgent = makeAgent('sess-compact-after')
+    const message = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'continue' }] }
+    const result = await listeners.get('agent/pre-step')(
+      { agent: compactAgent, messages: [message], signal: undefined },
+      async () => ({ kind: 'enter', messages: [message] }),
+    )
+    assert.equal(result.kind, 'enter')
+    const context = result.messages.find((item) => item.source?.kind === 'codex-hook')
+    assert.ok(context)
+    assert.match(context.content[0].text, /compact-context/)
+    const compactPayload = await readLast(logs.compact)
+    assert.equal(compactPayload.hook_event_name, 'SessionStart')
+    assert.equal(compactPayload.source, 'compact')
+    assert.equal(await lineCount(logs.compact), 1)
+    // A second step does not re-run the consumed source.
+    await listeners.get('agent/pre-step')(
+      { agent: compactAgent, messages: [message], signal: undefined },
+      async () => ({ kind: 'enter', messages: [message] }),
+    )
+    assert.equal(await lineCount(logs.compact), 1)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('token-budget reset completion queues SessionStart compact for the next pre-step', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-tb-compact-source-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home, { recursive: true })
+    const compactLog = join(dir, 'compact.jsonl')
+    const command = `cat >> ${JSON.stringify(compactLog)}; printf '\\n' >> ${JSON.stringify(compactLog)}; printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"tb-compact-context"}}'`
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        SessionStart: [{ matcher: 'compact', hooks: [{ type: 'command', command }] }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const { performTokenBudgetReset } = await import('../src/context.js')
+    const { normalizeTokenBudgetConfig } = await import('../src/token-budget.js')
+    const { resetTokenBudgetRuntime } = await import('../src/token-budget-runtime.js')
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+      get() { return undefined },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    resetTokenBudgetRuntime()
+    try {
+      const appended = []
+      const agent = {
+        id: 'sess-tb-compact-source',
+        model: { current: () => ({ provider: 'codex-replica', model: 'gpt-5.5' }) },
+        session: {
+          id: 'sess-tb-compact-source',
+          header: { id: 'sess-tb-compact-source', cwd: dir },
+          snapshotEvents: () => appended.slice(),
+          surface: { nodes: [] },
+          eventAt: () => undefined,
+          requestHeader: () => ({ config: { provider: 'codex-replica', model: 'gpt-5.5' } }),
+          append(type, data, options = {}) {
+            const event = { type, data, seq: appended.length, ...options }
+            appended.push(event)
+            return event
+          },
+        },
+        inject() {},
+        steer() {},
+      }
+      const reset = await performTokenBudgetReset(agent, ctx, {
+        trigger: 'manual',
+        sourceCommandId: 'cmd-tb',
+        tokenBudget: normalizeTokenBudgetConfig({ enabled: true }),
+        hookOptions: { enabled: false },
+        model: 'gpt-5.5',
+        rawConfig: { environmentTimezone: 'UTC', env: process.env },
+      })
+      assert.ok(reset)
+      assert.equal(existsSync(compactLog), false)
+      const message = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'after reset' }] }
+      const result = await listeners.get('agent/pre-step')(
+        { agent, messages: [message], signal: undefined },
+        async () => ({ kind: 'enter', messages: [message] }),
+      )
+      assert.equal(result.kind, 'enter')
+      const context = result.messages.find((item) => item.source?.kind === 'codex-hook')
+      assert.ok(context)
+      assert.match(context.content[0].text, /tb-compact-context/)
+      const payloads = (await readFile(compactLog, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+      assert.equal(payloads.length, 1)
+      assert.equal(payloads[0].hook_event_name, 'SessionStart')
+      assert.equal(payloads[0].source, 'compact')
+    } finally {
+      resetTokenBudgetRuntime()
+    }
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('subagent role propagates to SubagentStart/Stop matchers, payloads, tool hooks, and ModelRequest hooks', async () => {
+  const { registerTools } = await import('../src/tools.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-subagent-role-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home, { recursive: true })
+    const logs = {
+      startExplorer: join(dir, 'start-explorer.jsonl'),
+      startDefault: join(dir, 'start-default.jsonl'),
+      stopExplorer: join(dir, 'stop-explorer.jsonl'),
+      stopDefault: join(dir, 'stop-default.jsonl'),
+      preTool: join(dir, 'pre-tool.jsonl'),
+      modelRequest: join(dir, 'model-request.jsonl'),
+    }
+    const logCommand = (log, output = '{}') =>
+      `cat >> ${JSON.stringify(log)}; printf '\\n' >> ${JSON.stringify(log)}; printf ${JSON.stringify(output)}`
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        SubagentStart: [
+          { matcher: 'explorer', hooks: [{ type: 'command', command: logCommand(logs.startExplorer, JSON.stringify({ hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: 'explorer-start' } })) }] },
+          { matcher: 'default', hooks: [{ type: 'command', command: logCommand(logs.startDefault) }] },
+        ],
+        SubagentStop: [
+          { matcher: 'explorer', hooks: [{ type: 'command', command: logCommand(logs.stopExplorer) }] },
+          { matcher: 'default', hooks: [{ type: 'command', command: logCommand(logs.stopDefault) }] },
+        ],
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: logCommand(logs.preTool) }] },
+        ],
+        PreModelRequest: [
+          { hooks: [{ type: 'command', command: logCommand(logs.modelRequest) }] },
+        ],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const listeners = new Map()
+    const tools = new Map()
+    const childSessions = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      workingDirectory: { async ensure() { return dir } },
+      tools: {
+        register(def) { tools.set(def.name, def); return () => {} },
+        getAll() { return [...tools.values()] },
+      },
+      get(name) {
+        if (name === 'subagents') {
+          return {
+            async startActivation(spec) {
+              return { childId: spec.childId, name: 'agent-1', result: new Promise(() => {}), async dispose() {} }
+            },
+          }
+        }
+        if (name === 'agents') return { get(id) { return childSessions.get(String(id)) } }
+        if (name === 'sessions') return { get(id) { return childSessions.get(String(id))?.session } }
+        return undefined
+      },
+      effect() {},
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerTools(ctx, {})
+    const parent = {
+      id: 'parent-role',
+      model: { current: () => ({ provider: 'codex-replica', model: 'gpt-5.5' }) },
+      session: {
+        id: 'parent-role',
+        header: { id: 'parent-role', cwd: dir, origin: 'user' },
+        snapshotEvents: () => [{ type: 'turn/start', data: { turn: 1 } }],
+        requestHeader: () => ({ config: { provider: 'codex-replica', model: 'gpt-5.5' } }),
+      },
+      inject() {},
+      steer() {},
+    }
+    const spawned = JSON.parse(await tools.get('spawn_agent').execute(
+      { message: 'work', agent_type: 'explorer' },
+      { agent: parent, signal: undefined },
+    ))
+    const childId = spawned.agent_id
+    const startPayload = JSON.parse((await readFile(logs.startExplorer, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(startPayload.hook_event_name, 'SubagentStart')
+    assert.equal(startPayload.agent_type, 'explorer')
+    assert.equal(startPayload.agent_id, childId)
+    assert.equal(existsSync(logs.startDefault), false)
+    const childHeader = { id: childId, origin: 'subagent', parentSession: 'parent-role', delegatingDepth: undefined, cwd: dir }
+    const child = {
+      id: childId,
+      model: { current: () => ({ provider: 'codex-replica', model: 'gpt-6.3-astra' }) },
+      session: {
+        id: childId,
+        header: childHeader,
+        snapshotEvents: () => [{ type: 'turn/start', data: { turn: 1 } }],
+        requestHeader: () => ({ config: { provider: 'codex-replica', model: 'gpt-6.3-astra' } }),
+      },
+      inject() {},
+      steer() {},
+    }
+    childSessions.set(childId, child)
+    childSessions.set('parent-role', parent)
+    await listeners.get('tools/pre-execute')(
+      { name: 'exec_command', arguments: { cmd: 'pwd' }, callId: 'call-role', agent: child, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    const preToolPayload = JSON.parse((await readFile(logs.preTool, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(preToolPayload.agent_type, 'explorer')
+    assert.equal(preToolPayload.agent_id, childId)
+    await runModelRequestHook(ctx, {
+      kind: 'sampling',
+      requestId: 'req-role',
+      attemptNumber: 1,
+      sessionId: 'parent-role',
+      threadId: childId,
+      turnId: 'turn-role',
+      cwd: dir,
+      transcriptPath: null,
+      model: 'gpt-6.3-astra',
+      event: 'PreModelRequest',
+      agentId: childId,
+      agentType: 'default',
+    }, { enabled: true, cwd: dir, hookOutputDir: join(dir, 'outputs'), agent: child, session: child.session })
+    const modelPayload = JSON.parse((await readFile(logs.modelRequest, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(modelPayload.agent_id, childId)
+    assert.equal(modelPayload.agent_type, 'explorer')
+    await listeners.get('agent/turn-stopping')({ agent: child, turn: 1, signal: undefined })
+    const stopPayload = JSON.parse((await readFile(logs.stopExplorer, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(stopPayload.hook_event_name, 'SubagentStop')
+    assert.equal(stopPayload.agent_type, 'explorer')
+    assert.equal(stopPayload.agent_id, childId)
+    assert.equal(stopPayload.session_id, 'parent-role')
+    assert.equal(existsSync(logs.stopDefault), false)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('shadow base instructions use the synthetic prompt for unmatched models and keep classic/RLite assets', async () => {
+  const {
+    classicInstructionsText,
+    loadGpt6Assets,
+    syntheticInstructionsText,
+  } = await import('../src/model-profiles.js')
+  assert.equal(shadowBaseInstructions('gpt-5.5').length, 21459)
+  assert.equal(shadowBaseInstructions('gpt-5.5'), classicInstructionsText(true))
+  assert.equal(shadowBaseInstructions('unknown-model'), syntheticInstructionsText(false))
+  assert.notEqual(shadowBaseInstructions('unknown-model'), classicInstructionsText(true))
+  assert.equal(
+    shadowBaseInstructions('unknown-model', { updatePlanEnabled: true }),
+    syntheticInstructionsText(true),
+  )
+  assert.equal(shadowBaseInstructions('deepseek-v4.1-flash'), syntheticInstructionsText(false))
+  assert.equal(
+    shadowBaseInstructions('openai-codex/gpt-6-luna'),
+    loadGpt6Assets('gpt-6-luna').instructions,
+  )
+  assert.equal(
+    shadowBaseInstructions('custom/gpt-6.2-sol'),
+    loadGpt6Assets('gpt-6.2-sol').instructions,
+  )
+})
+
+test('shadow persistent effort injects persistent_mode and deadline budget with world_state hashes', async () => {
+  const { createHash } = await import('node:crypto')
+  const {
+    persistentTurnBudgetForModel,
+    renderPersistentModeInstructions,
+  } = await import('../src/model-profiles.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-shadow-persistent-'))
+  try {
+    const turnId = '11111111-1111-4111-8111-111111111111'
+    const turnTimeSeconds = Date.UTC(2026, 5, 17, 17, 34, 15) / 1000
+    const policy = { mode: 'read-only', workspaceRoot: dir, approval: 'ask' }
+    const context = buildInitialShadowContext({
+      sessionId: 'shadow-persistent',
+      cwd: dir,
+      model: 'gpt-6.3-astra',
+      effort: 'persistent',
+      turnId,
+      time: turnTimeSeconds,
+      policy,
+    })
+    const instructions = renderPersistentModeInstructions('gpt-6.3-astra')
+    const persistentModeText = `<persistent_mode>\n${instructions}\n</persistent_mode>`
+    const contentTexts = context.developerMessage.content.map((part) => part.text)
+    const permissionsIndex = contentTexts.findIndex((text) => text.startsWith('<permissions instructions>'))
+    const persistentIndex = contentTexts.indexOf(persistentModeText)
+    const toolsIndex = contentTexts.findIndex((text) => text.startsWith('<tools>'))
+    assert.ok(permissionsIndex >= 0)
+    assert.ok(toolsIndex > permissionsIndex)
+    assert.ok(persistentIndex > permissionsIndex && persistentIndex < toolsIndex)
+    const kinds = context.developerMessage.internal_chat_message_metadata_passthrough.content_item_kinds
+    assert.equal(kinds[persistentIndex], 'persistent_mode.instructions')
+
+    const budget = persistentTurnBudgetForModel('gpt-6.3-astra')
+    assert.ok(budget)
+    const deadlineMessage = budget.deadlineTemplate.replace('{{ deadline }}', '2026-06-18 17:34:15 UTC')
+    const budgetText = `<developer_instructions>${budget.instructions}</developer_instructions>\n\n${deadlineMessage}`
+    const budgetItem = context.initialResponseItems.find((item) =>
+      item.role === 'developer'
+      && item.content?.length === 1
+      && item.content[0].text === budgetText)
+    assert.ok(budgetItem)
+    assert.deepEqual(
+      budgetItem.internal_chat_message_metadata_passthrough.content_item_kinds,
+      ['persistent_mode.turn_budget'],
+    )
+    assert.deepEqual(context.worldState.state.persistent_mode, {
+      instructions: shadowFragmentHash('developer', persistentModeText),
+    })
+    const expectedInstructionsHash = createHash('sha1')
+      .update(JSON.stringify([turnId, budget.instructions]), 'utf8')
+      .digest('hex')
+    const expectedDeadlineHash = createHash('sha1')
+      .update(deadlineMessage, 'utf8')
+      .digest('hex')
+    assert.deepEqual(context.worldState.state.persistent_turn_budget, {
+      instructions: expectedInstructionsHash,
+      deadline: expectedDeadlineHash,
+    })
+
+    // Non-persistent effort keeps the long-lived world_state section inactive
+    // and omits the turn budget section entirely.
+    const plain = buildInitialShadowContext({
+      sessionId: 'shadow-nonpersistent',
+      cwd: dir,
+      model: 'gpt-6.3-astra',
+      effort: 'medium',
+      turnId,
+      time: turnTimeSeconds,
+      policy,
+    })
+    assert.deepEqual(plain.worldState.state.persistent_mode, {})
+    assert.equal(plain.worldState.state.persistent_turn_budget, undefined)
+    assert.equal(plain.developerMessage.content.some((part) => part.text?.startsWith('<persistent_mode>')), false)
+    assert.equal(plain.initialResponseItems.some((item) =>
+      item.content?.some?.((part) => part.text?.startsWith('<developer_instructions>'))), false)
+
+    // A persistent model without a turn budget emits only persistent_mode.
+    const sol = buildInitialShadowContext({
+      sessionId: 'shadow-persistent-sol',
+      cwd: dir,
+      model: 'gpt-5.6-sol',
+      effort: 'persistent',
+      turnId,
+      time: turnTimeSeconds,
+      policy,
+    })
+    assert.ok(sol.developerMessage.content.some((part) => part.text?.startsWith('<persistent_mode>')))
+    assert.equal(sol.worldState.state.persistent_turn_budget, undefined)
+    assert.equal(sol.initialResponseItems.some((item) =>
+      item.content?.some?.((part) => part.text?.startsWith('<developer_instructions>'))), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('shadow and context profile helpers receive codexHome/modelCatalogJson/codexProfile options', async () => {
+  const { resetCustomModelCatalogCache } = await import('../src/model-catalog.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-shadow-catalog-options-'))
+  try {
+    const catalog = {
+      models: [{
+        slug: 'custom-persistent',
+        use_responses_lite: false,
+        multi_agent_version: 'v1',
+        supported_reasoning_levels: [
+          { effort: 'low', description: 'Low' },
+          { effort: 'persistent', description: 'Persistent' },
+        ],
+        default_reasoning_level: 'low',
+        model_messages: {
+          instructions_template: 'CUSTOM CATALOG BASE INSTRUCTIONS',
+          persistent_instructions: 'CUSTOM PERSISTENT {{ async_message_tool }}',
+          persistent_turn_budget: {
+            instructions: 'CUSTOM BUDGET INSTRUCTIONS',
+            deadline_template: 'Finish custom by {{ deadline }}.',
+            budget_seconds: 3600,
+          },
+        },
+      }],
+    }
+    resetCustomModelCatalogCache()
+    assert.equal(
+      shadowBaseInstructions('custom-persistent', { modelCatalogJson: catalog }),
+      'CUSTOM CATALOG BASE INSTRUCTIONS',
+    )
+    const context = buildInitialShadowContext({
+      sessionId: 'shadow-custom-options',
+      cwd: dir,
+      model: 'custom-persistent',
+      effort: 'persistent',
+      turnId: '22222222-2222-4222-8222-222222222222',
+      time: Date.UTC(2026, 5, 17, 17, 34, 15) / 1000,
+      modelCatalogJson: catalog,
+      policy: { mode: 'read-only', workspaceRoot: dir, approval: 'ask' },
+    })
+    const texts = context.developerMessage.content.map((part) => part.text)
+    const { renderPersistentModeInstructions } = await import('../src/model-profiles.js')
+    const customInstructions = renderPersistentModeInstructions('custom-persistent', { modelCatalogJson: catalog })
+    const customModeText = `<persistent_mode>\n${customInstructions}\n</persistent_mode>`
+    assert.ok(texts.includes(customModeText))
+    assert.ok(context.initialResponseItems.some((item) => item.content?.length === 1
+      && item.content[0].text === '<developer_instructions>CUSTOM BUDGET INSTRUCTIONS</developer_instructions>\n\nFinish custom by 2026-06-17 18:34:15 UTC.'))
+    assert.deepEqual(context.worldState.state.persistent_mode, {
+      instructions: shadowFragmentHash('developer', customModeText),
+    })
+  } finally {
+    resetCustomModelCatalogCache()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

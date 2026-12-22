@@ -19,9 +19,101 @@ test('AGENTS.md is collected from project root to cwd with override precedence',
     assert.match(text, /root instructions/)
     assert.match(text, /override instructions/)
     assert.doesNotMatch(text, /sub instructions/)
-    assert.match(text, /--- project-doc ---/)
+    // Multiple project docs are separated with a blank line; the project-doc
+    // marker only marks the transition from global/user instructions.
+    assert.doesNotMatch(text, /--- project-doc ---/)
+    assert.match(text, /root instructions\n\n\noverride instructions/)
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('project AGENTS.md files join with blank lines and only global instructions use project-doc marker', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-agents-global-'))
+  const codexHome = await mkdtemp(join(tmpdir(), 'codex-home-agents-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    await mkdir(join(dir, 'sub'), { recursive: true })
+    await writeFile(join(dir, 'AGENTS.md'), 'project root', 'utf8')
+    await writeFile(join(dir, 'sub', 'AGENTS.md'), 'project sub', 'utf8')
+    // No global instructions yet: project -> project separator stays plain.
+    const projectOnly = buildAgentsInstructions(join(dir, 'sub'), { codexHome })
+    assert.equal(
+      projectOnly,
+      `# AGENTS.md instructions for ${join(dir, 'sub')}\n\n<INSTRUCTIONS>\nproject root\n\nproject sub\n</INSTRUCTIONS>`,
+    )
+    await writeFile(join(codexHome, 'AGENTS.md'), '\n  global default  \n', 'utf8')
+    await writeFile(join(codexHome, 'AGENTS.override.md'), 'global override', 'utf8')
+    const withGlobal = buildAgentsInstructions(join(dir, 'sub'), { codexHome })
+    assert.equal(
+      withGlobal,
+      `# AGENTS.md instructions for ${join(dir, 'sub')}\n\n<INSTRUCTIONS>\nglobal override\n\n--- project-doc ---\n\nproject root\n\nproject sub\n</INSTRUCTIONS>`,
+    )
+    // Whitespace-only override falls back to the trimmed global AGENTS.md.
+    await writeFile(join(codexHome, 'AGENTS.override.md'), ' \n\t', 'utf8')
+    const fallback = buildAgentsInstructions(join(dir, 'sub'), { codexHome })
+    assert.match(fallback, /<INSTRUCTIONS>\nglobal default\n\n--- project-doc ---\n\nproject root\n\nproject sub\n<\/INSTRUCTIONS>/)
+    // A directory named AGENTS.override.md also falls back to AGENTS.md.
+    await rm(join(codexHome, 'AGENTS.override.md'), { force: true })
+    await mkdir(join(codexHome, 'AGENTS.override.md'))
+    const directoryFallback = buildAgentsInstructions(join(dir, 'sub'), { codexHome })
+    assert.match(directoryFallback, /<INSTRUCTIONS>\nglobal default\n\n--- project-doc ---/)
+    // Global-only instructions omit the cwd header suffix.
+    const emptyCwd = await mkdtemp(join(tmpdir(), 'codex-agents-empty-'))
+    try {
+      const globalOnly = buildAgentsInstructions(emptyCwd, { codexHome })
+      assert.equal(
+        globalOnly,
+        '# AGENTS.md instructions\n\n<INSTRUCTIONS>\nglobal default\n</INSTRUCTIONS>',
+      )
+    } finally {
+      await rm(emptyCwd, { recursive: true, force: true })
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+    await rm(codexHome, { recursive: true, force: true })
+  }
+})
+
+test('AGENTS.md global instructions load from CODEX_HOME by default and from context options', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-agents-env-'))
+  const defaultHome = await mkdtemp(join(tmpdir(), 'codex-home-default-'))
+  const optionHome = await mkdtemp(join(tmpdir(), 'codex-home-option-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    await mkdir(join(dir, '.git'))
+    await writeFile(join(dir, 'AGENTS.md'), 'local project', 'utf8')
+    await writeFile(join(defaultHome, 'AGENTS.md'), 'env global', 'utf8')
+    await writeFile(join(optionHome, 'AGENTS.md'), 'option global', 'utf8')
+    process.env.CODEX_HOME = defaultHome
+    assert.match(buildAgentsInstructions(dir), /env global\n\n--- project-doc ---\n\nlocal project/)
+    assert.match(buildAgentsInstructions(dir, { codexHome: optionHome }), /option global\n\n--- project-doc ---\n\nlocal project/)
+
+    const { registerContext } = await import('../src/context.js')
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    registerContext(ctx, state, { rawConfig: { codexHome: optionHome } })
+    const agent = { id: 'a-global', session: { snapshotEvents: () => [] } }
+    const result = await listeners[0](
+      { agent, messages: [], signal: undefined },
+      async () => ({
+        kind: 'enter',
+        messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    )
+    const context = result.messages.find((message) => message.source?.kind === 'codex-context')
+    assert.ok(context)
+    assert.match(context.content[0].text, /option global\n\n--- project-doc ---\n\nlocal project/)
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+    await rm(defaultHome, { recursive: true, force: true })
+    await rm(optionHome, { recursive: true, force: true })
   }
 })
 
@@ -80,16 +172,60 @@ test('environment context workspace_roots includes additional writable roots', a
     assert.ok(parts.filesystem.includes(
       `<workspace_roots><root>${physicalDir}</root><root>${physicalExtra}</root></workspace_roots>`,
     ))
-    const metadataOrder = [
-      `<entry access="read"><path>${physicalDir}/.git</path></entry>`,
-      `<entry access="read"><path>${physicalExtra}/.git</path></entry>`,
-      `<entry access="read"><path>${physicalDir}/.agents</path></entry>`,
-      `<entry access="read"><path>${physicalExtra}/.agents</path></entry>`,
+    // Official full format: the primary workspace root's metadata reads follow
+    // the temporary write grants, then each additional writable root is
+    // grouped as its write entry followed immediately by that root's reads.
+    const ordered = [
+      `<entry access="read"><special>:root</special></entry>`,
+      `<entry access="write"><path>${physicalDir}</path></entry>`,
+      `<entry access="write"><special>:slash_tmp</special></entry>`,
+      `<entry access="write"><special>:tmpdir</special></entry>`,
+      ...['.git', '.agents', '.codex', '.aws'].map((name) =>
+        `<entry access="read"><path>${physicalDir}/${name}</path></entry>`),
+      `<entry access="write"><path>${physicalExtra}</path></entry>`,
+      ...['.git', '.agents', '.codex', '.aws'].map((name) =>
+        `<entry access="read"><path>${physicalExtra}/${name}</path></entry>`),
     ].join('')
-    assert.ok(parts.filesystem.includes(metadataOrder))
+    assert.ok(parts.filesystem.includes(ordered))
   } finally {
     await rm(dir, { recursive: true, force: true })
     await rm(extra, { recursive: true, force: true })
+  }
+})
+
+test('multiple additional writable roots group each write with its metadata reads in order', async () => {
+  const { environmentContextParts } = await import('../src/context.js')
+  const { realpath } = await import('node:fs/promises')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-roots3-'))
+  const extra1 = await mkdtemp(join(tmpdir(), 'codex-ctx-extra1-'))
+  const extra2 = await mkdtemp(join(tmpdir(), 'codex-ctx-extra2-'))
+  try {
+    const physicalDir = await realpath(dir)
+    const physical1 = await realpath(extra1)
+    const physical2 = await realpath(extra2)
+    const parts = environmentContextParts(dir, {
+      mode: 'workspace-write',
+      workspaceRoot: dir,
+      additionalWritableRoots: [extra1, extra2],
+    })
+    const ordered = [
+      `<entry access="write"><path>${physicalDir}</path></entry>`,
+      `<entry access="write"><special>:slash_tmp</special></entry>`,
+      `<entry access="write"><special>:tmpdir</special></entry>`,
+      ...['.git', '.agents', '.codex', '.aws'].map((name) => `<entry access="read"><path>${physicalDir}/${name}</path></entry>`),
+      `<entry access="write"><path>${physical1}</path></entry>`,
+      ...['.git', '.agents', '.codex', '.aws'].map((name) => `<entry access="read"><path>${physical1}/${name}</path></entry>`),
+      `<entry access="write"><path>${physical2}</path></entry>`,
+      ...['.git', '.agents', '.codex', '.aws'].map((name) => `<entry access="read"><path>${physical2}/${name}</path></entry>`),
+    ].join('')
+    assert.ok(parts.filesystem.includes(ordered))
+    assert.ok(parts.filesystem.includes(
+      `<workspace_roots><root>${physicalDir}</root><root>${physical1}</root><root>${physical2}</root></workspace_roots>`,
+    ))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+    await rm(extra1, { recursive: true, force: true })
+    await rm(extra2, { recursive: true, force: true })
   }
 })
 
@@ -559,6 +695,435 @@ test('a resumed process reconstructs the world-state snapshot from durable conte
     assert.match(update.content[0].text, /replace all previously provided AGENTS\.md instructions/)
     assert.match(update.content[0].text, /NEW-AGENTS/)
     assert.equal(state.snapshots.get('a1').agents.includes('NEW-AGENTS'), true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('world-state updates emit on tool steps without a user message', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-tool-step-'))
+  const previousShell = process.env.SHELL
+  try {
+    await mkdir(join(dir, '.git'))
+    await writeFile(join(dir, 'AGENTS.md'), 'alpha\n', 'utf8')
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    registerContext(ctx, state)
+    const agent = { id: 'a-tool', session: { snapshotEvents: () => [] } }
+    const userMessage = (text) => ({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+    const run = async (messages) => listeners[0](
+      { agent, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages }),
+    )
+    const first = await run([userMessage('hi')])
+    assert.equal(first.messages[0].source.kind, 'codex-context')
+    // A tool step has no user message; an AGENTS.md edit must still emit a
+    // world-state replacement update on that step.
+    await writeFile(join(dir, 'AGENTS.md'), 'beta\n', 'utf8')
+    process.env.SHELL = '/bin/zsh'
+    const toolStep = await run([])
+    const update = toolStep.messages.find((message) => message.source?.kind === 'codex-context')
+    assert.ok(update)
+    assert.match(update.content[0].text, /replace all previously provided AGENTS\.md instructions/)
+    assert.match(update.content[0].text, /beta/)
+    assert.match(update.content[1].text, /^<environment_context>\n  <cwd>/)
+    assert.match(update.content[1].text, /<shell>zsh<\/shell>/)
+  } finally {
+    if (previousShell === undefined) delete process.env.SHELL
+    else process.env.SHELL = previousShell
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('model-switch updates emit on tool steps without a user message', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-tool-switch-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    registerContext(ctx, state)
+    const agent = {
+      id: 'a-switch-tool',
+      session: {
+        id: 'a-switch-tool',
+        header: { cwd: dir },
+        snapshotEvents: () => [],
+        requestHeader: () => ({ config: { provider: 'codex-replica', model: 'gpt-5.5', reasoningEffort: 'medium' } }),
+      },
+    }
+    const run = async (messages, selection) => listeners[0](
+      { agent, modelSelection: selection, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages }),
+    )
+    const first = await run(
+      [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      { provider: 'codex-replica', model: 'gpt-5.5', reasoningEffort: 'medium' },
+    )
+    assert.equal(first.messages[0].source.kind, 'codex-context')
+    const switched = await run([], { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'medium' })
+    const switchMessage = switched.messages.find((message) => message.source?.kind === 'codex-model-switch')
+    assert.ok(switchMessage)
+    assert.match(switchMessage.content[0].text, /^<model_instructions>/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('cold resume restores the durable baseline and immediately emits changed world-state diffs', async () => {
+  const { registerContext, buildAgentsInstructions, buildEnvironmentContext, environmentContextParts } = await import('../src/context.js')
+  const { resolvePolicy } = await import('../src/policy.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-resume-diff-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    await writeFile(join(dir, 'AGENTS.md'), 'OLD-COLD-AGENTS', 'utf8')
+    const policy = resolvePolicy({}, undefined, dir)
+    const initial = [
+      { type: 'text', text: buildAgentsInstructions(dir) },
+      { type: 'text', text: buildEnvironmentContext(dir, environmentContextParts(dir, policy)) },
+    ]
+    const events = [
+      { type: 'user/message', data: { source: { kind: 'codex-context' }, role: 'user', content: initial } },
+      { type: 'user/message', data: { source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'earlier' }] } },
+    ]
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    registerContext(ctx, state)
+    const agent = { id: 'a-cold', session: { id: 'a-cold', snapshotEvents: () => events } }
+    const userMessage = (text) => ({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+    // The instruction file changed while the process was suspended.
+    await writeFile(join(dir, 'AGENTS.md'), 'NEW-COLD-AGENTS', 'utf8')
+    const first = await listeners[0](
+      { agent, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [userMessage('resume turn')] }),
+    )
+    assert.equal(first.messages.length, 2)
+    assert.equal(first.messages[0].source.kind, 'codex-context')
+    assert.match(first.messages[0].content[0].text, /replace all previously provided AGENTS\.md instructions/)
+    assert.match(first.messages[0].content[0].text, /NEW-COLD-AGENTS/)
+    assert.doesNotMatch(first.messages[0].content[0].text, /OLD-COLD-AGENTS/)
+    assert.equal(first.messages[1].content[0].text, 'resume turn')
+    assert.equal(state.snapshots.get('a-cold').agents.includes('NEW-COLD-AGENTS'), true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('effort-only ultra transitions emit multi_agent_mode updates for RLite V2 models', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-ultra-only-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    registerContext(ctx, state)
+    let header = { config: { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'medium' } }
+    const agent = {
+      id: 'a-ultra-only',
+      model: { current: () => ({ provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: header.config.reasoningEffort }) },
+      session: {
+        id: 'a-ultra-only',
+        header: { cwd: dir, origin: 'user' },
+        snapshotEvents: () => [],
+        requestHeader: () => header,
+      },
+    }
+    const userMessage = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
+    const run = async (selection, messages = []) => listeners[0](
+      { agent, modelSelection: selection, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages }),
+    )
+    const first = await run({ provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'medium' }, [userMessage])
+    assert.equal(first.messages[0].source.kind, 'codex-context')
+    const entered = await run({ provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'ultra' })
+    const enterSwitch = entered.messages.find((message) => message.source?.kind === 'codex-model-switch')
+    assert.ok(enterSwitch)
+    assert.equal(enterSwitch.content.length, 1)
+    assert.match(enterSwitch.content[0].text, /^<multi_agent_mode>Proactive multi-agent delegation is active\./)
+    assert.doesNotMatch(enterSwitch.content[0].text, /<model_instructions>|<multi_agent_role>/)
+    header = { config: { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'ultra' } }
+    const exited = await run({ provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'medium' }, [userMessage])
+    const exitSwitch = exited.messages.find((message) => message.source?.kind === 'codex-model-switch')
+    assert.ok(exitSwitch)
+    assert.equal(exitSwitch.content.length, 1)
+    assert.match(exitSwitch.content[0].text, /^<multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies\./)
+
+    // Classic models have no multi_agent_mode world-state fragment.
+    const classicState = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    const classicListeners = []
+    const classicCtx = {
+      on(event, handler) { if (event === 'agent/pre-step') classicListeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerContext(classicCtx, classicState)
+    let classicHeader = { config: { provider: 'codex-replica', model: 'gpt-5.5', reasoningEffort: 'medium' } }
+    const classicAgent = {
+      id: 'a-ultra-classic',
+      session: {
+        id: 'a-ultra-classic',
+        header: { cwd: dir, origin: 'user' },
+        snapshotEvents: () => [],
+        requestHeader: () => classicHeader,
+      },
+    }
+    const runClassic = async (effort, messages) => classicListeners[0](
+      { agent: classicAgent, modelSelection: { provider: 'codex-replica', model: 'gpt-5.5', reasoningEffort: effort }, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages }),
+    )
+    await runClassic('medium', [userMessage])
+    const classicUltra = await runClassic('ultra', [userMessage])
+    assert.equal(classicUltra.messages.some((message) => message.source?.kind === 'codex-model-switch'), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('persistent effort injects persistent_mode and deadline budget fragments when active', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const {
+    persistentTurnBudgetForModel,
+    renderPersistentModeInstructions,
+  } = await import('../src/model-profiles.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-persistent-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    registerContext(ctx, state)
+    const turnStart = Date.UTC(2026, 5, 17, 17, 34, 15)
+    const agent = {
+      id: 'a-persistent',
+      model: { current: () => ({ provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'persistent' }) },
+      session: {
+        id: 'a-persistent',
+        header: { cwd: dir, origin: 'user' },
+        snapshotEvents: () => [{ type: 'turn/start', data: { turn: 1 }, time: turnStart }],
+        requestHeader: () => ({ config: { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'medium' } }),
+      },
+    }
+    const userMessage = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
+    const run = async (selection, turn = 1) => listeners[0](
+      { agent, turn, modelSelection: selection, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [userMessage] }),
+    )
+    const persistentSelection = { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'persistent' }
+    const first = await run(persistentSelection)
+    const instructions = renderPersistentModeInstructions('gpt-6.3-astra')
+    const modeText = `<persistent_mode>\n${instructions}\n</persistent_mode>`
+    const persistentMessage = first.messages.find((message) =>
+      message.source?.kind === 'codex-model-switch'
+      && message.content?.some((part) => part.text === modeText))
+    assert.ok(persistentMessage)
+    const budget = persistentTurnBudgetForModel('gpt-6.3-astra')
+    assert.ok(budget)
+    const budgetText = `<developer_instructions>${budget.instructions}</developer_instructions>\n\n${budget.deadlineTemplate.replace('{{ deadline }}', '2026-06-18 17:34:15 UTC')}`
+    assert.equal(persistentMessage.content.some((part) => part.text === budgetText), true)
+
+    // The same turn/instructions/deadline must not repeat on the next step.
+    const again = await run(persistentSelection)
+    assert.equal(again.messages.some((message) =>
+      message.source?.kind === 'codex-model-switch'
+      && message.content?.some((part) => part.text?.startsWith('<persistent_mode>'))), false)
+
+    // Leaving persistent mode retires both persistent fragments.
+    const exited = await run({ provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'medium' }, 2)
+    const exitMessage = exited.messages.find((message) =>
+      message.source?.kind === 'codex-model-switch'
+      && message.content?.some((part) => part.text?.startsWith('<persistent_mode>')))
+    assert.ok(exitMessage)
+    assert.equal(exitMessage.content.some((part) =>
+      part.text === '<persistent_mode>\nThe previously provided persistent-mode instructions no longer apply.\n</persistent_mode>'), true)
+    assert.equal(exitMessage.content.some((part) =>
+      part.text === 'The previous reasoning budget and deadline no longer apply.'), true)
+
+    // Non-persistent effort never emits persistent fragments.
+    const plainState = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    const plainListeners = []
+    const plainCtx = {
+      on(event, handler) { if (event === 'agent/pre-step') plainListeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    registerContext(plainCtx, plainState)
+    const plain = await plainListeners[0](
+      { agent, turn: 1, modelSelection: { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'medium' }, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [userMessage] }),
+    )
+    assert.equal(plain.messages.some((message) => message.content?.some((part) =>
+      part.text?.includes('<persistent_mode>') || part.text?.includes('<developer_instructions>'))), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('context model profile, persistent, and mode helpers receive model catalog options from config', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const { resetCustomModelCatalogCache } = await import('../src/model-catalog.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-catalog-options-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    const catalog = {
+      models: [{
+        slug: 'custom-context-persistent',
+        use_responses_lite: false,
+        multi_agent_version: 'v1',
+        supported_reasoning_levels: [
+          { effort: 'low', description: 'Low' },
+          { effort: 'persistent', description: 'Persistent' },
+        ],
+        default_reasoning_level: 'low',
+        model_messages: {
+          instructions_template: 'CONTEXT CATALOG BASE',
+          persistent_instructions: 'CONTEXT PERSISTENT {{ async_message_tool }}',
+          persistent_turn_budget: {
+            instructions: 'CONTEXT BUDGET',
+            deadline_template: 'Context due {{ deadline }}.',
+            budget_seconds: 7200,
+          },
+        },
+      }],
+    }
+    resetCustomModelCatalogCache()
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    registerContext(ctx, state, { rawConfig: { modelCatalogJson: catalog } })
+    const turnStart = Date.UTC(2026, 5, 17, 17, 34, 15)
+    const agent = {
+      id: 'a-context-catalog',
+      model: { current: () => ({ provider: 'codex-replica', model: 'custom-context-persistent', reasoningEffort: 'persistent' }) },
+      session: {
+        id: 'a-context-catalog',
+        header: { cwd: dir, origin: 'user' },
+        snapshotEvents: () => [{ type: 'turn/start', data: { turn: 1 }, time: turnStart }],
+        requestHeader: () => ({ config: { provider: 'codex-replica', model: 'custom-context-persistent', reasoningEffort: 'low' } }),
+      },
+    }
+    const result = await listeners[0](
+      {
+        agent,
+        turn: 1,
+        modelSelection: { provider: 'codex-replica', model: 'custom-context-persistent', reasoningEffort: 'persistent' },
+        messages: [],
+        signal: undefined,
+      },
+      async () => ({
+        kind: 'enter',
+        messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    )
+    const switchMessage = result.messages.find((message) => message.source?.kind === 'codex-model-switch')
+    assert.ok(switchMessage)
+    const texts = switchMessage.content.map((part) => part.text)
+    assert.ok(texts.includes('<persistent_mode>\nCONTEXT PERSISTENT functions.send_message_to_user_async\n</persistent_mode>'))
+    assert.ok(texts.includes('<developer_instructions>CONTEXT BUDGET</developer_instructions>\n\nContext due 2026-06-17 19:34:15 UTC.'))
+  } finally {
+    resetCustomModelCatalogCache()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('codex-skills catalog user message is emitted only for bridge providers', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const {
+    registerBridgeEnvironmentTimezone,
+    resetPresetTransportConfig,
+  } = await import('../src/preset-config.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-skills-provider-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    const runForProvider = async (provider) => {
+      const listeners = []
+      const ctx = {
+        on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+        get(name) {
+          if (name === 'skills') {
+            return {
+              async snapshot() {
+                return {
+                  complete: true,
+                  skills: [{
+                    name: 'demo',
+                    description: 'Demo skill',
+                    invocation: { modelInvocable: true, userInvocable: true },
+                    source: 'runtime',
+                    path: join(dir, 'SKILL.md'),
+                    resourceBase: { kind: 'directory', path: dir },
+                  }],
+                }
+              },
+            }
+          }
+          return undefined
+        },
+        workingDirectory: { async ensure() { return dir }, host() { return undefined } },
+      }
+      const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+      registerContext(ctx, state, {})
+      const agent = {
+        id: `agent-skills-${provider}`,
+        model: { current: () => ({ provider, model: 'gpt-6.3-astra' }) },
+        session: {
+          id: `skills-${provider}`,
+          header: { cwd: dir, origin: 'user' },
+          snapshotEvents: () => [],
+          requestHeader: () => ({ config: { provider, model: 'gpt-6.3-astra', reasoningEffort: 'medium' } }),
+        },
+      }
+      const user = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
+      const result = await listeners[0](
+        { agent, modelSelection: { provider, model: 'gpt-6.3-astra', reasoningEffort: 'medium' }, messages: [], signal: undefined },
+        async () => ({ kind: 'enter', messages: [user] }),
+      )
+      return result
+    }
+    resetPresetTransportConfig()
+    const disposeBridge = registerBridgeEnvironmentTimezone('custom-bridge', 'auto')
+    try {
+      for (const provider of ['codex-replica', 'codex-replica-subscription', 'custom-bridge']) {
+        const result = await runForProvider(provider)
+        const catalog = result.messages.find((message) => message.source?.kind === 'codex-skills')
+        assert.ok(catalog, `${provider} bridge should publish the catalog`)
+        assert.equal(catalog.role, 'user')
+      }
+      for (const provider of ['openai-codex', 'wbcn', 'deepseek']) {
+        const result = await runForProvider(provider)
+        assert.equal(
+          result.messages.some((message) => message.source?.kind === 'codex-skills'),
+          false,
+          `${provider} must not receive the internal codex-skills user catalog`,
+        )
+        assert.equal(result.messages.some((message) =>
+          message.role === 'developer'
+          && message.content?.some((part) => part.text?.includes('<codex_skills_catalog>'))), false)
+      }
+    } finally {
+      disposeBridge()
+      resetPresetTransportConfig()
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

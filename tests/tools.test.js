@@ -74,7 +74,7 @@ function makeMultiAgentHarness(options = {}) {
   const manager = {
     async startActivation(spec) {
       counter += 1
-      const childId = `child-${counter}`
+      const childId = options.childIdFor?.(counter) ?? `child-${counter}`
       let resolveResult
       const result = new Promise((resolve) => { resolveResult = resolve })
       const activation = {
@@ -389,7 +389,7 @@ test('spawn_agent passes Codex multi-agent options and supports image items', as
   const spawn = tools.get('spawn_agent')
   const agent = { id: 'parent', session: { id: 'ps' } }
   const spawnResult = await spawn.execute({
-    message: 'do it', model: 'gpt-6', reasoning_effort: 'high',
+    message: 'do it', model: 'gpt-6-astra', reasoning_effort: 'high',
     fork_context: false,
   }, { agent, signal: undefined })
   const spawned = JSON.parse(spawnResult)
@@ -399,7 +399,7 @@ test('spawn_agent passes Codex multi-agent options and supports image items', as
   assert.equal(specs[0].provider, 'spawn')
   assert.equal(specs[0].maxDepth, 1)
   assert.equal(specs[0].agentPreset, 'codex')
-  assert.deepEqual(specs[0].agentOptions, { model: 'gpt-6', reasoningEffort: 'high' })
+  assert.deepEqual(specs[0].agentOptions, { model: 'gpt-6-astra', reasoningEffort: 'high' })
   await spawn.execute({ message: 'forked', fork_context: true }, { agent, signal: undefined })
   assert.equal(specs[1].provider, 'fork')
   assert.equal(specs[1].agentPreset, undefined)
@@ -538,6 +538,11 @@ test('send_input interrupts before sending and wait_agent maps stopReason status
   const tools = new Map()
   const calls = []
   let counter = 0
+  const childIds = [
+    '11111111-1111-4111-8111-111111111111',
+    '22222222-2222-4222-8222-222222222222',
+    '33333333-3333-4333-8333-333333333333',
+  ]
   const ctx = {
     tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
     get(name) {
@@ -550,7 +555,7 @@ test('send_input interrupts before sending and wait_agent maps stopReason status
               2: { stopReason: 'aborted', output: [] },
               3: { stopReason: 'error', output: [{ type: 'text', text: 'boom' }], diagnostic: 'failure' },
             }
-            return { childId: `child-${counter}`, name: `agent-${counter}`, result: Promise.resolve(results[counter]), async dispose() { calls.push('dispose') } }
+            return { childId: childIds[counter - 1], name: `agent-${counter}`, result: Promise.resolve(results[counter]), async dispose() { calls.push('dispose') } }
           },
           async resolveName(_agent, target) { return String(target) },
           interrupt(target) { calls.push(`interrupt:${target}`) },
@@ -568,26 +573,26 @@ test('send_input interrupts before sending and wait_agent maps stopReason status
   await tools.get('spawn_agent').execute({ message: 'two' }, { agent, signal: undefined })
   await tools.get('spawn_agent').execute({ message: 'three' }, { agent, signal: undefined })
   await new Promise((resolve) => setImmediate(resolve))
-  const waited = JSON.parse(await tools.get('wait_agent').execute({ targets: ['child-1', 'child-3'], timeout_ms: 1000 }, { agent, signal: undefined }))
+  const waited = JSON.parse(await tools.get('wait_agent').execute({ targets: [childIds[0], childIds[2]], timeout_ms: 1000 }, { agent, signal: undefined }))
   assert.deepEqual(waited, {
     status: {
-      'child-1': { completed: 'CHILD-OK' },
-      'child-3': { errored: 'boom' },
+      [childIds[0]]: { completed: 'CHILD-OK' },
+      [childIds[2]]: { errored: 'boom' },
     },
     timed_out: false,
   })
-  const closedInterrupted = JSON.parse(await tools.get('close_agent').execute({ target: 'child-2' }, { agent, signal: undefined }))
+  const closedInterrupted = JSON.parse(await tools.get('close_agent').execute({ target: childIds[1] }, { agent, signal: undefined }))
   assert.deepEqual(closedInterrupted, { previous_status: 'interrupted' })
   await assert.rejects(
-    () => tools.get('wait_agent').execute({ targets: ['child-1'], timeout_ms: 0 }, { agent, signal: undefined }),
+    () => tools.get('wait_agent').execute({ targets: [childIds[0]], timeout_ms: 0 }, { agent, signal: undefined }),
     /timeout_ms must be greater than zero/,
   )
-  const sent = await tools.get('send_input').execute({ target: 'child-1', message: 'more', interrupt: true }, { agent, signal: undefined })
+  const sent = await tools.get('send_input').execute({ target: childIds[0], message: 'more', interrupt: true }, { agent, signal: undefined })
   assert.equal(JSON.parse(sent).submission_id, 'msg-1')
-  assert.deepEqual(calls.slice(-2), ['interrupt:child-1', 'send:child-1'])
-  await tools.get('send_input').execute({ target: 'child-1', message: 'queued', interrupt: false }, { agent, signal: undefined })
-  assert.deepEqual(calls.slice(-1), ['send:child-1'])
-  const closed = JSON.parse(await tools.get('close_agent').execute({ target: 'child-1' }, { agent, signal: undefined }))
+  assert.deepEqual(calls.slice(-2), [`interrupt:${childIds[0]}`, `send:${childIds[0]}`])
+  await tools.get('send_input').execute({ target: childIds[0], message: 'queued', interrupt: false }, { agent, signal: undefined })
+  assert.deepEqual(calls.slice(-1), [`send:${childIds[0]}`])
+  const closed = JSON.parse(await tools.get('close_agent').execute({ target: childIds[0] }, { agent, signal: undefined }))
   assert.deepEqual(closed, { previous_status: { completed: 'CHILD-OK' } })
   assert.equal(calls.includes('dispose'), true)
 })
@@ -595,27 +600,28 @@ test('send_input interrupts before sending and wait_agent maps stopReason status
 test('wait_agent returns immediately when the tool signal is aborted and resume_agent rethrows aborts', async () => {
   const tools = new Map()
   let liveAgent = true
+  const childId = '44444444-4444-4444-8444-444444444444'
   const ctx = {
     tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
     get(name) {
       if (name === 'subagents') {
         return {
-          async resolveName() { return 'child-1' },
+          async resolveName() { return childId },
           async sendMessage() { throw new Error('cancelled by user') },
         }
       }
       if (name === 'sessions') {
         return {
           get(id) {
-            return id === 'child-1'
-              ? { header: { id: 'child-1', parentSession: 'parent' } }
+            return id === childId
+              ? { header: { id: childId, parentSession: 'parent' } }
               : undefined
           },
         }
       }
       if (name === 'agents') {
         return {
-          get: () => (liveAgent ? { id: 'child-1', status: 'running', session: { snapshotEvents: () => [] } } : undefined),
+          get: () => (liveAgent ? { id: childId, status: 'running', session: { snapshotEvents: () => [] } } : undefined),
         }
       }
       return undefined
@@ -625,37 +631,39 @@ test('wait_agent returns immediately when the tool signal is aborted and resume_
   registerTools(ctx, {})
   const agent = { id: 'parent' }
   const started = Date.now()
-  const waited = JSON.parse(await tools.get('wait_agent').execute({ targets: ['child-1'], timeout_ms: 60000 }, { agent, signal: AbortSignal.abort() }))
+  const waited = JSON.parse(await tools.get('wait_agent').execute({ targets: [childId], timeout_ms: 60000 }, { agent, signal: AbortSignal.abort() }))
   assert.ok(Date.now() - started < 1000)
   assert.equal(waited.timed_out, true)
   liveAgent = false
   await assert.rejects(
-    () => tools.get('resume_agent').execute({ id: 'child-1' }, { agent, signal: AbortSignal.abort() }),
+    () => tools.get('resume_agent').execute({ id: childId }, { agent, signal: AbortSignal.abort() }),
     /cancelled by user/,
   )
 })
 
 test('wait_agent and close_agent use Codex AgentStatus result shapes', async () => {
   const tools = new Map()
+  const childId = '55555555-5555-4555-8555-555555555555'
+  const missingId = '66666666-6666-4666-8666-666666666666'
   const finalMessage = {
     type: 'assistant/message',
     data: { message: { role: 'assistant', content: [{ type: 'text', text: 'CHILD-OK' }] } },
   }
-  const child = { id: 'child-1', status: 'idle', session: { snapshotEvents: () => [finalMessage] } }
+  const child = { id: childId, status: 'idle', session: { snapshotEvents: () => [finalMessage] } }
   const subagents = {
-    async resolveName() { return 'child-1' },
+    async resolveName() { return childId },
     interrupt() {},
   }
   const ctx = {
     tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
     get(name) {
       if (name === 'subagents') return subagents
-      if (name === 'agents') return { get: (id) => (id === 'child-1' ? child : undefined) }
+      if (name === 'agents') return { get: (id) => (id === childId ? child : undefined) }
       if (name === 'sessions') {
         return {
           get(id) {
             if (id === 'parent-session') return { header: { id: 'parent-session' } }
-            if (id === 'child-1') return { header: { id: 'child-1', parentSession: 'parent-session' } }
+            if (id === childId) return { header: { id: childId, parentSession: 'parent-session' } }
             return undefined
           },
         }
@@ -666,11 +674,11 @@ test('wait_agent and close_agent use Codex AgentStatus result shapes', async () 
   }
   registerTools(ctx, {})
   const parent = { id: 'parent', session: { id: 'parent-session', header: { id: 'parent-session' } } }
-  const wait = await tools.get('wait_agent').execute({ targets: ['child-1'], timeout_ms: 1000 }, { agent: parent })
-  assert.deepEqual(JSON.parse(wait), { status: { 'child-1': { completed: 'CHILD-OK' } }, timed_out: false })
-  const missing = await tools.get('wait_agent').execute({ targets: ['nope'], timeout_ms: 1000 }, { agent: parent })
-  assert.deepEqual(JSON.parse(missing), { status: { nope: 'not_found' }, timed_out: false })
-  const closed = await tools.get('close_agent').execute({ target: 'child-1' }, { agent: parent })
+  const wait = await tools.get('wait_agent').execute({ targets: [childId], timeout_ms: 1000 }, { agent: parent })
+  assert.deepEqual(JSON.parse(wait), { status: { [childId]: { completed: 'CHILD-OK' } }, timed_out: false })
+  const missing = await tools.get('wait_agent').execute({ targets: [missingId], timeout_ms: 1000 }, { agent: parent })
+  assert.deepEqual(JSON.parse(missing), { status: { [missingId]: 'not_found' }, timed_out: false })
+  const closed = await tools.get('close_agent').execute({ target: childId }, { agent: parent })
   assert.deepEqual(JSON.parse(closed), { previous_status: { completed: 'CHILD-OK' } })
 })
 
@@ -1243,18 +1251,19 @@ test('resume_agent plan A restores through public agents.resume without syntheti
   let resumedLive = false
   let resumedEventHandler
   const parentSteers = []
-  const childHeader = { id: 'cold-child', parentSession: 'parent-session', agentPreset: 'codex', origin: 'subagent', delegationDepth: 1 }
+  const childId = '77777777-7777-4777-8777-777777777777'
+  const childHeader = { id: childId, parentSession: 'parent-session', agentPreset: 'codex', origin: 'subagent', delegationDepth: 1 }
   const snapshot = {
     session: childHeader,
     events: [{ type: 'subagent/descriptor', data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'task' } }],
   }
   const resumedAgent = {
-    id: 'cold-child',
+    id: childId,
     status: 'idle',
     followup(message) { followups.push(message) },
     steer(message) { steers.push(message) },
     session: {
-      id: 'cold-child',
+      id: childId,
       header: childHeader,
       snapshotEvents: () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'RESTORED' }] } } }],
     },
@@ -1278,9 +1287,9 @@ test('resume_agent plan A restores through public agents.resume without syntheti
       }
       if (name === 'agents') {
         return {
-          get(id) { return resumedLive && id === 'cold-child' ? resumedAgent : undefined },
+          get(id) { return resumedLive && id === childId ? resumedAgent : undefined },
           async resume(options) {
-            assert.equal(options.resumeSessionId, 'cold-child')
+            assert.equal(options.resumeSessionId, childId)
             const childCtx = {
               get(service) {
                 if (service === 'agentPresets') return { mount: async (_ctx, preset) => { mounted.push(preset) } }
@@ -1299,7 +1308,7 @@ test('resume_agent plan A restores through public agents.resume without syntheti
         }
       }
       if (name === 'sessionQuery') {
-        return { async readSession(id) { assert.equal(id, 'cold-child'); return snapshot } }
+        return { async readSession(id) { assert.equal(id, childId); return snapshot } }
       }
       if (name === 'sessions') return { get: () => undefined }
       return undefined
@@ -1313,31 +1322,31 @@ test('resume_agent plan A restores through public agents.resume without syntheti
     session: { id: 'parent-session', header: { id: 'parent-session' } },
     steer(message) { parentSteers.push(message) },
   }
-  const resumed = JSON.parse(await tools.get('resume_agent').execute({ id: 'cold-child' }, { agent: parent, signal: undefined }))
+  const resumed = JSON.parse(await tools.get('resume_agent').execute({ id: childId }, { agent: parent, signal: undefined }))
   assert.deepEqual(resumed, { status: 'pending_init' })
   assert.deepEqual(mounted, ['codex'])
   assert.equal(contexts[0].name, 'subagent:delegation')
   assert.match(contexts[0].text, /delegated subagent/)
   assert.equal(followups.length, 0)
-  const queued = JSON.parse(await tools.get('send_input').execute({ target: 'cold-child', message: 'queued', interrupt: false }, { agent: parent, signal: undefined }))
+  const queued = JSON.parse(await tools.get('send_input').execute({ target: childId, message: 'queued', interrupt: false }, { agent: parent, signal: undefined }))
   assert.equal(typeof queued.submission_id, 'string')
   assert.equal(followups.length, 1)
   assert.equal(followups[0].source.kind, 'agent-message')
   assert.match(followups[0].content[0].text, /^Agent lead sent a message: /)
   assert.equal(followups[0].content[1].text, 'queued')
-  await tools.get('send_input').execute({ target: 'cold-child', message: 'now', interrupt: true }, { agent: parent, signal: undefined })
+  await tools.get('send_input').execute({ target: childId, message: 'now', interrupt: true }, { agent: parent, signal: undefined })
   assert.equal(steers.length, 1)
-  assert.deepEqual(interrupts, [['cold-child', 'ancestor']])
+  assert.deepEqual(interrupts, [[childId, 'ancestor']])
   assert.equal(typeof resumedEventHandler, 'function')
-  resumedEventHandler({ id: 'cold-child' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  resumedEventHandler({ id: childId }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
   assert.equal(parentSteers.length, 1)
   assert.equal(parentSteers[0].source.kind, 'subagent-settled')
   assert.equal(parentSteers[0].source.explicitResume, true)
-  assert.equal(parentSteers[0].source.senderSessionId, 'cold-child')
+  assert.equal(parentSteers[0].source.senderSessionId, childId)
   assert.ok(parentSteers[0].content.some((block) => block.text === 'RESTORED'))
-  const waited = JSON.parse(await tools.get('wait_agent').execute({ targets: ['cold-child'], timeout_ms: 1000 }, { agent: parent, signal: undefined }))
-  assert.deepEqual(waited, { status: { 'cold-child': { completed: 'RESTORED' } }, timed_out: false })
-  const closed = JSON.parse(await tools.get('close_agent').execute({ target: 'cold-child' }, { agent: parent, signal: undefined }))
+  const waited = JSON.parse(await tools.get('wait_agent').execute({ targets: [childId], timeout_ms: 1000 }, { agent: parent, signal: undefined }))
+  assert.deepEqual(waited, { status: { [childId]: { completed: 'RESTORED' } }, timed_out: false })
+  const closed = JSON.parse(await tools.get('close_agent').execute({ target: childId }, { agent: parent, signal: undefined }))
   assert.deepEqual(closed, { previous_status: { completed: 'RESTORED' } })
   assert.equal(disposed, 1)
 })
@@ -1773,12 +1782,13 @@ test('wait_agent RLite accepts {} and waits for child completion or times out cl
 test('multi-agent operations reject foreign sessions without reading their final text', async () => {
   let externalReads = 0
   let externalResumeReads = 0
+  const foreignId = '88888888-8888-4888-8888-888888888888'
   const external = {
-    id: 'foreign-session',
+    id: foreignId,
     status: 'idle',
     session: {
-      id: 'foreign-session',
-      header: { id: 'foreign-session', parentSession: 'foreign-root' },
+      id: foreignId,
+      header: { id: foreignId, parentSession: 'foreign-root' },
       snapshotEvents: () => {
         externalReads += 1
         return [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'FOREIGN-SECRET' }] } } }]
@@ -1786,35 +1796,35 @@ test('multi-agent operations reject foreign sessions without reading their final
     },
   }
   const h = makeMultiAgentHarness({
-    liveAgents: [['foreign-session', external]],
+    liveAgents: [[foreignId, external]],
     headers: [
       ['root-session', { id: 'root-session' }],
-      ['foreign-session', { id: 'foreign-session', parentSession: 'foreign-root' }],
+      [foreignId, { id: foreignId, parentSession: 'foreign-root' }],
       ['foreign-root', { id: 'foreign-root' }],
     ],
     services: {
       sessionQuery: {
         async observeSession(id) {
-          const header = id === 'foreign-session' ? { id: 'foreign-session', parentSession: 'foreign-root' } : undefined
+          const header = id === foreignId ? { id: foreignId, parentSession: 'foreign-root' } : undefined
           if (header === undefined) throw new Error('missing')
           return { header, [Symbol.dispose]() {} }
         },
         async readSession(id) {
-          if (id === 'foreign-session') externalResumeReads += 1
-          return { session: { header: { id: 'foreign-session', parentSession: 'foreign-root' } }, events: [] }
+          if (id === foreignId) externalResumeReads += 1
+          return { session: { header: { id: foreignId, parentSession: 'foreign-root' } }, events: [] }
         },
       },
     },
     config: { enableExecTool: true },
   })
   const parent = { id: 'root-agent', session: { id: 'root-session', header: { id: 'root-session' } } }
-  const waited = JSON.parse(await h.tools.get('wait_agent').execute({ targets: ['foreign-session'], timeout_ms: 1000 }, { agent: parent, signal: undefined }))
-  assert.deepEqual(waited, { status: { 'foreign-session': 'not_found' }, timed_out: false })
-  await assert.rejects(() => h.tools.get('close_agent').execute({ target: 'foreign-session' }, { agent: parent, signal: undefined }), /not a member/)
-  await assert.rejects(() => h.tools.get('interrupt_agent').execute({ target: 'foreign-session' }, { agent: parent, signal: undefined }), /not a member/)
-  await assert.rejects(() => h.tools.get('send_message').execute({ target: 'foreign-session', message: 'hi' }, { agent: parent, signal: undefined }), /not a member/)
-  await assert.rejects(() => h.tools.get('followup_task').execute({ target: 'foreign-session', message: 'hi' }, { agent: parent, signal: undefined }), /not a member/)
-  await assert.rejects(() => h.tools.get('resume_agent').execute({ id: 'foreign-session' }, { agent: parent, signal: undefined }), /not a member/)
+  const waited = JSON.parse(await h.tools.get('wait_agent').execute({ targets: [foreignId], timeout_ms: 1000 }, { agent: parent, signal: undefined }))
+  assert.deepEqual(waited, { status: { [foreignId]: 'not_found' }, timed_out: false })
+  await assert.rejects(() => h.tools.get('close_agent').execute({ target: foreignId }, { agent: parent, signal: undefined }), /not a member/)
+  await assert.rejects(() => h.tools.get('interrupt_agent').execute({ target: foreignId }, { agent: parent, signal: undefined }), /not a member/)
+  await assert.rejects(() => h.tools.get('send_message').execute({ target: foreignId, message: 'hi' }, { agent: parent, signal: undefined }), /not a member/)
+  await assert.rejects(() => h.tools.get('followup_task').execute({ target: foreignId, message: 'hi' }, { agent: parent, signal: undefined }), /not a member/)
+  await assert.rejects(() => h.tools.get('resume_agent').execute({ id: foreignId }, { agent: parent, signal: undefined }), /not a member/)
   await assert.rejects(() => h.tools.get('send_message').execute({ target: 'root-session', message: 'hi' }, { agent: parent, signal: undefined }), /another agent|itself/)
   assert.equal(externalReads, 0)
   assert.equal(externalResumeReads, 0)
@@ -2319,22 +2329,26 @@ test('web_search registration tolerates ctx.tools.getAll throwing in scoped comp
 })
 
 test('completed children stay tracked until their root is disposed while Code Mode state is cleaned', async () => {
-  const h = makeMultiAgentHarness({ config: { enableExecTool: true } })
+  const childId = '99999999-9999-4999-8999-999999999999'
+  const h = makeMultiAgentHarness({
+    config: { enableExecTool: true },
+    childIdFor: () => childId,
+  })
   const parent = { id: 'root-agent', session: { id: 'root-session', header: { id: 'root-session' } } }
   h.headers.set('root-session', { id: 'root-session' })
   await h.tools.get('spawn_agent').execute({ message: 'work', task_name: 'worker' }, { agent: parent, signal: undefined })
   let listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parent, signal: undefined }))
   assert.ok(listed.agents.some((agent) => agent.agent_name === '/root/worker'))
-  const childAgent = { id: 'child-1', session: { id: 'child-1' } }
+  const childAgent = { id: childId, session: { id: childId } }
   const stored = await h.tools.get('exec').execute({ input: 'store("k", 1)' }, { agent: childAgent, callId: 'cs', signal: undefined })
   assert.match(stored, /Script completed/)
-  h.activations.get('child-1').resolve({ output: [{ type: 'text', text: 'DONE' }], stopReason: 'completed' })
+  h.activations.get(childId).resolve({ output: [{ type: 'text', text: 'DONE' }], stopReason: 'completed' })
   await Promise.resolve()
-  h.emit('agent/disposed', { agent: { id: 'child-1', session: { id: 'child-1' } } })
+  h.emit('agent/disposed', { agent: { id: childId, session: { id: childId } } })
   listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parent, signal: undefined }))
   assert.equal(listed.agents.some((agent) => agent.agent_name === '/root/worker'), true)
-  const waited = JSON.parse(await h.tools.get('wait_agent').execute({ targets: ['child-1'], timeout_ms: 1000 }, { agent: parent, signal: undefined }))
-  assert.deepEqual(waited, { status: { 'child-1': { completed: 'DONE' } }, timed_out: false })
+  const waited = JSON.parse(await h.tools.get('wait_agent').execute({ targets: [childId], timeout_ms: 1000 }, { agent: parent, signal: undefined }))
+  assert.deepEqual(waited, { status: { [childId]: { completed: 'DONE' } }, timed_out: false })
   const after = await h.tools.get('exec').execute({ input: 'text(String(load("k")))' }, { agent: childAgent, callId: 'cs2', signal: undefined })
   assert.match(after, /Script completed/)
   assert.match(after, /Output:\nundefined/)
@@ -3576,6 +3590,500 @@ test('spawn_agent validates environment_ids and propagates empty grants to the c
     assert.deepEqual(lookupSubagentPath('env-child-1')?.environmentIds, [])
     assert.deepEqual(spawnedAgentSettings('env-child-1')?.environmentIds, [])
   } finally {
+    await rm(codexHome, { recursive: true, force: true })
+  }
+})
+
+test('tool metadata marks only official parallel-safe tools as concurrency-safe', () => {
+  const h = makeMultiAgentHarness({
+    config: { enableExecTool: true, tokenBudget: { enabled: true } },
+    services: {
+      goals: { get() { return undefined } },
+      web: { search: async () => ({ sources: [] }) },
+    },
+  })
+  try {
+    const flags = new Map([...h.tools].map(([name, tool]) => [
+      name,
+      typeof tool.isConcurrencySafe === 'function' ? tool.isConcurrencySafe() : tool.isConcurrencySafe,
+    ]))
+    for (const expected of [
+      'exec_command',
+      'write_stdin',
+      'view_image',
+      'list_agent_models',
+      'list_agents',
+      'tool_search',
+      'get_context_remaining',
+      'get_goal',
+      'web_search',
+    ]) {
+      assert.equal(flags.get(expected), true, `${expected} should be concurrency-safe`)
+    }
+    for (const name of [
+      'exec',
+      'wait',
+      'sleep',
+      'spawn_agent',
+      'send_input',
+      'wait_agent',
+      'followup_task',
+      'send_message',
+      'interrupt_agent',
+      'create_goal',
+      'update_goal',
+    ]) {
+      assert.notEqual(flags.get(name), true, `${name} must not claim concurrency safety`)
+    }
+  } finally {
+    h.dispose()
+  }
+})
+
+test('multi-agent tools disappear when agents are disabled unless multi_agent_v2 is enabled', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const home = await mkdtemp(join(tmpdir(), 'codex-ma-disable-'))
+  try {
+    const disabledCases = [
+      `[agents]\nenabled = false\n`,
+      `[features]\nmulti_agent = false\n`,
+    ]
+    for (const toml of disabledCases) {
+      await writeFile(join(home, 'config.toml'), toml)
+      const h = makeMultiAgentHarness({ config: { codexHome: home, enableExecTool: true } })
+      for (const name of ['list_agent_models', 'spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'resume_agent', 'list_agents']) {
+        assert.equal(h.tools.has(name), false, `${name} must not register when disabled (${toml.trim()})`)
+      }
+      await h.dispose()
+    }
+
+    await writeFile(join(home, 'config.toml'), `[agents]
+enabled = false
+[features.multi_agent_v2]
+enabled = true
+`)
+    const h = makeMultiAgentHarness({ config: { codexHome: home, enableExecTool: true } })
+    try {
+      assert.equal(h.tools.has('spawn_agent'), true)
+      const spawned = JSON.parse(await h.tools.get('spawn_agent').execute(
+        { task_name: 'worker', message: 'do it', fork_turns: 'none' },
+        { agent: { id: 'root', session: { id: 'root-session', header: { id: 'root-session', config: { model: 'gpt-5.5' } } } }, signal: undefined },
+      ))
+      assert.equal(spawned.task_name, '/root/worker')
+    } finally {
+      await h.dispose()
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('spawn_agent resolves role > explicit > default > parent model and effort and validates them', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const home = await mkdtemp(join(tmpdir(), 'codex-spawn-defaults-'))
+  try {
+    await writeFile(join(home, 'config.toml'), `[agents]
+default_subagent_model = "gpt-5.5"
+default_subagent_reasoning_effort = "high"
+
+[agents.researcher]
+description = "Research-focused role."
+config_file = "./researcher.toml"
+`)
+    await writeFile(join(home, 'researcher.toml'), 'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "xhigh"\n')
+    const h = makeMultiAgentHarness({ config: { codexHome: home, enableExecTool: true } })
+    const parent = { id: 'root', session: { id: 'root-session', header: { id: 'root-session', config: { model: 'gpt-5.5' } } } }
+    const lastSpec = () => h.managerCalls.filter(([name]) => name === 'startActivation').at(-1)[1]
+    try {
+      h.headers.set('root-session', { id: 'root-session' })
+      await h.tools.get('spawn_agent').execute({ message: 'defaults' }, { agent: parent, signal: undefined })
+      assert.deepEqual(lastSpec().agentOptions, { model: 'gpt-5.5', reasoningEffort: 'high' })
+
+      await h.tools.get('spawn_agent').execute(
+        { message: 'explicit', model: 'gpt-5.6-luna', reasoning_effort: 'low' },
+        { agent: parent, signal: undefined },
+      )
+      assert.deepEqual(lastSpec().agentOptions, { model: 'gpt-5.6-luna', reasoningEffort: 'low' })
+
+      await h.tools.get('spawn_agent').execute(
+        { message: 'role', model: 'gpt-5.5', reasoning_effort: 'high', agent_type: 'researcher', fork_context: false },
+        { agent: parent, signal: undefined },
+      )
+      assert.deepEqual(lastSpec().agentOptions, { model: 'gpt-6.2-sol', reasoningEffort: 'xhigh' })
+
+      await assert.rejects(
+        () => h.tools.get('spawn_agent').execute(
+          { message: 'unknown', model: 'no-such-model' },
+          { agent: parent, signal: undefined },
+        ),
+        /Unknown model `no-such-model` for spawn_agent\. Available models: gpt-6\.3-astra/,
+      )
+      await assert.rejects(
+        () => h.tools.get('spawn_agent').execute(
+          { message: 'bad effort', model: 'gpt-5.5', reasoning_effort: 'persistent' },
+          { agent: parent, signal: undefined },
+        ),
+        {
+          message: 'Reasoning effort `persistent` is not supported for model `gpt-5.5`. Supported reasoning efforts: low, medium, high, xhigh',
+        },
+      )
+
+      const v2Parent = {
+        id: 'v2-root',
+        session: { id: 'v2-root-session', header: { id: 'v2-root-session', config: { model: 'gpt-6.3-astra' } } },
+      }
+      await h.tools.get('spawn_agent').execute(
+        { task_name: 'worker', message: 'v2', fork_turns: 'none' },
+        { agent: v2Parent, signal: undefined },
+      )
+      assert.deepEqual(lastSpec().agentOptions, { model: 'gpt-5.5', reasoningEffort: 'high' })
+    } finally {
+      await h.dispose()
+    }
+
+    const invalidHome = await mkdtemp(join(tmpdir(), 'codex-spawn-invalid-default-'))
+    try {
+      await writeFile(join(invalidHome, 'config.toml'), `[agents]
+default_subagent_model = "missing-model"
+`)
+      const invalid = makeMultiAgentHarness({ config: { codexHome: invalidHome, enableExecTool: true } })
+      try {
+        await assert.rejects(
+          () => invalid.tools.get('spawn_agent').execute(
+            { message: 'x' },
+            { agent: parent, signal: undefined },
+          ),
+          /Unknown model `missing-model` for spawn_agent\. Available models: gpt-6\.3-astra/,
+        )
+      } finally {
+        await invalid.dispose()
+      }
+    } finally {
+      await rm(invalidHome, { recursive: true, force: true })
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('list_agent_models and spawn_agent wire expose_spawn_agent_service_tier and service_tier_enabled', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { resetSpawnedAgentSettingsForTest, spawnedAgentSettings } = await import('../src/multi-agent-runtime.js')
+  const home = await mkdtemp(join(tmpdir(), 'codex-service-tier-'))
+  const parent = { id: 'root', session: { id: 'root-session', header: { id: 'root-session', config: { model: 'gpt-5.5' } } } }
+  try {
+    await writeFile(join(home, 'config.toml'), `[features.multi_agent_v2]
+expose_spawn_agent_service_tier = true
+`)
+    const h = makeMultiAgentHarness({ config: { codexHome: home, enableExecTool: true } })
+    try {
+      h.headers.set('root-session', { id: 'root-session' })
+      const listing = await h.tools.get('list_agent_models').execute({}, {
+        agent: { id: 'm', session: { id: 'ms', header: { config: { model: 'gpt-6.3-astra' } } } },
+      })
+      assert.equal(listing.includes('Service tiers: priority.'), true)
+      resetSpawnedAgentSettingsForTest()
+      await h.tools.get('spawn_agent').execute({ message: 'tiered', service_tier: 'priority' }, { agent: parent, signal: undefined })
+      assert.equal(spawnedAgentSettings('child-1')?.serviceTier, 'priority')
+    } finally {
+      await h.dispose()
+    }
+
+    await writeFile(join(home, 'config.toml'), `[features]
+fast_mode = false
+[features.multi_agent_v2]
+expose_spawn_agent_service_tier = true
+`)
+    const slow = makeMultiAgentHarness({ config: { codexHome: home, enableExecTool: true } })
+    try {
+      slow.headers.set('root-session', { id: 'root-session' })
+      const listing = await slow.tools.get('list_agent_models').execute({}, {
+        agent: { id: 'm', session: { id: 'ms', header: { config: { model: 'gpt-6.3-astra' } } } },
+      })
+      assert.equal(listing.includes('Service tiers:'), false)
+      await assert.rejects(
+        () => slow.tools.get('spawn_agent').execute({ message: 'tiered', service_tier: 'priority' }, { agent: parent, signal: undefined }),
+        /Service tier `priority` is unavailable for model `gpt-5\.5`\. Omit service_tier to inherit the usual tier\./,
+      )
+    } finally {
+      await slow.dispose()
+      resetSpawnedAgentSettingsForTest()
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('goal tools apply [goals].max_goal_token_budget as default and upper bound', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const home = await mkdtemp(join(tmpdir(), 'codex-goal-budget-config-'))
+  try {
+    await writeFile(join(home, 'config.toml'), '[goals]\nmax_goal_token_budget = 500\n')
+    const tools = new Map()
+    let stored
+    let sequence = 0
+    const goals = {
+      get() { return stored },
+      create(_agent, request) {
+        stored = {
+          id: `goal-budget-max-${++sequence}`,
+          revision: 1,
+          objective: request.objective,
+          phase: 'active',
+          roundsStarted: 0,
+          maxGoalRounds: 256,
+          createdAt: 1700000000000,
+          updatedAt: 1700000000000,
+          activation: 'armed',
+        }
+        return stored
+      },
+      complete(_agent, ref) {
+        stored = { ...stored, revision: ref.revision + 1, phase: 'complete', updatedAt: 1700000001000 }
+        return stored
+      },
+    }
+    const ctx = {
+      tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+      get(name) { return name === 'goals' ? goals : undefined },
+      effect() {},
+    }
+    registerTools(ctx, { codexHome: home })
+    const exec = {
+      agent: {
+        id: 'a',
+        session: { id: 'thread-goal-max', snapshotEvents() { return [] } },
+      },
+    }
+    const created = JSON.parse(await tools.get('create_goal').execute({ objective: 'Default budget' }, exec))
+    assert.equal(created.goal.tokenBudget, 500)
+    assert.equal(created.remainingTokens, 500)
+    const got = JSON.parse(await tools.get('get_goal').execute({}, exec))
+    assert.equal(got.goal.tokenBudget, 500)
+    assert.equal(got.goal.status, 'active')
+
+    await tools.get('update_goal').execute({ status: 'complete' }, exec)
+    const explicit = JSON.parse(await tools.get('create_goal').execute({ objective: 'Explicit', token_budget: 400 }, exec))
+    assert.equal(explicit.goal.tokenBudget, 400)
+    await tools.get('update_goal').execute({ status: 'complete' }, exec)
+    await assert.rejects(
+      () => tools.get('create_goal').execute({ objective: 'Too big', token_budget: 600 }, exec),
+      {
+        message: 'goal token budget 600 exceeds the maximum allowed goal token budget of 500',
+      },
+    )
+    await assert.rejects(
+      () => tools.get('create_goal').execute({ objective: 'Zero', token_budget: 0 }, exec),
+      /goal budgets must be positive when provided/,
+    )
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('get_goal reports budgetLimited after cold recovery instead of paused', async () => {
+  const tools = new Map()
+  let stored = {
+    id: 'goal-cold-ui',
+    revision: 3,
+    objective: 'Used the budget',
+    phase: 'paused',
+    roundsStarted: 0,
+    maxGoalRounds: 256,
+    createdAt: 1700000000000,
+    updatedAt: 1700000001000,
+    activation: 'armed',
+  }
+  const lowStored = { ...stored, id: 'goal-cold-low' }
+  const goals = {
+    get() { return stored },
+  }
+  const ctx = {
+    tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+    get(name) { return name === 'goals' ? goals : undefined },
+    effect() {},
+  }
+  registerTools(ctx, {})
+  const coldEvents = [
+    {
+      seq: 1,
+      type: 'tool/call',
+      data: {
+        callId: 'call-cold-goal',
+        name: 'create_goal',
+        arguments: JSON.stringify({ objective: 'Used the budget', token_budget: 100 }),
+      },
+    },
+    {
+      seq: 2,
+      type: 'goal/change',
+      data: { operation: 'create', goal: { id: 'goal-cold-ui', objective: 'Used the budget' } },
+    },
+    { seq: 3, time: 1000, type: 'assistant/message', data: { usage: { inputTokens: 90, outputTokens: 30 } } },
+    {
+      seq: 4,
+      time: 2000,
+      type: 'goal/change',
+      data: { operation: 'pause', goal: { id: 'goal-cold-ui', phase: 'paused' } },
+    },
+  ]
+  const coldExec = {
+    agent: {
+      id: 'a',
+      session: { id: 'thread-cold-goal', snapshotEvents() { return coldEvents } },
+    },
+  }
+  const got = JSON.parse(await tools.get('get_goal').execute({}, coldExec))
+  assert.equal(got.goal.status, 'budgetLimited')
+  assert.equal(got.goal.tokenBudget, 100)
+  assert.equal(got.goal.tokensUsed, 120)
+  assert.equal(got.remainingTokens, 0)
+
+  stored = lowStored
+  const lowEvents = [
+    coldEvents[0],
+    {
+      seq: 2,
+      type: 'goal/change',
+      data: { operation: 'create', goal: { id: 'goal-cold-low', objective: 'Used the budget' } },
+    },
+    { seq: 3, time: 1000, type: 'assistant/message', data: { usage: { inputTokens: 20, outputTokens: 10 } } },
+    {
+      seq: 4,
+      time: 2000,
+      type: 'goal/change',
+      data: { operation: 'pause', goal: { id: 'goal-cold-low', phase: 'paused' } },
+    },
+  ]
+  const lowExec = {
+    agent: {
+      id: 'a',
+      session: { id: 'thread-cold-low', snapshotEvents() { return lowEvents } },
+    },
+  }
+  const low = JSON.parse(await tools.get('get_goal').execute({}, lowExec))
+  assert.equal(low.goal.status, 'paused')
+  assert.equal(low.goal.tokensUsed, 30)
+  assert.equal(low.remainingTokens, 70)
+})
+
+test('request_user_input checks restricted subagent threads before mode checks', async () => {
+  const tools = new Map()
+  const asked = []
+  const ctx = {
+    tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+    get(name) {
+      if (name === 'userQuestions') return { async ask(request) { asked.push(request); return { answers: [] } } }
+      return undefined
+    },
+    effect() {},
+  }
+  registerTools(ctx, {})
+  const question = { id: 'q1', header: 'H', question: 'Q?', options: [{ label: 'A', description: 'd' }] }
+  for (const header of [
+    { origin: 'subagent' },
+    { delegationDepth: 1 },
+    { parentSession: 'root-session' },
+  ]) {
+    await assert.rejects(
+      () => tools.get('request_user_input').execute(
+        { questions: [question] },
+        { agent: { id: 'sub', session: { id: 'sub-session', header } }, signal: undefined },
+      ),
+      /request_user_input can only be used by the root thread/,
+    )
+  }
+  assert.equal(asked.length, 0)
+})
+
+test('V1 wait_agent validates non-empty UUID targets with Codex errors', async () => {
+  const h = makeMultiAgentHarness()
+  const parent = { id: 'root', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  try {
+    await assert.rejects(
+      () => h.tools.get('wait_agent').execute({ targets: [], timeout_ms: 1000 }, { agent: parent, signal: undefined }),
+      { message: 'agent ids must be non-empty' },
+    )
+    await assert.rejects(
+      () => h.tools.get('wait_agent').execute({ targets: ['not-a-uuid'], timeout_ms: 1000 }, { agent: parent, signal: undefined }),
+      /invalid agent id not-a-uuid:/,
+    )
+    const missingId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const missing = JSON.parse(await h.tools.get('wait_agent').execute(
+      { targets: [missingId], timeout_ms: 1000 },
+      { agent: parent, signal: undefined },
+    ))
+    assert.deepEqual(missing, { status: { [missingId]: 'not_found' }, timed_out: false })
+  } finally {
+    await h.dispose()
+  }
+})
+
+test('view_image enforces image modality and legacy detail validation without schema exposure', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { resetCustomModelCatalogCache } = await import('../src/model-catalog.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-view-image-r7-'))
+  const codexHome = await mkdtemp(join(tmpdir(), 'codex-view-image-catalog-'))
+  const previousCodexHome = process.env.CODEX_HOME
+  try {
+    const tools = new Map()
+    const saved = []
+    const ctx = {
+      tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+      get(name) {
+        if (name === 'attachments') return { async saveImage(input) { saved.push(input); return { attachmentId: `sha256:${saved.length}`, mediaType: input.mediaType } } }
+        if (name === 'workingDirectory') return { async ensure() { return dir } }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir } },
+      effect() {},
+    }
+    registerTools(ctx, {})
+    const view = tools.get('view_image')
+    assert.equal('detail' in view.parameters.properties, false)
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+    await writeFile(join(dir, 'image.png'), png)
+    await assert.rejects(
+      () => view.execute({ path: 'missing.png', detail: 'low' }, { agent: { id: 'a', session: { id: 's' } } }),
+      {
+        message: 'view_image.detail only supports `high` or `original`; omit `detail` for default high resized behavior, got `low`',
+      },
+    )
+    const high = await view.execute({ path: 'image.png', detail: 'high' }, { agent: { id: 'a', session: { id: 's' } } })
+    const original = await view.execute({ path: 'image.png', detail: 'original' }, { agent: { id: 'a', session: { id: 's' } } })
+    assert.equal(high.attachmentId, 'sha256:1')
+    assert.equal(original.attachmentId, 'sha256:2')
+
+    await writeFile(join(codexHome, 'config.toml'), 'model_catalog_json = "./models.json"\n')
+    await writeFile(join(codexHome, 'models.json'), JSON.stringify({
+      models: [
+        { slug: 'text-only-model', input_modalities: ['text'] },
+      ],
+    }))
+    process.env.CODEX_HOME = codexHome
+    resetCustomModelCatalogCache()
+    await assert.rejects(
+      () => view.execute(
+        { path: 'image.png' },
+        { agent: { id: 'a', session: { id: 's', header: { config: { model: 'text-only-model' } } } } },
+      ),
+      { message: 'view_image is not allowed because you do not support image inputs' },
+    )
+  } finally {
+    process.env.CODEX_HOME = previousCodexHome
+    resetCustomModelCatalogCache()
+    await rm(dir, { recursive: true, force: true })
     await rm(codexHome, { recursive: true, force: true })
   }
 })

@@ -31,6 +31,74 @@ const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const sdkDrive = join(root, 'scripts', 'sdk-drive.js')
 const mockHookMcpServer = join(root, 'scripts', 'mock-hook-mcp-server.js')
 
+let cachedParityModelProfiles
+// DSH 0.3.0-rc.3's llm-pi-ai config schema only names these reasoning levels.
+// Codex profiles may additionally advertise ultra/persistent wire efforts;
+// those stay in model-profiles/transport tests rather than the mock catalog.
+const DSH_SUPPORTED_REASONING_LEVELS = Object.freeze(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const DSH_SUPPORTED_REASONING_LEVEL_SET = new Set(DSH_SUPPORTED_REASONING_LEVELS)
+
+function parityModelProfiles() {
+  if (cachedParityModelProfiles !== undefined) return cachedParityModelProfiles
+  try {
+    const parsed = JSON.parse(readFileSync(join(root, 'assets', 'model-profiles.json'), 'utf8'))
+    cachedParityModelProfiles = parsed?.models !== null && typeof parsed?.models === 'object' && !Array.isArray(parsed.models)
+      ? parsed.models
+      : {}
+  } catch {
+    cachedParityModelProfiles = {}
+  }
+  return cachedParityModelProfiles
+}
+
+function parityModelProfileFor(model) {
+  if (typeof model !== 'string' || model.length === 0) return undefined
+  const profiles = parityModelProfiles()
+  const longestPrefix = (value) => {
+    let best
+    for (const slug of Object.keys(profiles)) {
+      if (!value.startsWith(slug)) continue
+      if (best === undefined || slug.length > best.slug.length) best = { slug, profile: profiles[slug] }
+    }
+    return best
+  }
+  const direct = longestPrefix(model)
+  if (direct !== undefined) return direct.profile
+  const slash = model.indexOf('/')
+  if (slash !== -1) {
+    const namespace = model.slice(0, slash)
+    const suffix = model.slice(slash + 1)
+    if (namespace.length > 0 && !suffix.includes('/') && /^[A-Za-z0-9_-]+$/.test(namespace)) {
+      const namespaced = longestPrefix(suffix)
+      if (namespaced !== undefined) return namespaced.profile
+    }
+  }
+  return undefined
+}
+
+function parityDefaultEffort(model) {
+  const profile = parityModelProfileFor(model)
+  const raw = profile?.defaultReasoningLevel
+  if (typeof raw === 'string' && raw.length > 0) {
+    if (DSH_SUPPORTED_REASONING_LEVEL_SET.has(raw)) return raw
+    if (raw === 'ultra' || raw === 'persistent') return 'max'
+  }
+  return undefined
+}
+
+function parityReasoningLevels(model) {
+  const profile = parityModelProfileFor(model)
+  if (Array.isArray(profile?.supportedReasoningLevels)) {
+    const levels = [...new Set(profile.supportedReasoningLevels
+      .filter((level) => typeof level === 'string'
+        && level.length > 0
+        && level !== 'off'
+        && DSH_SUPPORTED_REASONING_LEVEL_SET.has(level)))]
+    if (levels.length > 0) return levels
+  }
+  return ['low', 'medium', 'high', 'xhigh', 'max']
+}
+
 function harnessTimeZone() {
   try {
     const target = readlinkSync('/etc/localtime', 'utf8').trim()
@@ -318,8 +386,28 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
   }
   block = block.replace('includeDshSkills: true', trustConfig.join('\n'))
   if (updatePlanEnabled === true) {
-    if (!block.includes('enableUpdatePlan: false')) fail('preset-codex row has no enableUpdatePlan: false')
-    block = block.replace('enableUpdatePlan: false', 'enableUpdatePlan: true')
+    const lines = block.split('\n')
+    const start = lines.findIndex((line) => /^[ \t]*- id: codex-replica[ \t]*$/.test(line))
+    if (start === -1) fail('preset-codex row has no codex-replica row')
+    const rowIndent = /^[ \t]*/.exec(lines[start])[0].length
+    let end = lines.length
+    for (let i = start + 1; i < lines.length; i += 1) {
+      const match = /^([ \t]*)- id:/.exec(lines[i])
+      if (match !== null && match[1].length <= rowIndent) {
+        end = i
+        break
+      }
+    }
+    let found = false
+    for (let i = start + 1; i < end; i += 1) {
+      const match = /^([ \t]*enableUpdatePlan:[ \t]*)(false|true)([ \t]*)$/.exec(lines[i])
+      if (match === null) continue
+      found = true
+      lines[i] = `${match[1]}true${match[3]}`
+      break
+    }
+    if (!found) fail('codex-replica row has no enableUpdatePlan config')
+    block = lines.join('\n')
   }
   if (compactionConfig !== undefined) {
     const needle = "name: '@deepseek-ai/dsh-compaction-basic'"
@@ -356,7 +444,7 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
 }
 
 
-function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, tokenBudget, hookConfig, updatePlanEnabled = false, trustProject = false }) {
+function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, codexCompactionConfig, modelConfig, reviewModel, bypassHookTrust = true, hookStates, hooksEnvMode, additionalWritableRoots, mcpServers = [], hostSkillsRead = false, pathlessHostSkills = false, codeModeAllToolsSchema = false, tokenBudget, hookConfig, updatePlanEnabled = false, trustProject = false, codexHome, modelCatalogJson }) {
   const contextWindow = modelConfig?.contextWindow ?? 1000000
   const maxTokens = modelConfig?.maxTokens ?? 128000
   const defaultModelConfig = [
@@ -365,7 +453,11 @@ function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, co
     ...(effort === undefined ? [] : [`    reasoningEffort: ${effort}`]),
   ].join('\n')
   const configuredModels = resumeModel !== undefined && resumeModel !== model ? [model, resumeModel] : [model]
-  const modelCatalog = configuredModels.map((entry) => `          - id: ${entry}
+  const modelCatalog = configuredModels.map((entry) => {
+    const effortLines = ['off', ...parityReasoningLevels(entry)]
+      .map((level) => `              ${level}: ${level === 'off' ? 'none' : level}`)
+      .join('\n')
+    return `          - id: ${entry}
             name: ${entry}
             contextWindow: ${contextWindow}
             maxTokens: ${maxTokens}
@@ -373,12 +465,8 @@ function dshPatch({ gatewayUrl, model, resumeModel, effort, compactionConfig, co
               - text
               - image
             reasoningEfforts:
-              off: none
-              low: low
-              medium: medium
-              high: high
-              xhigh: xhigh
-              max: max`).join('\n')
+${effortLines}`
+  }).join('\n')
   const sandboxPolicyConfig = Array.isArray(additionalWritableRoots) && additionalWritableRoots.length > 0
     ? `- id: sandbox-policy
   name: '@deepseek-ai/dsh-sandbox-policy'
@@ -430,7 +518,7 @@ ${defaultModelConfig}
         auth: api-key
         baseURL: ${gatewayUrl}/v1
         apiKeyEnv: MOCK_API_KEY
-- id: agent-preset-registry
+${codexHome === undefined ? '' : `        codexHome: ${JSON.stringify(codexHome)}\n`}${modelCatalogJson === undefined ? '' : `        modelCatalogJson: ${JSON.stringify(modelCatalogJson)}\n`}- id: agent-preset-registry
   name: '@deepseek-ai/dsh-agent-preset-registry'
   config:
     default: codex
@@ -7062,7 +7150,7 @@ process.stdout.write('{}')
 function baselineScenario(model) {
   return {
     model,
-    effort: model.startsWith('gpt-6') ? 'low' : 'medium',
+    effort: parityDefaultEffort(model),
     prompt: 'Reply with exactly OK.',
     fixture: { maxRequests: 8, responses: [okResponse('OK')] },
   }
@@ -9202,7 +9290,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     await verifyProfileResolution({ profileDir: profile, root })
     gateway = await startMockGateway({ fixture, includeRaw: rawDump !== undefined || strictKeyOrder === true })
     activeResources.gateway = gateway
-    const resolvedEffort = effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium')
+    const resolvedEffort = effort ?? parityDefaultEffort(model)
     const dshEffort = omitDshEffort ? undefined : resolvedEffort
     const dshPatchInput = {
       gatewayUrl: gateway.url,
@@ -9221,6 +9309,10 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       hookConfig,
       additionalWritableRoots: resolvedAdditionalWritableRoots,
       mcpServers: resolvedMcpServers,
+      codexHome,
+      ...(scenario.dshModelCatalogJson === true && officialCatalogPath !== undefined
+        ? { modelCatalogJson: officialCatalogPath }
+        : {}),
       hostSkillsRead,
       pathlessHostSkills,
       codeModeAllToolsSchema,

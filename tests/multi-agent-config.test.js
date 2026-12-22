@@ -356,3 +356,124 @@ test('wait tool schema description reflects configured default/min/max timeouts'
   assert.equal(updated.parameters.properties.timeout_ms.description, 'Timeout in milliseconds. Defaults to 30000, min 2500, max 120000.')
   assert.equal(applyV2WaitToolSpec(waitTool, { v2: {} }), waitTool)
 })
+
+test('loadMultiAgentConfig computes effective multi-agent version and exposes defaults and goals budget', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const module = await import('../src/multi-agent-config.js')
+  const { isServiceTierEnabled, resolveMultiAgentVersion } = module
+  assert.equal(typeof isServiceTierEnabled, 'function')
+  assert.equal(typeof resolveMultiAgentVersion, 'function')
+
+  const home = await mkdtemp(join(tmpdir(), 'multi-agent-version-'))
+  try {
+    await writeFile(join(home, 'config.toml'), `[agents]
+enabled = false
+default_subagent_model = "gpt-5.5"
+default_subagent_reasoning_effort = "high"
+
+[features]
+multi_agent = false
+
+[goals]
+max_goal_token_budget = 25000
+`)
+    const disabled = loadMultiAgentConfig({ codexHome: home, env: {} })
+    assert.equal(disabled.agentsEnabled, false)
+    assert.equal(disabled.features.multiAgent, false)
+    assert.equal(disabled.multiAgentVersion, 'disabled')
+    assert.equal(disabled.effectiveMultiAgentVersion, 'disabled')
+    assert.equal(disabled.defaultSubagentModel, 'gpt-5.5')
+    assert.equal(disabled.defaultSubagentReasoningEffort, 'high')
+    assert.equal(disabled.maxGoalTokenBudget, 25000)
+    assert.equal(disabled.goals.maxGoalTokenBudget, 25000)
+    assert.equal(resolveMultiAgentVersion(disabled, undefined), 'disabled')
+    assert.equal(resolveMultiAgentVersion(disabled, 'v2'), 'disabled')
+    assert.equal(resolveMultiAgentVersion(disabled, 'v1'), 'disabled')
+
+    const legacyHome = await mkdtemp(join(tmpdir(), 'multi-agent-legacy-'))
+    try {
+      await writeFile(join(legacyHome, 'config.toml'), `[features]
+multi_agent = false
+`)
+      const legacy = loadMultiAgentConfig({ codexHome: legacyHome, env: {} })
+      assert.equal(legacy.agentsEnabled, true)
+      assert.equal(legacy.features.multiAgent, false)
+      assert.equal(legacy.multiAgentVersion, 'disabled')
+      assert.equal(resolveMultiAgentVersion(legacy, undefined), 'disabled')
+      assert.equal(resolveMultiAgentVersion(legacy, 'v2'), 'v2')
+      assert.equal(resolveMultiAgentVersion(legacy, 'disabled'), 'disabled')
+    } finally {
+      await rm(legacyHome, { recursive: true, force: true })
+    }
+
+    const v2Home = await mkdtemp(join(tmpdir(), 'multi-agent-v2-'))
+    try {
+      await writeFile(join(v2Home, 'config.toml'), `[agents]
+enabled = false
+
+[features]
+fast_mode = false
+ultrafast_mode = false
+
+[features.multi_agent_v2]
+enabled = true
+expose_spawn_agent_service_tier = true
+`)
+      const v2 = loadMultiAgentConfig({ codexHome: v2Home, env: {} })
+      assert.equal(v2.agentsEnabled, false)
+      assert.equal(v2.features.multiAgentV2, true)
+      assert.equal(v2.multiAgentVersion, 'v2')
+      assert.equal(resolveMultiAgentVersion(v2, 'v1'), 'v2')
+      assert.equal(resolveMultiAgentVersion(v2, 'v2'), 'v2')
+      assert.equal(v2.exposeSpawnAgentServiceTier, true)
+      assert.equal(v2.v2.exposeSpawnAgentServiceTier, true)
+      assert.equal(isServiceTierEnabled(v2, 'priority'), false)
+      assert.equal(isServiceTierEnabled(v2, 'flex'), true)
+      assert.equal(isServiceTierEnabled(v2, 'ultrafast'), false)
+      assert.equal(v2.serviceTierEnabled('priority'), false)
+    } finally {
+      await rm(v2Home, { recursive: true, force: true })
+    }
+
+    const defaults = loadMultiAgentConfig({ codexHome: join(home, 'missing'), env: {} })
+    assert.equal(defaults.agentsEnabled, true)
+    assert.equal(defaults.features.multiAgent, true)
+    assert.equal(defaults.features.multiAgentV2, false)
+    assert.equal(defaults.multiAgentVersion, 'v1')
+    assert.equal(defaults.defaultSubagentModel, undefined)
+    assert.equal(defaults.defaultSubagentReasoningEffort, undefined)
+    assert.equal(defaults.maxGoalTokenBudget, undefined)
+    assert.equal(defaults.exposeSpawnAgentServiceTier, false)
+    assert.equal(isServiceTierEnabled(defaults, 'priority'), true)
+    assert.equal(isServiceTierEnabled(defaults, 'flex'), true)
+    assert.equal(isServiceTierEnabled(defaults, 'ultrafast'), true)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('session flag layers override agents defaults, legacy toggles, and v2 feature activation', () => {
+  const config = loadMultiAgentConfig({
+    codexHome: '/nonexistent-codex-home',
+    env: {},
+    sessionFlagsToml: `[agents]
+enabled = false
+default_subagent_model = "gpt-6.2-sol"
+default_subagent_reasoning_effort = "medium"
+
+[features]
+multi_agent = false
+
+[features.multi_agent_v2]
+enabled = true
+`,
+  })
+  assert.equal(config.agentsEnabled, false)
+  assert.equal(config.features.multiAgent, false)
+  assert.equal(config.features.multiAgentV2, true)
+  assert.equal(config.multiAgentVersion, 'v2')
+  assert.equal(config.defaultSubagentModel, 'gpt-6.2-sol')
+  assert.equal(config.defaultSubagentReasoningEffort, 'medium')
+})

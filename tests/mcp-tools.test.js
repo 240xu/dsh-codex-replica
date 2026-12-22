@@ -125,3 +125,221 @@ test('searchDeferredTools includes MCP tools with Codex-style search text', asyn
   assert.deepEqual(searchDeferredTools(schemaOnly, 'widget identifier', 8), [])
   assert.deepEqual(searchDeferredTools(schemaOnly, 'item_id', 8), ['mcp__srv__find'])
 })
+
+test('normalizeMcpSchema fills missing or null properties and sanitizes schema subsets', async () => {
+  const { normalizeMcpSchema } = await import('../src/mcp-tools.js')
+  assert.deepEqual(normalizeMcpSchema({}), { type: 'object', properties: {} })
+  assert.deepEqual(normalizeMcpSchema({ type: 'object' }), { type: 'object', properties: {} })
+  assert.deepEqual(normalizeMcpSchema({ type: 'object', properties: null }), { type: 'object', properties: {} })
+  assert.deepEqual(normalizeMcpSchema({ type: 'object', properties: {} }), { type: 'object', properties: {} })
+
+  const normalized = normalizeMcpSchema({
+    type: 'object',
+    properties: {
+      flagged: true,
+      constText: { const: 'tagged' },
+      positional: { type: 'array' },
+      nullableObject: { type: ['object', 'null'] },
+      nullableArray: { type: ['array', 'null'] },
+      numeric: { minimum: 1 },
+      formatted: { format: 'date-time' },
+      enumOnly: { enum: ['fast', 'safe'] },
+      empty: {},
+      invalidType: { type: 'unsupported' },
+      descriptionOnly: { description: 'no recognized hints' },
+    },
+  })
+  assert.deepEqual(normalized, {
+    type: 'object',
+    properties: {
+      constText: { type: 'string', enum: ['tagged'] },
+      descriptionOnly: {},
+      empty: {},
+      enumOnly: { type: 'string', enum: ['fast', 'safe'] },
+      flagged: { type: 'string' },
+      formatted: { type: 'string' },
+      invalidType: {},
+      nullableArray: { type: ['array', 'null'], items: { type: 'string' } },
+      nullableObject: { type: ['object', 'null'], properties: {} },
+      numeric: { type: 'number' },
+      positional: { type: 'array', items: { type: 'string' } },
+    },
+  })
+})
+
+test('normalizeMcpSchema preserves supported composites and prunes unreachable definitions', async () => {
+  const { normalizeMcpSchema } = await import('../src/mcp-tools.js')
+  const normalized = normalizeMcpSchema({
+    type: 'object',
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    title: 'DropMe',
+    properties: {
+      union: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+      exact: { oneOf: [{ const: 'exact' }, { type: 'number' }] },
+      combined: { allOf: [{ type: 'string' }, { description: 'unrecognized' }] },
+      user: { $ref: '#/$defs/User' },
+      used: { $ref: '#/definitions/Used' },
+      map: {
+        additionalProperties: {
+          properties: { value: { anyOf: [{ type: 'string' }, { type: 'number' }] } },
+          required: ['value'],
+        },
+      },
+    },
+    required: ['user'],
+    additionalProperties: false,
+    $defs: {
+      User: {
+        type: 'object',
+        properties: { name: { $ref: '#/$defs/UserName' } },
+        required: ['name'],
+      },
+      UserName: { type: 'string' },
+      Unused: { type: 'integer' },
+      List: { type: 'array', items: { $ref: '#/$defs/Unused' } },
+    },
+    definitions: {
+      Used: { type: 'string' },
+      UnusedDef: { type: 'number' },
+    },
+  })
+  assert.deepEqual(normalized, {
+    type: 'object',
+    properties: {
+      combined: { allOf: [{ type: 'string' }, {}] },
+      exact: { oneOf: [{ type: 'string', enum: ['exact'] }, { type: 'number' }] },
+      map: {
+        type: 'object',
+        properties: {},
+        additionalProperties: {
+          type: 'object',
+          properties: { value: { anyOf: [{ type: 'string' }, { type: 'number' }] } },
+          required: ['value'],
+        },
+      },
+      union: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+      used: { $ref: '#/definitions/Used' },
+      user: { $ref: '#/$defs/User' },
+    },
+    required: ['user'],
+    additionalProperties: false,
+    $defs: {
+      User: {
+        type: 'object',
+        properties: { name: { $ref: '#/$defs/UserName' } },
+        required: ['name'],
+      },
+      UserName: { type: 'string' },
+    },
+    definitions: {
+      Used: { type: 'string' },
+    },
+  })
+  // Non-object definition tables and unsupported metadata are dropped.
+  assert.deepEqual(normalizeMcpSchema({
+    type: 'object',
+    properties: {},
+    $defs: ['bad'],
+    definitions: 'bad',
+    encrypted: true,
+  }), {
+    type: 'object',
+    properties: {},
+    encrypted: true,
+  })
+})
+
+test('normalizeMcpSchema compacts oversized schemas through official passes', async () => {
+  const { normalizeMcpSchema } = await import('../src/mcp-tools.js')
+  const truncated = normalizeMcpSchema({
+    type: 'object',
+    description: 'root description',
+    properties: {
+      parent: { $ref: '#/$defs/Parent' },
+      children: { type: 'array', items: { $ref: '#/$defs/Child' } },
+      markdown: { type: 'string', description: 'm'.repeat(80) },
+    },
+    $defs: {
+      Parent: {
+        type: 'object',
+        properties: { name: { type: 'string' } },
+      },
+      Child: {
+        type: 'object',
+        properties: { id: { type: 'string' } },
+      },
+    },
+  }, { maxSchemaBytes: 160 })
+  assert.deepEqual(truncated, {
+    type: 'object',
+    properties: {
+      children: { type: 'array', items: {} },
+      markdown: { type: 'string' },
+      parent: {},
+    },
+  })
+
+  const collapsed = normalizeMcpSchema({
+    type: 'object',
+    properties: {
+      a: {
+        type: 'object',
+        properties: {
+          b: {
+            type: 'object',
+            properties: {
+              c: { type: 'object', properties: { leaf: { type: 'string' } } },
+            },
+          },
+        },
+      },
+      union: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+      scalar: { type: 'string' },
+    },
+  }, { maxSchemaBytes: 1 })
+  assert.deepEqual(collapsed, {
+    type: 'object',
+    properties: {
+      a: {
+        type: 'object',
+        properties: {
+          b: {
+            type: 'object',
+            properties: { c: {} },
+          },
+        },
+      },
+      scalar: { type: 'string' },
+      union: {},
+    },
+  })
+})
+
+test('flat MCP specs and tool_search_output share normalizeMcpSchema', async () => {
+  const { normalizeMcpSchema } = await import('../src/mcp-tools.js')
+  const { toolSearchOutputPayload } = await import('../src/tool-search-output.js')
+  const parameters = {
+    properties: {
+      z: { const: 'z' },
+      a: { type: 'array' },
+    },
+  }
+  const expected = normalizeMcpSchema(parameters)
+  assert.deepEqual(expected, {
+    type: 'object',
+    properties: {
+      a: { type: 'array', items: { type: 'string' } },
+      z: { type: 'string', enum: ['z'] },
+    },
+  })
+  const specs = formatMcpToolSpecs([
+    { name: 'mcp__srv__do', description: 'Do', parameters },
+  ])
+  assert.deepEqual(specs[0].tools[0].parameters, expected)
+  const toolDefs = new Map([
+    ['mcp__srv__do', { name: 'mcp__srv__do', description: 'Do', parameters }],
+  ])
+  const payload = toolSearchOutputPayload(['mcp__srv__do'], toolDefs)
+  const namespace = payload.find((entry) => entry.name === 'mcp__srv')
+  assert.deepEqual(namespace.tools[0].parameters, expected)
+})

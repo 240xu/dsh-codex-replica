@@ -601,6 +601,36 @@ provider.
   `x-openai-internal-codex-responses-lite` header. `functions`/`clock`/
   `collaboration`/goals/message_user namespaces replay in history. Verified
   offline against the official gpt-6.3-astra golden and the RLite mock E2E.
+- **Runtime parity repair (post-secondary-verification)**: model assets resolve
+  by matched slug (prefix/namespace); unknown slugs use the official synthetic
+  `models-manager/prompt.md` profile (20,751 chars / 20,903 bytes) with
+  `defaultReasoningLevel:null`, `supportVerbosity:false`,
+  `applyPatchToolType:null`, `supportsSearchTool:false`. Per-model
+  `experimental_supported_tools`, `multi_agent_version` (V1 `multi_agent_v1`
+  surface / V2 collaboration / disabled), default V2 roles for models without
+  catalog role, `multi_agent_reasoning_effort`, persistent instructions and
+  turn budget are extracted from official models.json and applied in transport,
+  context, and shadow world-state. Custom `model_catalog_json`/`codexHome`
+  options flow through all profile/instruction lookups. `environment_context`
+  now includes rootId-scoped V2/V1 `<subagents>`, per-step world-state refresh,
+  cold-resume diff, global `$CODEX_HOME/AGENTS(.override).md`, correct
+  project-document joining, bridge-only `<codex_skills_catalog>` injection, and
+  persistent mode/deadline fragments. Classic/RLite tool surface honors
+  `[agents].enabled`/feature flags, official parallel-safe concurrency flags,
+  per-model async/clock/collaboration tools, MCP schema sanitization, service
+  tier feature filtering, goal budget persistence/max budget, view_image
+  modality/detail, and V1 wait_agent/request_user_input error semantics.
+  Subscription transport adds `x-codex-routing-hint`, captures/replays
+  same-turn `x-codex-turn-state`, drops HTTP `OpenAI-Beta`, treats
+  `incomplete/interrupted` as normal completion, bounds turn metadata to 8096
+  bytes and sanitizes SCP/helper git URLs; non-leading system updates are no
+  longer dropped. Official parity passes for the 14 RLite models' representative
+  cases (gpt-5.6-luna V1, gpt-6-astra, gpt-5.6-sol, namespaced gpt-6-luna),
+  unknown-model-xyz synthetic, update-plan, hooks-context, and classic/RLite
+  model switches; classic MCP flow parity (11 requests) also passes. A real
+  post-restart DSH Web bridge session (`codex-replica-subscription` +
+  `gpt-6-luna`) verified GPT-6 system prompt and `America/Los_Angeles`
+  environment_context end-to-end.
   Known residuals: MCP nested tools inside Code Mode are supported for eager
   MCP servers (on-demand loaders are not); Code Mode yielded cells are
   supported (`exec` returns `Script running with cell ID ...` on

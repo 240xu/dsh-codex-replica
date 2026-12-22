@@ -4,9 +4,14 @@
 // Host can load it without relying on HMR replacing the main preset plugin.
 
 import * as modelProfilesModule from './model-profiles.js'
+import * as presetConfigModule from './preset-config.js'
 
 export const name = 'codex-replica-prompt-instructions'
 export const inject = ['systemPrompt']
+
+const getPresetTransportConfig = typeof presetConfigModule.getPresetTransportConfig === 'function'
+  ? presetConfigModule.getPresetTransportConfig
+  : () => ({})
 
 const codexInstructionsForModel = typeof modelProfilesModule.codexInstructionsForModel === 'function'
   ? modelProfilesModule.codexInstructionsForModel
@@ -17,18 +22,32 @@ const codexInstructionsForModel = typeof modelProfilesModule.codexInstructionsFo
   }
 
 export function apply(ctx, config = {}) {
-  ctx.effect(() => ctx.systemPrompt.variable('codex_instructions', (context) => {
+  const shared = getPresetTransportConfig() ?? {}
+  const updatePlanEnabled = typeof shared.updatePlanEnabled === 'boolean'
+    ? shared.updatePlanEnabled
+    : config.enableUpdatePlan === true
+  const effective = { ...config, ...shared }
+  ctx.effect(() => {
+    try {
+      return ctx.systemPrompt.variable('codex_instructions', (context) => {
     let model = context?.modelSelection?.model
     if (typeof model !== 'string' || model.length === 0) {
       try { model = context?.agent?.model?.current?.()?.model } catch { model = undefined }
     }
     if (typeof model !== 'string' || model.length === 0) model = context?.agent?.options?.model
     return codexInstructionsForModel(model, {
-      updatePlanEnabled: config.enableUpdatePlan === true,
-      ...(typeof config.codexHome === 'string' ? { codexHome: config.codexHome } : {}),
-      ...(typeof config.codexProfile === 'string' ? { codexProfile: config.codexProfile } : {}),
-      ...(config.modelCatalogJson === undefined ? {} : { modelCatalogJson: config.modelCatalogJson }),
-      ...(config.env === undefined ? {} : { env: config.env }),
+      updatePlanEnabled,
+      ...(typeof effective.codexHome === 'string' ? { codexHome: effective.codexHome } : {}),
+      ...(typeof effective.codexProfile === 'string' ? { codexProfile: effective.codexProfile } : {}),
+      ...(effective.modelCatalogJson === undefined ? {} : { modelCatalogJson: effective.modelCatalogJson }),
+      ...(effective.env === undefined ? {} : { env: effective.env }),
     })
-  }), 'codex-replica: model-specific Codex instructions')
+      })
+    } catch (error) {
+      if (/already registered in this scope|already registered/i.test(String(error?.message ?? error))) {
+        return () => {}
+      }
+      throw error
+    }
+  }, 'codex-replica: model-specific Codex instructions')
 }

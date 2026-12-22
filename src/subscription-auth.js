@@ -15,7 +15,13 @@ import { Readable, pipeline } from 'node:stream'
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib'
 import tls from 'node:tls'
 import { requiresResponsesLite } from './model-profiles.js'
-import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING } from './codex-headers.js'
+import {
+  buildCodexResponseHeaders,
+  buildCodexRoutingHintHeader,
+  codexUserAgent,
+  CODEX_ACCEPT_ENCODING,
+  CODEX_ROUTING_HINT_HEADER,
+} from './codex-headers.js'
 
 export const SUBSCRIPTION_PROVIDER = 'openai-codex'
 export const SUBSCRIPTION_VAULT_KEY = 'codex-subscription/accounts'
@@ -567,7 +573,6 @@ export function subscriptionHeaders(auth, options = {}, config = {}, context = {
   const headers = {
     Authorization: `Bearer ${auth.access}`,
     'chatgpt-account-id': auth.accountId,
-    'OpenAI-Beta': 'responses=experimental',
     accept: 'text/event-stream',
     'content-type': 'application/json',
     'User-Agent': config.userAgent || codexUserAgent({ originator }),
@@ -580,14 +585,32 @@ export function subscriptionHeaders(auth, options = {}, config = {}, context = {
     ? context.responsesLite
     : !auxiliary
       && (config.responsesLite === true
-        || (config.responsesLite !== false && requiresResponsesLite(options.model)))
+        || (config.responsesLite !== false && requiresResponsesLite(options.model, {
+          codexHome: config.codexHome,
+          modelCatalogJson: config.modelCatalogJson,
+          codexProfile: config.codexProfile,
+        })))
   Object.assign(headers, buildCodexResponseHeaders({
     body,
     options,
     config,
     url: context?.url ?? subscriptionEndpoint(config),
     responsesLite,
+    turnState: context?.turnState ?? options?.turnState ?? config.__turnState,
   }))
+  const requestModel = typeof body?.model === 'string' && body.model.length > 0
+    ? body.model
+    : (typeof options?.model === 'string' && options.model.length > 0
+      ? options.model
+      : (typeof config.model === 'string' && config.model.length > 0 ? config.model : undefined))
+  const rawServiceTier = typeof body?.service_tier === 'string'
+    ? body.service_tier
+    : (typeof context?.serviceTier === 'string' ? context.serviceTier : undefined)
+  const serviceTier = rawServiceTier === undefined || rawServiceTier.length === 0 || rawServiceTier === 'default'
+    ? undefined
+    : rawServiceTier
+  const routingHint = buildCodexRoutingHintHeader({ model: requestModel, serviceTier })
+  if (routingHint !== undefined) headers[CODEX_ROUTING_HINT_HEADER] = routingHint
   if (auth.fedramp === true) headers['x-openai-fedramp'] = 'true'
   validateHeaderEntries(headers)
   return headers

@@ -24,6 +24,7 @@ import {
   applyV2WaitToolSpec,
   loadMultiAgentConfig,
 } from './multi-agent-config.js'
+import { effectiveMultiAgentVersion, loadGpt6Assets, profileFor } from './model-profiles.js'
 
 export const CODEX_TRANSPORT_DEFAULTS = Object.freeze({
   freeformApplyPatch: true,
@@ -120,6 +121,179 @@ export function mcpToolsDeferred(config = {}) {
     && config.toolSearch !== false
 }
 
+function loadEffectiveMultiAgentConfig(options, config = {}) {
+  if (options?.multiAgentConfig !== undefined) return options.multiAgentConfig
+  if (config?.multiAgentConfig !== undefined) return config.multiAgentConfig
+  if (config !== null && typeof config === 'object'
+    && (config.v2 !== undefined
+      || config.agentsEnabled !== undefined
+      || config.multiAgentEnabled !== undefined
+      || config.collabEnabled !== undefined
+      || config.agents !== undefined)) {
+    return config
+  }
+  return loadMultiAgentConfig({
+    codexHome: config?.codexHome,
+    profile: config?.codexProfile,
+    env: config?.env ?? process.env,
+    sessionFlagsToml: config?.sessionFlagsToml,
+  })
+}
+
+function modelProfileFromOptions(options = {}) {
+  const profile = options.modelProfile ?? options.profile
+  if (profile !== undefined) return profile
+  if (options !== null && typeof options === 'object'
+    && (Object.hasOwn(options, 'multiAgentVersion') || Object.hasOwn(options, 'useResponsesLite'))) {
+    return options
+  }
+  return undefined
+}
+
+/**
+ * Resolve the effective RLite multi-agent surface: 'v2' (collaboration),
+ * 'v1' (deferred multi_agent_v1 namespace), or 'disabled'. Honors the model
+ * profile's multi_agent_version plus runtime config overrides and review /
+ * child restrictions.
+ */
+export function rliteMultiAgentSurface(options = {}) {
+  const input = options !== null && typeof options === 'object' ? options : {}
+  let modelProfile = modelProfileFromOptions(input)
+  if (modelProfile === undefined && typeof input.model === 'string' && input.model.length > 0) {
+    modelProfile = profileFor(input.model, input)
+  }
+  const config = input.config ?? {}
+  let multiAgentConfig = input.multiAgentConfig ?? input.options?.multiAgentConfig ?? config.multiAgentConfig
+  if (multiAgentConfig === undefined
+    && (config.v2 !== undefined
+      || config.agentsEnabled !== undefined
+      || config.multiAgentEnabled !== undefined
+      || config.collabEnabled !== undefined
+      || config.agents !== undefined
+      || config.features !== undefined)) {
+    multiAgentConfig = config
+  }
+  if (input.isReview === true) return 'disabled'
+  const version = effectiveMultiAgentVersion(modelProfile ?? null, {
+    modelProfile,
+    multiAgentConfig,
+  })
+  if (version === 'disabled') return 'disabled'
+  if (input.legacyRliteSurface === true) {
+    return input.isSubagent === true ? 'disabled' : 'v1'
+  }
+  if (version === 'v1') {
+    return input.isSubagent === true ? 'disabled' : 'v1'
+  }
+  if (version === 'v2') {
+    if (multiAgentConfig?.v2?.disableNativeTools === true
+      || multiAgentConfig?.v2?.raw?.disable_native_tools === true) return 'disabled'
+    return 'v2'
+  }
+  return 'disabled'
+}
+
+/**
+ * Deferred `<tools>` namespace entries contributed by the RLite multi-agent
+ * surface. V1 surfaces expose multi_agent_v1 as a deferred namespace; V2
+ * surfaces send collaboration tools directly in additional_tools instead.
+ */
+export function rliteDeferredToolNamespaces(options = {}) {
+  if (rliteMultiAgentSurface(options) !== 'v1') return {}
+  return { multi_agent_v1: 'Tools for spawning and managing sub-agents.' }
+}
+
+function experimentalToolSet(modelProfile) {
+  if (modelProfile === undefined || modelProfile === null) return null
+  if (!Array.isArray(modelProfile.experimentalSupportedTools)) return null
+  return new Set(modelProfile.experimentalSupportedTools.filter((name) => typeof name === 'string'))
+}
+
+function experimentalAllowsTool(experimental, name) {
+  if (experimental === null) return true
+  if (name === 'request_user_input_async') {
+    return experimental.has('request_user_input_async') || experimental.has('send_user_message_async')
+  }
+  if (name === 'send_user_message_async') return experimental.has('send_user_message_async')
+  if (name === 'send_message_to_user_async') return experimental.has('send_message_to_user_async')
+  if (name === 'sleep' || name === 'curr_time' || name === 'clock__curr_time' || name === 'clock') {
+    return experimental.has('clock')
+  }
+  return true
+}
+
+function sendMessageToUserFeatureEnabled(options, config) {
+  let multiAgentConfig = options?.multiAgentConfig ?? config?.multiAgentConfig
+  if (multiAgentConfig === undefined
+    && (config?.v2 !== undefined
+      || config?.agentsEnabled !== undefined
+      || config?.multiAgentEnabled !== undefined
+      || config?.features !== undefined)) {
+    multiAgentConfig = config
+  }
+  return config?.enableSendMessageToUserAsync === true
+    || config?.features?.send_message_to_user_async === true
+    || config?.features?.sendMessageToUserAsync === true
+    || multiAgentConfig?.features?.sendMessageToUserAsync === true
+    || multiAgentConfig?.sendMessageToUserAsync === true
+}
+
+function canonicalAdditionalTools() {
+  return loadGpt6Assets('gpt-6.3-astra').additionalTools
+}
+
+function baseAdditionalToolsForSurface(rlite, surface) {
+  const source = Array.isArray(rlite?.additionalTools) ? rlite.additionalTools : []
+  if (surface === 'v2') {
+    const hasFunctions = source.some((namespace) => namespace?.name === 'functions')
+    const hasCollaboration = source.some((namespace) => namespace?.name === 'collaboration')
+    const hasListModels = source.some((namespace) =>
+      namespace?.name === 'functions'
+      && (namespace.tools ?? []).some((tool) => tool?.name === 'list_agent_models'))
+    if (hasFunctions && hasCollaboration && hasListModels) return source
+    return canonicalAdditionalTools()
+  }
+  if (source.some((namespace) => namespace?.name === 'functions')) return source
+  return canonicalAdditionalTools()
+}
+
+function filterAdditionalToolsForSurface(
+  additionalTools,
+  { options, isReview, isSubagent, surface, forkChild, profile, config },
+) {
+  const available = new Set((options?.tools ?? [])
+    .map((tool) => tool?.name)
+    .filter((name) => typeof name === 'string'))
+  const experimental = experimentalToolSet(profile)
+  const allowSendMessage = experimentalAllowsTool(experimental, 'send_message_to_user_async')
+    || sendMessageToUserFeatureEnabled(options ?? {}, config)
+  const restricted = isReview || (isSubagent && surface !== 'v2')
+  const filtered = []
+  for (const namespace of additionalTools ?? []) {
+    const namespaceName = namespace?.name
+    if (namespaceName === 'multi_agent_v1') continue
+    if (surface !== 'v2' && namespaceName === 'collaboration') continue
+    const tools = (namespace?.tools ?? []).filter((tool) => {
+      const name = tool?.name
+      if (typeof name !== 'string') return false
+      if (!available.has(name)) return false
+      if (name === 'request_user_input_async' && !experimentalAllowsTool(experimental, name)) return false
+      if (name === 'send_user_message_async' && !experimentalAllowsTool(experimental, name)) return false
+      if (name === 'send_message_to_user_async' && !allowSendMessage) return false
+      if ((name === 'sleep' || name === 'curr_time') && !experimentalAllowsTool(experimental, 'sleep')) return false
+      if (surface !== 'v2' && name === 'list_agent_models') return false
+      if (surface === 'v2' && name === 'list_agent_models' && isReview) return false
+      if (isReview && REVIEW_BLOCKED_TOOLS.has(name)) return false
+      if (restricted && RLITE_BLOCKED_TOOLS.has(name)) return false
+      if (isSubagent && surface === 'v2' && !forkChild && V2_NON_FORK_CHILD_BLOCKED_TOOLS.has(name)) return false
+      return true
+    })
+    if (tools.length === 0) continue
+    filtered.push(canonicalizeToolSpec({ ...namespace, type: namespace.type ?? 'namespace', tools }))
+  }
+  return filtered
+}
+
 export function filterRliteAdditionalTools(additionalTools, options, isReview, isSubagent, v2 = false, forkChild = false, legacyMultiAgent = false) {
   const available = new Set((options.tools ?? [])
     .map((tool) => tool?.name)
@@ -142,8 +316,12 @@ export function filterRliteAdditionalTools(additionalTools, options, isReview, i
   return filtered
 }
 
-export function codeModeExecEntries(tools, config, skillsToolsVisible) {
+export function codeModeExecEntries(tools, config, skillsToolsVisible, context = {}) {
   const list = Array.isArray(tools) ? tools : []
+  const modelProfile = modelProfileFromOptions(context)
+    ?? config?.__modelProfile
+    ?? config?.modelProfile
+  const experimental = experimentalToolSet(modelProfile)
   const builtinNamespaces = new Set(['clock', 'functions'])
   for (const tool of list) {
     const dshName = tool?.name
@@ -173,6 +351,8 @@ export function codeModeExecEntries(tools, config, skillsToolsVisible) {
     })
     if (resolved.namespace === 'goals' || resolved.namespace === 'message_user') continue
     const exposedName = CODEX_NESTED_TOOL_NAME_MAP.get(dshName) ?? dshName
+    if (exposedName === 'clock__curr_time'
+      && !experimentalAllowsTool(experimental, 'clock')) continue
     if (seen.has(exposedName)) continue
     seen.add(exposedName)
     entries.push({
@@ -219,6 +399,60 @@ export function addLegacyCodeModeToolSection(description, tool) {
   return `${description}${description.endsWith('\n') ? '' : '\n'}${section}`
 }
 
+function removeEmptyCodeModeNamespace(description, namespace) {
+  if (typeof description !== 'string' || description.length === 0) return description
+  const heading = `\n## ${namespace}\n`
+  let index = description.indexOf(heading)
+  if (index === -1) {
+    if (!description.startsWith(`## ${namespace}\n`)) return description
+    index = 0
+  }
+  const bodyStart = index + (index === 0 ? 0 : 1) + `## ${namespace}\n`.length
+  const rest = description.slice(bodyStart)
+  const next = /\n(?:## |# )/.exec(rest)
+  const bodyEnd = next === null ? rest.length : next.index
+  const body = rest.slice(0, bodyEnd)
+  if (/^### `/m.test(body)) return description
+  let removeStart = index === 0 ? 0 : index
+  while (removeStart > 0 && description[removeStart - 1] === '\n') removeStart -= 1
+  let removeEnd = bodyStart + bodyEnd
+  while (removeEnd < description.length && description[removeEnd] === '\n') removeEnd += 1
+  return `${description.slice(0, removeStart)}${description.slice(removeEnd)}`
+}
+
+function listAgentModelsToolDefinition(options = {}) {
+  const available = (options.tools ?? []).find((tool) => tool?.name === 'list_agent_models')
+  if (available !== undefined) return available
+  const canonical = canonicalAdditionalTools()
+    .find((namespace) => namespace?.name === 'functions')
+    ?.tools?.find((tool) => tool?.name === 'list_agent_models')
+  return canonical === undefined ? undefined : { name: canonical.name, description: canonical.description }
+}
+
+function adjustExecDescription(additionalTools, { surface, profile, options }) {
+  const experimental = experimentalToolSet(profile)
+  const allowClock = experimentalAllowsTool(experimental, 'clock')
+  return additionalTools.map((namespace) => {
+    if (namespace.name !== 'functions') return namespace
+    return {
+      ...namespace,
+      tools: (namespace.tools ?? []).map((tool) => {
+        if (tool?.name !== 'exec') return tool
+        let description = tool.description
+        if (!allowClock) {
+          description = removeCodeModeToolSection(description, 'clock__curr_time')
+          description = removeEmptyCodeModeNamespace(description, 'clock')
+        }
+        if (surface === 'v1') {
+          const listTool = listAgentModelsToolDefinition(options)
+          if (listTool !== undefined) description = addLegacyCodeModeToolSection(description, listTool)
+        }
+        return { ...tool, description }
+      }),
+    }
+  })
+}
+
 /**
  * Build the canonical RLite `additional_tools` namespace declarations for a
  * request. Mirrors the transport's request shaping so shadow transcripts can
@@ -236,29 +470,39 @@ export function buildRliteAdditionalTools({
   skillsToolsVisible = false,
 }) {
   if (rlite === undefined) return []
-  const v2Surface = modelProfile?.multiAgentVersion === 'v2'
-  let additionalTools = filterRliteAdditionalTools(
-    rlite.additionalTools,
+  const effectiveModelProfile = modelProfile
+    ?? options.modelProfile
+    ?? options.profile
+    ?? config.__modelProfile
+    ?? config.modelProfile
+  const multiAgentConfig = loadEffectiveMultiAgentConfig(options, config)
+  const surface = rliteMultiAgentSurface({
+    modelProfile: effectiveModelProfile ?? { multiAgentVersion: 'v2' },
+    config,
+    multiAgentConfig,
+    isReview,
+    isSubagent,
+    legacyRliteSurface,
+  })
+  const v2Surface = surface === 'v2'
+  const baseTools = baseAdditionalToolsForSurface(rlite, surface)
+  let additionalTools = filterAdditionalToolsForSurface(baseTools, {
     options,
     isReview,
     isSubagent,
-    v2Surface,
-    forkSnapshot !== undefined,
-    legacyRliteSurface,
-  )
-  const multiAgentConfig = options.multiAgentConfig ?? loadMultiAgentConfig({
-    codexHome: config.codexHome,
-    profile: config.codexProfile,
-    env: config.env ?? process.env,
-    sessionFlagsToml: config.sessionFlagsToml,
+    surface,
+    forkChild: forkSnapshot !== undefined,
+    profile: effectiveModelProfile,
+    config,
   })
   if (v2Surface) {
-    const multiAgentNamespace = typeof multiAgentConfig.v2.toolNamespace === 'string' && multiAgentConfig.v2.toolNamespace.length > 0
-      ? multiAgentConfig.v2.toolNamespace
+    const v2Config = multiAgentConfig?.v2 ?? {}
+    const multiAgentNamespace = typeof v2Config.toolNamespace === 'string' && v2Config.toolNamespace.length > 0
+      ? v2Config.toolNamespace
       : 'collaboration'
     additionalTools = additionalTools
       .map((namespace) => {
-        if (namespace.name === 'functions' && multiAgentConfig.v2.exposeSpawnAgentModelOverrides === false) {
+        if (namespace.name === 'functions' && v2Config.exposeSpawnAgentModelOverrides === false) {
           const tools = (namespace.tools ?? []).filter((tool) => tool?.name !== 'list_agent_models')
           return tools.length > 0 ? { ...namespace, tools } : undefined
         }
@@ -271,15 +515,20 @@ export function buildRliteAdditionalTools({
         ...namespace,
         name: multiAgentNamespace,
         tools: (namespace.tools ?? [])
-          .filter((tool) => !(multiAgentConfig.v2.waitAgentEnabled === false && tool?.name === 'wait_agent'))
-          .filter((tool) => !(multiAgentConfig.v2.disableDirectMessage === true
+          .filter((tool) => !(v2Config.waitAgentEnabled === false && tool?.name === 'wait_agent'))
+          .filter((tool) => !(v2Config.disableDirectMessage === true
             && (tool?.name === 'send_message' || tool?.name === 'followup_task')))
-          .map((tool) => applyV2WaitToolSpec(applyV2SpawnToolSpec(tool, multiAgentConfig), multiAgentConfig)),
+          .map((tool) => applyV2WaitToolSpec(applyV2SpawnToolSpec(tool, multiAgentConfig ?? { v2: v2Config }), multiAgentConfig ?? { v2: v2Config })),
       })
-    if (multiAgentConfig.v2.waitAgentEnabled === false) {
+    if (v2Config.waitAgentEnabled === false) {
       additionalTools = additionalTools.filter((namespace) => (namespace.tools ?? []).length > 0)
     }
   }
+  additionalTools = adjustExecDescription(additionalTools, {
+    surface,
+    profile: effectiveModelProfile,
+    options,
+  })
   const newContextTool = (options.tools ?? []).find((tool) => tool?.name === 'new_context')
   if (newContextTool !== undefined) {
     const spec = canonicalizeToolSpec({
@@ -298,19 +547,6 @@ export function buildRliteAdditionalTools({
       else tools.splice(listIndex, 0, spec)
       return { ...namespace, tools }
     })
-  }
-  if (legacyRliteSurface) {
-    const listAgentTool = (options.tools ?? []).find((tool) => tool?.name === 'list_agent_models')
-    if (listAgentTool !== undefined) {
-      additionalTools = additionalTools.map((namespace) => namespace.name !== 'functions'
-        ? namespace
-        : {
-          ...namespace,
-          tools: namespace.tools.map((tool) => tool.name !== 'exec'
-            ? tool
-            : { ...tool, description: addLegacyCodeModeToolSection(tool.description, listAgentTool) }),
-        })
-    }
   }
   if (codeModeAllToolsSchemaEnabled(config)) {
     additionalTools = additionalTools.map((namespace) => {
@@ -333,8 +569,10 @@ export function buildRliteAdditionalTools({
   for (const name of directNames) {
     if (represented.has(name)) continue
     if (name.startsWith('mcp__') || name.startsWith('skills__') || RLITE_ONLY_TOOLS.has(name)) continue
+    if (!experimentalAllowsTool(experimentalToolSet(effectiveModelProfile), name)) continue
+    if (surface !== 'v2' && name === 'list_agent_models') continue
     if (isReview && REVIEW_BLOCKED_TOOLS.has(name)) continue
-    if (isSubagent && !v2Surface && SUBAGENT_BLOCKED_TOOLS.has(name)) continue
+    if (isSubagent && surface !== 'v2' && SUBAGENT_BLOCKED_TOOLS.has(name)) continue
     const tool = availableTools.get(name)
     if (tool === undefined) continue
     represented.add(name)
@@ -357,7 +595,7 @@ export function buildRliteAdditionalTools({
     }
   }
   if (skillsToolsVisible || additionalTools.some((namespace) => namespace.name === 'functions')) {
-    const entries = codeModeExecEntries(options.tools, config, skillsToolsVisible)
+    const entries = codeModeExecEntries(options.tools, config, skillsToolsVisible, { modelProfile: effectiveModelProfile })
     if (entries.length > 0) {
       const builtinNamespaces = entries[0].builtinNamespaces
       const prefixes = resolveDescriptionPrefixes(config, { builtinNamespaces })

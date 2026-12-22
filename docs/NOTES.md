@@ -1030,6 +1030,48 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     remain readable); model-visible `environment_context` still contains only
     `<timezone>` and derived `<current_date>`. Unit suite 714 tests pass, mock
     E2E 4/4 pass, and live-instance verification was repeated afterward.
+44. [x] **Runtime parity repair wave (secondary-verification net P1/P2)** —
+    Implemented the approved repair plan across model profiles, context, tools,
+    and transport:
+    - model assets resolve by matched slug (prefix/namespace); official
+      synthetic profile/prompt for unknown slugs; per-model
+      `experimental_supported_tools` / `multi_agent_version` / default V2 roles /
+      `multi_agent_reasoning_effort` / persistent instructions+budget extracted
+      into assets and consumed by RLite and classic paths; V1 RLite
+      `multi_agent_v1` surface; persistent/ultra wire mapping
+      (`persistent→disabled`, `ultra→xhigh/max`) and `<persistent_mode>` /
+      deadline world-state; custom model catalog options delivered through
+      transport/context/shadow/prompt row.
+    - context runtime: real DSH `AgentModel` model extraction so V2
+      `<subagents>` renders; rootId-scoped subagent paths; shadow `<subagents>`
+      and unavailable/no-env environment; AGENTS project separation + global
+      `$CODEX_HOME/AGENTS(.override).md`; per-step world-state refresh and
+      cold-resume diff; manual token-budget reset proxy timezone; hook shadow
+      async timezone; effort-only `<multi_agent_mode>` update; SessionStart
+      source queue (`compact`/`fork`/`clear`) and role `agent_type` in hooks;
+      official additional-writable-root metadata ordering; bridge-only
+      `<codex_skills_catalog>` catalog injection.
+    - tools/loop: official MCP JSON-schema sanitize (const→enum, empty
+      properties, $defs, compression, namespace duplicate-key fix);
+      `[agents].enabled`/`features.multi_agent`/`multi_agent_v2` and
+      `default_subagent_model`/effort; official parallel-safe tool set; goal
+      `budgetLimited` cold recovery + `[goals].max_goal_token_budget`; V1
+      wait_agent UUID validation; request_user_input error ordering; view_image
+      modality/detail; expose_spawn_agent_service_tier/service_tier_enabled.
+    - protocol: subscription `x-codex-routing-hint` and same-turn
+      `x-codex-turn-state` replay, HTTP `OpenAI-Beta` removed; interrupted
+      incomplete as normal completion; 8096-byte turn metadata bounding and
+      SanitizedGitUrl SCP/helper handling; mid-conversation system updates no
+      longer dropped; parity harness profile-driven effort and single-source
+      update-plan config.
+    Verification: unit suite 789 pass; mock E2E 4/4 pass; official parity
+    passes for gpt-5.5, gpt-6.3-astra, gpt-6-astra, gpt-5.6-sol, gpt-5.6-luna,
+    openai-codex/gpt-6-luna, unknown-model-xyz, update-plan, hooks-context,
+    model-switch-classic/rlite. Live `dsh-web` restarted at 04:13 PST with
+    current working tree; a real post-restart bridge session
+    (`provider=codex-replica-subscription`, `gpt-6-luna`) verified the GPT-6
+    system prompt (17,792 chars), `America/Los_Angeles` environment_context,
+    and a normal assistant reply. The temporary session was cleaned afterward.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

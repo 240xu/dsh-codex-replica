@@ -8,7 +8,7 @@
 
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { basename, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -32,6 +32,7 @@ import {
   buildRliteAdditionalTools,
   mcpToolMode,
   mcpToolsDeferred,
+  rliteDeferredToolNamespaces,
 } from './rlite-tools.js'
 export { CODEX_TRANSPORT_DEFAULTS }
 export { canonicalizeJsonSchema, canonicalizeToolSpec }
@@ -77,10 +78,14 @@ import { recallImageRecord } from './image-originals.js'
 import { recallCodeModeGoalObjective, recallCodeModeNotificationRecordsForHistory } from './code-mode-notify.js'
 import { lookupChildFork, rememberRequestInput, rememberResponseToolItems } from './fork-history.js'
 import {
+  codexInstructionsForModel,
   loadGpt6Assets,
+  normalizeReasoningEffortForModel,
   profileFor,
   requiresResponsesLite,
+  resolveReasoningEffortForModel,
   resolveReviewModelProfile,
+  syntheticInstructionsText,
 } from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import {
@@ -102,7 +107,7 @@ import {
 } from './subscription-proxy.js'
 import { serviceTierForSession, spawnedAgentSettings } from './multi-agent-runtime.js'
 import * as multiAgentConfigModule from './multi-agent-config.js'
-import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING } from './codex-headers.js'
+import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING, CODEX_TURN_STATE_HEADER } from './codex-headers.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
 // loadable (HMR can re-import this file before exec-sessions is evicted).
@@ -140,12 +145,30 @@ function normalizeBasePrompt(base, updatePlanEnabled = false) {
     }
   }
   if (pinnedInstructions === null) return base
-  const pinned = base.trimEnd() === pinnedInstructions.trimEnd() ? pinnedInstructions : base
+  let pinned = pinnedInstructions
   if (updatePlanEnabled === true && !pinned.includes(UPDATE_PLAN_CHECKLIST_LINE)) {
     const anchor = '- Once you have enough context, and if the work is substantial, you offer a longer plan. This is the only user update that may run past two sentences and include formatting.\n'
-    if (pinned.includes(anchor)) return pinned.replace(anchor, `${anchor}${UPDATE_PLAN_CHECKLIST_LINE}\n`)
+    if (pinned.includes(anchor)) pinned = pinned.replace(anchor, `${anchor}${UPDATE_PLAN_CHECKLIST_LINE}\n`)
   }
-  return pinned
+  if (typeof base !== 'string') return pinned
+  const trimmedBase = base.trimEnd()
+  if (trimmedBase === pinned.trimEnd() || trimmedBase === pinnedInstructions.trimEnd()) return pinned
+  return base
+}
+
+function normalizeSyntheticBasePrompt(base, updatePlanEnabled = false) {
+  const canonical = syntheticInstructionsText(updatePlanEnabled === true)
+  if (typeof base !== 'string' || base.trimEnd().length === 0) return canonical
+  if (canonical.length > 0 && base.trimEnd() === canonical.trimEnd()) return canonical
+  return base
+}
+
+function catalogOptionsFor(config) {
+  return {
+    codexHome: config?.codexHome,
+    modelCatalogJson: config?.modelCatalogJson,
+    codexProfile: config?.codexProfile,
+  }
 }
 const APPLY_PATCH_FREEFORM_DESCRIPTION =
   'The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.'
@@ -366,14 +389,22 @@ const SYNTHETIC_TOOL_ORDER = Object.freeze([
   'apply_patch',
   'view_image',
   'list_agent_models',
-  'tool_search',
-  'web_search',
-  'spawn_agent',
-  'send_input',
-  'wait_agent',
   'close_agent',
   'resume_agent',
+  'send_input',
+  'spawn_agent',
+  'wait_agent',
+  'create_goal',
+  'get_goal',
+  'update_goal',
+  'tool_search',
+  'web_search',
 ])
+
+const DSH_PROVIDER_REASONING_LEVELS = Object.freeze([
+  'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
+])
+const DSH_PROVIDER_REASONING_LEVEL_SET = new Set(DSH_PROVIDER_REASONING_LEVELS)
 
 function wrapMultiAgentTag(text, tag) {
   const value = String(text ?? '')
@@ -468,21 +499,201 @@ function gitOutput(args, cwd) {
   }
 }
 
-function sanitizeGitUrl(url) {
-  const value = String(url).trim()
-  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/]*)(.*)$/.exec(value)
-  if (match === null) return value
-  const [, scheme, authority, rest] = match
-  const at = authority.lastIndexOf('@')
-  if (at === -1) return value
-  const user = authority.slice(0, at)
-  const host = authority.slice(at + 1)
-  if (scheme === 'ssh' && user === 'git') return value
-  return `${scheme}://${host}${rest}`
+function validGitHost(host) {
+  if (host.length === 0) return true
+  if (host.startsWith('[')) {
+    const end = host.indexOf(']')
+    if (end === -1) return false
+    const inner = host.slice(1, end)
+    if (inner.length === 0 || !/^[0-9A-Fa-f:.%]+$/.test(inner)) return false
+    const suffix = host.slice(end + 1)
+    return suffix.length === 0 || /^:\d+$/.test(suffix)
+  }
+  if (host.includes('[') || host.includes(']')) return false
+  if (/[\s\x00-\x1f\x7f]/.test(host)) return false
+  return true
+}
+
+/**
+ * Port of Codex's `SanitizedGitUrl::try_from` (rust-v0.179.0): strip all
+ * credentials, keep the conventional SSH `git@` transport identity, preserve
+ * remote-helper prefixes (rejecting whitespace command payloads), and handle
+ * both URL and SCP-style remotes. Returns undefined for malformed remotes so
+ * callers can drop them like Codex's remote collector.
+ */
+export function sanitizeGitUrl(url) {
+  if (typeof url !== 'string') return undefined
+  const original = url
+  let address = url
+  let peeled = false
+  while (true) {
+    const separator = address.indexOf('::')
+    if (separator <= 0) break
+    const transport = address.slice(0, separator)
+    if (!/^[A-Za-z0-9+.-]+$/.test(transport)) break
+    const nested = address.slice(separator + 2)
+    if (!peeled && /\s/.test(nested)) return undefined
+    peeled = true
+    address = nested
+  }
+  const helperPrefix = original.slice(0, original.length - address.length)
+  const value = address
+  if (value.length === 0) return undefined
+
+  if (value.includes('://')) {
+    const split = value.indexOf('://')
+    const scheme = value.slice(0, split)
+    if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme)) return undefined
+    const lowerScheme = scheme.toLowerCase()
+    const rest = value.slice(split + 3)
+    let authorityEnd
+    if (lowerScheme === 'http' || lowerScheme === 'https') {
+      const match = /[/?#]/.exec(rest)
+      authorityEnd = match === null ? rest.length : match.index
+    } else {
+      const slash = rest.indexOf('/')
+      authorityEnd = slash === -1 ? rest.length : slash
+    }
+    const authority = rest.slice(0, authorityEnd)
+    const path = rest.slice(authorityEnd)
+    const at = authority.lastIndexOf('@')
+    const host = at === -1 ? authority : authority.slice(at + 1)
+    if (!validGitHost(host)) return undefined
+    if (host.length === 0 && (at !== -1 || lowerScheme === 'http' || lowerScheme === 'https'
+      || lowerScheme === 'ssh' || lowerScheme === 'git')) return undefined
+    if (at === -1) return original
+    const userinfo = authority.slice(0, at)
+    const colon = userinfo.indexOf(':')
+    const username = colon === -1 ? userinfo : userinfo.slice(0, colon)
+    const hasPassword = colon !== -1
+    const preserveSshGitUser = lowerScheme === 'ssh' && username === 'git'
+    if (preserveSshGitUser && !hasPassword) return original
+    const user = preserveSshGitUser ? 'git@' : ''
+    return `${helperPrefix}${scheme}://${user}${host}${path}`
+  }
+
+  if (peeled && value.startsWith('::')) return undefined
+  const ipv6 = /^([^@]+)@\[([^\]]*)\]:([\s\S]+)$/.exec(value)
+  if (ipv6 !== null) {
+    const [, user, host, path] = ipv6
+    if (host.length === 0 || !/^[0-9A-Fa-f:.%]+$/.test(host)) return undefined
+    if (user === 'git') return original
+    return `${helperPrefix}[${host}]:${path}`
+  }
+  if (value.includes('@')) {
+    if (/^[^@]+@\[/.test(value)) return undefined
+    const scp = /^([^@]+)@([^@/:]+):([\s\S]+)$/.exec(value)
+    if (scp === null) return undefined
+    const [, user, host, path] = scp
+    if (user.length === 0 || host.length === 0 || path.length === 0) return undefined
+    if (user === 'git') return original
+    return `${helperPrefix}${host}:${path}`
+  }
+  return original
 }
 
 function compareSchemaMapKey(left, right) {
   return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))
+}
+
+const MAX_TURN_METADATA_BYTES = 8096
+
+function workspaceWithRemotes(workspace, remotes) {
+  const entries = []
+  if (remotes !== undefined) entries.push(['associated_remote_urls', remotes])
+  for (const key of ['latest_git_commit_hash', 'has_changes']) {
+    if (Object.hasOwn(workspace, key)) entries.push([key, workspace[key]])
+  }
+  for (const key of Object.keys(workspace)) {
+    if (key !== 'associated_remote_urls' && key !== 'latest_git_commit_hash' && key !== 'has_changes') {
+      entries.push([key, workspace[key]])
+    }
+  }
+  return Object.fromEntries(entries)
+}
+
+/**
+ * Codex bounds `client_metadata["x-codex-turn-metadata"]` to 8096 bytes by
+ * fitting complete associated remote URLs (never truncating a URL) in the
+ * official stable order: origin first, then shortest entry, then path and
+ * remote name. Non-remote metadata is always reserved first.
+ */
+function boundedTurnMetadataJson(metadata) {
+  const full = toAsciiJsonString(metadata)
+  if (Buffer.byteLength(full, 'utf8') <= MAX_TURN_METADATA_BYTES) return full
+  const workspaces = metadata?.workspaces
+  if (workspaces === null || typeof workspaces !== 'object' || Array.isArray(workspaces)) return full
+  const paths = Object.keys(workspaces)
+  if (paths.length === 0) return full
+
+  const baseWorkspaces = {}
+  const candidates = []
+  let hasRemoteCandidates = false
+  for (const path of paths) {
+    const workspace = workspaces[path]
+    if (workspace === null || typeof workspace !== 'object' || Array.isArray(workspace)) {
+      baseWorkspaces[path] = workspace
+      continue
+    }
+    const remotes = workspace.associated_remote_urls
+    if (remotes === undefined || remotes === null || typeof remotes !== 'object' || Array.isArray(remotes)) {
+      baseWorkspaces[path] = workspace
+      continue
+    }
+    const names = Object.keys(remotes)
+    if (names.length === 0) {
+      baseWorkspaces[path] = workspaceWithRemotes(workspace, {})
+      continue
+    }
+    hasRemoteCandidates = true
+    const withoutRemotes = workspaceWithRemotes(workspace, undefined)
+    const withEmpty = workspaceWithRemotes(workspace, {})
+    const firstMapOverhead = Buffer.byteLength(toAsciiJsonString(withEmpty), 'utf8')
+      - Buffer.byteLength(toAsciiJsonString(withoutRemotes), 'utf8')
+    baseWorkspaces[path] = withoutRemotes
+    for (const name of names) {
+      const value = remotes[name]
+      if (typeof value !== 'string') continue
+      const entryLen = Buffer.byteLength(toAsciiJsonString([name, value]), 'utf8') - 2
+      candidates.push({ path, name, value, entryLen, firstMapOverhead })
+    }
+  }
+  const projectedMetadata = { ...metadata, workspaces: baseWorkspaces }
+  let projectedLen = Buffer.byteLength(toAsciiJsonString(projectedMetadata), 'utf8')
+  if (projectedLen > MAX_TURN_METADATA_BYTES || !hasRemoteCandidates || candidates.length === 0) return full
+
+  candidates.sort((left, right) => {
+    const leftOrigin = left.name === 'origin' ? 0 : 1
+    const rightOrigin = right.name === 'origin' ? 0 : 1
+    return leftOrigin - rightOrigin
+      || left.entryLen - right.entryLen
+      || compareSchemaMapKey(left.path, right.path)
+      || compareSchemaMapKey(left.name, right.name)
+  })
+  const retained = new Map()
+  for (const candidate of candidates) {
+    const existing = retained.get(candidate.path)
+    const overhead = existing !== undefined ? 1 : candidate.firstMapOverhead
+    if (candidate.entryLen + overhead <= MAX_TURN_METADATA_BYTES - projectedLen) {
+      projectedLen += candidate.entryLen + overhead
+      if (existing === undefined) retained.set(candidate.path, new Map([[candidate.name, candidate.value]]))
+      else existing.set(candidate.name, candidate.value)
+    }
+  }
+  const finalWorkspaces = {}
+  for (const path of paths) {
+    const selected = retained.get(path)
+    if (selected === undefined) {
+      finalWorkspaces[path] = baseWorkspaces[path]
+      continue
+    }
+    const remotes = {}
+    for (const [name, value] of [...selected.entries()].sort((left, right) => compareSchemaMapKey(left[0], right[0]))) {
+      remotes[name] = value
+    }
+    finalWorkspaces[path] = workspaceWithRemotes(workspaces[path], remotes)
+  }
+  return toAsciiJsonString({ ...metadata, workspaces: finalWorkspaces })
 }
 
 /**
@@ -538,7 +749,8 @@ function collectWorkspaceMetadataUncached(cwd, includeChanges) {
       const key = line.slice(0, space)
       const name = key.slice('remote.'.length, -'.url'.length)
       if (name.length === 0) continue
-      remotes[name] = sanitizeGitUrl(line.slice(space + 1))
+      const sanitized = sanitizeGitUrl(line.slice(space + 1))
+      if (sanitized !== undefined) remotes[name] = sanitized
     }
     if (Object.keys(remotes).length > 0) {
       const sortedRemotes = {}
@@ -640,6 +852,40 @@ function ensureSessionState(config, sessionId) {
   if (sessionState.turnTrigger === undefined) sessionState.turnTrigger = 'exec'
   if (sessionState.windowNumber === undefined) sessionState.windowNumber = 0
   return sessionState
+}
+
+function turnStateOwner(config, subscriptionAuth, apiKey) {
+  if (config.auth === 'subscription') {
+    return `subscription:${subscriptionAuth?.accountId ?? ''}`
+  }
+  const keyFingerprint = typeof apiKey === 'string' && apiKey.length > 0
+    ? createHash('sha256').update(apiKey).digest('hex')
+    : ''
+  return `api-key:${config.baseURL ?? ''}:${keyFingerprint}`
+}
+
+function prepareTurnState(config, sessionId, body, owner, auxiliary) {
+  if (auxiliary || sessionId === undefined || sessionId === null) return undefined
+  const sessionState = ensureSessionState(config, String(sessionId))
+  const turnId = body?.client_metadata?.turn_id ?? sessionState.turnId
+  if (typeof turnId !== 'string' || turnId.length === 0) return undefined
+  if (sessionState.turnState !== undefined
+    && (sessionState.turnState.turnId !== turnId || sessionState.turnState.owner !== owner)) {
+    delete sessionState.turnState
+  }
+  return { sessionState, turnId, owner }
+}
+
+function captureTurnState(turnStateContext, response) {
+  if (turnStateContext === undefined) return
+  if (turnStateContext.sessionState.turnState !== undefined) return
+  const raw = response?.headers?.get?.(CODEX_TURN_STATE_HEADER)
+  if (typeof raw !== 'string' || raw.length === 0) return
+  turnStateContext.sessionState.turnState = {
+    turnId: turnStateContext.turnId,
+    owner: turnStateContext.owner,
+    token: raw,
+  }
 }
 
 function syncSessionWindowFromEvents(ctx, sessionId, config) {
@@ -996,13 +1242,16 @@ function splitBaseAndPermissions(systemText) {
   return [base, permissions].filter((part) => part.trim().length > 0)
 }
 
-function convertToolSchema(tool, config) {
+function convertToolSchema(tool, config, modelProfile) {
   if (tool.name === 'web_search' && config.hostedWebSearch === true) {
-    return {
+    const webSearch = {
       type: 'web_search',
       external_web_access: networkAccessEnabled(config.__policy),
-      search_content_types: ['text', 'image'],
     }
+    if ((modelProfile?.webSearchToolType ?? 'text_and_image') === 'text_and_image') {
+      webSearch.search_content_types = ['text', 'image']
+    }
+    return webSearch
   }
   if (tool.name === 'tool_search' && config.toolSearch === true) {
     return {
@@ -1178,10 +1427,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   })
   const reviewModel = isReview ? resolveReviewModel(config) : undefined
   const effectiveModel = reviewModel ?? options.model
+  const catalogOptions = catalogOptionsFor(config)
   const reviewProfile = reviewModel === undefined ? undefined : resolveReviewModelProfile(reviewModel)
   const modelProfile = config.__modelProfile !== undefined && reviewModel === undefined
     ? config.__modelProfile
-    : (reviewProfile?.profile ?? profileFor(effectiveModel))
+    : (reviewProfile?.profile ?? profileFor(effectiveModel, catalogOptions))
   const tokenBudgetConfig = resolveTokenBudgetForModel(effectiveModel, { config })
   const tokenBudgetProfile = tokenBudgetConfig === undefined
     ? undefined
@@ -1190,12 +1440,18 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     && tokenBudgetProfile?.contextWindow !== undefined
   const useResponsesLite = config.responsesLite === true
     || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
-  const rlite = useResponsesLite ? loadGpt6Assets(effectiveModel) : undefined
+  const rlite = useResponsesLite ? loadGpt6Assets(effectiveModel, catalogOptions) : undefined
   const windowBaseModel = typeof config.__windowBaseModel === 'string' && config.__windowBaseModel.length > 0
     ? config.__windowBaseModel
     : effectiveModel
   const baseRlite = useResponsesLite
-    ? (windowBaseModel === effectiveModel ? rlite : loadGpt6Assets(windowBaseModel))
+    ? (windowBaseModel === effectiveModel ? rlite : loadGpt6Assets(windowBaseModel, catalogOptions))
+    : undefined
+  const windowBaseInstructions = windowBaseModel !== effectiveModel
+    ? codexInstructionsForModel(windowBaseModel, {
+      updatePlanEnabled: config.updatePlanEnabled === true,
+      ...catalogOptions,
+    })
     : undefined
   const stateSession = options.sessionId === undefined
     ? undefined
@@ -1204,7 +1460,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   // classic (V1) session that switches to a Responses Lite model keeps the V1
   // deferred multi_agent_v1 surface instead of the RLite collaboration tools.
   const pinnedMultiAgentVersion = stateSession?.pinnedMultiAgentVersion
-    ?? (profileFor(effectiveModel)?.multiAgentVersion === 'v2' ? 'v2' : 'v1')
+    ?? (profileFor(effectiveModel, catalogOptions)?.multiAgentVersion === 'v2' ? 'v2' : 'v1')
   const legacyRliteSurface = rlite !== undefined && !isReview
     && pinnedMultiAgentVersion === 'v1' && modelProfile?.multiAgentVersion === 'v2'
   // Official normalize_image_detail: Responses Lite omits detail; classic
@@ -1291,7 +1547,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       effort: requestedEffort,
       defaulted: config.__reasoningEffortDefaulted === true,
     })
-  const effort = adjustedEffort ?? defaultEffort
+  const rawEffort = adjustedEffort ?? defaultEffort
+  const effort = normalizeReasoningEffortForModel(effectiveModel, rawEffort, catalogOptions)
+  const wireEffort = resolveReasoningEffortForModel(effectiveModel, effort, catalogOptions)
   const windowBaseEffort = typeof config.__windowBaseEffort === 'string' && config.__windowBaseEffort.length > 0
     ? config.__windowBaseEffort
     : effort
@@ -1305,10 +1563,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   if (systemText.length > 0 && !forkParentHistory) {
     const parts = splitBaseAndPermissions(systemText)
     if (parts.length > 0) {
-      const customInstructions = isReview ? undefined : customInstructionsTemplate(effectiveModel)
-      const base = isReview
-        ? reviewRubricText()
-        : customInstructions ?? (baseRlite ? baseRlite.instructions : normalizeBasePrompt(parts[0], config.updatePlanEnabled === true))
+      const customInstructions = isReview ? undefined : customInstructionsTemplate(effectiveModel, catalogOptions)
+      let base
+      if (isReview) base = reviewRubricText()
+      else if (typeof windowBaseInstructions === 'string' && windowBaseInstructions.length > 0) base = windowBaseInstructions
+      else if (customInstructions !== undefined) base = customInstructions
+      else if (modelProfile?.synthetic === true) base = normalizeSyntheticBasePrompt(parts[0], config.updatePlanEnabled === true)
+      else if (baseRlite !== undefined) base = baseRlite.instructions
+      else base = normalizeBasePrompt(parts[0], config.updatePlanEnabled === true)
       input.push({
         type: 'message',
         id: stableId('msg', base),
@@ -1382,7 +1644,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     // Codex appends the deferred-tool-namespace context to the same
     // developer message as the permissions instructions; enabled by default
     // (toolsContext:false opts out for backends without deferred namespaces).
-    if (config.toolsContext === true) {
+    if (config.toolsContext === true && modelProfile?.synthetic !== true) {
       const last = input[input.length - 1]
       if (last?.role === 'developer' && Array.isArray(last.content)) {
         let toolsText
@@ -1401,8 +1663,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           if (['request_user_input', 'request_user_input_async'].some((name) => available.has(name))) {
             base.set('message_user', 'Ask the user questions.')
           }
-          if (legacyRliteSurface) {
-            base.set('multi_agent_v1', 'Tools for spawning and managing sub-agents.')
+          for (const [name, description] of Object.entries(rliteDeferredToolNamespaces({
+            modelProfile, config, multiAgentConfig, isReview, isSubagent, legacyRliteSurface,
+          }))) {
+            base.set(name, description)
           }
           const lines = mergeNamespaceEntries(base, options.tools, config)
           if (lines.length > 0) {
@@ -1733,6 +1997,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const flushRliteWorldState = () => {
     while (pendingRliteWorldState.length > 0) input.push(pendingRliteWorldState.shift())
   }
+  const modelSwitchTexts = []
+  for (const message of options.messages ?? []) {
+    if (message?.source?.kind !== MODEL_SWITCH_SOURCE_KIND) continue
+    const texts = Array.isArray(message.content)
+      ? message.content
+        .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text)
+      : [textOfContent(message.content)]
+    for (const text of texts) if (typeof text === 'string' && text.length > 0) modelSwitchTexts.push(text)
+  }
   for (; index < (options.messages?.length ?? 0); index++) {
     const message = options.messages[index]
     if (pendingRliteWorldState.length > 0 && message?.source?.kind !== 'codex-token-budget') {
@@ -1761,6 +2035,32 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         continue
       }
       if (message.role === 'user' || message.role === 'developer') continue
+    }
+    if (message.role === 'system') {
+      const rawTexts = Array.isArray(message.content)
+        ? message.content
+          .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+          .map((block) => block.text)
+        : [textOfContent(message.content)]
+      let texts = rawTexts.filter((text) => typeof text === 'string' && text.trim().length > 0)
+      if (modelSwitchTexts.length > 0) {
+        texts = texts.filter((text) => {
+          const trimmed = text.trim()
+          if (/^(?:From this point onward,|The (?:following replaces the earlier instructions from|earlier instructions from ))/.test(trimmed)) {
+            return false
+          }
+          return !modelSwitchTexts.some((switchText) => switchText.includes(trimmed))
+        })
+      }
+      if (texts.length > 0) {
+        input.push({
+          type: 'message',
+          id: stableId('msg', texts.join('\n')),
+          role: 'developer',
+          content: texts.map((text) => ({ type: 'input_text', text })),
+        })
+      }
+      continue
     }
     if (message.role === 'user') {
       if (message.source?.kind === 'codex-skills') continue
@@ -2517,7 +2817,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     input,
     tool_choice: 'auto',
     parallel_tool_calls: rlite === undefined,
-    reasoning: buildReasoningField(modelProfile, effort, rlite === undefined ? undefined : 'all_turns'),
+    reasoning: buildReasoningField(modelProfile, wireEffort, rlite === undefined ? undefined : 'all_turns'),
     store: false,
     include: ['reasoning.encrypted_content'],
     ...(modelProfile?.supportVerbosity === false
@@ -2581,7 +2881,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           description: 'Search the web for up-to-date information.',
           parameters: { type: 'object', properties: {} },
         },
-      ])
+      ], modelProfile?.synthetic === true ? SYNTHETIC_TOOL_ORDER : undefined)
     }
     const deferredMcp = mcpToolsDeferred(config)
     if ((config.deferTools === true || deferredMcp) && modelProfile?.supportsSearchTool !== false) {
@@ -2615,7 +2915,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           }
           : undefined)
         if (namespace === undefined) {
-          grouped.push(convertToolSchema(tool, config))
+          grouped.push(convertToolSchema(tool, config, modelProfile))
           continue
         }
         let group = byNamespace.get(namespace.name)
@@ -2634,17 +2934,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           name: flatNamespace !== undefined ? flatNamespace.name : tool.name,
           description: tool.description,
           parameters: canonicalizeJsonSchema(flatNamespace?.namespace.startsWith('mcp__')
-            ? normalizeMcpSchema(tool.parameters)
+            ? normalizeMcpSchema(tool.parameters ?? {})
             : tool.parameters),
           strict: false,
-          parameters: canonicalizeJsonSchema(tool.parameters),
         })
       }
       if (grouped.length > 0 || (options.tools?.length ?? 0) > 0) {
         requestFields.tools = grouped.map(canonicalizeToolSpec)
       }
     } else if (ordered.length > 0 || (options.tools?.length ?? 0) > 0) {
-      requestFields.tools = ordered.map((tool) => canonicalizeToolSpec(convertToolSchema(tool, config)))
+      requestFields.tools = ordered.map((tool) => canonicalizeToolSpec(convertToolSchema(tool, config, modelProfile)))
     }
   }
   // Codex's default request does not carry max_output_tokens unless the
@@ -2904,7 +3203,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     metadata.sandbox_mode = policyMode
     metadata.auto_review_enabled = false
     const metadataProfile = isCompaction && typeof sessionState.compactionTurnModel === 'string'
-      ? profileFor(sessionState.compactionTurnModel)
+      ? profileFor(sessionState.compactionTurnModel, catalogOptions)
       : modelProfile
     metadata.node_repl_auto_review_required = metadataProfile?.nodeReplAutoReviewRequired === true
     metadata.node_repl_disabled = metadataProfile?.nodeReplDisabled === true
@@ -2939,7 +3238,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       originator: config.originator || 'codex_exec',
       'x-codex-installation-id': installationId,
       turn_id: turnId,
-      'x-codex-turn-metadata': toAsciiJsonString(metadata),
+      'x-codex-turn-metadata': boundedTurnMetadataJson(metadata),
       session_id: metadataSessionId,
       'x-codex-window-id': `${metadataThreadId}:${reviewWindowNumber}`,
       thread_id: metadataThreadId,
@@ -3317,6 +3616,7 @@ function appendContentFilterRetryHistory(ctx, options, config, partialMessages) 
  * StreamChunks.
  */
 export async function* streamResponses(ctx, options, config = {}) {
+  const catalogOptions = catalogOptionsFor(config)
   const subscription = config.auth === 'subscription'
   const baseURL = String(config.baseURL || (subscription ? 'https://chatgpt.com/backend-api' : 'https://workbuddy.sepic.space/v1')).replace(/\/+$/, '')
   const apiKeyEnv = config.apiKeyEnv || 'WBCN_API_KEY'
@@ -3474,7 +3774,7 @@ export async function* streamResponses(ctx, options, config = {}) {
             break
           }
         }
-        sessionState.pinnedMultiAgentVersion = profileFor(initialModel)?.multiAgentVersion === 'v2' ? 'v2' : 'v1'
+        sessionState.pinnedMultiAgentVersion = profileFor(initialModel, catalogOptions)?.multiAgentVersion === 'v2' ? 'v2' : 'v1'
       }
     } catch {
       // Best effort: request shaping falls back to the current model profile.
@@ -3529,6 +3829,14 @@ export async function* streamResponses(ctx, options, config = {}) {
     resolveImageLabel,
   )
   recordBody(config.captureFile, body, 'responses', options.purpose)
+  const turnStateContext = prepareTurnState(
+    config,
+    options.sessionId,
+    body,
+    turnStateOwner(config, subscriptionAuth, apiKey),
+    isAuxiliaryRequestPurpose(options.purpose),
+  )
+  const requestTurnState = turnStateContext?.sessionState.turnState?.token
   let modelHook
   if (config.hooksEnabled === true && options.sessionId !== undefined && !isAuxiliaryRequestPurpose(options.purpose)) {
     try {
@@ -3689,7 +3997,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   const reviewModelForHeader = reviewTurn ? resolveReviewModel(config) : undefined
   const modelIsResponsesLite = reviewTurn && reviewModelForHeader !== undefined
     ? resolveReviewModelProfile(reviewModelForHeader).profile.useResponsesLite === true
-    : requiresResponsesLite(body.model)
+    : requiresResponsesLite(body.model, catalogOptions)
   const responsesLite = !auxiliary
     && (config.responsesLite === true
       || (config.responsesLite !== false && modelIsResponsesLite))
@@ -3714,7 +4022,12 @@ export async function* streamResponses(ctx, options, config = {}) {
       return
     }
     requestUrl = subscriptionEndpoint(config)
-    requestHeaders = subscriptionHeaders(subscriptionAuth, options, config, { body, url: requestUrl, responsesLite })
+    requestHeaders = subscriptionHeaders(subscriptionAuth, options, config, {
+      body,
+      url: requestUrl,
+      responsesLite,
+      turnState: requestTurnState,
+    })
     fetchImpl = config.__fetch ?? ((url, init) => proxyFetch(url, init, proxy))
   } else {
     requestUrl = `${baseURL}/responses`
@@ -3726,7 +4039,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       Accept: 'text/event-stream',
       'User-Agent': config.userAgent || codexUserAgent({ originator }),
       'Accept-Encoding': CODEX_ACCEPT_ENCODING,
-      ...buildCodexResponseHeaders({ body, options, config, url: requestUrl, responsesLite }),
+      ...buildCodexResponseHeaders({ body, options, config, url: requestUrl, responsesLite, turnState: requestTurnState }),
     }
   }
   let response
@@ -3789,6 +4102,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     return
   }
   resetIdle()
+  captureTurnState(turnStateContext, response)
 
   const blocks = new Map()
   const reasoningByIndex = new Map()
@@ -4222,34 +4536,37 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (imageGenerationItems.length > 0) ensureImageGenerationCarrierBlock()
       const usage = mapUsage(responseInfo.usage)
       if (usage !== undefined) push({ type: 'usage', usage })
-      if (type === 'response.incomplete' || responseInfo.status === 'incomplete') {
+      if (type === 'response.incomplete') {
         const incompleteReason = typeof responseInfo.incomplete_details?.reason === 'string'
           && responseInfo.incomplete_details.reason.length > 0
           ? responseInfo.incomplete_details.reason
           : 'unknown'
-        const baseMessage = `Incomplete response returned, reason: ${incompleteReason}`
-        const contentFilter = incompleteReason === 'content_filter'
-        const message = contentFilter ? `stream disconnected before completion: ${baseMessage}` : baseMessage
-        if (modelHook !== undefined) {
-          modelHook.outcome = {
-            status: 'failed',
-            error: message,
-            tokenUsage: officialHookTokenUsage(responseInfo.usage),
-            responseId: typeof responseInfo.id === 'string' ? responseInfo.id : null,
+        if (incompleteReason !== 'interrupted') {
+          const baseMessage = `Incomplete response returned, reason: ${incompleteReason}`
+          const contentFilter = incompleteReason === 'content_filter'
+          const message = contentFilter ? `stream disconnected before completion: ${baseMessage}` : baseMessage
+          if (modelHook !== undefined) {
+            modelHook.outcome = {
+              status: 'failed',
+              error: message,
+              tokenUsage: officialHookTokenUsage(responseInfo.usage),
+              responseId: typeof responseInfo.id === 'string' ? responseInfo.id : null,
+            }
+            modelHook.responseOutput = Array.isArray(responseInfo.output) ? responseInfo.output : undefined
           }
-          modelHook.responseOutput = Array.isArray(responseInfo.output) ? responseInfo.output : undefined
+          if (contentFilter) {
+            const partialMessages = messageItems
+              .filter((entry) => typeof entry.text === 'string' && entry.text.length > 0)
+              .map((entry) => ({ id: entry.id, text: entry.text }))
+            appendContentFilterRetryHistory(ctx, options, config, partialMessages)
+          }
+          push(failChunk(message, options.signal, contentFilter ? { code: 'TRANSPORT' } : {}))
+          finished = true
+          return
         }
-        if (contentFilter) {
-          const partialMessages = messageItems
-            .filter((entry) => typeof entry.text === 'string' && entry.text.length > 0)
-            .map((entry) => ({ id: entry.id, text: entry.text }))
-          appendContentFilterRetryHistory(ctx, options, config, partialMessages)
-        }
-        push(failChunk(message, options.signal, contentFilter ? { code: 'TRANSPORT' } : {}))
-        finished = true
-        return
       }
-      if (blocks.size === 0 && !sawToolCall && imageGenerationItems.length === 0) {
+      if (blocks.size === 0 && !sawToolCall && imageGenerationItems.length === 0
+        && type !== 'response.incomplete') {
         push(failChunk('Responses stream completed without output', options.signal, { empty: true }))
         finished = true
         return
@@ -4524,21 +4841,66 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
     },
     async resolveModel(route, model, signal) {
       const info = await ctx.llm.resolveModelInfo(upstream, model, signal)
-      // DSH materializes the route's reasoning default when a call omits an
-      // effort (notably compaction). Codex's model profile owns that default
-      // (medium for gpt-5.5, low for gpt-6.x), so pin this route's default to
-      // the profile/default rather than the upstream provider's.
-      const desiredEffort = config.reasoningEffort
-        || profileFor(model).defaultReasoningLevel
-        || 'medium'
-      const supportsEffort = info?.reasoning?.efforts?.some((effort) => effort.id === desiredEffort) === true
-      const reasoning = info?.reasoning === undefined
-        ? info?.reasoning
-        : supportsEffort
-          ? { ...info.reasoning, defaultEffort: desiredEffort }
-          : info.reasoning
+      const catalogOptions = catalogOptionsFor(config)
+      const modelProfile = profileFor(model, catalogOptions)
+      // Synthetic/unknown models do not invent Codex catalog capabilities, but
+      // the upstream DSH provider still owns its selectable reasoning levels.
+      let reasoning = modelProfile?.synthetic === true ? info?.reasoning : undefined
+      if (modelProfile?.synthetic !== true) {
+        const upstreamReasoning = info?.reasoning
+        const efforts = []
+        const seen = new Set()
+        for (const effort of upstreamReasoning?.efforts ?? []) {
+          if (effort === null || typeof effort !== 'object') continue
+          const id = effort.id
+          if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
+          if (!DSH_PROVIDER_REASONING_LEVEL_SET.has(id)) continue
+          seen.add(id)
+          efforts.push({
+            ...effort,
+            id,
+            name: typeof effort.name === 'string' && effort.name.length > 0 ? effort.name : id,
+          })
+        }
+        const profileEfforts = new Map()
+        for (const entry of Array.isArray(modelProfile?.supportedReasoningEfforts)
+          ? modelProfile.supportedReasoningEfforts
+          : []) {
+          if (entry !== null && typeof entry === 'object' && typeof entry.effort === 'string') {
+            profileEfforts.set(entry.effort, entry)
+          }
+        }
+        for (const level of Array.isArray(modelProfile?.supportedReasoningLevels)
+          ? modelProfile.supportedReasoningLevels
+          : []) {
+          if (typeof level !== 'string' || level.length === 0 || seen.has(level)) continue
+          if (!DSH_PROVIDER_REASONING_LEVEL_SET.has(level)) continue
+          seen.add(level)
+          const meta = profileEfforts.get(level)
+          efforts.push({
+            id: level,
+            name: level.charAt(0).toUpperCase() + level.slice(1),
+            ...(typeof meta?.description === 'string' && meta.description.length > 0
+              ? { description: meta.description }
+              : {}),
+          })
+        }
+        if (efforts.length > 0) {
+          // DSH materializes the route's reasoning default when a call omits
+          // an effort (notably compaction). Pin the profile's own default
+          // rather than the upstream provider's.
+          const desiredEffort = (typeof config.reasoningEffort === 'string' && config.reasoningEffort.length > 0
+            ? config.reasoningEffort
+            : modelProfile?.defaultReasoningLevel) ?? 'medium'
+          const supportsEffort = efforts.some((effort) => effort.id === desiredEffort)
+          reasoning = { ...(upstreamReasoning ?? {}), efforts }
+          if (supportsEffort) reasoning.defaultEffort = desiredEffort
+          else delete reasoning.defaultEffort
+        }
+      }
+      const { reasoning: _discardedReasoning, ...baseInfo } = info ?? {}
       return {
-        ...info,
+        ...baseInfo,
         ...(reasoning === undefined ? {} : { reasoning }),
         provider: route,
         id: model,

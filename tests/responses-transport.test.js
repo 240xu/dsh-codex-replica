@@ -1,7 +1,8 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deflateSync } from 'node:zlib'
@@ -22,6 +23,13 @@ import {
   prepareToolImageForHistory,
   streamResponses,
 } from '../src/responses-transport.js'
+import { buildCodexResponseHeaders } from '../src/codex-headers.js'
+import {
+  classicInstructionsText,
+  loadGpt6Assets,
+  syntheticInstructionsText,
+} from '../src/model-profiles.js'
+import { buildModelSwitchBlocks, makeModelSwitchMessage } from '../src/model-switch.js'
 import { bindStandaloneCompactionTurnId, clearStandaloneCompactionTurnId } from '../src/hook-rollout.js'
 
 function sseResponse(events, status = 200) {
@@ -31,7 +39,7 @@ function sseResponse(events, status = 200) {
 
 test('Responses request mirrors Codex developer/context/tool shapes', () => {
   const options = {
-    model: 'deepseek-v4.1-flash',
+    model: 'gpt-5.5',
     system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
     messages: [
       { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: '<environment_context>ctx</environment_context>' }] },
@@ -58,13 +66,13 @@ test('Responses request mirrors Codex developer/context/tool shapes', () => {
     sessionId: 'sess-1',
   }
   const body = buildResponsesRequest(options, { freeformApplyPatch: false, sendMaxOutputTokens: true })
-  assert.equal(body.model, 'deepseek-v4.1-flash')
+  assert.equal(body.model, 'gpt-5.5')
   assert.equal(body.stream, true)
   assert.equal(body.store, false)
   assert.equal(body.tool_choice, 'auto')
   assert.equal(body.parallel_tool_calls, true)
   assert.deepEqual(body.include, ['reasoning.encrypted_content'])
-  assert.deepEqual(body.reasoning, { effort: 'max' })
+  assert.deepEqual(body.reasoning, { effort: 'xhigh' })
   assert.deepEqual(body.text, { verbosity: 'low' })
   assert.equal(body.prompt_cache_key, 'sess-1')
   assert.equal(body.max_output_tokens, 1234)
@@ -176,11 +184,13 @@ test('goal turn metadata follows Codex field order and ASCII-only JSON escaping'
   const config = { __state: state, cwd: '/tmp' }
   buildResponsesRequest({
     model: 'm',
+    reasoningEffort: 'medium',
     sessionId: 'sess-meta-order',
     messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'start goal' }] }],
   }, config)
   const goal = buildResponsesRequest({
     model: 'm-東京🚀',
+    reasoningEffort: 'medium',
     sessionId: 'sess-meta-order',
     messages: [
       { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'start goal' }] },
@@ -203,7 +213,7 @@ test('goal turn metadata follows Codex field order and ASCII-only JSON escaping'
 
 test('permissions instructions are appended as the second developer message from dynamic policy text', () => {
   const body = buildResponsesRequest({
-    model: 'deepseek-v4.1-flash',
+    model: 'gpt-5.5',
     system: 'BASE PROMPT',
     messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
   }, {
@@ -242,7 +252,7 @@ test('collaboration mode merges into the permissions developer message before th
 
 test('initial collaboration mode precedes the tools context block in the developer message', () => {
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
     messages: [
       { role: 'user', source: { kind: 'codex-mode' }, content: [{ type: 'text', text: '<collaboration_mode># Plan Mode (Conversational)</collaboration_mode>' }] },
@@ -286,7 +296,7 @@ test('deferred tool activation uses the same tool_search result set and limit', 
     { name: 'view_image', description: 'View an image.', parameters: { type: 'object', properties: {} } },
   ]
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     messages: [
       { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'find agent' }] },
       { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'tool_search', arguments: JSON.stringify({ query: 'agent', limit: 1 }) }] },
@@ -316,6 +326,444 @@ test('goal budget steering renders as user codex_internal_context without resett
   assert.match(body.input[0].content[0].text, /^<codex_internal_context source="goal">/)
 })
 
+test('update-plan classic system prompt keeps the canonical pinned trailing newline', async () => {
+  const { classicInstructionsText } = await import('../src/model-profiles.js')
+  const expected = classicInstructionsText(true)
+  assert.ok(expected.endsWith('\n'))
+  const body = buildResponsesRequest({
+    model: 'gpt-5.5',
+    system: expected.trimEnd(),
+    sessionId: 'sess-update-plan-prompt',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'plan' }] }],
+  }, { updatePlanEnabled: true })
+  assert.equal(body.input[0].content[0].text, expected)
+})
+
+test('synthetic unknown model matches official prompt, tool order, web_search type and reasoning metadata', () => {
+  const tool = (name) => ({ name, description: name, parameters: { type: 'object', properties: {} } })
+  const tools = [
+    'spawn_agent', 'write_stdin', 'request_user_input', 'exec_command', 'view_image',
+    'list_agent_models', 'send_input', 'wait_agent', 'close_agent', 'resume_agent',
+    'get_goal', 'create_goal', 'update_goal', 'web_search', 'apply_patch', 'tool_search',
+  ].map(tool)
+  const config = {
+    ...applyCodexTransportDefaults({}),
+    skillsInstructions: false,
+    __permissionText: 'permissions',
+  }
+  const body = buildResponsesRequest({
+    model: 'unknown-model-xyz',
+    system: syntheticInstructionsText(false).trimEnd(),
+    sessionId: 'sess-unknown-synthetic',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools,
+  }, config)
+  assert.equal(body.input[0].content[0].text, syntheticInstructionsText(false))
+  assert.equal(body.input[0].content[0].text.endsWith('\n'), true)
+  assert.equal(body.input[1].content.some((part) => part.text.startsWith('<tools>')), false)
+  assert.deepEqual(body.reasoning, { summary: 'auto' })
+  const metadata = JSON.parse(body.client_metadata['x-codex-turn-metadata'])
+  assert.equal('reasoning_effort' in metadata, false)
+  const shape = body.tools.map((entry) => entry.type === 'namespace'
+    ? [entry.name, entry.tools.map((member) => member.name)]
+    : entry.name ?? entry.type)
+  assert.deepEqual(shape, [
+    'exec_command',
+    'write_stdin',
+    ['message_user', ['request_user_input']],
+    'view_image',
+    'list_agent_models',
+    ['multi_agent_v1', ['close_agent', 'resume_agent', 'send_input', 'spawn_agent', 'wait_agent']],
+    ['goals', ['create_goal', 'get_goal', 'update_goal']],
+    'web_search',
+  ])
+  const webSearch = body.tools.at(-1)
+  assert.equal(webSearch.type, 'web_search')
+  assert.equal('search_content_types' in webSearch, false)
+})
+
+test('adapter resolveModel preserves upstream synthetic reasoning and merges profile levels filtered to DSH levels', async () => {
+  const ctx = {
+    llm: {
+      async listModels() { return [] },
+      async resolveModelInfo(_route, model) {
+        if (model === 'unknown-model-xyz') {
+          return {
+            provider: 'wbcn',
+            id: model,
+            name: model,
+            reasoning: {
+              efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }],
+              defaultEffort: 'max',
+            },
+          }
+        }
+        return {
+          provider: 'wbcn',
+          id: model,
+          name: model,
+          reasoning: {
+            efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }],
+            defaultEffort: 'medium',
+          },
+        }
+      },
+    },
+  }
+  const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+  const synthetic = await adapter.resolveModel('codex-replica', 'unknown-model-xyz')
+  assert.deepEqual(synthetic.reasoning, {
+    efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }],
+    defaultEffort: 'max',
+  })
+  const astra = await adapter.resolveModel('codex-replica', 'gpt-6.3-astra')
+  assert.deepEqual(astra.reasoning.efforts.map((effort) => effort.id), ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.equal(astra.reasoning.defaultEffort, 'low')
+  for (const effort of astra.reasoning.efforts) {
+    assert.equal(typeof effort.name, 'string')
+    assert.ok(effort.name.length > 0)
+  }
+})
+
+test('persistent and ultra efforts keep official metadata effort while resolving the wire effort', () => {
+  const build = (model, reasoningEffort) => buildResponsesRequest({
+    model,
+    system: 'BASE PROMPT',
+    sessionId: `sess-effort-${model}-${reasoningEffort}`,
+    reasoningEffort,
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+  }, {
+    ...applyCodexTransportDefaults({}),
+    skillsInstructions: false,
+    __permissionText: 'permissions',
+  })
+  const astraPersistent = build('gpt-6.3-astra', 'persistent')
+  assert.equal(astraPersistent.reasoning.effort, 'disabled')
+  assert.equal(JSON.parse(astraPersistent.client_metadata['x-codex-turn-metadata']).reasoning_effort, 'persistent')
+
+  const astraUltra = build('gpt-6.3-astra', 'ultra')
+  assert.equal(astraUltra.reasoning.effort, 'xhigh')
+  assert.equal(JSON.parse(astraUltra.client_metadata['x-codex-turn-metadata']).reasoning_effort, 'ultra')
+
+  const solPersistent = build('gpt-5.6-sol', 'persistent')
+  assert.equal(solPersistent.reasoning.effort, 'low')
+  assert.equal(JSON.parse(solPersistent.client_metadata['x-codex-turn-metadata']).reasoning_effort, 'low')
+
+  const solUltra = build('gpt-5.6-sol', 'ultra')
+  assert.equal(solUltra.reasoning.effort, 'max')
+  assert.equal(JSON.parse(solUltra.client_metadata['x-codex-turn-metadata']).reasoning_effort, 'ultra')
+
+  const unknownPersistent = build('unknown-model-xyz', 'persistent')
+  assert.equal(unknownPersistent.reasoning.effort, 'disabled')
+  assert.equal(JSON.parse(unknownPersistent.client_metadata['x-codex-turn-metadata']).reasoning_effort, 'persistent')
+})
+
+test('binding model catalog config drives profile helpers, custom instructions, RLite assets and resolveModel', async () => {
+  const doc = {
+    models: [
+      {
+        slug: 'custom-classic',
+        use_responses_lite: false,
+        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }],
+        default_reasoning_level: 'medium',
+        model_messages: { instructions_template: 'CUSTOM CLASSIC INSTRUCTIONS' },
+      },
+      {
+        slug: 'custom-sol',
+        use_responses_lite: true,
+        multi_agent_version: 'v2',
+        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }],
+        default_reasoning_level: 'low',
+        model_messages: {
+          instructions_template: 'CUSTOM BASE INSTRUCTIONS',
+          multi_agent: {
+            role: { root: 'CUSTOM ROOT ROLE BASE', subagent: 'CUSTOM SUBAGENT ROLE BASE' },
+            mode: { explicit: 'CUSTOM EXPLICIT MODE', proactive: 'CUSTOM PROACTIVE MODE' },
+          },
+        },
+      },
+      {
+        slug: 'custom-sol-next',
+        use_responses_lite: true,
+        multi_agent_version: 'v2',
+        supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }, { effort: 'max' }],
+        default_reasoning_level: 'low',
+        model_messages: { instructions_template: 'CUSTOM NEXT INSTRUCTIONS' },
+      },
+    ],
+  }
+  const config = {
+    ...applyCodexTransportDefaults({}),
+    modelCatalogJson: doc,
+    skillsInstructions: false,
+    __permissionText: 'permissions',
+  }
+  const classic = buildResponsesRequest({
+    model: 'custom-classic',
+    sessionId: 'sess-custom-classic',
+    system: 'BASE PROMPT',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+  }, config)
+  assert.equal(classic.input[0].content[0].text, 'CUSTOM CLASSIC INSTRUCTIONS')
+
+  const rlite = buildResponsesRequest({
+    model: 'custom-sol',
+    sessionId: 'sess-custom-sol',
+    system: 'BASE PROMPT',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+  }, config)
+  const serialized = JSON.stringify(rlite)
+  assert.equal(rlite.reasoning.effort, 'low')
+  assert.ok(serialized.includes('CUSTOM BASE INSTRUCTIONS'))
+  assert.ok(serialized.includes('CUSTOM ROOT ROLE BASE'))
+  assert.ok(serialized.includes('CUSTOM EXPLICIT MODE'))
+
+  const switchedWindow = buildResponsesRequest({
+    model: 'custom-sol-next',
+    sessionId: 'sess-custom-sol-next',
+    system: 'BASE PROMPT',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+  }, { ...config, __windowBaseModel: 'custom-sol' })
+  const switchedBase = switchedWindow.input.find((item) => item.type === 'message' && item.role === 'developer')
+  assert.equal(switchedBase.content[0].text, 'CUSTOM BASE INSTRUCTIONS')
+
+  const ctx = {
+    llm: {
+      async listModels() { return [] },
+      async resolveModelInfo(_route, model) {
+        return { provider: 'wbcn', id: model, name: model, reasoning: { efforts: [{ id: 'low', name: 'Low' }], defaultEffort: 'low' } }
+      },
+    },
+  }
+  const adapter = createCodexResponsesAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    modelCatalogJson: doc,
+  })
+  const info = await adapter.resolveModel('codex-replica', 'custom-sol')
+  assert.deepEqual(info.reasoning.efforts.map((effort) => effort.id), ['low', 'high', 'max'])
+  assert.equal(info.reasoning.defaultEffort, 'low')
+})
+
+test('binding codexHome catalog config wins over ambient CODEX_HOME', async () => {
+  const { resetCustomModelCatalogCache } = await import('../src/model-catalog.js')
+  const root = await mkdtemp(join(tmpdir(), 'codex-binding-catalog-'))
+  const bindingHome = join(root, 'binding-home')
+  const ambientHome = join(root, 'ambient-home')
+  const previousCodexHome = process.env.CODEX_HOME
+  try {
+    await mkdir(bindingHome, { recursive: true })
+    await mkdir(ambientHome, { recursive: true })
+    const bindingCatalog = join(root, 'binding-catalog.json')
+    const ambientCatalog = join(root, 'ambient-catalog.json')
+    await writeFile(bindingCatalog, JSON.stringify({
+      models: [{ slug: 'bound-classic', use_responses_lite: false, model_messages: { instructions_template: 'BOUND CLASSIC INSTRUCTIONS' } }],
+    }))
+    await writeFile(ambientCatalog, JSON.stringify({
+      models: [{ slug: 'ambient-classic', use_responses_lite: false, model_messages: { instructions_template: 'AMBIENT CLASSIC INSTRUCTIONS' } }],
+    }))
+    await writeFile(join(bindingHome, 'config.toml'), `model_catalog_json = ${JSON.stringify(bindingCatalog)}\n`)
+    await writeFile(join(ambientHome, 'config.toml'), `model_catalog_json = ${JSON.stringify(ambientCatalog)}\n`)
+    process.env.CODEX_HOME = ambientHome
+    resetCustomModelCatalogCache()
+    const body = buildResponsesRequest({
+      model: 'bound-classic',
+      sessionId: 'sess-bound-classic',
+      system: 'BASE PROMPT',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    }, {
+      ...applyCodexTransportDefaults({}),
+      codexHome: bindingHome,
+      skillsInstructions: false,
+      __permissionText: 'permissions',
+    })
+    assert.equal(body.input[0].content[0].text, 'BOUND CLASSIC INSTRUCTIONS')
+    const ambientBody = buildResponsesRequest({
+      model: 'ambient-classic',
+      sessionId: 'sess-ambient-classic',
+      system: 'BASE PROMPT',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    }, {
+      ...applyCodexTransportDefaults({}),
+      skillsInstructions: false,
+      __permissionText: 'permissions',
+    })
+    assert.equal(ambientBody.input[0].content[0].text, 'AMBIENT CLASSIC INSTRUCTIONS')
+  } finally {
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previousCodexHome
+    resetCustomModelCatalogCache()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('non-leading system messages become developer updates and dedupe target model-switch instructions', () => {
+  const config = {
+    ...applyCodexTransportDefaults({}),
+    skillsInstructions: false,
+    toolsContext: false,
+    __permissionText: 'permissions',
+  }
+  const baseSystem = classicInstructionsText(false)
+  const unique = buildResponsesRequest({
+    model: 'gpt-5.5',
+    sessionId: 'sess-mid-system',
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: baseSystem }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] },
+      { role: 'system', content: [{ type: 'text', text: 'MID-SYSTEM-UPDATE' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'second' }] },
+    ],
+  }, config)
+  const mid = unique.input.find((item) => item.type === 'message' && item.role === 'developer'
+    && item.content?.some((part) => part.text === 'MID-SYSTEM-UPDATE'))
+  assert.ok(mid)
+  assert.equal(unique.input[0].content[0].text, baseSystem)
+
+  const oldAssets = loadGpt6Assets('gpt-6.2-sol')
+  const newAssets = loadGpt6Assets('gpt-6.3-astra')
+  const switched = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: 'sess-mid-system-switch',
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: oldAssets.instructions }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ok' }] },
+      {
+        role: 'system',
+        source: {
+          kind: 'system-prompt',
+          complete: true,
+          reset: true,
+          sections: [{ name: 'deployment:persona-prefix', order: 0, state: 'active', contentIndex: 1 }],
+        },
+        content: [
+          { type: 'text', text: 'From this point onward, the following complete system prompt replaces all earlier system-prompt sections.' },
+          { type: 'text', text: newAssets.instructions.trim() },
+        ],
+      },
+      makeModelSwitchMessage(buildModelSwitchBlocks({
+        previousModel: 'gpt-6.2-sol',
+        currentModel: 'gpt-6.3-astra',
+        previousEffort: 'low',
+        currentEffort: 'low',
+      }), 'mid-switch'),
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'second' }] },
+    ],
+  }, { ...config, __windowBaseModel: 'gpt-6.2-sol', __windowBaseEffort: 'low' })
+  const developerTexts = switched.input
+    .filter((item) => item.type === 'message' && item.role === 'developer')
+    .map((item) => item.content.map((part) => part.text).join('\n'))
+  assert.equal(developerTexts[0], oldAssets.instructions)
+  assert.equal(JSON.stringify(switched).includes('From this point onward'), false)
+  const targetOccurrences = switched.input
+    .filter((item) => item.type === 'message')
+    .flatMap((item) => item.content ?? [])
+    .filter((part) => typeof part.text === 'string' && part.text.includes(newAssets.instructions.trim()))
+  assert.equal(targetOccurrences.length, 1)
+  assert.ok(targetOccurrences[0].text.startsWith('<model_instructions>'))
+})
+
+test('git remote URLs are sanitized across URLs, SCP remotes and remote helpers', async () => {
+  const { sanitizeGitUrl } = await import('../src/responses-transport.js')
+  assert.equal(typeof sanitizeGitUrl, 'function')
+  const cases = [
+    ['https://alice:secret@github.com/org/repo.git', 'https://github.com/org/repo.git'],
+    ['https://secret-token@github.com/org/repo.git', 'https://github.com/org/repo.git'],
+    ['https://alice%40example.com:secret%3Atoken@github.com/org/repo.git', 'https://github.com/org/repo.git'],
+    ['http://example.com?@github.com/a/b', 'http://example.com?@github.com/a/b'],
+    ['http://user:password@example.com?@github.com/a/b', 'http://example.com?@github.com/a/b'],
+    ['https://example.com#@github.com/a/b', 'https://example.com#@github.com/a/b'],
+    ['https://user:password@example.com#@github.com/a/b', 'https://example.com#@github.com/a/b'],
+    ['ssh://user:synthetic?value@example.com/org/repo', 'ssh://example.com/org/repo'],
+    ['ssh://user:synthetic#value@example.com/org/repo', 'ssh://example.com/org/repo'],
+    ['git://user:secret@example.com/org/repo', 'git://example.com/org/repo'],
+    ['file://alice:secret@localhost/repo.git', 'file://localhost/repo.git'],
+    ['file://secret-token@server/share/a%2Fb.git', 'file://server/share/a%2Fb.git'],
+    ['file://git:secret@server/share/repo.git', 'file://server/share/repo.git'],
+    ['hg::https://example.invalid/org/repo.git', 'hg::https://example.invalid/org/repo.git'],
+    ['hg::https://alice:secret@example.invalid/org/repo.git', 'hg::https://example.invalid/org/repo.git'],
+    ['remote-hg::git@github.com:org/repo.git', 'remote-hg::git@github.com:org/repo.git'],
+    ['remote-hg::file://alice:secret@server/share/repo.git', 'remote-hg::file://server/share/repo.git'],
+    [
+      `${'hg::'.repeat(4096)}https://alice:secret@example.invalid/org/repo.git`,
+      `${'hg::'.repeat(4096)}https://example.invalid/org/repo.git`,
+    ],
+    ['ext::sshpass -p secret-token ssh alice@example.com git-upload-pack /repo', undefined],
+    ['ext::ssh alice:secret-token@example.com git-upload-pack /repo', undefined],
+    ['https://example.invalid/org/a%2Fb%3Fc%23d.git', 'https://example.invalid/org/a%2Fb%3Fc%23d.git'],
+    ['https://alice:secret@example.invalid/org/a%2Fb%3Fc%23d.git', 'https://example.invalid/org/a%2Fb%3Fc%23d.git'],
+    ['hg::https://alice:secret@example.invalid/org/a%2Fb.git', 'hg::https://example.invalid/org/a%2Fb.git'],
+    ['git@github.com:org/repo.git', 'git@github.com:org/repo.git'],
+    ['ssh://git@github.com/org/repo.git', 'ssh://git@github.com/org/repo.git'],
+    ['ssh://git:secret@github.com/org/repo.git', 'ssh://git@github.com/org/repo.git'],
+    ['alice@github.com:org/repo.git', 'github.com:org/repo.git'],
+    ['ssh://alice@github.com/org/repo.git', 'ssh://github.com/org/repo.git'],
+    ['https://git@github.com/org/repo.git', 'https://github.com/org/repo.git'],
+    ['git@[2001:db8::1]:org/repo.git', 'git@[2001:db8::1]:org/repo.git'],
+    ['alice@[2001:db8::1]:org/repo.git', '[2001:db8::1]:org/repo.git'],
+    ['alice@[::1]:dir name/repo', '[::1]:dir name/repo'],
+    ['alice@[::1]:repo%FF.git', '[::1]:repo%FF.git'],
+    ['git@[::1]:dir name/repo', 'git@[::1]:dir name/repo'],
+    ['https://alice:secret-token@[invalid', undefined],
+    ['https://github.com/org/repo.git', 'https://github.com/org/repo.git'],
+  ]
+  for (const [input, expected] of cases) {
+    assert.equal(sanitizeGitUrl(input), expected, input)
+  }
+})
+
+test('workspace turn metadata trims oversized remotes and stays synchronized with the header', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-ws-meta-'))
+  const repo = join(root, 'repo-東京')
+  try {
+    await mkdir(repo, { recursive: true })
+    const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' })
+    git('init')
+    git('config', 'user.email', 'test@example.invalid')
+    git('config', 'user.name', 'Test')
+    git('commit', '--allow-empty', '-m', 'init')
+    git('config', 'remote.origin.url', 'https://alice:secret@github.com/org/repo.git')
+    git('config', 'remote.helper.url', 'remote-hg::https://bob:secret@example.invalid/org/repo.git')
+    git('config', 'remote.upstream.url', 'git@example.invalid:upstream.git')
+    git('config', 'remote.reject.url', 'ext::sshpass -p secret-token ssh alice@example.com git-upload-pack /repo')
+    git('config', 'remote.malformed.url', 'https://alice:secret-token@[invalid')
+    git('config', 'remote.ipv6.url', 'alice@[2001:db8::1]:org/repo.git')
+    git('config', 'remote.long.url', `https://example.invalid/${'x'.repeat(9000)}`)
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      sessionId: 'sess-ws-meta',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    }, { __state: { sessions: new Map() }, __cwd: repo })
+    const raw = body.client_metadata['x-codex-turn-metadata']
+    assert.ok(Buffer.byteLength(raw, 'utf8') <= 8096)
+    assert.match(raw, /^[\x00-\x7f]*$/)
+    const metadata = JSON.parse(raw)
+    const workspace = metadata.workspaces[repo]
+    assert.deepEqual(workspace.associated_remote_urls, {
+      helper: 'remote-hg::https://example.invalid/org/repo.git',
+      ipv6: '[2001:db8::1]:org/repo.git',
+      origin: 'https://github.com/org/repo.git',
+      upstream: 'git@example.invalid:upstream.git',
+    })
+    assert.match(workspace.latest_git_commit_hash, /^[0-9a-f]{40}$/)
+    assert.equal(workspace.has_changes, false)
+    assert.equal(raw.includes('secret'), false)
+    assert.equal(raw.includes('x'.repeat(100)), false)
+    assert.ok(raw.indexOf('"associated_remote_urls"') < raw.indexOf('"latest_git_commit_hash"'))
+    assert.ok(raw.indexOf('"latest_git_commit_hash"') < raw.indexOf('"has_changes"'))
+    const headers = buildCodexResponseHeaders({
+      body,
+      options: { sessionId: 'sess-ws-meta' },
+      config: {},
+      url: 'http://127.0.0.1/v1',
+    })
+    assert.equal(headers['x-codex-turn-metadata'], raw)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('Codex-native transport defaults use custom apply_patch, native tool_search, namespaces and hosted web_search', () => {
   const config = applyCodexTransportDefaults({})
   assert.equal(config.freeformApplyPatch, true)
@@ -340,7 +788,7 @@ test('Codex-native transport defaults use custom apply_patch, native tool_search
     { name: 'spawn_agent', description: 'spawn', parameters: { type: 'object', properties: {} } },
   ]
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     system: 'BASE PROMPT',
     messages: [
       { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'do it' }] },
@@ -366,7 +814,7 @@ test('Codex-native transport defaults use custom apply_patch, native tool_search
 
 test('freeform apply_patch becomes Codex custom grammar tool and round-trips history', () => {
   const options = {
-    model: 'deepseek-v4.1-flash',
+    model: 'gpt-5.5',
     messages: [
       {
         role: 'assistant',
@@ -401,7 +849,7 @@ test('namespaces can group message_user and multi_agent_v1 tools like Codex', ()
     { name: 'send_input', description: 'send', parameters: { type: 'object', properties: {} } },
     { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
   ]
-  const body = buildResponsesRequest({ model: 'm', messages: [], tools }, { namespaces: true })
+  const body = buildResponsesRequest({ model: 'gpt-5.5', messages: [], tools }, { namespaces: true })
   assert.equal(body.tools[0].type, 'function')
   assert.equal(body.tools[0].name, 'exec_command')
   const messageUser = body.tools.find((tool) => tool.name === 'message_user')
@@ -412,9 +860,51 @@ test('namespaces can group message_user and multi_agent_v1 tools like Codex', ()
   assert.deepEqual(multi.tools.map((tool) => tool.name), ['spawn_agent', 'send_input'])
 })
 
+test('namespaced MCP tools keep normalized parameters with direct MCP tools and no deferral', () => {
+  const tools = [
+    {
+      name: 'mcp__server__lookup',
+      description: 'Lookup',
+      parameters: {
+        type: 'object',
+        title: 'DropMe',
+        properties: {
+          z: { type: 'string', default: 'x', minLength: 1 },
+          a: { type: 'integer', minimum: 0, maximum: 5 },
+        },
+        required: ['z'],
+        additionalProperties: false,
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+      },
+    },
+    { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+  ]
+  const body = buildResponsesRequest({ model: 'gpt-5.5', messages: [], tools }, {
+    mcpTools: 'direct',
+    deferTools: false,
+    namespaces: true,
+  })
+  const namespace = body.tools.find((tool) => tool.type === 'namespace' && tool.name === 'mcp__server')
+  assert.ok(namespace)
+  const lookup = namespace.tools.find((tool) => tool.name === 'lookup')
+  assert.ok(lookup)
+  assert.deepEqual(lookup.parameters, {
+    type: 'object',
+    properties: {
+      a: { type: 'integer' },
+      z: { type: 'string' },
+    },
+    required: ['z'],
+    additionalProperties: false,
+  })
+  assert.equal('title' in lookup.parameters, false)
+  assert.equal('$schema' in lookup.parameters, false)
+  assert.ok(body.tools.some((tool) => tool.type === 'function' && tool.name === 'exec_command'))
+})
+
 test('deferred tools context and optional skills instructions share the permissions developer message', () => {
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
     tools: [{ name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } }],
@@ -548,7 +1038,7 @@ test('request carries Codex client_metadata when a session id is available', () 
 
 test('review mode uses Codex review rubric and filters review-restricted tools', () => {
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
     messages: [
       { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.' }] },
@@ -595,7 +1085,7 @@ test('review requests record the spawning turn as parent and root without turn_t
 
 test('review mode blocks request_user_input and keeps only message_user in tools context', () => {
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never.',
     messages: [{ role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'Review the current code changes' }] }],
     tools: [
@@ -612,7 +1102,7 @@ test('review mode blocks request_user_input and keeps only message_user in tools
 
 test('hosted web_search uses the Codex hosted tool shape and opts out to a function tool', () => {
   const options = {
-    model: 'm',
+    model: 'gpt-5.5',
     messages: [{ role: 'user', content: [{ type: 'text', text: 'search' }] }],
     tools: [{ name: 'web_search', description: 'web', parameters: { type: 'object', properties: { query: { type: 'string' } } } }],
   }
@@ -1359,6 +1849,95 @@ test('response.incomplete content_filter maps to the retryable stream-disconnect
   }
 })
 
+test('response.incomplete interrupted is treated as a normal interrupted completion', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const msg = { id: 'msg_interrupted', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'PARTIAL', annotations: [] }] }
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.created', response: { id: 'r-int', status: 'in_progress', output: [] } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...msg, status: 'in_progress', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'PARTIAL' },
+    { type: 'response.output_item.done', output_index: 0, item: msg },
+    { type: 'response.incomplete', response: { id: 'r-int', status: 'incomplete', incomplete_details: { reason: 'interrupted' }, output: [msg], usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-interrupted',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    const finishes = chunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(finishes.length, 1)
+    assert.equal(finishes[0].reason.kind, 'stop')
+    assert.equal(chunks.some((chunk) => chunk.reason?.failure !== undefined), false)
+    assert.equal(chunks.some((chunk) => chunk.type === 'block-end' && chunk.block?.text === 'PARTIAL'), true)
+    const usage = chunks.find((chunk) => chunk.type === 'usage')
+    assert.equal(usage.usage.inputTokens, 5)
+    assert.equal(usage.usage.outputTokens, 2)
+    assert.equal(usage.usage.totalTokens, 7)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('response.incomplete interrupted completes without output instead of failing empty', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.incomplete', response: { id: 'r-empty-int', status: 'incomplete', incomplete_details: { reason: 'interrupted' }, output: [] } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-empty-interrupted',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    const finishes = chunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(finishes.length, 1)
+    assert.equal(finishes[0].reason.kind, 'stop')
+    assert.equal(finishes[0].reason.failure, undefined)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('response.completed with an incomplete status field still completes normally', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const msg = { id: 'msg_completed_status', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'OK', annotations: [] }] }
+  globalThis.fetch = async () => sseResponse([
+    { type: 'response.created', response: { id: 'r-status', status: 'in_progress', output: [] } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...msg, status: 'in_progress', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'OK' },
+    { type: 'response.output_item.done', output_index: 0, item: msg },
+    { type: 'response.completed', response: { id: 'r-status', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [msg], usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4 } } },
+  ])
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-completed-status',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {})) chunks.push(chunk)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'stop')
+    assert.equal(finish.reason.failure, undefined)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
 test('response.failed maps upstream error codes to failure categories', async () => {
   const previousKey = process.env.WBCN_API_KEY
   const previousFetch = globalThis.fetch
@@ -1521,11 +2100,11 @@ test('adapter resolveModel pins the route reasoning default to medium for compac
   const ctx = {
     llm: {
       async listModels() { return [] },
-      async resolveModelInfo() {
+      async resolveModelInfo(_route, model) {
         return {
           provider: 'wbcn',
-          id: 'm',
-          name: 'M',
+          id: model,
+          name: model,
           reasoning: {
             efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'max', name: 'Max' }],
             defaultEffort: 'max',
@@ -1535,7 +2114,7 @@ test('adapter resolveModel pins the route reasoning default to medium for compac
     },
   }
   const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
-  const info = await adapter.resolveModel('codex-replica', 'm')
+  const info = await adapter.resolveModel('codex-replica', 'gpt-5.5')
   assert.equal(info.provider, 'codex-replica')
   assert.equal(info.reasoning.defaultEffort, 'medium')
 })
@@ -1880,7 +2459,7 @@ test('subagent sessions carry Codex collab_spawn metadata, child tool set and V1
     }]]),
   }
   const body = buildResponsesRequest({
-    model: 'm',
+    model: 'gpt-5.5',
     sessionId: 'child-1',
     system: 'base\n\npermissions',
     messages: [
@@ -2964,7 +3543,16 @@ test('Responses Lite role/mode blocks follow profile version, review/subagent an
     const v1 = buildResponsesRequest({ ...base, model }, baseConfig)
     assert.equal(roleOf(v1), undefined)
     assert.equal(modeOf(v1), undefined)
-    assert.deepEqual(namespacedNames(toolsOf(v1)), namespacedNames(toolsOf(root)))
+    assert.deepEqual(namespacedNames(toolsOf(v1)), [
+      ['functions', ['exec', 'wait']],
+    ])
+    const v1Developer = v1.input.find((item) => item.role === 'developer'
+      && item.content?.some((part) => part.text?.startsWith('<permissions instructions>')))
+    const v1ToolsContext = v1Developer.content.find((part) => part.text?.startsWith('<tools>'))?.text
+    assert.equal(
+      v1ToolsContext,
+      '<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>',
+    )
   }
 
   const compaction = buildResponsesRequest({ ...base, purpose: 'compaction' }, baseConfig)

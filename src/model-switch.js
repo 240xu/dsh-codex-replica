@@ -7,13 +7,18 @@
 // - Incremental-tools / Responses Lite windows append `<model_instructions>`
 //   with the new model id and replacement base instructions, then the changed
 //   `<multi_agent_role>` and `<multi_agent_mode>` fragments.
+// - An effort-only change on the same V2 model emits only a new
+//   `<multi_agent_mode>` fragment when entering/leaving `ultra`.
 //
 // The fragments are persisted as DSH user-role world-state messages and
 // converted to developer messages by the Responses transport.
 
 import {
-  classicInstructionsText,
-  loadGpt6Assets,
+  codexInstructionsForModel,
+  effectiveMultiAgentVersion,
+  multiAgentModeTextForModel,
+  multiAgentRoleBlockForModel,
+  profileFor,
   requiresResponsesLite,
 } from './model-profiles.js'
 
@@ -25,26 +30,35 @@ function wrapTag(text, tag) {
   return `<${tag}>${value}</${tag}>`
 }
 
-function roleFor(assets, isSubagent) {
-  return wrapTag(isSubagent ? assets.roleSubagent : assets.roleRoot, 'multi_agent_role')
-}
-
-function modeFor(assets, effort) {
-  return wrapTag(effort === 'ultra' ? assets.modeProactive : assets.modeExplicit, 'multi_agent_mode')
-}
-
-function loadAssetsFor(model) {
-  try {
-    return loadGpt6Assets(model)
-  } catch {
-    return undefined
+function catalogOptionsFrom(input = {}) {
+  const out = {}
+  for (const key of ['modelCatalogJson', 'catalogPath', 'codexHome', 'codexProfile', 'env']) {
+    if (input?.[key] !== undefined) out[key] = input[key]
   }
+  return out
+}
+
+function roleBlockFor(model, catalogOptions, isSubagent) {
+  return multiAgentRoleBlockForModel(model, { ...catalogOptions, isSubagent })
+}
+
+function modeBlockFor(model, effort, input, catalogOptions) {
+  if (typeof effort !== 'string' || effort.length === 0) return undefined
+  const options = {
+    ...catalogOptions,
+    ...(input.modeHintText !== undefined ? { modeHintText: input.modeHintText } : {}),
+    ...(input.multiAgentConfig !== undefined ? { multiAgentConfig: input.multiAgentConfig } : {}),
+  }
+  const text = multiAgentModeTextForModel(model, effort, options)
+  if (text === undefined || text.length === 0) return undefined
+  return wrapTag(text, 'multi_agent_mode')
 }
 
 /**
  * Render the developer message bodies Codex appends on a non-compacting model
- * switch. Returns an empty array when no model change occurred or the current
- * model has no instructions to announce.
+ * switch or effort-only mode transition. Returns an empty array when no model
+ * change (or mode change) occurred or the current model has no instructions to
+ * announce.
  * @param {{
  *   previousModel?: string,
  *   currentModel?: string,
@@ -52,6 +66,10 @@ function loadAssetsFor(model) {
  *   currentEffort?: string,
  *   isSubagent?: boolean,
  *   updatePlanEnabled?: boolean,
+ *   modeHintText?: string,
+ *   multiAgentConfig?: object,
+ *   modelCatalogJson?: string | object,
+ *   codexHome?: string,
  * }} input
  * @returns {string[]}
  */
@@ -66,43 +84,79 @@ export function buildModelSwitchBlocks(input = {}) {
   } = input
   if (typeof previousModel !== 'string' || previousModel.length === 0) return []
   if (typeof currentModel !== 'string' || currentModel.length === 0) return []
-  if (previousModel === currentModel) return []
+  const catalogOptions = catalogOptionsFrom(input)
 
-  if (requiresResponsesLite(currentModel)) {
-    const currentAssets = loadGpt6Assets(currentModel)
-    const previousAssets = requiresResponsesLite(previousModel)
-      ? loadAssetsFor(previousModel)
+  if (previousModel === currentModel) {
+    const currentMode = modeBlockFor(currentModel, currentEffort, input, catalogOptions)
+    if (currentMode === undefined) return []
+    const previousMode = modeBlockFor(currentModel, previousEffort, input, catalogOptions)
+    return previousMode === currentMode ? [] : [currentMode]
+  }
+
+  if (requiresResponsesLite(currentModel, catalogOptions)) {
+    const previousIsLite = requiresResponsesLite(previousModel, catalogOptions)
+    const currentProfile = profileFor(currentModel, catalogOptions)
+    const currentV2 = effectiveMultiAgentVersion(currentModel, {
+      ...catalogOptions,
+      modelProfile: currentProfile,
+      multiAgentConfig: input.multiAgentConfig,
+    }) === 'v2'
+    const currentInstructions = codexInstructionsForModel(currentModel, {
+      ...catalogOptions,
+      updatePlanEnabled,
+    })
+    const previousInstructions = previousIsLite
+      ? codexInstructionsForModel(previousModel, { ...catalogOptions, updatePlanEnabled })
       : undefined
-    const instructionsChanged = previousAssets === undefined
-      || previousAssets.instructions !== currentAssets.instructions
+    const instructionsChanged = !previousIsLite
+      || previousInstructions !== currentInstructions
     const blocks = []
     const modelLine = `\nThe current model is ${currentModel}.\n`
     if (instructionsChanged) {
       blocks.push(
-        `<model_instructions>${modelLine}The following instructions replace the previous base instructions:\n\n${currentAssets.instructions}\n</model_instructions>`,
+        `<model_instructions>${modelLine}The following instructions replace the previous base instructions:\n\n${currentInstructions}\n</model_instructions>`,
       )
     } else {
       blocks.push(`<model_instructions>${modelLine}</model_instructions>`)
     }
-    const currentRole = roleFor(currentAssets, isSubagent)
-    const previousRole = previousAssets === undefined
+    if (!currentV2) return blocks
+    const previousV2 = previousIsLite && effectiveMultiAgentVersion(previousModel, {
+      ...catalogOptions,
+      multiAgentConfig: input.multiAgentConfig,
+    }) === 'v2'
+    const currentRole = roleBlockFor(currentModel, catalogOptions, isSubagent)
+    const previousRole = !previousV2
       ? undefined
-      : roleFor(previousAssets, isSubagent)
+      : roleBlockFor(previousModel, catalogOptions, isSubagent)
     const roleChanged = previousRole !== currentRole
-    if (roleChanged) blocks.push(currentRole)
-    const currentMode = modeFor(currentAssets, currentEffort)
-    const previousMode = previousAssets === undefined
+    if (roleChanged && currentRole.length > 0) blocks.push(currentRole)
+    const currentMode = modeBlockFor(currentModel, currentEffort, input, catalogOptions)
+    const previousMode = !previousV2
       ? undefined
-      : modeFor(previousAssets, previousEffort)
-    if (roleChanged || previousMode !== currentMode) blocks.push(currentMode)
+      : modeBlockFor(previousModel, previousEffort, input, catalogOptions)
+    if ((roleChanged || previousMode !== currentMode) && currentMode !== undefined) {
+      blocks.push(currentMode)
+    }
     return blocks
   }
 
-  const instructions = classicInstructionsText(updatePlanEnabled === true)
+  const instructions = codexInstructionsForModel(currentModel, {
+    ...catalogOptions,
+    updatePlanEnabled: updatePlanEnabled === true,
+  })
   if (instructions.length === 0) return []
   return [
     `<model_switch>\nThe user was previously using a different model. Please continue the conversation according to the following instructions:\n\n${instructions}\n</model_switch>`,
   ]
+}
+
+/**
+ * Build one wrapped `<multi_agent_mode>` block for a model/effort (or
+ * undefined when the surface is not V2 or the mode message is suppressed).
+ * Useful for callers that track mode snapshots across turns.
+ */
+export function buildMultiAgentModeBlock(model, effort, options = {}) {
+  return modeBlockFor(model, effort, options, catalogOptionsFrom(options))
 }
 
 /**

@@ -430,7 +430,7 @@ test('subscription endpoint and headers match the Codex ChatGPT backend contract
   )
   assert.equal(headers.Authorization, 'Bearer token-1')
   assert.equal(headers['chatgpt-account-id'], 'acct_1')
-  assert.equal(headers['OpenAI-Beta'], 'responses=experimental')
+  assert.equal(headers['OpenAI-Beta'], undefined)
   assert.equal(headers['session-id'], 'sess-1')
   assert.equal(headers['x-client-request-id'], 'sess-1')
   assert.equal(headers['x-openai-fedramp'], 'true')

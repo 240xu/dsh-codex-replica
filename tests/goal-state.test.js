@@ -211,3 +211,87 @@ test('goalTokensUsedIncludingPersisted counts root, live and cold usage once', a
   assert.equal(goalTokensUsedCached(agent, ctx, 'g-root-cold'), 135)
   assert.equal(await goalTokensUsedIncludingPersisted(agent, ctx), 135)
 })
+
+test('goal budgetLimited state is reconstructed from durable session usage after cold recovery', () => {
+  const goalId = 'goal-cold-budget'
+  const events = [
+    {
+      seq: 1,
+      type: 'tool/call',
+      data: {
+        callId: 'call-create-cold',
+        name: 'create_goal',
+        arguments: JSON.stringify({ objective: 'Ship it', token_budget: 100 }),
+      },
+    },
+    {
+      seq: 2,
+      type: 'goal/change',
+      data: { kind: 'goal/change', version: 1, operation: 'create', goal: { id: goalId, objective: 'Ship it' } },
+    },
+    {
+      seq: 3,
+      time: 1000,
+      type: 'assistant/message',
+      data: { usage: { inputTokens: 70, outputTokens: 40 } },
+    },
+    {
+      seq: 4,
+      time: 2000,
+      type: 'goal/change',
+      data: { kind: 'goal/change', version: 1, operation: 'pause', goal: { id: goalId, phase: 'paused' } },
+    },
+  ]
+  const cold = makeAgent(events)
+  assert.equal(getGoalTokenBudget(cold, goalId), 100)
+  assert.equal(goalTokensUsed(cold), 110)
+  assert.equal(isGoalBudgetLimited(cold, goalId), true)
+
+  const belowBudget = makeAgent([
+    events[0],
+    events[1],
+    { seq: 3, time: 1000, type: 'assistant/message', data: { usage: { inputTokens: 20, outputTokens: 10 } } },
+    events[3],
+  ])
+  assert.equal(isGoalBudgetLimited(belowBudget, goalId), false)
+
+  const cleared = makeAgent([
+    ...events,
+    { seq: 5, type: 'goal/change', data: { kind: 'goal/change', version: 1, operation: 'clear', cleared: { id: goalId } } },
+  ])
+  assert.equal(isGoalBudgetLimited(cleared, goalId), false)
+
+  // A max/default budget applied at create_goal time is recovered from the
+  // persisted create_goal tool result when the call omitted token_budget.
+  const defaultBudgetGoal = 'goal-default-budget'
+  const defaultBudgetEvents = [
+    {
+      seq: 1,
+      type: 'tool/call',
+      data: { callId: 'call-create-default', name: 'create_goal', arguments: JSON.stringify({ objective: 'Default budget' }) },
+    },
+    {
+      seq: 2,
+      type: 'goal/change',
+      data: { operation: 'create', goal: { id: defaultBudgetGoal, objective: 'Default budget' } },
+    },
+    {
+      seq: 3,
+      type: 'tool/result',
+      data: {
+        callId: 'call-create-default',
+        message: {
+          role: 'tool',
+          toolCallId: 'call-create-default',
+          content: [{
+            type: 'text',
+            text: JSON.stringify({ goal: { tokenBudget: 50, tokensUsed: 0 }, remainingTokens: 50, completionBudgetReport: null }),
+          }],
+        },
+      },
+    },
+    { seq: 4, time: 1000, type: 'assistant/message', data: { usage: { inputTokens: 30, outputTokens: 25 } } },
+  ]
+  assert.equal(getGoalTokenBudget(makeAgent(defaultBudgetEvents), defaultBudgetGoal), 50)
+  assert.equal(isGoalBudgetLimited(makeAgent(defaultBudgetEvents), defaultBudgetGoal), true)
+})

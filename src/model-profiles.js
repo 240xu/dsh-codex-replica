@@ -30,25 +30,62 @@ export const CLASSIC_MODEL_PROFILE = Object.freeze({
 // classic Responses shape with the synthetic metadata defaults.
 export const SYNTHETIC_MODEL_PROFILE = Object.freeze({
   synthetic: true,
+  slug: null,
+  displayName: null,
+  description: null,
+  shellType: 'unified_exec',
+  visibility: 'none',
+  showInPicker: false,
+  supportedInApi: true,
+  priority: 99,
+  additionalSpeedTiers: [],
+  serviceTiers: [],
+  defaultServiceTier: null,
+  availableAccessPrograms: null,
+  availabilityNux: null,
+  upgrade: null,
   useResponsesLite: false,
   inputModalities: ['text', 'image'],
   toolMode: null,
   multiAgentVersion: null,
+  multiAgentReasoningEffort: null,
+  multiAgentToolsInCodeMode: null,
+  codeModeAllToolsSchema: null,
+  compressSkillPaths: null,
+  pathlessHostSkills: null,
+  experimentalSupportedTools: [],
   includeSkillsUsageInstructions: false,
+  includePluginUsageInstructions: false,
+  includeAppsUsageInstructions: false,
+  supportsReasoningSummaryParameter: true,
   defaultReasoningLevel: null,
   defaultReasoningSummary: 'auto',
-  supportsReasoningSummaryParameter: true,
   supportedReasoningLevels: [],
+  supportedReasoningEfforts: [],
   defaultVerbosity: null,
   supportVerbosity: false,
   applyPatchToolType: null,
-  supportsImageDetailOriginal: false,
   webSearchToolType: 'text',
+  supportsImageDetailOriginal: false,
   supportsSearchTool: false,
   deferredMessageUserTools: false,
+  deferEnvironmentContext: false,
+  supportsExperimentalContext: false,
+  contextWindow: 272000,
+  maxContextWindow: 272000,
+  autoCompactTokenLimit: null,
+  compHash: null,
+  effectiveContextWindowPercent: 95,
   nodeReplAutoReviewRequired: false,
   nodeReplDisabled: false,
   supportsReasoningEffortUpdates: false,
+  guardian: null,
+  autoReviewModelOverride: null,
+  modelSpecialty: null,
+  persistentInstructions: null,
+  persistentTurnBudget: null,
+  multiAgentRole: null,
+  multiAgentMode: null,
   truncationPolicy: { mode: 'bytes', limit: 10000 },
 })
 
@@ -81,6 +118,28 @@ export function findModelProfileMatch(model) {
   return longestPrefixMatch(suffix)
 }
 
+function catalogOptionsFrom(options = {}) {
+  const out = {}
+  for (const key of ['modelCatalogJson', 'catalogPath', 'codexHome', 'codexProfile', 'env']) {
+    if (options?.[key] !== undefined) out[key] = options[key]
+  }
+  return out
+}
+
+/**
+ * Resolve the bundled/custom catalog slug that owns GPT-6 assets for a model.
+ * Mirrors official `find_model_from_candidates` longest-prefix and single
+ * namespace-suffix lookup.
+ */
+export function resolveModelAssetSlug(model, options = {}) {
+  if (typeof model !== 'string' || model.length === 0) return undefined
+  const bundled = findModelProfileMatch(model)
+  if (bundled !== undefined) return bundled.slug
+  const custom = customModelCatalogEntry(model, catalogOptionsFrom(options))
+  if (custom !== undefined) return custom.slug
+  return undefined
+}
+
 export function resolveReviewModelProfile(model) {
   const match = findModelProfileMatch(model)
   if (match === undefined) {
@@ -89,9 +148,10 @@ export function resolveReviewModelProfile(model) {
   return { profile: match.profile, matchedSlug: match.slug, synthetic: false }
 }
 
-export function getModelProfile(model) {
+export function getModelProfile(model, options = {}) {
   if (typeof model !== 'string' || model.length === 0) return null
-  const custom = customModelCatalogEntry(model)
+  const catalogOptions = catalogOptionsFrom(options)
+  const custom = customModelCatalogEntry(model, catalogOptions)
   if (custom !== undefined) {
     const base = matchModelProfile(model)
     return base === null ? custom.profile : { ...base, ...custom.profile }
@@ -153,56 +213,45 @@ export function tokenBudgetDefaultsFor(model) {
 }
 
 function longestPrefixProfile(model) {
-  let bestSlug
-  for (const slug of Object.keys(MODEL_PROFILES)) {
-    if (!model.startsWith(slug)) continue
-    if (bestSlug === undefined || slug.length > bestSlug.length) bestSlug = slug
-  }
-  return bestSlug === undefined ? null : MODEL_PROFILES[bestSlug]
+  const match = findModelProfileMatch(model)
+  return match === undefined ? null : match.profile
 }
 
 // Matches official models-manager lookup: longest prefix over catalog slugs,
 // then a single leading provider namespace like `custom/gpt-5.5` when the
 // namespace is a simple provider id and the suffix has no further slash.
 function matchModelProfile(model) {
-  const direct = longestPrefixProfile(model)
-  if (direct !== null) return direct
-  const slash = model.indexOf('/')
-  if (slash <= 0) return null
-  const namespace = model.slice(0, slash)
-  const suffix = model.slice(slash + 1)
-  if (suffix.length === 0 || suffix.includes('/')) return null
-  if (!/^[A-Za-z0-9_-]+$/.test(namespace)) return null
-  return longestPrefixProfile(suffix)
+  return longestPrefixProfile(model)
 }
 
-export function profileFor(model) {
-  return getModelProfile(model) ?? CLASSIC_MODEL_PROFILE
+export function profileFor(model, options = {}) {
+  return getModelProfile(model, options) ?? SYNTHETIC_MODEL_PROFILE
 }
 
-export function requiresResponsesLite(model) {
-  return getModelProfile(model)?.useResponsesLite === true
+export function requiresResponsesLite(model, options = {}) {
+  return getModelProfile(model, options)?.useResponsesLite === true
 }
 
 /**
  * Model-visible Codex base instructions for one selected model.
  *
- * Official Codex selects `model_messages.instructions_template` from the
- * model profile: classic models use the pinned GPT-5.5 prompt, while
- * Responses Lite models (GPT-6.x / GPT-5.6) use the pinned per-model GPT-6
- * prompt. A custom `model_catalog_json` instructions template takes precedence
- * just as it does in the Responses transport.
+ * Matched classic models use the pinned GPT-5.5 prompt, matched Responses Lite
+ * models use the matched per-model GPT-6 prompt, and unmatched slugs use the
+ * official synthetic prompt.md template. A custom `model_catalog_json`
+ * instructions template takes precedence just as it does in the Responses
+ * transport.
  */
 export function codexInstructionsForModel(model, options = {}) {
   const custom = customInstructionsTemplate(model, options)
   if (custom !== undefined) return custom
-  const customEntry = customModelCatalogEntry(model, options)
-  const profile = customEntry === undefined
-    ? profileFor(model)
-    : { ...profileFor(model), ...customEntry.profile }
-  return profile?.useResponsesLite === true
-    ? loadGpt6Assets(model).instructions
-    : classicInstructionsText(options.updatePlanEnabled === true)
+  const profile = profileFor(model, options)
+  if (profile?.useResponsesLite === true) {
+    return loadGpt6Assets(model, catalogOptionsFrom(options)).instructions
+  }
+  if (profile?.synthetic === true) {
+    return syntheticInstructionsText(options.updatePlanEnabled === true)
+  }
+  return classicInstructionsText(options.updatePlanEnabled === true)
 }
 
 const CLASSIC_INSTRUCTIONS_PATH = fileURLToPath(
@@ -234,26 +283,277 @@ export function classicInstructionsText(updatePlanEnabled = false) {
   return classicInstructions
 }
 
-export function supportedReasoningLevelsFor(model) {
-  const levels = getModelProfile(model)?.supportedReasoningLevels
+const SYNTHETIC_PROMPT_PATH = fileURLToPath(new URL('../assets/synthetic/prompt.md', import.meta.url))
+const SYNTHETIC_PERSISTENT_PATH = fileURLToPath(new URL('../assets/synthetic/persistent_mode.md', import.meta.url))
+let syntheticPrompt
+let syntheticPersistentMode
+
+function loadSyntheticPrompt() {
+  if (syntheticPrompt === undefined) {
+    try {
+      syntheticPrompt = readFileSync(SYNTHETIC_PROMPT_PATH, 'utf8')
+    } catch {
+      syntheticPrompt = null
+    }
+  }
+  return syntheticPrompt
+}
+
+/** Official prompts/src/update_plan_instructions.rs port (update_plan disabled). */
+export function withoutUpdatePlanInstructions(instructions) {
+  const text = String(instructions ?? '')
+  const lines = []
+  let start = 0
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === '\n') {
+      lines.push(text.slice(start, index + 1))
+      start = index + 1
+    }
+  }
+  if (start < text.length) lines.push(text.slice(start))
+  let rendered = ''
+  let index = 0
+  const isSectionStart = (line) => line.startsWith('# ') || line.startsWith('## ')
+  while (index < lines.length) {
+    const line = lines[index].trimEnd()
+    if (line === '## Planning'
+      || line === '## `update_plan`'
+      || line === '## Plan tool'
+      || line === '## Plan Mode vs update_plan tool') {
+      let end = index + 1
+      while (end < lines.length && !isSectionStart(lines[end])) end += 1
+      const isChecklistSection = line !== '## Planning'
+        || lines.slice(index, end).some((candidate) =>
+          candidate.startsWith('You have access to an `update_plan` tool')
+          || candidate.startsWith('When `update_plan` is available, follow this section'))
+      if (isChecklistSection) {
+        index = end
+        continue
+      }
+    }
+    if (line === 'Progress visibility:'
+      && lines[index + 1]?.startsWith('If update_plan is available')) {
+      index += 2
+      if (lines[index] !== undefined && lines[index].trim() === '') index += 1
+      continue
+    }
+    if (line.startsWith('- Use the plan tool ')
+      || line.startsWith('- If you create a checklist or task list,')) {
+      index += 1
+      while (index < lines.length
+        && (lines[index].startsWith(' ') || lines[index].startsWith('\t'))) {
+        index += 1
+      }
+      continue
+    }
+    rendered += lines[index]
+    index += 1
+  }
+  return rendered
+}
+
+/** Official models-manager/prompt.md template for synthetic/unknown models. */
+export function syntheticInstructionsText(updatePlanEnabled = false) {
+  const prompt = loadSyntheticPrompt()
+  if (prompt === null) return ''
+  return updatePlanEnabled === true ? prompt : withoutUpdatePlanInstructions(prompt)
+}
+
+const EFFORT_RANK = Object.freeze({
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+})
+
+export function supportedReasoningLevelsFor(model, options = {}) {
+  const levels = getModelProfile(model, options)?.supportedReasoningLevels
   return Array.isArray(levels) ? [...levels] : []
 }
 
-export function defaultReasoningLevelFor(model) {
-  const profile = getModelProfile(model)
+export function defaultReasoningLevelFor(model, options = {}) {
+  const profile = getModelProfile(model, options)
   if (typeof profile?.defaultReasoningLevel === 'string') return profile.defaultReasoningLevel
-  return profileFor(model).defaultReasoningLevel
+  return profileFor(model, options).defaultReasoningLevel
 }
 
-function readText(name) {
-  return readFileSync(fileURLToPath(new URL(`../assets/gpt-6.3-astra/${name}`, import.meta.url)), 'utf8')
+/**
+ * Official model_catalog_settings::normalize effort clamping for a known model.
+ * Unknown/synthetic slugs leave the selected effort untouched.
+ */
+export function normalizeReasoningEffortForModel(model, effort, options = {}) {
+  if (typeof effort !== 'string' || effort.length === 0) return effort
+  const profile = getModelProfile(model, options)
+  if (profile === null) return effort
+  const allowed = Array.isArray(profile.supportedReasoningLevels) ? profile.supportedReasoningLevels : []
+  if (allowed.length === 0 || allowed.includes(effort)) return effort
+  const rank = EFFORT_RANK[effort]
+  let replacement
+  if (rank !== undefined) {
+    let best
+    for (const candidate of allowed) {
+      const candidateRank = EFFORT_RANK[candidate]
+      if (candidateRank === undefined || candidateRank > rank) continue
+      if (best === undefined || candidateRank > best.rank) best = { effort: candidate, rank: candidateRank }
+    }
+    if (best !== undefined) replacement = best.effort
+  }
+  if (replacement === undefined && (effort === 'ultra' || effort === 'persistent')) {
+    const fallback = profile.defaultReasoningLevel
+    if (typeof fallback === 'string' && fallback.length > 0 && allowed.includes(fallback)) {
+      replacement = fallback
+    }
+  }
+  return replacement ?? effort
 }
 
-// Port of Codex rust-v0.179.0 prompts/src/multi_agent_instructions.rs
-// MultiAgentRoleInstructions::Composed for default runtime capabilities
-// (4 concurrency slots, wait_agent enabled, model overrides exposed, config
-// tools disabled). gpt-6.3-astra ships a precomposed runtime capture; other
-// catalog models ship their raw models.json role base and compose here.
+/**
+ * Official ModelInfo::resolve_reasoning_effort: Ultra maps to the model's
+ * multi_agent_reasoning_effort (or max / highest non-ultra level), and
+ * Persistent maps to the Responses wire value "disabled".
+ */
+export function resolveReasoningEffortForModel(model, effort, options = {}) {
+  if (typeof effort !== 'string' || effort.length === 0) return effort
+  if (effort === 'persistent') return 'disabled'
+  if (effort !== 'ultra') return effort
+  const profile = getModelProfile(model, options)
+  if (profile === null) return 'medium'
+  const levels = Array.isArray(profile.supportedReasoningLevels) ? profile.supportedReasoningLevels : []
+  const multiAgentEffort = profile.multiAgentReasoningEffort
+  if (typeof multiAgentEffort === 'string'
+    && multiAgentEffort !== 'ultra'
+    && levels.includes(multiAgentEffort)) {
+    return multiAgentEffort
+  }
+  if (levels.includes('max')) return 'max'
+  for (let index = levels.length - 1; index >= 0; index -= 1) {
+    const candidate = levels[index]
+    if (typeof candidate === 'string' && candidate !== 'ultra') return candidate
+  }
+  return 'medium'
+}
+
+function normalizePersistentTurnBudget(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const instructions = raw.instructions
+  const deadlineTemplate = raw.deadlineTemplate ?? raw.deadline_template
+  const budgetSeconds = raw.budgetSeconds ?? raw.budget_seconds
+  if (typeof instructions !== 'string' || typeof deadlineTemplate !== 'string'
+    || !Number.isFinite(budgetSeconds)) {
+    return null
+  }
+  const refresh = raw.refreshIntervalSeconds ?? raw.refresh_interval_seconds
+  return {
+    instructions,
+    deadlineTemplate,
+    budgetSeconds,
+    ...(Number.isFinite(refresh) ? { refreshIntervalSeconds: refresh } : {}),
+  }
+}
+
+/** Catalog persistent-mode instructions with official built-in template fallback. */
+export function persistentInstructionsForModel(model, options = {}) {
+  const profile = getModelProfile(model, options)
+  if (typeof profile?.persistentInstructions === 'string') return profile.persistentInstructions
+  if (syntheticPersistentMode === undefined) {
+    try {
+      syntheticPersistentMode = readFileSync(SYNTHETIC_PERSISTENT_PATH, 'utf8')
+    } catch {
+      syntheticPersistentMode = null
+    }
+  }
+  return syntheticPersistentMode ?? ''
+}
+
+/** Catalog PersistentTurnBudget data (gpt-6.3-astra) or null. */
+export function persistentTurnBudgetForModel(model, options = {}) {
+  const profile = getModelProfile(model, options)
+  return normalizePersistentTurnBudget(profile?.persistentTurnBudget)
+}
+
+/**
+ * Render persistent-mode instructions like official PersistentModeState::new
+ * (trimmed template with approval_request_channel / async_message_tool filled).
+ */
+export function renderPersistentModeInstructions(model, options = {}) {
+  const profile = getModelProfile(model, options)
+  const template = persistentInstructionsForModel(model, options)
+  const approvalTool = typeof options.approvalRequestTool === 'string' && options.approvalRequestTool.length > 0
+    ? options.approvalRequestTool
+    : undefined
+  const channel = approvalTool === undefined ? '' : ` via ${approvalTool}`
+  const asyncTool = typeof options.asyncMessageTool === 'string' && options.asyncMessageTool.length > 0
+    ? options.asyncMessageTool
+    : (profile?.deferredMessageUserTools === true
+      ? 'message_user.send_message_to_user_async'
+      : 'functions.send_message_to_user_async')
+  return template
+    .trim()
+    .replaceAll('{{ approval_request_channel }}', channel)
+    .replaceAll('{{ async_message_tool }}', asyncTool)
+}
+
+/** Render PersistentTurnBudget instructions + deadline_template exactly as official. */
+export function renderPersistentTurnBudget(model, deadline, options = {}) {
+  const budget = persistentTurnBudgetForModel(model, options)
+  if (budget === null) return null
+  const deadlineText = deadline === undefined || deadline === null ? '' : String(deadline)
+  return {
+    instructions: budget.instructions,
+    deadlineMessage: budget.deadlineTemplate.replaceAll('{{ deadline }}', deadlineText),
+  }
+}
+
+/**
+ * Resolve the effective multi-agent runtime version for a model following
+ * official Config::multi_agent_version_for_model precedence:
+ * features.multi_agent_v2 forces V2 (unless a selected V2 runtime version),
+ * disabled agents force Disabled, otherwise the model's catalog version wins,
+ * then features.multi_agent defaults to V1.
+ */
+export function effectiveMultiAgentVersion(model, options = {}) {
+  const profile = options.modelProfile
+    ?? options.profile
+    ?? (model !== null && typeof model === 'object' ? model : profileFor(model, options))
+  const config = options.multiAgentConfig ?? options.config?.multiAgentConfig
+  const rawVersion = typeof profile?.multiAgentVersion === 'string'
+    ? profile.multiAgentVersion.toLowerCase()
+    : null
+  const modelVersion = rawVersion === 'v1' || rawVersion === 'v2' || rawVersion === 'v3' || rawVersion === 'disabled'
+    ? rawVersion
+    : null
+  const selectedUsesV2 = modelVersion === 'v2' || modelVersion === 'v3'
+  const v2Enabled = config?.v2?.enabled === true
+    || config?.features?.multiAgentV2 === true
+    || config?.features?.multi_agent_v2 === true
+  const agentsEnabled = config?.agentsEnabled
+    ?? config?.agents?.enabled
+    ?? config?.enabled
+  const multiAgentEnabled = config?.multiAgentEnabled
+    ?? config?.collabEnabled
+    ?? config?.features?.multiAgent
+    ?? config?.features?.multi_agent
+  let resolved
+  if (v2Enabled) resolved = selectedUsesV2 ? 'v2' : 'v2'
+  else if (agentsEnabled === false) resolved = 'disabled'
+  else if (modelVersion !== null) resolved = modelVersion
+  else if (multiAgentEnabled === false) resolved = 'disabled'
+  else resolved = 'v1'
+  if (resolved === 'v3') return 'v2'
+  return resolved
+}
+
+/**
+ * Resolve a model's effective Responses Lite model profile including custom
+ * model_catalog_json overrides.
+ */
+function effectiveProfile(model, options = {}) {
+  return profileFor(model, catalogOptionsFrom(options))
+}
+
 const MULTI_AGENT_V2_SHARED_HINT = `Note that collaboration tools cannot be called from inside \`functions.exec\`. Call \`spawn_agent\`, \`send_message\`, \`followup_task\`, \`wait_agent\`, \`interrupt_agent\`, and \`list_agents\` only as direct tool calls using the recipient shown in their tool definitions, such as \`to=functions.collaboration.spawn_agent\`, since they are intentionally absent from the \`functions.exec\` \`tools.*\` namespace. Available tools in \`functions.exec\` are explicitly described with a \`tools\` namespace in the developer message.
 
 All agents share the same directory. In detail:
@@ -268,48 +568,169 @@ function composeMultiAgentRole(base) {
   return `${String(base)}\n${MULTI_AGENT_V2_SHARED_HINT}\n${MULTI_AGENT_V2_WAIT_HINT}\n\nThere are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.\n\n${MULTI_AGENT_V2_MODEL_OVERRIDE_HINT}`
 }
 
-function safeSlug(model) {
-  return typeof model === 'string' && /^[A-Za-z0-9._-]+$/.test(model) ? model : 'gpt-6.3-astra'
+const GPT6_DEFAULTS_URL = new URL('../assets/gpt-6/defaults/', import.meta.url)
+function readGpt6Default(name) {
+  try {
+    return readFileSync(fileURLToPath(new URL(name, GPT6_DEFAULTS_URL)), 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+function wrapTag(text, tag) {
+  const value = String(text ?? '')
+  if (value.includes(`<${tag}>`) || value.includes(`</${tag}>`)) return value
+  return `<${tag}>${value}</${tag}>`
+}
+
+function stripTag(text, tag) {
+  const value = String(text ?? '')
+  const open = `<${tag}>`
+  const close = `</${tag}>`
+  if (value.startsWith(open) && value.endsWith(close)) {
+    return value.slice(open.length, -close.length)
+  }
+  return value
+}
+
+/**
+ * Effective multi-agent role body for a model (custom catalog role override,
+ * matched bundled role asset composed with official runtime guidance, or the
+ * official default V2 role composed with that guidance). Unwrapped.
+ */
+export function multiAgentRoleTextForModel(model, options = {}) {
+  const { isSubagent = false, ...rest } = options
+  const catalogOptions = catalogOptionsFrom(rest)
+  const profile = effectiveProfile(model, rest)
+  const roleKey = isSubagent ? 'subagent' : 'root'
+  const override = profile?.multiAgentRole?.[roleKey]
+  if (typeof override === 'string') return composeMultiAgentRole(override)
+  const slug = resolveModelAssetSlug(model, catalogOptions)
+  if (slug !== undefined && MODEL_PROFILES[slug]?.useResponsesLite === true) {
+    const assets = loadGpt6Assets(model, catalogOptions)
+    return stripTag(isSubagent ? assets.roleSubagent : assets.roleRoot, 'multi_agent_role')
+  }
+  return composeMultiAgentRole(readGpt6Default(isSubagent ? 'role_subagent.md' : 'role_root.md'))
+}
+
+/** Wrapped `<multi_agent_role>` developer block for a model. */
+export function multiAgentRoleBlockForModel(model, options = {}) {
+  return wrapTag(multiAgentRoleTextForModel(model, options), 'multi_agent_role')
+}
+
+/**
+ * Effective multi-agent mode body for an effort (Ultra selects the proactive
+ * variant). Returns undefined for non-V2 runtime or when a catalog/config hint
+ * or mode override suppresses the message (empty string).
+ */
+export function multiAgentModeTextForModel(model, effort, options = {}) {
+  const catalogOptions = catalogOptionsFrom(options)
+  const profile = effectiveProfile(model, options)
+  if (effectiveMultiAgentVersion(model, { ...options, modelProfile: profile }) !== 'v2') {
+    return undefined
+  }
+  const catalogHint = profile?.multiAgentMode?.hintText
+  let hint
+  if (typeof options.modeHintText === 'string') hint = options.modeHintText
+  else if (typeof options.multiAgentConfig?.v2?.multiAgentModeHintText === 'string') {
+    hint = options.multiAgentConfig.v2.multiAgentModeHintText
+  } else if (typeof catalogHint === 'string') hint = catalogHint
+  if (hint !== undefined) return hint.length > 0 ? hint : undefined
+  const catalogMode = profile?.multiAgentMode
+  const override = effort === 'ultra' ? catalogMode?.proactive : catalogMode?.explicit
+  if (typeof override === 'string') return override.length > 0 ? override : undefined
+  const text = readGpt6Default(effort === 'ultra' ? 'mode_proactive.md' : 'mode_explicit.md')
+  return text.length > 0 ? text : undefined
+}
+
+const assetsCache = new Map()
+
+function buildCustomGpt6Assets(profile, slug) {
+  const roleBase = (key, fallbackName) => typeof profile?.multiAgentRole?.[key] === 'string'
+    ? profile.multiAgentRole[key]
+    : readGpt6Default(fallbackName)
+  const roleRoot = composeMultiAgentRole(roleBase('root', 'role_root.md'))
+  const roleSubagent = composeMultiAgentRole(roleBase('subagent', 'role_subagent.md'))
+  const explicit = typeof profile?.multiAgentMode?.explicit === 'string'
+    ? profile.multiAgentMode.explicit
+    : readGpt6Default('mode_explicit.md')
+  const proactive = typeof profile?.multiAgentMode?.proactive === 'string'
+    ? profile.multiAgentMode.proactive
+    : readGpt6Default('mode_proactive.md')
+  const modeExplicit = wrapTag(explicit, 'multi_agent_mode')
+  return Object.freeze({
+    matchedSlug: slug,
+    instructions: typeof profile?.instructionsTemplate === 'string' ? profile.instructionsTemplate : '',
+    roleRoot,
+    roleSubagent,
+    modeExplicit,
+    modeProactive: proactive,
+    multiAgentRole: roleRoot,
+    multiAgentMode: modeExplicit,
+    additionalTools: JSON.parse(readGpt6GoldenAsset('additional_tools.json')),
+  })
+}
+
+export function loadGpt6Assets(model = 'gpt-6.3-astra', options = {}) {
+  const requested = typeof model === 'string' && model.length > 0 ? model : 'gpt-6.3-astra'
+  const catalogOptions = catalogOptionsFrom(options)
+  const bundled = findModelProfileMatch(requested)
+  if (bundled === undefined) {
+    const custom = customModelCatalogEntry(requested, catalogOptions)
+    if (custom !== undefined) return buildCustomGpt6Assets(custom.profile, custom.slug)
+  }
+  const slug = bundled?.slug ?? (MODEL_PROFILES[requested] !== undefined ? requested : 'gpt-6.3-astra')
+  const cached = assetsCache.get(slug)
+  if (cached !== undefined) return cached
+  const baseSlug = slug === 'gpt-6.3-astra'
+  const roleRoot = baseSlug
+    ? readGpt6GoldenAsset('role_root.md')
+    : composeMultiAgentRole(readAsset(slug, 'role_root.md') ?? readGpt6Default('role_root.md'))
+  const roleSubagent = baseSlug
+    ? readGpt6GoldenAsset('role_subagent.md')
+    : composeMultiAgentRole(readAsset(slug, 'role_subagent.md') ?? readGpt6Default('role_subagent.md'))
+  const perSlugExplicit = baseSlug ? undefined : readAsset(slug, 'mode_explicit.md')
+  const perSlugProactive = baseSlug ? undefined : readAsset(slug, 'mode_proactive.md')
+  const modeExplicit = baseSlug
+    ? readGpt6GoldenAsset('mode_explicit.md')
+    : wrapTag(perSlugExplicit ?? readGpt6Default('mode_explicit.md'), 'multi_agent_mode')
+  const modeProactive = baseSlug
+    ? readGpt6GoldenAsset('mode_proactive.md')
+    : (perSlugProactive ?? readGpt6Default('mode_proactive.md'))
+  const toolsText = baseSlug
+    ? readGpt6GoldenAsset('additional_tools.json')
+    : (readAsset(slug, 'additional_tools.json') ?? readGpt6GoldenAsset('additional_tools.json'))
+  const assets = Object.freeze({
+    matchedSlug: slug,
+    instructions: modelInstructions(slug),
+    roleRoot,
+    roleSubagent,
+    modeExplicit,
+    modeProactive,
+    // Back-compat aliases used by earlier tests and external callers.
+    multiAgentRole: roleRoot,
+    multiAgentMode: modeExplicit,
+    additionalTools: JSON.parse(toolsText),
+  })
+  assetsCache.set(slug, assets)
+  return assets
+}
+
+const GPT6_GOLDEN_ROOT_URL = new URL('../assets/gpt-6.3-astra/', import.meta.url)
+function readGpt6GoldenAsset(name) {
+  try {
+    return readFileSync(fileURLToPath(new URL(name, GPT6_GOLDEN_ROOT_URL)), 'utf8')
+  } catch {
+    return ''
+  }
 }
 
 function readAsset(slug, name) {
+  if (typeof slug !== 'string' || !/^[A-Za-z0-9._-]+$/.test(slug)) return undefined
   const candidate = fileURLToPath(new URL(`../assets/gpt-6/${slug}/${name}`, import.meta.url))
   return existsSync(candidate) ? readFileSync(candidate, 'utf8') : undefined
 }
 
 function modelInstructions(slug) {
-  return readAsset(slug, 'instructions.md') ?? readText('instructions.md')
-}
-
-const assetsCache = new Map()
-
-export function loadGpt6Assets(model = 'gpt-6.3-astra') {
-  const slug = safeSlug(model)
-  const cached = assetsCache.get(slug)
-  if (cached !== undefined) return cached
-  const baseRoleRoot = slug === 'gpt-6.3-astra' ? undefined : readAsset(slug, 'role_root.md')
-  const roleRoot = slug === 'gpt-6.3-astra'
-    ? readText('role_root.md')
-    : baseRoleRoot !== undefined
-      ? composeMultiAgentRole(baseRoleRoot)
-      : readText('role_root.md')
-  const baseRoleSubagent = slug === 'gpt-6.3-astra' ? undefined : readAsset(slug, 'role_subagent.md')
-  const roleSubagent = slug === 'gpt-6.3-astra'
-    ? readText('role_subagent.md')
-    : baseRoleSubagent !== undefined
-      ? composeMultiAgentRole(baseRoleSubagent)
-      : (readAsset('gpt-6.3-astra', 'role_subagent.md') ?? readText('role_root.md'))
-  const assets = Object.freeze({
-    instructions: modelInstructions(slug),
-    roleRoot,
-    roleSubagent,
-    modeExplicit: readText('mode_explicit.md'),
-    modeProactive: readText('mode_proactive.md'),
-    // Back-compat aliases used by earlier tests and external callers.
-    multiAgentRole: roleRoot,
-    multiAgentMode: readText('mode_explicit.md'),
-    additionalTools: JSON.parse(readText('additional_tools.json')),
-  })
-  assetsCache.set(slug, assets)
-  return assets
+  return readAsset(slug, 'instructions.md') ?? readGpt6GoldenAsset('instructions.md')
 }
