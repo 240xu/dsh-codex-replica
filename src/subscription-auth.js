@@ -64,6 +64,13 @@ function emailFromAccessToken(access) {
   return typeof email === 'string' && email.length > 0 ? email : undefined
 }
 
+export function accountPlanFromAccessToken(access) {
+  const payload = decodeJwtPayload(access)
+  const plan = payload?.['https://api.openai.com/auth']?.chatgpt_plan_type
+    ?? payload?.chatgpt_plan_type
+  return typeof plan === 'string' && plan.length > 0 ? plan : undefined
+}
+
 export function assertOAuthCredential(value) {
   if (value === null || typeof value !== 'object' || value.type !== 'oauth'
     || typeof value.access !== 'string' || value.access.length === 0

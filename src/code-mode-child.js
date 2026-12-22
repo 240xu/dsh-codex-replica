@@ -551,7 +551,7 @@ const BOOTSTRAP_SOURCE = String.raw`
       outputHint = value.output_hint;
     }
     const url = normalizeOutputImage(value, false, undefined);
-    sendMediaHost('image', url);
+    sendMediaHost('image', url, 'high');
     if (outputHint !== undefined) sendOutputHost(outputHint);
   }
 
@@ -717,9 +717,14 @@ function handleStart(message) {
     if (finished || typeof text !== 'string') return
     sendMessage({ type: 'output', text })
   }
-  context.__dshSendMedia = (kind, url) => {
+  context.__dshSendMedia = (kind, url, detail) => {
     if (finished || (kind !== 'image' && kind !== 'audio') || typeof url !== 'string' || url.length === 0) return
-    sendMessage({ type: 'media', kind, url })
+    sendMessage({
+      type: 'media',
+      kind,
+      url,
+      ...(kind === 'image' && typeof detail === 'string' && detail.length > 0 ? { detail } : {}),
+    })
   }
   context.__dshSendStore = (key, json) => {
     if (finished || typeof key !== 'string' || typeof json !== 'string') return

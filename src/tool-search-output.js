@@ -99,6 +99,7 @@ export const CODEX_NAMESPACES = new Map([
   ['get_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
   ['create_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
   ['update_goal', { name: 'goals', description: 'Tools in the goals namespace.' }],
+  ['image_gen__imagegen', { name: 'image_gen', description: 'Tools in the image_gen namespace.', memberName: 'imagegen' }],
 ])
 
 

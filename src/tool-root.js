@@ -28,6 +28,7 @@ export const CODEX_STATIC_TOOLS = Object.freeze([
   'update_plan',
   'view_image',
   'list_agent_models',
+  'image_gen__imagegen',
   'tool_search',
   'spawn_agent',
   'send_input',
@@ -59,6 +60,7 @@ export function createFilteredToolRoot(options = {}) {
     : new Map(Object.entries(options.overrides ?? {}))
   const own = new Map()
   let included
+  const admitTool = typeof options.admitTool === 'function' ? options.admitTool : undefined
   const present = (definition) => {
     if (definition === null || typeof definition !== 'object' || typeof definition.name !== 'string') return definition
     const override = overrides.get(definition.name)
@@ -66,10 +68,10 @@ export function createFilteredToolRoot(options = {}) {
     if (mcpEnabled && isMcpToolName(definition.name)) return wrapMcpToolDefinition(definition, [], options.hostContext)
     return definition
   }
-  const admits = (name) => {
+  const admits = (name, scope) => {
     if (typeof name !== 'string' || name.length === 0) return false
     if (mcpResourceTools.has(name)) return mcpEnabled
-    if (allowed.has(name)) return true
+    if (allowed.has(name)) return admitTool === undefined || admitTool(name, scope) !== false
     return mcpEnabled && isMcpToolName(name)
   }
   return {
@@ -92,7 +94,7 @@ export function createFilteredToolRoot(options = {}) {
       }
     },
     get(name, scope) {
-      if (!admits(name)) return undefined
+      if (!admits(name, scope)) return undefined
       const local = own.get(name)
       if (local !== undefined) return local
       const definition = included?.get?.(name, scope)
@@ -101,19 +103,19 @@ export function createFilteredToolRoot(options = {}) {
     getAll(scope) {
       const result = []
       for (const tool of own.values()) {
-        if (admits(tool?.name)) result.push(tool)
+        if (admits(tool?.name, scope)) result.push(tool)
       }
       const registered = included?.getAll?.(scope)
       if (Array.isArray(registered)) {
         for (const tool of registered) {
-          if (admits(tool?.name)) result.push(present(tool))
+          if (admits(tool?.name, scope)) result.push(present(tool))
         }
       }
       return result
     },
     // Exposed for diagnostics/tests; not part of the ToolRegistry contract.
-    isAdmitted(name) {
-      return admits(name)
+    isAdmitted(name, scope) {
+      return admits(name, scope)
     },
   }
 }

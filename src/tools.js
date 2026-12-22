@@ -67,6 +67,7 @@ import { MODEL_PROFILES, profileFor } from './model-profiles.js'
 import { customModelCatalogEntries } from './model-catalog.js'
 import { runAsCodeModeNestedCall } from './code-mode-call-context.js'
 import { registerSkillsTools } from './skills-tools.js'
+import { createImageGenerationTool, imageGenerationEnabled } from './image-generation.js'
 import { renderContextRemainingText, tokenBudgetFromConfig } from './token-budget.js'
 import {
   getTokenBudgetRuntimeConfig,
@@ -375,8 +376,8 @@ function codeModeOutput() {
 
 const CODE_MODE_MEDIA_PREFIX = '\u0001codex-media:'
 
-function encodeCodeModeMedia(kind, url) {
-  return `${CODE_MODE_MEDIA_PREFIX}${JSON.stringify({ kind, url })}`
+function encodeCodeModeMedia(kind, url, detail) {
+  return `${CODE_MODE_MEDIA_PREFIX}${JSON.stringify({ kind, url, ...(detail === undefined ? {} : { detail }) })}`
 }
 
 function decodeCodeModeMedia(chunk) {
@@ -388,7 +389,11 @@ function decodeCodeModeMedia(chunk) {
     return undefined
   }
   if (parsed?.kind === 'image' && typeof parsed.url === 'string' && parsed.url.length > 0) {
-    return { type: 'image', dataUrl: parsed.url }
+    return {
+      type: 'image',
+      dataUrl: parsed.url,
+      ...(typeof parsed.detail === 'string' && parsed.detail.length > 0 ? { detail: parsed.detail } : {}),
+    }
   }
   if (parsed?.kind === 'audio' && typeof parsed.url === 'string' && parsed.url.length > 0) {
     return { type: 'audio', audioUrl: parsed.url }
@@ -1498,6 +1503,10 @@ export function registerTools(ctx, config = {}) {
     },
   })
 
+  if (imageGenerationEnabled(config)) {
+    registerTool(createImageGenerationTool(ctx, config))
+  }
+
   if (loadRuntimeMultiAgentConfig(config).multiAgentVersion !== 'disabled') {
     registerTool({
       name: 'list_agent_models',
@@ -2026,7 +2035,7 @@ export function registerTools(ctx, config = {}) {
         }
         if (message.type === 'media') {
           if ((message.kind === 'image' || message.kind === 'audio') && typeof message.url === 'string' && message.url.length > 0) {
-            cell.output.push(encodeCodeModeMedia(message.kind, message.url))
+            cell.output.push(encodeCodeModeMedia(message.kind, message.url, message.detail))
             notifyWaiters()
           }
           return

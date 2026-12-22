@@ -2478,7 +2478,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               ?? (rlite !== undefined && RLITE_TOOL_NAMESPACES.get(name) !== undefined
                 ? { namespace: RLITE_TOOL_NAMESPACES.get(name), name }
                 : (CODEX_NAMESPACES.get(name) !== undefined
-                  ? { namespace: CODEX_NAMESPACES.get(name).name, name }
+                  ? {
+                    namespace: CODEX_NAMESPACES.get(name).name,
+                    name: CODEX_NAMESPACES.get(name).memberName ?? name,
+                  }
                   : undefined))
             const namespace = typeof replayTool?.namespace === 'string' && replayTool.namespace.length > 0
               ? replayTool.namespace
@@ -2618,12 +2621,15 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               ? block.dataUrl
               : resolveImage?.(block.attachment)
             if (resolved !== undefined) {
+              const explicitDetail = block.detail === 'high' || block.detail === 'low' || block.detail === 'original'
+                ? block.detail
+                : undefined
               if (typeof block.dataUrl === 'string' && block.dataUrl.length > 0) {
                 const prepared = prepareToolImageForHistory(resolved, { resizeLimits: resolveImageResizeLimits(rlite, modelProfile) })
-                if (prepared.type === 'image') items.push(inputImageItem(prepared.imageUrl, imageDetail))
+                if (prepared.type === 'image') items.push(inputImageItem(prepared.imageUrl, explicitDetail ?? imageDetail))
                 else items.push({ type: 'input_text', text: prepared.text })
               } else {
-                items.push(inputImageItem(resolved, imageDetail))
+                items.push(inputImageItem(resolved, explicitDetail ?? imageDetail))
               }
             }
           } else if (block?.type === 'audio') {
@@ -2926,7 +2932,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         }
         group.tools.push({
           type: 'function',
-          name: flatNamespace !== undefined ? flatNamespace.name : tool.name,
+          name: codexNamespace?.memberName ?? (flatNamespace !== undefined ? flatNamespace.name : tool.name),
           description: tool.description,
           parameters: canonicalizeJsonSchema(flatNamespace?.namespace.startsWith('mcp__')
             ? normalizeMcpSchema(tool.parameters ?? {})
@@ -4218,6 +4224,8 @@ export async function* streamResponses(ctx, options, config = {}) {
         if (!name.startsWith(`${namespace}__`)) name = `${namespace}__${name}`
       } else if (namespace === 'skills') {
         if (!name.startsWith('skills__')) name = `skills__${name}`
+      } else if (namespace === 'image_gen') {
+        if (!name.startsWith('image_gen__')) name = `image_gen__${name}`
       }
     }
     return name

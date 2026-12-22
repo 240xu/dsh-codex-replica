@@ -26,6 +26,7 @@ export const CODEX_TOOL_ORDER = Object.freeze([
   'apply_patch',
   'view_image',
   'list_agent_models',
+  'image_gen__imagegen',
   'skills__list',
   'skills__read',
   'tool_search',

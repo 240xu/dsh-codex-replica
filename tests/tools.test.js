@@ -134,13 +134,14 @@ function makeMultiAgentHarness(options = {}) {
   }
 }
 
-test('registers the 13-tool compat Codex surface', () => {
+test('registers the 14-tool compat Codex surface', () => {
   const ctx = makeContext()
   registerTools(ctx, { enableUpdatePlan: false })
   assert.deepEqual(ctx.tools.getAll().map((tool) => tool.name).sort(), [
     'apply_patch',
     'close_agent',
     'exec_command',
+    'image_gen__imagegen',
     'list_agent_models',
     'request_user_input',
     'resume_agent',
@@ -2569,7 +2570,7 @@ test('exec yields on yield_control and wait can collect, terminate, and isolate 
 
 
 test('Code Mode ALL_TOOLS matches the official clean RLite nested tool catalog', async () => {
-  const { ctx, tools, dispose } = makeExecHarness()
+  const { ctx, tools, dispose } = makeExecHarness({ config: { imageGeneration: false } })
   for (const name of ['create_goal', 'get_goal', 'update_goal', 'request_user_input']) {
     tools.set(name, { name, description: name, parameters: { type: 'object', properties: {} }, execute: async () => '{}' })
   }
@@ -2601,7 +2602,7 @@ test('Code Mode ALL_TOOLS matches official GPT-6.3 descriptions and exec declara
     new URL('./fixtures/official-gpt-6.3-all-tools.json', import.meta.url),
     'utf8',
   ))
-  const { tools, dispose } = makeExecHarness({ services: { goals: {} } })
+  const { tools, dispose } = makeExecHarness({ services: { goals: {} }, config: { imageGeneration: false } })
   try {
     const result = await tools.get('exec').execute({
       input: 'text(JSON.stringify(ALL_TOOLS))',
@@ -2626,7 +2627,7 @@ test('Code Mode ALL_TOOLS structured catalog exposes signatures without inline d
   ))
   const { tools, dispose } = makeExecHarness({
     services: { goals: {} },
-    config: { codeModeAllToolsSchema: true },
+    config: { codeModeAllToolsSchema: true, imageGeneration: false },
   })
   try {
     const result = await tools.get('exec').execute({
@@ -3223,6 +3224,25 @@ test('Code Mode media helpers match official validation errors', async () => {
   const missingImage = await run('image({ type: "text", text: "x" })', 'c-media-mcp')
   assert.match(missingImage, /Script error:\nimage only accepts MCP image blocks, got "text"/)
   await dispose()
+})
+
+test('Code Mode generatedImage renders high-detail media with the output hint', async () => {
+  const { tools, dispose } = makeExecHarness()
+  try {
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const result = await tools.get('exec').execute({
+      input: `generatedImage({ image_url: "data:image/png;base64,${png}", output_hint: "SAVED-HINT" })`,
+    }, { agent: { id: 'media-gen-agent', session: { id: 'media-gen-session' } }, callId: 'c-media-gen-ok', signal: undefined })
+    assert.match(result, /Script completed/)
+    const rendered = tools.get('exec').output.render({}, result)
+    assert.equal(rendered[0].type, 'text')
+    assert.deepEqual(rendered.slice(1), [
+      { type: 'image', dataUrl: `data:image/png;base64,${png}`, detail: 'high' },
+      { type: 'text', text: 'SAVED-HINT' },
+    ])
+  } finally {
+    await dispose()
+  }
 })
 
 test('Code Mode image() and audio() render typed media blocks in output order', async () => {

@@ -14,6 +14,7 @@ import { setMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
 import { ensureCodexSystemSkills } from './src/system-skills.js'
+import { imageGenerationEligibleForAgent } from './src/image-generation.js'
 
 export const name = 'dsh-codex-replica'
 export const inject = ['tools', 'workingDirectory']
@@ -98,6 +99,8 @@ export function apply(ctx, config = {}) {
     const disposeRoot = installFilteredToolRoot(ctx, {
       extraTools: config.extraTools,
       mcpTools: config.mcpTools,
+      admitTool: (name, scope) => name !== 'image_gen__imagegen'
+        || imageGenerationEligibleForAgent({ agent: scope, config }),
       overrides,
       hostContext: ctx,
     })

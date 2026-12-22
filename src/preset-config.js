@@ -16,6 +16,38 @@ const resolvedEnvironmentTimezones = new Map()
 // bridge binding) still routes traffic through the subscription account proxy,
 // so its environment timezone must follow that proxy's geography by default.
 const nativeSubscriptionProviders = new Set(['openai-codex'])
+const subscriptionRoutes = new Map()
+
+export function registerSubscriptionProviderConfig(provider, config = {}) {
+  if (typeof provider !== 'string' || provider.length === 0) return () => {}
+  const entry = {
+    auth: typeof config.auth === 'string' ? config.auth : 'subscription',
+    baseURL: typeof config.baseURL === 'string' ? config.baseURL : undefined,
+    codexHome: typeof config.codexHome === 'string' ? config.codexHome : undefined,
+    originator: typeof config.originator === 'string' ? config.originator : undefined,
+  }
+  const had = subscriptionRoutes.has(provider)
+  const previous = subscriptionRoutes.get(provider)
+  subscriptionRoutes.set(provider, entry)
+  return () => {
+    if (subscriptionRoutes.get(provider) !== entry) return
+    if (had) subscriptionRoutes.set(provider, previous)
+    else subscriptionRoutes.delete(provider)
+  }
+}
+
+export function unregisterSubscriptionProviderConfig(provider) {
+  subscriptionRoutes.delete(provider)
+}
+
+export function subscriptionProviderConfig(provider) {
+  if (typeof provider !== 'string' || provider.length === 0) return undefined
+  if (subscriptionRoutes.has(provider)) return subscriptionRoutes.get(provider)
+  if (nativeSubscriptionProviders.has(provider)) {
+    return { auth: 'subscription', baseURL: undefined, codexHome: undefined, originator: undefined }
+  }
+  return undefined
+}
 
 export function registerBridgeEnvironmentTimezone(provider, value) {
   if (typeof provider !== 'string' || provider.length === 0) return () => {}

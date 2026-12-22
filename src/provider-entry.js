@@ -8,7 +8,11 @@ import { normalizeBindings } from './bridge-config.js'
 import { registerBridgeSettingsRoutes } from './bridge-settings.js'
 import { registerCodexProvider } from './provider.js'
 import { createCodexResponsesAdapter } from './responses-transport.js'
-import { registerBridgeEnvironmentTimezone, registerBridgeReviewModel } from './preset-config.js'
+import {
+  registerBridgeEnvironmentTimezone,
+  registerBridgeReviewModel,
+  registerSubscriptionProviderConfig,
+} from './preset-config.js'
 import { createHash } from 'node:crypto'
 import {
   isImageOriginalPreservable,
@@ -283,6 +287,14 @@ export function apply(ctx, config = {}) {
   try {
     for (const binding of bindings) {
       if (binding.enabled === false) continue
+      if (binding.auth === 'subscription') {
+        disposers.push(registerSubscriptionProviderConfig(binding.provider, {
+          auth: binding.auth,
+          baseURL: binding.baseURL,
+          codexHome: binding.codexHome ?? config.codexHome,
+          originator: config.originator,
+        }))
+      }
       disposers.push(registerBridgeReviewModel(binding.provider, binding.reviewModel ?? binding.review_model))
       disposers.push(registerBridgeEnvironmentTimezone(
         binding.provider,
