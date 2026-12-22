@@ -32,7 +32,7 @@ import {
   resolveDescriptionPrefixes,
   namespaceForCodeModeName,
 } from './code-mode-meta.js'
-import { applyCodexPatch, formatApplyPatchExecOutput } from './apply-patch.js'
+import { applyCodexPatch, formatApplyPatchExecOutput, parseApplyPatchOperations } from './apply-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
 import { isImageOriginalPreservable, rememberImageOriginal } from './image-originals.js'
 import { rememberCodeModeGoalObjective, rememberCodeModeNotification } from './code-mode-notify.js'
@@ -40,7 +40,7 @@ import { readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, setGoalTokenBudget } from './goal-state.js'
-import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
+import { assertPathAllowed, isProtectedMetadataPath, requestToolEscalation, resolveToolPolicy } from './policy.js'
 import { formatAgentModelOverrides, parentModelFromAgent } from './agent-models.js'
 import {
   createAgentNicknamePool,
@@ -348,6 +348,12 @@ function textOutput() {
       text: typeof value === 'string' ? value : JSON.stringify(value ?? null),
     }],
   }
+}
+
+function writeStdinApprovalEnabled(config = {}) {
+  if (config?.writeStdinApproval === false) return false
+  if (config?.features?.write_stdin_approval === false) return false
+  return true
 }
 
 function codeModeOutput() {
@@ -1321,6 +1327,9 @@ export function registerTools(ctx, config = {}) {
       const sessionKey = exec?.agent?.session?.id ?? exec?.agent?.id
       return execSessions.execCommand(effective, workdir, exec.signal, sessionKey, {
         policy,
+        sandboxPermissions: effective.sandbox_permissions === 'require_escalated'
+          ? 'require_escalated'
+          : 'use_default',
         sandbox: ctx.get('sandbox'),
         selectionCwd: cwd,
         origin: {
@@ -1352,6 +1361,62 @@ export function registerTools(ctx, config = {}) {
     output: textOutput(),
     async execute(args, exec) {
       const sessionKey = exec?.agent?.session?.id ?? exec?.agent?.id
+      const chars = typeof args?.chars === 'string' ? args.chars : ''
+      if (writeStdinApprovalEnabled(config) && chars.length > 0) {
+        const cwd = await resolveCwd(ctx, exec)
+        const currentPolicy = resolveToolPolicy(ctx, exec, cwd)
+        const requirement = execSessions.writeStdinApproval(sessionKey, args.session_id, currentPolicy, chars)
+        if (requirement?.error !== undefined) {
+          throw new Error(`write_stdin rejected: ${requirement.error}`)
+        }
+        if (requirement?.reason !== undefined) {
+          const launchCwd = requirement.session?.launchCwd ?? cwd
+          const originalCallId = requirement.session?.origin?.callId
+          const hookToolInput = {
+            session_id: Number(args.session_id),
+            chars,
+            ...(typeof originalCallId === 'string' && originalCallId.length > 0
+              ? { parent_call_id: originalCallId }
+              : {}),
+            ...(typeof exec?.callId === 'string' && exec.callId.length > 0
+              ? { approval_id: exec.callId }
+              : {}),
+            environment_id: 'local',
+            cwd: launchCwd,
+            tty: requirement.session?.tty === true,
+            sandbox_permissions: requirement.sandboxPermissions,
+          }
+          const request = {
+            agent: exec?.agent,
+            toolName: 'write_stdin',
+            ...(exec?.callId === undefined ? {} : { callId: exec.callId }),
+            reason: requirement.reason,
+            ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
+            hookToolName: 'write_stdin',
+            hookToolInput,
+            hookCwd: launchCwd,
+          }
+          const approver = ctx.get?.('approval')
+          if (approver === undefined || typeof approver.request !== 'function') {
+            throw new Error('write_stdin approval failed: DSH approval is unavailable in this session')
+          }
+          let outcome
+          try {
+            outcome = await approver.request(request)
+          } catch (error) {
+            if (exec?.signal?.aborted) throw exec.signal.reason ?? error
+            throw new Error(`write_stdin approval failed: ${error?.message ?? String(error)}`)
+          }
+          if (outcome !== 'allowed-once') {
+            if (exec?.signal?.aborted) throw exec.signal.reason ?? new Error('aborted')
+            if (typeof request.__codexHookDenied?.message === 'string'
+              && request.__codexHookDenied.message.length > 0) {
+              throw new Error(`write_stdin rejected: ${request.__codexHookDenied.message}`)
+            }
+            throw new Error('write_stdin rejected: approval rejected')
+          }
+        }
+      }
       return execSessions.writeStdin(args, exec.signal, sessionKey)
     },
   })
@@ -1441,8 +1506,72 @@ export function registerTools(ctx, config = {}) {
       const cwd = await resolveCwd(ctx, exec)
       const policy = resolveToolPolicy(ctx, exec, cwd)
       const started = Date.now()
-      const content = await applyCodexPatch(String(effective.input ?? ''), cwd, { policy })
-      return formatApplyPatchExecOutput(content, Date.now() - started)
+      const input = String(effective.input ?? '')
+      try {
+        const content = await applyCodexPatch(input, cwd, { policy })
+        return formatApplyPatchExecOutput(content, Date.now() - started)
+      } catch (error) {
+        if (!/\[sandbox: file access denied under/.test(error?.message ?? '')
+          || policy.mode === 'danger-full-access'
+          || policy.approval === 'never') {
+          throw error
+        }
+        let operations
+        try {
+          operations = parseApplyPatchOperations(input)
+        } catch {
+          throw error
+        }
+        const affectedPaths = []
+        for (const operation of Array.isArray(operations) ? operations : []) {
+          impactedPaths(operation)
+        }
+        function impactedPaths(operation) {
+          if (typeof operation?.path === 'string') affectedPaths.push(resolve(cwd, operation.path))
+          if (typeof operation?.moveTo === 'string') affectedPaths.push(resolve(cwd, operation.moveTo))
+        }
+        for (const path of affectedPaths) {
+          if (await isProtectedMetadataPath(policy, path)) throw error
+        }
+        let denied = false
+        for (const path of affectedPaths) {
+          try {
+            await assertPathAllowed(policy, path)
+          } catch {
+            denied = true
+            break
+          }
+        }
+        if (!denied) throw error
+        const approver = ctx.get?.('approval')
+        if (approver === undefined || typeof approver.request !== 'function') throw error
+        const request = {
+          agent: exec?.agent,
+          toolName: 'apply_patch',
+          ...(exec?.callId === undefined ? {} : { callId: exec.callId }),
+          reason: 'Apply patch to paths outside the current writable permissions.',
+          ...(exec?.signal === undefined ? {} : { signal: exec.signal }),
+          hookToolName: 'apply_patch',
+          hookToolInput: { command: input },
+        }
+        let outcome
+        try {
+          outcome = await approver.request(request)
+        } catch (approvalError) {
+          if (exec?.signal?.aborted) throw exec.signal.reason ?? approvalError
+          throw error
+        }
+        if (typeof request.__codexHookDenied?.message === 'string'
+          && request.__codexHookDenied.message.length > 0) {
+          throw new Error(request.__codexHookDenied.message)
+        }
+        if (outcome !== 'allowed-once') {
+          if (exec?.signal?.aborted) throw exec.signal.reason ?? error
+          throw new Error('patch rejected by user')
+        }
+        const content = await applyCodexPatch(input, cwd, { policy: { ...policy, mode: 'danger-full-access' } })
+        return formatApplyPatchExecOutput(content, Date.now() - started)
+      }
     },
   })
 

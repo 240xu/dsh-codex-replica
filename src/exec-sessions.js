@@ -41,6 +41,49 @@ const MAX_SESSIONS_PER_SESSION = 16
 const MAX_SNAPSHOT_SESSIONS = 16
 const EXEC_FAILURE_MAX_BYTES = 900
 
+export const WRITE_STDIN_BYPASS_REASON = 'Send input to an existing terminal. This terminal was launched outside the sandbox, bypassing any managed network proxy. The cwd is its launch directory; the terminal\'s current directory and state may have changed.'
+export const WRITE_STDIN_DRIFT_REASON = 'Send input to an existing terminal. This terminal retains sandbox or network settings that differ from the current permissions. The cwd is its launch directory; the terminal\'s current directory and state may have changed.'
+
+function terminalPolicyKey(policy) {
+  if (policy === undefined || policy === null) return undefined
+  const mode = typeof policy.mode === 'string' ? policy.mode : 'danger-full-access'
+  const networkAccess = policy.networkAccess === 'enabled'
+    || policy.networkAccess === 'restricted'
+    || policy.networkAccess === 'disabled'
+    ? policy.networkAccess
+    : (mode === 'danger-full-access' ? 'enabled' : 'restricted')
+  return JSON.stringify({
+    mode,
+    workspaceRoot: typeof policy.workspaceRoot === 'string' ? resolve(policy.workspaceRoot) : undefined,
+    additionalWritableRoots: Array.isArray(policy.additionalWritableRoots)
+      ? policy.additionalWritableRoots.map((root) => resolve(root)).sort()
+      : [],
+    networkAccess,
+  })
+}
+
+export function writeStdinApprovalRequirement(session, currentPolicy, chars) {
+  if (session === undefined || session === null) return undefined
+  const input = typeof chars === 'string' ? chars : ''
+  if (input.length === 0) return undefined
+  if (!session.tty && input === INTERRUPT) return undefined
+  const bypassed = session.launchSandboxPermissions === 'require_escalated'
+  const launchKey = session.launchPolicyKey ?? terminalPolicyKey(session.launchPolicy)
+  const currentKey = terminalPolicyKey(currentPolicy)
+  const drifted = !bypassed
+    && launchKey !== undefined
+    && currentKey !== undefined
+    && launchKey !== currentKey
+  if (!bypassed && !drifted) return undefined
+  if (input.includes('\0')) {
+    return { error: 'terminal input contains a NUL byte and cannot be reviewed safely' }
+  }
+  return {
+    reason: bypassed ? WRITE_STDIN_BYPASS_REASON : WRITE_STDIN_DRIFT_REASON,
+    sandboxPermissions: 'require_escalated',
+  }
+}
+
 const SIGNAL_NUMBERS = Object.freeze({
   SIGHUP: 1,
   SIGINT: 2,
@@ -470,6 +513,22 @@ export class ExecSessionManager {
       waiters: new Set(),
       inUse: false,
       spawnError: undefined,
+      launchPolicy: policy === undefined
+        ? undefined
+        : {
+          mode: policy.mode,
+          workspaceRoot: policy.workspaceRoot,
+          ...(Array.isArray(policy.additionalWritableRoots)
+            ? { additionalWritableRoots: [...policy.additionalWritableRoots] }
+            : {}),
+          ...(policy.networkAccess === undefined ? {} : { networkAccess: policy.networkAccess }),
+          ...(policy.approval === undefined ? {} : { approval: policy.approval }),
+        },
+      launchPolicyKey: terminalPolicyKey(policy),
+      launchSandboxPermissions: options.sandboxPermissions === 'require_escalated'
+        ? 'require_escalated'
+        : 'use_default',
+      launchCwd: cwd,
     }
     this.live.add(child)
     let detachAbortListener
@@ -646,6 +705,7 @@ export class ExecSessionManager {
           shell: args.shell,
           login: args.login,
           sandbox: options.sandbox,
+          sandboxPermissions: options.sandboxPermissions,
           selectionCwd: options.selectionCwd,
           origin: options.origin,
           permissionProfile: options.permissionProfile,
@@ -719,6 +779,15 @@ export class ExecSessionManager {
       release()
       if (this.locks.get(id) === queued) this.locks.delete(id)
     }
+  }
+
+  writeStdinApproval(sessionKey, processId, currentPolicy, chars) {
+    const id = Number(processId)
+    const session = this.sessions.get(id)
+    if (session === undefined || session.sessionId !== sessionKey) return undefined
+    const requirement = writeStdinApprovalRequirement(session, currentPolicy, chars)
+    if (requirement === undefined) return undefined
+    return { ...requirement, session }
   }
 
   async _writeStdinLocked(args, signal, sessionId, id) {

@@ -8,6 +8,13 @@ import { applyHunks, parsePatch } from '../vendor/dsh-fs-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
 import { assertPathAllowed } from './policy.js'
 
+export function parseApplyPatchOperations(input) {
+  if (typeof input !== 'string' || input.trim().length === 0) {
+    throw new Error('patch input is empty')
+  }
+  return parsePatch(input)
+}
+
 function splitWithEndings(text) {
   const lines = []
   const endings = []

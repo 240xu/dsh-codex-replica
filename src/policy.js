@@ -288,6 +288,34 @@ export async function assertPathAllowed(policy, target, options = {}) {
   }
 }
 
+export async function isProtectedMetadataPath(policy, target) {
+  const mode = policy?.mode ?? 'danger-full-access'
+  if (mode === 'danger-full-access') return false
+  const requested = typeof target === 'string' ? target : String(target ?? '')
+  const base = typeof policy?.workspaceRoot === 'string' && policy.workspaceRoot.length > 0
+    ? policy.workspaceRoot
+    : process.cwd()
+  let canonical
+  try {
+    canonical = await canonicalPathForComparison(isAbsolute(requested) ? requested : resolve(base, requested))
+  } catch {
+    return false
+  }
+  for (const root of normalizedWorkspaceRoots(policy, undefined)) {
+    for (const name of PROTECTED_METADATA_PATHS) {
+      const candidate = join(root, name)
+      let protectedPath
+      try {
+        protectedPath = await canonicalPathForComparison(candidate)
+      } catch {
+        protectedPath = candidate
+      }
+      if (isInsideCaseInsensitive(protectedPath, canonical)) return true
+    }
+  }
+  return false
+}
+
 export async function requestToolEscalation(ctx, exec, policy, options = {}) {
   const justification = typeof options.justification === 'string' ? options.justification.trim() : ''
   if (justification.length === 0) {
