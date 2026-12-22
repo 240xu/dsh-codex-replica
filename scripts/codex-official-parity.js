@@ -5335,6 +5335,53 @@ function rliteMultiAgentScenario() {
   }
 }
 
+function rliteMultiAgentFollowupScenario() {
+  const secondPrompt = 'Report the final status after the worker finished.'
+  return {
+    model: 'gpt-6.3-astra',
+    unorderedRequests: true,
+    effort: 'low',
+    sandbox: 'read-only',
+    prompt: 'Spawn a child to reply CHILD-OK, wait for it, and report the result.',
+    followup: secondPrompt,
+    normalizeColdResume: true,
+    followupRequestFrom: 4,
+    fixture: {
+      maxRequests: 24,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: secondPrompt },
+          output: okResponse('FOLLOWUP-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_wait_1', notContains: secondPrompt },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_spawn_1', notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_followup_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_followup_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Reply with exactly CHILD-OK. Do not call any tools.' }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
 function ttyScenario() {
   const writeStdin = (step, extra) => ({
     when: { toolOutputRegex: 'Process running with session ID (\\d+)' },
@@ -9230,6 +9277,9 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
     const historyMapperFor = (requestIndex, side) => {
       if (resumeKind === undefined) return undefined
       return (value) => {
+        if (scenario.followupRequestFrom !== undefined && requestIndex < scenario.followupRequestFrom) {
+          return value
+        }
         if (requestIndex === 0) {
           if (value !== 'new') {
             fail(`history_initialization mismatch for request 1 (${side}): expected "new", got ${JSON.stringify(value)}`)
@@ -9281,14 +9331,24 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       // (so arrival order cannot shift shared placeholder numbering), then
       // canonicalize both sides in the matched official order with shared
       // state to preserve cross-request identity correlation.
-      const probeOfficial = officialBodies.map((body) => canonicalize(
+      const probeOfficial = officialBodies.map((body, index) => canonicalize(
         body,
-        { side: 'official', opaqueItemIds: true },
+        {
+          side: 'official',
+          opaqueItemIds: true,
+          historyInitialization: historyMapperFor(index, 'official'),
+          preserveNickname: scenario.preserveNickname === true,
+        },
         createCanonicalState(),
       ))
-      const probeDsh = dshBodies.map((body) => canonicalize(
+      const probeDsh = dshBodies.map((body, index) => canonicalize(
         body,
-        { side: 'dsh', opaqueItemIds: true },
+        {
+          side: 'dsh',
+          opaqueItemIds: true,
+          historyInitialization: historyMapperFor(index, 'dsh'),
+          preserveNickname: scenario.preserveNickname === true,
+        },
         createCanonicalState(),
       ))
       const used = new Set()
@@ -10145,6 +10205,8 @@ const scenarios = args.scenario === 'tools'
     ? [classicMultiAgentLifecycleScenario()]
   : args.scenario === 'rlite-multiagent'
     ? [rliteMultiAgentScenario()]
+  : args.scenario === 'rlite-multiagent-followup'
+    ? [rliteMultiAgentFollowupScenario()]
   : args.scenario === 'rlite-multiagent-list'
     ? [rliteMultiAgentListScenario()]
   : args.scenario === 'rlite-multiagent-messages'
@@ -10199,6 +10261,7 @@ const scenarios = args.scenario === 'tools'
       classicMultiAgentLifecycleScenario(),
       classicMultiAgentResumeScenario(),
       rliteMultiAgentScenario(),
+      rliteMultiAgentFollowupScenario(),
       rliteMultiAgentListScenario(),
       rliteMultiAgentMessagesScenario(),
       rliteMultiAgentMessagesPlaintextScenario(),

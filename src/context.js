@@ -40,7 +40,9 @@ import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalToke
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
 import { buildModelSwitchBlocks, makeModelSwitchMessage } from './model-switch.js'
-import { defaultReasoningLevelFor } from './model-profiles.js'
+import { defaultReasoningLevelFor, profileFor } from './model-profiles.js'
+import { parentModelFromAgent } from './agent-models.js'
+import { listSubagentPaths, lookupSubagentPath } from './subagent-paths.js'
 import { markCompactionHooksHandled, runCompactionHook } from './hooks.js'
 import {
   renderAutoCompactFallbackPrompt,
@@ -169,7 +171,80 @@ export function buildAgentsInstructions(cwd) {
   return `# AGENTS.md instructions for ${cwd}\n\n<INSTRUCTIONS>\n${pieces.join(PROJECT_DOC_SEPARATOR)}\n</INSTRUCTIONS>`
 }
 
-export function environmentContextParts(cwd, policy, timezone) {
+function xmlAttribute(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+}
+
+function subagentEnvironmentLinesFor(agent) {
+  if (agent === undefined || agent === null) return undefined
+  let version = 'v1'
+  try {
+    const model = parentModelFromAgent(agent)
+    if (profileFor(model)?.multiAgentVersion === 'v2') version = 'v2'
+  } catch {
+    // Unknown model profiles keep the classic legacy subagent line format.
+  }
+  const parentInfo = lookupSubagentPath(agent?.id) ?? lookupSubagentPath(agent?.session?.id)
+  const parentPath = typeof parentInfo?.taskPath === 'string' && parentInfo.taskPath.length > 0
+    ? parentInfo.taskPath
+    : '/root'
+  const entries = listSubagentPaths()
+  if (version === 'v2') {
+    const children = new Map()
+    for (const entry of entries) {
+      if (typeof entry.taskPath !== 'string' || typeof entry.parentPath !== 'string') continue
+      if (entry.parentPath !== parentPath) continue
+      const prefix = parentPath === '/' ? '/' : `${parentPath}/`
+      if (!entry.taskPath.startsWith(prefix)) continue
+      const rest = entry.taskPath.slice(prefix.length)
+      if (rest.length === 0 || rest.includes('/')) continue
+      if (!children.has(entry.taskPath)) children.set(entry.taskPath, entry)
+    }
+    const paths = [...children.keys()].sort()
+    if (paths.length === 0) return undefined
+    const maxAgents = 8
+    const maxBytes = 1024
+    let renderedBytes = '  <subagents>\n  </subagents>\n'.length
+    const lines = []
+    for (const path of paths) {
+      if (lines.length === maxAgents) break
+      const line = `<agent name="${xmlAttribute(path)}" />`
+      const lineBytes = '    \n'.length + line.length
+      if (renderedBytes + lineBytes > maxBytes) break
+      renderedBytes += lineBytes
+      lines.push(line)
+    }
+    return lines.length > 0 ? lines.join('\n') : undefined
+  }
+  const children = new Map()
+  for (const entry of entries) {
+    if (entry.taskPath !== undefined) continue
+    if (entry.parentPath !== parentPath) continue
+    const reference = typeof entry.reference === 'string' && entry.reference.length > 0
+      ? entry.reference
+      : (typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : entry.id)
+    if (reference === undefined || reference === null) continue
+    const key = String(reference)
+    const nickname = typeof entry.nickname === 'string' && entry.nickname.length > 0
+      ? entry.nickname
+      : undefined
+    const existing = children.get(key)
+    if (existing === undefined || (existing.nickname === undefined && nickname !== undefined)) {
+      children.set(key, { reference: key, nickname })
+    }
+  }
+  if (children.size === 0) return undefined
+  return [...children.values()]
+    .sort((left, right) => left.reference < right.reference ? -1 : left.reference > right.reference ? 1 : 0)
+    .map(({ reference, nickname }) => nickname === undefined ? `- ${reference}` : `- ${reference}: ${nickname}`)
+    .join('\n')
+}
+
+export function environmentContextParts(cwd, policy, timezone, subagents) {
   const shell = basename(process.env.SHELL || 'bash')
   const roots = normalizedWorkspaceRoots(policy, cwd)
   const renderedRoots = roots.length > 0 ? roots : [cwd]
@@ -183,19 +258,26 @@ export function environmentContextParts(cwd, policy, timezone) {
     current_date: localDate(resolvedTimezone),
     timezone: xmlEscape(resolvedTimezone),
     filesystem,
+    ...(typeof subagents === 'string' && subagents.length > 0 ? { subagents } : {}),
   }
 }
 
 export function buildEnvironmentContext(cwd, parts = environmentContextParts(cwd)) {
-  return [
+  const lines = [
     '<environment_context>',
     `  <cwd>${parts.cwd}</cwd>`,
     `  <shell>${parts.shell}</shell>`,
     `  <current_date>${parts.current_date}</current_date>`,
     `  <timezone>${parts.timezone}</timezone>`,
     `  ${parts.filesystem}`,
-    '</environment_context>',
-  ].join('\n')
+  ]
+  if (typeof parts.subagents === 'string' && parts.subagents.length > 0) {
+    lines.push('  <subagents>')
+    for (const line of parts.subagents.split('\n')) lines.push(`    ${line}`)
+    lines.push('  </subagents>')
+  }
+  lines.push('</environment_context>')
+  return lines.join('\n')
 }
 
 /**
@@ -219,6 +301,11 @@ export function buildEnvironmentContextDiff(cwd, previous, current = environment
   fields.push(`  <current_date>${current.current_date}</current_date>`)
   fields.push(`  <timezone>${current.timezone}</timezone>`)
   fields.push(`  ${current.filesystem}`)
+  if (typeof current.subagents === 'string' && current.subagents.length > 0) {
+    fields.push('  <subagents>')
+    for (const line of current.subagents.split('\n')) fields.push(`    ${line}`)
+    fields.push('  </subagents>')
+  }
   return ['<environment_context>', ...fields, '</environment_context>'].join('\n')
 }
 
@@ -247,11 +334,11 @@ export function buildAgentsUpdate(previousAgents, nextAgents, cwd) {
   return `${header}\n\n<INSTRUCTIONS>\n${AGENTS_REPLACEMENT_NOTICE}\n\n${inner}\n</INSTRUCTIONS>`
 }
 
-function makeCodexContextMessage(cwd, policy, timezone) {
+function makeCodexContextMessage(cwd, policy, timezone, subagents) {
   const content = []
   const agents = buildAgentsInstructions(cwd)
   if (agents !== undefined) content.push({ type: 'text', text: agents })
-  content.push({ type: 'text', text: buildEnvironmentContext(cwd, environmentContextParts(cwd, policy, timezone)) })
+  content.push({ type: 'text', text: buildEnvironmentContext(cwd, environmentContextParts(cwd, policy, timezone, subagents)) })
   return deepFreeze({
     id: randomUUID(),
     role: 'user',
@@ -260,11 +347,11 @@ function makeCodexContextMessage(cwd, policy, timezone) {
   })
 }
 
-function contextSnapshot(cwd, policy, timezone) {
+function contextSnapshot(cwd, policy, timezone, subagents) {
   return {
     cwd,
     agents: buildAgentsInstructions(cwd),
-    environment: environmentContextParts(cwd, policy, timezone),
+    environment: environmentContextParts(cwd, policy, timezone, subagents),
   }
 }
 
@@ -346,7 +433,9 @@ export function snapshotFromSessionEvents(events) {
 }
 
 function contextFingerprint(cwd, policy, timezone) {
-  return JSON.stringify(contextSnapshot(cwd, policy, timezone))
+  const snapshot = contextSnapshot(cwd, policy, timezone)
+  delete snapshot.environment.subagents
+  return JSON.stringify(snapshot)
 }
 
 async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
@@ -883,7 +972,7 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   if (contextEnabled) {
     fresh.push(makeTokenBudgetContextMessage(agent, tokenBudget, windowNumber, { agentPath: options.agentPath }))
   }
-  fresh.push(makeCodexContextMessage(cwd, resolvedPolicy, environmentTimezone))
+  fresh.push(makeCodexContextMessage(cwd, resolvedPolicy, environmentTimezone, subagentEnvironmentLinesFor(agent)))
   const compactionId = randomUUID()
   markCompactionHooksHandled(compactionId)
   const lifecycle = {
@@ -992,6 +1081,7 @@ export function registerContext(ctx, state = {
     // surface, and keep them out of the model-visible history.
     const agentKey = String(payload.agent.id)
     const environmentTimezone = await configuredEnvironmentTimezoneFor(ctx, payload, options)
+    const subagents = subagentEnvironmentLinesFor(payload.agent)
     const reviewModelSetting = getConfiguredReviewModel(
       resolveAgentProvider(payload.agent, payload.modelSelection),
     )
@@ -1141,7 +1231,7 @@ export function registerContext(ctx, state = {
         })
         if (reset !== undefined) {
           state.fingerprints?.set(agentKey, contextFingerprint(reset.cwd, reset.policy, environmentTimezone))
-          state.snapshots?.set(agentKey, contextSnapshot(reset.cwd, reset.policy, environmentTimezone))
+          state.snapshots?.set(agentKey, contextSnapshot(reset.cwd, reset.policy, environmentTimezone, subagents))
           state.startInjected.add(agentKey)
           return { ...decision, messages }
         }
@@ -1180,11 +1270,11 @@ export function registerContext(ctx, state = {
       const policy = resolvePolicy(ctx, payload.agent?.session, cwd)
       messages = [
         ...(tokenBudgetContextMessage === undefined ? [] : [tokenBudgetContextMessage]),
-        makeCodexContextMessage(cwd, policy, environmentTimezone),
+        makeCodexContextMessage(cwd, policy, environmentTimezone, subagents),
         ...messages,
       ]
       state.fingerprints?.set(agentKey, contextFingerprint(cwd, policy, environmentTimezone))
-      state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone))
+      state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone, subagents))
       state.startInjected.add(agentKey)
     } else if (!hasContext && !state.startInjected.has(agentKey) && hasUserMessage) {
       let cwd
@@ -1210,16 +1300,16 @@ export function registerContext(ctx, state = {
           state.snapshots?.set(agentKey, previous)
         } else {
           state.fingerprints?.set(agentKey, fingerprint)
-          state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone))
+          state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone, subagents))
         }
       } else {
         messages = [
           ...(tokenBudgetContextMessage === undefined ? [] : [tokenBudgetContextMessage]),
-          makeCodexContextMessage(cwd, policy, environmentTimezone),
+          makeCodexContextMessage(cwd, policy, environmentTimezone, subagents),
           ...messages,
         ]
         state.fingerprints?.set(agentKey, fingerprint)
-        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone))
+        state.snapshots?.set(agentKey, contextSnapshot(cwd, policy, environmentTimezone, subagents))
       }
       state.startInjected.add(agentKey)
     } else if (hasUserMessage) {
@@ -1237,7 +1327,7 @@ export function registerContext(ctx, state = {
       const previousFingerprint = state.fingerprints?.get(agentKey)
       const previous = state.snapshots?.get(agentKey)
       if (previousFingerprint !== undefined && previousFingerprint !== fingerprint) {
-        const current = contextSnapshot(cwd, policy, environmentTimezone)
+        const current = contextSnapshot(cwd, policy, environmentTimezone, subagents)
         const updateParts = []
         const agentsUpdate = buildAgentsUpdate(previous?.agents, current.agents, cwd)
         if (agentsUpdate !== undefined) updateParts.push(agentsUpdate)

@@ -2630,6 +2630,8 @@ export function registerTools(ctx, config = {}) {
           parentPath: callerTaskPath,
           rootId: rootInfo.rootId,
           name: activation.name,
+          nickname: agentNickname,
+          reference: activation.sessionId ?? activation.childId ?? reservedChildId,
         }
         for (const childKey of [
           reservedChildId,

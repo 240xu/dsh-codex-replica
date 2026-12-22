@@ -899,6 +899,21 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     spawn unit tests (unit suite 701 tests); role, classic/rlite multi-agent,
     resume, and config-error parity scenarios pass. Remaining: environment
     filtering with environment_ids, queue-only cold send_message.
+34. [x] **Round 21 environment_context `<subagents>` block and multi-agent
+    follow-up parity** — The shared subagent path registry now carries each
+    child's nickname/reference, and environment context renders direct
+    children like official Codex: V2 uses sorted/deduped
+    `<agent name="/root/..." />` lines (8-agent/1024-byte budget) while V1
+    uses legacy `- <reference>: <nickname>` lines. The block is attached to
+    initial, full, and diff environment contexts when emitted, but subagent-only
+    changes do not trigger an environment diff and are excluded from the
+    fingerprint, matching official `turn_context_values_changed`. Added
+    `tests/subagent-environment.test.js` covering V2/V1 rendering and diff
+    trigger behavior (unit suite 704 tests). Added the
+    `rlite-multiagent-followup` parity scenario (with `followupRequestFrom`
+    history normalization and probe-time history mapping) verifying a
+    multi-turn parent/child flow. Remaining: environment filtering with
+    environment_ids, queue-only cold send_message.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

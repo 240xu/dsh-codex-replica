@@ -18,6 +18,8 @@ export function rememberSubagentPath(id, info) {
     parentPath: info?.parentPath,
     rootId: info?.rootId === undefined ? undefined : String(info.rootId),
     name: info?.name,
+    nickname: info?.nickname,
+    reference: info?.reference,
   })
 }
 
@@ -33,6 +35,10 @@ export function findSubagentPathByName(name, rootId = undefined) {
     if (info.name === name || info.taskName === name) return info
   }
   return undefined
+}
+
+export function listSubagentPaths() {
+  return [...paths.entries()].map(([id, info]) => ({ id, ...info }))
 }
 
 export function forgetSubagentPath(id) {
