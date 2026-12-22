@@ -7,8 +7,10 @@
 ## Highlights
 
 - **Model-aware Codex preset** — pinned `gpt-5.5` instructions, per-model GPT-6 instructions for all 14 official Responses Lite models, official synthetic fallback for unknown model slugs, and matched prefix/namespace slug resolution.
+- **Official reasoning levels** — the full official model effort sets are exposed, including `ultra` and time-budgeted `persistent` mode with deadline renewal and durable turn-anchor restoration.
 - **Codex context** — Codex `AGENTS.md` discovery (project + global `$CODEX_HOME/AGENTS(.override).md`), `<environment_context>` with official fields, permission templates rendered from the live DSH sandbox/approval policy, skills catalog, and context diffs across turns, compaction, model switches, and cold resume.
 - **Codex tool surface** — `exec_command`, `write_stdin`, custom Lark `apply_patch`, `view_image`, `list_agent_models`, `tool_search` with deferred namespace activation, hosted `web_search`, `request_user_input`, goals (`get_goal`/`create_goal`/`update_goal`), multi-agent V1/V2 tools, opt-in `update_plan`, and Responses Lite Code Mode (`exec`, `wait`, yielded cells, async/collaboration helpers).
+- **Official image generation** — `image_gen__imagegen` (classic namespace and Code Mode `generatedImage()`), with official schema/descriptions, Images API requests through the ChatGPT subscription proxy, GIF/transparent/reference options, Codex `$CODEX_HOME/generated_images` artifacts, and paired image + output-hint replay.
 - **Responses Lite parity** — model-specific `additional_tools`, multi-agent role/mode instructions, V1 `multi_agent_v1` and V2 `collaboration` surfaces, `reasoning.context: "all_turns"`, RLite headers, and per-model reasoning-effort capabilities including persistent/ultra wire normalization.
 - **MCP, skills and hooks** — DSH MCP tools as Codex namespaces/deferred tools (nested under Code Mode on RLite), MCP resource tools, DSH skills read from the live skill registry, and a Codex `hooks.json` bridge covering SessionStart/SessionEnd, UserPromptSubmit, PreToolUse/PermissionRequest/PostToolUse, Stop, SubagentStart/SubagentStop, PreCompact/PostCompact, PreModelRequest/PostModelRequest, and Interrupt.
 - **Provider bridge** — a Responses transport with Codex request shaping and two usage paths:
@@ -33,7 +35,7 @@ Install through DSH's plugin manager — from the official npm registry so a lag
 # confirm the version exists first
 npm view @240xu/dsh-codex-replica version --registry=https://registry.npmjs.org
 
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.1.0 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.0 --registry=https://registry.npmjs.org
 ```
 
 Then restart the DSH process so both the Host plugin and client bundle are loaded.
@@ -61,7 +63,7 @@ Preset options live on the `codex-replica` row in the profile patch / settings:
 | `includeDshSkills` | `true` | Include DSH skills in the Codex skills catalog |
 | `environmentTimezone` | `auto` | `auto` (proxy-derived) or a static IANA zone |
 | `reviewModel` | — | Model override for `/codex-review` turns |
-| `hooksEnabled` / `hooksBypassTrust` / `hooksTrustProject` | — | Codex hook bridge controls |
+| `hooksEnabled` / `hooksBypassTrust` / `hooksTrustProject` | `hooksBypassTrust: false` | Codex hook bridge controls; untrusted hooks are denied by default |
 
 Bridge bindings and subscription-specific fields are documented in [docs/SUBSCRIPTION.md](docs/SUBSCRIPTION.md).
 
@@ -76,7 +78,7 @@ For subscription-backed routes, `<environment_context>` derives `<timezone>` and
 ## Verification
 
 ```bash
-npm test                 # 790 unit tests
+npm test                 # 810 unit tests
 npm run test:mock         # 4 deterministic mock-gateway E2E suites (classic, RLite, DSH MCP/skills)
 npm run test:parity       # full 184-scenario differential matrix vs official Codex 0.179.0
 npm run test:parity:hooks # hooks scenarios only
@@ -90,7 +92,9 @@ The full parity matrix requires the official binary; see [docs/PARITY.md](docs/P
 - The subscription bridge depends on the separately installed `dsh-codex-subscription` plugin and its account proxy store; proxy and timezone failures are fail-closed or fall back only along the documented chains.
 - The Responses transport sends model requests to the configured upstream endpoint (ChatGPT backend for subscription bindings or the configured OpenAI-compatible endpoint for API-key bindings); optional capture files are opt-in.
 - Code Mode runs in an isolated child process/VM with timeout/abort/terminate controls, but is not a separate OS sandbox. On-demand MCP tool loading is not supported in Codex mode (use eager MCP servers). Some asynchronous user-question UI flows and host-side hook/transcript projections are approximations; see [docs/PARITY.md](docs/PARITY.md) and [docs/NOTES.md](docs/NOTES.md) for the complete residual list.
-- Persistent/ultra reasoning effort is normalized by the transport when selected, but the DSH 0.3.0-rc.3 provider schema may not expose those two effort values in the model picker; regular levels are fully supported.
+- `ultra` and `persistent` are exposed for models whose official profile supports them; the transport maps them to their official wire efforts (`ultra` → `xhigh`/`max`, `persistent` → `disabled`) and injects the official persistent fragments. DSH's model picker shows the levels returned by the route.
+- `image_gen__imagegen` uses the active ChatGPT subscription credential/proxy and `$CODEX_HOME/generated_images`; API-key/WorkBuddy bindings do not expose it.
+- `write_stdin` input to elevated terminals and `apply_patch` writes outside writable roots request approval through DSH's approval seam using the official PermissionRequest payload; untrusted Codex hooks are denied by default in the bundled preset.
 - Credentials never ship in the package. DSH credentials live in `$DSH_HOME/.credentials.yaml`; runtime state lives under `$DSH_HOME/state/codex-replica`.
 
 ## Development

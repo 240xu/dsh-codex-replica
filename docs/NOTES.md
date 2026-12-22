@@ -1089,6 +1089,34 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     `hooks-subagent` also passed repeatedly in isolation. Final verification:
     unit suite 790 pass, mock E2E 4/4, full parity matrix 184/184 (including
     review and hooks).
+46. [x] **Strict Codex 0.179 parity wave** — Implemented remaining
+    default-on model-visible/enforcement gaps while keeping subscription quota
+    auth/vault/proxy/model-catalog reuse:
+    - `resolveModel` now preserves the complete official reasoning effort list
+      including `ultra` and `persistent`; persistent turns renew their deadline
+      after `refresh_interval_seconds` and reconstruct the durable turn/start
+      anchor on cold resume.
+    - Added the official `image_gen__imagegen` tool (classic namespace and
+      Code Mode `generatedImage()`), with exact official descriptions/schema
+      (including GIF when `image_generation_animation` is enabled), ChatGPT
+      Images generation/edit requests through the subscription proxy,
+      `$CODEX_HOME/generated_images` artifacts, 32 MiB limits, and high-detail
+      image + output-hint replay. Tool-root admission limits it to
+      subscription-backed image-capable routes.
+    - `write_stdin` now requests approval for elevated terminals or changed
+      terminal policies using official bypass/drift reasons and the official
+      PermissionRequest payload; `apply_patch` requests approval for writes
+      outside writable roots while preserving protected-metadata denial.
+    - Hook turn ids are time-ordered UUIDv7 values derived from durable
+      `turn/start` timestamps (stable across resume), and the bundled preset
+      defaults `hooksBypassTrust: false` (official default-deny).
+    - Resumed child agents stay tracked across DSH `agent/disposed` and release
+      their session-event listener on close/plugin dispose.
+    - Review/known residuals retained: DSH host-only background compaction,
+      Guardian checkpoints, network confinement, shadow token_count row
+      placement, and upstream default-off experimental features.
+    Verification: unit suite 810 pass, mock E2E 4/4; full parity matrix
+    unchanged at 184/184 plus new strict unit/integration coverage.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

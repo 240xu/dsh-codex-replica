@@ -650,6 +650,21 @@ provider.
   message paths rather than Codex's full asynchronous UI flow; and top-level
   async/collaboration return shapes follow the closest DSH contracts where
   noted in `docs/NOTES.md`.
+  Strict parity wave (2026-12-22) additionally aligns the default-on gaps:
+  `ultra`/`persistent` reasoning levels are exposed from official model
+  profiles, persistent deadlines renew after `refresh_interval_seconds` and
+  rebuild their turn anchor on cold resume; the official
+  `image_gen__imagegen` tool (classic namespace + Code Mode declaration,
+  descriptions/schema, GIF/transparent/reference options, subscription Images
+  API, `$CODEX_HOME/generated_images` artifacts, high-detail tool result
+  replay) is available for subscription-backed image-capable routes;
+  `write_stdin` on elevated/changed terminals and `apply_patch` writes outside
+  writable roots request approval with the official PermissionRequest payload;
+  hook turn ids are time-ordered UUIDv7 values from durable turn/start times;
+  the bundled preset defaults `hooksBypassTrust: false`; resumed child agents
+  stay tracked across DSH `agent/disposed` and release listeners on close.
+  Unit suite now covers 810 tests; the 184-scenario official matrix remains
+  green.
 
 
 1. **Transport is now Codex-shaped Responses, but not byte-identical.**
@@ -1175,8 +1190,8 @@ provider.
    `hooksBypassTrust: false`, a handler runs only when
    `hookStates[hook.key]` (key `file:<path>:<event_label>:<group>:<handler>`)
    carries a matching `trustedHash` (or string value) and is not
-   `enabled: false`. When `hooksBypassTrust` is unset the replica defaults to
-   bypass, unlike official Codex's default-deny untrusted posture; parity
+   `enabled: false`. The bundled preset sets `hooksBypassTrust: false`
+   (official Codex's default-deny untrusted posture); parity
    fixtures wire the flag explicitly (`--dangerously-bypass-hook-trust` maps to
    `hooksBypassTrust: true`, and `hooks-untrusted` sets it false on both
    sides). Config parsing accepts `description` and ignores unknown events;
@@ -1234,13 +1249,13 @@ provider.
    same model-visible `exec_command failed: CreateProcess { message:
    "Rejected(\"<message>\")" }` error as official. Residuals: only approval
    requests routed through DSH's approval service are covered (DSH's
-   `exec_command` escalation is fully mapped; `write_stdin` escalation and
+   `exec_command` escalation, `write_stdin` terminal bypass/drift approval with
+   the official PermissionRequest payload, and `apply_patch` approval for
+   writes outside writable roots while preserving protected-metadata denial;
    official's managed/guardian checkpoints do not exist in DSH); a denied
    non-`exec_command` approval surfaces DSH's generic tool error rather than
-   official's per-tool error text; DSH's `apply_patch` rejects out-of-policy
-   paths directly without raising an approval request, so its PermissionRequest
-   payload/alias mapping is covered at the approval seam and by unit tests
-   rather than by a live apply_patch approval.
+   official's per-tool error text except for the mapped `write_stdin` and
+   `apply_patch` paths.
    PreModelRequest/PostModelRequest are dispatched by the Responses transport
    around each sampling and foreground compaction request: Pre runs before
    fetch, Post runs in the stream generator's `finally` (so a sync Post hook
@@ -1404,8 +1419,9 @@ provider.
      rollout files persist while the shadow is cleaned up; the child shadow
      emits the initial context before child events exist but its policy/model
      come from the parent/session defaults at `SubagentStart` time).
-   - `turn_id` is a deterministic UUID (SHA-256 of session id + DSH numeric
-     turn, formatted as UUID v4) shared by lifecycle/tool/model-request hooks
+   - `turn_id` is a time-ordered UUIDv7 derived from the durable DSH
+     `turn/start` timestamp (deterministic random bits per session/turn for
+     cross-process resume stability) shared by lifecycle/tool/model-request hooks
      and the transcript's `turn_context`; the Responses transport adopts the
      same UUID when opening or switching a turn (including pre-turn compaction)
      so `PreModelRequest`/`PostModelRequest`, tool hooks, `Stop`, `Interrupt`,
@@ -1417,8 +1433,8 @@ provider.
      before PreCompact and uses it for PreCompact/PostCompact, the compaction
      model request (`PreModelRequest`/`PostModelRequest` and turn metadata),
      and a synthetic shadow `turn_context`; multiple manual compactions keep
-     ordered synthetic contexts. Residual: the value differs from official's
-     time-ordered UUIDv7.
+     ordered synthetic contexts; the UUID timestamp prefix is the durable turn
+     start time.
    - Hook child environments are captured from a session-start snapshot at
      `registerHooks` (like official `Hooks::new`) and replay official's
      non-inheritable filter (`CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN`). The default
