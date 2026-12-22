@@ -1115,7 +1115,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     - Review/known residuals retained: DSH host-only background compaction,
       Guardian checkpoints, network confinement, shadow token_count row
       placement, and upstream default-off experimental features.
-    Verification: unit suite 810 pass, mock E2E 4/4; full parity matrix
+    Verification: unit suite 817 pass, mock E2E 4/4; full parity matrix
     unchanged at 184/184 plus new strict unit/integration coverage.
 
 ## Host-change-only residuals (not required for model-perceived correctness)

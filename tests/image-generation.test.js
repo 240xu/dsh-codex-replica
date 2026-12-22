@@ -1,13 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   IMAGEGEN_TOOL_NAME,
   IMAGEGEN_OUTPUT_SCHEMA,
+  createImageGenerationTool,
   imageGenerationEligibleForAgent,
   imagegenParameters,
   imagegenToolDescription,
@@ -414,4 +415,95 @@ test('Responses Lite exec declaration and tool result replay match official imag
     { type: 'input_image', image_url: `data:image/png;base64,${TINY_PNG}`, detail: 'high' },
     { type: 'input_text', text: 'saved hint' },
   ])
+})
+
+test('imagegen tool caches saved attachments across DSH cloned value snapshots', async () => {
+  registerSubscriptionProviderConfig('codex-replica-subscription', { auth: 'subscription' })
+  try {
+    const attachment = { attachmentId: 'sha256:generated-cache', mediaType: 'image/png', name: 'generated_image.png' }
+    const tool = createImageGenerationTool({
+      get(name) {
+        if (name === 'workingDirectory') return { async ensure() { return '/tmp' } }
+        return undefined
+      },
+    }, {}, {
+      resolveProxyPlan: async () => ({ candidates: [new URL('http://127.0.0.1:27891')], proxy: new URL('http://127.0.0.1:27891') }),
+      resolveAuth: async () => ({ access: 'access-token', accountId: 'acct-1' }),
+      resolveProxy: () => new URL('http://127.0.0.1:27891'),
+      runImageGeneration: async (args, deps) => {
+        assert.equal(args.prompt, 'paint a dot')
+        assert.equal(deps.sessionId, 's-cache')
+        assert.equal(deps.callId, 'call-cache')
+        return {
+          value: { image_url: `data:image/png;base64,${TINY_PNG}`, output_hint: 'CACHED-HINT' },
+          attachment,
+        }
+      },
+    })
+    const agent = {
+      id: 'image-agent',
+      model: { current: () => ({ provider: 'codex-replica-subscription', model: 'gpt-5.5', reasoningEffort: 'medium' }) },
+      session: { id: 's-cache', header: { cwd: '/tmp' }, snapshotEvents: () => [] },
+    }
+    const value = await tool.execute({ prompt: 'paint a dot' }, { agent, callId: 'call-cache', signal: undefined })
+    assert.deepEqual(value, { image_url: `data:image/png;base64,${TINY_PNG}`, output_hint: 'CACHED-HINT' })
+    const cloned = JSON.parse(JSON.stringify(value))
+    assert.notEqual(cloned, value)
+    assert.deepEqual(tool.output.render({}, cloned), [
+      { type: 'image', attachment, detail: 'high' },
+      { type: 'text', text: 'CACHED-HINT' },
+    ])
+    assert.equal(tool.output.render({}, value)[0].attachment, attachment)
+  } finally {
+    unregisterSubscriptionProviderConfig('codex-replica-subscription')
+  }
+})
+
+test('imagegen artifact save never overwrites an existing destination or reports a stale hint', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-imagegen-collision-'))
+  const base = {
+    sessionId: 's-collision',
+    callId: 'call-collision',
+    turnId: '55555555-5555-4555-8555-555555555555',
+    codexHome: root,
+    baseURL: 'https://chatgpt.com/backend-api',
+    auth: { access: 'access-token', accountId: 'acct-1', planType: 'plus' },
+    proxy: new URL('http://127.0.0.1:27891'),
+    gifEnabled: false,
+    signal: new AbortController().signal,
+    fetchImpl: async () => new Response(JSON.stringify({ created: 1, data: [{ b64_json: TINY_PNG }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  }
+  try {
+    const outputDir = join(root, 'generated_images', 's-collision')
+    await mkdir(outputDir, { recursive: true })
+    const existing = join(outputDir, 'call-collision.png')
+    await writeFile(existing, Buffer.from('OLD'))
+    const collision = await runImageGeneration({ prompt: 'x' }, base)
+    assert.equal(collision.value.output_hint, undefined)
+    assert.equal(collision.value.image_url, `data:image/png;base64,${TINY_PNG}`)
+    assert.equal((await readFile(existing, 'utf8')), 'OLD')
+
+    const linkRoot = await mkdtemp(join(tmpdir(), 'codex-imagegen-link-'))
+    const outside = await mkdtemp(join(tmpdir(), 'codex-imagegen-link-out-'))
+    try {
+      await mkdir(join(linkRoot, 'generated_images'), { recursive: true })
+      await symlink(outside, join(linkRoot, 'generated_images', 's-link'))
+      const linked = await runImageGeneration({ prompt: 'x' }, {
+        ...base,
+        codexHome: linkRoot,
+        sessionId: 's-link',
+        callId: 'call-link',
+      })
+      assert.equal(linked.value.output_hint, undefined)
+      assert.equal(existsSync(join(outside, 'call-link.png')), false)
+    } finally {
+      await rm(linkRoot, { recursive: true, force: true })
+      await rm(outside, { recursive: true, force: true })
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

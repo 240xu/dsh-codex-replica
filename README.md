@@ -78,7 +78,7 @@ For subscription-backed routes, `<environment_context>` derives `<timezone>` and
 ## Verification
 
 ```bash
-npm test                 # 810 unit tests
+npm test                 # 817 unit tests
 npm run test:mock         # 4 deterministic mock-gateway E2E suites (classic, RLite, DSH MCP/skills)
 npm run test:parity       # full 184-scenario differential matrix vs official Codex 0.179.0
 npm run test:parity:hooks # hooks scenarios only

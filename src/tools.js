@@ -86,6 +86,7 @@ const MAX_MAX_OUTPUT_TOKENS = 100_000
 const MAX_STORE_CHARS = 64 * 1024
 const MAX_STORE_ENTRIES = 1000
 const MAX_STORE_TOTAL_CHARS = 4 * 1024 * 1024
+const MAX_STDIN_APPROVAL_BYTES = 8_000
 const ASYNC_QUESTION_TIMEOUT_MS = 10 * 60 * 1000
 const TASK_NAME_PATTERN = /^[a-z0-9_]+$/
 
@@ -1310,6 +1311,7 @@ export function registerTools(ctx, config = {}) {
         throw error
       }
       let policy = resolveToolPolicy(ctx, exec, cwd)
+      const originalMode = policy.mode
       if (effective.sandbox_permissions === 'require_escalated') {
         policy = await requestToolEscalation(ctx, exec, policy, {
           requestedMode: 'danger-full-access',
@@ -1332,6 +1334,7 @@ export function registerTools(ctx, config = {}) {
       return execSessions.execCommand(effective, workdir, exec.signal, sessionKey, {
         policy,
         sandboxPermissions: effective.sandbox_permissions === 'require_escalated'
+          && policy.mode !== originalMode
           ? 'require_escalated'
           : 'use_default',
         sandbox: ctx.get('sandbox'),
@@ -1399,6 +1402,11 @@ export function registerTools(ctx, config = {}) {
             hookToolName: 'write_stdin',
             hookToolInput,
             hookCwd: launchCwd,
+          }
+          const reviewBytes = Buffer.byteLength(JSON.stringify(hookToolInput), 'utf8')
+            + Buffer.byteLength(requirement.reason, 'utf8')
+          if (reviewBytes > MAX_STDIN_APPROVAL_BYTES) {
+            throw new Error('write_stdin rejected: terminal input and permission details are too large to review safely; use a smaller input or start a new terminal with fewer grants')
           }
           const approver = ctx.get?.('approval')
           if (approver === undefined || typeof approver.request !== 'function') {
@@ -3334,6 +3342,10 @@ export function registerTools(ctx, config = {}) {
               }
             },
           })
+          const previousTracked = multiAgents.get(id)
+          if (previousTracked !== undefined) {
+            try { previousTracked.disposeEvents?.() } catch { /* ignore */ }
+          }
           multiAgents.set(id, {
             handle,
             name: String(header.label ?? id),

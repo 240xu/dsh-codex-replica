@@ -305,3 +305,77 @@ test('apply_patch does not request approval when approval policy is never', asyn
     await rm(outside, { recursive: true, force: true })
   }
 })
+
+test('write_stdin does not re-request approval when the current policy already grants full access', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-approval-stdin-full-'))
+  const approvalCalls = []
+  const policy = { mode: 'danger-full-access', workspaceRoot: dir, approval: 'ask' }
+  const approval = {
+    effectivePolicy: () => 'ask',
+    async request(request) { approvalCalls.push(request); return 'allowed-once' },
+  }
+  const { tools, dispose } = makeToolHarness({ cwd: dir, policy, approval })
+  try {
+    const started = await tools.get('exec_command').execute({
+      cmd: 'cat',
+      tty: true,
+      yield_time_ms: 250,
+      sandbox_permissions: 'require_escalated',
+      justification: 'already full access',
+    }, { agent: { id: 'a4', session: { id: 's4' } }, callId: 'call-exec-4', signal: undefined })
+    const sessionId = Number(/Process running with session ID (\d+)/.exec(started)?.[1])
+    assert.ok(Number.isInteger(sessionId))
+    assert.equal(approvalCalls.length, 0)
+    const wrote = await tools.get('write_stdin').execute({ session_id: sessionId, chars: 'FULL\n', yield_time_ms: 500 }, {
+      agent: { id: 'a4', session: { id: 's4' } },
+      callId: 'call-write-4',
+      signal: undefined,
+    })
+    assert.match(wrote, /FULL/)
+    assert.equal(approvalCalls.length, 0)
+  } finally {
+    dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('write_stdin rejects oversized approval reviews before prompting', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-approval-stdin-large-'))
+  const approvalCalls = []
+  let outcome = 'allowed-once'
+  const policy = { mode: 'workspace-write', workspaceRoot: dir, approval: 'ask' }
+  const approval = {
+    effectivePolicy: () => 'ask',
+    async request(request) { approvalCalls.push(request); return outcome },
+  }
+  const { tools, dispose } = makeToolHarness({ cwd: dir, policy, approval })
+  try {
+    const started = await tools.get('exec_command').execute({
+      cmd: 'cat',
+      tty: true,
+      yield_time_ms: 250,
+      sandbox_permissions: 'require_escalated',
+      justification: 'size cap test',
+    }, { agent: { id: 'a5', session: { id: 's5' } }, callId: 'call-exec-5', signal: undefined })
+    const sessionId = Number(/Process running with session ID (\d+)/.exec(started)?.[1])
+    assert.ok(Number.isInteger(sessionId))
+    outcome = 'allowed-once'
+    const before = approvalCalls.length
+    await assert.rejects(
+      tools.get('write_stdin').execute({
+        session_id: sessionId,
+        chars: `${'X'.repeat(9000)}\n`,
+        yield_time_ms: 500,
+      }, {
+        agent: { id: 'a5', session: { id: 's5' } },
+        callId: 'call-write-5',
+        signal: undefined,
+      }),
+      /write_stdin rejected: terminal input and permission details are too large to review safely; use a smaller input or start a new terminal with fewer grants/,
+    )
+    assert.equal(approvalCalls.length, before)
+  } finally {
+    dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

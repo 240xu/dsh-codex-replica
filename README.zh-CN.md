@@ -76,7 +76,7 @@ Codex 预设行支持以下常用选项：
 ## 验证
 
 ```bash
-npm test                  # 810 个单元测试
+npm test                  # 817 个单元测试
 npm run test:mock         # 4 组确定性 mock gateway E2E（classic、RLite、DSH MCP/skills）
 npm run test:parity       # 对照官方 Codex 0.179.0 的 184 个场景全量差分矩阵
 npm run test:parity:hooks # 仅 hooks 场景

@@ -1,11 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   clearHookTurnOverrides,
+  disposeShadowTranscripts,
   hookTurnIdForSession,
   hookTurnUuid,
   noteHookTurnTimes,
 } from '../src/hook-rollout.js'
+import { buildInitialShadowContext } from '../src/shadow-context.js'
 
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
@@ -47,4 +52,40 @@ test('hookTurnIdForSession uses recorded DSH turn/start timestamps and stays sta
   assert.equal(hookTurnUuid('session-turn-times', 1, timeMs), first)
   assert.doesNotMatch(hookTurnUuid('unrecorded-session', 1), UUID_V4)
   clearHookTurnOverrides('session-turn-times')
+})
+
+test('disposeShadowTranscripts clears turn overrides without throwing', () => {
+  noteHookTurnTimes('session-dispose', [{ type: 'turn/start', data: { turn: 1 }, time: 1700000000000 }])
+  assert.doesNotThrow(() => disposeShadowTranscripts())
+  clearHookTurnOverrides('session-dispose')
+})
+
+test('shadow persistent turn budget renews after the refresh interval', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-shadow-persist-renew-'))
+  try {
+    const turnStart = Date.UTC(2026, 5, 17, 17, 34, 15)
+    const refreshMs = 43200 * 1000
+    const context = buildInitialShadowContext({
+      sessionId: 'shadow-persist-renew',
+      cwd: dir,
+      model: 'gpt-6.3-astra',
+      effort: 'persistent',
+      turnId: '66666666-6666-4666-8666-666666666666',
+      time: turnStart / 1000,
+      now: turnStart + refreshMs + 5000,
+      events: [
+        { seq: 1, time: turnStart, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, time: turnStart + refreshMs, type: 'step/start', data: { turn: 1, step: 1 } },
+      ],
+      policy: { mode: 'read-only', workspaceRoot: dir, approval: 'ask' },
+    })
+    const texts = [
+      ...context.developerMessage.content.map((part) => part.text),
+      ...context.initialResponseItems.flatMap((item) => item.content ?? []).map((part) => part.text),
+    ].filter(Boolean)
+    assert.equal(texts.some((text) => text.includes('The task deadline is 2026-06-19 05:34:15 UTC.')), true)
+    assert.equal(texts.some((text) => text.includes('The task deadline is 2026-06-18 17:34:15 UTC.')), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

@@ -6,8 +6,8 @@
 // the official artifact path rules, and returns the official
 // {image_url, output_hint} result object.
 
-import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, extname, isAbsolute, join } from 'node:path'
@@ -490,18 +490,26 @@ export async function runImageGeneration(rawArgs, deps = {}) {
     const mediaType = format === 'gif' ? 'image/gif' : 'image/png'
     const dataUrl = `data:${mediaType};base64,${base64.trim()}`
     const sessionId = deps.sessionId ?? ''
-    const callId = deps.callId ?? ''
+    const callId = typeof deps.callId === 'string' && deps.callId.length > 0
+      ? deps.callId
+      : randomUUID()
     const codexHome = deps.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex')
     const outputDir = join(codexHome, GENERATED_IMAGE_ARTIFACTS_DIR, sanitizeArtifactPart(sessionId))
     const outputPath = join(outputDir, `${sanitizeArtifactPart(callId)}.${format}`)
     let outputHint
     try {
       await mkdir(outputDir, { recursive: true })
-      if (!existsSync(outputPath)) await writeFile(outputPath, bytes)
+      const directoryInfo = await lstat(outputDir)
+      if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) {
+        throw new Error('generated image directory is not a real directory')
+      }
+      await writeFile(outputPath, bytes, { flag: 'wx' })
       const hint = `Generated images are saved to ${outputDir} as ${outputPath} by default.\nIf you need to use a generated image at another path, copy it and leave the original in place unless the user explicitly asks you to delete it.\nThe generated image is already displayed to the user. There is no need to render it in the final response as a Markdown image or file link.`
       if (Buffer.byteLength(hint, 'utf8') <= MAX_OUTPUT_HINT_BYTES) outputHint = hint
     } catch {
-      // Official save failures are logged and simply omit output_hint.
+      // Official save failures (existing destination, symlinked directory,
+      // filesystem errors) omit output_hint and leave the existing artifact.
+      outputHint = undefined
     }
     const value = {
       image_url: dataUrl,
@@ -536,12 +544,17 @@ export async function runImageGeneration(rawArgs, deps = {}) {
   }
 }
 
-function renderImagegenOutput(imageRefs, _args, value) {
+function imageUrlAttachmentKey(imageUrl) {
+  return createHash('sha256').update(String(imageUrl)).digest('hex')
+}
+
+function renderImagegenOutput(imageRefs, attachmentCache, _args, value) {
   if (value === null || typeof value !== 'object' || typeof value.image_url !== 'string') {
     return [{ type: 'text', text: JSON.stringify(value ?? null) }]
   }
   const blocks = []
   const attachment = imageRefs.get(value)
+    ?? attachmentCache.get(imageUrlAttachmentKey(value.image_url))
   if (attachment !== undefined) blocks.push({ type: 'image', attachment, detail: 'high' })
   else blocks.push({ type: 'image', dataUrl: value.image_url, detail: 'high' })
   if (typeof value.output_hint === 'string' && value.output_hint.length > 0) {
@@ -550,9 +563,10 @@ function renderImagegenOutput(imageRefs, _args, value) {
   return blocks
 }
 
-export function createImageGenerationTool(ctx, config = {}) {
+export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
   const gif = imageGenerationAnimationEnabled(config)
   const imageRefs = new WeakMap()
+  const attachmentCache = new Map()
   return {
     name: IMAGEGEN_TOOL_NAME,
     description: imagegenToolDescription({ gif }),
@@ -561,30 +575,36 @@ export function createImageGenerationTool(ctx, config = {}) {
     timeoutMs: 300_000,
     output: {
       schema: IMAGEGEN_OUTPUT_SCHEMA,
-      render: (args, value) => renderImagegenOutput(imageRefs, args, value),
+      render: (args, value) => renderImagegenOutput(imageRefs, attachmentCache, args, value),
     },
     async execute(args, exec) {
       const agent = exec?.agent
       const sessionId = agent?.session?.id ?? agent?.id
       const provider = resolveAgentProvider(agent)
-      const route = subscriptionProviderConfig(provider)
+      const route = dependencies.resolveRoute === undefined
+        ? subscriptionProviderConfig(provider)
+        : dependencies.resolveRoute(provider)
       if (route === undefined || route.auth !== 'subscription') {
         throw new Error('image generation requires the ChatGPT subscription route')
       }
       const signal = exec?.signal
-      const proxyPlan = await resolveSubscriptionProxyPlan(ctx, {
-        sessionId,
-        isSubagent: sessionLooksLikeSubagent(ctx, sessionId),
-        env: config.env ?? process.env,
-      })
+      const proxyPlan = dependencies.resolveProxyPlan === undefined
+        ? await resolveSubscriptionProxyPlan(ctx, {
+          sessionId,
+          isSubagent: sessionLooksLikeSubagent(ctx, sessionId),
+          env: config.env ?? process.env,
+        })
+        : await dependencies.resolveProxyPlan({ sessionId, config, signal })
       if (proxyPlan.error !== undefined) throw proxyPlan.error
       const proxy = proxyPlan.proxy ?? proxyPlan.candidates?.[0]
-        ?? resolveSubscriptionProxy(config.env ?? process.env)
-      const auth = await resolveSubscriptionAuth(ctx, {
-        ...config,
-        __proxy: proxy,
-        __signal: signal,
-      })
+        ?? (dependencies.resolveProxy ?? resolveSubscriptionProxy)(config.env ?? process.env)
+      const auth = dependencies.resolveAuth === undefined
+        ? await resolveSubscriptionAuth(ctx, {
+          ...config,
+          __proxy: proxy,
+          __signal: signal,
+        })
+        : await dependencies.resolveAuth({ config, proxy, signal })
       const planType = accountPlanFromAccessToken(auth.access)
       if (planType === 'free') throw new Error('image generation requires a paid ChatGPT plan')
       let cwd
@@ -601,8 +621,9 @@ export function createImageGenerationTool(ctx, config = {}) {
         // Best effort for the image turn id.
       }
       const turnId = hookTurnIdForSession(sessionId, currentTurnNumber(session))
-      const attachments = ctx?.get?.('attachments')
-      const result = await runImageGeneration(args, {
+      const attachments = dependencies.attachments ?? ctx?.get?.('attachments')
+      const run = dependencies.runImageGeneration ?? runImageGeneration
+      const result = await run(args, {
         sessionId,
         callId,
         turnId,
@@ -616,12 +637,22 @@ export function createImageGenerationTool(ctx, config = {}) {
         gifEnabled: gif,
         fetchImpl: (url, init) => proxyFetch(url, init, proxy),
         historyImages: () => sessionHistoryImages(ctx, agent, signal),
-        saveAttachment: typeof attachments?.saveImage === 'function'
+        saveAttachment: dependencies.saveAttachment ?? (typeof attachments?.saveImage === 'function'
           ? async ({ data, mediaType, name }) => attachments.saveImage({ data, mediaType, name })
-          : undefined,
+          : undefined),
         env: config.env ?? process.env,
       })
-      if (result.attachment !== undefined) imageRefs.set(result.value, result.attachment)
+      if (result.attachment !== undefined) {
+        imageRefs.set(result.value, result.attachment)
+        if (typeof result.value?.image_url === 'string') {
+          const key = imageUrlAttachmentKey(result.value.image_url)
+          attachmentCache.delete(key)
+          attachmentCache.set(key, result.attachment)
+          while (attachmentCache.size > 64) {
+            attachmentCache.delete(attachmentCache.keys().next().value)
+          }
+        }
+      }
       return result.value
     },
   }

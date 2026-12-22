@@ -127,3 +127,24 @@ test('resumed child tracking survives DSH agent disposal and close releases the 
   }))
   assert.deepEqual(reopened, { status: { [CHILD_ID]: 'not_found' }, timed_out: false })
 })
+
+test('resuming a tracked child again releases its previous session listener', async () => {
+  const h = makeResumedHarness()
+  const first = JSON.parse(await h.tools.get('resume_agent').execute({ id: CHILD_ID }, {
+    agent: h.parent,
+    signal: undefined,
+  }))
+  assert.deepEqual(first, { status: 'pending_init' })
+  h.emit('agent/disposed', { agent: h.resumedAgent })
+  const second = JSON.parse(await h.tools.get('resume_agent').execute({ id: CHILD_ID }, {
+    agent: h.parent,
+    signal: undefined,
+  }))
+  assert.deepEqual(second, { status: 'pending_init' })
+  assert.equal(h.disposedEvents, 1)
+  await h.tools.get('close_agent').execute({ target: CHILD_ID }, {
+    agent: h.parent,
+    signal: undefined,
+  })
+  assert.equal(h.disposedEvents, 2)
+})

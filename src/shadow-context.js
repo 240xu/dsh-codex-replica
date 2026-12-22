@@ -116,6 +116,22 @@ function shadowTurnStartMs(options, events) {
   return Date.now()
 }
 
+function shadowPersistentAnchorMs(options, events, intervalSeconds) {
+  let anchor = shadowTurnStartMs(options, events)
+  if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) return anchor
+  const intervalMs = intervalSeconds * 1000
+  for (const event of events ?? []) {
+    if (event?.type !== 'step/start') continue
+    const time = Number(event?.time)
+    if (Number.isFinite(time) && time - anchor >= intervalMs) anchor = time
+  }
+  const explicitNow = Number.isFinite(options.now)
+    ? Number(options.now)
+    : (Number.isFinite(options.time) ? (Number(options.time) >= 1e12 ? Number(options.time) : Number(options.time) * 1000) : undefined)
+  if (explicitNow !== undefined && explicitNow - anchor >= intervalMs) anchor = explicitNow
+  return anchor
+}
+
 function shadowTurnUuid(sessionId, turnNumber, timeMs) {
   return hookTurnUuid(sessionId, turnNumber, timeMs)
 }
@@ -695,7 +711,8 @@ export function buildInitialShadowContext(options = {}) {
       const budgetProfile = persistentTurnBudgetForModel(model, { ...catalogOptions })
       if (budgetProfile !== null) {
         const deadline = formatPersistentDeadline(
-          shadowTurnStartMs(options, events) + budgetProfile.budgetSeconds * 1000,
+          shadowPersistentAnchorMs(options, events, budgetProfile.refreshIntervalSeconds)
+            + budgetProfile.budgetSeconds * 1000,
         )
         const rendered = renderPersistentTurnBudget(model, deadline, { ...catalogOptions })
         if (rendered !== null) {

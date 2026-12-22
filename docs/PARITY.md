@@ -663,7 +663,7 @@ provider.
   hook turn ids are time-ordered UUIDv7 values from durable turn/start times;
   the bundled preset defaults `hooksBypassTrust: false`; resumed child agents
   stay tracked across DSH `agent/disposed` and release listeners on close.
-  Unit suite now covers 810 tests; the 184-scenario official matrix remains
+  Unit suite now covers 817 tests; the 184-scenario official matrix remains
   green.
 
 

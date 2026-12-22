@@ -524,6 +524,7 @@ function buildRolloutEntries(session, options = {}) {
     transportConfig,
     effort,
     turnId: initialTurnId,
+    now,
     turnStartTime: initialTurnStartTime,
     time: createdAt / 1000,
     ...catalogOptions,
@@ -1059,6 +1060,7 @@ function buildRolloutEntries(session, options = {}) {
         transportConfig,
         effort,
         turnId: compactionTurnId,
+        now: timestampMs,
         turnStartTime: (() => {
           for (let index = events.length - 1; index >= 0; index -= 1) {
             const event = events[index]
@@ -1905,7 +1907,7 @@ export function disposeShadowTranscripts() {
     try { rmSync(state.path, { force: true }) } catch { /* best effort */ }
   }
   shadowStates.clear()
-  turnIdOverrides.clear()
+  clearHookTurnIds()
   standaloneCompactionTurnIds.clear()
   compactionResponseIds.clear()
 }
