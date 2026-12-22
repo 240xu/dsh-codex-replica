@@ -5431,6 +5431,69 @@ expose_spawn_agent_environment_ids = true
   }
 }
 
+function rliteMultiAgentColdSendScenario() {
+  const secondPrompt = 'Queue a message for worker and then list agents.'
+  return {
+    model: 'gpt-6.3-astra',
+    coldResume: true,
+    unorderedRequests: true,
+    followupRequestFrom: 4,
+    effort: 'low',
+    sandbox: 'read-only',
+    prompt: 'Spawn a child to reply CHILD-OK, wait for it, and report the result.',
+    followup: secondPrompt,
+    fixture: {
+      maxRequests: 30,
+      responses: [
+        {
+          when: { model: 'gpt-6.3-astra', contains: '"thread_source":"subagent"' },
+          output: okResponse('CHILD-OK').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: secondPrompt, notContains: 'call_cold_send_1' },
+          output: [{
+            id: 'fc_cold_send_1', type: 'function_call', status: 'completed', call_id: 'call_cold_send_1',
+            namespace: 'collaboration', name: 'send_message',
+            arguments: JSON.stringify({ target: '/root/worker', message: 'QUEUED-COLD' }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: ['call_cold_send_1', secondPrompt], notContains: 'call_cold_list_1' },
+          output: [{
+            id: 'fc_cold_list_1', type: 'function_call', status: 'completed', call_id: 'call_cold_list_1',
+            namespace: 'collaboration', name: 'list_agents',
+            arguments: '{}',
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_cold_list_1' },
+          output: okResponse('COLD-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_wait_1', notContains: secondPrompt },
+          output: okResponse('PARENT-DONE').output,
+        },
+        {
+          when: { model: 'gpt-6.3-astra', contains: 'call_spawn_1', notContains: 'call_wait_1' },
+          output: [{
+            id: 'fc_wait_cold_1', type: 'function_call', status: 'completed', call_id: 'call_wait_1',
+            namespace: 'collaboration', name: 'wait_agent',
+            arguments: JSON.stringify({ timeout_ms: 30000 }),
+          }],
+        },
+        {
+          when: { model: 'gpt-6.3-astra', notContains: 'call_spawn_1' },
+          output: [{
+            id: 'fc_spawn_cold_1', type: 'function_call', status: 'completed', call_id: 'call_spawn_1',
+            namespace: 'collaboration', name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'worker', message: 'Reply with exactly CHILD-OK. Do not call any tools.' }),
+          }],
+        },
+      ],
+    },
+  }
+}
+
 function ttyScenario() {
   const writeStdin = (step, extra) => ({
     when: { toolOutputRegex: 'Process running with session ID (\\d+)' },
@@ -10262,6 +10325,8 @@ const scenarios = args.scenario === 'tools'
     ? [rliteMultiAgentEnvironmentIdsScenario([])]
   : args.scenario === 'rlite-multiagent-environment-ids-none-fork'
     ? [rliteMultiAgentEnvironmentIdsScenario([], { forkTurns: 'none' })]
+  : args.scenario === 'rlite-multiagent-cold-send'
+    ? [rliteMultiAgentColdSendScenario()]
   : args.scenario === 'rlite-multiagent-list'
     ? [rliteMultiAgentListScenario()]
   : args.scenario === 'rlite-multiagent-messages'
@@ -10320,6 +10385,7 @@ const scenarios = args.scenario === 'tools'
       rliteMultiAgentEnvironmentIdsScenario(['missing-environment']),
       rliteMultiAgentEnvironmentIdsScenario([]),
       rliteMultiAgentEnvironmentIdsScenario([], { forkTurns: 'none' }),
+      rliteMultiAgentColdSendScenario(),
       rliteMultiAgentListScenario(),
       rliteMultiAgentMessagesScenario(),
       rliteMultiAgentMessagesPlaintextScenario(),

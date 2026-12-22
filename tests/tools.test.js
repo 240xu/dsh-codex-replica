@@ -1953,6 +1953,83 @@ test('V2 send_message queues for settled targets and followup_task flushes MESSA
   await h.dispose()
 })
 
+test('V2 send_message cold-loads an unloaded target and lists it as pending_init', async () => {
+  const sends = []
+  const coldAgent = {
+    id: 'cold-child',
+    status: 'idle',
+    send(...args) { sends.push(args) },
+    followup() {},
+    steer() {},
+    session: { id: 'cold-child', header: { id: 'cold-child', parentSession: 'root-session', origin: 'subagent' } },
+  }
+  let resumed = false
+  const h = makeMultiAgentHarness({
+    config: { enableExecTool: true },
+    services: {
+      agents: {
+        get(id) { return id === 'cold-child' && resumed ? coldAgent : undefined },
+        list() { throw new Error('not used') },
+        async resume(options) {
+          assert.equal(options.resumeSessionId, 'cold-child')
+          const childCtx = {
+            get() { return undefined },
+            systemPrompt: { getContextOrder() { return 10 }, context() {} },
+            tools: { restrict() {} },
+          }
+          await options.setup(childCtx)
+          resumed = true
+          return { agent: coldAgent, async dispose() {} }
+        },
+      },
+      sessionQuery: {
+        async readSession(id) {
+          assert.equal(id, 'cold-child')
+          return {
+            session: { id: 'cold-child', parentSession: 'root-session', origin: 'subagent' },
+            events: [{ type: 'subagent/descriptor', data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'worker' } }],
+          }
+        },
+      },
+    },
+    manager: {
+      async resolveName(_agent, name) {
+        assert.equal(name, 'worker')
+        return 'cold-child'
+      },
+    },
+  })
+  const parent = { id: 'p', status: 'running', session: { id: 'root-session', header: { id: 'root-session' } } }
+  h.headers.set('root-session', { id: 'root-session' })
+  h.headers.set('cold-child', { id: 'cold-child', parentSession: 'root-session', origin: 'subagent' })
+  const { rememberSubagentPath, resetSubagentPaths } = await import('../src/subagent-paths.js')
+  rememberSubagentPath('cold-child', {
+    taskPath: '/root/worker',
+    parentPath: '/root',
+    rootId: 'root-session',
+    name: 'worker',
+    nickname: 'Atlas',
+    reference: 'cold-child',
+  })
+  try {
+    const sent = await h.tools.get('send_message').execute(
+      { target: '/root/worker', message: 'QUEUED-COLD' },
+      { agent: parent, callId: 'c-cold-send', signal: undefined },
+    )
+    assert.equal(sent, '')
+    assert.equal(resumed, true)
+    assert.equal(sends.length, 1)
+    assert.equal(sends[0][1], 'next-step')
+    assert.equal(sends[0][2], false)
+    const listed = JSON.parse(await h.tools.get('list_agents').execute({}, { agent: parent, signal: undefined }))
+    const worker = listed.agents.find((agent) => agent.agent_name === '/root/worker')
+    assert.equal(worker?.agent_status, 'pending_init')
+  } finally {
+    resetSubagentPaths()
+    await h.dispose()
+  }
+})
+
 test('V2 message tools resolve root and relative task targets with official formats', async () => {
   resetForkHistoryForTests()
   const h = makeMultiAgentHarness({ config: { enableExecTool: true } })

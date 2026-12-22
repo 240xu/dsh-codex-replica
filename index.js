@@ -160,7 +160,9 @@ export function apply(ctx, config = {}) {
         // that event makes FINAL_ANSWER fall back to the raw child session id.
         const header = agent?.session?.header
         if (header?.parentSession === undefined && header?.origin !== 'subagent') {
-          clearSubagentPathsForRoot(id)
+          // Keep the durable mapping for a later cold resume of the same root
+          // session (the transport resolves replayed V2 sender paths from it).
+          clearSubagentPathsForRoot(id, { persist: false })
         }
       }
     })

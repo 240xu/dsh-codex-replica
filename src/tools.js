@@ -3132,6 +3132,7 @@ export function registerTools(ctx, config = {}) {
       const previousStatus = (targetId, rootInfo) => {
         const entry = multiAgents.get(targetId)
         if (entry !== undefined && entry.rootId === rootInfo.rootId) {
+          if (entry.pendingInit === true) return 'pending_init'
           const settled = activationResult(entry)
           if (settled !== undefined) return settled
           const child = entry.handle?.agent ?? ctx.get('agents')?.get?.(targetId)
@@ -3141,6 +3142,63 @@ export function registerTools(ctx, config = {}) {
         const child = ctx.get('agents')?.get?.(targetId)
         if (child !== undefined) return child.status === 'running' ? 'running' : { completed: finalAssistantText(child) }
         return 'not_found'
+      }
+      const loadColdSubagentForMessage = async (id, rootInfo, exec) => {
+        const agents = ctx.get('agents')
+        const query = ctx.get('sessionQuery')
+        if (agents?.resume === undefined || query?.readSession === undefined) return undefined
+        let log
+        try {
+          log = await query.readSession(id)
+        } catch {
+          return undefined
+        }
+        const header = log?.session?.header ?? log?.session ?? {}
+        if (id !== rootInfo.rootId && !(await headerChainReachesRoot(ctx, header, id, rootInfo.rootId))) {
+          return undefined
+        }
+        const descriptor = foldContinuableDescriptor(log?.events)
+        if (descriptor === undefined) return undefined
+        const agentPreset = presetFromSnapshot(log)
+        let handle
+        try {
+          handle = await agents.resume({
+            resumeSessionId: id,
+            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+            setup: async (childCtx) => {
+              const presets = childCtx?.get?.('agentPresets')
+              if (agentPreset !== undefined) {
+                if (presets?.mount === undefined) throw new Error('resuming a preset child requires the agent-presets service')
+                await presets.mount(childCtx, agentPreset)
+              } else if (presets?.composeFrom !== undefined && exec.agent?.ctx !== undefined) {
+                presets.composeFrom(childCtx, exec.agent.ctx)
+              }
+              childCtx?.systemPrompt?.context?.({
+                name: 'subagent:delegation',
+                order: childCtx.systemPrompt.getContextOrder?.('SUBAGENT_DELEGATION'),
+                text: SUBAGENT_DELEGATION_CONTEXT,
+              })
+              if (descriptor.toolFilter !== undefined && childCtx?.tools?.restrict !== undefined) {
+                childCtx.tools.restrict(descriptor.toolFilter)
+              }
+            },
+          })
+        } catch {
+          return undefined
+        }
+        const pathInfo = lookupSubagentPath(id)
+        multiAgents.set(id, {
+          handle,
+          name: String(pathInfo?.name ?? header.label ?? id),
+          parentId: header.parentSession === undefined ? undefined : String(header.parentSession),
+          rootId: rootInfo.rootId,
+          settled: undefined,
+          pendingInit: true,
+          ...(pathInfo?.taskPath === undefined ? {} : { taskPath: pathInfo.taskPath }),
+          ...(pathInfo?.taskName === undefined ? {} : { taskName: pathInfo.taskName }),
+        })
+        rememberExplicitResume(id)
+        return handle.agent
       }
       const collabSend = async (args, exec, mode) => {
         const toolName = mode === 'followup' ? 'followup_task' : 'send_message'
@@ -3185,10 +3243,12 @@ export function registerTools(ctx, config = {}) {
               v2MessageType: 'NEW_TASK',
             })
             if (typeof liveTarget.followup === 'function') {
+              if (ownedEntry !== undefined) ownedEntry.pendingInit = false
               liveTarget.followup(message)
               return ''
             }
             if (typeof liveTarget.steer === 'function') {
+              if (ownedEntry !== undefined) ownedEntry.pendingInit = false
               liveTarget.steer(message)
               return ''
             }
@@ -3222,6 +3282,16 @@ export function registerTools(ctx, config = {}) {
           })
           if (queueLiveMessage(liveTarget, message)) {
             return ''
+          }
+        }
+        if (ownedEntry === undefined) {
+          const coldTarget = await loadColdSubagentForMessage(targetId, rootInfo, exec)
+          if (coldTarget !== undefined) {
+            const message = createSubagentInputMessage(exec.agent, content, {
+              v2MessageFormat: format,
+              v2MessageType: 'MESSAGE',
+            })
+            if (queueLiveMessage(coldTarget, message)) return ''
           }
         }
         const pending = pendingDeliveries.get(targetId) ?? []
@@ -3314,9 +3384,13 @@ export function registerTools(ctx, config = {}) {
             const settled = activationResult(entry)
             let status = settled
             if (status === undefined) {
-              const child = entry.handle?.agent ?? ctx.get('agents')?.get?.(id)
-              if (child !== undefined) status = child.status === 'running' ? 'running' : { completed: finalAssistantText(child) }
-              else status = 'running'
+              if (entry.pendingInit === true) {
+                status = 'pending_init'
+              } else {
+                const child = entry.handle?.agent ?? ctx.get('agents')?.get?.(id)
+                if (child !== undefined) status = child.status === 'running' ? 'running' : { completed: finalAssistantText(child) }
+                else status = 'running'
+              }
             }
             const rawName = String(entry.name ?? id).replace(/^lead\//, '')
             const agentName = entry.taskPath ?? `/root/${rawName === rootInfo.rootId ? id : rawName}`

@@ -930,6 +930,19 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     `rlite-multiagent-environment-ids-empty` (full-history fork), and
     `rlite-multiagent-environment-ids-none-fork`; all pass along with role and
     followup scenarios. Remaining: queue-only cold send_message.
+36. [x] **Round 23 queue-only cold send_message and durable subagent paths** —
+    V2 `send_message` now cold-loads an unloaded target through public
+    `agents.resume` semantics (with the persisted canonical task path) and
+    queues the message with `next-step`/no-turn delivery, leaving the target
+    listed as `pending_init` like official Codex; `followup_task` clears that
+    state when it wakes the target. The shared subagent path registry now
+    persists to `$DSH_HOME/state/codex-replica/subagent-paths.json` and keeps
+    root entries across cold resume, so replayed V2 `FINAL_ANSWER` sender paths
+    and post-resume target resolution use `/root/...` names instead of raw
+    session ids. Added the `rlite-multiagent-cold-send` parity scenario
+    (spawn/wait in one process, cold-resume root, queue-only send_message,
+    list_agents) and a cold-load unit test (suite 707 tests); mock E2E remains
+    green. Remaining: full parity rerun for final strict-diff evidence.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
