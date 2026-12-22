@@ -401,11 +401,6 @@ const SYNTHETIC_TOOL_ORDER = Object.freeze([
   'web_search',
 ])
 
-const DSH_PROVIDER_REASONING_LEVELS = Object.freeze([
-  'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
-])
-const DSH_PROVIDER_REASONING_LEVEL_SET = new Set(DSH_PROVIDER_REASONING_LEVELS)
-
 function wrapMultiAgentTag(text, tag) {
   const value = String(text ?? '')
   if (value.includes(`<${tag}>`) || value.includes(`</${tag}>`)) return value
@@ -4854,7 +4849,6 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
           if (effort === null || typeof effort !== 'object') continue
           const id = effort.id
           if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
-          if (!DSH_PROVIDER_REASONING_LEVEL_SET.has(id)) continue
           seen.add(id)
           efforts.push({
             ...effort,
@@ -4874,7 +4868,6 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
           ? modelProfile.supportedReasoningLevels
           : []) {
           if (typeof level !== 'string' || level.length === 0 || seen.has(level)) continue
-          if (!DSH_PROVIDER_REASONING_LEVEL_SET.has(level)) continue
           seen.add(level)
           const meta = profileEfforts.get(level)
           efforts.push({

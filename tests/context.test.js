@@ -927,7 +927,7 @@ test('persistent effort injects persistent_mode and deadline budget fragments wh
     }
     const userMessage = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
     const run = async (selection, turn = 1) => listeners[0](
-      { agent, turn, modelSelection: selection, messages: [], signal: undefined },
+      { agent, turn, now: turnStart + 1000, modelSelection: selection, messages: [], signal: undefined },
       async () => ({ kind: 'enter', messages: [userMessage] }),
     )
     const persistentSelection = { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'persistent' }
@@ -974,6 +974,78 @@ test('persistent effort injects persistent_mode and deadline budget fragments wh
     )
     assert.equal(plain.messages.some((message) => message.content?.some((part) =>
       part.text?.includes('<persistent_mode>') || part.text?.includes('<developer_instructions>'))), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('persistent turn deadline renews after the model refresh interval and restores its anchor on resume', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const { persistentTurnBudgetForModel, renderPersistentModeInstructions } = await import('../src/model-profiles.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-persistent-renew-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    const turnStart = Date.UTC(2026, 5, 17, 17, 34, 15)
+    const refreshMs = 43200 * 1000
+    const budgetMs = 86400 * 1000
+    const makeAgent = (events = [{ type: 'turn/start', data: { turn: 1 }, time: turnStart }]) => ({
+      id: 'a-persistent-renew',
+      model: { current: () => ({ provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'persistent' }) },
+      session: {
+        id: 'a-persistent-renew',
+        header: { cwd: dir, origin: 'user' },
+        snapshotEvents: () => events,
+        requestHeader: () => ({ config: { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'medium' } }),
+      },
+    })
+    const userMessage = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
+    const makeRunner = () => {
+      const listeners = []
+      const ctx = {
+        on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+        workingDirectory: { async ensure() { return dir } },
+      }
+      registerContext(ctx, { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() })
+      return listeners[0]
+    }
+    const run = (handler, agent, now) => handler(
+      { agent, turn: 1, now, modelSelection: { provider: 'codex-replica', model: 'gpt-6.3-astra', reasoningEffort: 'persistent' }, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [userMessage] }),
+    )
+    const budget = persistentTurnBudgetForModel('gpt-6.3-astra')
+    assert.ok(budget)
+    const instructions = renderPersistentModeInstructions('gpt-6.3-astra')
+    const modeText = `<persistent_mode>\n${instructions}\n</persistent_mode>`
+    const firstDeadline = '2026-06-18 17:34:15 UTC'
+    const handler = makeRunner()
+    const first = await run(handler, makeAgent(), turnStart + 1000)
+    const firstSwitch = first.messages.find((message) => message.source?.kind === 'codex-model-switch')
+    assert.ok(firstSwitch)
+    assert.equal(firstSwitch.content.some((part) => part.text === modeText), true)
+    assert.equal(firstSwitch.content.some((part) =>
+      part.text === `<developer_instructions>${budget.instructions}</developer_instructions>\n\n${budget.deadlineTemplate.replace('{{ deadline }}', firstDeadline)}`), true)
+
+    const renewedAt = turnStart + refreshMs + 5000
+    const renewed = await run(handler, makeAgent(), renewedAt)
+    const renewedDeadline = '2026-06-19 05:34:20 UTC'
+    const renewedSwitch = renewed.messages.find((message) => message.source?.kind === 'codex-model-switch')
+    assert.ok(renewedSwitch)
+    assert.equal(renewedSwitch.content.length, 1)
+    assert.equal(renewedSwitch.content.some((part) =>
+      part.text === `<developer_instructions>${budget.deadlineTemplate.replace('{{ deadline }}', renewedDeadline)} This replaces the previous task deadline.</developer_instructions>`), true)
+
+    // A cold-resumed active turn reconstructs its renewal anchor from durable step times.
+    const resumedEvents = [
+      { type: 'turn/start', data: { turn: 1 }, time: turnStart },
+      { type: 'step/start', data: { turn: 1, step: 1 }, time: turnStart + 1000 },
+      { type: 'step/start', data: { turn: 1, step: 2 }, time: turnStart + refreshMs },
+    ]
+    const resumed = await run(makeRunner(), makeAgent(resumedEvents), turnStart + refreshMs + 60000)
+    const resumedDeadline = '2026-06-19 05:34:15 UTC'
+    const resumedSwitch = resumed.messages.find((message) => message.source?.kind === 'codex-model-switch')
+    assert.ok(resumedSwitch)
+    assert.equal(resumedSwitch.content.some((part) =>
+      part.text === `<developer_instructions>${budget.instructions}</developer_instructions>\n\n${budget.deadlineTemplate.replace('{{ deadline }}', resumedDeadline)}`), true)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

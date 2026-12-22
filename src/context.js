@@ -1097,6 +1097,27 @@ function persistentTurnStartMsFor(agent, payload) {
   return Date.now()
 }
 
+function persistentTurnAnchorMsFor(agent, payload, intervalSeconds, nowMs) {
+  let anchor = persistentTurnStartMsFor(agent, payload)
+  if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) return anchor
+  const intervalMs = intervalSeconds * 1000
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? []
+    for (const event of events) {
+      if (event?.type !== 'step/start') continue
+      if (payload?.turn !== undefined
+        && event?.data?.turn !== undefined
+        && Number(event.data.turn) !== Number(payload.turn)) continue
+      const time = Number(event.time)
+      if (Number.isFinite(time) && time - anchor >= intervalMs) anchor = time
+    }
+  } catch {
+    // Keep the turn-start anchor when session history is unavailable.
+  }
+  if (Number.isFinite(nowMs) && nowMs - anchor >= intervalMs) anchor = nowMs
+  return anchor
+}
+
 function persistentStateForStep(agent, payload, model, effort, catalogOptions) {
   if (effort !== 'persistent' || typeof model !== 'string' || model.length === 0) {
     return { active: false }
@@ -1112,9 +1133,16 @@ function persistentStateForStep(agent, payload, model, effort, catalogOptions) {
     : undefined
   let budget
   try {
-    const budgetProfile = persistentTurnBudgetForModel(model, { ...catalogOptions })
-    if (budgetProfile !== null) {
-      const deadlineMs = persistentTurnStartMsFor(agent, payload) + budgetProfile.budgetSeconds * 1000
+      const budgetProfile = persistentTurnBudgetForModel(model, { ...catalogOptions })
+      if (budgetProfile !== null) {
+        const nowMs = Number.isFinite(Number(payload?.now)) ? Number(payload.now) : Date.now()
+        const anchorMs = persistentTurnAnchorMsFor(
+          agent,
+          payload,
+          budgetProfile.refreshIntervalSeconds,
+          nowMs,
+        )
+        const deadlineMs = anchorMs + budgetProfile.budgetSeconds * 1000
       const deadline = formatPersistentDeadline(deadlineMs)
       const rendered = renderPersistentTurnBudget(model, deadline, { ...catalogOptions })
       if (rendered !== null) {

@@ -382,7 +382,7 @@ test('synthetic unknown model matches official prompt, tool order, web_search ty
   assert.equal('search_content_types' in webSearch, false)
 })
 
-test('adapter resolveModel preserves upstream synthetic reasoning and merges profile levels filtered to DSH levels', async () => {
+test('adapter resolveModel preserves upstream synthetic reasoning and merges all official profile levels', async () => {
   const ctx = {
     llm: {
       async listModels() { return [] },
@@ -417,7 +417,9 @@ test('adapter resolveModel preserves upstream synthetic reasoning and merges pro
     defaultEffort: 'max',
   })
   const astra = await adapter.resolveModel('codex-replica', 'gpt-6.3-astra')
-  assert.deepEqual(astra.reasoning.efforts.map((effort) => effort.id), ['low', 'medium', 'high', 'xhigh', 'max'])
+  assert.deepEqual(astra.reasoning.efforts.map((effort) => effort.id), [
+    'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent',
+  ])
   assert.equal(astra.reasoning.defaultEffort, 'low')
   for (const effort of astra.reasoning.efforts) {
     assert.equal(typeof effort.name, 'string')
