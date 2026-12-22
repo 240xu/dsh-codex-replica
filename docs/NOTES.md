@@ -993,6 +993,20 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     unit suite 709 tests pass, mock E2E 4/4 pass, and
     `model-switch-rlite`/`model-switch-classic`/`rlite-yield` parity scenarios
     pass.
+41. [x] **Real live-instance verification and dedicated prompt row** — After
+    HMR applied the new persona template, the long-running live `dsh-web`
+    process still had the old cached main preset module and failed assembly
+    with `unknown prompt variable "{{codex_instructions}}"`.
+    Variable registration now lives in a dedicated preset row module,
+    `@local/dsh-codex-replica/prompt-instructions`
+    (`src/prompt-instructions-entry.js`, export `./prompt-instructions`), so a
+    recomposition can load it as a fresh module specifier without evicting the
+    main bundle. Live recomposition was triggered and a real DSH Web session
+    (`preset=codex`, native `openai-codex/gpt-6-luna`, cwd `/home/dsh/codex`)
+    was created and sent "hi"; its durable `system/message` starts
+    `You are Codex, an agent based on GPT-6.` and the model replied normally.
+    The temporary live session was deleted afterward. Unit suite 710 tests
+    pass; mock E2E 4/4 pass.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

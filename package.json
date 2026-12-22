@@ -13,6 +13,7 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json",
     "./compaction": "./src/compaction-entry.js",
+    "./prompt-instructions": "./src/prompt-instructions-entry.js",
     "./client": "./client.js"
   },
   "files": [

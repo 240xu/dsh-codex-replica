@@ -201,6 +201,10 @@ def main() -> int:
               prefix: '{{{{codex_instructions}}}}'
               complete: true
               includeRuntimeContext: false
+          - id: codex-prompt-instructions
+            name: '@local/dsh-codex-replica/prompt-instructions'
+            config:
+              enableUpdatePlan: false
           - id: optional-working-directory-context
             name: '@deepseek-ai/dsh-working-directory-context'
             config:

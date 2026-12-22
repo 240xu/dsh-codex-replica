@@ -14,17 +14,6 @@ import { setMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
 import { ensureCodexSystemSkills } from './src/system-skills.js'
-import * as modelProfilesModule from './src/model-profiles.js'
-
-// Namespace import keeps a long-running Host's older cached model-profiles
-// module loadable while new sessions resolve the model-specific prompt.
-const codexInstructionsForModel = typeof modelProfilesModule.codexInstructionsForModel === 'function'
-  ? modelProfilesModule.codexInstructionsForModel
-  : (model, options = {}) => {
-    const profile = modelProfilesModule.profileFor(model)
-    if (profile?.useResponsesLite === true) return modelProfilesModule.loadGpt6Assets(model).instructions
-    return modelProfilesModule.classicInstructionsText(options.updatePlanEnabled === true)
-  }
 
 export const name = 'dsh-codex-replica'
 export const inject = ['tools', 'workingDirectory']
@@ -108,23 +97,6 @@ export function apply(ctx, config = {}) {
     ctx.effect(() => disposeRoot, 'codex-replica tool root')
   }
   if (typeof ctx.inject === 'function') {
-    ctx.inject(['systemPrompt'], (promptCtx) => {
-      if (typeof promptCtx.systemPrompt?.variable !== 'function') return
-      promptCtx.effect(() => promptCtx.systemPrompt.variable('codex_instructions', (context) => {
-        let model = context?.modelSelection?.model
-        if (typeof model !== 'string' || model.length === 0) {
-          try { model = context?.agent?.model?.current?.()?.model } catch { model = undefined }
-        }
-        if (typeof model !== 'string' || model.length === 0) model = context?.agent?.options?.model
-        return codexInstructionsForModel(model, {
-          updatePlanEnabled: config.enableUpdatePlan === true,
-          ...(typeof config.codexHome === 'string' ? { codexHome: config.codexHome } : {}),
-          ...(typeof config.codexProfile === 'string' ? { codexProfile: config.codexProfile } : {}),
-          ...(config.modelCatalogJson === undefined ? {} : { modelCatalogJson: config.modelCatalogJson }),
-          ...(config.env === undefined ? {} : { env: config.env }),
-        })
-      }), 'codex-replica: model-specific Codex instructions')
-    })
     ctx.inject(['mcpResources'], (resourceCtx) => {
       const resourceOverrides = createMcpResourceToolOverrides(resourceCtx.mcpResources)
       for (const [name, definition] of resourceOverrides) overrides.set(name, definition)

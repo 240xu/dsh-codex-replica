@@ -11,6 +11,10 @@ import {
   requiresResponsesLite,
   loadGpt6Assets,
 } from '../src/model-profiles.js'
+import {
+  apply as applyPromptInstructions,
+  inject as promptInstructionsInject,
+} from '../src/prompt-instructions-entry.js'
 
 test('official model profiles distinguish classic gpt-5.5 from gpt-6 Responses Lite models', () => {
   const gpt6 = getModelProfile('gpt-6.3-astra')
@@ -89,6 +93,30 @@ test('model-visible Codex base instructions follow the selected model profile', 
     codexInstructionsForModel('gpt-5.5', { updatePlanEnabled: true }),
     classicInstructionsText(true),
   )
+})
+
+test('prompt instructions row registers the model-specific DSH prompt variable', () => {
+  assert.deepEqual(Array.from(promptInstructionsInject), ['systemPrompt'])
+  let provider
+  let effectLabel
+  const ctx = {
+    systemPrompt: {
+      variable(name, resolve) {
+        assert.equal(name, 'codex_instructions')
+        provider = resolve
+        return () => {}
+      },
+    },
+    effect(callback, label) {
+      effectLabel = label
+      return callback()
+    },
+  }
+  applyPromptInstructions(ctx, { enableUpdatePlan: false })
+  assert.equal(typeof provider, 'function')
+  assert.match(effectLabel, /model-specific Codex instructions/)
+  assert.ok(provider({ modelSelection: { model: 'gpt-6-luna' } }).startsWith('You are Codex, an agent based on GPT-6.'))
+  assert.ok(provider({ modelSelection: { model: 'gpt-5.5' } }).startsWith('You are Codex, a coding agent based on GPT-5.'))
 })
 
 test('all official RLite models are covered and provenance hashes match the assets', async () => {
