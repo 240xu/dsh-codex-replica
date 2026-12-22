@@ -1018,6 +1018,18 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     and `<timezone>America/Los_Angeles</timezone>` (US05 proxy), matching the
     prior GPT-6 system prompt fix. The temporary live session was deleted
     afterward. Unit suite 711 tests pass; mock E2E 4/4 pass.
+43. [x] **Align proxy geography with the active subscription account proxy** —
+    Auto environment timezone now resolves only for subscription routes:
+    native `openai-codex` follows the active `codex-subscription/accounts`
+    vault account and its candidate order (primary → backup, no subagent proxy
+    rotation), bridge subscription transport keeps the actual selected
+    session/subagent proxy, and API-key/stock providers stay on host time.
+    Removed cross-provider resolved-timezone fallback. The internal
+    `proxy-timezones.json` cache now records exit IP/countryCode/region/city/
+    source alongside timezone/checkedAt (old `{timezone, checkedAt}` entries
+    remain readable); model-visible `environment_context` still contains only
+    `<timezone>` and derived `<current_date>`. Unit suite 714 tests pass, mock
+    E2E 4/4 pass, and live-instance verification was repeated afterward.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

@@ -6,6 +6,7 @@
 
 import { snapshotMcpServerInstructions } from './mcp-state.js'
 import { codeModeAllToolsSchemaEnabled } from './all-tools.js'
+import { isAutoEnvironmentTimezone } from './environment-timezone.js'
 
 let presetTransportConfig = {}
 const bridgeReviewModels = new Map()
@@ -44,6 +45,18 @@ export function getConfiguredEnvironmentTimezone(provider) {
   if (typeof provider === 'string' && nativeSubscriptionProviders.has(provider)) {
     return 'auto'
   }
+  return undefined
+}
+
+// Which proxy source may supply the auto environment timezone for a provider.
+// Only subscription-backed routes route through the account proxy; API-key and
+// stock providers keep the host zone even when the preset default asks for
+// automatic resolution.
+export function environmentTimezoneProxyModeForProvider(provider) {
+  if (typeof provider !== 'string' || provider.length === 0) return undefined
+  if (nativeSubscriptionProviders.has(provider)) return 'native'
+  const bridge = bridgeEnvironmentTimezones.get(provider)
+  if (typeof bridge === 'string' && isAutoEnvironmentTimezone(bridge)) return 'bridge'
   return undefined
 }
 

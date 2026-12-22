@@ -18,7 +18,7 @@ import {
   reviewRequestMessageForTarget,
 } from './review.js'
 import {
-  getAnyResolvedEnvironmentTimezone,
+  environmentTimezoneProxyModeForProvider,
   getConfiguredEnvironmentTimezone,
   getConfiguredReviewModel,
   getResolvedEnvironmentTimezone,
@@ -486,6 +486,8 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
     return configured
   }
   if (!isAutoEnvironmentTimezone(raw) && !isAutoEnvironmentTimezone(configured)) return undefined
+  const proxyMode = environmentTimezoneProxyModeForProvider(provider)
+  if (proxyMode === undefined) return undefined
   const session = payload?.agent?.session
   const sessionId = String(session?.id ?? payload?.agent?.id ?? '')
   const header = session?.header
@@ -497,6 +499,8 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
       sessionId,
       isSubagent,
       env: options?.rawConfig?.env,
+      provider,
+      proxyMode,
     })
     if (typeof resolved === 'string' && resolved.length > 0) {
       rememberSessionEnvironmentTimezone([payload?.agent?.id, session?.id, sessionId], resolved)
@@ -510,7 +514,6 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
   }
   return sessionEnvironmentTimezone(sessionId)
     ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
-    ?? getAnyResolvedEnvironmentTimezone()
 }
 
 function environmentTimezoneForAgent(agent, options = {}) {
@@ -526,9 +529,10 @@ function environmentTimezoneForAgent(agent, options = {}) {
   if (typeof configured === 'string' && configured.trim().length > 0 && !isAutoEnvironmentTimezone(configured)) {
     return configured
   }
+  if (!isAutoEnvironmentTimezone(raw) && !isAutoEnvironmentTimezone(configured)) return undefined
+  if (environmentTimezoneProxyModeForProvider(provider) === undefined) return undefined
   return sessionEnvironmentTimezone(agent?.session?.id ?? agent?.id)
     ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
-    ?? getAnyResolvedEnvironmentTimezone()
 }
 
 function makeWorldStateMessage(parts) {

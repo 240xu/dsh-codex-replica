@@ -29,7 +29,6 @@ import {
 import { contextWindowIdsFor, getTokenBudgetRuntimeConfig, uuidFrom } from './token-budget-runtime.js'
 import { renderContextWindowBlocks } from './token-budget.js'
 import {
-  getAnyResolvedEnvironmentTimezone,
   getDefaultConfiguredEnvironmentTimezone,
 } from './preset-config.js'
 import {
@@ -72,7 +71,7 @@ function defaultShadowTimezone(sessionId) {
   if (typeof configured === 'string' && configured.trim().length > 0 && !isAutoEnvironmentTimezone(configured)) {
     return configured
   }
-  return getAnyResolvedEnvironmentTimezone()
+  return undefined
 }
 
 /** Official Codex environment_context fields (context.js-equivalent). */

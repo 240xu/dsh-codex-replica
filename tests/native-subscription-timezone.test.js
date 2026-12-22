@@ -63,7 +63,7 @@ test('native openai-codex provider resolves environment timezone from the subscr
   assert.doesNotMatch(text, /<timezone>Asia\/Shanghai<\/timezone>/)
 })
 
-test('Codex preset requests auto proxy timezone and resolves it from proxy state', async () => {
+test('Codex preset auto resolves proxy timezone for subscription providers but host timezone for API-key providers', async () => {
   const source = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
   const presetBlock = source.slice(source.indexOf('- id: preset-codex'), source.indexOf('- id: codex-replica-bridge'))
   assert.match(presetBlock, /name: '@local\/dsh-codex-replica'[\s\S]*?environmentTimezone: auto/)
@@ -97,13 +97,62 @@ test('Codex preset requests auto proxy timezone and resolves it from proxy state
   }
   const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
   registerContext(ctx, state, { rawConfig: { environmentTimezone: 'auto', env: process.env } })
+  const runPreStep = async (provider, sessionId) => {
+    const agent = {
+      id: `${sessionId}-agent`,
+      model: { current: () => ({ provider }) },
+      session: { id: sessionId, header: { origin: 'user' }, snapshotEvents: () => [] },
+    }
+    const result = await listeners.get('agent/pre-step')(
+      { agent, modelSelection: { provider }, messages: [], signal: undefined },
+      async () => ({
+        kind: 'enter',
+        messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    )
+    const context = result.messages.find((message) => message.source?.kind === 'codex-context')
+    assert.ok(context)
+    return context.content.map((part) => part.text ?? '').join('\n')
+  }
+  const apiKeyText = await runPreStep('wbcn', 'preset-auto-apikey')
+  assert.match(apiKeyText, /<timezone>Asia\/Shanghai<\/timezone>/)
+  assert.doesNotMatch(apiKeyText, /<timezone>America\/Los_Angeles<\/timezone>/)
+
+  const nativeText = await runPreStep('openai-codex', 'preset-auto-native')
+  assert.match(nativeText, /<timezone>America\/Los_Angeles<\/timezone>/)
+})
+
+test('environment timezone does not leak across providers when no proxy is configured', async () => {
+  const {
+    rememberResolvedEnvironmentTimezone,
+    resetResolvedEnvironmentTimezonesForTest,
+  } = await import('../src/preset-config.js')
+  const { resetProxyTimezoneCacheForTest } = await import('../src/proxy-timezone.js')
+  resetResolvedEnvironmentTimezonesForTest()
+  resetProxyTimezoneCacheForTest()
+  process.env.TZ = 'Asia/Shanghai'
+  rememberResolvedEnvironmentTimezone('codex-replica-subscription', 'America/New_York')
+  const profileDir = await mkdtemp(join(process.env.DSH_HOME, 'profile-no-proxy-'))
+  const { registerContext } = await import('../src/context.js')
+  const listeners = new Map()
+  const ctx = {
+    on(event, handler) { listeners.set(event, handler) },
+    get(name) {
+      if (name === 'workingDirectory') return { async ensure() { return process.cwd() } }
+      if (name === 'profileContext') return { dir: profileDir }
+      if (name === 'credentials') return { async readRecord() { return { payload: {} } } }
+      return undefined
+    },
+  }
+  const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+  registerContext(ctx, state, { rawConfig: { environmentTimezone: 'auto', env: { DSH_HOME: process.env.DSH_HOME } } })
   const agent = {
-    id: 'preset-auto-agent',
-    model: { current: () => ({ provider: 'wbcn' }) },
-    session: { id: 'preset-auto-session', header: { origin: 'user' }, snapshotEvents: () => [] },
+    id: 'no-proxy-agent',
+    model: { current: () => ({ provider: 'openai-codex' }) },
+    session: { id: 'no-proxy-session', header: { origin: 'user' }, snapshotEvents: () => [] },
   }
   const result = await listeners.get('agent/pre-step')(
-    { agent, modelSelection: { provider: 'wbcn' }, messages: [], signal: undefined },
+    { agent, modelSelection: { provider: 'openai-codex' }, messages: [], signal: undefined },
     async () => ({
       kind: 'enter',
       messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
@@ -112,5 +161,7 @@ test('Codex preset requests auto proxy timezone and resolves it from proxy state
   const context = result.messages.find((message) => message.source?.kind === 'codex-context')
   assert.ok(context)
   const text = context.content.map((part) => part.text ?? '').join('\n')
-  assert.match(text, /<timezone>America\/Los_Angeles<\/timezone>/)
+  assert.match(text, /<timezone>Asia\/Shanghai<\/timezone>/)
+  assert.doesNotMatch(text, /<timezone>America\/New_York<\/timezone>/)
+  resetResolvedEnvironmentTimezonesForTest()
 })

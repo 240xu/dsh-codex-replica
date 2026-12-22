@@ -1,7 +1,8 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 
 test('account proxy candidates prefer env, account primary/backup, default, then legacy file', async () => {
@@ -135,6 +136,8 @@ test('subagent proxy assignment selects that proxy timezone', async () => {
     sessionId: 'root-zone',
     isSubagent: false,
     accountId: 'acct',
+    provider: 'codex-replica-subscription',
+    proxyMode: 'bridge',
     env,
     profileDir,
     fetchImpl,
@@ -143,6 +146,8 @@ test('subagent proxy assignment selects that proxy timezone', async () => {
     sessionId: 'child-zone-1',
     isSubagent: true,
     accountId: 'acct',
+    provider: 'codex-replica-subscription',
+    proxyMode: 'bridge',
     env,
     profileDir,
     fetchImpl,
@@ -150,6 +155,115 @@ test('subagent proxy assignment selects that proxy timezone', async () => {
   assert.equal(mainZone, 'America/Los_Angeles')
   assert.equal(childZone, 'America/New_York')
   assert.deepEqual(seen, ['http://127.0.0.1:10001/', 'http://127.0.0.1:10002/'])
+  resetSubagentProxyAssignmentsForTest()
+  resetProxyTimezoneCacheForTest()
+})
+
+test('proxy timezone cache stores authoritative exit metadata and reads legacy entries', async () => {
+  const { lookupProxyTimezone, resetProxyTimezoneCacheForTest } = await import('../src/proxy-timezone.js')
+  resetProxyTimezoneCacheForTest()
+  const proxy = 'http://127.0.0.1:41001/'
+  const timezone = await lookupProxyTimezone(proxy, {
+    now: 5000,
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        ip: '203.10.97.121',
+        country_code: 'US',
+        region: 'California',
+        city: 'Los Angeles',
+        timezone: { id: 'America/Los_Angeles' },
+      }),
+    }),
+  })
+  assert.equal(timezone, 'America/Los_Angeles')
+  const cachePath = join(process.env.DSH_HOME, 'state', 'codex-replica', 'proxy-timezones.json')
+  const cache = JSON.parse(await readFile(cachePath, 'utf8'))
+  const key = createHash('sha256').update(proxy).digest('hex').slice(0, 32)
+  assert.deepEqual(cache[key], {
+    timezone: 'America/Los_Angeles',
+    checkedAt: 5000,
+    exitIp: '203.10.97.121',
+    countryCode: 'US',
+    region: 'California',
+    city: 'Los Angeles',
+    source: 'https://ipwho.is/',
+  })
+
+  const legacyProxy = 'http://127.0.0.1:41002/'
+  const legacyKey = createHash('sha256').update(legacyProxy).digest('hex').slice(0, 32)
+  await writeFile(cachePath, JSON.stringify({
+    [legacyKey]: { timezone: 'Europe/Berlin', checkedAt: 5000 },
+  }))
+  const fresh = await import(`../src/proxy-timezone.js?legacy=${Date.now()}`)
+  const legacyZone = await fresh.lookupProxyTimezone(legacyProxy, { now: 6000, fetchImpl: async () => { throw new Error('offline') } })
+  assert.equal(legacyZone, 'Europe/Berlin')
+  resetProxyTimezoneCacheForTest()
+})
+
+test('native openai-codex resolves the active account proxy without subagent rotation and fails over in order', async () => {
+  const { resetProxyTimezoneCacheForTest, resolveProxyTimezoneForSession } = await import('../src/proxy-timezone.js')
+  const { beginSubagentProxyAssignment, resetSubagentProxyAssignmentsForTest } = await import('../src/subagent-proxy.js')
+  resetProxyTimezoneCacheForTest()
+  resetSubagentProxyAssignmentsForTest()
+  const profileDir = await mkdtemp(join(process.env.DSH_HOME, 'profile-native-order-'))
+  await mkdir(join(profileDir, 'state', 'codex-subscription'), { recursive: true })
+  const primary = 'http://127.0.0.1:42001/'
+  const backup = 'http://127.0.0.1:42002/'
+  await writeFile(join(profileDir, 'state', 'codex-subscription', 'account-proxies.json'), JSON.stringify({
+    version: 1,
+    defaultProxy: 'http://127.0.0.1:27891/',
+    accounts: {
+      acct: { primary, backup },
+    },
+  }))
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') return { dir: profileDir }
+      if (name === 'credentials') {
+        return { async readRecord() { return { payload: { activeId: 'acct' } } } }
+      }
+      return undefined
+    },
+  }
+  beginSubagentProxyAssignment('native-child-zone', { rootId: 'native-root' })
+  const seen = []
+  const fetchImpl = async (_url, _init, proxy) => {
+    seen.push(proxy)
+    return {
+      ok: true,
+      json: async () => ({
+        timezone: { id: proxy === primary ? 'America/Los_Angeles' : 'America/New_York' },
+      }),
+    }
+  }
+  const env = { DSH_HOME: process.env.DSH_HOME }
+  const childZone = await resolveProxyTimezoneForSession(ctx, {
+    sessionId: 'native-child-zone',
+    isSubagent: true,
+    provider: 'openai-codex',
+    env,
+    fetchImpl,
+  })
+  assert.equal(childZone, 'America/Los_Angeles')
+  assert.deepEqual(seen, [primary])
+
+  resetProxyTimezoneCacheForTest()
+  const failoverSeen = []
+  const failoverZone = await resolveProxyTimezoneForSession(ctx, {
+    sessionId: 'native-root-failover',
+    isSubagent: false,
+    provider: 'openai-codex',
+    env,
+    fetchImpl: async (url, init, proxy) => {
+      failoverSeen.push(proxy)
+      if (proxy === primary) throw new Error('primary down')
+      return fetchImpl(url, init, proxy)
+    },
+  })
+  assert.equal(failoverZone, 'America/New_York')
+  assert.equal(failoverSeen[0], primary)
+  assert.equal(failoverSeen[failoverSeen.length - 1], backup)
   resetSubagentProxyAssignmentsForTest()
   resetProxyTimezoneCacheForTest()
 })

@@ -152,12 +152,16 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
 - `environment_context` shape: `<cwd>`, `<shell>`, `<current_date>`,
   `<timezone>`, disabled/unrestricted filesystem block, and full-access
   permission profile. Subscription bindings resolve the timezone and matching
-  date automatically from the account proxy's exit location (cached per proxy
-  URL), with each subagent assigned its own proxy from the account candidate
-  rotation; the native `openai-codex` provider (dsh-codex-subscription used
-  directly) also defaults to proxy-derived timezone, while
-  `environmentTimezone` (or `environment_timezone`) may force a static IANA
-  zone or `auto`. API-key bindings default to the host local timezone.
+  date automatically from the active `dsh-codex-subscription` account's proxy:
+  the proxy plan follows the plugin precedence (env override → account
+  primary/backup → plugin default → legacy proxy file). Native `openai-codex`
+  follows the account's candidate order (no subagent rotation); the bridge
+  subscription transport keeps its per-session/subagent selected candidate.
+  API-key/stock providers stay on host local time; `environmentTimezone` (or
+  `environment_timezone`) may force a static IANA zone or `auto`. The internal
+  `proxy-timezones.json` cache also keeps exit IP/region/city/source metadata
+  for provenance; only `timezone` and derived `current_date` enter model
+  context, matching official Codex (no country/city/locale fields).
 - AGENTS.md discovery order (project root → cwd, `AGENTS.override.md` preferred
   over `AGENTS.md`, 32 KiB budget, `--- project-doc ---` separator).
 - Tool names, descriptions and parameter schemas for the implemented tools are

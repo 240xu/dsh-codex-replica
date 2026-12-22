@@ -32,7 +32,11 @@ function loadDiskCache(env = process.env) {
     if (parsed && typeof parsed === 'object') {
       for (const [key, value] of Object.entries(parsed)) {
         if (value && typeof value.timezone === 'string' && typeof value.checkedAt === 'number') {
-          cache.set(key, { timezone: value.timezone, checkedAt: value.checkedAt })
+          cache.set(key, {
+            timezone: value.timezone,
+            checkedAt: value.checkedAt,
+            ...readEntryMetadata(value),
+          })
         }
       }
     }
@@ -53,6 +57,35 @@ function saveDiskCache(env = process.env) {
   }
 }
 
+function nonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+}
+
+function readEntryMetadata(source) {
+  const metadata = {}
+  const exitIp = nonEmptyString(source?.exitIp)
+  if (exitIp !== undefined) metadata.exitIp = exitIp
+  const countryCode = nonEmptyString(source?.countryCode)
+  if (countryCode !== undefined) metadata.countryCode = countryCode
+  const region = nonEmptyString(source?.region)
+  if (region !== undefined) metadata.region = region
+  const city = nonEmptyString(source?.city)
+  if (city !== undefined) metadata.city = city
+  const sourceUrl = nonEmptyString(source?.source)
+  if (sourceUrl !== undefined) metadata.source = sourceUrl
+  return metadata
+}
+
+function extractMetadata(endpoint, payload) {
+  return readEntryMetadata({
+    exitIp: payload?.ip,
+    countryCode: payload?.country_code,
+    region: payload?.region,
+    city: payload?.city,
+    source: endpoint.url,
+  })
+}
+
 function extractTimezone(payload) {
   const value = payload?.timezone?.id
     ?? payload?.timezone
@@ -71,6 +104,7 @@ export async function lookupProxyTimezone(proxy, {
   fetchImpl = proxyFetch,
   now = Date.now(),
   force = false,
+  allowStale = true,
 } = {}) {
   const normalized = normalizeSubscriptionProxyUrl(proxy)
   if (normalized === undefined) return undefined
@@ -89,7 +123,11 @@ export async function lookupProxyTimezone(proxy, {
       const payload = typeof response.json === 'function' ? await response.json() : JSON.parse(await response.text())
       const timezone = normalizeEnvironmentTimezone(endpoint.pick(payload) ?? extractTimezone(payload))
       if (timezone !== undefined) {
-        cache.set(key, { timezone, checkedAt: now })
+        cache.set(key, {
+          timezone,
+          checkedAt: now,
+          ...extractMetadata(endpoint, payload),
+        })
         saveDiskCache(env)
         return timezone
       }
@@ -97,7 +135,14 @@ export async function lookupProxyTimezone(proxy, {
       // Try the next lookup endpoint or fall back to the stale cached zone.
     }
   }
-  return cached?.timezone
+  return allowStale ? cached?.timezone : undefined
+}
+
+function cachedProxyTimezone(proxy, env = process.env) {
+  const normalized = normalizeSubscriptionProxyUrl(proxy)
+  if (normalized === undefined) return undefined
+  loadDiskCache(env)
+  return cache.get(cacheKey(normalized))?.timezone
 }
 
 export function rememberSessionEnvironmentTimezone(sessionIds, timezone) {
@@ -126,9 +171,23 @@ export async function resolveProxyTimezoneForSession(ctx, {
   env = process.env,
   profileDir,
   fetchImpl,
+  provider,
+  proxyMode,
 } = {}) {
   const plan = await resolveSubscriptionProxyPlan(ctx, { sessionId, isSubagent, accountId, env, profileDir })
   if (plan.error !== undefined) throw plan.error
+  if (proxyMode === 'host') return undefined
+  if (proxyMode === 'native' || provider === 'openai-codex') {
+    for (const candidate of plan.candidates) {
+      const timezone = await lookupProxyTimezone(candidate, { env, fetchImpl, allowStale: false })
+      if (timezone !== undefined) return timezone
+    }
+    for (const candidate of plan.candidates) {
+      const stale = cachedProxyTimezone(candidate, env)
+      if (stale !== undefined) return stale
+    }
+    return undefined
+  }
   if (plan.proxy === undefined) return undefined
   return lookupProxyTimezone(plan.proxy, { env, fetchImpl })
 }
