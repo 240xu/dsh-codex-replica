@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
@@ -16,6 +16,11 @@ import {
   subscriptionEndpoint,
   subscriptionHeaders,
 } from '../src/subscription-auth.js'
+import {
+  rememberSessionSubscriptionAccount,
+  resetSessionSubscriptionAccountsForTest,
+  resolveSubscriptionProxyPlan,
+} from '../src/subscription-proxy.js'
 
 function jwt(payload) {
   return ['e30', Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url'), 'sig'].join('.')
@@ -125,6 +130,93 @@ test('resolveSubscriptionAuth returns the active vault account without refreshin
   assert.equal(auth.accountId, 'acct_123')
   assert.equal(auth.email, 'user@example.com')
   assert.equal(auth.source, 'vault')
+})
+
+test('resolveSubscriptionAuth follows active-vault account switches between requests', async () => {
+  const firstCredential = makeCredential({
+    access: jwt({
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct_first' },
+      'https://api.openai.com/profile': { email: 'first@example.com' },
+    }),
+    accountId: 'acct_first',
+    email: 'first@example.com',
+  })
+  const secondCredential = makeCredential({
+    access: jwt({
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct_second' },
+      'https://api.openai.com/profile': { email: 'second@example.com' },
+    }),
+    accountId: 'acct_second',
+    email: 'second@example.com',
+  })
+  const credentials = makeCredentials({
+    vault: {
+      kind: 'grant',
+      payload: {
+        version: 1,
+        activeId: 'account-1',
+        legacyAccountId: 'account-1',
+        accounts: [
+          { id: 'account-1', label: 'First', credential: firstCredential },
+          { id: 'account-2', label: 'Second', credential: secondCredential },
+        ],
+      },
+    },
+  })
+  let fetched = 0
+  const fetchImpl = async () => { fetched += 1; throw new Error('must not refresh a fresh switched account') }
+  const first = await resolveSubscriptionAuthWithCredentials(credentials, { env: ENV, now: 1_000_000, fetchImpl })
+  assert.equal(first.email, 'first@example.com')
+  await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, (record) => {
+    record.payload.activeId = 'account-2'
+    return record
+  })
+  const second = await resolveSubscriptionAuthWithCredentials(credentials, { env: ENV, now: 1_000_000, fetchImpl })
+  assert.equal(second.email, 'second@example.com')
+  assert.equal(second.accountId, 'acct_second')
+  assert.equal(second.access, secondCredential.access)
+  assert.equal(fetched, 0)
+})
+
+test('resolveSubscriptionProxyPlan prefers the current active account and proxy over a stale session cache', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-active-account-proxy-'))
+  try {
+    const stateDir = join(dir, 'state', 'codex-subscription')
+    await mkdir(stateDir, { recursive: true })
+    const stateFile = join(stateDir, 'account-proxies.json')
+    await writeFile(stateFile, JSON.stringify({
+      version: 1,
+      defaultProxy: 'http://127.0.0.1:27891',
+      accounts: {
+        'account-1': { primary: 'http://127.0.0.1:31111' },
+        'account-2': { primary: 'http://127.0.0.1:32222' },
+      },
+    }))
+    let activeId = 'account-1'
+    const ctx = {
+      get(name) {
+        if (name === 'credentials') {
+          return { async readRecord() { return { payload: { activeId } } } }
+        }
+        if (name === 'profileContext') return { dir }
+        return undefined
+      },
+    }
+    rememberSessionSubscriptionAccount('sess-switch', 'account-1')
+    try {
+      const first = await resolveSubscriptionProxyPlan(ctx, { sessionId: 'sess-switch', env: {} })
+      assert.equal(first.accountId, 'account-1')
+      assert.equal(first.proxy, 'http://127.0.0.1:31111/')
+      activeId = 'account-2'
+      const second = await resolveSubscriptionProxyPlan(ctx, { sessionId: 'sess-switch', env: {} })
+      assert.equal(second.accountId, 'account-2')
+      assert.equal(second.proxy, 'http://127.0.0.1:32222/')
+    } finally {
+      resetSessionSubscriptionAccountsForTest()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('resolveSubscriptionAuth refreshes an expiring token and persists it into the active account', async () => {

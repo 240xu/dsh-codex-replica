@@ -459,6 +459,42 @@ test('imagegen tool caches saved attachments across DSH cloned value snapshots',
   }
 })
 
+test('imagegen tool resolves the fresh subscription account and proxy on every call', async () => {
+  registerSubscriptionProviderConfig('codex-replica-subscription', { auth: 'subscription' })
+  try {
+    let auth = { access: 'token-one', accountId: 'account-one' }
+    let proxy = new URL('http://127.0.0.1:31111')
+    const seen = []
+    const tool = createImageGenerationTool({
+      get(name) {
+        if (name === 'workingDirectory') return { async ensure() { return '/tmp' } }
+        return undefined
+      },
+    }, {}, {
+      resolveProxyPlan: async () => ({ candidates: [proxy], proxy }),
+      resolveAuth: async () => auth,
+      runImageGeneration: async (args, deps) => {
+        seen.push({ auth: deps.auth, proxy: deps.proxy })
+        return { value: { image_url: `data:image/png;base64,${TINY_PNG}` } }
+      },
+    })
+    const agent = {
+      id: 'image-switch-agent',
+      model: { current: () => ({ provider: 'codex-replica-subscription', model: 'gpt-5.5', reasoningEffort: 'medium' }) },
+      session: { id: 's-switch', header: { cwd: '/tmp' }, snapshotEvents: () => [] },
+    }
+    await tool.execute({ prompt: 'first' }, { agent, callId: 'call-switch-1', signal: undefined })
+    auth = { access: 'token-two', accountId: 'account-two' }
+    proxy = new URL('http://127.0.0.1:32222')
+    await tool.execute({ prompt: 'second' }, { agent, callId: 'call-switch-2', signal: undefined })
+    assert.equal(seen.length, 2)
+    assert.deepEqual(seen[0], { auth: { access: 'token-one', accountId: 'account-one' }, proxy: new URL('http://127.0.0.1:31111') })
+    assert.deepEqual(seen[1], { auth: { access: 'token-two', accountId: 'account-two' }, proxy: new URL('http://127.0.0.1:32222') })
+  } finally {
+    unregisterSubscriptionProviderConfig('codex-replica-subscription')
+  }
+})
+
 test('imagegen artifact save never overwrites an existing destination or reports a stale hint', async () => {
   const root = await mkdtemp(join(tmpdir(), 'codex-imagegen-collision-'))
   const base = {

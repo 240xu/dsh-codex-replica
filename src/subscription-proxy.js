@@ -53,8 +53,8 @@ export async function resolveSubscriptionProxyPlan(ctx, {
   profileDir,
 } = {}) {
   const resolvedAccount = accountId
-    ?? sessionSubscriptionAccountId(sessionId)
     ?? await resolveActiveSubscriptionAccountId(ctx)
+    ?? sessionSubscriptionAccountId(sessionId)
   const plan = resolveAccountProxyCandidates({ env, profileDir, ctx, accountId: resolvedAccount })
   const subagent = isSubagent ?? sessionLooksLikeSubagent(ctx, sessionId)
   return {

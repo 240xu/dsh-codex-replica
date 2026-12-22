@@ -1139,6 +1139,15 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     - Added default-off assertions through the existing baseline parity and
       request-permission/tool gating tests; no new fake experimental tool was
       registered.
+48. [x] **Subscription active-account switch hardening (continued strict
+    wave)** — `resolveSubscriptionProxyPlan` now resolves the current active
+    vault account before a session's remembered account id, so switching the
+    active account in `dsh-codex-subscription` immediately routes the next
+    auth refresh/proxy selection and model/imagegen request through the new
+    account's proxy candidates. Added regression coverage for active-vault
+    credential switching, stale session-cache proxy precedence, end-to-end
+    `streamResponses` header/token switching, and per-call imagegen auth/proxy
+    resolution.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

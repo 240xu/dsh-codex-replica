@@ -1,6 +1,9 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { streamResponses } from '../src/responses-transport.js'
 
 function sseResponse(events, headers = {}) {
@@ -155,6 +158,94 @@ test('streamResponses subscription mode reports proxy failure before dispatch', 
   })) chunks.push(chunk)
   assert.match(chunks.at(-1).reason.failure.message, /No proxy available/)
   assert.equal(chunks.at(-1).reason.kind, 'error')
+})
+
+test('streamResponses subscription follows active account and account proxy switches between requests', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-transport-account-switch-'))
+  try {
+    const stateDir = join(dir, 'state', 'codex-subscription')
+    await mkdir(stateDir, { recursive: true })
+    const stateFile = join(stateDir, 'account-proxies.json')
+    const writeProxies = async () => writeFile(stateFile, JSON.stringify({
+      version: 1,
+      defaultProxy: 'http://127.0.0.1:27891',
+      accounts: {
+        'account-1': { primary: 'http://127.0.0.1:31111' },
+        'account-2': { primary: 'http://127.0.0.1:32222' },
+      },
+    }))
+    await writeProxies()
+    const makeToken = (accountId, email) => {
+      const payload = {
+        'https://api.openai.com/auth': { chatgpt_account_id: accountId },
+        'https://api.openai.com/profile': { email },
+      }
+      return ['e30', Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url'), 'sig'].join('.')
+    }
+    const freshExpiry = Date.now() + 10_000_000
+    const first = { type: 'oauth', access: makeToken('acct-one', 'one@example.com'), refresh: 'r1', expires: freshExpiry, accountId: 'acct-one', email: 'one@example.com' }
+    const second = { type: 'oauth', access: makeToken('acct-two', 'two@example.com'), refresh: 'r2', expires: freshExpiry, accountId: 'acct-two', email: 'two@example.com' }
+    let record = {
+      kind: 'grant',
+      payload: {
+        version: 1,
+        activeId: 'account-1',
+        legacyAccountId: 'account-1',
+        accounts: [
+          { id: 'account-1', label: 'One', credential: first },
+          { id: 'account-2', label: 'Two', credential: second },
+        ],
+      },
+    }
+    const credentials = {
+      async readRecord() { return structuredClone(record) },
+      async modifyRecord(_key, mutate) {
+        const next = await mutate(structuredClone(record))
+        if (next !== undefined) record = structuredClone(next)
+        return structuredClone(record)
+      },
+      async resolve() { return undefined },
+      async set() {},
+    }
+    const ctx = {
+      get(name) {
+        if (name === 'credentials') return credentials
+        if (name === 'profileContext') return { dir }
+        return undefined
+      },
+    }
+    const calls = []
+    const config = {
+      auth: 'subscription',
+      provider: 'codex-replica-subscription',
+      baseURL: 'https://chatgpt.com/backend-api',
+      env: {},
+      __fetch: async (url, init) => {
+        calls.push({ url, init })
+        return sseResponse([
+          { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+          { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+          { type: 'response.output_item.done', output_index: 0, item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }], status: 'completed' } },
+          { type: 'response.done', response: { status: 'completed', output: [] } },
+        ])
+      },
+    }
+    const run = async () => {
+      for await (const _chunk of streamResponses(ctx, { ...baseOptions, sessionId: 'session-account-switch' }, config)) { /* drain */ }
+    }
+    await run()
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].init.headers.Authorization, `Bearer ${first.access}`)
+    assert.equal(calls[0].init.headers['chatgpt-account-id'], 'acct-one')
+    record.payload.activeId = 'account-2'
+    await writeProxies()
+    await run()
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].init.headers.Authorization, `Bearer ${second.access}`)
+    assert.equal(calls[1].init.headers['chatgpt-account-id'], 'acct-two')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('streamResponses subscription auxiliary session-title requests skip RLite headers and Codex prompt shaping', async () => {
