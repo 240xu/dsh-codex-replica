@@ -31,6 +31,7 @@ import { buildModelSwitchBlocks } from './model-switch.js'
 import { contextWindowIdsFor, getTokenBudgetRuntimeConfig, uuidFrom } from './token-budget-runtime.js'
 import { deferredToolNamesFromSearchOutput, toolSearchOutputPayload } from './tool-search-output.js'
 import { CODEX_TRANSPORT_DEFAULTS } from './rlite-tools.js'
+import { parseApplyPatchOperations } from './apply-patch.js'
 import { presetConfigOverrides } from './preset-config.js'
 import {
   bindHookTurnId,
@@ -291,6 +292,39 @@ function extractPatchInput(argumentsText) {
     // Fall through to the raw text.
   }
   return String(argumentsText ?? '')
+}
+
+function shadowApplyPatchChanges(input, cwd) {
+  let operations
+  try {
+    operations = parseApplyPatchOperations(input)
+  } catch {
+    return {}
+  }
+  const changes = {}
+  for (const operation of Array.isArray(operations) ? operations : []) {
+    if (typeof operation?.path !== 'string' || operation.path.length === 0) continue
+    const absolutePath = resolve(cwd, operation.path)
+    if (operation.kind === 'add') {
+      changes[absolutePath] = { type: 'add', content: String(operation.content ?? '') }
+    } else if (operation.kind === 'delete') {
+      changes[absolutePath] = { type: 'delete', content: '' }
+    } else if (operation.kind === 'update') {
+      const hunks = Array.isArray(operation.hunks) ? operation.hunks : []
+      const lines = []
+      for (const hunk of hunks) {
+        lines.push(`@@ -${hunk.lineNumber ?? 1} +${hunk.lineNumber ?? 1} @@`)
+        for (const line of Array.isArray(hunk.oldLines) ? hunk.oldLines : []) lines.push(`-${line}`)
+        for (const line of Array.isArray(hunk.newLines) ? hunk.newLines : []) lines.push(`+${line}`)
+      }
+      changes[absolutePath] = {
+        type: 'update',
+        unified_diff: lines.join('\n'),
+        ...(typeof operation.moveTo === 'string' ? { move_path: resolve(cwd, operation.moveTo) } : {}),
+      }
+    }
+  }
+  return changes
 }
 
 function isApplyPatch(name) {
@@ -571,6 +605,7 @@ function buildRolloutEntries(session, options = {}) {
   let turnModel = initialModel
   let lastWorldStateModel = initialModel
   let turnActive = false
+  let turnHasAssistant = false
   const syntheticTurnContextIds = new Set()
   const syntheticTurnStartedIds = new Set()
   const syntheticModelSwitchTurnIds = new Set()
@@ -754,10 +789,45 @@ function buildRolloutEntries(session, options = {}) {
   let compactionSummaryText = undefined
   let compactionCheckpointText = undefined
   let lastTokenUsageRecord = undefined
+  let pendingTokenCount = null
+  const tokenCountFlushEvents = new Set([
+    'assistant/message', 'user/message', 'turn/start', 'turn/end',
+    'step/end', 'system/message', 'developer/message', 'model/selection',
+    'compaction/start', 'compaction/summary', 'compaction/end',
+  ])
+  const queueTokenCount = (payload) => {
+    pendingTokenCount = payload
+  }
+  const tokenCountPayload = (lastUsage, includesReasoning = false, modelName = model) => ({
+    type: 'token_count',
+    info: {
+      total_token_usage: { ...threadUsage },
+      last_token_usage: lastUsage ?? zeroUsage(),
+      last_usage_includes_reasoning: includesReasoning,
+      ...(modelContextWindow(modelName) === null ? {} : { model_context_window: modelContextWindow(modelName) }),
+    },
+    rate_limits: officialRateLimits(),
+  })
+  const flushTokenCount = (timestampMs) => {
+    if (pendingTokenCount === null) return
+    const payload = pendingTokenCount
+    pendingTokenCount = null
+    push(timestampMs, 'event_msg', payload)
+  }
   let lastAssistantText = null
   let lastEventTime = createdAt
   const callKinds = new Map()
   const emittedCalls = new Set()
+  const emittedToolResults = new Set()
+  const completedToolResultIds = new Set()
+  for (const event of events) {
+    if (event?.type !== 'tool/result') continue
+    const callId = String(event?.data?.message?.toolCallId ?? '')
+    if (callId.length > 0) completedToolResultIds.add(callId)
+  }
+  if (typeof options.pendingToolResult?.callId === 'string' && options.pendingToolResult.callId.length > 0) {
+    completedToolResultIds.add(options.pendingToolResult.callId)
+  }
   const turnUsage = new Map()
   const responseUsageIndex = new Map()
   const threadUsage = {
@@ -791,6 +861,63 @@ function buildRolloutEntries(session, options = {}) {
       if (isToolSearch(block.name)) callKinds.set(String(mapped.call_id ?? ''), 'tool_search')
     }
     push(timestampMs, 'response_item', mapped)
+  }
+
+  const buildCommandExecutionItem = (callId, callInfo, output, timestampMs) => {
+    let parsedArgs = {}
+    try {
+      parsedArgs = JSON.parse(callInfo?.arguments || '{}') ?? {}
+    } catch {
+      parsedArgs = {}
+    }
+    const exitMatch = /Process exited with code (-?\d+)/.exec(output)
+    const wallMatch = /Wall time: ([0-9.]+) seconds/.exec(output)
+    const outputMatch = /\nOutput:\n([\s\S]*)$/.exec(output)
+    const exitCode = exitMatch === null ? undefined : Number(exitMatch[1])
+    const wallSeconds = wallMatch === null ? 0 : Number(wallMatch[1])
+    const durationSeconds = Number.isFinite(wallSeconds) ? Math.max(0, wallSeconds) : 0
+    const durationSecs = Math.floor(durationSeconds)
+    const durationNanos = Math.round((durationSeconds - durationSecs) * 1e9)
+    const commandText = typeof parsedArgs.cmd === 'string' ? parsedArgs.cmd : ''
+    const shell = typeof parsedArgs.shell === 'string' && parsedArgs.shell.length > 0
+      ? parsedArgs.shell
+      : '/bin/bash'
+    const shellFlag = parsedArgs.login === false ? '-c' : '-lc'
+    const workdir = typeof parsedArgs.workdir === 'string' && parsedArgs.workdir.length > 0
+      ? resolve(cwd, parsedArgs.workdir)
+      : cwd
+    return {
+      type: 'CommandExecution',
+      id: callId,
+      process_id: String(process.pid),
+      command: [shell, shellFlag, commandText],
+      cwd: pathToFileURL(workdir).href,
+      parsed_cmd: [{ type: 'unknown', cmd: commandText }],
+      source: 'unified_exec_startup',
+      status: exitCode === undefined || exitCode === 0 ? 'completed' : 'failed',
+      aggregated_output: outputMatch === null ? output : outputMatch[1],
+      ...(exitCode === undefined ? {} : { exit_code: exitCode }),
+      duration: { secs: durationSecs, nanos: durationNanos },
+    }
+  }
+
+  const buildFileChangeItem = (callId, callInfo, output, timestampMs) => {
+    const patchInput = extractPatchInput(callInfo?.arguments ?? '')
+    const changes = shadowApplyPatchChanges(patchInput, cwd)
+    const stdoutMatch = /\nOutput:\n([\s\S]*)$/.exec(output)
+    const stdout = stdoutMatch === null ? output : stdoutMatch[1]
+    const exitCodeMatch = /Exit code: (-?\d+)/.exec(output)
+    const status = exitCodeMatch === null
+      ? (/Success\./.test(stdout) ? 'completed' : 'failed')
+      : (Number(exitCodeMatch[1]) === 0 ? 'completed' : 'failed')
+    return {
+      type: 'FileChange',
+      id: callId,
+      changes,
+      status,
+      stdout,
+      stderr: '',
+    }
   }
 
   const zeroUsage = () => ({
@@ -1180,6 +1307,12 @@ function buildRolloutEntries(session, options = {}) {
     const event = events[eventIndex]
     const timestampMs = Number.isFinite(Number(event?.time)) ? Number(event.time) : lastEventTime
     lastEventTime = timestampMs
+    // Official Codex persists token_usage_record when the sampling response
+    // completes, but emits token_count only after pending tool calls resolve
+    // (or the turn ends). Keep tool/call and tool/result rows between the two.
+    if (tokenCountFlushEvents.has(event?.type)) {
+      flushTokenCount(timestampMs)
+    }
     if (event?.type === 'model/selection') {
       const nextModel = event?.data?.model
       if (typeof nextModel === 'string' && nextModel.length > 0 && nextModel !== activeModel) {
@@ -1240,6 +1373,7 @@ function buildRolloutEntries(session, options = {}) {
       currentTurnId = hookTurnIdForSession(sessionId, turn)
       turnModel = activeModel
       turnActive = true
+      turnHasAssistant = false
       sawTurnStart = true
       if (!initialContextEmitted) {
         pushTurnStarted(turn, currentTurnId, timestampMs, true)
@@ -1439,10 +1573,12 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
     if (event?.type === 'assistant/message') {
+      turnHasAssistant = true
       const message = event?.data?.message ?? {}
       const blocks = contentBlocks(message.content)
       const baseId = String(message.id ?? `assistant_${event.seq ?? eventIndex}`)
       const texts = blocks.filter((block) => block?.type === 'text').map((block) => String(block.text ?? ''))
+      const assistantTurnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
       let emittedText = false
       for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
         const block = blocks[blockIndex]
@@ -1450,7 +1586,6 @@ function buildRolloutEntries(session, options = {}) {
           if (emittedText) continue
           emittedText = true
           if (texts.length > 0) {
-            const assistantTurnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
             pushItemCompleted(assistantTurnId, {
               type: 'AgentMessage',
               id: baseId,
@@ -1473,7 +1608,17 @@ function buildRolloutEntries(session, options = {}) {
           continue
         }
         if (block?.type === 'reasoning') {
-          push(timestampMs, 'response_item', mapAssistantBlock(block, baseId, blockIndex))
+          const mapped = mapAssistantBlock(block, baseId, blockIndex)
+          const summaryText = (Array.isArray(mapped.summary) ? mapped.summary : [])
+            .map((part) => String(part?.text ?? ''))
+            .filter((text) => text.length > 0)
+          pushItemCompleted(assistantTurnId, {
+            type: 'Reasoning',
+            id: mapped.id,
+            summary_text: summaryText,
+            raw_content: [],
+          }, timestampMs, timestampMs)
+          push(timestampMs, 'response_item', mapped)
           continue
         }
         if (block?.type === 'tool-call') {
@@ -1490,7 +1635,13 @@ function buildRolloutEntries(session, options = {}) {
         timestampMs,
       })
       const usage = usageObject(event?.data?.usage)
-      if (usage !== undefined) {
+      const blockCallIds = blocks
+        .filter((block) => block?.type === 'tool-call')
+        .map((block) => String(block.id ?? ''))
+        .filter((id) => id.length > 0)
+      const preToolPending = options.preTool === true
+        && blockCallIds.some((id) => !completedToolResultIds.has(id))
+      if (usage !== undefined && !preToolPending) {
         const turn = Number(event?.data?.turn) || currentTurn
         const turnId = hookTurnIdForSession(sessionId, turn)
         const responseIds = options.responseIdsByTurn?.get(turn)
@@ -1524,16 +1675,7 @@ function buildRolloutEntries(session, options = {}) {
           thread_token_usage: { ...threadUsage },
         }
         push(timestampMs, 'token_usage_record', lastTokenUsageRecord)
-        push(timestampMs, 'event_msg', {
-          type: 'token_count',
-          info: {
-            total_token_usage: { ...threadUsage },
-            last_token_usage: usage,
-            last_usage_includes_reasoning: false,
-            ...(modelContextWindow(model) === null ? {} : { model_context_window: modelContextWindow(model) }),
-          },
-          rate_limits: officialRateLimits(),
-        })
+        queueTokenCount(tokenCountPayload(usage))
       }
       continue
     }
@@ -1556,6 +1698,7 @@ function buildRolloutEntries(session, options = {}) {
       const callId = String(message.toolCallId ?? '')
       const output = textParts(message.content).join('\n')
       const kind = callKinds.get(callId)
+      if (callId.length > 0) emittedToolResults.add(callId)
       if (kind === 'tool_search') {
         const matchedNames = deferredToolNamesFromSearchOutput(output)
         const headerTools = session?.requestHeader?.()?.tools ?? []
@@ -1578,42 +1721,16 @@ function buildRolloutEntries(session, options = {}) {
       }
       const callInfo = callInputs.get(callId)
       if (callInfo?.name === 'exec_command') {
-        let parsedArgs = {}
-        try {
-          parsedArgs = JSON.parse(callInfo.arguments || '{}') ?? {}
-        } catch {
-          parsedArgs = {}
-        }
-        const exitMatch = /Process exited with code (-?\d+)/.exec(output)
-        const wallMatch = /Wall time: ([0-9.]+) seconds/.exec(output)
-        const outputMatch = /\nOutput:\n([\s\S]*)$/.exec(output)
-        const exitCode = exitMatch === null ? undefined : Number(exitMatch[1])
-        const wallSeconds = wallMatch === null ? 0 : Number(wallMatch[1])
-        const durationSeconds = Number.isFinite(wallSeconds) ? Math.max(0, wallSeconds) : 0
-        const durationSecs = Math.floor(durationSeconds)
-        const durationNanos = Math.round((durationSeconds - durationSecs) * 1e9)
-        const commandText = typeof parsedArgs.cmd === 'string' ? parsedArgs.cmd : ''
-        const shell = typeof parsedArgs.shell === 'string' && parsedArgs.shell.length > 0
-          ? parsedArgs.shell
-          : '/bin/bash'
-        const shellFlag = parsedArgs.login === false ? '-c' : '-lc'
-        const workdir = typeof parsedArgs.workdir === 'string' && parsedArgs.workdir.length > 0
-          ? resolve(cwd, parsedArgs.workdir)
-          : cwd
         const turnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
         pushItemCompleted(turnId, {
-          type: 'CommandExecution',
-          id: callId,
-          process_id: String(process.pid),
-          command: [shell, shellFlag, commandText],
-          cwd: pathToFileURL(workdir).href,
-          parsed_cmd: [{ type: 'unknown', cmd: commandText }],
-          source: 'unified_exec_startup',
-          status: exitCode === undefined || exitCode === 0 ? 'completed' : 'failed',
-          aggregated_output: outputMatch === null ? output : outputMatch[1],
-          ...(exitCode === undefined ? {} : { exit_code: exitCode }),
-          duration: { secs: durationSecs, nanos: durationNanos },
+          ...buildCommandExecutionItem(callId, callInfo, output, timestampMs),
         }, callInfo.timestampMs ?? timestampMs, timestampMs)
+      }
+      if (kind === 'apply_patch') {
+        const turnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
+        pushItemCompleted(turnId, {
+          ...buildFileChangeItem(callId, callInfo, output, timestampMs),
+        }, callInfo?.timestampMs ?? timestampMs, timestampMs)
       }
       push(timestampMs, 'response_item', {
         type: kind === 'apply_patch' ? 'custom_tool_call_output' : 'function_call_output',
@@ -1625,6 +1742,7 @@ function buildRolloutEntries(session, options = {}) {
     }
     if (event?.type === 'turn/end') {
       turnActive = false
+      turnHasAssistant = false
       const turn = Number(event?.data?.turn) || currentTurn
       const turnId = hookTurnIdForSession(sessionId, turn)
       const reason = event?.data?.reason
@@ -1688,16 +1806,7 @@ function buildRolloutEntries(session, options = {}) {
         lastTokenUsageRecord = record
         activeCompaction.tokenUsageRecord = record
         push(timestampMs, 'token_usage_record', record)
-        push(timestampMs, 'event_msg', {
-          type: 'token_count',
-          info: {
-            total_token_usage: { ...threadUsage },
-            last_token_usage: usage,
-            last_usage_includes_reasoning: false,
-            ...(modelContextWindow(summaryModel) === null ? {} : { model_context_window: modelContextWindow(summaryModel) }),
-          },
-          rate_limits: officialRateLimits(),
-        })
+        queueTokenCount(tokenCountPayload(usage, false, summaryModel))
       } else if (lastTokenUsageRecord !== undefined) {
         activeCompaction.tokenUsageRecord = lastTokenUsageRecord
       }
@@ -1706,7 +1815,12 @@ function buildRolloutEntries(session, options = {}) {
     if (event?.type === 'compaction/start') {
       const compactionTurnId = compactionTurnIds[compactionStartIndex] ?? compactionTurnIds.at(-1) ?? currentTurnId
       compactionStartIndex += 1
+      const syntheticCompactionTurn = event?.data?.turn === null
+      if (syntheticCompactionTurn) pushTaskStarted(compactionTurnId, timestampMs)
       if (compactionTurnIds.length > 0) pushCompactionTurnContext(compactionTurnId, timestampMs)
+      if ((syntheticCompactionTurn || !turnHasAssistant) && lastTokenUsageRecord !== undefined) {
+        push(timestampMs, 'event_msg', tokenCountPayload(lastTokenUsageRecord.usage))
+      }
       activeCompaction = {
         startSeq: event.seq ?? 0,
         turnId: compactionTurnId,
@@ -1771,16 +1885,54 @@ function buildRolloutEntries(session, options = {}) {
         }))
         push(timestampMs, 'world_state', replacement.worldState ?? initialContext.worldState)
         pushTurnContext(compactionTurnId, timestampMs)
+        const estimatedCompactedTokens = Math.max(0, Math.ceil(
+          (Array.isArray(replacement.replacementHistory) ? replacement.replacementHistory : [])
+            .reduce((total, item) => total + JSON.stringify(item ?? null).length, 0) / 4,
+        ))
+        push(timestampMs, 'event_msg', tokenCountPayload({
+          input_tokens: 0,
+          cached_input_tokens: 0,
+          cache_write_input_tokens: 0,
+          output_tokens: 0,
+          reasoning_output_tokens: 0,
+          total_tokens: estimatedCompactedTokens,
+        }, true))
         pushItemCompleted(compactionTurnId, {
           type: 'ContextCompaction',
           id: uuidFrom(`shadow-context-compaction\0${sessionId}\0${windowNumber}\0${compactionTurnId}`),
         }, activeCompaction.startTime ?? timestampMs, timestampMs)
+        if (event?.data?.turn === null) {
+          push(timestampMs, 'event_msg', {
+            type: 'task_complete',
+            root_turn_id: compactionTurnId,
+            turn_id: compactionTurnId,
+            last_agent_message: null,
+          })
+        }
       }
       if (event?.data?.error === undefined) lastCompactionEndSeq = event.seq ?? lastCompactionEndSeq
       activeCompaction = null
       compactionSummaryText = undefined
       compactionCheckpointText = undefined
       continue
+    }
+  }
+  const pendingToolResult = options.pendingToolResult
+  if (pendingToolResult !== null && typeof pendingToolResult === 'object') {
+    const callId = String(pendingToolResult.callId ?? '')
+    const name = String(pendingToolResult.name ?? '')
+    if (callId.length > 0 && !emittedToolResults.has(callId)
+      && (name === 'exec_command' || name === 'apply_patch')) {
+      const output = String(pendingToolResult.output ?? '')
+      const callInfo = callInputs.get(callId) ?? {
+        name,
+        arguments: JSON.stringify(pendingToolResult.arguments ?? {}),
+        timestampMs: now,
+      }
+      const item = name === 'exec_command'
+        ? buildCommandExecutionItem(callId, callInfo, output, now)
+        : buildFileChangeItem(callId, callInfo, output, now)
+      pushItemCompleted(currentTurnId, item, callInfo?.timestampMs ?? now, now)
     }
   }
   for (const compactionTurnId of compactionTurnIds) {
@@ -1822,6 +1974,16 @@ function buildRolloutEntries(session, options = {}) {
           }, now, now)
         }
       }
+    } else if (mapped.type === 'reasoning') {
+      const summaryText = (Array.isArray(mapped.summary) ? mapped.summary : [])
+        .map((part) => String(part?.text ?? ''))
+        .filter((text) => text.length > 0)
+      pushItemCompleted(currentTurnId, {
+        type: 'Reasoning',
+        id: String(mapped.id ?? ''),
+        summary_text: summaryText,
+        raw_content: [],
+      }, now, now)
     }
     push(now, 'response_item', mapped)
   }

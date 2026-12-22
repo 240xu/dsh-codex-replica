@@ -1004,6 +1004,7 @@ function verifyHooksTranscriptCaptures({ official, dsh, fail, label }) {
         turn_matches_transcript: entry.turn_matches_transcript,
         has_task_complete: entry.has_task_complete,
         response_items: entry.response_items,
+        line_sequence: entry.line_sequence,
         world_states: entry.world_states,
         compacted: entry.compacted,
       }
@@ -1055,6 +1056,21 @@ function verifyHooksTranscriptCaptures({ official, dsh, fail, label }) {
         world_state: initial.initial_world_state,
         world_state_keys: initial.initial_world_state_keys,
       },
+    }
+  }
+  for (const event of Object.keys(projectedSides.official.events)) {
+    const officialSnapshots = projectedSides.official.events[event] ?? []
+    const dshSnapshots = projectedSides.dsh.events[event] ?? []
+    const count = Math.max(officialSnapshots.length, dshSnapshots.length)
+    for (let snapshot = 0; snapshot < count; snapshot += 1) {
+      const officialLines = officialSnapshots[snapshot]?.line_sequence ?? []
+      const dshLines = dshSnapshots[snapshot]?.line_sequence ?? []
+      const length = Math.max(officialLines.length, dshLines.length)
+      for (let index = 0; index < length; index += 1) {
+        if (officialLines[index] !== dshLines[index]) {
+          fail(`${label}: transcript line_sequence mismatch ${event}[${snapshot}] at index ${index}: official=${JSON.stringify(officialLines[index])} dsh=${JSON.stringify(dshLines[index])}\n- official-tail: ${JSON.stringify(officialLines.slice(Math.max(0, index - 3), index + 6))}\n- dsh-tail: ${JSON.stringify(dshLines.slice(Math.max(0, index - 3), index + 6))}`)
+        }
+      }
     }
   }
   if (JSON.stringify(projectedSides.official) !== JSON.stringify(projectedSides.dsh)) {
@@ -1183,6 +1199,15 @@ function canonicalizeShadowItemCompletedEvent(payload) {
     }
   } else if (item?.type === 'ContextCompaction') {
     canonicalItem = { type: 'ContextCompaction', id: '<compaction-id>' }
+  } else if (item?.type === 'Reasoning') {
+    canonicalItem = {
+      type: 'Reasoning',
+      id: '<reasoning-id>',
+      summary_text: canonicalizeShadowCompactedValue(item.summary_text),
+      raw_content: canonicalizeShadowCompactedValue(item.raw_content),
+    }
+  } else if (item?.type === 'FileChange') {
+    canonicalItem = canonicalizeShadowCompactedValue(item)
   } else if (item?.type === 'CommandExecution') {
     canonicalItem = {
       ...canonicalizeShadowCompactedValue(item),
@@ -1231,9 +1256,9 @@ function canonicalizeShadowItemCompletedEvents(entry, sideLabel, fail) {
       if (!UUID_RE.test(String(item.id ?? ''))) {
         fail(`${sideLabel}: ${item.type} item_completed id is not a UUID: ${JSON.stringify(item.id)}`)
       }
-    } else if (item.type === 'CommandExecution') {
+    } else if (item.type === 'CommandExecution' || item.type === 'Reasoning' || item.type === 'FileChange') {
       if (typeof item.id !== 'string' || item.id.length === 0) {
-        fail(`${sideLabel}: CommandExecution item_completed missing call id`)
+        fail(`${sideLabel}: ${item.type} item_completed missing id`)
       }
     } else {
       fail(`${sideLabel}: unexpected item_completed item type: ${item.type}`)
@@ -1246,6 +1271,8 @@ function canonicalizeShadowItemCompletedEvents(entry, sideLabel, fail) {
 function verifyShadowCompactionCaptures({ official, dsh, fail, label }) {
   const sides = {}
   const finalSnapshots = {}
+  const finalLineSequences = {}
+  const hasSummaryCompactionBySide = {}
   for (const [side, captures] of [['official', official], ['dsh', dsh]]) {
     const sideLabel = `${label} ${side}`
     const entries = parseCaptureJsonl(captures, 'transcript-log.jsonl', sideLabel)
@@ -1348,6 +1375,8 @@ function verifyShadowCompactionCaptures({ official, dsh, fail, label }) {
       event: finalEntry?.event,
       item_completed_events: canonicalizeShadowItemCompletedEvents(finalEntry, sideLabel, fail),
     }
+    finalLineSequences[side] = Array.isArray(finalEntry?.line_sequence) ? finalEntry.line_sequence : []
+    hasSummaryCompactionBySide[side] = hasSummaryCompaction
     sides[side] = {
       compacted: canonical,
       postcompact_has_compacted: postCompact.some((entry) => (entry.compacted?.length ?? 0) > 0),
@@ -1362,6 +1391,24 @@ function verifyShadowCompactionCaptures({ official, dsh, fail, label }) {
   }
   if (JSON.stringify(sides.official) !== JSON.stringify(sides.dsh)) {
     fail(`${label}: compacted shadow record mismatch\n- official: ${JSON.stringify(sides.official)}\n- dsh: ${JSON.stringify(sides.dsh)}`)
+  }
+  const trimToCompaction = (lines) => {
+    const index = lines.findIndex((line) => line === 'event_msg:item_completed:ContextCompaction')
+    return index === -1 ? lines : lines.slice(0, index + 1)
+  }
+  const officialCompactionLines = trimToCompaction(finalLineSequences.official)
+  const dshCompactionLines = trimToCompaction(finalLineSequences.dsh)
+  if (hasSummaryCompactionBySide.official && hasSummaryCompactionBySide.dsh
+    && JSON.stringify(officialCompactionLines) !== JSON.stringify(dshCompactionLines)) {
+    const count = Math.max(officialCompactionLines.length, dshCompactionLines.length)
+    let mismatch = `lengths ${officialCompactionLines.length}/${dshCompactionLines.length}`
+    for (let index = 0; index < count; index += 1) {
+      if (officialCompactionLines[index] !== dshCompactionLines[index]) {
+        mismatch = `index ${index}: official=${JSON.stringify(officialCompactionLines[index])} dsh=${JSON.stringify(dshCompactionLines[index])}`
+        break
+      }
+    }
+    fail(`${label}: compaction transcript line_sequence mismatch (${mismatch})\n- official: ${JSON.stringify(officialCompactionLines)}\n- dsh: ${JSON.stringify(dshCompactionLines)}`)
   }
   const truncateThroughContextCompaction = (events) => {
     const index = events.findIndex((payload) => payload.item?.type === 'ContextCompaction')

@@ -3607,6 +3607,7 @@ export function registerHooks(ctx, options = {}) {
       session: exec.agent?.session,
       agent: exec.agent,
       permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
+      preTool: true,
     })
     const hookPayload = {
       ...hookBase(exec.agent, 'PreToolUse', currentModelFor(exec.agent, model), payloadCwd, currentTurnNumber(exec.agent), {
@@ -3705,6 +3706,12 @@ export function registerHooks(ctx, options = {}) {
       session: exec.agent?.session,
       agent: exec.agent,
       permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
+      pendingToolResult: {
+        callId: effective.callId,
+        name: effective.name,
+        arguments: effective.arguments,
+        output: resultText(result),
+      },
     })
     const hookPayload = {
       ...hookBase(exec.agent, 'PostToolUse', currentModelFor(exec.agent, model), payloadCwd, currentTurnNumber(exec.agent), {

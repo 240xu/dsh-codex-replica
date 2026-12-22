@@ -1405,10 +1405,17 @@ provider.
      atomically to an owner-only `.state/compaction-response-ids/<session>.json`
      sidecar outside the SessionEnd-cleaned session directory so cold-resumed
      processes rebuild historical compacted records; duplicate completion
-     events in one stream record at most one ID/window advance. Residuals: the
-     shadow is schema/conversation-equivalent, not byte-identical (token_count
-     row placement during compaction/tool-result streams still differs from
-     official; token-budget reminder/fallback notices are only materialized once
+     events in one stream record at most one ID/window advance. Hooks-transcript
+     parity now asserts the complete rollout `line_sequence`, including
+     `token_usage_record`/`token_count` placement after pending tool results,
+     PreToolUse/PostToolUse item-completion timing, Reasoning and FileChange
+     `item_completed` rows; summary-compaction parity asserts the final
+     line sequence through ContextCompaction (auto/manual synthetic turns and
+     the duplicated start/recompute token_count rows). Residuals: the shadow is
+     schema/conversation-equivalent, not byte-identical (token-budget
+     rollover/no-summary snapshots still differ in initial developer-message
+     placement and early tool-output ordering; token-budget reminder/fallback
+     notices are only materialized once
      DSH emits them in the next pre-step, so intermediate cold-resume snapshots
      lack the notices/context that the final rebuilt SessionEnd transcript
      matches; RLite classic→RLite compaction uses the legacy RLite surface
