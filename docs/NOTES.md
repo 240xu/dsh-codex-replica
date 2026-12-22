@@ -1007,6 +1007,17 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     `You are Codex, an agent based on GPT-6.` and the model replied normally.
     The temporary live session was deleted afterward. Unit suite 710 tests
     pass; mock E2E 4/4 pass.
+42. [x] **Preset default proxy timezone and live timezone verification** —
+    The preset's `codex-replica` row now defaults
+    `environmentTimezone: auto`, so `<timezone>`/`<current_date>` resolve from
+    the subscription account proxy (including on a long-lived Host still
+    holding older cached context modules). Verified in the real live
+    `dsh-web` instance by creating a Codex Replica + native
+    `openai-codex/gpt-6-luna` session: its durable
+    `<environment_context>` carried `<current_date>2026-12-21</current_date>`
+    and `<timezone>America/Los_Angeles</timezone>` (US05 proxy), matching the
+    prior GPT-6 system prompt fix. The temporary live session was deleted
+    afterward. Unit suite 711 tests pass; mock E2E 4/4 pass.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

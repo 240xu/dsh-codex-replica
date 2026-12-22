@@ -222,6 +222,7 @@ def main() -> int:
               mcpTools: auto
               extraTools: []
               includeDshSkills: true
+              environmentTimezone: auto
           - id: compaction
             name: cordis:group
             group: true
