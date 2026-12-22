@@ -133,10 +133,12 @@ See `docs/PARITY.md` for what is exact and what is protocol-mapped.
   `$DSH_HOME/state/codex-replica/proxy-timezones.json`), and the matching
   `current_date` follows that zone. Each subagent session is assigned its own
   proxy from the account's primary/backup/default candidate rotation, and its
-  context timezone follows that assigned proxy. Set `environmentTimezone` (or
-  `environment_timezone`) to a static IANA zone to override, or `auto` to
-  request proxy lookup explicitly; API-key bindings default to the host local
-  timezone.
+  context timezone follows that assigned proxy. The native `openai-codex`
+  provider from `dsh-codex-subscription` is treated as `auto` too, so choosing
+  it directly without a bridge binding still follows the account proxy. Set
+  `environmentTimezone` (or `environment_timezone`) to a static IANA zone to
+  override, or `auto` to request proxy lookup explicitly; API-key bindings
+  default to the host local timezone.
 - Model requests shaped by the Codex Responses transport are sent to the
   configured upstream endpoint (ChatGPT backend for subscription bindings or
   the configured OpenAI-compatible endpoint for API-key bindings). The optional

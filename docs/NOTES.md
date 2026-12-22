@@ -873,6 +873,19 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     pinned `TZ` from `/etc/localtime` (fallback env/Intl) so official Codex and
     DSH stay aligned after host timezone changes. Remaining: nickname candidates,
     environment filtering with environment_ids, queue-only cold send_message.
+32. [x] **Round 19 native `openai-codex` subscription timezone default** —
+    Selecting the native `openai-codex` provider from `dsh-codex-subscription`
+    directly (instead of the `codex-replica-subscription` bridge binding) left
+    `getConfiguredEnvironmentTimezone` undefined, so `<environment_context>`
+    fell back to the host timezone cached by the long-running dsh-web process
+    (e.g. `Asia/Shanghai`) instead of the account proxy's geography. The native
+    provider now defaults to `auto` in `getConfiguredEnvironmentTimezone`, so
+    both direct and bridged subscription sessions resolve the proxy timezone
+    (with explicit IANA overrides still winning and API-key bindings keeping
+    host timezone). Added `tests/native-subscription-timezone.test.js`
+    reproducing the cached host-timezone fallback (unit suite 697 tests).
+    Remaining: nickname candidates, environment filtering with
+    environment_ids, queue-only cold send_message.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

@@ -11,6 +11,10 @@ let presetTransportConfig = {}
 const bridgeReviewModels = new Map()
 const bridgeEnvironmentTimezones = new Map()
 const resolvedEnvironmentTimezones = new Map()
+// Native dsh-codex-subscription provider. Selecting it directly (instead of a
+// bridge binding) still routes traffic through the subscription account proxy,
+// so its environment timezone must follow that proxy's geography by default.
+const nativeSubscriptionProviders = new Set(['openai-codex'])
 
 export function registerBridgeEnvironmentTimezone(provider, value) {
   if (typeof provider !== 'string' || provider.length === 0) return () => {}
@@ -36,6 +40,9 @@ export function getConfiguredEnvironmentTimezone(provider) {
   }
   if (typeof provider === 'string' && bridgeEnvironmentTimezones.has(provider)) {
     return bridgeEnvironmentTimezones.get(provider)
+  }
+  if (typeof provider === 'string' && nativeSubscriptionProviders.has(provider)) {
+    return 'auto'
   }
   return undefined
 }
