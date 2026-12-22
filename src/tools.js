@@ -42,6 +42,11 @@ import { fileURLToPath } from 'node:url'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, setGoalTokenBudget } from './goal-state.js'
 import { assertPathAllowed, requestToolEscalation, resolveToolPolicy } from './policy.js'
 import { formatAgentModelOverrides, parentModelFromAgent } from './agent-models.js'
+import {
+  createAgentNicknamePool,
+  defaultAgentNicknameCandidates,
+  reserveAgentNickname,
+} from './agent-nicknames.js'
 import { lookupSubagentPath, rememberExplicitResume, rememberSubagentPath } from './subagent-paths.js'
 import {
   aliasSubagentProxyAssignment,
@@ -824,6 +829,7 @@ export function registerTools(ctx, config = {}) {
   const tokenBudgetConfig = tokenBudgetFromConfig(config) ?? getTokenBudgetRuntimeConfig()
   /** @type {Map<string, { activation?: any, handle?: any, name?: string, parentId?: string, rootId?: string, taskName?: string, taskPath?: string, settled?: any }>} */
   const multiAgents = new Map()
+  const nicknamePools = new Map()
   /** @type {Map<string, Array<{ payload: string, format: 'plaintext' | 'encrypted' }>>} */
   const pendingDeliveries = new Map()
   const subagents = () => ctx.get('subagents')
@@ -1078,6 +1084,7 @@ export function registerTools(ctx, config = {}) {
       for (const id of ids) {
         multiAgents.delete(id)
         pendingDeliveries.delete(id)
+        nicknamePools.delete(id)
       }
     }
     for (const id of ids) {
@@ -2520,6 +2527,15 @@ export function registerTools(ctx, config = {}) {
           }
           dshAgentName = taskNameToDshName(taskName, canonicalTaskPath)
         }
+        let nicknamePool = nicknamePools.get(rootInfo.rootId)
+        if (nicknamePool === undefined) {
+          nicknamePool = createAgentNicknamePool()
+          nicknamePools.set(rootInfo.rootId, nicknamePool)
+        }
+        const nicknameCandidates = Array.isArray(role.nickname_candidates)
+          ? role.nickname_candidates
+          : defaultAgentNicknameCandidates()
+        const agentNickname = reserveAgentNickname(nicknamePool, nicknameCandidates)
         const reservedChildId = randomUUID()
         beginSubagentProxyAssignment(reservedChildId, { rootId: rootInfo.rootId })
         rememberSpawnedAgentSettings(reservedChildId, spawnedSettings)
@@ -2635,9 +2651,9 @@ export function registerTools(ctx, config = {}) {
           // returns only the canonical task name.
           return JSON.stringify(multiAgentConfig.v2.hideSpawnAgentMetadata
             ? { task_name: canonicalTaskPath }
-            : { task_name: canonicalTaskPath, nickname: activation.name ?? null })
+            : { task_name: canonicalTaskPath, nickname: agentNickname })
         }
-        return JSON.stringify({ agent_id: String(activation.childId), nickname: activation.name ?? null })
+        return JSON.stringify({ agent_id: String(activation.childId), nickname: agentNickname })
       },
     })
 

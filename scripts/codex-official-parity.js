@@ -4190,6 +4190,7 @@ function rliteMultiAgentConfigRoleScenario() {
   return {
     model: 'gpt-6.3-astra',
     unorderedRequests: true,
+    preserveNickname: true,
     effort: 'low',
     sandbox: 'workspace-write',
     prompt: 'Spawn a researcher child without inherited history, wait for it, and report.',
@@ -4206,6 +4207,7 @@ expose_spawn_agent_model_overrides = true
 [agents.researcher]
 description = "Research-focused role."
 config_file = "./researcher.toml"
+nickname_candidates = ["Atlas"]
 `,
       'researcher.toml': 'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nservice_tier = "priority"\ndeveloper_instructions = "ROLE-DEV-INSTRUCTIONS"\nfeatures = { shell_tool = false }\nskills = { include_instructions = false }\n',
     },
@@ -9265,6 +9267,7 @@ async function runScenario(scenario, { keep, dump, rawDump, strictKeyOrder } = {
       side,
       opaqueItemIds: scenario.unorderedRequests === true || scenario.opaqueItemIds === true,
       historyInitialization: historyMapperFor(requestIndex, side),
+      preserveNickname: scenario.preserveNickname === true,
     })
     let matchedDshIndices
     const canonicalOfficialBodies = []

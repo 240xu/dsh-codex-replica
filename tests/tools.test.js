@@ -392,7 +392,10 @@ test('spawn_agent passes Codex multi-agent options and supports image items', as
     message: 'do it', model: 'gpt-6', reasoning_effort: 'high',
     fork_context: false,
   }, { agent, signal: undefined })
-  assert.deepEqual(JSON.parse(spawnResult), { agent_id: 'child-1', nickname: 'agent-1' })
+  const spawned = JSON.parse(spawnResult)
+  assert.equal(spawned.agent_id, 'child-1')
+  assert.equal(typeof spawned.nickname, 'string')
+  assert.ok(spawned.nickname.length > 0)
   assert.equal(specs[0].provider, 'spawn')
   assert.equal(specs[0].maxDepth, 1)
   assert.equal(specs[0].agentPreset, 'codex')
@@ -413,6 +416,60 @@ test('spawn_agent passes Codex multi-agent options and supports image items', as
   await spawn.execute({ items: [{ type: 'audio', audio_url: 'data:audio/wav;base64,AA' }] }, { agent, signal: undefined })
   assert.equal(specs[3].prompt.length, 1)
   assert.match(specs[3].prompt[0].text, /^\[\[codex-input-audio:/)
+})
+
+test('spawn_agent reserves nicknames from role nickname_candidates and resets with ordinal suffixes', async () => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const codexHome = await mkdtemp(join(tmpdir(), 'codex-role-nicknames-'))
+  try {
+    await writeFile(join(codexHome, 'config.toml'), [
+      '[agents.researcher]',
+      'description = "Research-focused role."',
+      'nickname_candidates = ["Atlas"]',
+      '',
+    ].join('\n'))
+    const tools = new Map()
+    let activations = 0
+    const ctx = {
+      tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+      get(name) {
+        if (name === 'subagents') {
+          return {
+            async startActivation() {
+              activations += 1
+              return {
+                childId: `child-${activations}`,
+                name: `agent-${activations}`,
+                result: new Promise(() => {}),
+                async dispose() {},
+              }
+            },
+          }
+        }
+        return undefined
+      },
+      effect() {},
+    }
+    registerTools(ctx, { codexHome })
+    const spawn = tools.get('spawn_agent')
+    const agent = { id: 'parent-role-nick', session: { id: 'ps-role-nick' } }
+    const first = await spawn.execute({
+      message: 'first task',
+      agent_type: 'researcher',
+      fork_context: false,
+    }, { agent, signal: undefined })
+    assert.deepEqual(JSON.parse(first), { agent_id: 'child-1', nickname: 'Atlas' })
+    const second = await spawn.execute({
+      message: 'second task',
+      agent_type: 'researcher',
+      fork_context: false,
+    }, { agent, signal: undefined })
+    assert.deepEqual(JSON.parse(second), { agent_id: 'child-2', nickname: 'Atlas the 2nd' })
+  } finally {
+    await rm(codexHome, { recursive: true, force: true })
+  }
 })
 
 test('spawn_agent supports local_image items by reading a validated image file', async () => {

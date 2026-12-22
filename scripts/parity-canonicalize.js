@@ -131,7 +131,7 @@ export function normalizeMultiAgentJson(value, state, options = {}) {
       continue
     }
     if (key === 'nickname' && typeof entry === 'string') {
-      out[key] = '<nickname>'
+      out[key] = options.preserveNickname === true ? entry : '<nickname>'
       continue
     }
     if (key === 'submission_id' && typeof entry === 'string') {
@@ -176,20 +176,20 @@ export function normalizeGoalOutput(output, state) {
   }
 }
 
-export function normalizeMultiAgentOutput(output, state) {
+export function normalizeMultiAgentOutput(output, state, options = {}) {
   if (typeof output !== 'string') return output
   const notification = /^<subagent_notification>\n([\s\S]*)\n<\/subagent_notification>$/.exec(output)
   if (notification !== null) {
     try {
       const parsed = JSON.parse(notification[1])
-      return `<subagent_notification>\n${JSON.stringify(normalizeMultiAgentJson(parsed, state))}\n</subagent_notification>`
+      return `<subagent_notification>\n${JSON.stringify(normalizeMultiAgentJson(parsed, state, options))}\n</subagent_notification>`
     } catch { /* leave malformed */ }
   }
   const trimmed = output.trimStart()
   if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && output.length < 200000) {
     try {
       const parsed = JSON.parse(output)
-      return JSON.stringify(normalizeMultiAgentJson(parsed, state))
+      return JSON.stringify(normalizeMultiAgentJson(parsed, state, options))
     } catch { /* plain text output */ }
   }
   return output
@@ -296,6 +296,7 @@ export function canonicalize(body, options = {}, stateInput = undefined) {
   // the legacy prefix-only opaque item-id normalization while still sharing
   // session/thread placeholders across requests.
   const opaqueItemIds = options.opaqueItemIds === true
+  const multiAgentOptions = options.preserveNickname === true ? { preserveNickname: true } : {}
   const itemState = state
   const clone = JSON.parse(JSON.stringify(body))
 
@@ -381,12 +382,12 @@ export function canonicalize(body, options = {}, stateInput = undefined) {
         if (callName !== undefined && GOAL_TOOL_NAMES.has(callName)) {
           item.output = normalizeGoalOutput(item.output, state)
         } else if (callName !== undefined && MULTI_AGENT_TOOL_NAMES.has(callName)) {
-          item.output = normalizeMultiAgentOutput(item.output, state)
+          item.output = normalizeMultiAgentOutput(item.output, state, multiAgentOptions)
         } else if (TOOL_OUTPUT_ITEM_TYPES.has(item.type)) {
           item.output = normalizeRuntimeText(item.output, sessionMap, placeholders)
-          if (item.output.includes('<subagent_notification>')) item.output = normalizeMultiAgentOutput(item.output, state)
+          if (item.output.includes('<subagent_notification>')) item.output = normalizeMultiAgentOutput(item.output, state, multiAgentOptions)
         } else if (item.output.includes('<subagent_notification>')) {
-          item.output = normalizeMultiAgentOutput(item.output, state)
+          item.output = normalizeMultiAgentOutput(item.output, state, multiAgentOptions)
         }
       }
       if (item && typeof item.output === 'string' && item.output.includes('First context window id:')) {
@@ -413,7 +414,7 @@ export function canonicalize(body, options = {}, stateInput = undefined) {
       if (item && item.role === 'user' && Array.isArray(item.content)) {
         for (const part of item.content) {
           if (part && typeof part.text === 'string' && part.text.includes('<subagent_notification>')) {
-            part.text = normalizeMultiAgentOutput(part.text, state)
+            part.text = normalizeMultiAgentOutput(part.text, state, multiAgentOptions)
           }
         }
       }

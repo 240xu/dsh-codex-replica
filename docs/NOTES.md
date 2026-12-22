@@ -884,8 +884,21 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     (with explicit IANA overrides still winning and API-key bindings keeping
     host timezone). Added `tests/native-subscription-timezone.test.js`
     reproducing the cached host-timezone fallback (unit suite 697 tests).
-    Remaining: nickname candidates, environment filtering with
-    environment_ids, queue-only cold send_message.
+    Remaining: environment filtering with environment_ids, queue-only cold
+    send_message.
+33. [x] **Round 20 role nickname candidates and official AGENT_NAMES pool** —
+    `spawn_agent` now reserves model-visible nicknames like official Codex
+    0.179: role `[agents.<name>] nickname_candidates` override the bundled
+    101-name `assets/agent/agent_names.txt` pool, used names are retried
+    without replacement until exhaustion, and pool resets apply the official
+    `"Name the Nth"` ordinal suffix (`src/agent-nicknames.js`). The
+    `rlite-multiagent-config-role` scenario now sets a single role candidate
+    (`nickname_candidates = ["Atlas"]`) and the parity canonicalizer preserves
+    nicknames only for `preserveNickname` scenarios, so the spawn result is
+    compared strictly (`Atlas`) instead of masked. Added nickname helper and
+    spawn unit tests (unit suite 701 tests); role, classic/rlite multi-agent,
+    resume, and config-error parity scenarios pass. Remaining: environment
+    filtering with environment_ids, queue-only cold send_message.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
