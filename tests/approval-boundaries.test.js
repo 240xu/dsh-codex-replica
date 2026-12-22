@@ -268,7 +268,7 @@ test('apply_patch outside writable roots requests approval using the official ho
       tools.get('apply_patch').execute({
         input: `*** Begin Patch\n*** Add File: ${protectedPath}\n+NO\n*** End Patch\n`,
       }, { agent: { id: 'p1', session: { id: 'ps1' } }, callId: 'call-patch-3', signal: undefined }),
-      /apply_patch verification failed: \[sandbox: file access denied under workspace-write mode\]/,
+      /patch rejected: writing outside of the project; rejected by user approval settings/,
     )
     assert.equal(existsSync(protectedPath), false)
     assert.equal(approvalCalls.length, callsBefore + 1)
@@ -295,7 +295,7 @@ test('apply_patch does not request approval when approval policy is never', asyn
       tools.get('apply_patch').execute({
         input: `*** Begin Patch\n*** Add File: ${target}\n+NO\n*** End Patch\n`,
       }, { agent: { id: 'p2', session: { id: 'ps2' } }, callId: 'call-patch-never', signal: undefined }),
-      /apply_patch verification failed: \[sandbox: file access denied under workspace-write mode\]/,
+      /patch rejected: writing outside of the project; rejected by user approval settings/,
     )
     assert.equal(existsSync(target), false)
     assert.equal(approvalCalls.length, 0)
@@ -303,6 +303,61 @@ test('apply_patch does not request approval when approval policy is never', asyn
     dispose()
     await rm(dir, { recursive: true, force: true })
     await rm(outside, { recursive: true, force: true })
+  }
+})
+
+test('apply_patch read-only approval-never rejection uses the official read-only reason', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-approval-patch-ro-'))
+  const policy = { mode: 'read-only', workspaceRoot: dir, approval: 'never' }
+  const { tools, dispose } = makeToolHarness({
+    cwd: dir,
+    policy,
+    approval: { effectivePolicy: () => 'never', async request() { throw new Error('must not ask') } },
+  })
+  try {
+    await assert.rejects(
+      tools.get('apply_patch').execute({
+        input: `*** Begin Patch\n*** Add File: ${join(dir, 'blocked.txt')}\n+NO\n*** End Patch\n`,
+      }, { agent: { id: 'ro', session: { id: 'ro-s' } }, callId: 'call-patch-ro', signal: undefined }),
+      /patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings/,
+    )
+    assert.equal(existsSync(join(dir, 'blocked.txt')), false)
+  } finally {
+    dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Code Mode legacy fallback routes escalated exec and write_stdin through approval', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-approval-codemode-'))
+  const approvalCalls = []
+  const policy = { mode: 'workspace-write', workspaceRoot: dir, approval: 'ask' }
+  const approval = {
+    effectivePolicy: () => 'ask',
+    async request(request) {
+      approvalCalls.push(request)
+      return 'allowed-once'
+    },
+  }
+  const { tools, dispose } = makeToolHarness({ cwd: dir, policy, approval })
+  try {
+    const result = await tools.get('exec').execute({
+      input: `const started = await tools.exec_command({ cmd: "cat", tty: true, yield_time_ms: 250, sandbox_permissions: "require_escalated", justification: "code mode approval" });
+const id = started.session_id;
+const wrote = await tools.write_stdin({ session_id: Number(id), chars: "CODEOK\\n", yield_time_ms: 500 });
+text(wrote.output);`,
+    }, { agent: { id: 'cm', session: { id: 'cm-s' } }, callId: 'call-code-mode-approval', signal: undefined })
+    assert.match(result, /CODEOK/)
+    assert.equal(approvalCalls.length, 2)
+    assert.equal(approvalCalls[0].toolName, 'exec_command')
+    assert.equal(approvalCalls[1].toolName, 'write_stdin')
+    assert.equal(approvalCalls[1].hookToolInput.sandbox_permissions, 'require_escalated')
+    assert.equal(approvalCalls[1].hookToolInput.parent_call_id, 'call-code-mode-approval:exec:1')
+    assert.equal(approvalCalls[1].hookToolInput.approval_id, 'call-code-mode-approval:exec:2')
+    assert.equal(approvalCalls[1].reason, BYPASS_REASON)
+  } finally {
+    dispose()
+    await rm(dir, { recursive: true, force: true })
   }
 })
 
