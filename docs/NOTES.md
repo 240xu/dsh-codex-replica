@@ -1118,6 +1118,27 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       experimental features.
     Verification: unit suite 817 pass, mock E2E 4/4; full parity matrix
     unchanged at 184/184 plus new strict unit/integration coverage.
+47. [x] **Experimental feature feasibility ruling (continued strict wave)** —
+    Re-audited every upstream default-disabled feature against the bundle
+    boundary. The bundle keeps the default-off gpt-5.5 shape unchanged:
+    - `TokenBudget` remains implemented behind explicit config (already covered
+      by token-budget unit/parity tests); no default change.
+    - `CurrentTimeReminder` (under development), `RequestPermissionsTool`
+      (client permission-grant protocol), `RolloutBudget` (shared host account),
+      `ContextManagement`, `AsyncCompaction` (host background sampler),
+      `MemoryTool`, notes/history extensions, and `SuppressModelChangeAnnouncements`
+      are not faked in the bundle: they require host clocks/config, stateful
+      app-server/client grant protocols, shared budget accounting, background
+      sampling, or host storage that DSH does not expose. Implementing only the
+      model-visible fragment without those state machines would diverge from
+      official behavior once enabled, so they remain documented host-gated
+      residuals.
+    - `Apps`/plugins remain default-on but emit nothing unless configured; DSH
+      has no Codex apps/plugins source to mirror, and default golden requests
+      carry no apps/plugins sections.
+    - Added default-off assertions through the existing baseline parity and
+      request-permission/tool gating tests; no new fake experimental tool was
+      registered.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

@@ -1605,6 +1605,12 @@ provider.
    like upstream; apps/plugins sections and `request_permissions` remain
    upstream-gated and need the corresponding Codex auth/model-config and client
    grant protocols rather than a default-on bundle change.
+   The continued strict pass re-audited these feature gates and kept the same
+   ruling: default-off experimental surfaces are not simulated without their
+   host state/protocol (current-time clock state, permission grants, shared
+   rollout budget, background sampler, memory storage, or notes/history
+   extensions); `TokenBudget` stays explicit-config only. Default golden
+   requests therefore continue to match the gpt-5.5 default feature set.
    Compaction requests now match Codex's local compaction shape: `tools: []`,
    `parallel_tool_calls: false`, `request_kind: "compaction"` with
    `compaction: {trigger:"manual", reason:"user_requested",
