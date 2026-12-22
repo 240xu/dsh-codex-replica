@@ -343,3 +343,21 @@ test('flat MCP specs and tool_search_output share normalizeMcpSchema', async () 
   const namespace = payload.find((entry) => entry.name === 'mcp__srv')
   assert.deepEqual(namespace.tools[0].parameters, expected)
 })
+
+test('Code Mode TS declarations do not inject empty object roots into union/unknown schemas', async () => {
+  const { tsTypeForSchema, execToolDeclaration } = await import('../src/mcp-tools.js')
+  assert.equal(tsTypeForSchema({ anyOf: [{ type: 'string' }, { type: 'number' }] }), 'string | number')
+  assert.equal(tsTypeForSchema({}), 'unknown')
+  assert.equal(
+    tsTypeForSchema({ type: 'object', properties: { value: {} } }),
+    '{ value?: unknown; }',
+  )
+  const declaration = execToolDeclaration('mcp__mock__rich', {
+    type: 'object',
+    properties: {
+      choice: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+    },
+  })
+  assert.match(declaration, /choice\?: string \| number;/)
+  assert.doesNotMatch(declaration, /choice\?: \{\} \|/)
+})

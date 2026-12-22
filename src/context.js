@@ -744,6 +744,17 @@ function goalBudgetLimitText(objective, timeUsedSeconds, tokensUsed, tokenBudget
   return `<codex_internal_context source="goal">\n${body}\n</codex_internal_context>`
 }
 
+function goalBudgetNoticePresent(agent, goalId) {
+  const events = sessionEventsFor(agent)
+  for (const event of events) {
+    if (event?.type !== 'user/message') continue
+    const source = event.data?.source
+    if (source?.kind !== 'codex-goal-budget') continue
+    if (source.goalId === undefined || source.goalId === goalId) return true
+  }
+  return false
+}
+
 function goalObjectiveUpdatedText(objective, tokensUsed, tokenBudget) {
   if (goalObjectiveUpdatedTemplate === undefined) {
     goalObjectiveUpdatedTemplate = readFileSync(GOAL_OBJECTIVE_UPDATED_PATH, 'utf8')
@@ -1765,10 +1776,15 @@ export function registerContext(ctx, state = {
       const current = ctx.get?.('goals')?.get?.(payload.agent)
       if (current !== undefined && current.phase === 'active') {
         const tokenBudget = getGoalTokenBudget(payload.agent, current.id)
-        if (tokenBudget !== undefined && !isGoalBudgetLimited(payload.agent, current.id)) {
+        const noticeKey = `${String(payload.agent?.session?.id ?? payload.agent?.id ?? '')}:${String(current.id ?? '')}`
+        const noticeSent = state.goalBudgetNotices?.has(noticeKey) === true
+          || goalBudgetNoticePresent(payload.agent, current.id)
+        if (tokenBudget !== undefined && !noticeSent) {
           const tokensUsed = await goalTokensUsedIncludingPersisted(payload.agent, ctx, payload.signal)
           if (tokensUsed >= tokenBudget) {
             markGoalBudgetLimited(payload.agent, current.id)
+            if (state.goalBudgetNotices === undefined) state.goalBudgetNotices = new Set()
+            state.goalBudgetNotices.add(noticeKey)
             const text = goalBudgetLimitText(
               current.objective,
               goalTimeUsedSeconds(payload.agent, current),
@@ -1777,7 +1793,11 @@ export function registerContext(ctx, state = {
             )
             messages = [...messages, deepFreeze({
               role: 'user',
-              source: { kind: 'codex-goal-budget', form: 'notice' },
+              source: {
+                kind: 'codex-goal-budget',
+                form: 'notice',
+                ...(typeof current.id === 'string' && current.id.length > 0 ? { goalId: current.id } : {}),
+              },
               content: [{ type: 'text', text }],
               id: randomUUID(),
             })]

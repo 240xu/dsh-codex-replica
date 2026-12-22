@@ -537,7 +537,9 @@ export function normalizeMcpSchema(schema, options = {}) {
   } else {
     // parse_mcp_tool inserts an empty properties map when the root MCP schema
     // omits it (or sets it to null) before running sanitize_json_schema.
-    if (!Object.hasOwn(root, 'properties') || root.properties === undefined || root.properties === null) {
+    const insertRootProperties = options.rootProperties !== false
+    if (insertRootProperties
+      && (!Object.hasOwn(root, 'properties') || root.properties === undefined || root.properties === null)) {
       root = { ...root, properties: {} }
     }
     root = sanitizeSchemaValue(root)
@@ -695,7 +697,10 @@ function tsMultilineObject(schema) {
 }
 
 export function tsTypeForSchema(inputSchema) {
-  const schema = normalizeMcpSchema(inputSchema)
+  // Recursive schema nodes are already sanitized; root MCP input schemas get
+  // the empty-properties injection only at the tool boundary, not on union
+  // member schemas (otherwise `anyOf: [{type:string}, ...]` gains a `{}` arm).
+  const schema = normalizeMcpSchema(inputSchema, { rootProperties: false })
   if (Array.isArray(schema.enum) && schema.enum.length > 0) {
     return schema.enum.map(tsLiteral).join(' | ')
   }

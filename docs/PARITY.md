@@ -631,6 +631,10 @@ provider.
   post-restart DSH Web bridge session (`codex-replica-subscription` +
   `gpt-6-luna`) verified GPT-6 system prompt and `America/Los_Angeles`
   environment_context end-to-end.
+  Full audit of all 184 `test:parity*` commands (2026-12-22) also passes after
+  fixing goal budget_limit steering re-injection detection, restoring official
+  workspace permission entry ordering, and keeping Code Mode TS declarations
+  from injecting empty-object roots into union/unknown schemas.
   Known residuals: MCP nested tools inside Code Mode are supported for eager
   MCP servers (on-demand loaders are not); Code Mode yielded cells are
   supported (`exec` returns `Script running with cell ID ...` on

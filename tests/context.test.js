@@ -172,19 +172,19 @@ test('environment context workspace_roots includes additional writable roots', a
     assert.ok(parts.filesystem.includes(
       `<workspace_roots><root>${physicalDir}</root><root>${physicalExtra}</root></workspace_roots>`,
     ))
-    // Official full format: the primary workspace root's metadata reads follow
-    // the temporary write grants, then each additional writable root is
-    // grouped as its write entry followed immediately by that root's reads.
+    // Official full format: all workspace-root write grants precede the
+    // temporary grants, then protected metadata reads are emitted per metadata
+    // name across each workspace root.
     const ordered = [
       `<entry access="read"><special>:root</special></entry>`,
       `<entry access="write"><path>${physicalDir}</path></entry>`,
+      `<entry access="write"><path>${physicalExtra}</path></entry>`,
       `<entry access="write"><special>:slash_tmp</special></entry>`,
       `<entry access="write"><special>:tmpdir</special></entry>`,
-      ...['.git', '.agents', '.codex', '.aws'].map((name) =>
-        `<entry access="read"><path>${physicalDir}/${name}</path></entry>`),
-      `<entry access="write"><path>${physicalExtra}</path></entry>`,
-      ...['.git', '.agents', '.codex', '.aws'].map((name) =>
-        `<entry access="read"><path>${physicalExtra}/${name}</path></entry>`),
+      ...['.git', '.agents', '.codex', '.aws'].flatMap((name) => [
+        `<entry access="read"><path>${physicalDir}/${name}</path></entry>`,
+        `<entry access="read"><path>${physicalExtra}/${name}</path></entry>`,
+      ]),
     ].join('')
     assert.ok(parts.filesystem.includes(ordered))
   } finally {
@@ -193,7 +193,7 @@ test('environment context workspace_roots includes additional writable roots', a
   }
 })
 
-test('multiple additional writable roots group each write with its metadata reads in order', async () => {
+test('multiple additional writable roots use write-then-name-major metadata order', async () => {
   const { environmentContextParts } = await import('../src/context.js')
   const { realpath } = await import('node:fs/promises')
   const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-roots3-'))
@@ -210,13 +210,15 @@ test('multiple additional writable roots group each write with its metadata read
     })
     const ordered = [
       `<entry access="write"><path>${physicalDir}</path></entry>`,
+      `<entry access="write"><path>${physical1}</path></entry>`,
+      `<entry access="write"><path>${physical2}</path></entry>`,
       `<entry access="write"><special>:slash_tmp</special></entry>`,
       `<entry access="write"><special>:tmpdir</special></entry>`,
-      ...['.git', '.agents', '.codex', '.aws'].map((name) => `<entry access="read"><path>${physicalDir}/${name}</path></entry>`),
-      `<entry access="write"><path>${physical1}</path></entry>`,
-      ...['.git', '.agents', '.codex', '.aws'].map((name) => `<entry access="read"><path>${physical1}/${name}</path></entry>`),
-      `<entry access="write"><path>${physical2}</path></entry>`,
-      ...['.git', '.agents', '.codex', '.aws'].map((name) => `<entry access="read"><path>${physical2}/${name}</path></entry>`),
+      ...['.git', '.agents', '.codex', '.aws'].flatMap((name) => [
+        `<entry access="read"><path>${physicalDir}/${name}</path></entry>`,
+        `<entry access="read"><path>${physical1}/${name}</path></entry>`,
+        `<entry access="read"><path>${physical2}/${name}</path></entry>`,
+      ]),
     ].join('')
     assert.ok(parts.filesystem.includes(ordered))
     assert.ok(parts.filesystem.includes(
@@ -636,8 +638,9 @@ test('active goal token budget crossing injects budget_limit steering on the nex
       id: 'session-goal-auto',
       snapshotEvents() {
         return [
-          { seq: 1, type: 'goal/change', data: { operation: 'create' } },
-          { seq: 2, type: 'assistant/message', data: { usage: { inputTokens: 30, outputTokens: 20 } } },
+          { seq: 1, type: 'tool/call', data: { name: 'create_goal', arguments: '{"token_budget":40}', callId: 'call-create-goal' } },
+          { seq: 2, type: 'goal/change', data: { operation: 'create', goal: { id: 'goal-auto-budget' } } },
+          { seq: 3, type: 'assistant/message', data: { usage: { inputTokens: 30, outputTokens: 20 } } },
         ]
       },
     },

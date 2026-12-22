@@ -1072,6 +1072,23 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     (`provider=codex-replica-subscription`, `gpt-6-luna`) verified the GPT-6
     system prompt (17,792 chars), `America/Los_Angeles` environment_context,
     and a normal assistant reply. The temporary session was cleaned afterward.
+45. [x] **Full official parity audit and residual fixes** — Ran all 184
+    commands from the `test:parity*` script matrix against official Codex
+    0.179.0 (137 main parity + 47 MCP parity). Three real mismatches were found
+    and fixed: (a) goal budget steering now tracks the durable
+    `codex-goal-budget` notice per goal instead of using the reconstructed
+    budgetLimited marker as the injection guard (cold-reconstructed goals still
+    emit the `<codex_internal_context source="goal">` budget_limit steering
+    fragment once); (b) restored official workspace permission ordering — all
+    workspace-root write grants (primary + additional roots), then
+    `:slash_tmp`/`:tmpdir`, then protected metadata reads in name-major order
+    across workspace roots; (c) Code Mode
+    TS declarations no longer apply MCP root `properties:{}` insertion to
+    recursive schema nodes, preserving `anyOf` unions and `unknown` fields.
+    Review/hooks long scenarios were rerun with an extended timeout and pass;
+    `hooks-subagent` also passed repeatedly in isolation. Final verification:
+    unit suite 790 pass, mock E2E 4/4, full parity matrix 184/184 (including
+    review and hooks).
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 
