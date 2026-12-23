@@ -37,6 +37,7 @@ const copyEntries = new Set([
   'package.json',
   'README.md',
   'README.zh-CN.md',
+  'README.en.md',
   'LICENSE',
   ...(Array.isArray(pkg.files) ? pkg.files : []),
 ])
