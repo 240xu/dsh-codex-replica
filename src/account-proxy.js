@@ -51,14 +51,30 @@ export function accountProxyStatePaths({ env = process.env, profileDir, ctx } = 
 
 function readAccountProxyState(paths) {
   for (const path of paths) {
+    let raw
     try {
-      const parsed = JSON.parse(readFileSync(path, 'utf8'))
-      if (parsed !== null && typeof parsed === 'object') return parsed
-    } catch {
-      // Missing/invalid state files fall through to the next location/fallback.
+      raw = readFileSync(path, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue
+      return {
+        error: new Error(`No proxy available: account-proxy state at ${path} is unreadable: ${error?.message ?? error}`),
+      }
+    }
+    try {
+      const parsed = JSON.parse(raw)
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {
+          error: new Error(`No proxy available: account-proxy state at ${path} must be a JSON object`),
+        }
+      }
+      return { state: parsed }
+    } catch (error) {
+      return {
+        error: new Error(`No proxy available: account-proxy state at ${path} is not valid JSON: ${error?.message ?? error}`),
+      }
     }
   }
-  return undefined
+  return {}
 }
 
 function legacyProxyFilePath(env = process.env) {
@@ -86,18 +102,73 @@ export function resolveAccountProxyCandidates({ env = process.env, profileDir, c
     }
     return { source: 'env', candidates: [normalized] }
   }
-  const stateValue = state ?? readAccountProxyState(accountProxyStatePaths({ env, profileDir, ctx }))
+  let stateValue = state
+  if (stateValue === undefined) {
+    const loaded = readAccountProxyState(accountProxyStatePaths({ env, profileDir, ctx }))
+    if (loaded.error !== undefined) {
+      return { source: 'account-proxy-error', candidates: [], error: loaded.error }
+    }
+    stateValue = loaded.state
+  }
+  if (stateValue !== undefined && (stateValue === null || typeof stateValue !== 'object' || Array.isArray(stateValue))) {
+    return {
+      source: 'account-proxy-error',
+      candidates: [],
+      error: new Error('No proxy available: account-proxy state must be a JSON object'),
+    }
+  }
+  if (stateValue?.accounts !== undefined
+    && (stateValue.accounts === null || typeof stateValue.accounts !== 'object' || Array.isArray(stateValue.accounts))) {
+    return {
+      source: 'account-proxy-error',
+      candidates: [],
+      error: new Error('No proxy available: account-proxy state has an invalid accounts map'),
+    }
+  }
   if (typeof accountId === 'string' && accountId.length > 0) {
     const entry = stateValue?.accounts?.[accountId]
-    const candidates = []
-    for (const raw of [entry?.primary, entry?.backup]) {
-      const normalized = normalizeSubscriptionProxyUrl(raw)
-      if (normalized !== undefined) candidates.push(normalized)
+    if (entry !== undefined) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        return {
+          source: 'account-proxy-error',
+          candidates: [],
+          error: new Error(`No proxy available: account-proxy state has an invalid entry for account ${accountId}`),
+        }
+      }
+      const candidates = []
+      for (const [key, raw] of [['primary', entry.primary], ['backup', entry.backup]]) {
+        if (raw === undefined || raw === null) continue
+        const normalized = normalizeSubscriptionProxyUrl(raw)
+        if (typeof raw !== 'string' || raw.trim().length === 0 || normalized === undefined) {
+          return {
+            source: 'account-proxy-error',
+            candidates: [],
+            error: new Error(`No proxy available: account-proxy state has an invalid ${key} URL for account ${accountId}`),
+          }
+        }
+        candidates.push(normalized)
+      }
+      if (candidates.length > 0) return { source: 'account-proxy', candidates, accountId }
+      return {
+        source: 'account-proxy-error',
+        candidates: [],
+        error: new Error(`No proxy available: account-proxy state has no usable proxy for account ${accountId}`),
+      }
     }
-    if (candidates.length > 0) return { source: 'account-proxy', candidates, accountId }
   }
-  const defaultProxy = normalizeSubscriptionProxyUrl(stateValue?.defaultProxy)
-  if (defaultProxy !== undefined) return { source: 'plugin-proxy', candidates: [defaultProxy] }
+  if (stateValue?.defaultProxy !== undefined && stateValue.defaultProxy !== null) {
+    const defaultProxy = normalizeSubscriptionProxyUrl(stateValue.defaultProxy)
+    if (typeof stateValue.defaultProxy !== 'string'
+      || stateValue.defaultProxy.trim().length === 0
+      || defaultProxy === undefined) {
+      return {
+        source: 'account-proxy-error',
+        candidates: [],
+        error: new Error('No proxy available: account-proxy state has an invalid defaultProxy URL'),
+      }
+    }
+    return { source: 'plugin-proxy', candidates: [defaultProxy] }
+  }
   let legacyRaw
   try {
     legacyRaw = readFileSync(legacyProxyFilePath(env), 'utf8').trim()

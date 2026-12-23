@@ -54,9 +54,11 @@ import {
 import {
   rememberSessionEnvironmentTimezone,
   resolveProxyTimezoneForSession,
+  sessionEnvironmentProxy,
   sessionEnvironmentTimezone,
 } from './proxy-timezone.js'
 import { subagentProxyIndexForSession } from './subagent-proxy.js'
+import { isSubagentHeader } from './subscription-proxy.js'
 import { lookupSubagentPath, subagentRosterLines } from './subagent-paths.js'
 import * as multiAgentConfigModule from './multi-agent-config.js'
 
@@ -272,13 +274,9 @@ export async function resolveShadowEnvironmentTimezone(ctx, sessionId, options =
     return sessionEnvironmentTimezone(id)
       ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
   }
-  const cached = sessionEnvironmentTimezone(id)
-  if (cached !== undefined) return cached
   const header = session?.header
   const isSubagent = options.isSubagent === true
-    || header?.origin === 'subagent'
-    || typeof header?.parentSession === 'string'
-    || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+    || isSubagentHeader(header)
     || subagentProxyIndexForSession(id) !== undefined
   const proxyMode = environmentTimezoneProxyModeForProvider(provider)
   try {
@@ -290,11 +288,12 @@ export async function resolveShadowEnvironmentTimezone(ctx, sessionId, options =
       proxyMode,
     })
     if (typeof resolved === 'string' && resolved.length > 0) {
+      const proxy = sessionEnvironmentProxy(id)
       rememberSessionEnvironmentTimezone([
         id,
         options.agent?.id,
         options.agent?.session?.id,
-      ], resolved)
+      ], resolved, proxy === undefined ? {} : { proxy })
       if (typeof provider === 'string' && provider.length > 0) {
         rememberResolvedEnvironmentTimezone(provider, resolved)
       }

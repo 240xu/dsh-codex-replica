@@ -35,9 +35,11 @@ import {
 import {
   rememberSessionEnvironmentTimezone,
   resolveProxyTimezoneForSession,
+  sessionEnvironmentProxy,
   sessionEnvironmentTimezone,
 } from './proxy-timezone.js'
 import { subagentProxyIndexForSession } from './subagent-proxy.js'
+import { isSubagentHeader } from './subscription-proxy.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
@@ -520,11 +522,8 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
   const session = payload?.agent?.session
   const sessionId = String(session?.id ?? payload?.agent?.id ?? '')
   const header = session?.header
-  const isSubagent = header?.origin === 'subagent'
-    || typeof header?.parentSession === 'string'
+  const isSubagent = isSubagentHeader(header)
     || subagentProxyIndexForSession(sessionId) !== undefined
-  const cachedSession = sessionEnvironmentTimezone(sessionId)
-  if (typeof cachedSession === 'string' && cachedSession.length > 0) return cachedSession
   try {
     const resolved = await resolveProxyTimezoneForSession(ctx, {
       sessionId,
@@ -534,7 +533,12 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
       proxyMode,
     })
     if (typeof resolved === 'string' && resolved.length > 0) {
-      rememberSessionEnvironmentTimezone([payload?.agent?.id, session?.id, sessionId], resolved)
+      const proxy = sessionEnvironmentProxy(sessionId)
+      rememberSessionEnvironmentTimezone(
+        [payload?.agent?.id, session?.id, sessionId],
+        resolved,
+        proxy === undefined ? {} : { proxy },
+      )
       if (typeof provider === 'string' && provider.length > 0) {
         rememberResolvedEnvironmentTimezone(provider, resolved)
       }

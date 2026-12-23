@@ -34,12 +34,17 @@ export function selectProxyForSession(candidates, { sessionId, isSubagent = fals
   return candidates[index % candidates.length]
 }
 
+export function isSubagentHeader(header) {
+  return header?.origin === 'subagent'
+    || typeof header?.parentSession === 'string'
+    || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+}
+
 export function sessionLooksLikeSubagent(ctx, sessionId) {
   if (subagentProxyIndexForSession(sessionId) !== undefined) return true
   try {
     const session = ctx?.get?.('sessions')?.get?.(sessionId)
-    const header = session?.header
-    return header?.origin === 'subagent' || typeof header?.parentSession === 'string'
+    return isSubagentHeader(session?.header)
   } catch {
     return false
   }

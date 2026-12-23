@@ -426,3 +426,68 @@ test('subscription bridge session timezone refreshes when the selected proxy cha
     resetProxyTimezoneCacheForTest()
   }
 })
+
+test('shadow transcript timezone refreshes when the selected proxy changes', async () => {
+  process.env.TZ = 'Asia/Shanghai'
+  const { resolveShadowEnvironmentTimezone } = await import('../src/shadow-context.js')
+  const {
+    registerBridgeEnvironmentTimezone,
+    resetPresetTransportConfig,
+    resetResolvedEnvironmentTimezonesForTest,
+  } = await import('../src/preset-config.js')
+  const {
+    lookupProxyTimezone,
+    resetProxyTimezoneCacheForTest,
+  } = await import('../src/proxy-timezone.js')
+  const provider = 'codex-replica-subscription'
+  const proxyA = 'http://127.0.0.1:52001/'
+  const proxyB = 'http://127.0.0.1:52002/'
+  const profileDir = await mkdtemp(join(process.env.DSH_HOME, 'profile-shadow-tz-refresh-'))
+  const stateDir = join(profileDir, 'state', 'codex-subscription')
+  await mkdir(stateDir, { recursive: true })
+  const writeState = async (defaultProxy) => writeFile(join(stateDir, 'account-proxies.json'), JSON.stringify({
+    version: 1,
+    defaultProxy,
+    accounts: {},
+  }))
+  await writeState(proxyA)
+  resetPresetTransportConfig()
+  resetResolvedEnvironmentTimezonesForTest()
+  resetProxyTimezoneCacheForTest()
+  const seed = async (proxy, timezone) => lookupProxyTimezone(proxy, {
+    now: Date.now(),
+    fetchImpl: async () => ({ ok: true, json: async () => ({ timezone: { id: timezone } }) }),
+  })
+  await seed(proxyA, 'America/Los_Angeles')
+  await seed(proxyB, 'America/New_York')
+  const disposeBridge = registerBridgeEnvironmentTimezone(provider, 'auto')
+  try {
+    const ctx = {
+      get(name) {
+        if (name === 'profileContext') return { dir: profileDir }
+        if (name === 'credentials') return { async readRecord() { return { payload: {} } } }
+        return undefined
+      },
+    }
+    const session = {
+      id: 'shadow-tz-refresh-session',
+      header: { origin: 'user' },
+      requestHeader: () => ({ config: { provider, model: 'gpt-5.5' } }),
+      snapshotEvents: () => [],
+    }
+    const agent = { id: 'shadow-tz-refresh-agent', session }
+    const options = {
+      session,
+      agent,
+      rawConfig: { environmentTimezone: 'auto', env: process.env },
+    }
+    assert.equal(await resolveShadowEnvironmentTimezone(ctx, session.id, options), 'America/Los_Angeles')
+    await writeState(proxyB)
+    assert.equal(await resolveShadowEnvironmentTimezone(ctx, session.id, options), 'America/New_York')
+  } finally {
+    disposeBridge()
+    resetPresetTransportConfig()
+    resetResolvedEnvironmentTimezonesForTest()
+    resetProxyTimezoneCacheForTest()
+  }
+})

@@ -299,3 +299,22 @@ test('malformed or invalid account-proxies state fails closed without falling ba
   assert.deepEqual(invalidAccountPlan.candidates, [])
   assert.ok(invalidAccountPlan.error instanceof Error)
 })
+
+test('subagent detection treats delegationDepth headers consistently', async () => {
+  const { isSubagentHeader, sessionLooksLikeSubagent } = await import('../src/subscription-proxy.js')
+  assert.equal(isSubagentHeader({ origin: 'user' }), false)
+  assert.equal(isSubagentHeader({ origin: 'subagent' }), true)
+  assert.equal(isSubagentHeader({ parentSession: 'parent' }), true)
+  assert.equal(isSubagentHeader({ delegationDepth: 1 }), true)
+  const emptyCtx = { get() { return undefined } }
+  assert.equal(sessionLooksLikeSubagent(emptyCtx, 'unknown-session'), false)
+  const nestedCtx = {
+    get(name) {
+      if (name === 'sessions') {
+        return { get(id) { return id === 'nested' ? { header: { delegationDepth: 1 } } : undefined } }
+      }
+      return undefined
+    },
+  }
+  assert.equal(sessionLooksLikeSubagent(nestedCtx, 'nested'), true)
+})

@@ -145,17 +145,26 @@ function cachedProxyTimezone(proxy, env = process.env) {
   return cache.get(cacheKey(normalized))?.timezone
 }
 
-export function rememberSessionEnvironmentTimezone(sessionIds, timezone) {
+export function rememberSessionEnvironmentTimezone(sessionIds, timezone, options = {}) {
   if (typeof timezone !== 'string' || timezone.length === 0) return
+  const proxy = normalizeSubscriptionProxyUrl(options?.proxy)
   for (const id of Array.isArray(sessionIds) ? sessionIds : [sessionIds]) {
     if (id === undefined || id === null) continue
-    sessionTimezones.set(String(id), timezone)
+    sessionTimezones.set(String(id), {
+      timezone,
+      ...(proxy === undefined ? {} : { proxy }),
+    })
   }
 }
 
 export function sessionEnvironmentTimezone(sessionId) {
   if (sessionId === undefined || sessionId === null) return undefined
-  return sessionTimezones.get(String(sessionId))
+  return sessionTimezones.get(String(sessionId))?.timezone
+}
+
+export function sessionEnvironmentProxy(sessionId) {
+  if (sessionId === undefined || sessionId === null) return undefined
+  return sessionTimezones.get(String(sessionId))?.proxy
 }
 
 export function resetProxyTimezoneCacheForTest() {
@@ -189,7 +198,18 @@ export async function resolveProxyTimezoneForSession(ctx, {
     return undefined
   }
   if (plan.proxy === undefined) return undefined
-  return lookupProxyTimezone(plan.proxy, { env, fetchImpl })
+  const cached = sessionId === undefined || sessionId === null
+    ? undefined
+    : sessionTimezones.get(String(sessionId))
+  const selected = normalizeSubscriptionProxyUrl(plan.proxy)
+  if (cached !== undefined && selected !== undefined && cached.proxy === selected) {
+    return cached.timezone
+  }
+  const timezone = await lookupProxyTimezone(plan.proxy, { env, fetchImpl })
+  if (timezone !== undefined && sessionId !== undefined && sessionId !== null) {
+    rememberSessionEnvironmentTimezone(sessionId, timezone, { proxy: plan.proxy })
+  }
+  return timezone
 }
 
 export function fallbackEnvironmentTimezone(override) {
