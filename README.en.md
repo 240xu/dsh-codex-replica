@@ -33,6 +33,19 @@ Use official Codex v0.179.0 prompts, tools, context, compaction, and hooks insid
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
+## Special integration with dsh-codex-subscription
+
+This plugin is not a generic OpenAI-compatible forwarder. It has dedicated integration with `dsh-codex-subscription`, currently validated against the **3.6.0** account and proxy format:
+
+- **Accounts and login** — reuses the `codex-subscription/accounts` vault written by the subscription plugin into DSH credentials (active account, access / refresh token, and refreshed credentials). Sign-in, device-code login, account switching, and quota UI remain owned by `dsh-codex-subscription`.
+- **Model catalog** — subscription-route model lists, reasoning efforts, and account capabilities come from `dsh-codex-subscription` / `openai-codex`; the plugin does not maintain a separate model list.
+- **Dedicated account proxies** — reads the subscription plugin 3.6.0 `account-proxies.json` (default proxy, per-account primary / backup proxies) and the active-account mapping; subagents rotate through candidate proxies, environment timezone follows the proxy exit location, and legacy `DSH_CODEX_SUBSCRIPTION_PROXY` / `codex-subscription.proxy` fallbacks remain supported.
+- **Request protocol layer** — model requests on the subscription route are shaped by this plugin's own Codex Responses transport instead of the subscription plugin's native chat path, so official Codex prompts, tools, compaction, and hooks apply to subscription quota too.
+- **Image generation** — `image_gen__imagegen` uses the same subscription account and proxy for the Images API without requiring an API key.
+- **Strict tool-surface isolation** — only accounts, quota, model catalog, and proxies are reused from the subscription plugin; connectors, voice, sketch, phone remote control, Skydive, and other native tools never enter the Codex Replica tool surface.
+
+If a future `dsh-codex-subscription` upgrade changes its account-vault or proxy-file schema, this plugin may need a matching update; when account status or proxy reads fail, first confirm that the subscription plugin works on its own.
+
 ## Core features
 
 | What you want to do | What the plugin provides |

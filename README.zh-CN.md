@@ -33,6 +33,19 @@
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
+## 与 dsh-codex-subscription 的特别适配
+
+本插件不是把任意 OpenAI 兼容接口简单转发，而是对 `dsh-codex-subscription` 做了专门接线，当前按 **3.6.0** 的账号与代理格式验证：
+
+- **账号与登录**：直接复用订阅插件写入 DSH credentials 的 `codex-subscription/accounts` 账号 vault（当前 active 账号、access / refresh token 与续期结果）；登录、设备码、账号切换与额度页面仍由订阅插件提供。
+- **模型目录**：订阅路由的模型列表、推理档位和账号能力来自 `dsh-codex-subscription` / `openai-codex` 来源，不维护一套独立的模型列表。
+- **专用账号代理**：读取订阅插件 3.6.0 的 `account-proxies.json`（默认代理、账号级主 / 备代理）及 active 账号匹配关系；子代理在候选代理之间轮转，环境时区按代理出口动态解析；同时保留旧版 `DSH_CODEX_SUBSCRIPTION_PROXY` / `codex-subscription.proxy` 的兼容回退。
+- **请求协议层**：订阅账号的模型请求复用本插件自己的 Codex Responses 传输整形，而不是走订阅插件的原生聊天请求路径；官方 Codex 提示词、工具、压缩和 hook 行为因此同样作用于订阅额度。
+- **图片生成**：`image_gen__imagegen` 使用同一订阅账号与代理调用 Images API，不额外要求 API Key。
+- **严格工具面隔离**：只复用订阅插件的账号、额度、模型目录和代理；连接器、语音、草图、手机远控、Skydive 等原生工具不会进入 Codex Replica 工具面。
+
+升级 `dsh-codex-subscription` 后，如果其账号 vault 或代理文件格式发生变化，可能需要同步更新本插件；遇到登录状态或代理读取异常时，请先确认订阅插件自身可正常使用。
+
 ## 核心功能
 
 | 你想做什么 | 插件提供什么 |
