@@ -4803,6 +4803,12 @@ function normalizeOfficialRouteModelInfo(modelProfile, baseInfo, config = {}) {
   for (const field of OFFICIAL_ROUTE_MODEL_FIELDS) {
     if (modelProfile?.[field] !== undefined) normalized[field] = modelProfile[field]
   }
+  if (modelProfile?.contextWindow !== undefined) {
+    const context = baseInfo?.context !== null && typeof baseInfo?.context === 'object'
+      ? baseInfo.context
+      : {}
+    normalized.context = { ...context, contextWindow: modelProfile.contextWindow }
+  }
   const reasoning = officialRouteReasoning(modelProfile, config)
   if (reasoning !== undefined) normalized.reasoning = reasoning
   else delete normalized.reasoning

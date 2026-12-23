@@ -145,6 +145,7 @@ test('known official Codex models ignore subscription runtime reasoning and capa
   assert.equal(info.reasoning.efforts.some((effort) => effort.id === 'turbo'), false)
   assert.equal(info.reasoning.defaultEffort, 'low')
   assert.equal(info.contextWindow, 272000)
+  assert.equal(info.context?.contextWindow, 272000)
   assert.deepEqual(info.inputModalities, ['text', 'image', 'audio'])
   assert.equal(info.supportsImageDetailOriginal, true)
   assert.equal(info.defaultReasoningSummary, 'none')
