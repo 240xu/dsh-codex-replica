@@ -663,7 +663,7 @@ provider.
   hook turn ids are time-ordered UUIDv7 values from durable turn/start times;
   the bundled preset defaults `hooksBypassTrust: false`; resumed child agents
   stay tracked across DSH `agent/disposed` and release listeners on close.
-  Unit suite now covers 832 tests; the 184-scenario official matrix remains
+  Unit suite now covers 834 tests; the 184-scenario official matrix remains
   green.
 
   Strict preset boundary and proxy-timezone wave (2026-12-23) adds:
@@ -675,6 +675,11 @@ provider.
   timezone caches keyed by selected proxy that refresh both pre-step context
   and hook shadow transcripts when an account/proxy change selects a different
   proxy without ever exposing geo metadata in `<environment_context>`.
+  Review follow-up hardens subscription auth/refresh to the same fail-closed
+  plan check (selected proxy used for subagent auth), validates the full
+  3.6.0 state contract (`version: 1`, all account entries, default proxy), and
+  clears stale bridge proxy bindings when native route resolution refreshes a
+  session timezone.
 
 
 1. **Transport is now Codex-shaped Responses, but not byte-identical.**

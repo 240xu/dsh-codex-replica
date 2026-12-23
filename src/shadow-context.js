@@ -288,7 +288,7 @@ export async function resolveShadowEnvironmentTimezone(ctx, sessionId, options =
       proxyMode,
     })
     if (typeof resolved === 'string' && resolved.length > 0) {
-      const proxy = sessionEnvironmentProxy(id)
+      const proxy = proxyMode === 'bridge' ? sessionEnvironmentProxy(id) : undefined
       rememberSessionEnvironmentTimezone([
         id,
         options.agent?.id,

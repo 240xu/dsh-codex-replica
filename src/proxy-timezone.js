@@ -189,11 +189,21 @@ export async function resolveProxyTimezoneForSession(ctx, {
   if (proxyMode === 'native' || provider === 'openai-codex') {
     for (const candidate of plan.candidates) {
       const timezone = await lookupProxyTimezone(candidate, { env, fetchImpl, allowStale: false })
-      if (timezone !== undefined) return timezone
+      if (timezone !== undefined) {
+        if (sessionId !== undefined && sessionId !== null) {
+          rememberSessionEnvironmentTimezone(sessionId, timezone)
+        }
+        return timezone
+      }
     }
     for (const candidate of plan.candidates) {
       const stale = cachedProxyTimezone(candidate, env)
-      if (stale !== undefined) return stale
+      if (stale !== undefined) {
+        if (sessionId !== undefined && sessionId !== null) {
+          rememberSessionEnvironmentTimezone(sessionId, stale)
+        }
+        return stale
+      }
     }
     return undefined
   }

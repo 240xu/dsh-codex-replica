@@ -18,7 +18,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 832 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 834 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
 - `npm run test:parity:token-budget` — 17 deterministic differential scenarios
   covering classic/RLite token-budget context/tools/guidance, model-owned
   defaults, history-ingest metadata, `get_context_remaining` (including Code
@@ -1169,16 +1169,23 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   and display names. Synthetic/unknown models keep upstream selectable levels
   as documented.
 - A corrupted or structurally invalid `account-proxies.json` fails closed with
-  `No proxy available: ...`; a missing state file still permits legacy proxy
-  fallback. `isSubagentHeader` unifies origin/parentSession/delegationDepth
-  checks across context, shadow transcript, transport, and image generation.
+  `No proxy available: ...`; validation mirrors the 3.6.0 parser (`version: 1`,
+  every account entry, `defaultProxy`), and a missing state file still permits
+  legacy proxy fallback. The auth/refresh stage checks the same plan error
+  before any refresh request and uses the selected `plan.proxy` for subagents.
+  `isSubagentHeader` unifies origin/parentSession/delegationDepth checks for
+  proxy selection across context, shadow transcript, transport, and image
+  generation; model-facing subagent classification deliberately keeps its
+  stricter origin/delegationDepth rule so user side/rewind forks with
+  `parentSession` are not misclassified.
 - Bridge session timezone cache tracks `{ timezone, proxy }`; when the selected
   proxy changes after account/proxy updates, the next pre-step and shadow
   resolution refresh the zone and emit one `<environment_context>` diff. The
   internal proxy cache keeps `exitIp`/country/region/city metadata but only
   official `<timezone>` / `<current_date>` fields are model-visible. Native
   `openai-codex` route keeps non-rotating candidate order as best-effort because
-  Replica does not own that route's egress. Request-level proxy failover and
+  Replica does not own that route's egress, and native resolution clears any
+  stale bridge proxy binding from the session cache. Request-level proxy failover and
   automatic account switching remain out of scope.
 
 ## Host-change-only residuals (not required for model-perceived correctness)

@@ -3631,11 +3631,14 @@ export async function* streamResponses(ctx, options, config = {}) {
         try {
           const plan = await resolveSubscriptionProxyPlan(ctx, {
             sessionId: options.sessionId,
+            isSubagent: sessionLooksLikeSubagent(ctx, options.sessionId),
             env: config.env ?? process.env,
           })
-          authProxy = plan.candidates[0]
-        } catch {
-          authProxy = undefined
+          if (plan.error !== undefined) throw plan.error
+          authProxy = plan.proxy ?? plan.candidates[0]
+        } catch (error) {
+          yield failureChunk(error?.message ?? String(error), options.signal)
+          return
         }
       }
       subscriptionAuth = config.__subscriptionAuth ?? await resolveSubscriptionAuth(ctx, {

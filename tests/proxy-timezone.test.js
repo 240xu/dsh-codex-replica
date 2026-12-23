@@ -298,6 +298,43 @@ test('malformed or invalid account-proxies state fails closed without falling ba
   assert.equal(invalidAccountPlan.source, 'account-proxy-error')
   assert.deepEqual(invalidAccountPlan.candidates, [])
   assert.ok(invalidAccountPlan.error instanceof Error)
+
+  const invalidDefaultWithAccount = await makeProfile('default-with-account', JSON.stringify({
+    version: 1,
+    defaultProxy: 'ftp://127.0.0.1:27891/',
+    accounts: { acct: { primary: 'http://127.0.0.1:10001/' } },
+  }))
+  const invalidDefaultPlan = resolveAccountProxyCandidates({ env, profileDir: invalidDefaultWithAccount, accountId: 'acct' })
+  assert.equal(invalidDefaultPlan.source, 'account-proxy-error')
+  assert.ok(invalidDefaultPlan.error instanceof Error)
+
+  const missingVersion = await makeProfile('no-version', JSON.stringify({
+    defaultProxy: 'http://127.0.0.1:27891/',
+    accounts: {},
+  }))
+  const missingVersionPlan = resolveAccountProxyCandidates({ env, profileDir: missingVersion, accountId: 'acct' })
+  assert.equal(missingVersionPlan.source, 'account-proxy-error')
+  assert.ok(missingVersionPlan.error instanceof Error)
+
+  const wrongVersion = await makeProfile('wrong-version', JSON.stringify({
+    version: 2,
+    defaultProxy: 'http://127.0.0.1:27891/',
+    accounts: {},
+  }))
+  const wrongVersionPlan = resolveAccountProxyCandidates({ env, profileDir: wrongVersion, accountId: 'acct' })
+  assert.equal(wrongVersionPlan.source, 'account-proxy-error')
+  assert.ok(wrongVersionPlan.error instanceof Error)
+
+  const invalidOtherAccount = await makeProfile('other-account', JSON.stringify({
+    version: 1,
+    accounts: {
+      acct: { primary: 'http://127.0.0.1:10001/' },
+      other: { primary: 'ftp://127.0.0.1:10002/' },
+    },
+  }))
+  const invalidOtherPlan = resolveAccountProxyCandidates({ env, profileDir: invalidOtherAccount, accountId: 'acct' })
+  assert.equal(invalidOtherPlan.source, 'account-proxy-error')
+  assert.ok(invalidOtherPlan.error instanceof Error)
 })
 
 test('subagent detection treats delegationDepth headers consistently', async () => {
@@ -317,4 +354,45 @@ test('subagent detection treats delegationDepth headers consistently', async () 
     },
   }
   assert.equal(sessionLooksLikeSubagent(nestedCtx, 'nested'), true)
+})
+
+test('native timezone resolution replaces a prior bridge session proxy binding', async () => {
+  const {
+    rememberSessionEnvironmentTimezone,
+    resetProxyTimezoneCacheForTest,
+    resolveProxyTimezoneForSession,
+    sessionEnvironmentProxy,
+    sessionEnvironmentTimezone,
+  } = await import('../src/proxy-timezone.js')
+  const env = { DSH_HOME: process.env.DSH_HOME }
+  const profileDir = await mkdtemp(join(process.env.DSH_HOME, 'profile-native-tz-key-'))
+  const stateDir = join(profileDir, 'state', 'codex-subscription')
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(join(stateDir, 'account-proxies.json'), JSON.stringify({
+    version: 1,
+    defaultProxy: 'http://127.0.0.1:53001/',
+    accounts: {},
+  }))
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') return { dir: profileDir }
+      if (name === 'credentials') return { async readRecord() { return { payload: {} } } }
+      return undefined
+    },
+  }
+  resetProxyTimezoneCacheForTest()
+  rememberSessionEnvironmentTimezone('native-key-session', 'America/Chicago', {
+    proxy: 'http://127.0.0.1:53999/',
+  })
+  const zone = await resolveProxyTimezoneForSession(ctx, {
+    sessionId: 'native-key-session',
+    provider: 'openai-codex',
+    proxyMode: 'native',
+    env,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ timezone: { id: 'America/New_York' } }) }),
+  })
+  assert.equal(zone, 'America/New_York')
+  assert.equal(sessionEnvironmentTimezone('native-key-session'), 'America/New_York')
+  assert.equal(sessionEnvironmentProxy('native-key-session'), undefined)
+  resetProxyTimezoneCacheForTest()
 })

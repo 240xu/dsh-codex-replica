@@ -36,12 +36,16 @@ Candidate order:
    `$DSH_HOME/codex-subscription.proxy` (only when the native state file is
    absent, or valid but configures no account/default proxy).
 
-If the native state file exists but is unreadable, invalid JSON, has a wrong
-root shape, contains an invalid `defaultProxy`, or contains an invalid
-primary/backup URL for the selected account, the plan fails closed with
-`No proxy available: ...` and does not fall back to `defaultProxy`, legacy
-proxy, or direct networking. A missing state file still allows the legacy
-fallback for older deployments.
+The state must match the subscription plugin's 3.6.0 parser contract: a JSON
+object with `version: 1`, valid `defaultProxy` when present, and valid
+primary/backup URLs for every account entry. If the native state file exists
+but is unreadable, invalid JSON, has a wrong root shape/version, contains an
+invalid `defaultProxy`, or contains an invalid URL or empty account entry, the
+plan fails closed with `No proxy available: ...` and does not fall back to
+`defaultProxy`, legacy proxy, or direct networking. A missing state file still
+allows the legacy fallback for older deployments. The subscription auth/refresh
+stage checks the same plan error before any refresh request and uses the
+session-selected proxy (`plan.proxy`), including subagent rotation.
 
 `src/subscription-auth.js` adapts the vault read, OAuth refresh persistence, and
 proxy file handling from WSL043 (attribution retained in the source header). It
@@ -125,7 +129,10 @@ public extension points:
   rotate through candidates with the persistent assignment in
   `$DSH_HOME/state/codex-replica/subagent-proxies.json`. Context, shadow
   transcript/hooks, transport, and image generation share the same
-  `isSubagentHeader` / `selectProxyForSession` selection logic.
+  `isSubagentHeader` / `selectProxyForSession` selection logic for
+  proxy/timezone decisions. Model-facing request classification keeps its
+  stricter `origin === "subagent"` / `delegationDepth` rule because
+  `parentSession` alone can also appear on user side/rewind forks.
 - Session timezone cache records `{ timezone, proxy }`. While the selected proxy
   is unchanged, pre-step and shadow resolution reuse the cached timezone without
   another lookup. If an active-account or proxy change alters the selected
@@ -134,7 +141,9 @@ public extension points:
 - On the native `openai-codex` provider route, Replica does not control the
   subscription plugin's egress; timezone lookup keeps the subscription plugin's
   candidate order (active account primary/backup, no Replica subagent rotation)
-  as a best-effort match.
+  as a best-effort match. Native resolution rewrites the session timezone
+  without a bridge proxy binding, so switching back to the bridge route cannot
+  reuse a stale bridge proxy/timezone pairing.
 - Fallback chain on lookup failure: fresh lookup for the selected proxy → stale
   cache for that proxy → previous session timezone → host timezone.
 

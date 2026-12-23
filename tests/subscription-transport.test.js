@@ -160,6 +160,86 @@ test('streamResponses subscription mode reports proxy failure before dispatch', 
   assert.equal(chunks.at(-1).reason.kind, 'error')
 })
 
+test('subscription auth stage fails closed on malformed account proxy state without touching the legacy proxy', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-transport-auth-proxy-fail-closed-'))
+  try {
+    const profileDir = join(dir, 'profile')
+    const stateDir = join(profileDir, 'state', 'codex-subscription')
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(join(stateDir, 'account-proxies.json'), '{ broken json')
+    const legacyProxy = join(dir, 'codex-subscription.proxy')
+    await writeFile(legacyProxy, 'http://127.0.0.1:27891\n')
+    const makeToken = (accountId) => {
+      const payload = {
+        'https://api.openai.com/auth': { chatgpt_account_id: accountId },
+        'https://api.openai.com/profile': { email: 'expired@example.com' },
+      }
+      return ['e30', Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url'), 'sig'].join('.')
+    }
+    const record = {
+      kind: 'grant',
+      payload: {
+        version: 1,
+        activeId: 'account-1',
+        legacyAccountId: 'account-1',
+        accounts: [{
+          id: 'account-1',
+          label: 'One',
+          credential: {
+            type: 'oauth',
+            access: makeToken('acct-one'),
+            refresh: 'r1',
+            expires: Date.now() - 60_000,
+            accountId: 'acct-one',
+            email: 'expired@example.com',
+          },
+        }],
+      },
+    }
+    const credentials = {
+      async readRecord() { return structuredClone(record) },
+      async modifyRecord(_key, mutate) {
+        const next = await mutate(structuredClone(record))
+        return next === undefined ? structuredClone(record) : structuredClone(next)
+      },
+      async resolve() { return undefined },
+      async set() {},
+    }
+    const ctx = {
+      get(name) {
+        if (name === 'credentials') return credentials
+        if (name === 'profileContext') return { dir: profileDir }
+        if (name === 'sessions') return { get() { return undefined } }
+        return undefined
+      },
+    }
+    let fetchCalls = 0
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, baseOptions, {
+      auth: 'subscription',
+      provider: 'codex-replica-subscription',
+      baseURL: 'https://chatgpt.com/backend-api',
+      env: {
+        DSH_HOME: dir,
+        DSH_CODEX_SUBSCRIPTION_PROXY_FILE: legacyProxy,
+      },
+      __fetch: async () => {
+        fetchCalls++
+        return new Response(JSON.stringify({
+          access_token: makeToken('acct-one'),
+          refresh_token: 'r2',
+          expires_in: 3600,
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      },
+    })) chunks.push(chunk)
+    assert.equal(fetchCalls, 0)
+    assert.equal(chunks.at(-1).reason.kind, 'error')
+    assert.match(chunks.at(-1).reason.failure.message, /account-proxy state|No proxy available/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('streamResponses subscription follows active account and account proxy switches between requests', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-transport-account-switch-'))
   try {

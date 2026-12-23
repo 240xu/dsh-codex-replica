@@ -533,7 +533,7 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
       proxyMode,
     })
     if (typeof resolved === 'string' && resolved.length > 0) {
-      const proxy = sessionEnvironmentProxy(sessionId)
+      const proxy = proxyMode === 'bridge' ? sessionEnvironmentProxy(sessionId) : undefined
       rememberSessionEnvironmentTimezone(
         [payload?.agent?.id, session?.id, sessionId],
         resolved,
