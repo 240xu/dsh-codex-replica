@@ -267,3 +267,35 @@ test('native openai-codex resolves the active account proxy without subagent rot
   resetSubagentProxyAssignmentsForTest()
   resetProxyTimezoneCacheForTest()
 })
+
+test('malformed or invalid account-proxies state fails closed without falling back', async () => {
+  const { resolveAccountProxyCandidates } = await import('../src/account-proxy.js')
+  const env = { DSH_HOME: process.env.DSH_HOME }
+  const makeProfile = async (label, content) => {
+    const dir = await mkdtemp(join(process.env.DSH_HOME, `profile-bad-proxy-${label}-`))
+    await mkdir(join(dir, 'state', 'codex-subscription'), { recursive: true })
+    await writeFile(join(dir, 'state', 'codex-subscription', 'account-proxies.json'), content)
+    return dir
+  }
+  const malformed = await makeProfile('json', '{ not json')
+  const malformedPlan = resolveAccountProxyCandidates({ env, profileDir: malformed, accountId: 'acct' })
+  assert.equal(malformedPlan.source, 'account-proxy-error')
+  assert.deepEqual(malformedPlan.candidates, [])
+  assert.ok(malformedPlan.error instanceof Error)
+  assert.match(malformedPlan.error.message, /account-proxies|proxy state/i)
+
+  const wrongRoot = await makeProfile('root', JSON.stringify(['not', 'an', 'object']))
+  const wrongRootPlan = resolveAccountProxyCandidates({ env, profileDir: wrongRoot, accountId: 'acct' })
+  assert.equal(wrongRootPlan.source, 'account-proxy-error')
+  assert.ok(wrongRootPlan.error instanceof Error)
+
+  const invalidAccount = await makeProfile('account', JSON.stringify({
+    version: 1,
+    defaultProxy: 'http://127.0.0.1:27891/',
+    accounts: { acct: { primary: 'ftp://127.0.0.1:10001/' } },
+  }))
+  const invalidAccountPlan = resolveAccountProxyCandidates({ env, profileDir: invalidAccount, accountId: 'acct' })
+  assert.equal(invalidAccountPlan.source, 'account-proxy-error')
+  assert.deepEqual(invalidAccountPlan.candidates, [])
+  assert.ok(invalidAccountPlan.error instanceof Error)
+})

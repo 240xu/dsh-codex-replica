@@ -4748,6 +4748,67 @@ export function applyCodexTransportDefaults(config = {}) {
   return { ...CODEX_TRANSPORT_DEFAULTS, ...config }
 }
 
+const OFFICIAL_ROUTE_MODEL_FIELDS = [
+  'defaultReasoningSummary',
+  'supportsReasoningSummaryParameter',
+  'inputModalities',
+  'supportsImageDetailOriginal',
+  'contextWindow',
+  'maxContextWindow',
+  'effectiveContextWindowPercent',
+  'serviceTiers',
+  'defaultServiceTier',
+  'additionalSpeedTiers',
+  'defaultVerbosity',
+  'supportVerbosity',
+]
+
+function officialRouteReasoning(modelProfile, config = {}) {
+  const profileEfforts = new Map()
+  for (const entry of Array.isArray(modelProfile?.supportedReasoningEfforts)
+    ? modelProfile.supportedReasoningEfforts
+    : []) {
+    if (entry !== null && typeof entry === 'object' && typeof entry.effort === 'string') {
+      profileEfforts.set(entry.effort, entry)
+    }
+  }
+  const efforts = []
+  for (const level of Array.isArray(modelProfile?.supportedReasoningLevels)
+    ? modelProfile.supportedReasoningLevels
+    : []) {
+    if (typeof level !== 'string' || level.length === 0) continue
+    const meta = profileEfforts.get(level)
+    efforts.push({
+      id: level,
+      name: level.charAt(0).toUpperCase() + level.slice(1),
+      ...(typeof meta?.description === 'string' && meta.description.length > 0
+        ? { description: meta.description }
+        : {}),
+    })
+  }
+  if (efforts.length === 0) return undefined
+  // DSH materializes the route's reasoning default when a call omits an
+  // effort (notably compaction). Pin the official profile default rather than
+  // an upstream provider preference.
+  const desiredEffort = (typeof config.reasoningEffort === 'string' && config.reasoningEffort.length > 0
+    ? config.reasoningEffort
+    : modelProfile?.defaultReasoningLevel) ?? 'medium'
+  const reasoning = { efforts }
+  if (efforts.some((effort) => effort.id === desiredEffort)) reasoning.defaultEffort = desiredEffort
+  return reasoning
+}
+
+function normalizeOfficialRouteModelInfo(modelProfile, baseInfo, config = {}) {
+  const normalized = { ...baseInfo }
+  for (const field of OFFICIAL_ROUTE_MODEL_FIELDS) {
+    if (modelProfile?.[field] !== undefined) normalized[field] = modelProfile[field]
+  }
+  const reasoning = officialRouteReasoning(modelProfile, config)
+  if (reasoning !== undefined) normalized.reasoning = reasoning
+  else delete normalized.reasoning
+  return normalized
+}
+
 export function createCodexResponsesAdapter(ctx, config = {}) {
   const provider = config.provider || 'codex-replica'
   const upstream = config.upstreamProvider || (config.auth === 'subscription' ? 'openai-codex' : 'wbcn')
@@ -4835,14 +4896,19 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       // DSH validates that every catalog entry belongs to the queried route,
       // so re-brand upstream entries with this route's provider id.
       const models = await ctx.llm.listModels(upstream)
+      const catalogOptions = catalogOptionsFor(config)
       const seen = new Set()
       const out = []
       for (const model of models ?? []) {
         const id = model?.id
         if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
         seen.add(id)
+        const modelProfile = profileFor(id, catalogOptions)
+        const normalized = modelProfile?.synthetic === true
+          ? { ...model }
+          : normalizeOfficialRouteModelInfo(modelProfile, model, config)
         out.push({
-          ...model,
+          ...normalized,
           provider: route,
           id,
           name: model.name || id,
@@ -4856,61 +4922,13 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       const modelProfile = profileFor(model, catalogOptions)
       // Synthetic/unknown models do not invent Codex catalog capabilities, but
       // the upstream DSH provider still owns its selectable reasoning levels.
-      let reasoning = modelProfile?.synthetic === true ? info?.reasoning : undefined
-      if (modelProfile?.synthetic !== true) {
-        const upstreamReasoning = info?.reasoning
-        const efforts = []
-        const seen = new Set()
-        for (const effort of upstreamReasoning?.efforts ?? []) {
-          if (effort === null || typeof effort !== 'object') continue
-          const id = effort.id
-          if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
-          seen.add(id)
-          efforts.push({
-            ...effort,
-            id,
-            name: typeof effort.name === 'string' && effort.name.length > 0 ? effort.name : id,
-          })
-        }
-        const profileEfforts = new Map()
-        for (const entry of Array.isArray(modelProfile?.supportedReasoningEfforts)
-          ? modelProfile.supportedReasoningEfforts
-          : []) {
-          if (entry !== null && typeof entry === 'object' && typeof entry.effort === 'string') {
-            profileEfforts.set(entry.effort, entry)
-          }
-        }
-        for (const level of Array.isArray(modelProfile?.supportedReasoningLevels)
-          ? modelProfile.supportedReasoningLevels
-          : []) {
-          if (typeof level !== 'string' || level.length === 0 || seen.has(level)) continue
-          seen.add(level)
-          const meta = profileEfforts.get(level)
-          efforts.push({
-            id: level,
-            name: level.charAt(0).toUpperCase() + level.slice(1),
-            ...(typeof meta?.description === 'string' && meta.description.length > 0
-              ? { description: meta.description }
-              : {}),
-          })
-        }
-        if (efforts.length > 0) {
-          // DSH materializes the route's reasoning default when a call omits
-          // an effort (notably compaction). Pin the profile's own default
-          // rather than the upstream provider's.
-          const desiredEffort = (typeof config.reasoningEffort === 'string' && config.reasoningEffort.length > 0
-            ? config.reasoningEffort
-            : modelProfile?.defaultReasoningLevel) ?? 'medium'
-          const supportsEffort = efforts.some((effort) => effort.id === desiredEffort)
-          reasoning = { ...(upstreamReasoning ?? {}), efforts }
-          if (supportsEffort) reasoning.defaultEffort = desiredEffort
-          else delete reasoning.defaultEffort
-        }
-      }
-      const { reasoning: _discardedReasoning, ...baseInfo } = info ?? {}
+      const normalizedInfo = modelProfile?.synthetic === true
+        ? info ?? {}
+        : normalizeOfficialRouteModelInfo(modelProfile, info ?? {}, config)
+      const { reasoning: _discardedReasoning, ...baseInfo } = normalizedInfo
       return {
         ...baseInfo,
-        ...(reasoning === undefined ? {} : { reasoning }),
+        ...(normalizedInfo.reasoning === undefined ? {} : { reasoning: normalizedInfo.reasoning }),
         provider: route,
         id: model,
         name: info?.name ?? model,

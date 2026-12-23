@@ -326,3 +326,103 @@ test('environment timezone does not leak across providers when no proxy is confi
   assert.doesNotMatch(text, /<timezone>America\/New_York<\/timezone>/)
   resetResolvedEnvironmentTimezonesForTest()
 })
+
+test('subscription bridge session timezone refreshes when the selected proxy changes and never exposes geo metadata', async () => {
+  process.env.TZ = 'Asia/Shanghai'
+  const { registerContext } = await import('../src/context.js')
+  const {
+    registerBridgeEnvironmentTimezone,
+    resetPresetTransportConfig,
+    resetResolvedEnvironmentTimezonesForTest,
+  } = await import('../src/preset-config.js')
+  const {
+    resetProxyTimezoneCacheForTest,
+  } = await import('../src/proxy-timezone.js')
+  const provider = 'codex-replica-subscription'
+  const proxyA = 'http://127.0.0.1:51001/'
+  const proxyB = 'http://127.0.0.1:51002/'
+  const profileDir = await mkdtemp(join(process.env.DSH_HOME, 'profile-session-tz-refresh-'))
+  const stateDir = join(profileDir, 'state', 'codex-subscription')
+  await mkdir(stateDir, { recursive: true })
+  const writeState = async (defaultProxy) => writeFile(join(stateDir, 'account-proxies.json'), JSON.stringify({
+    version: 1,
+    defaultProxy,
+    accounts: {},
+  }))
+  await writeState(proxyA)
+  resetPresetTransportConfig()
+  resetResolvedEnvironmentTimezonesForTest()
+  resetProxyTimezoneCacheForTest()
+  const { lookupProxyTimezone } = await import('../src/proxy-timezone.js')
+  const seed = async (proxy, payload) => {
+    await lookupProxyTimezone(proxy, {
+      now: Date.now(),
+      fetchImpl: async () => ({ ok: true, json: async () => payload }),
+    })
+  }
+  await seed(proxyA, {
+    timezone: { id: 'America/Los_Angeles' },
+    ip: '203.10.97.121',
+    country_code: 'US',
+    region: 'California',
+    city: 'Los Angeles',
+  })
+  await seed(proxyB, {
+    timezone: { id: 'America/New_York' },
+    ip: '198.51.100.7',
+    country_code: 'US',
+    region: 'New York',
+    city: 'New York',
+  })
+  const disposeBridge = registerBridgeEnvironmentTimezone(provider, 'auto')
+  try {
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      get(name) {
+        if (name === 'workingDirectory') return { async ensure() { return process.cwd() } }
+        if (name === 'profileContext') return { dir: profileDir }
+        if (name === 'credentials') return { async readRecord() { return { payload: {} } } }
+        return undefined
+      },
+    }
+    const state = {
+      startInjected: new Set(),
+      modes: new Map(),
+      lastModes: new Map(),
+      fingerprints: new Map(),
+      snapshots: new Map(),
+    }
+    registerContext(ctx, state, { rawConfig: { environmentTimezone: 'auto', env: process.env } })
+    const agent = {
+      id: 'session-tz-agent',
+      model: { current: () => ({ provider, model: 'gpt-5.5' }) },
+      session: { id: 'session-tz-refresh', header: { origin: 'user' }, snapshotEvents: () => [] },
+    }
+    const run = async () => {
+      const result = await listeners.get('agent/pre-step')(
+        { agent, modelSelection: { provider, model: 'gpt-5.5' }, messages: [], signal: undefined },
+        async () => ({
+          kind: 'enter',
+          messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+        }),
+      )
+      const context = result.messages.find((message) => message.source?.kind === 'codex-context')
+      assert.ok(context)
+      return context.content.map((part) => part.text ?? '').join('\n')
+    }
+    const first = await run()
+    assert.match(first, /<timezone>America\/Los_Angeles<\/timezone>/)
+    assert.doesNotMatch(first, /203\.10\.97\.121|California|Los Angeles|countryCode|exitIp/)
+    await writeState(proxyB)
+    const second = await run()
+    assert.match(second, /<timezone>America\/New_York<\/timezone>/)
+    assert.doesNotMatch(second, /America\/Los_Angeles/)
+    assert.doesNotMatch(second, /198\.51\.100\.7|New York|countryCode|exitIp/)
+  } finally {
+    disposeBridge()
+    resetPresetTransportConfig()
+    resetResolvedEnvironmentTimezonesForTest()
+    resetProxyTimezoneCacheForTest()
+  }
+})
