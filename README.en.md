@@ -22,14 +22,13 @@ Use official Codex v0.179.0 prompts, tools, context, compaction, and hooks insid
 > [!NOTE]
 > **Architecture** — This plugin owns Codex model behavior and the Responses protocol layer. ChatGPT sign-in, quota display, account switching, and dedicated proxies come from the installed `dsh-codex-subscription` plugin; Codex Replica reuses its account vault, model catalog, and account proxies instead of duplicating the login UI.
 
-## What's new · v0.2.1
+## What's new · v0.2.2
 
-- Added official `image_gen__imagegen` (classic namespace and Code Mode `generatedImage()`): generate/edit images through the subscription account, with GIF (when `image_generation_animation` is enabled), transparent background, and reference-image support; artifacts are saved under `$CODEX_HOME/generated_images`.
-- Exposes the full official reasoning-effort sets, including `ultra` and time-budgeted `persistent` mode with deadline renewal and cold-resume anchor recovery.
-- Aligned `write_stdin` / `apply_patch` approval boundaries with official PermissionRequest payloads and rejection messages; untrusted Codex hooks are denied by default.
-- Hook `turn_id` is now a time-ordered UUIDv7; fixed hook-runtime disposal, compaction shadow transcript ordering, resumed-agent tracking, and listener cleanup.
-- Fixed subscription active-account switching: the next request immediately uses the new account and its proxy candidates; vault account IDs are kept separate from the OpenAI JWT `chatgpt-account-id`.
-- Settings and provider bridge: manage bindings in **Settings → Codex Replica**; subscription sign-in and account proxies stay in **Settings → Codex subscription**.
+- Strict Codex model-visible surface: with `dsh-codex-subscription` loaded, subscription-native tools, persistent / ultra prompt contexts, and request-side preferences do not enter Codex Replica requests; known official models keep official reasoning efforts, order, defaults, and capability metadata.
+- Fail-closed subscription proxy reads: a corrupt, structurally invalid, or URL-invalid account-proxy file now raises an error instead of silently falling back to the default or legacy proxy.
+- Proxy geography to timezone consistency: the session timezone cache tracks the selected proxy and refreshes `<timezone>` / `<current_date>` with one `<environment_context>` diff when an account or proxy change selects a different proxy; IP/country/city metadata stays internal and never enters model context.
+- Unified `delegationDepth` subagent detection across context, shadow transcripts, transport, and image generation.
+- Docs now explain the DSH shared-host preset overlay mechanism and whitelist boundaries, plus subscription proxy ordering, fail-closed behavior, and timezone refresh rules.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
@@ -38,8 +37,8 @@ Use official Codex v0.179.0 prompts, tools, context, compaction, and hooks insid
 This plugin is not a generic OpenAI-compatible forwarder. It has dedicated integration with `dsh-codex-subscription`, currently validated against the **3.6.0** account and proxy format:
 
 - **Accounts and login** — reuses the `codex-subscription/accounts` vault written by the subscription plugin into DSH credentials (active account, access / refresh token, and refreshed credentials). Sign-in, device-code login, account switching, and quota UI remain owned by `dsh-codex-subscription`.
-- **Model catalog** — subscription-route model lists, reasoning efforts, and account capabilities come from `dsh-codex-subscription` / `openai-codex`; the plugin does not maintain a separate model list.
-- **Dedicated account proxies** — reads the subscription plugin 3.6.0 `account-proxies.json` (default proxy, per-account primary / backup proxies) and the active-account mapping; subagents rotate through candidate proxies, environment timezone follows the proxy exit location, and legacy `DSH_CODEX_SUBSCRIPTION_PROXY` / `codex-subscription.proxy` fallbacks remain supported.
+- **Model catalog** — subscription-route model availability and display names come from `dsh-codex-subscription` / `openai-codex`; the reasoning efforts, order, defaults, and request-shaped capability metadata shown in the model picker come strictly from the official Codex profile and are not overridden by subscription runtime preferences.
+- **Dedicated account proxies** — reads the subscription plugin 3.6.0 `account-proxies.json` (default proxy, per-account primary / backup proxies) and the active-account mapping; subagents rotate through candidate proxies, environment timezone follows the selected proxy's exit location, and legacy `DSH_CODEX_SUBSCRIPTION_PROXY` / `codex-subscription.proxy` fallbacks remain supported. A corrupt or invalid account-proxy file fails closed instead of silently falling back to another proxy.
 - **Request protocol layer** — model requests on the subscription route are shaped by this plugin's own Codex Responses transport instead of the subscription plugin's native chat path, so official Codex prompts, tools, compaction, and hooks apply to subscription quota too.
 - **Image generation** — `image_gen__imagegen` uses the same subscription account and proxy for the Images API without requiring an API key.
 - **Strict tool-surface isolation** — only accounts, quota, model catalog, and proxies are reused from the subscription plugin; connectors, voice, sketch, phone remote control, Skydive, and other native tools never enter the Codex Replica tool surface.
@@ -86,7 +85,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.1
+   @240xu/dsh-codex-replica@0.2.2
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -98,7 +97,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 The DSH plugin page only offers versions published for at least 24 hours. Without a version, the first day after a release may install an older build; pinning the version selects this exact release. If the plugin page does not offer this version yet, install from the terminal against the official npm registry:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.1 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -107,7 +106,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.1 --registry=https://r
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.1 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -174,7 +173,7 @@ The subscription bridge requires a signed-in `dsh-codex-subscription` account an
 
 - **Codex context** — Codex-style `AGENTS.md` discovery (project plus global `$CODEX_HOME/AGENTS.md` / `AGENTS.override.md`), official-field `<environment_context>` (cwd, shell, current date, timezone, permission profile), permission text rendered from the live DSH sandbox/approval policy, and skills catalog.
 - **Context diffs** — automatically emits AGENTS.md, environment, model-switch, and mode-change diffs across turns, compaction, model switches, and cold resume.
-- **Environment timezone** — on subscription routes, `<timezone>` and `<current_date>` derive from the active subscription account's proxy exit location, cached by normalized proxy URL (6-hour TTL); a static IANA zone or `auto` overrides it. API-key routes use the host timezone by default.
+- **Environment timezone** — on subscription routes, `<timezone>` and `<current_date>` derive from the selected subscription account proxy's exit location, cached by normalized proxy URL (6-hour TTL); when an account or proxy change alters the selected session proxy, the next step refreshes the session timezone and emits a one-time `<environment_context>` diff. Geographic metadata such as `exitIp`, country, and city stays in the internal cache and never enters model-visible context. A static IANA zone or `auto` overrides it; API-key routes use the host timezone by default.
 - **Compaction** — official compaction prompt and trigger policy (pre-turn / mid-turn / optional post-turn), model-switch triggers, budget handling, and `/compact`; post-compaction ordering preserves context, carryover user message, summary, and the new user message.
 - **Review command** — `/codex-review` accepts `--uncommitted` (default), `--base <branch>`, `--commit <sha>` with optional `--title <title>`, or custom review instructions.
 - **Persistence and cold resume** — after a DSH restart or session cold resume, the plugin rebuilds context baselines, compaction state, persistent turn anchors, and hook turn IDs from durable session events.
@@ -201,9 +200,11 @@ The subscription bridge requires a signed-in `dsh-codex-subscription` account an
 <summary><b>Subscription and API-key bridge details</b></summary>
 
 - **ChatGPT subscription** — reuses `dsh-codex-subscription`'s account vault, login/settings UI, model catalog, and account proxies. Switching the active account makes the next request immediately use the new account and proxy candidates. Model requests do not go through the subscription plugin's native chat path; this plugin reshapes and sends them.
-- **Proxies** — subscription routes select proxies fail-closed from the account proxy store / environment; subagents rotate through the account's proxy candidates; failures never silently fall back to direct networking or another paid route.
+- **Proxies** — subscription routes select proxies fail-closed from the account proxy store / environment; a corrupt or invalid account-proxy file raises an error instead of falling back; subagents rotate through the account's proxy candidates; request failures never silently fall back to direct networking or another paid route, and there is no automatic cross-candidate failover.
 - **API-key bindings** — send OpenAI-compatible Responses requests to the configured endpoint with Codex-shaped system/developer context, tools, reasoning, and metadata.
-- **No native subscription-plugin tools** — connectors, voice, sketch, phone remote control, Skydive, etc. are not part of the official Codex tool surface and are not exposed in Codex Replica. Use a regular DSH preset with `dsh-codex-subscription` when you need them.
+- **Strict model-visible isolation** — connectors, voice, sketch, phone remote control, Skydive, and the subscription plugin's persistent / ultra prompt contexts and other native request-side content do not enter Codex Replica model requests. Use a regular DSH preset with `dsh-codex-subscription` when you need the subscription plugin's native extensions.
+
+> **Why does the preset filter DSH content?** DSH agent presets are scoped plugin overlays on a shared host, not standalone apps started from an empty scope: core services, global plugins, the ToolRegistry, systemPrompt contexts, and runtime-context from profile root layers are inherited by presets. Without modifying DSH itself, Codex Replica enforces fail-closed whitelists at public extension points: `persona` supplies the complete Codex system prompt and suppresses optional DSH runtime context, the tool root only exposes official Codex tools / MCP / explicit `extraTools`, and the pre-step plus Responses transport drop host or plugin-injected messages by source allowlist. DSH still owns sessions, permissions, approvals, MCP, attachments, and tool execution.
 
 </details>
 
@@ -289,6 +290,13 @@ Generated images are saved under `$CODEX_HOME/generated_images/<session>/`; enab
 </details>
 
 <details>
+<summary>Why does the Codex preset filter DSH host-injected content?</summary>
+
+DSH agent presets are scoped overlays on a shared host, not clean-room sandboxes: global plugins, the tool registry, systemPrompt contexts, and runtime-context from the root layer are visible to a preset. Without modifying DSH, Codex Replica blocks non-official Codex content at those public boundaries with strict allowlists, while DSH keeps owning sessions, permissions, approvals, MCP, attachments, and tool execution.
+
+</details>
+
+<details>
 <summary>Why are hooks not firing?</summary>
 
 The bundled preset defaults to `hooksBypassTrust: false`, so untrusted hooks are denied. Put hook declarations in `$CODEX_HOME/hooks.json` (or supply trusted `hookStates` / explicitly enable project trust in the preset config). See the Hooks section of [docs/PARITY.md](docs/PARITY.md) for the complete trust rules.
@@ -335,7 +343,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.1 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

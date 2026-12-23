@@ -18,7 +18,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 591 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 832 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
 - `npm run test:parity:token-budget` — 17 deterministic differential scenarios
   covering classic/RLite token-budget context/tools/guidance, model-owned
   defaults, history-ingest metadata, `get_context_remaining` (including Code
@@ -1152,6 +1152,34 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
     selecting account proxies and populating the session cache, and an
     explicit/proxy-id namespace miss falls back to the active vault account
     entry instead of silently using the default proxy.
+
+## Strict preset boundary and proxy-timezone consistency (2026-12-23)
+
+- Codex Replica preset runs as a DSH scoped overlay on the shared host; the
+  bundle does not modify DSH or the profile, so strict model-visible isolation
+  is enforced at public extension points: tool-root allowlist, persona complete
+  prompt with runtime-context suppression, pre-step source allowlist, and a
+  second source filter in the Responses transport. Subscription-native tools
+  (`codex_image_generate`, `codex_subscription_preferences`, connectors, voice,
+  sketch, Skydive) and required prompt contexts (`persistent` / `ultra`) do not
+  reach Codex Replica requests.
+- `resolveModel` / `listModels` normalize known official models strictly from
+  the official Codex profile for reasoning efforts/order/default and request
+  capability fields; upstream `openai-codex` supplies only account availability
+  and display names. Synthetic/unknown models keep upstream selectable levels
+  as documented.
+- A corrupted or structurally invalid `account-proxies.json` fails closed with
+  `No proxy available: ...`; a missing state file still permits legacy proxy
+  fallback. `isSubagentHeader` unifies origin/parentSession/delegationDepth
+  checks across context, shadow transcript, transport, and image generation.
+- Bridge session timezone cache tracks `{ timezone, proxy }`; when the selected
+  proxy changes after account/proxy updates, the next pre-step and shadow
+  resolution refresh the zone and emit one `<environment_context>` diff. The
+  internal proxy cache keeps `exitIp`/country/region/city metadata but only
+  official `<timezone>` / `<current_date>` fields are model-visible. Native
+  `openai-codex` route keeps non-rotating candidate order as best-effort because
+  Replica does not own that route's egress. Request-level proxy failover and
+  automatic account switching remain out of scope.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

@@ -663,8 +663,18 @@ provider.
   hook turn ids are time-ordered UUIDv7 values from durable turn/start times;
   the bundled preset defaults `hooksBypassTrust: false`; resumed child agents
   stay tracked across DSH `agent/disposed` and release listeners on close.
-  Unit suite now covers 824 tests; the 184-scenario official matrix remains
+  Unit suite now covers 832 tests; the 184-scenario official matrix remains
   green.
+
+  Strict preset boundary and proxy-timezone wave (2026-12-23) adds:
+  model-catalog normalization for known official models so subscription runtime
+  reasoning/capability overrides cannot leak into the Codex Replica model
+  picker; strict-preset isolation tests for subscription-native tools and
+  required foreign prompt contexts; fail-closed handling for malformed account
+  proxy state; unified `delegationDepth` subagent detection; and session
+  timezone caches keyed by selected proxy that refresh both pre-step context
+  and hook shadow transcripts when an account/proxy change selects a different
+  proxy without ever exposing geo metadata in `<environment_context>`.
 
 
 1. **Transport is now Codex-shaped Responses, but not byte-identical.**
