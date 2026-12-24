@@ -1296,6 +1296,9 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   const session = agent?.session
   if (session === undefined) return undefined
   const model = options.model ?? currentModelForAgent(agent, options.modelSelection)
+  const explicitStepModel = typeof options.modelSelection?.model === 'string' && options.modelSelection.model.length > 0
+    ? options.modelSelection.model
+    : undefined
   const tokenBudget = options.tokenBudget
     ?? resolveTokenBudgetForModel(model, { config: options.rawConfig ?? getTokenBudgetRuntimeRawConfig() })
     ?? getTokenBudgetRuntimeConfig()
@@ -1332,8 +1335,7 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   const compactionHookOptions = {
     ...hookOptions,
     ...(shadowRequirements === undefined ? {} : { shadowRequirements }),
-    ...(typeof model === 'string' && model.length > 0 ? { stepModel: model } : {}),
-    ...(options.modelSelection === undefined ? {} : { modelSelection: options.modelSelection }),
+    ...(explicitStepModel === undefined ? {} : { stepModel: explicitStepModel }),
     ctx,
     cwd,
   }

@@ -179,6 +179,18 @@ function transcriptModelStrings(entries) {
   return [...new Set(out)]
 }
 
+function transcriptSessionMetaModel(entries) {
+  const meta = entries.find((entry) => entry?.type === 'session_meta')
+  return meta?.payload?.base_instructions?.provenance?.model
+}
+
+function transcriptThreadSettingsModels(entries) {
+  return entries
+    .filter((entry) => entry?.type === 'event_msg' && entry.payload?.type === 'thread_settings_applied')
+    .map((entry) => entry.payload?.thread_settings?.model)
+    .filter((model) => typeof model === 'string' && model.length > 0)
+}
+
 function createFixture(t) {
   const root = mkdtempSync(join(isolatedTestEnv.temp, 'hook-binding-req-'))
   const codexHome = join(root, 'codex-home')
@@ -949,6 +961,8 @@ async function runAutoBudgetResetModelScenario(t, label, options = {}) {
   const id = `auto-budget-model-${label}`
   const sessionModel = options.sessionModel ?? 'gpt-5.5'
   const sessionProvider = options.sessionProvider ?? 'codex-replica-a'
+  const headerModel = options.headerModel ?? sessionModel
+  const liveModel = options.liveModel ?? sessionModel
   const events = []
   const append = (type, data, appendOptions = {}) => {
     const event = { type, data, seq: events.length, ...appendOptions }
@@ -961,13 +975,13 @@ async function runAutoBudgetResetModelScenario(t, label, options = {}) {
   }
   const requestContext = () => {
     const event = [...events].reverse().find((candidate) => candidate.type === 'request/context')
-    return event?.data ?? { provider: sessionProvider, model: sessionModel }
+    return event?.data ?? { provider: sessionProvider, model: headerModel }
   }
   append('request/header', {
-    header: { config: { provider: sessionProvider, model: sessionModel }, tools: [] },
+    header: { config: { provider: sessionProvider, model: headerModel }, tools: [] },
     reason: 'initial',
   })
-  append('request/context', { provider: sessionProvider, model: sessionModel })
+  append('request/context', { provider: sessionProvider, model: headerModel })
   append('assistant/message', {
     turn: 1,
     step: 1,
@@ -977,7 +991,7 @@ async function runAutoBudgetResetModelScenario(t, label, options = {}) {
   })
   const session = {
     id,
-    header: { id, cwd: fixture.proj, model: sessionModel, agentPreset: 'codex' },
+    header: { id, cwd: fixture.proj, model: headerModel, agentPreset: 'codex' },
     surface: { nodes: [] },
     snapshotEvents: () => events,
     eventAt: (eventSeq) => events.find((event) => event.seq === eventSeq),
@@ -985,11 +999,11 @@ async function runAutoBudgetResetModelScenario(t, label, options = {}) {
     requestContext,
     append,
   }
-  let selection = { provider: sessionProvider, model: sessionModel }
+  let selection = { provider: sessionProvider, model: liveModel }
   const agent = {
     id,
     session,
-    options: { provider: sessionProvider, model: sessionModel },
+    options: { provider: sessionProvider, model: liveModel },
     model: {
       current: () => ({ ...selection }),
       select(next) {
@@ -1003,11 +1017,26 @@ async function runAutoBudgetResetModelScenario(t, label, options = {}) {
   }
   shared.sessions.set(id, session)
   shared.agents.set(id, agent)
+  const expectedSelectionEvents = []
+  let simulatedSelection = { ...selection }
+  const noteSelection = (target) => {
+    if (target.provider === simulatedSelection.provider && target.model === simulatedSelection.model) return
+    simulatedSelection = { ...target }
+    expectedSelectionEvents.push({ ...target })
+  }
+  if (options.preCaptureSelection !== undefined) {
+    const target = { provider: options.preCaptureProvider ?? sessionProvider, model: options.preCaptureSelection }
+    agent.model.select(target)
+    noteSelection(target)
+  }
   const captured = agent.model.current()
   const switchTargets = (options.switchSequence ?? (options.switchTo === undefined ? [] : [options.switchTo]))
     .map((target) => ({ provider: target.provider ?? sessionProvider, model: target.model }))
   if (options.switchMode === 'before-pre-step') {
-    for (const target of switchTargets) agent.model.select(target)
+    for (const target of switchTargets) {
+      agent.model.select(target)
+      noteSelection(target)
+    }
   }
   if (options.switchMode === 'on-compaction-start') {
     const originalAppend = session.append
@@ -1016,13 +1045,18 @@ async function runAutoBudgetResetModelScenario(t, label, options = {}) {
       const event = originalAppend(type, data, appendOptions)
       if (!switched && type === 'compaction/start') {
         switched = true
-        for (const target of switchTargets) agent.model.select(target)
+        for (const target of switchTargets) {
+          agent.model.select(target)
+          noteSelection(target)
+        }
       }
       return event
     }
   }
   requestNewContextWindow(id)
-  const payloadOverrides = options.explicitSelection === false ? {} : { modelSelection: { ...captured } }
+  const payloadOverrides = options.explicitSelection === false
+    ? {}
+    : { modelSelection: options.payloadModelSelection ?? { ...captured } }
   const decision = await runPreStep(shared, agent, payloadOverrides)
   assert.equal(decision.kind, 'enter', `${label}: pre-step decision`)
   assert.equal(existsSync(hookLog), true, `${label}: PreCompact and PostCompact hooks ran`)
@@ -1035,28 +1069,33 @@ async function runAutoBudgetResetModelScenario(t, label, options = {}) {
   const postPath = join(snapshotDir, 'PostCompact.jsonl')
   assert.equal(existsSync(prePath), true, `${label}: PreCompact transcript captured`)
   assert.equal(existsSync(postPath), true, `${label}: PostCompact transcript captured`)
-  let expectedSwitchEvents = 0
-  let prior = captured
-  for (const target of switchTargets) {
-    if (target.provider !== prior.provider || target.model !== prior.model) expectedSwitchEvents += 1
-    prior = target
-  }
-  assert.equal(
-    events.filter((event) => event.type === 'model/selection').length,
-    expectedSwitchEvents,
-    `${label}: switch recorded in session history`,
+  const selectionEvents = events
+    .filter((event) => event.type === 'model/selection')
+    .map((event) => event.data)
+  assert.deepEqual(
+    selectionEvents,
+    expectedSelectionEvents,
+    `${label}: session model/selection history is preserved unchanged`,
   )
-  const finalSwitch = switchTargets.at(-1)
-  if (finalSwitch !== undefined) {
-    assert.equal(agent.model.current().model, finalSwitch.model, `${label}: live agent model switched`)
-  }
+  assert.deepEqual(
+    agent.model.current(),
+    { ...simulatedSelection },
+    `${label}: live agent model matches the recorded selections`,
+  )
   const result = {
     captured,
+    headerModel,
+    liveModel,
+    finalLiveModel: simulatedSelection.model,
     sessionProvider,
+    selectionEvents,
+    expectedSelectionEvents,
     pre,
     post,
     preEntries: readJsonl(prePath),
     postEntries: readJsonl(postPath),
+    prePath,
+    postPath,
     preSkills: skillsFromSnapshot(prePath),
     postSkills: skillsFromSnapshot(postPath),
   }
@@ -1064,7 +1103,7 @@ async function runAutoBudgetResetModelScenario(t, label, options = {}) {
   return result
 }
 
-test('automatic token-budget reset freezes the captured step model for PreCompact and PostCompact across switch directions, model-only and repeated switches', async (t) => {
+test('automatic token-budget reset freezes the explicit captured step model for PreCompact and PostCompact across switch directions, model-only and repeated switches', async (t) => {
   const scenarios = [
     ['cross-a-to-b', {
       sessionProvider: 'codex-replica-a',
@@ -1104,15 +1143,26 @@ test('automatic token-budget reset freezes the captured step model for PreCompac
     const result = await runAutoBudgetResetModelScenario(t, label, options)
     assert.equal(result.pre.model, result.captured.model, `${label}: PreCompact payload uses the captured step model`)
     assert.equal(result.post.model, result.captured.model, `${label}: PostCompact payload uses the captured step model`)
-    assert.deepEqual(
-      transcriptModelStrings(result.preEntries),
-      [result.captured.model],
-      `${label}: PreCompact transcript contains only the captured step model`,
+    assert.equal(
+      transcriptSessionMetaModel(result.preEntries),
+      result.captured.model,
+      `${label}: PreCompact session_meta keeps the historical original model`,
     )
-    assert.deepEqual(
-      transcriptModelStrings(result.postEntries),
-      [result.captured.model],
-      `${label}: PostCompact transcript contains only the captured step model`,
+    assert.equal(
+      transcriptSessionMetaModel(result.postEntries),
+      result.captured.model,
+      `${label}: PostCompact session_meta keeps the historical original model`,
+    )
+    const postThreadSettings = new Set(transcriptThreadSettingsModels(result.postEntries))
+    for (const selection of result.expectedSelectionEvents) {
+      assert.ok(
+        postThreadSettings.has(selection.model),
+        `${label}: PostCompact transcript preserves the recorded selection setting ${selection.model}`,
+      )
+    }
+    assert.ok(
+      transcriptModelStrings(result.postEntries).includes(result.captured.model),
+      `${label}: PostCompact transcript still includes the historical step model`,
     )
     const expectedSkills = result.sessionProvider === 'codex-replica-a' ? ALL_SKILLS : SYSTEM_ONLY
     assert.deepEqual(result.preSkills, expectedSkills, `${label}: PreCompact binding requirements unchanged`)
@@ -1129,33 +1179,129 @@ test('automatic token-budget reset keeps the captured step model when a switch l
   })
   assert.equal(result.pre.model, result.captured.model, 'PreCompact payload uses the captured step model')
   assert.equal(result.post.model, result.captured.model, 'PostCompact payload uses the captured step model')
-  assert.deepEqual(transcriptModelStrings(result.preEntries), [result.captured.model])
-  assert.deepEqual(transcriptModelStrings(result.postEntries), [result.captured.model])
+  assert.deepEqual(
+    result.selectionEvents,
+    [{ provider: 'codex-replica-b', model: 'gpt-5.6-luna' }],
+    'the mid-reset switch remains in session history',
+  )
+  assert.equal(transcriptSessionMetaModel(result.preEntries), result.captured.model)
+  assert.equal(transcriptSessionMetaModel(result.postEntries), result.captured.model)
+  assert.ok(
+    transcriptThreadSettingsModels(result.postEntries).includes('gpt-5.6-luna'),
+    'PostCompact transcript preserves the setting recorded during the reset',
+  )
   assert.deepEqual(result.preSkills, ALL_SKILLS)
   assert.deepEqual(result.postSkills, ALL_SKILLS)
 })
 
-test('automatic token-budget reset without an explicit selection fallback keeps the captured fallback model across a switch', async (t) => {
-  for (const [label, switchMode] of [
-    ['no-selection-before-pre-step', 'before-pre-step'],
-    ['no-selection-during-reset', 'on-compaction-start'],
-  ]) {
-    const result = await runAutoBudgetResetModelScenario(t, label, {
-      sessionProvider: 'codex-replica-b',
-      sessionModel: 'gpt-5.6-luna',
-      switchTo: { provider: 'codex-replica-a', model: 'gpt-5.5' },
-      switchMode,
-      explicitSelection: false,
-    })
-    assert.equal(result.captured.model, 'gpt-5.6-luna', `${label}: fallback captured the current step model`)
-    assert.equal(result.pre.model, result.captured.model, `${label}: PreCompact payload keeps the fallback model`)
-    assert.equal(result.post.model, result.captured.model, `${label}: PostCompact payload keeps the fallback model`)
-    assert.deepEqual(transcriptModelStrings(result.preEntries), [result.captured.model])
-    assert.deepEqual(transcriptModelStrings(result.postEntries), [result.captured.model])
-    const expectedSkills = switchMode === 'before-pre-step' ? ALL_SKILLS : SYSTEM_ONLY
-    assert.deepEqual(result.preSkills, expectedSkills, `${label}: PreCompact binding requirements unchanged`)
-    assert.deepEqual(result.postSkills, expectedSkills, `${label}: PostCompact binding requirements unchanged`)
-  }
+test('automatic token-budget reset without explicit selection keeps original hook live-over-header fallback', async (t) => {
+  const noSwitch = await runAutoBudgetResetModelScenario(t, 'no-selection-header-ne-live', {
+    sessionProvider: 'codex-replica-a',
+    headerModel: 'gpt-5.6-luna',
+    liveModel: 'gpt-5.5',
+    explicitSelection: false,
+    switchMode: 'none',
+  })
+  assert.equal(noSwitch.pre.model, 'gpt-5.5', 'PreCompact uses the live model over the historical header')
+  assert.equal(noSwitch.post.model, 'gpt-5.5', 'PostCompact uses the live model over the historical header')
+  assert.deepEqual(noSwitch.selectionEvents, [], 'no selection event is invented')
+  assert.equal(
+    transcriptSessionMetaModel(noSwitch.postEntries),
+    'gpt-5.6-luna',
+    'shadow session_meta keeps the historical header model',
+  )
+  assert.deepEqual(noSwitch.preSkills, ALL_SKILLS)
+  assert.deepEqual(noSwitch.postSkills, ALL_SKILLS)
+
+  const duringReset = await runAutoBudgetResetModelScenario(t, 'no-selection-during-reset', {
+    sessionProvider: 'codex-replica-a',
+    headerModel: 'gpt-5.6-luna',
+    liveModel: 'gpt-5.5',
+    switchTo: { provider: 'codex-replica-a', model: 'gpt-5.6-luna' },
+    switchMode: 'on-compaction-start',
+    explicitSelection: false,
+  })
+  assert.equal(duringReset.pre.model, 'gpt-5.5', 'PreCompact uses the live model before the reset switch')
+  assert.equal(duringReset.post.model, 'gpt-5.6-luna', 'PostCompact uses the live model after the reset switch')
+  assert.deepEqual(
+    duringReset.selectionEvents,
+    [{ provider: 'codex-replica-a', model: 'gpt-5.6-luna' }],
+    'the live switch remains in session history',
+  )
+  assert.ok(
+    transcriptThreadSettingsModels(duringReset.postEntries).includes('gpt-5.6-luna'),
+    'PostCompact transcript preserves the live selection setting',
+  )
+  assert.equal(transcriptSessionMetaModel(duringReset.postEntries), 'gpt-5.6-luna')
+  assert.deepEqual(duringReset.preSkills, ALL_SKILLS)
+  assert.deepEqual(duringReset.postSkills, ALL_SKILLS)
+
+  const emptySelection = await runAutoBudgetResetModelScenario(t, 'empty-model-selection-fallback', {
+    sessionProvider: 'codex-replica-a',
+    headerModel: 'gpt-5.6-luna',
+    liveModel: 'gpt-5.5',
+    payloadModelSelection: { provider: 'codex-replica-a', model: '' },
+    switchMode: 'none',
+  })
+  assert.equal(emptySelection.pre.model, 'gpt-5.5', 'empty modelSelection.model is not captured as explicit')
+  assert.equal(emptySelection.post.model, 'gpt-5.5', 'PostCompact keeps the live fallback for empty modelSelection.model')
+  assert.deepEqual(emptySelection.preSkills, ALL_SKILLS)
+  assert.deepEqual(emptySelection.postSkills, ALL_SKILLS)
+})
+
+test('reset hooks keep A history, explicit B step model, and C future selection settings in the shadow transcript', async (t) => {
+  const historyModel = 'gpt-5.5'
+  const stepModel = 'gpt-5.6-luna'
+  const futureModel = 'gpt-5.6-sol'
+  const result = await runAutoBudgetResetModelScenario(t, 'history-step-future', {
+    sessionProvider: 'codex-replica-a',
+    sessionModel: historyModel,
+    headerModel: historyModel,
+    liveModel: historyModel,
+    preCaptureSelection: stepModel,
+    switchTo: { provider: 'codex-replica-a', model: futureModel },
+    switchMode: 'before-pre-step',
+  })
+  assert.equal(result.captured.model, stepModel, 'the explicit step selection is B')
+  assert.deepEqual(
+    result.selectionEvents,
+    [
+      { provider: 'codex-replica-a', model: stepModel },
+      { provider: 'codex-replica-a', model: futureModel },
+    ],
+    'B step and C future selection events stay intact in session history',
+  )
+  assert.equal(result.pre.model, stepModel, 'PreCompact payload uses explicit B')
+  assert.equal(result.post.model, stepModel, 'PostCompact payload uses explicit B')
+  assert.equal(
+    transcriptSessionMetaModel(result.preEntries),
+    historyModel,
+    'PreCompact session_meta keeps history model A',
+  )
+  assert.equal(
+    transcriptSessionMetaModel(result.postEntries),
+    historyModel,
+    'PostCompact session_meta keeps history model A',
+  )
+  assert.ok(
+    transcriptThreadSettingsModels(result.preEntries).includes(stepModel),
+    'PreCompact transcript keeps step setting B',
+  )
+  assert.ok(
+    transcriptThreadSettingsModels(result.postEntries).includes(stepModel),
+    'PostCompact transcript keeps step setting B',
+  )
+  assert.ok(
+    transcriptThreadSettingsModels(result.preEntries).includes(futureModel),
+    'PreCompact transcript keeps future setting C',
+  )
+  assert.ok(
+    transcriptThreadSettingsModels(result.postEntries).includes(futureModel),
+    'PostCompact transcript keeps future setting C',
+  )
+  assert.ok(transcriptModelStrings(result.postEntries).includes(futureModel))
+  assert.deepEqual(result.preSkills, ALL_SKILLS)
+  assert.deepEqual(result.postSkills, ALL_SKILLS)
 })
 
 test('performTokenBudgetReset captures the step modelSelection model before the reset hooks and transcript', async (t) => {
@@ -1178,6 +1324,7 @@ test('performTokenBudgetReset captures the step modelSelection model before the 
   })
   append('request/context', { provider: 'codex-replica-a', model: 'gpt-5.6-luna' })
   append('model/selection', { provider: 'codex-replica-a', model: 'gpt-5.5' })
+  append('model/selection', { provider: 'codex-replica-a', model: 'gpt-5.6-sol' })
   const session = {
     id,
     header: { id, cwd: fixture.proj, model: 'gpt-5.6-luna' },
@@ -1191,7 +1338,7 @@ test('performTokenBudgetReset captures the step modelSelection model before the 
   const agent = {
     id,
     session,
-    model: { current: () => ({ provider: 'codex-replica-a', model: 'gpt-5.5' }) },
+    model: { current: () => ({ provider: 'codex-replica-a', model: 'gpt-5.6-sol' }) },
   }
   const { performTokenBudgetReset } = await import('../src/context.js')
   const { normalizeTokenBudgetConfig } = await import('../src/token-budget.js')
@@ -1217,34 +1364,53 @@ test('performTokenBudgetReset captures the step modelSelection model before the 
   const postPath = join(snapshotDir, 'PostCompact.jsonl')
   assert.equal(existsSync(prePath), true, 'PreCompact transcript captured')
   assert.equal(existsSync(postPath), true, 'PostCompact transcript captured')
+  assert.deepEqual(
+    events.filter((event) => event.type === 'model/selection').map((event) => event.data),
+    [
+      { provider: 'codex-replica-a', model: 'gpt-5.5' },
+      { provider: 'codex-replica-a', model: 'gpt-5.6-sol' },
+    ],
+    'session selection events remain intact',
+  )
+  const preEntries = readJsonl(prePath)
+  const postEntries = readJsonl(postPath)
+  assert.equal(transcriptSessionMetaModel(preEntries), 'gpt-5.6-luna')
+  assert.equal(transcriptSessionMetaModel(postEntries), 'gpt-5.6-luna')
+  assert.ok(transcriptThreadSettingsModels(preEntries).includes('gpt-5.5'))
+  assert.ok(transcriptThreadSettingsModels(postEntries).includes('gpt-5.5'))
+  assert.ok(transcriptThreadSettingsModels(postEntries).includes('gpt-5.6-sol'))
 })
 
-test('runCompactionHook uses the explicit modelSelection priority and freezes its transcript', async (t) => {
+test('runCompactionHook uses the explicit captured stepModel and preserves historical and future selection settings', async (t) => {
   const fixture = createFixture(t)
   const shared = makeShared()
   const hookLog = join(fixture.root, 'selection-hook.jsonl')
   const snapshotDir = join(fixture.root, 'selection-snaps')
   const ctx = applyPresetHost(fixture, shared, {})
   installCompactionModelCaptureHooks(fixture, hookLog, snapshotDir)
+  const historyModel = 'gpt-5.5'
+  const stepModel = 'gpt-5.6-luna'
+  const futureModel = 'gpt-5.6-sol'
   const events = [
     {
       type: 'request/header',
-      data: { header: { config: { provider: 'codex-replica-a', model: 'gpt-5.5' }, tools: [] } },
+      data: { header: { config: { provider: 'codex-replica-a', model: historyModel }, tools: [] } },
       seq: 0,
     },
-    { type: 'request/context', data: { provider: 'codex-replica-a', model: 'gpt-5.5' }, seq: 1 },
-    { type: 'model/selection', data: { provider: 'codex-replica-a', model: 'gpt-5.6-luna' }, seq: 2 },
+    { type: 'request/context', data: { provider: 'codex-replica-a', model: historyModel }, seq: 1 },
+    { type: 'model/selection', data: { provider: 'codex-replica-a', model: stepModel }, seq: 2 },
+    { type: 'model/selection', data: { provider: 'codex-replica-a', model: futureModel }, seq: 3 },
   ]
   const agent = {
     id: 'selection-priority-agent',
     session: {
       id: 'selection-priority-agent',
-      header: { id: 'selection-priority-agent', cwd: fixture.proj, model: 'gpt-5.5' },
+      header: { id: 'selection-priority-agent', cwd: fixture.proj, model: historyModel },
       snapshotEvents: () => events,
-      requestHeader: () => ({ config: { provider: 'codex-replica-a', model: 'gpt-5.5' }, tools: [] }),
-      requestContext: () => ({ provider: 'codex-replica-a', model: 'gpt-5.5' }),
+      requestHeader: () => ({ config: { provider: 'codex-replica-a', model: historyModel }, tools: [] }),
+      requestContext: () => ({ provider: 'codex-replica-a', model: historyModel }),
     },
-    model: { current: () => ({ provider: 'codex-replica-a', model: 'gpt-5.6-luna' }) },
+    model: { current: () => ({ provider: 'codex-replica-a', model: futureModel }) },
   }
   const { runCompactionHook } = await import('../src/hooks.js')
   await runCompactionHook(agent, 'PreCompact', 'auto', {
@@ -1253,12 +1419,61 @@ test('runCompactionHook uses the explicit modelSelection priority and freezes it
     bypassHookTrust: true,
     hookOutputDir: fixture.hookOut,
     codexHome: fixture.codexHome,
-    modelSelection: { provider: 'codex-replica-a', model: 'gpt-5.5' },
+    stepModel,
   })
   const payloads = readJsonl(hookLog)
-  assert.equal(payloads[0]?.model, 'gpt-5.5', 'explicit modelSelection wins over the live model selection')
+  assert.equal(payloads[0]?.model, stepModel, 'explicit captured step model wins over live selection and header')
+  assert.deepEqual(
+    events.filter((event) => event.type === 'model/selection').map((event) => event.data),
+    [
+      { provider: 'codex-replica-a', model: stepModel },
+      { provider: 'codex-replica-a', model: futureModel },
+    ],
+    'selection events stay in history',
+  )
   const entries = readJsonl(join(snapshotDir, 'PreCompact.jsonl'))
-  assert.deepEqual(transcriptModelStrings(entries), ['gpt-5.5'], 'transcript ignores a pending selection recorded for a later step')
+  assert.equal(transcriptSessionMetaModel(entries), historyModel, 'session_meta keeps historical original model')
+  assert.ok(transcriptThreadSettingsModels(entries).includes(stepModel))
+  assert.ok(transcriptThreadSettingsModels(entries).includes(futureModel), 'future selection setting is preserved')
+
+  await runCompactionHook(agent, 'PreCompact', 'auto', {
+    cwd: fixture.proj,
+    ctx,
+    bypassHookTrust: true,
+    hookOutputDir: fixture.hookOut,
+    codexHome: fixture.codexHome,
+  })
+  const payloadsAfter = readJsonl(hookLog)
+  assert.equal(payloadsAfter.at(-1)?.model, futureModel, 'without explicit step model the live model wins over header')
+
+  const fallbackLog = join(fixture.root, 'fallback-hook.jsonl')
+  const fallbackDir = join(fixture.root, 'fallback-snaps')
+  installCompactionModelCaptureHooks(fixture, fallbackLog, fallbackDir)
+  const noHistoryAgent = {
+    id: 'selection-fallback-agent',
+    session: {
+      id: 'selection-fallback-agent',
+      header: { id: 'selection-fallback-agent', cwd: fixture.proj },
+      snapshotEvents: () => [],
+      requestContext: () => ({ provider: 'codex-replica-a' }),
+    },
+    model: { current: () => ({ provider: 'codex-replica-a', model: futureModel }) },
+  }
+  await runCompactionHook(noHistoryAgent, 'PreCompact', 'auto', {
+    cwd: fixture.proj,
+    ctx,
+    bypassHookTrust: true,
+    hookOutputDir: fixture.hookOut,
+    codexHome: fixture.codexHome,
+    stepModel,
+  })
+  assert.equal(readJsonl(fallbackLog).at(-1)?.model, stepModel)
+  const fallbackEntries = readJsonl(join(fallbackDir, 'PreCompact.jsonl'))
+  assert.equal(
+    transcriptSessionMetaModel(fallbackEntries),
+    stepModel,
+    'resolveTranscriptPath receives the captured step model option',
+  )
 })
 
 test('resume SessionStart prefers the same agent current provider over stale session metadata', async (t) => {
