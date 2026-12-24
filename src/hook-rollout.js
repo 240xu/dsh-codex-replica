@@ -201,6 +201,37 @@ function contentBlocks(content) {
   return Array.isArray(content) ? content : []
 }
 
+function escapeHookPromptXml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+}
+
+function hookPromptFragmentsFor(message) {
+  const source = message?.source ?? {}
+  const rawFragments = Array.isArray(source.fragments) && source.fragments.length > 0
+    ? source.fragments
+    : [{
+        prompt: source.prompt ?? textParts(message?.content).join('\n'),
+        hookRunId: source.hookRunId ?? '',
+      }]
+  const fragments = []
+  for (const fragment of rawFragments) {
+    const hookRunId = String(fragment?.hookRunId ?? '')
+    if (hookRunId.trim().length === 0) continue
+    const text = String(fragment?.prompt ?? '')
+    fragments.push({
+      text,
+      hookRunId,
+      xml: `<hook_prompt hook_run_id="${escapeHookPromptXml(hookRunId)}">${escapeHookPromptXml(text)}</hook_prompt>`,
+    })
+  }
+  return fragments
+}
+
 function sessionModel(session, fallback) {
   try {
     const current = session?.requestContext?.()?.model
@@ -678,6 +709,15 @@ function buildRolloutEntries(session, options = {}) {
     push(timestampMs, 'response_item', initialContext.agentsUserMessage)
     push(timestampMs, 'world_state', initialContext.agentsWorldStatePatch)
   }
+  const flushDeferredUserContext = (timestampMs) => {
+    if (initialContext.agentsUserMessage !== undefined && !deferredAgentsContextEmitted) {
+      pushDeferredAgentsContext(timestampMs)
+    }
+    if (deferredTurnContext !== null) {
+      pushTurnContext(deferredTurnContext.turnId, timestampMs, turnModel, { withThreadSettings: false })
+      deferredTurnContext = null
+    }
+  }
   const pushTaskStarted = (turnId, timestampMs) => {
     push(timestampMs, 'event_msg', {
       type: 'task_started',
@@ -1094,8 +1134,11 @@ function buildRolloutEntries(session, options = {}) {
         continue
       }
       const byteLength = Buffer.byteLength(message.text ?? '', 'utf8')
-      const complete = byteLength <= 3600
-      const text = complete ? message.text : ''
+      const withinBytes = byteLength <= 3600
+      // Official retained HookPrompt records have no content_item_kinds, so
+      // they are never marked complete even when their XML fits the record cap.
+      const complete = message.kind === 'hook-prompt' ? false : withinBytes
+      const text = withinBytes ? message.text : ''
       const revision = shadowRetainedRevision(`${sessionId}:${message.role}:${message.id}`)
       const messageId = officialMessageId(message.id)
       const entry = {
@@ -1257,16 +1300,26 @@ function buildRolloutEntries(session, options = {}) {
     if (isSummary) {
       for (const entry of retainedContext.user_messages) {
         const source = retainedMessages.find((message) => message.role === 'user' && officialMessageId(message.id) === entry.message_id)
+        const hookPromptSource = source?.kind === 'hook-prompt'
         const item = withMetadata({
           type: 'message',
           id: entry.message_id,
           role: 'user',
-          content: [{ type: 'input_text', text: entry.text }],
+          content: hookPromptSource && Array.isArray(source.content)
+            ? source.content.map((part) => ({ ...part }))
+            : [{ type: 'input_text', text: entry.text }],
         }, {
           turn_id: entry.turn_id,
           ...(source?.timestampMs === undefined ? {} : { create_time: source.timestampMs / 1000 }),
-          content_item_kinds: ['user.text'],
-          content_item_metadata: [{ provenance: { type: 'user' } }],
+          ...(hookPromptSource
+            ? {
+                content_item_metadata: (Array.isArray(source.fragments) ? source.fragments : [])
+                  .map(() => ({ provenance: { type: 'harness', hook: true } })),
+              }
+            : {
+                content_item_kinds: ['user.text'],
+                content_item_metadata: [{ provenance: { type: 'user' } }],
+              }),
         })
         replacement.push(item)
         metadataEntries.push({
@@ -1279,7 +1332,7 @@ function buildRolloutEntries(session, options = {}) {
               role: 'user',
             },
             revision: entry.revision,
-            complete: true,
+            complete: entry.complete,
           },
           client_authored: false,
           user_input_order: entry.order,
@@ -1546,6 +1599,75 @@ function buildRolloutEntries(session, options = {}) {
           id: String(message.id ?? `ctx_${event.seq ?? eventIndex}`),
           role: 'user',
           content: textParts(message.content).map((text) => ({ type: 'input_text', text })),
+        }
+        continue
+      }
+      if (sourceKind === 'codex-hook') {
+        const texts = textParts(message.content)
+        if (texts.length > 0) {
+          flushDeferredUserContext(timestampMs)
+          const sourceId = String(message.id ?? `hook_${event.seq ?? eventIndex}`)
+          for (const [index, text] of texts.entries()) {
+            const itemId = texts.length === 1
+              ? officialMessageId(sourceId)
+              : officialMessageId(`${sourceId}_${index}`)
+            push(timestampMs, 'response_item', {
+              type: 'message',
+              id: itemId,
+              role: 'developer',
+              content: [{ type: 'input_text', text }],
+              internal_chat_message_metadata_passthrough: responseItemMetadata(
+                ['hooks.additional_context'],
+                [{ type: 'harness', hook: true }],
+                { turnId: currentTurnId, time: timestampMs / 1000 },
+              ),
+            })
+          }
+        }
+        continue
+      }
+      if (sourceKind === 'codex-hook-prompt') {
+        const fragments = hookPromptFragmentsFor(message)
+        if (fragments.length > 0) {
+          flushDeferredUserContext(timestampMs)
+          const itemId = officialMessageId(String(message.id ?? `hook_prompt_${event.seq ?? eventIndex}`))
+          const content = fragments.map((fragment) => ({ type: 'input_text', text: fragment.xml }))
+          push(timestampMs, 'response_item', {
+            type: 'message',
+            id: itemId,
+            role: 'user',
+            content,
+            internal_chat_message_metadata_passthrough: {
+              turn_id: currentTurnId,
+              create_time: timestampMs / 1000,
+              content_item_metadata: fragments.map(() => ({
+                provenance: { type: 'harness', hook: true },
+              })),
+            },
+          })
+          pushItemCompleted(currentTurnId, {
+            type: 'HookPrompt',
+            id: itemId,
+            fragments: fragments.map((fragment) => ({
+              text: fragment.text,
+              hookRunId: fragment.hookRunId,
+            })),
+          }, timestampMs, timestampMs)
+          conversationMessages.push({
+            seq: event.seq,
+            role: 'user',
+            kind: 'hook-prompt',
+            text: fragments.map((fragment) => fragment.xml).join('\n'),
+            content,
+            fragments: fragments.map((fragment) => ({
+              text: fragment.text,
+              hookRunId: fragment.hookRunId,
+            })),
+            id: itemId,
+            turn: currentTurn,
+            turnId: currentTurnId,
+            timestampMs,
+          })
         }
         continue
       }
