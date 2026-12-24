@@ -1251,13 +1251,6 @@ function buildRolloutEntries(session, options = {}) {
     return live
   }
 
-  const compactionStateSnapshot = () => ({
-    surfaceNodes: [...surfaceNodes],
-    carryoverMessages: [...carryoverMessages],
-    nextConversationOrder,
-    conversationCount: conversationMessages.length,
-  })
-
   const eligibleMessagesForCompaction = () => {
     const preCheckpoint = Array.isArray(activeCompaction?.preCheckpointMessages)
       ? activeCompaction.preCheckpointMessages
@@ -1305,33 +1298,62 @@ function buildRolloutEntries(session, options = {}) {
           })
         }
       }
-      return { hookPrompt: true, parts }
+      return {
+        hookPrompt: true,
+        parts,
+        allText: parts.every((part) => typeof part.text === 'string'),
+      }
     }
     const sourceParts = Array.isArray(message.content) && message.content.length > 0
       ? message.content
       : [{ type: 'input_text', text: message.text ?? '' }]
+    const contentKinds = Array.isArray(message.contentKinds) ? message.contentKinds : []
+    const contentProvenances = Array.isArray(message.contentProvenances)
+      ? message.contentProvenances
+      : []
     const parts = []
-    for (const block of sourceParts) {
-      if (block?.type === 'input_image') {
+    for (let index = 0; index < sourceParts.length; index += 1) {
+      const block = sourceParts[index]
+      const kind = typeof contentKinds[index] === 'string' && contentKinds[index].length > 0
+        ? contentKinds[index]
+        : undefined
+      const provenance = contentProvenances[index] !== undefined
+        ? contentProvenances[index]
+        : { type: 'user' }
+      const metadata = { provenance }
+      if (block?.type === 'input_image' || block?.type === 'image' || block?.type === 'input_audio') {
         parts.push({
-          image: { ...block },
-          kind: 'user.text',
-          metadata: { provenance: { type: 'user' } },
+          media: { ...block },
+          kind: kind ?? (block.type === 'input_audio' ? 'user.audio' : 'user.image'),
+          metadata,
+          nonText: true,
         })
       } else if (typeof block?.text === 'string') {
         parts.push({
           text: block.text,
-          kind: 'user.text',
-          metadata: { provenance: { type: 'user' } },
+          kind: kind ?? 'user.text',
+          metadata,
+        })
+      } else if (block?.type === 'input_text' || block?.type === 'text') {
+        parts.push({
+          text: '',
+          kind: kind ?? 'user.text',
+          metadata,
         })
       }
     }
-    return { hookPrompt: false, parts }
+    return {
+      hookPrompt: false,
+      parts,
+      allText: parts.every((part) => typeof part.text === 'string'),
+    }
   }
 
-  const contentItemForPart = (part) => part.image !== undefined
-    ? { ...part.image }
-    : { type: 'input_text', text: String(part.text ?? '') }
+  const contentItemForPart = (part) => {
+    if (part.image !== undefined) return { ...part.image }
+    if (part.media !== undefined) return { ...part.media }
+    return { type: 'input_text', text: String(part.text ?? '') }
+  }
 
   const preservedReplacementFor = (prepared) => {
     if (prepared.hookPrompt) {
@@ -1346,8 +1368,8 @@ function buildRolloutEntries(session, options = {}) {
     return {
       content: prepared.parts.map(contentItemForPart),
       metadataFields: {
-        content_item_kinds: ['user.text'],
-        content_item_metadata: [{ provenance: { type: 'user' } }],
+        content_item_kinds: prepared.parts.map((part) => part.kind ?? 'user.text'),
+        content_item_metadata: prepared.parts.map((part) => ({ ...part.metadata })),
       },
       truncated: false,
     }
@@ -1359,7 +1381,7 @@ function buildRolloutEntries(session, options = {}) {
       content_item_kinds: truncated.parts.map((part) => part.kind ?? 'unknown'),
       content_item_metadata: truncated.parts.map((part) => ({ ...(part.metadata ?? {}) })),
     },
-    truncated: true,
+    truncated: truncated.truncated === true,
   })
 
   const selectReplacementUsers = (userMessages) => {
@@ -1374,13 +1396,25 @@ function buildRolloutEntries(session, options = {}) {
         .map((part) => part.text)
         .join('')
       const tokens = approxTokenCount(combined)
-      if (tokens <= remaining) {
+      if (prepared.hookPrompt) {
+        if (tokens <= remaining) {
+          selected.set(message, preservedReplacementFor(prepared))
+          remaining -= tokens
+        } else {
+          selected.set(message, truncatedReplacementFor(truncateAnnotatedParts(prepared.parts, remaining)))
+          remaining = 0
+        }
+        continue
+      }
+      if (tokens <= remaining && prepared.allText) {
         selected.set(message, preservedReplacementFor(prepared))
         remaining -= tokens
-      } else {
-        selected.set(message, truncatedReplacementFor(truncateAnnotatedParts(prepared.parts, remaining)))
-        remaining = 0
+        continue
       }
+      const textParts = prepared.parts.filter((part) => typeof part.text === 'string')
+      if (textParts.length === 0) continue
+      selected.set(message, truncatedReplacementFor(truncateAnnotatedParts(textParts, remaining)))
+      remaining = Math.max(0, remaining - tokens)
     }
     return selected
   }
@@ -1948,27 +1982,34 @@ function buildRolloutEntries(session, options = {}) {
       }
       const normalizedContent = unwrapAgentMessageContent(message)
       const texts = textParts(normalizedContent)
-      const images = contentBlocks(normalizedContent)
-        .filter((block) => block?.type === 'image')
-        .map(() => ({ type: 'input_image', image_url: '' }))
-      if (texts.length === 0 && images.length === 0) continue
+      const userContent = []
+      const userKinds = []
+      const userProvenances = []
+      for (const block of contentBlocks(normalizedContent)) {
+        if (block?.type === 'text' && typeof block.text === 'string') {
+          userContent.push({ type: 'input_text', text: block.text })
+          userKinds.push('user.text')
+          userProvenances.push({ type: 'user' })
+        } else if (block?.type === 'image') {
+          userContent.push({ type: 'input_image', image_url: '' })
+          userKinds.push('user.image')
+          userProvenances.push({ type: 'user' })
+        }
+      }
+      if (userContent.length === 0) continue
       if (deferredTurnContext !== null) {
         pushTurnContext(deferredTurnContext.turnId, timestampMs, turnModel, { withThreadSettings: false })
         deferredTurnContext = null
       }
       const userMessageId = String(message.id ?? `user_${event.seq ?? eventIndex}`)
-      const userContent = [
-        ...texts.map((text) => ({ type: 'input_text', text })),
-        ...images,
-      ]
       push(timestampMs, 'response_item', {
         type: 'message',
         id: userMessageId,
         role: 'user',
         content: userContent,
         internal_chat_message_metadata_passthrough: responseItemMetadata(
-          ['user.text'],
-          [{ type: 'user' }],
+          userKinds,
+          userProvenances,
           { turnId: currentTurnId, time: timestampMs / 1000 },
         ),
       })
@@ -1985,6 +2026,8 @@ function buildRolloutEntries(session, options = {}) {
         order: nextConversationOrder++,
         text: texts.join('\n'),
         content: userContent,
+        contentKinds: userKinds,
+        contentProvenances: userProvenances,
         id: userMessageId,
         turn: currentTurn,
         turnId: currentTurnId,
@@ -2190,7 +2233,6 @@ function buildRolloutEntries(session, options = {}) {
           freshContextMessage: undefined,
           responseId: null,
           tokenUsageRecord: undefined,
-          stateSnapshot: compactionStateSnapshot(),
           preCheckpointMessages: undefined,
           summaryAssistantEntry: undefined,
         }
@@ -2258,7 +2300,6 @@ function buildRolloutEntries(session, options = {}) {
         freshContextMessage: undefined,
         responseId: null,
         tokenUsageRecord: undefined,
-        stateSnapshot: compactionStateSnapshot(),
         preCheckpointMessages: undefined,
         summaryAssistantEntry: undefined,
       }
@@ -2369,18 +2410,9 @@ function buildRolloutEntries(session, options = {}) {
         }
       }
       if (event?.data?.error === undefined) lastCompactionEndSeq = event.seq ?? lastCompactionEndSeq
-      if (event?.data?.error !== undefined && activeCompaction?.stateSnapshot !== undefined) {
-        const snapshot = activeCompaction.stateSnapshot
-        surfaceNodes.length = 0
-        surfaceNodes.push(...snapshot.surfaceNodes)
-        carryoverMessages = [...snapshot.carryoverMessages]
-        if (snapshot.conversationCount === conversationMessages.length) {
-          nextConversationOrder = snapshot.nextConversationOrder
-        }
-        if (activeCompaction.summaryAssistantEntry !== undefined) {
-          const summaryIndex = entries.indexOf(activeCompaction.summaryAssistantEntry)
-          if (summaryIndex >= 0) entries.splice(summaryIndex, 1)
-        }
+      if (event?.data?.error !== undefined && activeCompaction?.summaryAssistantEntry !== undefined) {
+        const summaryIndex = entries.indexOf(activeCompaction.summaryAssistantEntry)
+        if (summaryIndex >= 0) entries.splice(summaryIndex, 1)
       }
       if (event?.data?.error !== undefined && activeCompaction?.synthetic === true
         && typeof activeCompaction.turnId === 'string' && activeCompaction.turnId.length > 0) {

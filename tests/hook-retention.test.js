@@ -435,41 +435,64 @@ test('failed compaction emits no compacted or partial summary and preserves the 
   })
 })
 
-test('failed reset does not erase prior history or emit a replacement', async () => {
+test('failed reset keeps committed surface messages and does not revive replaced content', async () => {
   const b = eventBuilder()
   const events = [
     b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
     b.append('turn/start', { turn: 1 }),
-    b.surface('user/message', { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'keep me' }] }),
-    b.surface('assistant/message', { turn: 1, message: { id: 'a1', content: [{ type: 'text', text: 'old answer' }] } }),
+    b.surface('user/message', { id: 'u-old', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'OLD BEFORE REPLACE' }] }),
+    b.surface('assistant/message', { turn: 1, message: { id: 'a-old', content: [{ type: 'text', text: 'old answer' }] } }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
     b.append('compaction/start', { compactionId: 'fail-reset' }),
+    b.surface('user/message', {
+      id: 'tb-failed',
+      role: 'user',
+      source: { kind: 'codex-token-budget', form: 'developer', windowNumber: 1 },
+      content: [{ type: 'text', text: '<token_budget>FAILED FRESH TOKEN BUDGET</token_budget>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 3 }, sourceEventSeqs: [5, 2, 3] }),
     b.surface('user/message', {
       id: 'ctx-failed',
       role: 'user',
-      source: { kind: 'codex-context' },
+      source: { kind: 'codex-context', form: 'instructions' },
       content: [{ type: 'text', text: '<environment_context>FAILED FRESH</environment_context>' }],
-    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 3 }, sourceEventSeqs: [4, 2, 3] }),
+    }),
+    b.surface('user/message', {
+      id: 'u-mid',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'COMMITTED APPEND' }],
+    }),
     b.append('compaction/end', { compactionId: 'fail-reset', error: 'reset failed' }),
-    b.append('compaction/start', { compactionId: 'ok' }),
+    b.append('turn/start', { turn: 2 }),
+    b.append('compaction/start', { compactionId: 'ok', turn: 2 }),
     b.append('compaction/summary', {
       compactionId: 'ok',
       summary: [{ type: 'text', text: 'SUMMARY-OK' }],
-      shadowedSeqs: [5],
+      shadowedSeqs: [6, 7, 8],
+      shadowedRange: { start: 6, end: 8 },
     }),
     b.surface('user/message', {
       id: 'cp-ok',
       role: 'user',
       source: { kind: 'compact-checkpoint', compactionId: 'ok' },
       content: [{ type: 'text', text: '<compacted-summary>SUMMARY-OK</compacted-summary>' }],
-    }, { surfaceOp: { op: 'replace', startSeq: 5, endSeq: 5 }, sourceEventSeqs: [7, 8, 5] }),
-    b.append('compaction/end', { compactionId: 'ok' }),
+    }, { surfaceOp: { op: 'replace', startSeq: 6, endSeq: 8 }, sourceEventSeqs: [11, 12, 6, 7, 8] }),
+    b.append('compaction/end', { compactionId: 'ok', turn: null }),
   ]
   await withShadow('sess-retain-failed-reset', events, async ({ entries }) => {
+    assert.equal(entries.some((entry) =>
+      entry.type === 'response_item' && entry.payload?.id === 'u-mid'), true)
     const compacted = entries.filter((entry) => entry.type === 'compacted').map((entry) => entry.payload)
     assert.equal(compacted.length, 1)
-    assert.equal(JSON.stringify(entries).includes('FAILED FRESH'), false)
-    assert.deepEqual(retainedReplacementUsers(compacted[0]).map((item) => item.content[0].text), ['keep me'])
-    assert.deepEqual(compacted[0].retained_context.user_messages.map((entry) => entry.message_id), ['msg_u1'])
+    const later = compacted[0]
+    assert.equal(later.window_number, 1)
+    assert.deepEqual(retainedReplacementUsers(later).map((item) => item.id), ['msg_u-mid'])
+    assert.deepEqual(retainedReplacementUsers(later).map((item) => item.content[0].text), ['COMMITTED APPEND'])
+    assert.deepEqual(later.retained_context.user_messages.map((entry) => entry.message_id), ['msg_u-mid'])
+    assert.deepEqual(userSidecarMetadata(later).map((entry) => entry.retained_source.id.message_id), ['msg_u-mid'])
+    const serialized = JSON.stringify(later)
+    assert.equal(serialized.includes('OLD BEFORE REPLACE'), false)
+    assert.equal(serialized.includes('old answer'), false)
   })
 })
 
@@ -715,5 +738,291 @@ test('checkpoint replacement does not revive content removed outside shadowedSeq
       'msg_u-shadow',
       'msg_u-tail',
     ])
+  })
+})
+
+test('failed compaction preserves user appends committed during the failed summary', async () => {
+  const b = eventBuilder()
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.surface('user/message', { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first user' }] }),
+    b.surface('assistant/message', { turn: 1, message: { id: 'a1', content: [{ type: 'text', text: 'a1' }] } }),
+    b.append('turn/start', { turn: 2 }),
+    b.append('compaction/start', { compactionId: 'c-fail', turn: 2 }),
+    b.surface('user/message', { id: 'u-mid', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'INSERTED DURING COMPACTION' }] }),
+    b.append('compaction/end', { compactionId: 'c-fail', error: 'compaction: session surface changed during summarization' }),
+    b.append('turn/start', { turn: 3 }),
+    b.append('compaction/start', { compactionId: 'c2', turn: 3 }),
+    b.append('compaction/summary', {
+      compactionId: 'c2',
+      summary: [{ type: 'text', text: 'SUMMARY-2' }],
+      shadowedSeqs: [2, 3, 6],
+      shadowedRange: { start: 2, end: 6 },
+    }),
+    b.surface('user/message', {
+      id: 'cp2',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c2' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-2</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 6 }, sourceEventSeqs: [9, 10, 2, 3, 6] }),
+    b.append('compaction/end', { compactionId: 'c2', turn: null }),
+  ]
+  await withShadow('sess-retain-failed-append', events, async ({ entries }) => {
+    assert.equal(entries.some((entry) =>
+      entry.type === 'response_item' && entry.payload?.id === 'u-mid'), true)
+    const compacted = entries.filter((entry) => entry.type === 'compacted').map((entry) => entry.payload)
+    assert.equal(compacted.length, 1)
+    assert.equal(compacted[0].window_number, 1)
+    const users = retainedReplacementUsers(compacted[0])
+    assert.deepEqual(users.map((item) => item.id), ['msg_u1', 'msg_u-mid'])
+    assert.deepEqual(users.map((item) => item.content[0].text), ['first user', 'INSERTED DURING COMPACTION'])
+    assert.deepEqual(compacted[0].retained_context.user_messages.map((entry) => entry.message_id), [
+      'msg_u1',
+      'msg_u-mid',
+    ])
+    assert.deepEqual(userSidecarMetadata(compacted[0]).map((entry) => entry.retained_source.id.message_id), [
+      'msg_u1',
+      'msg_u-mid',
+    ])
+  })
+})
+
+test('multi-block text and mixed media replacement align metadata and retain text sources', async () => {
+  const b = eventBuilder()
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.surface('user/message', {
+      id: 'u-multi',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'ALPHA' }, { type: 'text', text: 'BETA' }],
+    }),
+    b.surface('assistant/message', { turn: 1, message: { id: 'a1', content: [{ type: 'text', text: 'a1' }] } }),
+    b.surface('user/message', {
+      id: 'u-image',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [
+        { type: 'text', text: 'CAPTION' },
+        { type: 'image', mediaType: 'image/png', data: 'QUJD' },
+      ],
+    }),
+    b.surface('assistant/message', { turn: 1, message: { id: 'a2', content: [{ type: 'text', text: 'a2' }] } }),
+    b.append('compaction/start', { compactionId: 'c1', turn: 1 }),
+    b.append('compaction/summary', {
+      compactionId: 'c1',
+      summary: [{ type: 'text', text: 'SUMMARY-1' }],
+      shadowedSeqs: [2, 3, 4, 5],
+      shadowedRange: { start: 2, end: 5 },
+    }),
+    b.surface('user/message', {
+      id: 'cp1',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-1</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 5 }, sourceEventSeqs: [6, 7, 2, 3, 4, 5] }),
+    b.append('compaction/end', { compactionId: 'c1', turn: null }),
+  ]
+  await withShadow('sess-retain-multiblock-media', events, async ({ entries }) => {
+    const responseItems = entries.filter((entry) => entry.type === 'response_item').map((entry) => entry.payload)
+    const liveMulti = responseItems.find((item) => item.role === 'user' && item.id === 'u-multi')
+    assert.ok(liveMulti)
+    assert.deepEqual(liveMulti.content, [
+      { type: 'input_text', text: 'ALPHA' },
+      { type: 'input_text', text: 'BETA' },
+    ])
+    assert.deepEqual(liveMulti.internal_chat_message_metadata_passthrough.content_item_kinds, ['user.text', 'user.text'])
+    assert.deepEqual(liveMulti.internal_chat_message_metadata_passthrough.content_item_metadata, [
+      USER_PROVENANCE,
+      USER_PROVENANCE,
+    ])
+    const liveImage = responseItems.find((item) => item.role === 'user' && item.id === 'u-image')
+    assert.ok(liveImage)
+    assert.deepEqual(liveImage.content, [
+      { type: 'input_text', text: 'CAPTION' },
+      { type: 'input_image', image_url: '' },
+    ])
+    assert.deepEqual(liveImage.internal_chat_message_metadata_passthrough.content_item_kinds, ['user.text', 'user.image'])
+    assert.deepEqual(liveImage.internal_chat_message_metadata_passthrough.content_item_metadata, [
+      USER_PROVENANCE,
+      USER_PROVENANCE,
+    ])
+
+    const compacted = entries.find((entry) => entry.type === 'compacted')?.payload
+    assert.ok(compacted)
+    const users = retainedReplacementUsers(compacted)
+    assert.deepEqual(users.map((item) => item.id), ['msg_u-multi', 'msg_u-image'])
+    const multi = users[0]
+    assert.deepEqual(multi.content, [
+      { type: 'input_text', text: 'ALPHA' },
+      { type: 'input_text', text: 'BETA' },
+    ])
+    assert.deepEqual(multi.internal_chat_message_metadata_passthrough.content_item_kinds, ['user.text', 'user.text'])
+    assert.deepEqual(multi.internal_chat_message_metadata_passthrough.content_item_metadata, [
+      USER_PROVENANCE,
+      USER_PROVENANCE,
+    ])
+    const image = users[1]
+    assert.deepEqual(image.content, [{ type: 'input_text', text: 'CAPTION' }])
+    assert.equal(image.content.some((part) => part.type === 'input_image' || part.type === 'image'), false)
+    assert.deepEqual(image.internal_chat_message_metadata_passthrough.content_item_kinds, ['user.text'])
+    assert.deepEqual(image.internal_chat_message_metadata_passthrough.content_item_metadata, [USER_PROVENANCE])
+    assert.deepEqual(compacted.retained_context.user_messages.map((entry) => entry.message_id), [
+      'msg_u-multi',
+      'msg_u-image',
+    ])
+    assert.deepEqual(compacted.retained_context.user_messages.map((entry) => entry.text), [
+      'ALPHA\nBETA',
+      'CAPTION',
+    ])
+    assert.deepEqual(userSidecarMetadata(compacted).map((entry) => entry.retained_source.id.message_id), [
+      'msg_u-multi',
+      'msg_u-image',
+    ])
+    assert.deepEqual(userSidecarMetadata(compacted).map((entry) => entry.retained_source.complete), [true, true])
+  })
+})
+
+test('pure-image user message does not manufacture a blank replacement message', async () => {
+  const b = eventBuilder()
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.surface('user/message', {
+      id: 'u-pure',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'image', mediaType: 'image/png', data: 'QUJD' }],
+    }),
+    b.append('compaction/start', { compactionId: 'c-pure', turn: 1 }),
+    b.append('compaction/summary', {
+      compactionId: 'c-pure',
+      summary: [{ type: 'text', text: 'SUMMARY-PURE' }],
+      shadowedSeqs: [2],
+      shadowedRange: { start: 2, end: 2 },
+    }),
+    b.surface('user/message', {
+      id: 'cp-pure',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c-pure' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-PURE</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 }, sourceEventSeqs: [3, 4, 2] }),
+    b.append('compaction/end', { compactionId: 'c-pure', turn: null }),
+  ]
+  await withShadow('sess-retain-pure-image', events, async ({ entries }) => {
+    const livePure = entries
+      .filter((entry) => entry.type === 'response_item')
+      .map((entry) => entry.payload)
+      .find((item) => item.role === 'user' && item.id === 'u-pure')
+    assert.ok(livePure)
+    assert.deepEqual(livePure.content, [{ type: 'input_image', image_url: '' }])
+    assert.deepEqual(livePure.internal_chat_message_metadata_passthrough.content_item_kinds, ['user.image'])
+    assert.deepEqual(livePure.internal_chat_message_metadata_passthrough.content_item_metadata, [USER_PROVENANCE])
+
+    const compacted = entries.find((entry) => entry.type === 'compacted')?.payload
+    assert.ok(compacted)
+    const users = retainedReplacementUsers(compacted)
+    assert.deepEqual(users, [])
+    assert.equal(JSON.stringify(compacted.replacement_history).includes('input_image'), false)
+    assert.equal(users.some((item) =>
+      item.content?.some((part) => part.type === 'input_text' && part.text === '')), false)
+    assert.deepEqual(userSidecarMetadata(compacted), [])
+  })
+})
+
+test('truncated multi-block user text keeps aligned metadata and source order', async () => {
+  const b = eventBuilder()
+  const part1 = 'A'.repeat(50000)
+  const part2 = 'B'.repeat(50000)
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.surface('user/message', {
+      id: 'u-multi-huge',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: part1 }, { type: 'text', text: part2 }],
+    }),
+    b.append('compaction/start', { compactionId: 'c-multi-huge', turn: 1 }),
+    b.append('compaction/summary', {
+      compactionId: 'c-multi-huge',
+      summary: [{ type: 'text', text: 'SUMMARY-MULTI-HUGE' }],
+      shadowedSeqs: [2],
+      shadowedRange: { start: 2, end: 2 },
+    }),
+    b.surface('user/message', {
+      id: 'cp-multi-huge',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c-multi-huge' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-MULTI-HUGE</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 }, sourceEventSeqs: [3, 4, 2] }),
+    b.append('compaction/end', { compactionId: 'c-multi-huge', turn: null }),
+  ]
+  await withShadow('sess-retain-multiblock-huge', events, async ({ entries }) => {
+    const compacted = entries.find((entry) => entry.type === 'compacted')?.payload
+    assert.ok(compacted)
+    const users = retainedReplacementUsers(compacted)
+    assert.deepEqual(users.map((item) => item.id), ['msg_u-multi-huge'])
+    const item = users[0]
+    assert.deepEqual(item.content.map((part) => part.type), ['input_text', 'input_text', 'input_text'])
+    assert.equal(item.content[0].text, 'A'.repeat(40000))
+    assert.match(item.content[1].text, /^…5000 tokens truncated…$/)
+    assert.equal(item.content[2].text, 'B'.repeat(40000))
+    const meta = item.internal_chat_message_metadata_passthrough
+    assert.deepEqual(meta.content_item_kinds, ['user.text', 'unknown', 'user.text'])
+    assert.deepEqual(meta.content_item_metadata, [USER_PROVENANCE, HARNESS_CONTEXT, USER_PROVENANCE])
+    assert.equal(compacted.retained_context.user_messages[0].text, '')
+    assert.equal(compacted.retained_context.user_messages[0].complete, false)
+    assert.equal(userSidecarMetadata(compacted)[0].retained_source.complete, false)
+  })
+})
+
+test('truncated mixed-media user text drops media and uses original-index provenance', async () => {
+  const b = eventBuilder()
+  const bigText = 'C'.repeat(90000)
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.surface('user/message', {
+      id: 'u-media-huge',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [
+        { type: 'image', mediaType: 'image/png', data: 'QUJD' },
+        { type: 'text', text: bigText },
+      ],
+    }),
+    b.append('compaction/start', { compactionId: 'c-media-huge', turn: 1 }),
+    b.append('compaction/summary', {
+      compactionId: 'c-media-huge',
+      summary: [{ type: 'text', text: 'SUMMARY-MEDIA-HUGE' }],
+      shadowedSeqs: [2],
+      shadowedRange: { start: 2, end: 2 },
+    }),
+    b.surface('user/message', {
+      id: 'cp-media-huge',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c-media-huge' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-MEDIA-HUGE</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 }, sourceEventSeqs: [3, 4, 2] }),
+    b.append('compaction/end', { compactionId: 'c-media-huge', turn: null }),
+  ]
+  await withShadow('sess-retain-media-huge', events, async ({ entries }) => {
+    const compacted = entries.find((entry) => entry.type === 'compacted')?.payload
+    assert.ok(compacted)
+    const users = retainedReplacementUsers(compacted)
+    assert.deepEqual(users.map((item) => item.id), ['msg_u-media-huge'])
+    const item = users[0]
+    assert.deepEqual(item.content.map((part) => part.type), ['input_text', 'input_text', 'input_text'])
+    assert.equal(item.content[0].text, 'C'.repeat(40000))
+    assert.match(item.content[1].text, /^…2500 tokens truncated…$/)
+    assert.equal(item.content[2].text, 'C'.repeat(40000))
+    assert.equal(item.content.some((part) => part.type === 'input_image' || part.type === 'image'), false)
+    const meta = item.internal_chat_message_metadata_passthrough
+    assert.deepEqual(meta.content_item_kinds, ['user.text', 'unknown', 'user.text'])
+    assert.deepEqual(meta.content_item_metadata, [USER_PROVENANCE, HARNESS_CONTEXT, USER_PROVENANCE])
+    assert.equal(userSidecarMetadata(compacted)[0].retained_source.complete, false)
   })
 })
