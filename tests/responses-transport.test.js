@@ -1663,6 +1663,9 @@ test('compaction [DONE] without a completed event fails closed without success s
     { status: 200, headers: { 'content-type': 'text/event-stream' } },
   )
   const collect = async (streamOptions = options) => {
+    // Remove any previous hook payload so a failed run can only be observed
+    // from a hook write made by this stream, never from stale test residue.
+    await rm(hookResult, { force: true })
     const chunks = []
     for await (const chunk of streamResponses(ctx, streamOptions, config)) chunks.push(chunk)
     return chunks
@@ -1812,6 +1815,199 @@ test('compaction [DONE] without a completed event fails closed without success s
   } finally {
     clearCompactionResponseIds(sessionId)
     clearCompactionResponseIds(doneSessionId)
+    await rm(root, { recursive: true, force: true })
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('compaction interrupted incomplete fails like other incomplete responses while sampling stays stop', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const { clearCompactionResponseIds, compactionResponseIdFor } = await import('../src/hook-rollout.js')
+  const root = await mkdtemp(join(tmpdir(), 'codex-compaction-interrupted-'))
+  const hookOutputDir = join(root, 'hook-out')
+  const codexHome = join(root, 'codex-home')
+  const hookResult = join(root, 'post-model.json')
+  const hookScript = join(root, 'capture-hook.mjs')
+  await mkdir(hookOutputDir, { recursive: true })
+  await mkdir(codexHome, { recursive: true })
+  await writeFile(hookScript, [
+    "import { readFileSync, writeFileSync } from 'node:fs'",
+    'const payload = JSON.parse(readFileSync(0, "utf8"))',
+    'writeFileSync(process.argv[2], JSON.stringify(payload))',
+    'process.stdout.write("{}")',
+    '',
+  ].join('\n'))
+  await writeFile(join(codexHome, 'hooks.json'), JSON.stringify({
+    hooks: {
+      PostModelRequest: [{
+        hooks: [{
+          type: 'command',
+          command: `"${process.execPath}" "${hookScript}" "${hookResult}"`,
+        }],
+      }],
+    },
+  }))
+  const compactionSessionId = 'sess-compaction-interrupted'
+  const samplingSessionId = 'sess-sampling-interrupted'
+  const state = { sessions: new Map() }
+  const baseOptions = {
+    model: 'm',
+    sessionId: compactionSessionId,
+    purpose: 'compaction',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+  }
+  const ctx = { get() { return undefined } }
+  const config = {
+    __state: state,
+    hookOutputDir,
+    codexHome,
+    cwd: root,
+    baseURL: 'http://mock.invalid/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    hooksEnabled: true,
+    hooksBypassTrust: true,
+  }
+  const sseText = (events) => events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n'
+  const sseDone = (events) => new Response(sseText(events), {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  })
+  const sseSplitDone = (events) => {
+    const bytes = new TextEncoder().encode(sseText(events))
+    const split = Math.floor(bytes.length / 2)
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes.slice(0, split))
+        controller.enqueue(bytes.slice(split))
+        controller.close()
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  const collect = async (streamOptions = baseOptions) => {
+    // Remove any previous hook payload so a failed run can only be observed
+    // from a hook write made by this stream, never from stale test residue.
+    await rm(hookResult, { force: true })
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, streamOptions, config)) chunks.push(chunk)
+    return chunks
+  }
+  const windowMeta = (session) => {
+    const next = buildResponsesRequest({
+      model: baseOptions.model,
+      sessionId: session,
+      messages: baseOptions.messages,
+    }, { __state: state })
+    return {
+      meta: JSON.parse(next.client_metadata['x-codex-turn-metadata']),
+      windowId: next.client_metadata['x-codex-window-id'],
+    }
+  }
+  const partialItemEvents = (text) => {
+    const item = { id: 'msg_interrupted', type: 'message', status: 'incomplete', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] }
+    return [
+      { type: 'response.output_item.added', output_index: 0, item: { id: 'msg_interrupted', type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, item_id: 'msg_interrupted', delta: text },
+      { type: 'response.output_item.done', output_index: 0, item },
+      {
+        type: 'response.incomplete',
+        response: {
+          id: 'resp_interrupted',
+          status: 'incomplete',
+          incomplete_details: { reason: 'interrupted' },
+          output: [item],
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        },
+      },
+    ]
+  }
+  const emptyInterruptedEvents = () => [{
+    type: 'response.incomplete',
+    response: {
+      id: 'resp_interrupted',
+      status: 'incomplete',
+      incomplete_details: { reason: 'interrupted' },
+      output: [],
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+    },
+  }]
+  const hookPayload = async () => JSON.parse(await readFile(hookResult, 'utf8'))
+  const sidecar = join(hookOutputDir, '.state', 'compaction-response-ids', `${compactionSessionId}.json`)
+  try {
+    // Compaction interrupted + partial output + [DONE] in one chunk.
+    globalThis.fetch = async () => sseDone(partialItemEvents('PARTIAL_INTERRUPTED'))
+    const sameChunks = await collect()
+    const sameFinishes = sameChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(sameFinishes.length, 1)
+    assert.equal(sameFinishes[0].reason.kind, 'error')
+    assert.equal(sameFinishes[0].reason.failure.message, 'Incomplete response returned, reason: interrupted')
+    assert.equal(sameChunks.find((chunk) => chunk.type === 'usage')?.usage.inputTokens, 10)
+    let window = windowMeta(compactionSessionId)
+    assert.equal(window.meta.window_number, 0)
+    assert.equal(window.windowId, `${compactionSessionId}:0`)
+    assert.equal(compactionResponseIdFor(compactionSessionId, 0, { hookOutputDir }), null)
+    await assert.rejects(stat(sidecar), { code: 'ENOENT' })
+    let hook = await hookPayload()
+    assert.equal(hook.hook_event_name, 'PostModelRequest')
+    assert.equal(hook.status, 'failed')
+    assert.equal(hook.error, 'Incomplete response returned, reason: interrupted')
+    assert.equal(hook.response_id, 'resp_interrupted')
+
+    // Same event stream split across response chunks.
+    globalThis.fetch = async () => sseSplitDone(partialItemEvents('PARTIAL_SPLIT'))
+    const splitChunks = await collect()
+    const splitFinishes = splitChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(splitFinishes.length, 1)
+    assert.equal(splitFinishes[0].reason.kind, 'error')
+    assert.equal(splitFinishes[0].reason.failure.message, 'Incomplete response returned, reason: interrupted')
+    window = windowMeta(compactionSessionId)
+    assert.equal(window.meta.window_number, 0)
+    assert.equal(window.windowId, `${compactionSessionId}:0`)
+    assert.equal(compactionResponseIdFor(compactionSessionId, 0, { hookOutputDir }), null)
+    await assert.rejects(stat(sidecar), { code: 'ENOENT' })
+    hook = await hookPayload()
+    assert.equal(hook.status, 'failed')
+
+    // Empty-output compaction interrupted is still an incomplete failure, not
+    // a successful empty completion.
+    globalThis.fetch = async () => sseDone(emptyInterruptedEvents())
+    const emptyCompactionChunks = await collect()
+    const emptyCompactionFinishes = emptyCompactionChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(emptyCompactionFinishes.length, 1)
+    assert.equal(emptyCompactionFinishes[0].reason.kind, 'error')
+    assert.equal(emptyCompactionFinishes[0].reason.failure.message, 'Incomplete response returned, reason: interrupted')
+    window = windowMeta(compactionSessionId)
+    assert.equal(window.meta.window_number, 0)
+    assert.equal(compactionResponseIdFor(compactionSessionId, 0, { hookOutputDir }), null)
+    await assert.rejects(stat(sidecar), { code: 'ENOENT' })
+    hook = await hookPayload()
+    assert.equal(hook.status, 'failed')
+
+    // Ordinary sampling keeps accepting interrupted partial output as stop.
+    const samplingOptions = { ...baseOptions, sessionId: samplingSessionId, purpose: undefined }
+    globalThis.fetch = async () => sseDone(partialItemEvents('PARTIAL_SAMPLING'))
+    const samplingChunks = await collect(samplingOptions)
+    const samplingFinishes = samplingChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(samplingFinishes.length, 1)
+    assert.equal(samplingFinishes[0].reason.kind, 'stop')
+    assert.equal(samplingFinishes[0].reason.failure, undefined)
+    assert.equal(samplingChunks.some((chunk) => chunk.type === 'block-end' && chunk.block?.text === 'PARTIAL_SAMPLING'), true)
+    assert.equal(samplingChunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'error'), false)
+    const samplingWindow = windowMeta(samplingSessionId)
+    assert.equal(samplingWindow.meta.window_number, 0)
+
+    // Empty interrupted sampling remains a stop, even with the sentinel.
+    globalThis.fetch = async () => sseDone(emptyInterruptedEvents())
+    const emptySamplingChunks = await collect(samplingOptions)
+    const emptySamplingFinishes = emptySamplingChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(emptySamplingFinishes.length, 1)
+    assert.equal(emptySamplingFinishes[0].reason.kind, 'stop')
+    assert.equal(emptySamplingFinishes[0].reason.failure, undefined)
+  } finally {
+    clearCompactionResponseIds(compactionSessionId)
     await rm(root, { recursive: true, force: true })
     globalThis.fetch = previousFetch
     if (previousKey === undefined) delete process.env.WBCN_API_KEY

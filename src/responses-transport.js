@@ -4646,7 +4646,9 @@ export async function* streamResponses(ctx, options, config = {}) {
           && responseInfo.incomplete_details.reason.length > 0
           ? responseInfo.incomplete_details.reason
           : 'unknown'
-        if (incompleteReason !== 'interrupted') {
+        // Ordinary sampling treats an interrupted response as a stop, but a
+        // compaction must not commit a partial summary without a completion.
+        if (incompleteReason !== 'interrupted' || options.purpose === 'compaction') {
           const baseMessage = `Incomplete response returned, reason: ${incompleteReason}`
           const contentFilter = incompleteReason === 'content_filter'
           const message = contentFilter ? `stream disconnected before completion: ${baseMessage}` : baseMessage
