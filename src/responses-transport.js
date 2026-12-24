@@ -3934,6 +3934,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         : (config.hookModel ?? '')
       const transcriptPath = await resolveTranscriptPath(ctx, sessionKey, {
         ...hookConfigCapture,
+        trustProject: config.hooksTrustProject === true,
         hookOutputDir: config.hookOutputDir,
         cwd: hookCwd,
         model: hookModel,
@@ -4011,6 +4012,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       try {
         postTranscriptPath = await resolveTranscriptPath(ctx, modelHook.baseInput.threadId, {
           ...hookConfigCapture,
+          trustProject: config.hooksTrustProject === true,
           hookOutputDir: config.hookOutputDir,
           cwd: modelHook.baseInput.cwd,
           model: modelHook.baseInput.model,

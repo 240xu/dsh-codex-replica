@@ -2673,6 +2673,12 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     ...(effectiveEnv === undefined ? {} : { env: effectiveEnv }),
   })
   const capturedHookConfig = resolvedOptions.transportConfig ?? resolvedOptions.rawConfig
+  const capturedTrustProject = capturedHookConfig?.hooksTrustProject
+  const effectiveTrustProject = resolvedOptions.trustProject !== undefined
+    ? resolvedOptions.trustProject === true
+    : capturedTrustProject !== undefined
+      ? capturedTrustProject === true
+      : shadowPreset.hooksTrustProject === true
   const shadowOptions = {
     ...resolvedOptions,
     ...(transcriptAgentId === undefined ? {} : { agentId: transcriptAgentId }),
@@ -2681,6 +2687,7 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     ...(effectiveCodexProfile === undefined ? {} : { codexProfile: effectiveCodexProfile }),
     ...(effectiveEnv === undefined ? {} : { env: effectiveEnv }),
     modelCatalogJson: catalogSnapshot,
+    trustProject: effectiveTrustProject,
     ...(capturedHookConfig === undefined ? {} : { transportConfig: capturedHookConfig }),
   }
   if (session !== undefined && session !== null) {
@@ -2723,6 +2730,14 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     // best effort
   }
   return null
+}
+
+function shadowTrustOptionsFor(options = {}) {
+  return {
+    ...(options.trustProject === undefined ? {} : { trustProject: options.trustProject === true }),
+    ...(options.rawConfig === undefined ? {} : { rawConfig: options.rawConfig }),
+    ...(options.transportConfig === undefined ? {} : { transportConfig: options.transportConfig }),
+  }
 }
 
 function hookBase(agent, event, model, cwd, turnId, options = {}) {
@@ -2867,6 +2882,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     ...hookBase(parentAgent, 'SubagentStart', currentModelFor(parentAgent, model), cwd, undefined, {
       permissionMode: hookPermissionMode(ctx, parentAgent, cwd),
       transcriptPath: await resolveTranscriptPath(ctx, childId, {
+        ...shadowTrustOptionsFor(options),
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(parentAgent, model),
@@ -2924,8 +2940,7 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
     ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
     ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
     ...(options.env === undefined ? {} : { env: options.env }),
-    ...(options.rawConfig === undefined ? {} : { rawConfig: options.rawConfig }),
-    ...(options.transportConfig === undefined ? {} : { transportConfig: options.transportConfig }),
+    ...shadowTrustOptionsFor(options),
     ...(options.requirementsLayers === undefined ? {} : { requirementsLayers: options.requirementsLayers }),
     ...(options.requirementsPath === undefined ? {} : { requirementsPath: options.requirementsPath }),
     ...(options.sessionFlagsToml === undefined ? {} : { sessionFlagsToml: options.sessionFlagsToml }),
@@ -3087,6 +3102,7 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
  */
 export function registerHooks(ctx, options = {}) {
   if (options.enabled === false) return
+  const shadowTrustCapture = shadowTrustOptionsFor(options)
   const model = options.model ?? 'gpt-5.5'
   runtimeHookEnv = {
     snapshot: { ...process.env },
@@ -3222,6 +3238,7 @@ export function registerHooks(ctx, options = {}) {
       ?? pending?.payloadCwd
       ?? hookToolCwd(rawName, args, cwd)
     const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id, {
+      ...shadowTrustCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(agent, model),
@@ -3293,6 +3310,7 @@ export function registerHooks(ctx, options = {}) {
     const contexts = []
     for (const source of sources) {
       const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id, {
+        ...shadowTrustCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(agent, model),
@@ -3369,6 +3387,7 @@ export function registerHooks(ctx, options = {}) {
       const payload = hookBase(agent, 'Interrupt', currentModelFor(agent, model), cwd, turnId, {
         permissionMode: hookPermissionMode(ctx, agent, cwd),
         transcriptPath: await resolveTranscriptPath(ctx, session?.id, {
+          ...shadowTrustCapture,
           hookOutputDir: options.hookOutputDir,
           cwd,
           model: currentModelFor(agent, model),
@@ -3424,6 +3443,7 @@ export function registerHooks(ctx, options = {}) {
       ...hookBase(agent, eventName, currentModelFor(agent, model), cwd, turnId, {
         includePermissionMode: false,
         transcriptPath: await resolveTranscriptPath(ctx, session?.id, {
+          ...shadowTrustCapture,
           hookOutputDir: options.hookOutputDir,
           cwd,
           model: currentModelFor(agent, model),
@@ -3476,6 +3496,7 @@ export function registerHooks(ctx, options = {}) {
     const payload = {
       session_id: sessionId,
       transcript_path: await resolveTranscriptPath(ctx, sessionId, {
+        ...shadowTrustCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(agent, model),
@@ -3519,6 +3540,7 @@ export function registerHooks(ctx, options = {}) {
     const parentSession = ctx.get?.('sessions')?.get?.(String(info.parentSessionId))
     const parentAgent = agentForSession(ctx, info.parentSessionId)
     const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId, {
+      ...shadowTrustCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(agent, model),
@@ -3527,6 +3549,7 @@ export function registerHooks(ctx, options = {}) {
       isSubagent: isSubagentSessionHeader(parentSession?.header),
     })
     const agentTranscript = await resolveTranscriptPath(ctx, info.id, {
+      ...shadowTrustCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(agent, model),
@@ -3605,6 +3628,7 @@ export function registerHooks(ctx, options = {}) {
       .join('\n')
     if (promptText.trim().length > 0) {
       const transcriptPath = await resolveTranscriptPath(ctx, payload.agent?.session?.id ?? payload.agent?.id, {
+        ...shadowTrustCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(payload.agent, model, payload.modelSelection),
@@ -3661,6 +3685,7 @@ export function registerHooks(ctx, options = {}) {
     const sessionId = agentStateKey(exec.agent)
     const payloadCwd = hookToolCwd(exec.name, exec.arguments, cwd)
     const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
+      ...shadowTrustCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(exec.agent, model),
@@ -3760,6 +3785,7 @@ export function registerHooks(ctx, options = {}) {
       ? hookToolCwd(effective.name, effective.arguments, cwd)
       : (typeof effective.cwd === 'string' && effective.cwd.length > 0 ? effective.cwd : cwd)
     const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
+      ...shadowTrustCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(exec.agent, model),
@@ -3834,6 +3860,7 @@ export function registerHooks(ctx, options = {}) {
       ctx,
       isSubagent ? parentSessionId : agentSessionId,
       {
+        ...shadowTrustCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(agent, model),
@@ -3847,6 +3874,7 @@ export function registerHooks(ctx, options = {}) {
     )
     const agentTranscriptPath = isSubagent
       ? await resolveTranscriptPath(ctx, agentSessionId, {
+        ...shadowTrustCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(agent, model),
