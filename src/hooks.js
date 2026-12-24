@@ -2619,10 +2619,32 @@ function providerFromShadowSession(session) {
   return undefined
 }
 
+function agentMatchesShadowTarget(agent, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return false
+  if (agent === null || typeof agent !== 'object') return false
+  const agentSessionId = String(agent.session?.id ?? agent.session?.header?.id ?? '')
+  const agentId = String(agent.id ?? '')
+  return agentSessionId === sessionId || agentId === sessionId
+}
+
+function providerFromAgentModel(agent) {
+  try {
+    const provider = agent?.model?.current?.()?.provider
+    if (typeof provider === 'string' && provider.length > 0) return provider
+  } catch {
+    // Fall through to the durable session metadata.
+  }
+  return undefined
+}
+
 function shadowProviderFor(ctx, sessionId, options = {}) {
   const selectionProvider = options?.modelSelection?.provider
   if (typeof selectionProvider === 'string' && selectionProvider.length > 0) return selectionProvider
   const id = sessionId === undefined || sessionId === null ? '' : String(sessionId)
+  if (agentMatchesShadowTarget(options?.agent, id)) {
+    const provider = providerFromAgentModel(options.agent)
+    if (provider !== undefined) return provider
+  }
   let session = options?.session
   if (session !== undefined) {
     const sessionIdValue = String(session?.id ?? session?.header?.id ?? '')
@@ -2671,7 +2693,7 @@ function shadowRequirementsForEarlyHook(options = {}, ctx, sessionId, providerOp
   return shadowRequirementsForConfig(base, shadowProviderFor(ctx, sessionId, providerOptions))
 }
 
-function shadowRequirementsSnapshot(options = {}, ctx, agent) {
+export function shadowRequirementsSnapshot(options = {}, ctx, agent) {
   return shadowRequirementsForEarlyHook(
     options,
     ctx,

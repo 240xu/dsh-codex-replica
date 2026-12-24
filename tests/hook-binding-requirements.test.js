@@ -8,6 +8,7 @@ import { apply as applyProvider } from '../src/provider-entry.js'
 import { apply as applyCompaction } from '../src/compaction-entry.js'
 import { runSubagentStartHook } from '../src/hooks.js'
 import { resetPresetTransportConfig } from '../src/preset-config.js'
+import { requestNewContextWindow, resetTokenBudgetRuntime } from '../src/token-budget-runtime.js'
 import { SYSTEM_SKILLS_MARKER } from '../src/system-skills.js'
 import { isolatedTestEnv } from './helpers/isolated-env.js'
 
@@ -163,6 +164,7 @@ function createFixture(t) {
       try { cleanup() } catch { /* best effort */ }
     }
     resetPresetTransportConfig()
+    resetTokenBudgetRuntime()
     rmSync(root, { recursive: true, force: true })
   })
   return {
@@ -725,4 +727,79 @@ test('captured request requirements win over a provider replaced during the requ
   const nextMain = await runMain(replacement.adapterFor(), 'after-replacement')
   assert.deepEqual(nextMain.skills, ALL_SKILLS)
   assert.deepEqual(shadowSkills(fixture, 'after-replacement'), nextMain.skills)
+})
+
+test('automatic token-budget reset from the root preset snapshots binding requirements across Pre and Post', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  const prePath = join(fixture.root, 'budget-pre.jsonl')
+  const postPath = join(fixture.root, 'budget-post.jsonl')
+  applyPresetHost(fixture, shared, {
+    hooksBypassTrust: true,
+    requirementsPath: fixture.denyPath,
+    tokenBudget: { enabled: true },
+  })
+  installCopyHooks(fixture, { PreCompact: prePath, PostCompact: postPath })
+  const startRow = applyProviderRow(fixture, shared, {
+    requirementsLayers: [fixture.allowLayer],
+    captureFile: join(fixture.root, 'capture-budget.jsonl'),
+  })
+  const { agent, session, events } = addSession(shared, fixture, 'auto-budget-reset')
+  session.surface = { nodes: [] }
+  session.eventAt = () => undefined
+  let switched = false
+  session.append = (type, data, options = {}) => {
+    const event = { type, data, seq: events.length, ...options }
+    events.push(event)
+    if (!switched && type === 'compaction/start') {
+      switched = true
+      applyProviderRow(fixture, shared, {
+        requirementsLayers: [fixture.denyLayer],
+        captureFile: join(fixture.root, 'capture-budget-deny.jsonl'),
+      })
+    }
+    return event
+  }
+  requestNewContextWindow('auto-budget-reset')
+  const decision = await runPreStep(shared, agent)
+  assert.equal(decision.kind, 'enter')
+  assert.equal(switched, true, 'binding switched during the token-budget reset')
+  assert.equal(existsSync(prePath), true, 'automatic PreCompact shadow was written')
+  assert.equal(existsSync(postPath), true, 'automatic PostCompact shadow was written')
+  const wire = await runMain(startRow.adapterFor(), 'auto-budget-wire-check')
+  assert.deepEqual(wire.skills, ALL_SKILLS)
+  assert.deepEqual(skillsFromSnapshot(prePath), wire.skills)
+  assert.deepEqual(skillsFromSnapshot(postPath), wire.skills)
+})
+
+test('resume SessionStart prefers the same agent current provider over stale session metadata', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  applyPresetHost(fixture, shared, {
+    hooksBypassTrust: true,
+    requirementsPath: fixture.denyPath,
+  })
+  const row = applyProviderRow(fixture, shared, [
+    {
+      provider: 'codex-replica-old',
+      requirementsLayers: [fixture.denyLayer],
+      captureFile: join(fixture.root, 'capture-old.jsonl'),
+    },
+    {
+      provider: 'codex-replica-new',
+      requirementsLayers: [fixture.allowLayer],
+      captureFile: join(fixture.root, 'capture-new.jsonl'),
+    },
+  ])
+  const { agent } = addSession(shared, fixture, 'resume-provider-switch', { provider: 'codex-replica-old' })
+  // The durable session header/context still names the old provider, while
+  // the same live agent's current selection is the new provider binding.
+  agent.model = { current: () => ({ model: 'gpt-5.5', provider: 'codex-replica-new' }) }
+  await fire(shared, 'agent/created', { agent, source: 'resume', signal: undefined })
+  assert.deepEqual(shadowSkills(fixture, 'resume-provider-switch'), ALL_SKILLS)
+  await runPreStep(shared, agent)
+  assert.deepEqual(shadowSkills(fixture, 'resume-provider-switch'), ALL_SKILLS)
+  const wire = await runMain(row.adapterFor('codex-replica-new'), 'resume-provider-switch')
+  assert.deepEqual(wire.skills, ALL_SKILLS)
+  assert.deepEqual(shadowSkills(fixture, 'resume-provider-switch'), wire.skills)
 })

@@ -53,7 +53,12 @@ import {
 } from './model-profiles.js'
 import { parentModelFromAgent } from './agent-models.js'
 import { lookupSubagentPath, subagentRosterLines } from './subagent-paths.js'
-import { markCompactionHooksHandled, queueSessionStartSource, runCompactionHook } from './hooks.js'
+import {
+  markCompactionHooksHandled,
+  queueSessionStartSource,
+  runCompactionHook,
+  shadowRequirementsSnapshot,
+} from './hooks.js'
 import {
   renderAutoCompactFallbackPrompt,
   renderContextWindowBlocks,
@@ -1275,11 +1280,18 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   }
   const resolvedPolicy = resolvePolicy(ctx, session, cwd)
   const hookOptions = options.hookOptions ?? {}
+  const shadowRequirements = tokenBudgetHooksEnabled(hookOptions)
+    ? shadowRequirementsSnapshot(hookOptions, ctx, agent)
+    : undefined
+  const compactionHookOptions = {
+    ...hookOptions,
+    ...(shadowRequirements === undefined ? {} : { shadowRequirements }),
+    ctx,
+    cwd,
+  }
   if (tokenBudgetHooksEnabled(hookOptions)) {
     const pre = await runCompactionHook(agent, 'PreCompact', trigger, {
-      ...hookOptions,
-      ctx,
-      cwd,
+      ...compactionHookOptions,
       signal: options.signal,
     })
     const preStop = hookStopReason(pre)
@@ -1346,9 +1358,7 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
     }
     if (tokenBudgetHooksEnabled(hookOptions)) {
       const post = await runCompactionHook(agent, 'PostCompact', trigger, {
-        ...hookOptions,
-        ctx,
-        cwd,
+        ...compactionHookOptions,
         signal: options.signal,
       })
       const postStop = hookStopReason(post)
