@@ -526,6 +526,15 @@ function buildRolloutEntries(session, options = {}) {
     ...CODEX_TRANSPORT_DEFAULTS,
     ...(options.transportConfig ?? presetConfigOverrides({})),
   }
+  const hasExplicitRequirements = options.requirementsLayers !== undefined
+    || options.requirementsPath !== undefined
+  const requirementsSource = hasExplicitRequirements
+    ? options
+    : options.requirementsSnapshot === true && options.transportConfig === undefined
+      ? undefined
+      : transportConfig
+  const requirementsLayers = requirementsSource?.requirementsLayers
+  const requirementsPath = requirementsSource?.requirementsPath
   const catalogSnapshot = snapshotModelCatalog({
     ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
     ...(options.modelCatalogJson === undefined ? {} : { modelCatalogJson: options.modelCatalogJson }),
@@ -561,8 +570,8 @@ function buildRolloutEntries(session, options = {}) {
     dshSkills: options.dshSkills,
     pathlessHostSkills: options.pathlessHostSkills,
     trustProject: options.trustProject === true,
-    requirementsLayers: options.requirementsLayers,
-    requirementsPath: options.requirementsPath,
+    requirementsLayers,
+    requirementsPath,
     exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier,
     tools: requestTools,
     transportConfig,
@@ -1193,6 +1202,8 @@ function buildRolloutEntries(session, options = {}) {
         dshSkills: options.dshSkills,
         pathlessHostSkills: options.pathlessHostSkills,
         trustProject: options.trustProject === true,
+        requirementsLayers,
+        requirementsPath,
         exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier,
         tools: requestTools,
         transportConfig,

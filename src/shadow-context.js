@@ -691,6 +691,8 @@ export function buildInitialShadowContext(options = {}) {
     pathlessHostSkills,
     includeUsage: profile?.includeSkillsUsageInstructions !== false,
     trustProject: options.trustProject === true,
+    requirementsLayers: options.requirementsLayers,
+    requirementsPath: options.requirementsPath,
   })
   const permissionsText = permissionTextFor(policy)
   const permissionsFragment = `<permissions instructions>\n${permissionsText}\n</permissions instructions>`

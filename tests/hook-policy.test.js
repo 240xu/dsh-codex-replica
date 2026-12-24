@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
@@ -27,6 +27,11 @@ globalThis.fetch = async () => {
 
 const markerCommand = (marker, output = '{}') =>
   `printf x >> ${JSON.stringify(marker)}; printf ${JSON.stringify(output)}`
+
+const hitCount = (path) => {
+  if (!existsSync(path)) return 0
+  return readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).length
+}
 
 const contextOutput = (event, text) => JSON.stringify({
   hookSpecificOutput: { hookEventName: event, additionalContext: text },
@@ -783,5 +788,202 @@ test('model observation hooks deny untrusted defaults and merge preset with bind
     assert.equal(existsSync(fixture.marker), true, 'model hooks did not follow dynamic preset changes')
   } finally {
     await fixture.cleanup()
+  }
+})
+
+test('preset propagates custom requirements', async () => {
+  const dir = await mkdtemp(join(isolatedTestEnv.temp, 'hook-policy-requirements-'))
+  const home = join(dir, 'codex-home')
+  const outputs = join(dir, 'outputs')
+  await mkdir(home, { recursive: true })
+  const requirementsPath = join(dir, 'requirements.toml')
+  const markers = {
+    session: join(dir, 'session.log'),
+    pre: join(dir, 'pre.log'),
+    post: join(dir, 'post.log'),
+  }
+  const layerMarkers = {
+    session: join(dir, 'layer-session.log'),
+    pre: join(dir, 'layer-pre.log'),
+    post: join(dir, 'layer-post.log'),
+  }
+  const allMarkers = [...Object.values(markers), ...Object.values(layerMarkers)]
+  const hookBlock = (event, marker) => [
+    `[[hooks.${event}]]`,
+    `[[hooks.${event}.hooks]]`,
+    'type = "command"',
+    `command = ${JSON.stringify(markerCommand(marker, '{}'))}`,
+    '',
+  ].join('\n')
+  const requirementsText = (targets = markers) => [
+    hookBlock('SessionStart', targets.session),
+    hookBlock('PreModelRequest', targets.pre),
+    hookBlock('PostModelRequest', targets.post),
+  ].join('\n')
+  await writeFile(requirementsPath, requirementsText(), 'utf8')
+  let sequence = 0
+  const run = async ({ pathOption = requirementsPath, requirementsLayers, config = {} } = {}) => {
+    resetPresetTransportConfig()
+    await Promise.all(allMarkers.map((marker) => rm(marker, { force: true })))
+    const host = makeHostContext(dir)
+    await applyHostPlugin(host.ctx, {
+      codexHome: home,
+      hooksEnabled: true,
+      hookOutputDir: outputs,
+      ...(pathOption === undefined ? {} : { requirementsPath: pathOption }),
+      ...(requirementsLayers === undefined ? {} : { requirementsLayers }),
+      ...config,
+    })
+    sequence += 1
+    const sessionId = `requirements-session-${sequence}`
+    const agent = {
+      id: `requirements-agent-${sequence}`,
+      session: {
+        id: sessionId,
+        header: { id: sessionId, cwd: dir, origin: 'user' },
+        snapshotEvents: () => [],
+        requestHeader: () => ({ config: { provider: 'codex-replica', model: 'gpt-5.5' } }),
+      },
+      inject() {},
+    }
+    for (const handler of host.listeners.get('agent/created') ?? []) {
+      await handler({ agent, source: 'startup', signal: undefined })
+    }
+    await runModelObservation(dir, { hooksEnabled: true }, sessionId)
+    return {
+      session: hitCount(markers.session),
+      pre: hitCount(markers.pre),
+      post: hitCount(markers.post),
+      layerSession: hitCount(layerMarkers.session),
+      layerPre: hitCount(layerMarkers.pre),
+      layerPost: hitCount(layerMarkers.post),
+    }
+  }
+  try {
+    const custom = await run()
+    let hits = custom.session
+    assert.equal(hits, 1)
+    hits = custom.pre
+    assert.equal(hits, 1)
+    hits = custom.post
+    assert.equal(hits, 1)
+    assert.equal(getPresetTransportConfig().requirementsPath, requirementsPath)
+    assert.equal(custom.layerSession, 0)
+    assert.equal(custom.layerPre, 0)
+    assert.equal(custom.layerPost, 0)
+
+    const emptyLayers = await run({ requirementsLayers: [] })
+    hits = emptyLayers.session
+    assert.equal(hits, 0)
+    hits = emptyLayers.pre
+    assert.equal(hits, 0)
+    hits = emptyLayers.post
+    assert.equal(hits, 0)
+
+    const layerText = requirementsText(layerMarkers)
+    const layered = await run({
+      requirementsLayers: [{ source: 'system', text: layerText }],
+    })
+    hits = layered.layerSession
+    assert.equal(hits, 1)
+    hits = layered.layerPre
+    assert.equal(hits, 1)
+    hits = layered.layerPost
+    assert.equal(hits, 1)
+    assert.equal(layered.session, 0)
+    assert.equal(layered.pre, 0)
+    assert.equal(layered.post, 0)
+
+    for (const disabledConfig of [{ hooksEnabled: false }, { hooks: false }]) {
+      const disabled = await run({ config: disabledConfig })
+      hits = disabled.session
+      assert.equal(hits, 0)
+      hits = disabled.pre
+      assert.equal(hits, 0)
+      hits = disabled.post
+      assert.equal(hits, 0)
+    }
+  } finally {
+    resetPresetTransportConfig()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('compaction hooks keep the preset custom requirements snapshot for Pre and Post', async () => {
+  const dir = await mkdtemp(join(isolatedTestEnv.temp, 'hook-policy-requirements-compaction-'))
+  const home = join(dir, 'codex-home')
+  const outputs = join(dir, 'outputs')
+  await mkdir(home, { recursive: true })
+  const requirementsPath = join(dir, 'requirements.toml')
+  const preMarker = join(dir, 'pre.log')
+  const postMarker = join(dir, 'post.log')
+  const hookBlock = (event, marker) => [
+    `[[hooks.${event}]]`,
+    `[[hooks.${event}.hooks]]`,
+    'type = "command"',
+    `command = ${JSON.stringify(markerCommand(marker, '{}'))}`,
+    '',
+  ].join('\n')
+  await writeFile(requirementsPath, [
+    hookBlock('PreCompact', preMarker),
+    hookBlock('PostCompact', postMarker),
+  ].join('\n'), 'utf8')
+  try {
+    resetPresetTransportConfig()
+    const host = makeHostContext(dir)
+    await applyHostPlugin(host.ctx, {
+      codexHome: home,
+      hooksEnabled: true,
+      hookOutputDir: outputs,
+      requirementsPath,
+    })
+    const events = []
+    const engine = {
+      async compactIfNeeded() { return null },
+      async compactRegion() { return {} },
+      async compactNow() {
+        // The compaction snapshot must keep the requirements captured at start.
+        setPresetTransportConfig({
+          hooksEnabled: true,
+          hookOutputDir: outputs,
+          requirementsLayers: [],
+          codexHome: home,
+        })
+        return { shadowedSeqs: [] }
+      },
+    }
+    const ctx = {
+      compaction: engine,
+      on() {},
+      effect(fn) { fn() },
+      get(name) { return name === 'compaction' ? engine : undefined },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    const agent = {
+      id: 'requirements-compact-agent',
+      model: { current: () => ({ provider: 'codex-replica', model: 'gpt-5.5' }) },
+      session: {
+        id: 'requirements-compact-session',
+        header: { id: 'requirements-compact-session', cwd: dir, origin: 'user' },
+        snapshotEvents: () => events,
+        surface: { nodes: [] },
+        eventAt: () => undefined,
+        requestHeader: () => ({ config: { provider: 'codex-replica', model: 'gpt-5.5' } }),
+        append(type, data, options = {}) {
+          const event = { type, data, seq: events.length, ...options }
+          events.push(event)
+          return event
+        },
+      },
+    }
+    applyCompaction(ctx, {})
+    await engine.compactNow(agent, new AbortController().signal)
+    let hits = hitCount(preMarker)
+    assert.equal(hits, 1)
+    hits = hitCount(postMarker)
+    assert.equal(hits, 1)
+  } finally {
+    resetPresetTransportConfig()
+    await rm(dir, { recursive: true, force: true })
   }
 })

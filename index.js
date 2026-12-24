@@ -79,6 +79,7 @@ export function apply(ctx, config = {}) {
     env: config.env,
     sessionFlagsToml: config.sessionFlagsToml,
     requirementsLayers: config.requirementsLayers,
+    requirementsPath: config.requirementsPath,
   })
   const tokenBudget = tokenBudgetFromConfig(config)
   setTokenBudgetRuntimeConfig(tokenBudget)
@@ -166,6 +167,7 @@ export function apply(ctx, config = {}) {
       rawConfig: config,
       sessionFlagsToml: config.sessionFlagsToml,
       requirementsLayers: config.requirementsLayers,
+      requirementsPath: config.requirementsPath,
     },
   })
   if (typeof ctx.on === 'function') {
@@ -200,6 +202,7 @@ export function apply(ctx, config = {}) {
       codexHome: config.codexHome,
       sessionFlagsToml: config.sessionFlagsToml,
       requirementsLayers: config.requirementsLayers,
+      requirementsPath: config.requirementsPath,
       hooksEnvMode: config.hooksEnvMode,
     })
   }

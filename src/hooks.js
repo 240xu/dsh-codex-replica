@@ -2679,6 +2679,17 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     : capturedTrustProject !== undefined
       ? capturedTrustProject === true
       : shadowPreset.hooksTrustProject === true
+  const hasExplicitRequirements = resolvedOptions.requirementsLayers !== undefined
+    || resolvedOptions.requirementsPath !== undefined
+  const requirementsSource = hasExplicitRequirements
+    ? resolvedOptions
+    : capturedHookConfig !== undefined
+      ? capturedHookConfig
+      : resolvedOptions.requirementsSnapshot === true
+        ? undefined
+        : shadowPreset
+  const effectiveRequirementsLayers = requirementsSource?.requirementsLayers
+  const effectiveRequirementsPath = requirementsSource?.requirementsPath
   const shadowOptions = {
     ...resolvedOptions,
     ...(transcriptAgentId === undefined ? {} : { agentId: transcriptAgentId }),
@@ -2688,6 +2699,8 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     ...(effectiveEnv === undefined ? {} : { env: effectiveEnv }),
     modelCatalogJson: catalogSnapshot,
     trustProject: effectiveTrustProject,
+    ...(effectiveRequirementsLayers === undefined ? {} : { requirementsLayers: effectiveRequirementsLayers }),
+    ...(effectiveRequirementsPath === undefined ? {} : { requirementsPath: effectiveRequirementsPath }),
     ...(capturedHookConfig === undefined ? {} : { transportConfig: capturedHookConfig }),
   }
   if (session !== undefined && session !== null) {
@@ -2732,9 +2745,11 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
   return null
 }
 
-function shadowTrustOptionsFor(options = {}) {
+function shadowSnapshotOptionsFor(options = {}) {
   return {
     ...(options.trustProject === undefined ? {} : { trustProject: options.trustProject === true }),
+    ...(options.requirementsLayers === undefined ? {} : { requirementsLayers: options.requirementsLayers }),
+    ...(options.requirementsPath === undefined ? {} : { requirementsPath: options.requirementsPath }),
     ...(options.rawConfig === undefined ? {} : { rawConfig: options.rawConfig }),
     ...(options.transportConfig === undefined ? {} : { transportConfig: options.transportConfig }),
   }
@@ -2882,7 +2897,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     ...hookBase(parentAgent, 'SubagentStart', currentModelFor(parentAgent, model), cwd, undefined, {
       permissionMode: hookPermissionMode(ctx, parentAgent, cwd),
       transcriptPath: await resolveTranscriptPath(ctx, childId, {
-        ...shadowTrustOptionsFor(options),
+        ...shadowSnapshotOptionsFor(options),
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(parentAgent, model),
@@ -2940,9 +2955,7 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
     ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
     ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
     ...(options.env === undefined ? {} : { env: options.env }),
-    ...shadowTrustOptionsFor(options),
-    ...(options.requirementsLayers === undefined ? {} : { requirementsLayers: options.requirementsLayers }),
-    ...(options.requirementsPath === undefined ? {} : { requirementsPath: options.requirementsPath }),
+    ...shadowSnapshotOptionsFor(options),
     ...(options.sessionFlagsToml === undefined ? {} : { sessionFlagsToml: options.sessionFlagsToml }),
   }
   const payload = {
@@ -3102,7 +3115,7 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
  */
 export function registerHooks(ctx, options = {}) {
   if (options.enabled === false) return
-  const shadowTrustCapture = shadowTrustOptionsFor(options)
+  const shadowSnapshotCapture = { ...shadowSnapshotOptionsFor(options), requirementsSnapshot: true }
   const model = options.model ?? 'gpt-5.5'
   runtimeHookEnv = {
     snapshot: { ...process.env },
@@ -3238,7 +3251,7 @@ export function registerHooks(ctx, options = {}) {
       ?? pending?.payloadCwd
       ?? hookToolCwd(rawName, args, cwd)
     const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id, {
-      ...shadowTrustCapture,
+      ...shadowSnapshotCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(agent, model),
@@ -3310,7 +3323,7 @@ export function registerHooks(ctx, options = {}) {
     const contexts = []
     for (const source of sources) {
       const transcriptPath = await resolveTranscriptPath(ctx, agent?.session?.id ?? agent?.id, {
-        ...shadowTrustCapture,
+        ...shadowSnapshotCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(agent, model),
@@ -3387,7 +3400,7 @@ export function registerHooks(ctx, options = {}) {
       const payload = hookBase(agent, 'Interrupt', currentModelFor(agent, model), cwd, turnId, {
         permissionMode: hookPermissionMode(ctx, agent, cwd),
         transcriptPath: await resolveTranscriptPath(ctx, session?.id, {
-          ...shadowTrustCapture,
+          ...shadowSnapshotCapture,
           hookOutputDir: options.hookOutputDir,
           cwd,
           model: currentModelFor(agent, model),
@@ -3443,7 +3456,7 @@ export function registerHooks(ctx, options = {}) {
       ...hookBase(agent, eventName, currentModelFor(agent, model), cwd, turnId, {
         includePermissionMode: false,
         transcriptPath: await resolveTranscriptPath(ctx, session?.id, {
-          ...shadowTrustCapture,
+          ...shadowSnapshotCapture,
           hookOutputDir: options.hookOutputDir,
           cwd,
           model: currentModelFor(agent, model),
@@ -3496,7 +3509,7 @@ export function registerHooks(ctx, options = {}) {
     const payload = {
       session_id: sessionId,
       transcript_path: await resolveTranscriptPath(ctx, sessionId, {
-        ...shadowTrustCapture,
+        ...shadowSnapshotCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(agent, model),
@@ -3540,7 +3553,7 @@ export function registerHooks(ctx, options = {}) {
     const parentSession = ctx.get?.('sessions')?.get?.(String(info.parentSessionId))
     const parentAgent = agentForSession(ctx, info.parentSessionId)
     const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId, {
-      ...shadowTrustCapture,
+      ...shadowSnapshotCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(agent, model),
@@ -3549,7 +3562,7 @@ export function registerHooks(ctx, options = {}) {
       isSubagent: isSubagentSessionHeader(parentSession?.header),
     })
     const agentTranscript = await resolveTranscriptPath(ctx, info.id, {
-      ...shadowTrustCapture,
+      ...shadowSnapshotCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(agent, model),
@@ -3628,7 +3641,7 @@ export function registerHooks(ctx, options = {}) {
       .join('\n')
     if (promptText.trim().length > 0) {
       const transcriptPath = await resolveTranscriptPath(ctx, payload.agent?.session?.id ?? payload.agent?.id, {
-        ...shadowTrustCapture,
+        ...shadowSnapshotCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(payload.agent, model, payload.modelSelection),
@@ -3685,7 +3698,7 @@ export function registerHooks(ctx, options = {}) {
     const sessionId = agentStateKey(exec.agent)
     const payloadCwd = hookToolCwd(exec.name, exec.arguments, cwd)
     const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
-      ...shadowTrustCapture,
+      ...shadowSnapshotCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(exec.agent, model),
@@ -3785,7 +3798,7 @@ export function registerHooks(ctx, options = {}) {
       ? hookToolCwd(effective.name, effective.arguments, cwd)
       : (typeof effective.cwd === 'string' && effective.cwd.length > 0 ? effective.cwd : cwd)
     const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
-      ...shadowTrustCapture,
+      ...shadowSnapshotCapture,
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(exec.agent, model),
@@ -3860,7 +3873,7 @@ export function registerHooks(ctx, options = {}) {
       ctx,
       isSubagent ? parentSessionId : agentSessionId,
       {
-        ...shadowTrustCapture,
+        ...shadowSnapshotCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(agent, model),
@@ -3874,7 +3887,7 @@ export function registerHooks(ctx, options = {}) {
     )
     const agentTranscriptPath = isSubagent
       ? await resolveTranscriptPath(ctx, agentSessionId, {
-        ...shadowTrustCapture,
+        ...shadowSnapshotCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(agent, model),

@@ -3654,6 +3654,8 @@ export async function* streamResponses(ctx, options, config = {}) {
     ...(config.codexHome === undefined ? {} : { codexHome: config.codexHome }),
     ...(config.codexProfile === undefined ? {} : { codexProfile: config.codexProfile }),
     ...(config.env === undefined ? {} : { env: config.env }),
+    ...(config.requirementsLayers === undefined ? {} : { requirementsLayers: config.requirementsLayers }),
+    ...(config.requirementsPath === undefined ? {} : { requirementsPath: config.requirementsPath }),
     rawConfig: config,
     transportConfig: config,
   }
@@ -3951,7 +3953,6 @@ export async function* streamResponses(ctx, options, config = {}) {
         hookOutputDir: config.hookOutputDir,
         codexProfile: config.codexProfile,
         sessionFlagsToml: config.sessionFlagsToml,
-        requirementsLayers: config.requirementsLayers,
         session,
         agent,
       }

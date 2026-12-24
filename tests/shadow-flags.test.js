@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { resolveTranscriptPath } from '../src/hooks.js'
+import { registerHooks, resolveTranscriptPath } from '../src/hooks.js'
 import { forgetShadowTranscript } from '../src/hook-rollout.js'
 import { applyCodexTransportDefaults, buildResponsesRequest } from '../src/responses-transport.js'
 import { resetPresetTransportConfig, setPresetTransportConfig } from '../src/preset-config.js'
@@ -361,4 +361,334 @@ test('shadow honors captured project trust', async (t) => {
     expectedHasSkill: false,
     label: 'explicit true',
   })
+})
+
+test('shadow honors custom requirements path, layers and captured snapshot', async (t) => {
+  t.after(resetPresetTransportConfig)
+  const root = await mkdtemp(join(isolatedTestEnv.temp, 'shadow-requirements-'))
+  const project = join(root, 'project')
+  const codexHome = join(root, 'codex-home')
+  const hookOutputDir = join(root, 'hook-outputs')
+  const marketplace = join(root, 'marketplace')
+  const otherMarketplace = join(root, 'other-marketplace')
+  await mkdir(join(project, '.git'), { recursive: true })
+  await mkdir(join(codexHome, 'plugins', 'cache', 'local', 'demo', 'local', '.codex-plugin'), { recursive: true })
+  await mkdir(join(codexHome, 'plugins', 'cache', 'local', 'demo', 'local', 'skills', 'req-skill'), { recursive: true })
+  await mkdir(marketplace, { recursive: true })
+  await mkdir(otherMarketplace, { recursive: true })
+  await writeFile(join(project, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+  const pluginRoot = join(codexHome, 'plugins', 'cache', 'local', 'demo', 'local')
+  await writeFile(join(pluginRoot, '.codex-plugin', 'plugin.json'), JSON.stringify({
+    name: 'demo',
+    version: '1.0.0',
+    skills: ['./skills'],
+  }), 'utf8')
+  await writeFile(join(pluginRoot, 'skills', 'req-skill', 'SKILL.md'), [
+    '---',
+    'name: req-skill',
+    'description: Requirement skill',
+    '---',
+    '',
+    '# req-skill',
+    '',
+  ].join('\n'), 'utf8')
+  await writeFile(join(codexHome, 'config.toml'), [
+    '[skills.bundled]',
+    'enabled = false',
+    '',
+    '[plugins."demo@local"]',
+    'enabled = true',
+    '',
+    '[marketplaces.local]',
+    'source_type = "local"',
+    `source = ${JSON.stringify(marketplace)}`,
+    '',
+  ].join('\n'), 'utf8')
+  const restrictedRequirements = (allowedPath) => [
+    '[marketplaces]',
+    'restrict_to_allowed_sources = true',
+    '',
+    '[marketplaces.allowed_sources.only]',
+    'source = "local"',
+    `path = ${JSON.stringify(allowedPath)}`,
+    '',
+  ].join('\n')
+  const denyPath = join(root, 'requirements-deny.toml')
+  const allowPath = join(root, 'requirements-allow.toml')
+  await writeFile(denyPath, restrictedRequirements(otherMarketplace), 'utf8')
+  await writeFile(allowPath, restrictedRequirements(marketplace), 'utf8')
+  const allowLayer = { source: 'system', text: restrictedRequirements(marketplace) }
+  const denyLayer = { source: 'system', text: restrictedRequirements(otherMarketplace) }
+  const sessionIds = []
+  t.after(() => {
+    for (const sessionId of sessionIds) forgetShadowTranscript(sessionId, { hookOutputDir })
+  })
+  const events = [
+    { seq: 0, time: 1000, type: 'turn/start', data: { turn: 1 } },
+    {
+      seq: 1,
+      time: 1100,
+      type: 'user/message',
+      data: {
+        id: 'shadow-requirements-user',
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'go' }],
+      },
+    },
+    { seq: 2, time: 1200, type: 'compaction/start', data: {} },
+    { seq: 3, time: 1300, type: 'compaction/end', data: {} },
+  ]
+  const hasRequirementSkill = (texts) => texts.some((text) => text.includes('- demo:req-skill'))
+  const mainHasSkill = ({ requirementsPath, requirementsLayers } = {}) => {
+    const body = buildResponsesRequest({
+      model: MODEL,
+      system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written.',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
+    }, {
+      ...applyCodexTransportDefaults({}),
+      skillsInstructions: true,
+      codexHome,
+      env: {},
+      __cwd: project,
+      hooksTrustProject: false,
+      ...(requirementsPath === undefined ? {} : { requirementsPath }),
+      ...(requirementsLayers === undefined ? {} : { requirementsLayers }),
+    })
+    return hasRequirementSkill(contentTexts(body.input))
+  }
+  const readShadowSkill = async ({ sessionId, options = {}, fresh = true }) => {
+    if (!sessionIds.includes(sessionId)) sessionIds.push(sessionId)
+    if (fresh) forgetShadowTranscript(sessionId, { hookOutputDir })
+    const session = makeSession(sessionId, project)
+    session.snapshotEvents = () => events
+    const transcriptPath = await resolveTranscriptPath(makeCtx(session), sessionId, {
+      session,
+      cwd: project,
+      model: MODEL,
+      policy: { mode: 'read-only', workspaceRoot: project, approval: 'ask' },
+      environmentTimezone: 'UTC',
+      hookOutputDir,
+      codexHome,
+      env: {},
+      ...options,
+    })
+    const entries = (await readFile(transcriptPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+    const initialHasSkill = contentTexts(
+      entries
+        .filter((entry) => entry.type === 'response_item' && entry.payload?.type === 'message')
+        .map((entry) => entry.payload),
+    ).some((text) => text.includes('- demo:req-skill'))
+    const compactedEntries = entries.filter((entry) => entry.type === 'compacted')
+    const replacementHasSkill = compactedEntries.some((entry) =>
+      contentTexts(entry.payload?.replacement_history ?? []).some((text) => text.includes('- demo:req-skill')))
+    return { initialHasSkill, replacementHasSkill, compactedEntries: compactedEntries.length }
+  }
+  const assertPolicy = async ({ sessionId, preset, options = {}, required, expectedHasSkill, fresh = true, label }) => {
+    setPresetTransportConfig({ ...(preset ?? {}) })
+    const shadow = await readShadowSkill({ sessionId, options, fresh })
+    const main = mainHasSkill(required)
+    assert.equal(main, expectedHasSkill, `${label}: main request skill visibility`)
+    assert.equal(shadow.initialHasSkill, main, `${label}: shadow initial skills must match main request`)
+    assert.ok(shadow.compactedEntries > 0, `${label}: shadow transcript must include compaction replacement`)
+    assert.equal(shadow.replacementHasSkill, main, `${label}: shadow rebuilt instructions must match main request`)
+    const hits = Number(!shadow.initialHasSkill && !shadow.replacementHasSkill)
+    assert.equal(hits, expectedHasSkill ? 0 : 1, `${label}: requirement policy hits`)
+    return shadow
+  }
+
+  // Preset fallback uses the custom requirements path for initial and rebuilt shadows.
+  await assertPolicy({
+    sessionId: 'shadow-req-preset-deny',
+    preset: { requirementsPath: denyPath },
+    required: { requirementsPath: denyPath },
+    expectedHasSkill: false,
+    label: 'preset requirementsPath hides skill',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-preset-allow',
+    preset: { requirementsPath: allowPath },
+    required: { requirementsPath: allowPath },
+    expectedHasSkill: true,
+    label: 'preset requirementsPath allows skill',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-preset-layers-deny',
+    preset: { requirementsLayers: [denyLayer] },
+    required: { requirementsLayers: [denyLayer] },
+    expectedHasSkill: false,
+    label: 'preset requirementsLayers fallback hides skill',
+  })
+
+  // Explicit requirementsLayers wins over path, including an explicit empty stack.
+  await assertPolicy({
+    sessionId: 'shadow-req-empty-layers',
+    preset: { requirementsPath: denyPath },
+    options: { requirementsLayers: [] },
+    required: { requirementsLayers: [] },
+    expectedHasSkill: true,
+    label: 'explicit empty layers win over path',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-layer-allow',
+    preset: { requirementsPath: denyPath },
+    options: { requirementsLayers: [allowLayer] },
+    required: { requirementsLayers: [allowLayer] },
+    expectedHasSkill: true,
+    label: 'explicit allow layer wins over deny path',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-layer-deny',
+    preset: { requirementsPath: allowPath },
+    options: { requirementsLayers: [denyLayer] },
+    required: { requirementsLayers: [denyLayer] },
+    expectedHasSkill: false,
+    label: 'explicit deny layer wins over allow path',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-empty-layers-over-captured-path',
+    preset: { requirementsPath: allowPath },
+    options: { transportConfig: { requirementsPath: denyPath }, requirementsLayers: [] },
+    required: { requirementsLayers: [] },
+    expectedHasSkill: true,
+    label: 'explicit empty layers win over captured path',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-explicit-path-over-preset-layers',
+    preset: { requirementsLayers: [allowLayer] },
+    options: { requirementsPath: denyPath },
+    required: { requirementsPath: denyPath },
+    expectedHasSkill: false,
+    label: 'explicit path ignores opposing preset layers',
+  })
+
+  // Captured transportConfig/rawConfig snapshots win over opposing presets.
+  await assertPolicy({
+    sessionId: 'shadow-req-captured-transport-deny',
+    preset: { requirementsPath: allowPath },
+    options: { transportConfig: { requirementsPath: denyPath } },
+    required: { requirementsPath: denyPath },
+    expectedHasSkill: false,
+    label: 'captured transportConfig deny vs preset allow',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-captured-raw-allow',
+    preset: { requirementsPath: denyPath },
+    options: { rawConfig: { requirementsPath: allowPath } },
+    required: { requirementsPath: allowPath },
+    expectedHasSkill: true,
+    label: 'captured rawConfig allow vs preset deny',
+  })
+
+  // A captured snapshot without requirements fields must not read a later
+  // global preset's requirements path.
+  await assertPolicy({
+    sessionId: 'shadow-req-captured-no-requirements',
+    preset: { requirementsPath: denyPath },
+    options: { transportConfig: { codexHome, env: {} } },
+    required: {},
+    expectedHasSkill: true,
+    label: 'captured snapshot without requirements ignores later preset',
+  })
+
+  // Rebuilding after a preset switch keeps the captured requirements snapshot.
+  await assertPolicy({
+    sessionId: 'shadow-req-rebuild-deny-before',
+    preset: { requirementsPath: denyPath },
+    options: { transportConfig: { requirementsPath: denyPath } },
+    required: { requirementsPath: denyPath },
+    expectedHasSkill: false,
+    label: 'captured deny before preset switch',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-rebuild-deny-after',
+    preset: { requirementsPath: allowPath },
+    options: { transportConfig: { requirementsPath: denyPath } },
+    required: { requirementsPath: denyPath },
+    expectedHasSkill: false,
+    fresh: false,
+    label: 'captured deny after preset switch',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-rebuild-allow-before',
+    preset: { requirementsPath: allowPath },
+    options: { transportConfig: { requirementsPath: allowPath } },
+    required: { requirementsPath: allowPath },
+    expectedHasSkill: true,
+    label: 'captured allow before preset switch',
+  })
+  await assertPolicy({
+    sessionId: 'shadow-req-rebuild-allow-after',
+    preset: { requirementsPath: denyPath },
+    options: { transportConfig: { requirementsPath: allowPath } },
+    required: { requirementsPath: allowPath },
+    expectedHasSkill: true,
+    fresh: false,
+    label: 'captured allow after preset switch',
+  })
+
+  // A hook registration without custom requirements snapshots that absence;
+  // a later preset reload must not change its shadow skill policy.
+  const registeredSessionId = 'shadow-req-registered-snapshot'
+  sessionIds.push(registeredSessionId)
+  forgetShadowTranscript(registeredSessionId, { hookOutputDir })
+  resetPresetTransportConfig()
+  const payloadPath = join(root, 'session-start-payload.json')
+  await writeFile(join(codexHome, 'hooks.json'), JSON.stringify({
+    hooks: {
+      SessionStart: [{
+        hooks: [{
+          type: 'command',
+          command: `cat > ${JSON.stringify(payloadPath)}; printf '{}'`,
+        }],
+      }],
+    },
+  }), 'utf8')
+  const listeners = new Map()
+  registerHooks({
+    on(event, handler) {
+      listeners.set(event, handler)
+      return () => {}
+    },
+    get(name) {
+      if (name === 'sessions') return { get: () => undefined }
+      if (name === 'agents') return { get: () => undefined, list: () => [] }
+      return undefined
+    },
+    workingDirectory: { async ensure() { return project } },
+  }, {
+    model: MODEL,
+    bypassHookTrust: true,
+    hookOutputDir,
+    codexHome,
+  })
+  setPresetTransportConfig({ codexHome, env: {}, requirementsPath: denyPath })
+  const registeredAgent = {
+    id: registeredSessionId,
+    session: {
+      id: registeredSessionId,
+      header: { id: registeredSessionId, cwd: project, origin: 'user' },
+      snapshotEvents: () => [],
+      requestHeader: () => ({ config: { provider: 'openai-codex', model: MODEL } }),
+    },
+    inject() {},
+  }
+  await listeners.get('agent/created')({ agent: registeredAgent, source: 'startup', signal: undefined })
+  const payload = JSON.parse(await readFile(payloadPath, 'utf8'))
+  assert.ok(payload.transcript_path, 'SessionStart hook payload must include a shadow transcript path')
+  const registeredEntries = (await readFile(payload.transcript_path, 'utf8'))
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+  const registeredHasSkill = contentTexts(
+    registeredEntries
+      .filter((entry) => entry.type === 'response_item' && entry.payload?.type === 'message')
+      .map((entry) => entry.payload),
+  ).some((text) => text.includes('- demo:req-skill'))
+  assert.equal(registeredHasSkill, true, 'registered hook shadow must ignore later preset requirements')
 })
