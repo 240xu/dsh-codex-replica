@@ -301,6 +301,7 @@ export function apply(ctx, config = {}) {
         binding.environmentTimezone
           ?? binding.environment_timezone
           ?? (binding.auth === 'subscription' ? 'auto' : undefined),
+        binding.auth,
       ))
       const transport = resolveTransport(binding)
       if (transport === 'responses') {

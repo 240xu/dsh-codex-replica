@@ -956,3 +956,261 @@ test('subagent stop keeps parent and child shadow timezones on their assigned pr
     else process.env.TZ = previousTz
   }
 })
+
+test('API key auto aliases stay local', async () => {
+  const previousTz = process.env.TZ
+  process.env.TZ = 'Asia/Shanghai'
+  const proxy = 'http://127.0.0.1:56101/'
+  const profileDir = await mkdtemp(join(process.env.DSH_HOME, 'profile-api-auto-tz-'))
+  const stateDir = join(profileDir, 'state', 'codex-subscription')
+  await mkdir(stateDir, { recursive: true })
+  await writeFile(join(stateDir, 'account-proxies.json'), JSON.stringify({
+    version: 1,
+    defaultProxy: proxy,
+    accounts: {},
+  }))
+  const cacheDir = join(process.env.DSH_HOME, 'state', 'codex-replica')
+  await mkdir(cacheDir, { recursive: true })
+  const cacheKey = createHash('sha256').update(proxy).digest('hex').slice(0, 32)
+  await writeFile(join(cacheDir, 'proxy-timezones.json'), JSON.stringify({
+    [cacheKey]: { timezone: 'America/Los_Angeles', checkedAt: Date.now() },
+  }))
+
+  const { apply } = await import('../src/provider-entry.js')
+  const {
+    environmentTimezoneProxyModeForProvider,
+    getConfiguredEnvironmentTimezone,
+    resetPresetTransportConfig,
+    resetResolvedEnvironmentTimezonesForTest,
+    setPresetTransportConfig,
+  } = await import('../src/preset-config.js')
+  const { resetProxyTimezoneCacheForTest } = await import('../src/proxy-timezone.js')
+  const { registerContext } = await import('../src/context.js')
+  const { resolveShadowEnvironmentTimezone } = await import('../src/shadow-context.js')
+  resetPresetTransportConfig()
+  resetResolvedEnvironmentTimezonesForTest()
+  resetProxyTimezoneCacheForTest({ reloadDisk: true })
+  setPresetTransportConfig({ environmentTimezone: 'auto', env: process.env })
+
+  const aliases = ['auto', 'proxy', 'from-proxy', 'proxy-timezone']
+  const apiAliases = aliases.map((alias) => ({
+    provider: `api-${alias}`,
+    upstreamProvider: 'wbcn',
+    baseURL: 'https://gateway.example/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    environmentTimezone: alias,
+  }))
+  const subscriptionBinding = {
+    provider: 'sub-default',
+    upstreamProvider: 'openai-codex',
+    auth: 'subscription',
+  }
+  const staticBinding = {
+    provider: 'api-utc',
+    upstreamProvider: 'wbcn',
+    baseURL: 'https://gateway.example/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    environmentTimezone: 'UTC',
+  }
+  const contextCtx = () => ({
+    on(event, handler) { listeners.set(event, handler) },
+    get(name) {
+      if (name === 'workingDirectory') return { async ensure() { return process.cwd() } }
+      if (name === 'profileContext') return { dir: profileDir }
+      if (name === 'credentials') return { async readRecord() { return { payload: {} } } }
+      return undefined
+    },
+  })
+  const listeners = new Map()
+  const state = {
+    startInjected: new Set(),
+    modes: new Map(),
+    lastModes: new Map(),
+    fingerprints: new Map(),
+    snapshots: new Map(),
+  }
+  const runPreStep = async (provider, sessionId) => {
+    const agent = {
+      id: `${sessionId}-agent`,
+      model: { current: () => ({ provider }) },
+      session: { id: sessionId, header: { origin: 'user' }, snapshotEvents: () => [] },
+    }
+    const result = await listeners.get('agent/pre-step')(
+      { agent, modelSelection: { provider }, messages: [], signal: undefined },
+      async () => ({
+        kind: 'enter',
+        messages: [{ id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    )
+    const context = result.messages.find((message) => message.source?.kind === 'codex-context')
+    assert.ok(context)
+    return context.content.map((part) => part.text ?? '').join('\n')
+  }
+  const runShadow = async (provider, sessionId) => {
+    const session = {
+      id: sessionId,
+      header: { origin: 'user' },
+      requestHeader: () => ({ config: { provider } }),
+      snapshotEvents: () => [],
+    }
+    const agent = {
+      id: `${sessionId}-agent`,
+      model: { current: () => ({ provider }) },
+      session,
+    }
+    return await resolveShadowEnvironmentTimezone(contextCtx(), sessionId, {
+      agent,
+      session,
+      rawConfig: { environmentTimezone: 'auto', env: process.env },
+    })
+  }
+  const applyPreferences = (bindings) => {
+    let dispose
+    const ctx = {
+      llm: { registerAdapter() { return () => {} } },
+      effect(callback) { dispose = callback() },
+    }
+    apply(ctx, { bindings })
+    assert.equal(typeof dispose, 'function')
+    return dispose
+  }
+
+  try {
+    registerContext(contextCtx(), state, { rawConfig: { environmentTimezone: 'auto', env: process.env } })
+    const disposeBindings = applyPreferences([...apiAliases, subscriptionBinding, staticBinding])
+    try {
+      for (const binding of apiAliases) {
+        assert.equal(
+          environmentTimezoneProxyModeForProvider(binding.provider),
+          undefined,
+          `${binding.provider} auto alias must stay local`,
+        )
+        const mainText = await runPreStep(binding.provider, `api-main-${binding.provider}`)
+        assert.match(mainText, /<timezone>Asia\/Shanghai<\/timezone>/)
+        assert.doesNotMatch(mainText, /<timezone>America\/Los_Angeles<\/timezone>/)
+        assert.equal(await runShadow(binding.provider, `api-shadow-${binding.provider}`), 'Asia/Shanghai')
+      }
+      assert.equal(environmentTimezoneProxyModeForProvider('sub-default'), 'bridge')
+      const subMain = await runPreStep('sub-default', 'sub-main-bound')
+      assert.match(subMain, /<timezone>America\/Los_Angeles<\/timezone>/)
+      assert.equal(await runShadow('sub-default', 'sub-shadow-bound'), 'America/Los_Angeles')
+
+      assert.equal(environmentTimezoneProxyModeForProvider('api-utc'), undefined)
+      assert.equal(getConfiguredEnvironmentTimezone('api-utc'), 'UTC')
+      const utcMain = await runPreStep('api-utc', 'utc-main-bound')
+      assert.match(utcMain, /<timezone>UTC<\/timezone>/)
+      assert.equal(await runShadow('api-utc', 'utc-shadow-bound'), 'UTC')
+
+      disposeBindings()
+      assert.equal(environmentTimezoneProxyModeForProvider('sub-default'), undefined)
+      assert.equal(getConfiguredEnvironmentTimezone('api-utc'), 'auto')
+      const subMainUnbound = await runPreStep('sub-default', 'sub-main-unbound')
+      assert.match(subMainUnbound, /<timezone>Asia\/Shanghai<\/timezone>/)
+      assert.doesNotMatch(subMainUnbound, /<timezone>America\/Los_Angeles<\/timezone>/)
+      assert.equal(await runShadow('sub-default', 'sub-shadow-unbound'), 'Asia/Shanghai')
+
+      // Rebind the same provider as an API-key route, then rebind it back to
+      // a subscription while the previous binding's disposer is still live.
+      const disposeApiSwitch = applyPreferences([{
+        provider: 'sub-default',
+        upstreamProvider: 'wbcn',
+        baseURL: 'https://gateway.example/v1',
+        apiKeyEnv: 'WBCN_API_KEY',
+        environmentTimezone: 'auto',
+      }])
+      try {
+        assert.equal(environmentTimezoneProxyModeForProvider('sub-default'), undefined)
+        assert.match(await runPreStep('sub-default', 'switch-main-api'), /<timezone>Asia\/Shanghai<\/timezone>/)
+        assert.equal(await runShadow('sub-default', 'switch-shadow-api'), 'Asia/Shanghai')
+
+        const disposeSubscriptionSwitch = applyPreferences([subscriptionBinding])
+        try {
+          assert.equal(environmentTimezoneProxyModeForProvider('sub-default'), 'bridge')
+          assert.equal(await runShadow('sub-default', 'switch-shadow-sub'), 'America/Los_Angeles')
+          disposeApiSwitch()
+          assert.equal(
+            environmentTimezoneProxyModeForProvider('sub-default'),
+            'bridge',
+            'old API-key disposer must not remove the newer subscription registration',
+          )
+          assert.equal(await runShadow('sub-default', 'switch-shadow-sub-2'), 'America/Los_Angeles')
+          disposeSubscriptionSwitch()
+          assert.equal(environmentTimezoneProxyModeForProvider('sub-default'), undefined)
+        } finally {
+          disposeSubscriptionSwitch()
+        }
+      } finally {
+        disposeApiSwitch()
+      }
+    } finally {
+      disposeBindings()
+    }
+  } finally {
+    resetPresetTransportConfig()
+    resetResolvedEnvironmentTimezonesForTest()
+    resetProxyTimezoneCacheForTest()
+    if (previousTz === undefined) delete process.env.TZ
+    else process.env.TZ = previousTz
+  }
+})
+
+test('bridge timezone registration disposal is owned and auth-aware', async () => {
+  const {
+    environmentTimezoneProxyModeForProvider,
+    getConfiguredEnvironmentTimezone,
+    registerBridgeEnvironmentTimezone,
+    resetPresetTransportConfig,
+  } = await import('../src/preset-config.js')
+  resetPresetTransportConfig()
+  const mode = (provider) => environmentTimezoneProxyModeForProvider(provider)
+  try {
+    const firstOwned = registerBridgeEnvironmentTimezone('owned-bridge', 'auto')
+    const secondOwned = registerBridgeEnvironmentTimezone('owned-bridge', 'auto')
+    assert.equal(mode('owned-bridge'), 'bridge')
+    firstOwned()
+    assert.equal(mode('owned-bridge'), 'bridge')
+    assert.equal(getConfiguredEnvironmentTimezone('owned-bridge'), 'auto')
+    secondOwned()
+    assert.equal(mode('owned-bridge'), undefined)
+    assert.equal(getConfiguredEnvironmentTimezone('owned-bridge'), undefined)
+
+    const disposeApiAuto = registerBridgeEnvironmentTimezone('api-own', 'proxy', 'api-key')
+    assert.equal(mode('api-own'), undefined)
+    assert.equal(getConfiguredEnvironmentTimezone('api-own'), undefined)
+    disposeApiAuto()
+
+    const disposeApiStatic = registerBridgeEnvironmentTimezone('api-utc', 'UTC', 'api-key')
+    assert.equal(mode('api-utc'), undefined)
+    assert.equal(getConfiguredEnvironmentTimezone('api-utc'), 'UTC')
+    disposeApiStatic()
+    assert.equal(getConfiguredEnvironmentTimezone('api-utc'), undefined)
+
+    const disposeLegacy = registerBridgeEnvironmentTimezone('legacy-auto', 'from-proxy')
+    assert.equal(mode('legacy-auto'), 'bridge')
+    disposeLegacy()
+    assert.equal(mode('legacy-auto'), undefined)
+
+    const disposeSubscription = registerBridgeEnvironmentTimezone('sub-own', 'auto', 'subscription')
+    assert.equal(mode('sub-own'), 'bridge')
+    disposeSubscription()
+    assert.equal(mode('sub-own'), undefined)
+
+    const oldApi = registerBridgeEnvironmentTimezone('switch-to-sub', 'auto', 'api-key')
+    const newSubscription = registerBridgeEnvironmentTimezone('switch-to-sub', 'auto', 'subscription')
+    assert.equal(mode('switch-to-sub'), 'bridge')
+    oldApi()
+    assert.equal(mode('switch-to-sub'), 'bridge')
+    newSubscription()
+    assert.equal(mode('switch-to-sub'), undefined)
+
+    const oldSubscription = registerBridgeEnvironmentTimezone('switch-to-api', 'auto', 'subscription')
+    const newApi = registerBridgeEnvironmentTimezone('switch-to-api', 'auto', 'api-key')
+    assert.equal(mode('switch-to-api'), undefined)
+    oldSubscription()
+    assert.equal(mode('switch-to-api'), undefined)
+    newApi()
+    assert.equal(getConfiguredEnvironmentTimezone('switch-to-api'), undefined)
+  } finally {
+    resetPresetTransportConfig()
+  }
+})

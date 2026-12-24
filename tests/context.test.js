@@ -1195,6 +1195,45 @@ test('codex-skills catalog user message is emitted only for bridge providers', a
           message.role === 'developer'
           && message.content?.some((part) => part.text?.includes('<codex_skills_catalog>'))), false)
       }
+
+      disposeBridge()
+      const unregistered = await runForProvider('custom-bridge')
+      assert.equal(
+        unregistered.messages.some((message) => message.source?.kind === 'codex-skills'),
+        false,
+        'custom-bridge must stop publishing the catalog after unregistering',
+      )
+
+      const { apply } = await import('../src/provider-entry.js')
+      const { environmentTimezoneProxyModeForProvider } = await import('../src/preset-config.js')
+      let disposeApply
+      const bridgeCtx = {
+        llm: { registerAdapter() { return () => {} } },
+        effect(callback) { disposeApply = callback() },
+      }
+      apply(bridgeCtx, {
+        bindings: [{
+          provider: 'custom-api-bridge',
+          upstreamProvider: 'wbcn',
+          baseURL: 'https://gateway.example/v1',
+          apiKeyEnv: 'WBCN_API_KEY',
+          environmentTimezone: 'auto',
+        }],
+      })
+      try {
+        assert.equal(environmentTimezoneProxyModeForProvider('custom-api-bridge'), undefined)
+        const apiResult = await runForProvider('custom-api-bridge')
+        const apiCatalog = apiResult.messages.find((message) => message.source?.kind === 'codex-skills')
+        assert.ok(apiCatalog, 'custom API-key alias under auto should publish the catalog')
+      } finally {
+        disposeApply()
+      }
+      const unregisteredApi = await runForProvider('custom-api-bridge')
+      assert.equal(
+        unregisteredApi.messages.some((message) => message.source?.kind === 'codex-skills'),
+        false,
+        'custom API-key alias must stop publishing the catalog after unbinding',
+      )
     } finally {
       disposeBridge()
       resetPresetTransportConfig()

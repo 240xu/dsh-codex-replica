@@ -23,6 +23,7 @@ import {
   getConfiguredEnvironmentTimezone,
   getConfiguredReviewModel,
   getPresetTransportConfig,
+  isRegisteredBridgeProvider,
   rememberResolvedEnvironmentTimezone,
   resolveAgentProvider,
 } from './preset-config.js'
@@ -934,7 +935,7 @@ function isBridgeSkillsProvider(provider, ctx) {
   if (provider === 'codex-replica' || provider === 'codex-replica-subscription') return true
   if (provider.startsWith('codex-replica-') || provider.startsWith('codex-replica.')) return true
   try {
-    if (environmentTimezoneProxyModeForProvider(provider) === 'bridge') return true
+    if (isRegisteredBridgeProvider(provider)) return true
   } catch {
     // Fall through to preset binding hints.
   }
@@ -946,21 +947,6 @@ function isBridgeSkillsProvider(provider, ctx) {
     }
   } catch {
     // Provider metadata is unavailable in minimal compositions.
-  }
-  try {
-    const configuredTimezone = getConfiguredEnvironmentTimezone(provider)
-    const presetTimezone = getPresetTransportConfig()?.environmentTimezone
-    if (typeof configuredTimezone === 'string'
-      && configuredTimezone.length > 0
-      && !isAutoEnvironmentTimezone(configuredTimezone)
-      && (typeof presetTimezone !== 'string'
-        || presetTimezone.length === 0
-        || isAutoEnvironmentTimezone(presetTimezone)
-        || configuredTimezone !== presetTimezone)) {
-      return true
-    }
-  } catch {
-    // Fall through to preset binding hints.
   }
   const preset = getPresetTransportConfig() ?? {}
   if (Array.isArray(preset.bridgeProviders) && preset.bridgeProviders.includes(provider)) return true

@@ -10,7 +10,7 @@ import { isAutoEnvironmentTimezone } from './environment-timezone.js'
 
 let presetTransportConfig = {}
 const bridgeReviewModels = new Map()
-const bridgeEnvironmentTimezones = new Map()
+const bridgeEnvironmentRegistrations = new Map()
 const resolvedEnvironmentTimezones = new Map()
 // Native dsh-codex-subscription provider. Selecting it directly (instead of a
 // bridge binding) still routes traffic through the subscription account proxy,
@@ -49,26 +49,44 @@ export function subscriptionProviderConfig(provider) {
   return undefined
 }
 
-export function registerBridgeEnvironmentTimezone(provider, value) {
+function activeBridgeEnvironmentTimezone(provider) {
+  if (typeof provider !== 'string' || provider.length === 0) return undefined
+  const registrations = bridgeEnvironmentRegistrations.get(provider)
+  if (!Array.isArray(registrations) || registrations.length === 0) return undefined
+  return registrations[registrations.length - 1].value
+}
+
+export function isRegisteredBridgeProvider(provider) {
+  if (typeof provider !== 'string' || provider.length === 0) return false
+  const registrations = bridgeEnvironmentRegistrations.get(provider)
+  return Array.isArray(registrations) && registrations.length > 0
+}
+
+export function registerBridgeEnvironmentTimezone(provider, value, auth) {
   if (typeof provider !== 'string' || provider.length === 0) return () => {}
-  const normalized = typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
-  const had = bridgeEnvironmentTimezones.has(provider)
-  const previous = bridgeEnvironmentTimezones.get(provider)
-  if (normalized !== undefined) bridgeEnvironmentTimezones.set(provider, normalized)
-  else bridgeEnvironmentTimezones.delete(provider)
+  const trimmed = typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+  // API-key routes stay on the host clock even when a binding carries an
+  // automatic timezone alias. Static IANA overrides, subscription defaults and
+  // legacy two-argument registrations keep their existing behavior.
+  const normalized = auth === 'api-key' && trimmed !== undefined && isAutoEnvironmentTimezone(trimmed)
+    ? undefined
+    : trimmed
+  const registration = { value: normalized }
+  const registrations = bridgeEnvironmentRegistrations.get(provider) ?? []
+  registrations.push(registration)
+  bridgeEnvironmentRegistrations.set(provider, registrations)
   return () => {
-    if (normalized !== undefined) {
-      if (bridgeEnvironmentTimezones.get(provider) !== normalized) return
-      if (had) bridgeEnvironmentTimezones.set(provider, previous)
-      else bridgeEnvironmentTimezones.delete(provider)
-    } else if (had && !bridgeEnvironmentTimezones.has(provider)) {
-      bridgeEnvironmentTimezones.set(provider, previous)
-    }
+    const current = bridgeEnvironmentRegistrations.get(provider)
+    if (!Array.isArray(current)) return
+    const index = current.indexOf(registration)
+    if (index === -1) return
+    current.splice(index, 1)
+    if (current.length === 0) bridgeEnvironmentRegistrations.delete(provider)
   }
 }
 
 export function getConfiguredEnvironmentTimezone(provider) {
-  const bridge = typeof provider === 'string' ? bridgeEnvironmentTimezones.get(provider) : undefined
+  const bridge = activeBridgeEnvironmentTimezone(provider)
   if (typeof bridge === 'string' && bridge.trim().length > 0 && !isAutoEnvironmentTimezone(bridge)) {
     return bridge
   }
@@ -91,7 +109,7 @@ export function getConfiguredEnvironmentTimezone(provider) {
 export function environmentTimezoneProxyModeForProvider(provider) {
   if (typeof provider !== 'string' || provider.length === 0) return undefined
   if (nativeSubscriptionProviders.has(provider)) return 'native'
-  const bridge = bridgeEnvironmentTimezones.get(provider)
+  const bridge = activeBridgeEnvironmentTimezone(provider)
   if (typeof bridge === 'string' && isAutoEnvironmentTimezone(bridge)) return 'bridge'
   return undefined
 }
@@ -103,7 +121,8 @@ export function getDefaultConfiguredEnvironmentTimezone() {
   if (typeof preset === 'string' && preset.trim().length > 0 && !isAutoEnvironmentTimezone(preset)) {
     return preset
   }
-  for (const value of bridgeEnvironmentTimezones.values()) {
+  for (const registrations of bridgeEnvironmentRegistrations.values()) {
+    const value = registrations[registrations.length - 1]?.value
     if (typeof value === 'string' && value.trim().length > 0 && !isAutoEnvironmentTimezone(value)) {
       return value
     }
@@ -111,7 +130,8 @@ export function getDefaultConfiguredEnvironmentTimezone() {
   if (typeof preset === 'string' && preset.trim().length > 0) {
     return preset
   }
-  for (const value of bridgeEnvironmentTimezones.values()) {
+  for (const registrations of bridgeEnvironmentRegistrations.values()) {
+    const value = registrations[registrations.length - 1]?.value
     if (typeof value === 'string' && value.trim().length > 0) return value
   }
   return undefined
