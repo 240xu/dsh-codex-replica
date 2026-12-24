@@ -1609,6 +1609,216 @@ test('duplicate compaction completion events record one response id and advance 
   }
 })
 
+test('compaction [DONE] without a completed event fails closed without success state', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const { clearCompactionResponseIds, compactionResponseIdFor } = await import('../src/hook-rollout.js')
+  const root = await mkdtemp(join(tmpdir(), 'codex-compaction-terminal-'))
+  const hookOutputDir = join(root, 'hook-out')
+  const codexHome = join(root, 'codex-home')
+  const hookResult = join(root, 'post-model.json')
+  const hookScript = join(root, 'capture-hook.mjs')
+  await mkdir(hookOutputDir, { recursive: true })
+  await mkdir(codexHome, { recursive: true })
+  await writeFile(hookScript, [
+    "import { readFileSync, writeFileSync } from 'node:fs'",
+    'const payload = JSON.parse(readFileSync(0, "utf8"))',
+    'writeFileSync(process.argv[2], JSON.stringify(payload))',
+    'process.stdout.write("{}")',
+    '',
+  ].join('\n'))
+  await writeFile(join(codexHome, 'hooks.json'), JSON.stringify({
+    hooks: {
+      PostModelRequest: [{
+        hooks: [{
+          type: 'command',
+          command: `"${process.execPath}" "${hookScript}" "${hookResult}"`,
+        }],
+      }],
+    },
+  }))
+  const sessionId = 'sess-compaction-terminal'
+  const doneSessionId = 'sess-compaction-response-done'
+  const state = { sessions: new Map() }
+  const options = {
+    model: 'm',
+    sessionId,
+    purpose: 'compaction',
+    messages: [{ role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hi' }] }],
+  }
+  const ctx = { get() { return undefined } }
+  const config = {
+    __state: state,
+    hookOutputDir,
+    codexHome,
+    cwd: root,
+    baseURL: 'http://mock.invalid/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    hooksEnabled: true,
+    hooksBypassTrust: true,
+  }
+  const sseDone = (events) => new Response(
+    events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n',
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  )
+  const collect = async (streamOptions = options) => {
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, streamOptions, config)) chunks.push(chunk)
+    return chunks
+  }
+  const windowMeta = (session = sessionId) => {
+    const next = buildResponsesRequest({
+      model: options.model,
+      sessionId: session,
+      messages: options.messages,
+    }, { __state: state })
+    return {
+      meta: JSON.parse(next.client_metadata['x-codex-turn-metadata']),
+      windowId: next.client_metadata['x-codex-window-id'],
+    }
+  }
+  const partialItemEvents = (text, status = 'incomplete') => [
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'msg_partial', type: 'message', role: 'assistant', content: [] } },
+    { type: 'response.output_text.delta', output_index: 0, item_id: 'msg_partial', delta: text },
+    { type: 'response.output_item.done', output_index: 0, item: { id: 'msg_partial', type: 'message', status, role: 'assistant', content: [{ type: 'output_text', text }] } },
+  ]
+  const hookPayload = async () => JSON.parse(await readFile(hookResult, 'utf8'))
+  const sidecar = join(hookOutputDir, '.state', 'compaction-response-ids', `${sessionId}.json`)
+  try {
+    // Partial output followed only by [DONE] must fail the compaction stream
+    // once, report a stream closure, and leave window/cache/hook unsettled.
+    globalThis.fetch = async () => sseDone(partialItemEvents('PARTIAL'))
+    const partialChunks = await collect()
+    const partialFinishes = partialChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(partialFinishes.length, 1)
+    assert.equal(partialFinishes[0].reason.kind, 'error')
+    assert.equal(partialFinishes[0].reason.failure.code, 'STREAM_CLOSED')
+    let window = windowMeta()
+    assert.equal(window.meta.window_number, 0)
+    assert.equal(window.windowId, `${sessionId}:0`)
+    assert.equal(compactionResponseIdFor(sessionId, 0, { hookOutputDir }), null)
+    await assert.rejects(stat(sidecar), { code: 'ENOENT' })
+    let hook = await hookPayload()
+    assert.equal(hook.hook_event_name, 'PostModelRequest')
+    assert.equal(hook.status, 'failed')
+    assert.equal(hook.response_id, null)
+    assert.equal(hook.token_usage, null)
+
+    // An empty output item is still not a terminal success event.
+    globalThis.fetch = async () => sseDone([{
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { id: 'msg_empty', type: 'message', role: 'assistant', content: [] },
+    }])
+    const emptyItemChunks = await collect()
+    const emptyItemFinishes = emptyItemChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(emptyItemFinishes.length, 1)
+    assert.equal(emptyItemFinishes[0].reason.kind, 'error')
+    assert.equal(emptyItemFinishes[0].reason.failure.code, 'STREAM_CLOSED')
+    window = windowMeta()
+    assert.equal(window.meta.window_number, 0)
+    assert.equal(compactionResponseIdFor(sessionId, 0, { hookOutputDir }), null)
+    await assert.rejects(stat(sidecar), { code: 'ENOENT' })
+    hook = await hookPayload()
+    assert.equal(hook.status, 'failed')
+
+    // An item reported only on output_item.done with empty content is also an
+    // empty item, not a completely empty stream.
+    globalThis.fetch = async () => sseDone([{
+      type: 'response.output_item.done',
+      output_index: 0,
+      item: { id: 'msg_done_empty', type: 'message', status: 'completed', role: 'assistant', content: [] },
+    }])
+    const emptyDoneChunks = await collect()
+    const emptyDoneFinishes = emptyDoneChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(emptyDoneFinishes.length, 1)
+    assert.equal(emptyDoneFinishes[0].reason.kind, 'error')
+    assert.equal(emptyDoneFinishes[0].reason.failure.code, 'STREAM_CLOSED')
+    window = windowMeta()
+    assert.equal(window.meta.window_number, 0)
+    assert.equal(compactionResponseIdFor(sessionId, 0, { hookOutputDir }), null)
+    await assert.rejects(stat(sidecar), { code: 'ENOENT' })
+
+    // A completely empty stream keeps the original EMPTY_RESPONSE failure.
+    globalThis.fetch = async () => sseDone([])
+    const completelyEmptyChunks = await collect()
+    const completelyEmptyFinishes = completelyEmptyChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(completelyEmptyFinishes.length, 1)
+    assert.equal(completelyEmptyFinishes[0].reason.kind, 'error')
+    assert.equal(completelyEmptyFinishes[0].reason.failure.code, 'EMPTY_RESPONSE')
+    window = windowMeta()
+    assert.equal(window.meta.window_number, 0)
+    assert.equal(compactionResponseIdFor(sessionId, 0, { hookOutputDir }), null)
+    await assert.rejects(stat(sidecar), { code: 'ENOENT' })
+
+    // Non-compaction requests keep the compatible [DONE] stop behavior.
+    const plainOptions = { ...options, sessionId: `${sessionId}-plain`, purpose: undefined }
+    globalThis.fetch = async () => sseDone(partialItemEvents('PLAIN', 'completed'))
+    const plainChunks = await collect(plainOptions)
+    const plainFinishes = plainChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(plainFinishes.length, 1)
+    assert.equal(plainFinishes[0].reason.kind, 'stop')
+    assert.equal(plainChunks.some((chunk) => chunk.type === 'block-end' && chunk.block?.text === 'PLAIN'), true)
+
+    // response.completed followed by the sentinel remains a single success.
+    globalThis.fetch = async () => sseDone([
+      ...partialItemEvents('COMPLETED', 'completed'),
+      {
+        type: 'response.completed',
+        response: {
+          id: 'resp-completed-sentinel',
+          status: 'completed',
+          output: [{ id: 'msg_partial', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'COMPLETED' }] }],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        },
+      },
+    ])
+    const completedChunks = await collect()
+    const completedFinishes = completedChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(completedFinishes.length, 1)
+    assert.equal(completedFinishes[0].reason.kind, 'stop')
+    window = windowMeta()
+    assert.equal(window.meta.window_number, 1)
+    assert.equal(window.windowId, `${sessionId}:1`)
+    assert.equal(compactionResponseIdFor(sessionId, 0, { hookOutputDir }), 'resp-completed-sentinel')
+    assert.equal(compactionResponseIdFor(sessionId, 1, { hookOutputDir }), null)
+    hook = await hookPayload()
+    assert.equal(hook.status, 'completed')
+    assert.equal(hook.response_id, 'resp-completed-sentinel')
+
+    // response.done alone is still a formal compaction completion.
+    const doneOptions = { ...options, sessionId: doneSessionId }
+    globalThis.fetch = async () => sseDone([
+      ...partialItemEvents('DONE_EVENT', 'completed'),
+      {
+        type: 'response.done',
+        response: {
+          id: 'resp-done-event',
+          status: 'completed',
+          output: [{ id: 'msg_partial', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'DONE_EVENT' }] }],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        },
+      },
+    ])
+    const doneChunks = await collect(doneOptions)
+    const doneFinishes = doneChunks.filter((chunk) => chunk.type === 'finish')
+    assert.equal(doneFinishes.length, 1)
+    assert.equal(doneFinishes[0].reason.kind, 'stop')
+    window = windowMeta(doneSessionId)
+    assert.equal(window.meta.window_number, 1)
+    assert.equal(window.windowId, `${doneSessionId}:1`)
+    assert.equal(compactionResponseIdFor(doneSessionId, 0, { hookOutputDir }), 'resp-done-event')
+  } finally {
+    clearCompactionResponseIds(sessionId)
+    clearCompactionResponseIds(doneSessionId)
+    await rm(root, { recursive: true, force: true })
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
 test('side and rewind session headers are not treated as collab_spawn subagents', () => {
   const tools = [
     { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },

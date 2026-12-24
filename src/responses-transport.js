@@ -4284,6 +4284,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   let finished = false
   let compactionResponseRemembered = false
   let sawToolCall = false
+  let sawOutputItem = false
   const advanceCompactionWindow = () => {
     if (options.purpose !== 'compaction') return
     const sessionState = ensureSessionState(config, options.sessionId)
@@ -4485,6 +4486,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   let stop = false
   const handleEvent = (event) => {
     const type = event?.type
+    if (type === 'response.output_item.added' || type === 'response.output_item.done') sawOutputItem = true
     if (modelHook !== undefined && event?.response !== undefined && event.response !== null) {
       if (typeof event.response.id === 'string' && event.response.id.length > 0) {
         modelHook.latestResponseId = event.response.id
@@ -4741,11 +4743,11 @@ export async function* streamResponses(ctx, options, config = {}) {
   const dispatch = (data) => {
     if (data.trim() === '[DONE]') {
       if (!finished) {
-        if (blocks.size > 0 || imageGenerationItems.length > 0) {
+        if (options.purpose === 'compaction' && (sawOutputItem || blocks.size > 0 || imageGenerationItems.length > 0)) {
+          push(failChunk('Responses stream ended before response.completed', options.signal, { streamClosed: true }))
+          finished = true
+        } else if (blocks.size > 0 || imageGenerationItems.length > 0) {
           if (imageGenerationItems.length > 0) ensureImageGenerationCarrierBlock()
-          if (options.purpose === 'compaction') {
-            recordCompactionCompletion(modelHook?.latestResponseId ?? null)
-          }
           persistResponseToolItems()
           const replayState = reasoningReplayState()
           if (modelHook !== undefined && modelHook.outcome === undefined) {
