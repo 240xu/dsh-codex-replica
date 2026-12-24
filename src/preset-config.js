@@ -12,6 +12,7 @@ let presetTransportConfig = {}
 const bridgeReviewModels = new Map()
 const bridgeEnvironmentRegistrations = new Map()
 const bridgeRequirements = new Map()
+const bridgeCatalogOptions = new Map()
 const resolvedEnvironmentTimezones = new Map()
 // Native dsh-codex-subscription provider. Selecting it directly (instead of a
 // bridge binding) still routes traffic through the subscription account proxy,
@@ -98,6 +99,52 @@ export function getBridgeRequirements(provider) {
   if (active.requirementsLayers !== undefined) out.requirementsLayers = active.requirementsLayers
   if (active.requirementsPath !== undefined) out.requirementsPath = active.requirementsPath
   return out
+}
+
+// Per-provider model catalog selection captured from the active bridge
+// binding. Only catalog-resolution inputs cross this boundary: credentials,
+// transport settings and the rest of the binding stay in provider-entry.
+// A binding env contributes only its catalog-relevant CODEX_HOME value while
+// preserving the presence of an explicit env override.
+function minimalCatalogEnv(env) {
+  if (env === undefined) return undefined
+  if (env !== null && typeof env === 'object'
+    && typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.length > 0) {
+    return { CODEX_HOME: env.CODEX_HOME }
+  }
+  return {}
+}
+
+function catalogConfigForBinding(config = {}) {
+  const entry = {}
+  for (const key of ['modelCatalogJson', 'catalogPath', 'codexHome', 'codexProfile']) {
+    if (config?.[key] !== undefined) entry[key] = config[key]
+  }
+  if (config?.env !== undefined) entry.env = minimalCatalogEnv(config.env)
+  return entry
+}
+
+export function registerBridgeCatalogOptions(provider, config = {}) {
+  if (typeof provider !== 'string' || provider.length === 0) return () => {}
+  const entry = catalogConfigForBinding(config)
+  const registrations = bridgeCatalogOptions.get(provider) ?? []
+  registrations.push(entry)
+  bridgeCatalogOptions.set(provider, registrations)
+  return () => {
+    const current = bridgeCatalogOptions.get(provider)
+    if (!Array.isArray(current)) return
+    const index = current.indexOf(entry)
+    if (index === -1) return
+    current.splice(index, 1)
+    if (current.length === 0) bridgeCatalogOptions.delete(provider)
+  }
+}
+
+export function getBridgeCatalogOptions(provider) {
+  if (typeof provider !== 'string' || provider.length === 0) return undefined
+  const registrations = bridgeCatalogOptions.get(provider)
+  if (!Array.isArray(registrations) || registrations.length === 0) return undefined
+  return registrations[registrations.length - 1]
 }
 
 // Merge preset/binding requirements by field exactly like presetConfigOverrides:

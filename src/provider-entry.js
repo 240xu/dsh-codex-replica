@@ -9,6 +9,7 @@ import { registerBridgeSettingsRoutes } from './bridge-settings.js'
 import { registerCodexProvider } from './provider.js'
 import { createCodexResponsesAdapter } from './responses-transport.js'
 import {
+  registerBridgeCatalogOptions,
   registerBridgeEnvironmentTimezone,
   registerBridgeRequirements,
   registerBridgeReviewModel,
@@ -291,6 +292,13 @@ export function apply(ctx, config = {}) {
       disposers.push(registerBridgeRequirements(binding.provider, {
         requirementsLayers: binding.requirementsLayers,
         requirementsPath: binding.requirementsPath,
+      }))
+      disposers.push(registerBridgeCatalogOptions(binding.provider, {
+        modelCatalogJson: binding.modelCatalogJson,
+        catalogPath: binding.catalogPath,
+        codexHome: binding.codexHome,
+        codexProfile: binding.codexProfile,
+        env: binding.env,
       }))
       if (binding.auth === 'subscription') {
         disposers.push(registerSubscriptionProviderConfig(binding.provider, {

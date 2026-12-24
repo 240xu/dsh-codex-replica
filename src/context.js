@@ -19,7 +19,9 @@ import {
   reviewRequestMessageForTarget,
 } from './review.js'
 import {
+  effectiveCatalogOptions,
   environmentTimezoneProxyModeForProvider,
+  getBridgeCatalogOptions,
   getConfiguredEnvironmentTimezone,
   getConfiguredReviewModel,
   getPresetTransportConfig,
@@ -51,6 +53,7 @@ import {
   renderPersistentModeInstructions,
   renderPersistentTurnBudget,
 } from './model-profiles.js'
+import { snapshotModelCatalog } from './model-catalog.js'
 import { parentModelFromAgent } from './agent-models.js'
 import { lookupSubagentPath, subagentRosterLines } from './subagent-paths.js'
 import {
@@ -1058,6 +1061,42 @@ function contextCatalogOptions(options = {}) {
   return out
 }
 
+function contextAgentsCodexHome(options = {}) {
+  const preset = getPresetTransportConfig() ?? {}
+  const raw = options.rawConfig ?? {}
+  const codexHome = options.codexHome ?? raw.codexHome ?? preset.codexHome
+  return typeof codexHome === 'string' && codexHome.length > 0 ? codexHome : undefined
+}
+
+function contextAgentsOptions(options = {}) {
+  const codexHome = contextAgentsCodexHome(options)
+  return codexHome === undefined ? {} : { codexHome }
+}
+
+function freshCatalogOptions(options = {}) {
+  const snapshot = snapshotModelCatalog(options)
+  return { ...options, modelCatalogJson: snapshot }
+}
+
+// Pre-step model-facing profile resolution follows the selected provider route
+// and the transport's catalog precedence. The fresh snapshot keeps the switch
+// block and the adapter request on the same catalog even when a file is
+// rewritten with the same size and mtime. Binding home/env values stay local
+// to catalog resolution; agents/workspace config uses the preset options.
+function catalogOptionsForStep(agent, modelSelection, options = {}) {
+  let provider
+  try {
+    provider = resolveAgentProvider(agent, modelSelection)
+  } catch {
+    provider = undefined
+  }
+  const binding = provider === undefined ? undefined : getBridgeCatalogOptions(provider)
+  if (binding !== undefined) {
+    return freshCatalogOptions(effectiveCatalogOptions(binding))
+  }
+  return freshCatalogOptions(contextCatalogOptions(options))
+}
+
 function formatPersistentDeadline(ms) {
   const date = new Date(ms)
   const pad = (value) => String(value).padStart(2, '0')
@@ -1307,10 +1346,8 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   const fresh = []
   const environmentTimezone = options.environmentTimezone
     ?? await resolveEnvironmentTimezoneForReset(agent, ctx, options)
-  const catalogOptions = contextCatalogOptions(options)
-  const agentsOptions = typeof catalogOptions.codexHome === 'string' && catalogOptions.codexHome.length > 0
-    ? { codexHome: catalogOptions.codexHome }
-    : {}
+  const catalogOptions = catalogOptionsForStep(agent, options.modelSelection, options)
+  const agentsOptions = contextAgentsOptions(options)
   if (contextEnabled) {
     fresh.push(makeTokenBudgetContextMessage(agent, tokenBudget, windowNumber, { agentPath: options.agentPath }))
   }
@@ -1429,13 +1466,10 @@ export function registerContext(ctx, state = {
     // surface, and keep them out of the model-visible history.
     const agentKey = String(payload.agent.id)
     const environmentTimezone = await configuredEnvironmentTimezoneFor(ctx, payload, options)
-    const modelCatalogOptions = contextCatalogOptions(options)
+    const modelCatalogOptions = catalogOptionsForStep(payload.agent, payload.modelSelection, options)
     const subagents = subagentEnvironmentLinesFor(payload.agent, modelCatalogOptions)
     const noEnvironment = agentLacksEnvironment(payload.agent)
-    const agentsOptions = typeof modelCatalogOptions.codexHome === 'string'
-      && modelCatalogOptions.codexHome.length > 0
-      ? { codexHome: modelCatalogOptions.codexHome }
-      : {}
+    const agentsOptions = contextAgentsOptions(options)
     const reviewModelSetting = getConfiguredReviewModel(
       resolveAgentProvider(payload.agent, payload.modelSelection),
     )
