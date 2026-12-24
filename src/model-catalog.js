@@ -6,7 +6,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { stripTomlComment } from './toml-comment.js'
+import { readTopLevelTomlString } from './toml-path.js'
 
 const profilesUrl = new URL('../assets/model-profiles.json', import.meta.url)
 export const MODEL_PROFILES = Object.freeze(JSON.parse(readFileSync(profilesUrl, 'utf8')).models)
@@ -29,21 +29,6 @@ let lastConfigResult
 let lastCatalogKey
 let lastCatalogResult
 
-function parseConfigString(text) {
-  const trimmed = String(text ?? '').trim()
-  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      return JSON.parse(trimmed)
-    } catch {
-      return trimmed.slice(1, -1)
-    }
-  }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    return trimmed.slice(1, -1).replaceAll("''", "'")
-  }
-  return trimmed
-}
-
 function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false } = {}) {
   if (typeof codexHome !== 'string' || codexHome.length === 0) return undefined
   const configPath = join(codexHome, 'config.toml')
@@ -58,17 +43,9 @@ function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false } = {}) {
   let result
   try {
     const text = readFileSync(configPath, 'utf8')
-    for (const line of text.split(/\r?\n/)) {
-      const trimmed = stripTomlComment(line).trim()
-      if (trimmed.startsWith('[')) break
-      if (trimmed.length === 0) continue
-      const match = /^model_catalog_json\s*=\s*(.+?)\s*$/.exec(trimmed)
-      if (match === null) continue
-      const value = parseConfigString(match[1])
-      if (typeof value === 'string' && value.length > 0) {
-        result = isAbsolute(value) ? value : resolve(dirname(configPath), value)
-      }
-      break
+    const value = readTopLevelTomlString(text, 'model_catalog_json')
+    if (typeof value === 'string' && value.length > 0) {
+      result = isAbsolute(value) ? value : resolve(dirname(configPath), value)
     }
   } catch {
     result = undefined

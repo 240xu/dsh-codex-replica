@@ -371,3 +371,431 @@ test('quoted hash is part of catalog path', async () => {
     await rm(root, { recursive: true, force: true })
   }
 })
+
+async function writeTomlCatalogFixture(catalogPath, slug) {
+  await mkdir(dirname(catalogPath), { recursive: true })
+  await writeFile(
+    catalogPath,
+    JSON.stringify({
+      models: [{ slug, context_window: 12345, max_context_window: 12345 }],
+    }),
+    'utf8',
+  )
+}
+
+async function runTomlCatalogCase(testCase) {
+  const root = await mkdtemp(join(tmpdir(), 'model-catalog-toml-'))
+  try {
+    const caseDir = join(root, 'case')
+    const codexHome = join(caseDir, 'codex-home')
+    const payload = join(caseDir, 'payload')
+    await mkdir(codexHome, { recursive: true })
+    const context = { caseDir, codexHome, payload }
+    const target = testCase.catalog?.(context)
+    if (target !== undefined) {
+      await writeTomlCatalogFixture(target, testCase.slug ?? 'cmp-model')
+    }
+    for (const extra of testCase.extraCatalogs ?? []) {
+      const item = extra(context)
+      await writeTomlCatalogFixture(item.path, item.slug)
+    }
+    if (testCase.config !== undefined) {
+      await writeFile(
+        join(codexHome, 'config.toml'),
+        testCase.config(context, target),
+        'utf8',
+      )
+    }
+    resetCustomModelCatalogCache()
+    const catalog = customModelCatalog({ codexHome })
+    if (testCase.expectedSlug === undefined) {
+      assert.equal(catalog, undefined, testCase.name)
+    } else {
+      assert.equal(catalog?.entries?.[0]?.slug, testCase.expectedSlug, testCase.name)
+      assert.equal(
+        customModelCatalogEntry(testCase.expectedSlug, { codexHome })?.slug,
+        testCase.expectedSlug,
+        testCase.name,
+      )
+    }
+  } finally {
+    resetCustomModelCatalogCache()
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+const tomlCatalogCases = [
+  {
+    id: 'baseline',
+    name: 'TOML catalog baseline: no config.toml selects no custom catalog',
+    expectedSlug: undefined,
+  },
+  {
+    id: 'A',
+    name: 'TOML catalog A: basic string with hash and trailing comment',
+    catalog: ({ payload }) => join(payload, 'double#dir', 'models#double.json'),
+    config: (_, target) => `model_catalog_json = ${JSON.stringify(target)} # trailing comment\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'B',
+    name: 'TOML catalog B: literal string with hash and trailing comment',
+    catalog: ({ payload }) => join(payload, 'single#dir', 'models#single.json'),
+    config: (_, target) => `model_catalog_json = '${target}' # trailing comment\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'C',
+    name: 'TOML catalog C: escaped quote before hash in basic string',
+    catalog: ({ payload }) => join(payload, 'escaped"#dir', 'models#escaped.json'),
+    config: (_, target) => `model_catalog_json = ${JSON.stringify(target)} # trailing comment\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'D',
+    name: 'TOML catalog D: \\u0023 unicode scalar escape',
+    catalog: ({ payload }) => join(payload, 'u#dir', 'models#u.json'),
+    config: (_, target) => `model_catalog_json = "${JSON.stringify(target).slice(1, -1).replaceAll('#', '\\u0023')}"\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'E',
+    name: 'TOML catalog E: \\U00000023 unicode scalar escape',
+    catalog: ({ payload }) => join(payload, 'U#dir', 'models#U.json'),
+    config: (_, target) => `model_catalog_json = "${JSON.stringify(target).slice(1, -1).replaceAll('#', '\\U00000023')}"\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'F',
+    name: 'TOML catalog F: escaped backslash in basic string',
+    catalog: ({ payload }) => join(payload, 'back\\slash', 'models.json'),
+    config: (_, target) => `model_catalog_json = ${JSON.stringify(target)}\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'G',
+    name: 'TOML catalog G: literal string keeps backslash unescaped',
+    catalog: ({ payload }) => join(payload, 'lit\\slash', 'models.json'),
+    config: (_, target) => `model_catalog_json = '${target}'\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'H',
+    name: 'TOML catalog H: invalid \\/ escape is rejected',
+    catalog: ({ payload }) => join(payload, 'inv', 'models.json'),
+    config: (_, target) => `model_catalog_json = "${target.replaceAll('/', '\\/')}"\n`,
+    expectedSlug: undefined,
+  },
+  {
+    id: 'I',
+    name: 'TOML catalog I: multiline basic string with hash',
+    catalog: ({ payload }) => join(payload, 'multi#dir', 'models#multi.json'),
+    config: (_, target) => `model_catalog_json = """${target}"""\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'J',
+    name: 'TOML catalog J: key only under [profiles.p1] is ignored',
+    catalog: ({ payload }) => join(payload, 'prof#dir', 'models#prof.json'),
+    config: (_, target) => `[profiles.p1]\nmodel_catalog_json = ${JSON.stringify(target)}\n`,
+    expectedSlug: undefined,
+  },
+  {
+    id: 'K',
+    name: 'TOML catalog K: relative path with hash resolves against CODEX_HOME',
+    catalog: ({ codexHome }) => join(codexHome, 'rel#dir', 'models#rel.json'),
+    config: () => 'model_catalog_json = "rel#dir/models#rel.json" # c\n',
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'L',
+    name: 'TOML catalog L: trailing comment with escaped quote and hash',
+    catalog: ({ payload }) => join(payload, 'bs#dir', 'models#bs.json'),
+    config: (_, target) => `model_catalog_json = ${JSON.stringify(target)} # comment with \\" quote and # hash\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'M',
+    name: 'TOML catalog M: raw UTF-8 unicode scalars and hash',
+    catalog: ({ payload }) => join(payload, 'unicodé-😀#目录', 'models#uni.json'),
+    config: (_, target) => `model_catalog_json = ${JSON.stringify(target)}\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'N',
+    name: 'TOML catalog N: multiline basic line-ending backslash continuation',
+    catalog: ({ payload }) => join(payload, 'multi#dir', 'models#cont.json'),
+    config: ({ payload }) => [
+      'model_catalog_json = """' + join(payload, 'multi') + '\\',
+      '    #dir/models#cont.json"""',
+      '',
+    ].join('\n'),
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'O',
+    name: 'TOML catalog O: invalid \\q escape is rejected',
+    catalog: ({ payload }) => join(payload, 'inv\\q', 'models.json'),
+    config: (_, target) => `model_catalog_json = "${target}"\n`,
+    expectedSlug: undefined,
+  },
+  {
+    id: 'P',
+    name: 'TOML catalog P: literal string with backslash and hash',
+    catalog: ({ payload }) => join(payload, 'lit\\slash#dir', 'models#lit.json'),
+    config: (_, target) => `model_catalog_json = '${target}'\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'Q',
+    name: 'TOML catalog Q: comment decoy then real key with quote/hash comment',
+    catalog: ({ payload }) => join(payload, 'comment#dir', 'models#comment.json'),
+    config: (_, target) => [
+      '# model_catalog_json = "/nonexistent/comment-decoy.json" # "quote # hash',
+      `model_catalog_json = ${JSON.stringify(target)} # trailing \\" quote and # hash`,
+      '',
+    ].join('\n'),
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'R',
+    name: 'TOML catalog R: pseudo keys only are ignored',
+    catalog: ({ payload }) => join(payload, 'pseudo#dir', 'models#pseudo.json'),
+    config: (_, target) => [
+      `model_catalog_json_extra = ${JSON.stringify(target)}`,
+      `some.model_catalog_json = ${JSON.stringify(target)}`,
+      '[profiles.p1]',
+      `model_catalog_json = ${JSON.stringify(target)}`,
+      '',
+    ].join('\n'),
+    expectedSlug: undefined,
+  },
+  {
+    id: 'S',
+    name: 'TOML catalog S: duplicate top-level keys are rejected',
+    catalog: ({ payload }) => join(payload, 'first#dir', 'models#first.json'),
+    extraCatalogs: [
+      ({ payload }) => ({
+        path: join(payload, 'second#dir', 'models#second.json'),
+        slug: 'cmp-model-second',
+      }),
+    ],
+    config: ({ payload }, target) => {
+      const second = join(payload, 'second#dir', 'models#second.json')
+      return `model_catalog_json = ${JSON.stringify(target)}\nmodel_catalog_json = ${JSON.stringify(second)}\n`
+    },
+    expectedSlug: undefined,
+  },
+]
+
+test('model catalog config parses TOML path matrix A-S', async (t) => {
+  for (const testCase of tomlCatalogCases) {
+    await t.test(testCase.name, async () => {
+      await runTomlCatalogCase(testCase)
+    })
+  }
+})
+
+const tomlCatalogExtensionCases = [
+  {
+    id: 'x_escape',
+    name: 'TOML catalog extension: \\xHH escape decodes a path',
+    catalog: ({ payload }) => join(payload, 'x#dir', 'models#x.json'),
+    config: (_, target) => `model_catalog_json = "${JSON.stringify(target).slice(1, -1).replaceAll('#', '\\x23')}"\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'e_escape',
+    name: 'TOML catalog extension: \\e escape decodes a path',
+    catalog: ({ payload }) => join(payload, 'esc\u001bdir', 'models.json'),
+    config: (_, target) => `model_catalog_json = "${JSON.stringify(target).slice(1, -1).replace('\\u001b', '\\e')}"\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'emoji_escape',
+    name: 'TOML catalog extension: \\U escape decodes a non-BMP scalar',
+    catalog: ({ payload }) => join(payload, 'emoji-😀#dir', 'models.json'),
+    config: (_, target) => `model_catalog_json = "${JSON.stringify(target).slice(1, -1).replace('😀', '\\U0001F600').replaceAll('#', '\\u0023')}"\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'quoted_key',
+    name: 'TOML catalog extension: quoted top-level key is recognized',
+    catalog: ({ payload }) => join(payload, 'quoted#dir', 'models.json'),
+    config: (_, target) => `"model_catalog_json" = ${JSON.stringify(target)}\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'multiline_literal',
+    name: 'TOML catalog extension: multiline literal string decodes a path',
+    catalog: ({ payload }) => join(payload, 'lit#dir', 'models#lit-multi.json'),
+    config: (_, target) => `model_catalog_json = '''${target}'''\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'multiline_literal_initial_newline',
+    name: 'TOML catalog extension: multiline literal trims its first newline',
+    catalog: ({ payload }) => join(payload, 'lit#dir', 'models#lit-newline.json'),
+    config: (_, target) => `model_catalog_json = '''\n${target}'''\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'multiline_basic_initial_newline',
+    name: 'TOML catalog extension: multiline basic trims its first newline',
+    catalog: ({ payload }) => join(payload, 'multi#dir', 'models#multi-newline.json'),
+    config: (_, target) => `model_catalog_json = """\n${target}"""\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'phantom_multiline_basic',
+    name: 'TOML catalog extension: phantom key inside unrelated multiline basic string is ignored',
+    catalog: ({ payload }) => join(payload, 'real#dir', 'models.json'),
+    extraCatalogs: [
+      ({ payload }) => ({ path: join(payload, 'phantom.json'), slug: 'phantom-model' }),
+    ],
+    config: ({ payload }, target) => {
+      const phantom = join(payload, 'phantom.json')
+      return [
+        'description = """',
+        `model_catalog_json = ${JSON.stringify(phantom)}`,
+        '[profiles.p1]',
+        '"""',
+        `model_catalog_json = ${JSON.stringify(target)}`,
+        '',
+      ].join('\n')
+    },
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'phantom_multiline_literal',
+    name: 'TOML catalog extension: phantom key inside unrelated multiline literal string is ignored',
+    catalog: ({ payload }) => join(payload, 'real#dir', 'models.json'),
+    extraCatalogs: [
+      ({ payload }) => ({ path: join(payload, 'phantom-literal.json'), slug: 'phantom-model' }),
+    ],
+    config: ({ payload }, target) => {
+      const phantom = join(payload, 'phantom-literal.json')
+      return [
+        "description = '''",
+        `model_catalog_json = ${JSON.stringify(phantom)}`,
+        "'''",
+        `model_catalog_json = ${JSON.stringify(target)}`,
+        '',
+      ].join('\n')
+    },
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'phantom_only',
+    name: 'TOML catalog extension: phantom key inside multiline value does not load a catalog',
+    catalog: ({ payload }) => join(payload, 'phantom-only.json'),
+    config: ({ payload }) => {
+      const phantom = join(payload, 'phantom-only.json')
+      return [
+        'description = """',
+        `model_catalog_json = ${JSON.stringify(phantom)}`,
+        '"""',
+        '',
+      ].join('\n')
+    },
+    expectedSlug: undefined,
+  },
+  {
+    id: 'phantom_array',
+    name: 'TOML catalog extension: key-like string inside an array is ignored',
+    catalog: ({ payload }) => join(payload, 'real-array#dir', 'models.json'),
+    config: ({ payload }, target) => {
+      const phantom = join(payload, 'phantom-array.json')
+      return [
+        'notes = [',
+        `  ${JSON.stringify(`model_catalog_json = ${phantom}`)},`,
+        ']',
+        `model_catalog_json = ${JSON.stringify(target)}`,
+        '',
+      ].join('\n')
+    },
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'duplicate_after_multiline',
+    name: 'TOML catalog extension: duplicate key after multiline value is rejected',
+    catalog: ({ payload }) => join(payload, 'dup-first#dir', 'models.json'),
+    config: ({ payload }) => {
+      const first = join(payload, 'dup-first#dir', 'models.json')
+      const second = join(payload, 'dup-second#dir', 'models.json')
+      return [
+        `model_catalog_json = ${JSON.stringify(first)}`,
+        'description = """',
+        'model_catalog_json = "/phantom/inside.json"',
+        '"""',
+        `model_catalog_json = ${JSON.stringify(second)}`,
+        '',
+      ].join('\n')
+    },
+    expectedSlug: undefined,
+  },
+  {
+    id: 'crlf',
+    name: 'TOML catalog extension: CRLF comment lines are accepted',
+    catalog: ({ payload }) => join(payload, 'crlf#dir', 'models.json'),
+    config: (_, target) => `# leading comment\r\nmodel_catalog_json = ${JSON.stringify(target)} # trailing\r\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'invalid_non_string',
+    name: 'TOML catalog extension: non-string value is rejected without guessing a path',
+    catalog: ({ codexHome }) => join(codexHome, '123'),
+    config: () => 'model_catalog_json = 123\n',
+    expectedSlug: undefined,
+  },
+  {
+    id: 'invalid_short_hex',
+    name: 'TOML catalog extension: short \\x escape is rejected',
+    catalog: ({ payload }) => join(payload, 'bad\\x2', 'models.json'),
+    config: (_, target) => `model_catalog_json = "${target}"\n`,
+    expectedSlug: undefined,
+  },
+  {
+    id: 'invalid_incomplete_unicode',
+    name: 'TOML catalog extension: incomplete \\u escape is rejected',
+    catalog: ({ payload }) => join(payload, 'bad\\u12', 'models.json'),
+    config: (_, target) => `model_catalog_json = "${target}"\n`,
+    expectedSlug: undefined,
+  },
+  {
+    id: 'invalid_surrogate',
+    name: 'TOML catalog extension: surrogate unicode escape is rejected',
+    catalog: ({ payload }) => join(payload, 'sur\uFFFDrogate', 'models.json'),
+    config: (_, target) => `model_catalog_json = "${JSON.stringify(target).slice(1, -1).replace('\uFFFD', '\\uD800')}"\n`,
+    expectedSlug: undefined,
+  },
+  {
+    id: 'invalid_out_of_range',
+    name: 'TOML catalog extension: out-of-range unicode scalar is rejected',
+    catalog: ({ payload }) => join(payload, 'bad\\U00110000', 'models.json'),
+    config: (_, target) => `model_catalog_json = "${target}"\n`,
+    expectedSlug: undefined,
+  },
+  {
+    id: 'invalid_trailing_garbage',
+    name: 'TOML catalog extension: trailing garbage after string is rejected',
+    catalog: ({ payload }) => join(payload, 'garbage#dir', 'models.json'),
+    config: (_, target) => `model_catalog_json = ${JSON.stringify(target)} trailing\n`,
+    expectedSlug: undefined,
+  },
+  {
+    id: 'invalid_unterminated',
+    name: 'TOML catalog extension: unterminated basic string is rejected',
+    catalog: ({ payload }) => join(payload, 'unterminated#dir', 'models.json'),
+    config: (_, target) => `model_catalog_json = "${target}\n`,
+    expectedSlug: undefined,
+  },
+]
+
+test('model catalog config supports extended TOML forms and rejects malformed input', async (t) => {
+  for (const testCase of tomlCatalogExtensionCases) {
+    await t.test(testCase.name, async () => {
+      await runTomlCatalogCase(testCase)
+    })
+  }
+})
