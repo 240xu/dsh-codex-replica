@@ -1,0 +1,728 @@
+import './helpers/isolated-env.js'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { apply as applyPreset } from '../index.js'
+import { apply as applyProvider } from '../src/provider-entry.js'
+import { apply as applyCompaction } from '../src/compaction-entry.js'
+import { runSubagentStartHook } from '../src/hooks.js'
+import { resetPresetTransportConfig } from '../src/preset-config.js'
+import { SYSTEM_SKILLS_MARKER } from '../src/system-skills.js'
+import { isolatedTestEnv } from './helpers/isolated-env.js'
+
+process.env.CODEX_REPLICA_SYNTHETIC_KEY = 'synthetic-test-key'
+
+let outbound = []
+let onFetch = null
+globalThis.fetch = async (url, init) => {
+  let body
+  try {
+    body = JSON.parse(init?.body)
+  } catch {
+    body = init?.body
+  }
+  outbound.push({ url: String(url), body })
+  if (onFetch !== null) await onFetch()
+  return new Response('', { status: 500, headers: { 'content-type': 'text/plain' } })
+}
+
+function write(path, text) {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, text)
+}
+
+function collectSkillNames(text) {
+  const names = []
+  const blocks = /<skills_instructions>([\s\S]*?)<\/skills_instructions>/g
+  let match
+  while ((match = blocks.exec(text)) !== null) {
+    const block = match[1]
+    const start = block.indexOf('### Available skills')
+    if (start < 0) continue
+    const rest = block.slice(start + '### Available skills'.length)
+    const end = rest.indexOf('### How to use skills')
+    const section = end >= 0 ? rest.slice(0, end) : rest
+    for (const line of section.split('\n')) {
+      const skill = /^- (.+?): \(/.exec(line.trim())
+      if (skill !== null) names.push(skill[1])
+    }
+  }
+  return names
+}
+
+function skillsFromBody(body) {
+  const names = new Set()
+  for (const item of body?.input ?? []) {
+    for (const part of Array.isArray(item?.content) ? item.content : []) {
+      if (typeof part?.text === 'string') {
+        for (const name of collectSkillNames(part.text)) names.add(name)
+      }
+    }
+  }
+  return [...names].sort()
+}
+
+function walkFiles(dir, out = []) {
+  if (!existsSync(dir)) return out
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name)
+    if (statSync(path).isDirectory()) walkFiles(path, out)
+    else out.push(path)
+  }
+  return out
+}
+
+function readJsonl(path) {
+  if (!existsSync(path)) return []
+  return readFileSync(path, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+}
+
+function skillsFromEntries(entries) {
+  const names = new Set()
+  for (const entry of entries) {
+    if (entry?.type !== 'response_item') continue
+    for (const part of Array.isArray(entry.payload?.content) ? entry.payload.content : []) {
+      if (typeof part?.text === 'string') {
+        for (const name of collectSkillNames(part.text)) names.add(name)
+      }
+    }
+  }
+  return [...names].sort()
+}
+
+function skillsFromSnapshot(path) {
+  return skillsFromEntries(readJsonl(path))
+}
+
+function shadowSkills(fixture, sessionId) {
+  const names = new Set()
+  let found = false
+  for (const file of walkFiles(fixture.hookOut).filter((entry) => entry.endsWith('.jsonl'))) {
+    const entries = readJsonl(file)
+    const meta = entries.find((entry) => entry?.type === 'session_meta')
+    if (meta !== undefined && meta.payload?.id !== sessionId) continue
+    if (meta === undefined && !file.includes(sessionId)) continue
+    found = true
+    for (const name of skillsFromEntries(entries)) names.add(name)
+  }
+  return found ? [...names].sort() : []
+}
+
+function installCopyHooks(fixture, mapping) {
+  const script = join(fixture.root, 'copy-transcript.mjs')
+  writeFileSync(script, [
+    'import { readFileSync, writeFileSync } from "node:fs"',
+    'const payload = JSON.parse(readFileSync(0, "utf8"))',
+    'writeFileSync(process.argv[2], readFileSync(payload.transcript_path))',
+    'process.stdout.write("{}")',
+    '',
+  ].join('\n'))
+  const hooks = {}
+  for (const [event, target] of Object.entries(mapping)) {
+    hooks[event] = [{
+      hooks: [{
+        type: 'command',
+        command: `"${process.execPath}" "${script}" "${target}"`,
+      }],
+    }]
+  }
+  writeFileSync(join(fixture.codexHome, 'hooks.json'), JSON.stringify({ hooks }))
+}
+
+function createFixture(t) {
+  const root = mkdtempSync(join(isolatedTestEnv.temp, 'hook-binding-req-'))
+  const codexHome = join(root, 'codex-home')
+  const proj = join(root, 'proj')
+  const reqDir = join(root, 'req')
+  const mktDir = join(root, 'mkt')
+  const otherDir = join(root, 'other')
+  const hookOut = join(root, 'hook-out')
+  const allowText = `[marketplaces]\nrestrict_to_allowed_sources = true\n[marketplaces.allowed_sources.mkt]\nsource = "local"\npath = ${JSON.stringify(mktDir)}\n`
+  const denyText = `[marketplaces]\nrestrict_to_allowed_sources = true\n[marketplaces.allowed_sources.other]\nsource = "local"\npath = ${JSON.stringify(otherDir)}\n`
+  const allowPath = join(reqDir, 'allow.toml')
+  const denyPath = join(reqDir, 'deny.toml')
+  write(join(proj, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+  write(join(mktDir, '.keep'), '')
+  write(join(otherDir, '.keep'), '')
+  write(allowPath, allowText)
+  write(denyPath, denyText)
+  write(join(codexHome, 'config.toml'), `[plugins."plug@mkt"]\nenabled = true\n[marketplaces.mkt]\nsource_type = "local"\nsource = ${JSON.stringify(mktDir)}\n`)
+  const pluginRoot = join(codexHome, 'plugins', 'cache', 'mkt', 'plug', '1.0.0')
+  write(join(pluginRoot, '.codex-plugin', 'plugin.json'), '{"name":"plug","skills":"./skills"}\n')
+  write(join(pluginRoot, 'skills', 'plgalpha', 'SKILL.md'), '---\nname: plgalpha\ndescription: Synthetic plugin skill\n---\nbody\n')
+  write(join(codexHome, 'skills', '.system', 'sysalpha', 'SKILL.md'), '---\nname: sysalpha\ndescription: Synthetic system skill\n---\nbody\n')
+  write(join(codexHome, 'skills', '.system', '.codex-system-skills.marker'), `${SYSTEM_SKILLS_MARKER}\n`)
+  const cleanups = []
+  t.after(() => {
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      try { cleanup() } catch { /* best effort */ }
+    }
+    resetPresetTransportConfig()
+    rmSync(root, { recursive: true, force: true })
+  })
+  return {
+    root, codexHome, proj, allowPath, denyPath, allowText, denyText, hookOut,
+    allowLayer: { source: 'system', text: allowText },
+    denyLayer: { source: 'system', text: denyText },
+    cleanups,
+  }
+}
+
+function makeShared() {
+  return { handlers: new Map(), sessions: new Map(), agents: new Map() }
+}
+
+function sharedGet(shared) {
+  return (name) => {
+    if (name === 'sessions') return { get: (id) => shared.sessions.get(String(id)) }
+    if (name === 'agents') {
+      return {
+        get: (id) => shared.agents.get(String(id)),
+        list: () => [...shared.agents.values()],
+      }
+    }
+    return undefined
+  }
+}
+
+function basePreset(fixture, overrides = {}) {
+  return {
+    codexHome: fixture.codexHome,
+    hookOutputDir: fixture.hookOut,
+    includeDshSkills: false,
+    environmentTimezone: 'UTC',
+    hooksBypassTrust: false,
+    hooksEnabled: true,
+    ...overrides,
+  }
+}
+
+function applyPresetHost(fixture, shared, overrides = {}) {
+  const ctx = {
+    tools: {
+      register() { return { dispose() {} } },
+      getAll() { return [] },
+      get() { return undefined },
+    },
+    get: sharedGet(shared),
+    on(name, fn) {
+      if (!shared.handlers.has(name)) shared.handlers.set(name, [])
+      shared.handlers.get(name).push(fn)
+      return () => {}
+    },
+    effect(fn) {
+      return fn()
+    },
+    workingDirectory: { async ensure() { return fixture.proj } },
+  }
+  applyPreset(ctx, basePreset(fixture, overrides))
+  return ctx
+}
+
+function baseBinding(fixture, overrides = {}) {
+  return {
+    provider: 'codex-replica-test',
+    upstreamProvider: 'mock-upstream',
+    transport: 'responses',
+    auth: 'api-key',
+    baseURL: 'http://127.0.0.1:1',
+    apiKeyEnv: 'CODEX_REPLICA_SYNTHETIC_KEY',
+    codexHome: fixture.codexHome,
+    captureFile: join(fixture.root, 'capture.jsonl'),
+    skillsInstructions: true,
+    environmentTimezone: 'UTC',
+    ...overrides,
+  }
+}
+
+function applyProviderRow(fixture, shared, bindingOverrides, { failAfter } = {}) {
+  const list = Array.isArray(bindingOverrides) ? bindingOverrides : [bindingOverrides]
+  const adapters = new Map()
+  const cleanups = []
+  let disposed = false
+  const ctx = {
+    get: sharedGet(shared),
+    on() { return () => {} },
+    effect(fn) {
+      const dispose = fn()
+      if (typeof dispose === 'function') cleanups.push(dispose)
+      return dispose
+    },
+    workingDirectory: { async ensure() { return fixture.proj } },
+    llm: {
+      registerAdapter(ids, adapter) {
+        if (failAfter !== undefined && adapters.size >= failAfter) {
+          throw new Error('synthetic adapter failure')
+        }
+        for (const id of ids) adapters.set(id, adapter)
+        return () => {}
+      },
+      async *stream() {},
+      listModels: async () => [],
+      resolveModelInfo: async () => ({}),
+    },
+  }
+  applyProvider(ctx, { bindings: list.map((entry) => baseBinding(fixture, entry)) })
+  const row = {
+    ctx,
+    adapters,
+    adapterFor(provider = 'codex-replica-test') { return adapters.get(provider) },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      for (const dispose of cleanups.splice(0).reverse()) {
+        try { dispose() } catch { /* best effort */ }
+      }
+    },
+  }
+  fixture.cleanups.push(() => row.dispose())
+  return row
+}
+
+function addSession(shared, fixture, id, { provider = 'codex-replica-test', model = 'gpt-5.5', header = {} } = {}) {
+  const events = [
+    { type: 'turn/start', time: Date.now() - 2000, data: { turn: 1 } },
+    {
+      type: 'user/message',
+      time: Date.now() - 1000,
+      data: {
+        id: `${id}-m1`,
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'hello' }],
+      },
+    },
+  ]
+  const session = {
+    id,
+    header: { id, cwd: fixture.proj, model, agentPreset: 'codex', ...header },
+    snapshotEvents: () => events,
+    requestHeader: () => ({ config: { model, provider }, tools: [] }),
+    requestContext: () => ({ model, provider }),
+  }
+  const agent = {
+    id,
+    session,
+    model: { current: () => ({ model, provider }) },
+    inject() {},
+    steer() {},
+  }
+  shared.sessions.set(id, session)
+  shared.agents.set(id, agent)
+  return { session, agent, events }
+}
+
+async function fire(shared, name, ...args) {
+  for (const handler of shared.handlers.get(name) ?? []) await handler(...args)
+}
+
+async function runPreStep(shared, agent) {
+  const handlers = shared.handlers.get('agent/pre-step') ?? []
+  const message = {
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'hello' }],
+  }
+  const dispatch = (index) => {
+    if (index >= handlers.length) return Promise.resolve({ kind: 'enter', messages: [] })
+    return handlers[index](
+      { agent, messages: [message], signal: undefined, turn: 1, step: 1 },
+      () => dispatch(index + 1),
+    )
+  }
+  return dispatch(0)
+}
+
+async function runMain(adapter, sessionId, model = 'gpt-5.5') {
+  const before = outbound.length
+  try {
+    for await (const _chunk of adapter.stream({
+      model,
+      sessionId,
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }],
+      system: 'BASE SYSTEM',
+      tools: [],
+      reasoningEffort: 'medium',
+    })) { /* drain */ }
+  } catch {
+    // The fetch stub returns HTTP 500; the request body was already captured.
+  }
+  assert.ok(outbound.length > before, `expected a model wire request for ${sessionId}`)
+  return { skills: skillsFromBody(outbound.at(-1).body), body: outbound.at(-1).body }
+}
+
+const PLUGIN_SKILL = 'plug:plgalpha'
+const ALL_SKILLS = ['plug:plgalpha', 'sysalpha']
+const SYSTEM_ONLY = ['sysalpha']
+
+test('early SessionStart, pre-step and model shadows match wire for path deny plus explicit empty binding layers', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  const sessionStartSnapshot = join(fixture.root, 'session-start.jsonl')
+  const preModelSnapshot = join(fixture.root, 'pre-model.jsonl')
+  const postModelSnapshot = join(fixture.root, 'post-model.jsonl')
+  installCopyHooks(fixture, {
+    SessionStart: sessionStartSnapshot,
+    PreModelRequest: preModelSnapshot,
+    PostModelRequest: postModelSnapshot,
+  })
+  applyPresetHost(fixture, shared, {
+    hooksBypassTrust: true,
+    requirementsPath: fixture.denyPath,
+  })
+  const row = applyProviderRow(fixture, shared, {
+    requirementsLayers: [],
+    captureFile: join(fixture.root, 'capture-empty.jsonl'),
+  })
+  const { agent } = addSession(shared, fixture, 'early-empty-layers')
+  await fire(shared, 'agent/created', { agent, source: 'startup', signal: undefined })
+  const earlyStart = shadowSkills(fixture, 'early-empty-layers')
+  const sessionStartSeen = skillsFromSnapshot(sessionStartSnapshot)
+  assert.ok(existsSync(sessionStartSnapshot), 'SessionStart hook saw a shadow transcript')
+
+  await runPreStep(shared, agent)
+  const earlyPreStep = shadowSkills(fixture, 'early-empty-layers')
+
+  const main = await runMain(row.adapterFor(), 'early-empty-layers')
+  const earlyFetch = shadowSkills(fixture, 'early-empty-layers')
+  assert.deepEqual(main.skills, ALL_SKILLS)
+  assert.ok(main.skills.includes(PLUGIN_SKILL))
+  assert.deepEqual(earlyStart, main.skills)
+  assert.deepEqual(sessionStartSeen, main.skills)
+  assert.deepEqual(earlyPreStep, main.skills)
+  assert.deepEqual(skillsFromSnapshot(preModelSnapshot), main.skills)
+  assert.deepEqual(skillsFromSnapshot(postModelSnapshot), main.skills)
+  assert.deepEqual(earlyFetch, main.skills)
+})
+
+test('early SessionStart and pre-step shadows match wire for path allow plus deny binding layers', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  applyPresetHost(fixture, shared, { requirementsPath: fixture.allowPath })
+  const row = applyProviderRow(fixture, shared, {
+    requirementsLayers: [fixture.denyLayer],
+    captureFile: join(fixture.root, 'capture-deny-layers.jsonl'),
+  })
+  const { agent } = addSession(shared, fixture, 'early-deny-layers')
+  await fire(shared, 'agent/created', { agent, source: 'startup', signal: undefined })
+  const earlyStart = shadowSkills(fixture, 'early-deny-layers')
+  await runPreStep(shared, agent)
+  const earlyPreStep = shadowSkills(fixture, 'early-deny-layers')
+
+  const main = await runMain(row.adapterFor(), 'early-deny-layers')
+  const shadowAfter = shadowSkills(fixture, 'early-deny-layers')
+  assert.deepEqual(main.skills, SYSTEM_ONLY)
+  assert.ok(!main.skills.includes(PLUGIN_SKILL))
+  assert.deepEqual(earlyStart, main.skills)
+  assert.deepEqual(earlyPreStep, main.skills)
+  assert.deepEqual(shadowAfter, main.skills)
+})
+
+test('explicit preset empty layers and bindingless fields resolve like the wire request', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  applyPresetHost(fixture, shared, {
+    requirementsPath: fixture.denyPath,
+    requirementsLayers: [],
+  })
+  const first = applyProviderRow(fixture, shared, {
+    requirementsLayers: [fixture.denyLayer],
+    captureFile: join(fixture.root, 'capture-preset-empty.jsonl'),
+  })
+  const firstSession = addSession(shared, fixture, 'preset-explicit-empty')
+  await fire(shared, 'agent/created', { agent: firstSession.agent, source: 'startup', signal: undefined })
+  const early = shadowSkills(fixture, 'preset-explicit-empty')
+  const main = await runMain(first.adapterFor(), 'preset-explicit-empty')
+  assert.deepEqual(main.skills, ALL_SKILLS)
+  assert.ok(main.skills.includes(PLUGIN_SKILL))
+  assert.deepEqual(early, main.skills)
+  first.dispose()
+
+  resetPresetTransportConfig()
+  const sharedDeny = makeShared()
+  applyPresetHost(fixture, sharedDeny, { requirementsPath: fixture.denyPath })
+  const second = applyProviderRow(fixture, sharedDeny, {
+    captureFile: join(fixture.root, 'capture-no-binding.jsonl'),
+  })
+  const secondSession = addSession(sharedDeny, fixture, 'no-binding-fields-deny')
+  await fire(sharedDeny, 'agent/created', { agent: secondSession.agent, source: 'startup', signal: undefined })
+  const earlyDeny = shadowSkills(fixture, 'no-binding-fields-deny')
+  const mainDeny = await runMain(second.adapterFor(), 'no-binding-fields-deny')
+  assert.deepEqual(mainDeny.skills, SYSTEM_ONLY)
+  assert.deepEqual(earlyDeny, mainDeny.skills)
+  second.dispose()
+})
+
+test('provider replacement restores registrations in order, cleans up and rolls back failed apply', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  applyPresetHost(fixture, shared, { requirementsPath: fixture.allowPath })
+
+  const denyRow = applyProviderRow(fixture, shared, {
+    requirementsLayers: [fixture.denyLayer],
+    captureFile: join(fixture.root, 'capture-1.jsonl'),
+  })
+  const first = addSession(shared, fixture, 'replacement-1')
+  await fire(shared, 'agent/created', { agent: first.agent, source: 'startup', signal: undefined })
+  const firstMain = await runMain(denyRow.adapterFor(), 'replacement-1')
+  assert.deepEqual(firstMain.skills, SYSTEM_ONLY)
+  assert.deepEqual(shadowSkills(fixture, 'replacement-1'), firstMain.skills)
+
+  const allowRow = applyProviderRow(fixture, shared, {
+    requirementsLayers: [fixture.allowLayer],
+    captureFile: join(fixture.root, 'capture-2.jsonl'),
+  })
+  const second = addSession(shared, fixture, 'replacement-2')
+  await fire(shared, 'agent/created', { agent: second.agent, source: 'startup', signal: undefined })
+  const secondMain = await runMain(allowRow.adapterFor(), 'replacement-2')
+  assert.deepEqual(secondMain.skills, ALL_SKILLS)
+  assert.deepEqual(shadowSkills(fixture, 'replacement-2'), secondMain.skills)
+
+  allowRow.dispose()
+  const third = addSession(shared, fixture, 'replacement-3')
+  await fire(shared, 'agent/created', { agent: third.agent, source: 'startup', signal: undefined })
+  assert.deepEqual(shadowSkills(fixture, 'replacement-3'), SYSTEM_ONLY)
+
+  denyRow.dispose()
+  const fourth = addSession(shared, fixture, 'replacement-4')
+  await fire(shared, 'agent/created', { agent: fourth.agent, source: 'startup', signal: undefined })
+  assert.deepEqual(shadowSkills(fixture, 'replacement-4'), ALL_SKILLS)
+
+  // Disposing an older shadowed row must not remove the newer active row.
+  const olderAllowRow = applyProviderRow(fixture, shared, {
+    requirementsLayers: [fixture.allowLayer],
+    captureFile: join(fixture.root, 'capture-older.jsonl'),
+  })
+  const newerDenyRow = applyProviderRow(fixture, shared, {
+    requirementsLayers: [fixture.denyLayer],
+    captureFile: join(fixture.root, 'capture-newer.jsonl'),
+  })
+  olderAllowRow.dispose()
+  const fifth = addSession(shared, fixture, 'replacement-5')
+  await fire(shared, 'agent/created', { agent: fifth.agent, source: 'startup', signal: undefined })
+  assert.deepEqual(shadowSkills(fixture, 'replacement-5'), SYSTEM_ONLY)
+  newerDenyRow.dispose()
+  const sixth = addSession(shared, fixture, 'replacement-6')
+  await fire(shared, 'agent/created', { agent: sixth.agent, source: 'startup', signal: undefined })
+  assert.deepEqual(shadowSkills(fixture, 'replacement-6'), ALL_SKILLS)
+})
+
+test('failed provider apply rolls back registered requirements', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  applyPresetHost(fixture, shared, { requirementsPath: fixture.allowPath })
+  assert.throws(() => {
+    applyProviderRow(fixture, shared, [
+      { provider: 'rollback-a', requirementsLayers: [fixture.denyLayer] },
+      { provider: 'rollback-b' },
+    ], { failAfter: 1 })
+  }, /synthetic adapter failure/)
+  const { agent } = addSession(shared, fixture, 'rollback-session', { provider: 'rollback-a' })
+  await fire(shared, 'agent/created', { agent, source: 'startup', signal: undefined })
+  assert.deepEqual(shadowSkills(fixture, 'rollback-session'), ALL_SKILLS)
+})
+
+test('manual and automatic compaction preserve the start binding requirements snapshot', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  const autoPre = join(fixture.root, 'auto-pre.jsonl')
+  const autoPost = join(fixture.root, 'auto-post.jsonl')
+  const manualPre = join(fixture.root, 'manual-pre.jsonl')
+  const manualPost = join(fixture.root, 'manual-post.jsonl')
+  applyPresetHost(fixture, shared, {
+    hooksBypassTrust: true,
+    requirementsPath: fixture.denyPath,
+  })
+  installCopyHooks(fixture, { PreCompact: autoPre, PostCompact: autoPost })
+  const startRow = applyProviderRow(fixture, shared, {
+    requirementsLayers: [fixture.allowLayer],
+    captureFile: join(fixture.root, 'capture-compact.jsonl'),
+  })
+  const wire = await runMain(startRow.adapterFor(), 'compile-wire-check')
+  assert.deepEqual(wire.skills, ALL_SKILLS)
+
+  let onCompaction = () => {}
+  const engine = {
+    async compactIfNeeded(agent, trigger, signal) {
+      return this.compactRegion('s1', 'e1', agent, signal)
+    },
+    async compactRegion() {
+      onCompaction()
+      return { shadowedSeqs: ['s1'] }
+    },
+    async compactNow() {
+      onCompaction()
+      return { shadowedSeqs: ['s1'] }
+    },
+  }
+  const compactionCtx = {
+    compaction: engine,
+    on() { return () => {} },
+    effect(fn) { fn() },
+    get(name) {
+      if (name === 'compaction') return engine
+      return undefined
+    },
+    workingDirectory: { async ensure() { return fixture.proj } },
+  }
+  applyCompaction(compactionCtx, {})
+
+  const makeCompactionAgent = (id, provider = 'codex-replica-test') => {
+    const { agent, session } = addSession(shared, fixture, id, { provider })
+    session.surface = { nodes: [] }
+    session.eventAt = () => undefined
+    session.append = (type, data, options = {}) => {
+      const event = { type, data, seq: 0, ...options }
+      return event
+    }
+    return agent
+  }
+
+  let mutatedRow
+  const autoAgent = makeCompactionAgent('compact-auto')
+  onCompaction = () => {
+    if (mutatedRow !== undefined) return
+    mutatedRow = applyProviderRow(fixture, shared, {
+      requirementsLayers: [fixture.denyLayer],
+      captureFile: join(fixture.root, 'capture-compact-deny.jsonl'),
+    })
+  }
+  await engine.compactIfNeeded(autoAgent, 'pressure', new AbortController().signal)
+  assert.equal(existsSync(autoPre), true, 'automatic PreCompact shadow was written')
+  assert.equal(existsSync(autoPost), true, 'automatic PostCompact shadow was written')
+  assert.deepEqual(skillsFromSnapshot(autoPre), wire.skills)
+  assert.deepEqual(skillsFromSnapshot(autoPost), wire.skills)
+  assert.ok(skillsFromSnapshot(autoPre).includes(PLUGIN_SKILL))
+  assert.ok(skillsFromSnapshot(autoPost).includes(PLUGIN_SKILL))
+  mutatedRow.dispose()
+  mutatedRow = undefined
+
+  installCopyHooks(fixture, { PreCompact: manualPre, PostCompact: manualPost })
+  const manualAgent = makeCompactionAgent('compact-manual')
+  await engine.compactNow(manualAgent, new AbortController().signal)
+  assert.equal(existsSync(manualPre), true, 'manual PreCompact shadow was written')
+  assert.equal(existsSync(manualPost), true, 'manual PostCompact shadow was written')
+  assert.deepEqual(skillsFromSnapshot(manualPre), wire.skills)
+  assert.deepEqual(skillsFromSnapshot(manualPost), wire.skills)
+})
+
+test('binding requirements do not change early hook discovery or execution', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  const marker = join(fixture.root, 'binding-hook-ran')
+  const hookLayer = `${fixture.allowText}\n[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(`printf x >> ${JSON.stringify(marker)}; printf '{}'`)}\n`
+  applyPresetHost(fixture, shared, {
+    hooksBypassTrust: true,
+    requirementsPath: fixture.allowPath,
+  })
+  applyProviderRow(fixture, shared, {
+    requirementsLayers: [{ source: 'system', text: hookLayer }],
+    captureFile: join(fixture.root, 'capture-hooks.jsonl'),
+  })
+  const { agent } = addSession(shared, fixture, 'binding-hook-scope')
+  await fire(shared, 'agent/created', { agent, source: 'startup', signal: undefined })
+  await runPreStep(shared, agent)
+  assert.equal(existsSync(marker), false, 'binding requirements hooks must not enter early hook discovery')
+  assert.deepEqual(shadowSkills(fixture, 'binding-hook-scope'), ALL_SKILLS)
+})
+
+test('concurrent and parent-child sessions resolve requirements by their own provider binding', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  applyPresetHost(fixture, shared, {
+    hooksBypassTrust: true,
+    requirementsPath: fixture.denyPath,
+  })
+  const row = applyProviderRow(fixture, shared, [
+    {
+      provider: 'codex-replica-a',
+      requirementsLayers: [fixture.denyLayer],
+      captureFile: join(fixture.root, 'capture-a.jsonl'),
+    },
+    {
+      provider: 'codex-replica-b',
+      requirementsLayers: [fixture.allowLayer],
+      captureFile: join(fixture.root, 'capture-b.jsonl'),
+    },
+  ])
+  const rootA = addSession(shared, fixture, 'concurrent-a', { provider: 'codex-replica-a' })
+  const rootB = addSession(shared, fixture, 'concurrent-b', { provider: 'codex-replica-b' })
+  const childB = addSession(shared, fixture, 'child-b', {
+    provider: 'codex-replica-b',
+    header: { origin: 'subagent', parentSession: 'concurrent-a' },
+  })
+  await fire(shared, 'agent/created', { agent: rootA.agent, source: 'startup', signal: undefined })
+  await fire(shared, 'agent/created', { agent: rootB.agent, source: 'startup', signal: undefined })
+  assert.deepEqual(shadowSkills(fixture, 'concurrent-a'), SYSTEM_ONLY)
+  assert.deepEqual(shadowSkills(fixture, 'concurrent-b'), ALL_SKILLS)
+
+  outbound = []
+  await Promise.all([
+    runMain(row.adapterFor('codex-replica-a'), 'concurrent-a'),
+    runMain(row.adapterFor('codex-replica-b'), 'concurrent-b'),
+  ])
+  const wireSkills = outbound.map((entry) => skillsFromBody(entry.body)).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+  assert.deepEqual(wireSkills, [SYSTEM_ONLY, ALL_SKILLS].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))))
+  assert.deepEqual(shadowSkills(fixture, 'concurrent-a'), SYSTEM_ONLY)
+  assert.deepEqual(shadowSkills(fixture, 'concurrent-b'), ALL_SKILLS)
+
+  // The child transcript is keyed by child session id, so it must use the
+  // child's provider binding even when the parent agent is passed alongside.
+  await runSubagentStartHook(row.ctx, rootA.agent, 'child-b', fixture.proj, undefined, {
+    model: 'gpt-5.5',
+    bypassHookTrust: true,
+    hookOutputDir: fixture.hookOut,
+    codexHome: fixture.codexHome,
+    requirementsPath: fixture.denyPath,
+  })
+  assert.deepEqual(shadowSkills(fixture, 'child-b'), ALL_SKILLS)
+
+  await runPreStep(shared, childB.agent)
+  assert.deepEqual(shadowSkills(fixture, 'child-b'), ALL_SKILLS)
+})
+
+test('captured request requirements win over a provider replaced during the request', async (t) => {
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  const postModelSnapshot = join(fixture.root, 'post-model-captured.jsonl')
+  applyPresetHost(fixture, shared, {
+    hooksBypassTrust: true,
+    requirementsPath: fixture.allowPath,
+  })
+  installCopyHooks(fixture, { PostModelRequest: postModelSnapshot })
+  const denyRow = applyProviderRow(fixture, shared, {
+    requirementsLayers: [fixture.denyLayer],
+    captureFile: join(fixture.root, 'capture-captured.jsonl'),
+  })
+  const { agent } = addSession(shared, fixture, 'captured-inflight')
+  await fire(shared, 'agent/created', { agent, source: 'startup', signal: undefined })
+  assert.deepEqual(shadowSkills(fixture, 'captured-inflight'), SYSTEM_ONLY)
+
+  let replacement
+  onFetch = async () => {
+    if (replacement !== undefined) return
+    replacement = applyProviderRow(fixture, shared, {
+      requirementsLayers: [fixture.allowLayer],
+      captureFile: join(fixture.root, 'capture-replacement.jsonl'),
+    })
+  }
+  try {
+    const main = await runMain(denyRow.adapterFor(), 'captured-inflight')
+    assert.deepEqual(main.skills, SYSTEM_ONLY)
+    assert.deepEqual(shadowSkills(fixture, 'captured-inflight'), main.skills)
+    assert.deepEqual(skillsFromSnapshot(postModelSnapshot), main.skills)
+  } finally {
+    onFetch = null
+  }
+
+  const next = addSession(shared, fixture, 'after-replacement')
+  await fire(shared, 'agent/created', { agent: next.agent, source: 'startup', signal: undefined })
+  const nextMain = await runMain(replacement.adapterFor(), 'after-replacement')
+  assert.deepEqual(nextMain.skills, ALL_SKILLS)
+  assert.deepEqual(shadowSkills(fixture, 'after-replacement'), nextMain.skills)
+})

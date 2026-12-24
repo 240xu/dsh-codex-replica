@@ -14,7 +14,11 @@
 
 import { randomUUID } from 'node:crypto'
 import { performTokenBudgetReset, resolveEnvironmentTimezoneForReset } from './context.js'
-import { effectiveHooksConfig } from './preset-config.js'
+import {
+  effectiveHooksConfig,
+  resolveAgentProvider,
+  shadowRequirementsForConfig,
+} from './preset-config.js'
 import { getTokenBudgetRuntimeConfig, getTokenBudgetRuntimeRawConfig, resolveTokenBudgetForModel, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
 import {
   clearCompactionHooksHandledForSession,
@@ -502,7 +506,7 @@ export function apply(ctx, config = {}) {
       clearCompactionEffort(key)
     }
   }
-  const hookOptionsFor = (hooks = effectiveHooksConfig(config)) => ({
+  const hookOptionsFor = (agent, hooks = effectiveHooksConfig(config)) => ({
     enabled: hooks.enabled,
     model: hooks.model ?? config.hookModel ?? 'gpt-5.5',
     trustProject: hooks.trustProject,
@@ -518,6 +522,10 @@ export function apply(ctx, config = {}) {
     sessionFlagsToml: hooks.sessionFlagsToml,
     requirementsLayers: hooks.requirementsLayers,
     requirementsPath: hooks.requirementsPath,
+    shadowRequirements: shadowRequirementsForConfig(
+      hooks.transportConfig ?? hooks.rawConfig ?? {},
+      resolveAgentProvider(agent),
+    ),
     ctx,
   })
   const compactionHook = async (agent, event, trigger, options, extra = {}) => {
@@ -631,7 +639,7 @@ export function apply(ctx, config = {}) {
       const trigger = currentTrigger ?? 'auto'
       const cwd = cwdFor(agent)
       const compactSessionId = String(agent?.session?.id ?? agent?.id ?? '')
-      const hookOptions = hookOptionsFor()
+      const hookOptions = hookOptionsFor(agent)
       const pre = await compactionHook(agent, 'PreCompact', trigger, hookOptions, {
         cwd,
         signal,
@@ -684,7 +692,7 @@ export function apply(ctx, config = {}) {
   if (typeof original.compactNow === 'function') {
     engine.compactNow = async function compactNow(agent, signal, sourceCommandId) {
       const cwd = cwdFor(agent)
-      const hookOptions = hookOptionsFor()
+      const hookOptions = hookOptionsFor(agent)
       if (getTokenBudgetRuntimeConfig() !== undefined) {
         let task
         const budgetModel = currentModelFor(agent) ?? previousModelFor(agent)

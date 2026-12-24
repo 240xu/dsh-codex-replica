@@ -10,6 +10,7 @@ import { registerCodexProvider } from './provider.js'
 import { createCodexResponsesAdapter } from './responses-transport.js'
 import {
   registerBridgeEnvironmentTimezone,
+  registerBridgeRequirements,
   registerBridgeReviewModel,
   registerSubscriptionProviderConfig,
 } from './preset-config.js'
@@ -287,6 +288,10 @@ export function apply(ctx, config = {}) {
   try {
     for (const binding of bindings) {
       if (binding.enabled === false) continue
+      disposers.push(registerBridgeRequirements(binding.provider, {
+        requirementsLayers: binding.requirementsLayers,
+        requirementsPath: binding.requirementsPath,
+      }))
       if (binding.auth === 'subscription') {
         disposers.push(registerSubscriptionProviderConfig(binding.provider, {
           auth: binding.auth,

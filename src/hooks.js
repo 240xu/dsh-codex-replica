@@ -27,7 +27,11 @@ import { callMcpServerTool } from './mcp-hook-client.js'
 import { takeCompletedExecOrigin } from './exec-sessions.js'
 import { resolvePolicy } from './policy.js'
 import { spawnedAgentSettings } from './multi-agent-runtime.js'
-import { getPresetTransportConfig } from './preset-config.js'
+import {
+  getPresetTransportConfig,
+  resolveAgentProvider,
+  shadowRequirementsForConfig,
+} from './preset-config.js'
 import { snapshotModelCatalog } from './model-catalog.js'
 import {
   clearHookTurnOverrides,
@@ -2599,6 +2603,83 @@ function hookPermissionMode(ctx, agent, cwd) {
   }
 }
 
+function providerFromShadowSession(session) {
+  try {
+    const provider = session?.requestContext?.()?.provider
+    if (typeof provider === 'string' && provider.length > 0) return provider
+  } catch {
+    // Fall through to the durable request header.
+  }
+  try {
+    const provider = session?.requestHeader?.()?.config?.provider
+    if (typeof provider === 'string' && provider.length > 0) return provider
+  } catch {
+    // Best effort only; a missing route has no binding scope.
+  }
+  return undefined
+}
+
+function shadowProviderFor(ctx, sessionId, options = {}) {
+  const selectionProvider = options?.modelSelection?.provider
+  if (typeof selectionProvider === 'string' && selectionProvider.length > 0) return selectionProvider
+  const id = sessionId === undefined || sessionId === null ? '' : String(sessionId)
+  let session = options?.session
+  if (session !== undefined) {
+    const sessionIdValue = String(session?.id ?? session?.header?.id ?? '')
+    if (id.length > 0 && sessionIdValue.length > 0 && sessionIdValue !== id) session = undefined
+  }
+  if (session === undefined && id.length > 0) {
+    try {
+      session = ctx?.get?.('sessions')?.get?.(id)
+    } catch {
+      session = undefined
+    }
+  }
+  if (session !== undefined) {
+    const provider = providerFromShadowSession(session)
+    if (provider !== undefined) return provider
+  }
+  if (typeof options?.provider === 'string' && options.provider.length > 0) return options.provider
+  try {
+    const provider = resolveAgentProvider(options?.agent, options?.modelSelection)
+    if (typeof provider === 'string' && provider.length > 0) return provider
+  } catch {
+    // Best effort; an unknown provider falls back to preset requirements.
+  }
+  return undefined
+}
+
+function shadowRequirementsOnly(value) {
+  if (value === null || typeof value !== 'object') return {}
+  return {
+    ...(value.requirementsLayers === undefined ? {} : { requirementsLayers: value.requirementsLayers }),
+    ...(value.requirementsPath === undefined ? {} : { requirementsPath: value.requirementsPath }),
+  }
+}
+
+function shadowRequirementsForEarlyHook(options = {}, ctx, sessionId, providerOptions) {
+  if (options.shadowRequirements !== undefined) return shadowRequirementsOnly(options.shadowRequirements)
+  const hasExplicit = options.requirementsLayers !== undefined || options.requirementsPath !== undefined
+  if (!hasExplicit) {
+    const captured = options.transportConfig ?? options.rawConfig
+    if (captured !== null && typeof captured === 'object'
+      && (captured.requirementsLayers !== undefined || captured.requirementsPath !== undefined)) {
+      return shadowRequirementsOnly(captured)
+    }
+  }
+  const base = hasExplicit ? shadowRequirementsOnly(options) : (getPresetTransportConfig() ?? {})
+  return shadowRequirementsForConfig(base, shadowProviderFor(ctx, sessionId, providerOptions))
+}
+
+function shadowRequirementsSnapshot(options = {}, ctx, agent) {
+  return shadowRequirementsForEarlyHook(
+    options,
+    ctx,
+    agent?.session?.id ?? agent?.id,
+    { session: agent?.session, agent },
+  )
+}
+
 export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
   if (sessionId === undefined || sessionId === null || String(sessionId).length === 0) return null
   const id = String(sessionId)
@@ -2679,17 +2760,52 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     : capturedTrustProject !== undefined
       ? capturedTrustProject === true
       : shadowPreset.hooksTrustProject === true
+  const shadowRequirements = resolvedOptions.shadowRequirements
+  const requirementsCaptured = resolvedOptions.requirementsSnapshot === true
   const hasExplicitRequirements = resolvedOptions.requirementsLayers !== undefined
     || resolvedOptions.requirementsPath !== undefined
-  const requirementsSource = hasExplicitRequirements
-    ? resolvedOptions
-    : capturedHookConfig !== undefined
-      ? capturedHookConfig
-      : resolvedOptions.requirementsSnapshot === true
-        ? undefined
-        : shadowPreset
-  const effectiveRequirementsLayers = requirementsSource?.requirementsLayers
-  const effectiveRequirementsPath = requirementsSource?.requirementsPath
+  let effectiveRequirementsLayers
+  let effectiveRequirementsPath
+  if (shadowRequirements !== undefined) {
+    const frozen = shadowRequirementsOnly(shadowRequirements)
+    effectiveRequirementsLayers = frozen.requirementsLayers
+    effectiveRequirementsPath = frozen.requirementsPath
+  } else if (requirementsCaptured) {
+    if (!hasExplicitRequirements && capturedHookConfig !== undefined
+      && (capturedHookConfig.requirementsLayers !== undefined || capturedHookConfig.requirementsPath !== undefined)) {
+      effectiveRequirementsLayers = capturedHookConfig.requirementsLayers
+      effectiveRequirementsPath = capturedHookConfig.requirementsPath
+    } else {
+      const provider = shadowProviderFor(ctx, id, resolvedOptions)
+      const merged = shadowRequirementsForConfig({
+        ...(resolvedOptions.requirementsLayers === undefined ? {} : { requirementsLayers: resolvedOptions.requirementsLayers }),
+        ...(resolvedOptions.requirementsPath === undefined ? {} : { requirementsPath: resolvedOptions.requirementsPath }),
+      }, provider)
+      effectiveRequirementsLayers = merged.requirementsLayers
+      effectiveRequirementsPath = merged.requirementsPath
+    }
+  } else if (hasExplicitRequirements) {
+    effectiveRequirementsLayers = resolvedOptions.requirementsLayers
+    effectiveRequirementsPath = resolvedOptions.requirementsPath
+  } else if (capturedHookConfig !== undefined) {
+    effectiveRequirementsLayers = capturedHookConfig.requirementsLayers
+    effectiveRequirementsPath = capturedHookConfig.requirementsPath
+  } else {
+    const provider = shadowProviderFor(ctx, id, resolvedOptions)
+    const merged = shadowRequirementsForConfig(shadowPreset, provider)
+    effectiveRequirementsLayers = merged.requirementsLayers
+    effectiveRequirementsPath = merged.requirementsPath
+  }
+  let shadowTransportConfig = capturedHookConfig
+  if ((shadowRequirements !== undefined || requirementsCaptured)
+    && effectiveRequirementsLayers === undefined
+    && effectiveRequirementsPath === undefined
+    && capturedHookConfig !== undefined
+    && (Object.prototype.hasOwnProperty.call(capturedHookConfig, 'requirementsLayers')
+      || Object.prototype.hasOwnProperty.call(capturedHookConfig, 'requirementsPath'))) {
+    const { requirementsLayers: _layers, requirementsPath: _path, ...rest } = capturedHookConfig
+    shadowTransportConfig = rest
+  }
   const shadowOptions = {
     ...resolvedOptions,
     ...(transcriptAgentId === undefined ? {} : { agentId: transcriptAgentId }),
@@ -2699,10 +2815,14 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     ...(effectiveEnv === undefined ? {} : { env: effectiveEnv }),
     modelCatalogJson: catalogSnapshot,
     trustProject: effectiveTrustProject,
-    ...(effectiveRequirementsLayers === undefined ? {} : { requirementsLayers: effectiveRequirementsLayers }),
-    ...(effectiveRequirementsPath === undefined ? {} : { requirementsPath: effectiveRequirementsPath }),
-    ...(capturedHookConfig === undefined ? {} : { transportConfig: capturedHookConfig }),
+    ...(shadowTransportConfig === undefined ? {} : { transportConfig: shadowTransportConfig }),
+    ...(shadowRequirements === undefined ? {} : { requirementsSnapshot: true }),
   }
+  if (shadowRequirements !== undefined) delete shadowOptions.shadowRequirements
+  if (effectiveRequirementsLayers === undefined) delete shadowOptions.requirementsLayers
+  else shadowOptions.requirementsLayers = effectiveRequirementsLayers
+  if (effectiveRequirementsPath === undefined) delete shadowOptions.requirementsPath
+  else shadowOptions.requirementsPath = effectiveRequirementsPath
   if (session !== undefined && session !== null) {
     try {
       return ensureShadowTranscript(session, { ...shadowOptions, sessionId: id })
@@ -2874,6 +2994,12 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     ?? options.roleName
     ?? spawnedRoleNameFor(childId, options.agentId, parentAgent?.session?.id, parentAgent?.id)
     ?? 'default'
+  const shadowRequirements = shadowRequirementsForEarlyHook(
+    options,
+    ctx,
+    childId,
+    { agent: parentAgent, isSubagent: true },
+  )
   const config = loadHooksConfig(cwd, {
     ...hookConfigDiscoveryOptions(options),
     trustProject: options.trustProject === true,
@@ -2898,6 +3024,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
       permissionMode: hookPermissionMode(ctx, parentAgent, cwd),
       transcriptPath: await resolveTranscriptPath(ctx, childId, {
         ...shadowSnapshotOptionsFor(options),
+        shadowRequirements,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(parentAgent, model),
@@ -2950,12 +3077,14 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
   })
   const model = currentModelFor(agent, options.model ?? 'gpt-5.5')
   const turnId = options.turnId ?? currentTurnNumber(agent)
+  const shadowRequirements = shadowRequirementsSnapshot(options, options.ctx, agent)
   const hookConfigCapture = {
     ...(options.modelCatalogJson === undefined ? {} : { modelCatalogJson: options.modelCatalogJson }),
     ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
     ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
     ...(options.env === undefined ? {} : { env: options.env }),
     ...shadowSnapshotOptionsFor(options),
+    shadowRequirements,
     ...(options.sessionFlagsToml === undefined ? {} : { sessionFlagsToml: options.sessionFlagsToml }),
   }
   const payload = {

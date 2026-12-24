@@ -11,6 +11,7 @@ import { isAutoEnvironmentTimezone } from './environment-timezone.js'
 let presetTransportConfig = {}
 const bridgeReviewModels = new Map()
 const bridgeEnvironmentRegistrations = new Map()
+const bridgeRequirements = new Map()
 const resolvedEnvironmentTimezones = new Map()
 // Native dsh-codex-subscription provider. Selecting it directly (instead of a
 // bridge binding) still routes traffic through the subscription account proxy,
@@ -60,6 +61,61 @@ export function isRegisteredBridgeProvider(provider) {
   if (typeof provider !== 'string' || provider.length === 0) return false
   const registrations = bridgeEnvironmentRegistrations.get(provider)
   return Array.isArray(registrations) && registrations.length > 0
+}
+
+// Per-provider skill requirements captured from the bridge binding row. Only
+// the two requirements fields cross this boundary; credentials and transport
+// settings never enter the shadow snapshot. Registrations form a stack so an
+// older row disposed after a replacement cannot drop the active binding.
+export function registerBridgeRequirements(provider, config = {}) {
+  if (typeof provider !== 'string' || provider.length === 0) return () => {}
+  const entry = {}
+  if (config?.requirementsLayers !== undefined) {
+    entry.requirementsLayers = Array.isArray(config.requirementsLayers)
+      ? [...config.requirementsLayers]
+      : config.requirementsLayers
+  }
+  if (config?.requirementsPath !== undefined) entry.requirementsPath = config.requirementsPath
+  const registrations = bridgeRequirements.get(provider) ?? []
+  registrations.push(entry)
+  bridgeRequirements.set(provider, registrations)
+  return () => {
+    const current = bridgeRequirements.get(provider)
+    if (!Array.isArray(current)) return
+    const index = current.indexOf(entry)
+    if (index === -1) return
+    current.splice(index, 1)
+    if (current.length === 0) bridgeRequirements.delete(provider)
+  }
+}
+
+export function getBridgeRequirements(provider) {
+  if (typeof provider !== 'string' || provider.length === 0) return undefined
+  const registrations = bridgeRequirements.get(provider)
+  if (!Array.isArray(registrations) || registrations.length === 0) return undefined
+  const active = registrations[registrations.length - 1]
+  const out = {}
+  if (active.requirementsLayers !== undefined) out.requirementsLayers = active.requirementsLayers
+  if (active.requirementsPath !== undefined) out.requirementsPath = active.requirementsPath
+  return out
+}
+
+// Merge preset/binding requirements by field exactly like presetConfigOverrides:
+// explicit preset fields (including an empty requirementsLayers stack) win over
+// the binding, while absent preset fields fall back to the binding.
+export function shadowRequirementsForConfig(config = {}, provider) {
+  const preset = config ?? {}
+  const binding = getBridgeRequirements(provider) ?? {}
+  const out = {}
+  const requirementsLayers = preset.requirementsLayers !== undefined
+    ? preset.requirementsLayers
+    : binding.requirementsLayers
+  if (requirementsLayers !== undefined) out.requirementsLayers = requirementsLayers
+  const requirementsPath = preset.requirementsPath !== undefined
+    ? preset.requirementsPath
+    : binding.requirementsPath
+  if (requirementsPath !== undefined) out.requirementsPath = requirementsPath
+  return out
 }
 
 export function registerBridgeEnvironmentTimezone(provider, value, auth) {
