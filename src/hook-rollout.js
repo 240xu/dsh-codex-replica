@@ -47,6 +47,15 @@ export { bindHookTurnId, hookTurnIdForSession, hookTurnUuid, noteHookTurnTimes }
 const DEFAULT_HOOK_OUTPUT_DIR = join(tmpdir(), 'hook_outputs')
 const MAX_SHADOW_STATES = 500
 const RESULT_DELIVERY_GUIDANCE = 'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.'
+const SURFACE_EVENT_TYPES = new Set([
+  'system/message',
+  'developer/message',
+  'user/message',
+  'assistant/message',
+  'tool/result',
+])
+const COMPACT_USER_MESSAGE_MAX_TOKENS = 20_000
+const APPROX_BYTES_PER_TOKEN = 4
 const standaloneCompactionTurnIds = new Map()
 const compactionResponseIds = new Map()
 const shadowStates = new Map()
@@ -199,6 +208,107 @@ function textParts(content) {
 function contentBlocks(content) {
   if (typeof content === 'string') return [{ type: 'text', text: content }]
   return Array.isArray(content) ? content : []
+}
+
+function approxTokenCount(text) {
+  const bytes = Buffer.byteLength(String(text ?? ''), 'utf8')
+  return bytes === 0 ? 0 : Math.ceil(bytes / APPROX_BYTES_PER_TOKEN)
+}
+
+function sliceUtf8Prefix(text, maxBytes) {
+  if (maxBytes <= 0) return { text: '', offset: 0 }
+  let bytes = 0
+  let offset = 0
+  for (const character of text) {
+    const size = Buffer.byteLength(character, 'utf8')
+    if (bytes + size > maxBytes) break
+    bytes += size
+    offset += character.length
+  }
+  return { text: text.slice(0, offset), offset }
+}
+
+function sliceUtf8Suffix(text, maxBytes) {
+  if (maxBytes <= 0) return { text: '', index: text.length }
+  let bytes = 0
+  let index = text.length
+  while (index > 0) {
+    let begin = index - 1
+    const code = text.charCodeAt(begin)
+    if (code >= 0xdc00 && code <= 0xdfff && begin > 0) {
+      const high = text.charCodeAt(begin - 1)
+      if (high >= 0xd800 && high <= 0xdbff) begin -= 1
+    }
+    const character = text.slice(begin, index)
+    const size = Buffer.byteLength(character, 'utf8')
+    if (bytes + size > maxBytes) break
+    bytes += size
+    index = begin
+  }
+  return { text: text.slice(index), index }
+}
+
+// Official local compaction's truncate_annotated_text keeps bounded head/tail
+// slices, inserts a harness-attributed removed-token notice, and preserves each
+// surviving part's classification and provenance.
+function truncateAnnotatedParts(parts, maxTokens) {
+  const combined = parts
+    .filter((part) => typeof part.text === 'string')
+    .map((part) => part.text)
+    .join('')
+  const totalTokens = approxTokenCount(combined)
+  if (totalTokens <= maxTokens) {
+    return {
+      parts: parts.map((part) => ({ ...part })),
+      truncated: false,
+      totalTokens,
+    }
+  }
+  const maxBytes = Math.max(0, Math.floor(maxTokens)) * APPROX_BYTES_PER_TOKEN
+  const headBytes = Math.floor(maxBytes / 2)
+  const tailBytes = maxBytes - headBytes
+  const head = sliceUtf8Prefix(combined, headBytes)
+  const tail = sliceUtf8Suffix(combined, tailBytes)
+  const headEnd = head.offset
+  let tailStart = tail.index
+  if (tailStart < headEnd) tailStart = headEnd
+  const removedTokens = Math.max(1, totalTokens - Math.max(0, Math.floor(maxTokens)))
+  const marker = {
+    text: `…${removedTokens} tokens truncated…`,
+    kind: 'unknown',
+    metadata: { provenance: { type: 'harness', hook: false } },
+    marker: true,
+  }
+  const headParts = []
+  const tailParts = []
+  let offset = 0
+  for (const part of parts) {
+    if (typeof part.text !== 'string') {
+      // Non-text content is preserved as-is by official annotated truncation.
+      tailParts.push({ ...part })
+      continue
+    }
+    const start = offset
+    const end = offset + part.text.length
+    offset = end
+    if (start < headEnd) {
+      const prefixEnd = Math.min(end, headEnd)
+      if (prefixEnd > start) {
+        headParts.push({ ...part, text: combined.slice(start, prefixEnd) })
+      }
+    }
+    if (end > tailStart) {
+      const suffixStart = Math.max(start, tailStart)
+      if (suffixStart < end) {
+        tailParts.push({ ...part, text: combined.slice(suffixStart, end) })
+      }
+    }
+  }
+  return {
+    parts: [...headParts, marker, ...tailParts],
+    truncated: true,
+    totalTokens,
+  }
 }
 
 function escapeHookPromptXml(value) {
@@ -846,6 +956,9 @@ function buildRolloutEntries(session, options = {}) {
   let tokenBudgetContextSeen = false
   let tokenBudgetMessageSeen = undefined
   const conversationMessages = []
+  const surfaceNodes = []
+  let carryoverMessages = []
+  let nextConversationOrder = 0
   let compactionSummaryText = undefined
   let compactionCheckpointText = undefined
   let lastTokenUsageRecord = undefined
@@ -1120,17 +1233,171 @@ function buildRolloutEntries(session, options = {}) {
     })
   }
 
-  const retainedContextFor = (messages) => {
+  const sequenceForEvent = (event, index) => {
+    const value = Number(event?.seq)
+    return Number.isFinite(value) ? value : index
+  }
+
+  const liveConversationMessages = () => {
+    const bySeq = new Map()
+    for (const message of conversationMessages) {
+      if (Number.isFinite(Number(message.seq))) bySeq.set(Number(message.seq), message)
+    }
+    const live = []
+    for (const seq of surfaceNodes) {
+      const message = bySeq.get(Number(seq))
+      if (message !== undefined) live.push(message)
+    }
+    return live
+  }
+
+  const compactionStateSnapshot = () => ({
+    surfaceNodes: [...surfaceNodes],
+    carryoverMessages: [...carryoverMessages],
+    nextConversationOrder,
+    conversationCount: conversationMessages.length,
+  })
+
+  const eligibleMessagesForCompaction = () => {
+    const preCheckpoint = Array.isArray(activeCompaction?.preCheckpointMessages)
+      ? activeCompaction.preCheckpointMessages
+      : liveConversationMessages()
+    const liveAfter = new Set(liveConversationMessages())
+    const shadowed = new Set(
+      Array.isArray(activeCompaction?.shadowedSeqs)
+        ? activeCompaction.shadowedSeqs.map((seq) => Number(seq))
+        : [],
+    )
+    const preCheckpointSet = new Set(preCheckpoint)
+    const seen = new Set()
+    const eligible = []
+    for (const message of [...carryoverMessages, ...preCheckpoint]) {
+      if (seen.has(message)) continue
+      if (preCheckpointSet.has(message)
+        && !shadowed.has(Number(message.seq))
+        && !liveAfter.has(message)) {
+        continue
+      }
+      seen.add(message)
+      eligible.push(message)
+    }
+    return eligible
+  }
+
+  const replacementPartsFor = (message) => {
+    if (message.kind === 'hook-prompt') {
+      const sourceParts = Array.isArray(message.content) && message.content.length > 0
+        ? message.content
+        : [{ type: 'input_text', text: message.text ?? '' }]
+      const parts = []
+      for (const block of sourceParts) {
+        if (block?.type === 'input_image') {
+          parts.push({
+            image: { ...block },
+            kind: 'unknown',
+            metadata: { provenance: { type: 'harness', hook: true } },
+          })
+        } else if (typeof block?.text === 'string') {
+          parts.push({
+            text: block.text,
+            kind: 'unknown',
+            metadata: { provenance: { type: 'harness', hook: true } },
+          })
+        }
+      }
+      return { hookPrompt: true, parts }
+    }
+    const sourceParts = Array.isArray(message.content) && message.content.length > 0
+      ? message.content
+      : [{ type: 'input_text', text: message.text ?? '' }]
+    const parts = []
+    for (const block of sourceParts) {
+      if (block?.type === 'input_image') {
+        parts.push({
+          image: { ...block },
+          kind: 'user.text',
+          metadata: { provenance: { type: 'user' } },
+        })
+      } else if (typeof block?.text === 'string') {
+        parts.push({
+          text: block.text,
+          kind: 'user.text',
+          metadata: { provenance: { type: 'user' } },
+        })
+      }
+    }
+    return { hookPrompt: false, parts }
+  }
+
+  const contentItemForPart = (part) => part.image !== undefined
+    ? { ...part.image }
+    : { type: 'input_text', text: String(part.text ?? '') }
+
+  const preservedReplacementFor = (prepared) => {
+    if (prepared.hookPrompt) {
+      return {
+        content: prepared.parts.map(contentItemForPart),
+        metadataFields: {
+          content_item_metadata: prepared.parts.map((part) => ({ ...part.metadata })),
+        },
+        truncated: false,
+      }
+    }
+    return {
+      content: prepared.parts.map(contentItemForPart),
+      metadataFields: {
+        content_item_kinds: ['user.text'],
+        content_item_metadata: [{ provenance: { type: 'user' } }],
+      },
+      truncated: false,
+    }
+  }
+
+  const truncatedReplacementFor = (truncated) => ({
+    content: truncated.parts.map(contentItemForPart),
+    metadataFields: {
+      content_item_kinds: truncated.parts.map((part) => part.kind ?? 'unknown'),
+      content_item_metadata: truncated.parts.map((part) => ({ ...(part.metadata ?? {}) })),
+    },
+    truncated: true,
+  })
+
+  const selectReplacementUsers = (userMessages) => {
+    let remaining = COMPACT_USER_MESSAGE_MAX_TOKENS
+    const selected = new Map()
+    for (let index = userMessages.length - 1; index >= 0; index -= 1) {
+      if (remaining <= 0) break
+      const message = userMessages[index]
+      const prepared = replacementPartsFor(message)
+      const combined = prepared.parts
+        .filter((part) => typeof part.text === 'string')
+        .map((part) => part.text)
+        .join('')
+      const tokens = approxTokenCount(combined)
+      if (tokens <= remaining) {
+        selected.set(message, preservedReplacementFor(prepared))
+        remaining -= tokens
+      } else {
+        selected.set(message, truncatedReplacementFor(truncateAnnotatedParts(prepared.parts, remaining)))
+        remaining = 0
+      }
+    }
+    return selected
+  }
+
+  const retainedContextFor = (messages, options = {}) => {
     const userMessages = []
     const assistantMessages = []
     const entriesById = new Map()
-    let order = 0
+    const entryByMessage = new Map()
+    let fallbackOrder = 0
+    let maxOrder = -1
     for (const message of messages) {
       if (message.role === 'assistant' && (message.text ?? '').length === 0) {
         // Official Codex reserves a retained order for every assistant message
         // stream start, including tool-call-only messages that are not retained
         // as assistant text entries.
-        order += 1
+        if (!Number.isFinite(message.order)) fallbackOrder += 1
         continue
       }
       const byteLength = Buffer.byteLength(message.text ?? '', 'utf8')
@@ -1141,6 +1408,8 @@ function buildRolloutEntries(session, options = {}) {
       const text = withinBytes ? message.text : ''
       const revision = shadowRetainedRevision(`${sessionId}:${message.role}:${message.id}`)
       const messageId = officialMessageId(message.id)
+      const order = Number.isFinite(message.order) ? message.order : fallbackOrder++
+      maxOrder = Math.max(maxOrder, order)
       const entry = {
         revision,
         order,
@@ -1152,8 +1421,13 @@ function buildRolloutEntries(session, options = {}) {
       if (message.role === 'user') userMessages.push(entry)
       else assistantMessages.push(entry)
       entriesById.set(`${message.role}\0${messageId}`, entry)
-      order += 1
+      entryByMessage.set(message, entry)
     }
+    const nextOrder = Math.max(
+      Number.isFinite(options.nextOrder) ? options.nextOrder : nextConversationOrder,
+      maxOrder + 1,
+      fallbackOrder,
+    )
     return {
       retainedContext: {
         verified_answers: [],
@@ -1167,9 +1441,10 @@ function buildRolloutEntries(session, options = {}) {
           user_record_bytes: 3600,
         },
         assistant_messages_incomplete: false,
-        next_order: order,
+        next_order: nextOrder,
       },
       entriesById,
+      entryByMessage,
     }
   }
 
@@ -1287,39 +1562,29 @@ function buildRolloutEntries(session, options = {}) {
       sampled_through_sequence: isSummary ? startSeq : startSeq,
       client_authored: false,
     }))
-    let retainedMessages
+    const eligibleMessages = isSummary
+      ? eligibleMessagesForCompaction()
+      : []
+    const { retainedContext, entriesById, entryByMessage } = retainedContextFor(
+      eligibleMessages,
+      isSummary ? {} : { nextOrder: 0 },
+    )
     if (isSummary) {
-      const shadowed = new Set(Array.isArray(activeCompaction.shadowedSeqs) ? activeCompaction.shadowedSeqs : [])
-      retainedMessages = shadowed.size > 0
-        ? conversationMessages.filter((message) => shadowed.has(message.seq))
-        : conversationMessages.filter((message) => message.seq > lastCompactionEndSeq && message.seq < startSeq)
-    } else {
-      retainedMessages = conversationMessages.filter((message) => message.seq > lastCompactionEndSeq && message.seq < startSeq)
-    }
-    const { retainedContext, entriesById } = retainedContextFor(retainedMessages)
-    if (isSummary) {
-      for (const entry of retainedContext.user_messages) {
-        const source = retainedMessages.find((message) => message.role === 'user' && officialMessageId(message.id) === entry.message_id)
-        const hookPromptSource = source?.kind === 'hook-prompt'
+      const eligibleUserMessages = eligibleMessages.filter((message) => message.role === 'user')
+      const selectedUsers = selectReplacementUsers(eligibleUserMessages)
+      for (const source of eligibleUserMessages) {
+        const selected = selectedUsers.get(source)
+        const entry = entryByMessage.get(source)
+        if (selected === undefined || entry === undefined) continue
         const item = withMetadata({
           type: 'message',
           id: entry.message_id,
           role: 'user',
-          content: hookPromptSource && Array.isArray(source.content)
-            ? source.content.map((part) => ({ ...part }))
-            : [{ type: 'input_text', text: entry.text }],
+          content: selected.content.map((part) => ({ ...part })),
         }, {
           turn_id: entry.turn_id,
           ...(source?.timestampMs === undefined ? {} : { create_time: source.timestampMs / 1000 }),
-          ...(hookPromptSource
-            ? {
-                content_item_metadata: (Array.isArray(source.fragments) ? source.fragments : [])
-                  .map(() => ({ provenance: { type: 'harness', hook: true } })),
-              }
-            : {
-                content_item_kinds: ['user.text'],
-                content_item_metadata: [{ provenance: { type: 'user' } }],
-              }),
+          ...selected.metadataFields,
         })
         replacement.push(item)
         metadataEntries.push({
@@ -1332,7 +1597,7 @@ function buildRolloutEntries(session, options = {}) {
               role: 'user',
             },
             revision: entry.revision,
-            complete: entry.complete,
+            complete: entry.complete && !selected.truncated,
           },
           client_authored: false,
           user_input_order: entry.order,
@@ -1355,23 +1620,12 @@ function buildRolloutEntries(session, options = {}) {
         client_authored: false,
       })
     }
-    if (isSummary) {
-      const currentHookTurnId = hookTurnIdForSession(sessionId, currentTurn)
-      if (compactionTurnId === currentHookTurnId) {
-        const retainedIds = new Set(retainedMessages)
-        const pendingCurrentTurn = conversationMessages.filter(
-          (message) => message.role === 'user' && !retainedIds.has(message) && message.turn === currentTurn,
-        ).length
-        const hasCurrentTurnMessage = conversationMessages.some((message) => message.turn === currentTurn)
-        retainedContext.next_order += pendingCurrentTurn
-        if (pendingCurrentTurn === 0 && !hasCurrentTurnMessage) retainedContext.next_order += 1
-      }
-    }
     return {
       replacementHistory: replacement,
       replacementHistoryMetadata: metadataEntries,
       retainedContext,
       entriesById,
+      eligibleMessages,
       worldState: replacementWorldState,
     }
   }
@@ -1383,6 +1637,23 @@ function buildRolloutEntries(session, options = {}) {
     const event = events[eventIndex]
     const timestampMs = Number.isFinite(Number(event?.time)) ? Number(event.time) : lastEventTime
     lastEventTime = timestampMs
+    const currentSeq = sequenceForEvent(event, eventIndex)
+    if (event?.type !== undefined && SURFACE_EVENT_TYPES.has(event.type)) {
+      const surfaceOp = event.surfaceOp
+      if (surfaceOp === 'append' || surfaceOp === undefined) {
+        surfaceNodes.push(currentSeq)
+      } else if (surfaceOp !== null && typeof surfaceOp === 'object') {
+        const startSeq = Number(surfaceOp.startSeq)
+        const endSeq = Number(surfaceOp.endSeq)
+        const startIndex = surfaceNodes.indexOf(startSeq)
+        const endIndex = surfaceNodes.indexOf(endSeq)
+        if (startIndex >= 0 && endIndex >= startIndex) {
+          surfaceNodes.splice(startIndex, endIndex - startIndex + 1, currentSeq)
+        } else {
+          surfaceNodes.push(currentSeq)
+        }
+      }
+    }
     // Official Codex persists token_usage_record when the sampling response
     // completes, but emits token_count only after pending tool calls resolve
     // (or the turn ends). Keep tool/call and tool/result rows between the two.
@@ -1654,9 +1925,10 @@ function buildRolloutEntries(session, options = {}) {
             })),
           }, timestampMs, timestampMs)
           conversationMessages.push({
-            seq: event.seq,
+            seq: currentSeq,
             role: 'user',
             kind: 'hook-prompt',
+            order: nextConversationOrder++,
             text: fragments.map((fragment) => fragment.xml).join('\n'),
             content,
             fragments: fragments.map((fragment) => ({
@@ -1685,14 +1957,15 @@ function buildRolloutEntries(session, options = {}) {
         deferredTurnContext = null
       }
       const userMessageId = String(message.id ?? `user_${event.seq ?? eventIndex}`)
+      const userContent = [
+        ...texts.map((text) => ({ type: 'input_text', text })),
+        ...images,
+      ]
       push(timestampMs, 'response_item', {
         type: 'message',
         id: userMessageId,
         role: 'user',
-        content: [
-          ...texts.map((text) => ({ type: 'input_text', text })),
-          ...images,
-        ],
+        content: userContent,
         internal_chat_message_metadata_passthrough: responseItemMetadata(
           ['user.text'],
           [{ type: 'user' }],
@@ -1707,9 +1980,11 @@ function buildRolloutEntries(session, options = {}) {
         }, timestampMs, timestampMs)
       }
       conversationMessages.push({
-        seq: event.seq,
+        seq: currentSeq,
         role: 'user',
+        order: nextConversationOrder++,
         text: texts.join('\n'),
+        content: userContent,
         id: userMessageId,
         turn: currentTurn,
         turnId: currentTurnId,
@@ -1771,8 +2046,9 @@ function buildRolloutEntries(session, options = {}) {
         }
       }
       conversationMessages.push({
-        seq: event.seq,
+        seq: currentSeq,
         role: 'assistant',
+        order: nextConversationOrder++,
         text: texts.join('\n'),
         id: baseId,
         turn: Number(event?.data?.turn) || currentTurn,
@@ -1914,11 +2190,15 @@ function buildRolloutEntries(session, options = {}) {
           freshContextMessage: undefined,
           responseId: null,
           tokenUsageRecord: undefined,
+          stateSnapshot: compactionStateSnapshot(),
+          preCheckpointMessages: undefined,
+          summaryAssistantEntry: undefined,
         }
       }
       compactionSummaryText = summary.length > 0 ? summary : undefined
       activeCompaction.summary = summary
       activeCompaction.shadowedSeqs = Array.isArray(event?.data?.shadowedSeqs) ? [...event.data.shadowedSeqs] : []
+      activeCompaction.preCheckpointMessages = liveConversationMessages()
       const summaryIndex = compactionSummaryIndex
       compactionSummaryIndex += 1
       const responseId = compactionResponseIdFor(sessionId, summaryIndex, options)
@@ -1944,6 +2224,7 @@ function buildRolloutEntries(session, options = {}) {
             { turnId: activeCompaction.turnId },
           ),
         })
+        activeCompaction.summaryAssistantEntry = entries[entries.length - 1]
       }
       const usage = usageObject(event?.data?.usage)
       if (usage !== undefined) {
@@ -1977,6 +2258,9 @@ function buildRolloutEntries(session, options = {}) {
         freshContextMessage: undefined,
         responseId: null,
         tokenUsageRecord: undefined,
+        stateSnapshot: compactionStateSnapshot(),
+        preCheckpointMessages: undefined,
+        summaryAssistantEntry: undefined,
       }
       compactionSummaryText = undefined
       compactionCheckpointText = undefined
@@ -2055,8 +2339,49 @@ function buildRolloutEntries(session, options = {}) {
             last_agent_message: null,
           })
         }
+        const stateEligibleMessages = replacement.eligibleMessages ?? []
+        if (isSummary) {
+          const explicitShadowed = Array.isArray(activeCompaction.shadowedSeqs)
+            ? activeCompaction.shadowedSeqs.map(Number)
+            : []
+          let removedSeqs = explicitShadowed
+          if (removedSeqs.length === 0) {
+            const startSeqNumber = Number(activeCompaction.startSeq)
+            removedSeqs = stateEligibleMessages
+              .filter((message) =>
+                Number(message.seq) > lastCompactionEndSeq && Number(message.seq) < startSeqNumber)
+              .map((message) => Number(message.seq))
+          }
+          for (const seq of removedSeqs) {
+            const index = surfaceNodes.indexOf(seq)
+            if (index >= 0) surfaceNodes.splice(index, 1)
+          }
+          const liveSet = new Set(surfaceNodes)
+          carryoverMessages = stateEligibleMessages
+            .filter((message) => !liveSet.has(Number(message.seq)))
+        } else {
+          carryoverMessages = []
+          for (const message of conversationMessages) {
+            const index = surfaceNodes.indexOf(Number(message.seq))
+            if (index >= 0) surfaceNodes.splice(index, 1)
+          }
+          nextConversationOrder = 0
+        }
       }
       if (event?.data?.error === undefined) lastCompactionEndSeq = event.seq ?? lastCompactionEndSeq
+      if (event?.data?.error !== undefined && activeCompaction?.stateSnapshot !== undefined) {
+        const snapshot = activeCompaction.stateSnapshot
+        surfaceNodes.length = 0
+        surfaceNodes.push(...snapshot.surfaceNodes)
+        carryoverMessages = [...snapshot.carryoverMessages]
+        if (snapshot.conversationCount === conversationMessages.length) {
+          nextConversationOrder = snapshot.nextConversationOrder
+        }
+        if (activeCompaction.summaryAssistantEntry !== undefined) {
+          const summaryIndex = entries.indexOf(activeCompaction.summaryAssistantEntry)
+          if (summaryIndex >= 0) entries.splice(summaryIndex, 1)
+        }
+      }
       if (event?.data?.error !== undefined && activeCompaction?.synthetic === true
         && typeof activeCompaction.turnId === 'string' && activeCompaction.turnId.length > 0) {
         push(timestampMs, 'event_msg', {
