@@ -4256,6 +4256,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     try { fullToolItemsByCallId.set(callId, JSON.parse(JSON.stringify(item))) } catch { /* ignore */ }
   }
   const persistResponseToolItems = () => {
+    if (isAuxiliaryRequestPurpose(options.purpose)) return
     if (options.sessionId === undefined) return
     if (fullToolItemsByCallId.size === 0) return
     rememberResponseToolItems(options.sessionId, [...fullToolItemsByCallId.values()])
