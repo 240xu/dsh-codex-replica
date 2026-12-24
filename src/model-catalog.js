@@ -43,6 +43,28 @@ function parseConfigString(text) {
   return trimmed
 }
 
+// Same single-line TOML comment rule as multi-agent-config.js: `#` only
+// starts a comment outside quoted strings; double-quoted strings honor escapes.
+function stripTomlComment(line) {
+  let quote = null
+  let escaped = false
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]
+    if (quote !== null) {
+      if (escaped) escaped = false
+      else if (char === '\\' && quote === '"') escaped = true
+      else if (char === quote) quote = null
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      continue
+    }
+    if (char === '#') return line.slice(0, index)
+  }
+  return line
+}
+
 function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false } = {}) {
   if (typeof codexHome !== 'string' || codexHome.length === 0) return undefined
   const configPath = join(codexHome, 'config.toml')
@@ -58,10 +80,10 @@ function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false } = {}) {
   try {
     const text = readFileSync(configPath, 'utf8')
     for (const line of text.split(/\r?\n/)) {
-      const trimmed = line.trim()
+      const trimmed = stripTomlComment(line).trim()
       if (trimmed.startsWith('[')) break
-      if (trimmed.length === 0 || trimmed.startsWith('#')) continue
-      const match = /^model_catalog_json\s*=\s*(.+?)\s*(?:#.*)?$/.exec(trimmed)
+      if (trimmed.length === 0) continue
+      const match = /^model_catalog_json\s*=\s*(.+?)\s*$/.exec(trimmed)
       if (match === null) continue
       const value = parseConfigString(match[1])
       if (typeof value === 'string' && value.length > 0) {

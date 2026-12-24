@@ -1,6 +1,9 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join } from 'node:path'
 import {
   codexInstructionsForModel,
   effectiveMultiAgentVersion,
@@ -20,6 +23,7 @@ import {
   customModelCatalog,
   customModelCatalogEntry,
   resetCustomModelCatalogCache,
+  snapshotModelCatalog,
 } from '../src/model-catalog.js'
 import { buildModelSwitchBlocks } from '../src/model-switch.js'
 import { buildRliteAdditionalTools } from '../src/rlite-tools.js'
@@ -280,4 +284,83 @@ test('model switch renders target model custom catalog instructions, role, and m
     modelCatalogJson: doc,
   })
   assert.deepEqual(hint, [])
+})
+
+test('quoted hash is part of catalog path', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'model-catalog-hash-'))
+  try {
+    const slug = 'custom-hash'
+    const document = JSON.stringify({
+      models: [{ slug, context_window: 12345, max_context_window: 12345 }],
+    })
+    const cases = [
+      {
+        name: 'double-quoted relative path with trailing comment',
+        home: 'double-relative',
+        catalog: join('double#dir', 'models#double.json'),
+        line: (value) => `model_catalog_json = ${JSON.stringify(value)} # trailing comment`,
+      },
+      {
+        name: 'single-quoted relative path with trailing comment',
+        home: 'single-relative',
+        catalog: join('single#dir', 'models#single.json'),
+        line: (value) => `model_catalog_json = '${value}' # trailing comment`,
+      },
+      {
+        name: 'double-quoted absolute path with trailing comment',
+        home: 'double-absolute',
+        catalog: join(root, 'absolute#dir', 'models#absolute.json'),
+        line: (value) => `model_catalog_json = ${JSON.stringify(value)} # trailing comment`,
+      },
+      {
+        name: 'escaped double quote before hash with trailing comment',
+        home: 'escaped-quote',
+        catalog: join('escaped"#dir', 'models#escaped.json'),
+        line: (value) => `model_catalog_json = ${JSON.stringify(value)} # trailing comment`,
+      },
+      {
+        name: 'unhashed control path with trailing comment',
+        home: 'control',
+        catalog: join('control-dir', 'models.json'),
+        line: (value) => `model_catalog_json = ${JSON.stringify(value)} # trailing comment`,
+      },
+    ]
+    for (const testCase of cases) {
+      const codexHome = join(root, testCase.home)
+      const catalogPath = isAbsolute(testCase.catalog)
+        ? testCase.catalog
+        : join(codexHome, testCase.catalog)
+      const configPath = join(codexHome, 'config.toml')
+      await mkdir(dirname(catalogPath), { recursive: true })
+      await mkdir(codexHome, { recursive: true })
+      await writeFile(catalogPath, document, 'utf8')
+      await writeFile(configPath, `${testCase.line(testCase.catalog)}\n`, 'utf8')
+      resetCustomModelCatalogCache()
+      assert.equal(
+        getModelProfile(slug, { codexHome })?.contextWindow,
+        12345,
+        testCase.name,
+      )
+    }
+
+    const snapshotHome = join(root, 'snapshot')
+    const snapshotCatalog = join(snapshotHome, 'snapshot#dir', 'models#snapshot.json')
+    await mkdir(dirname(snapshotCatalog), { recursive: true })
+    await writeFile(snapshotCatalog, document, 'utf8')
+    await writeFile(
+      join(snapshotHome, 'config.toml'),
+      `model_catalog_json = ${JSON.stringify(join('snapshot#dir', 'models#snapshot.json'))} # trailing comment\n`,
+      'utf8',
+    )
+    resetCustomModelCatalogCache()
+    const snapshot = snapshotModelCatalog({ codexHome: snapshotHome })
+    assert.equal(getModelProfile(slug, { codexHome: snapshotHome })?.contextWindow, 12345)
+    await rm(snapshotCatalog)
+    await rm(join(snapshotHome, 'config.toml'))
+    resetCustomModelCatalogCache()
+    assert.equal(getModelProfile(slug, { modelCatalogJson: snapshot })?.contextWindow, 12345)
+    assert.equal(getModelProfile(slug, { codexHome: snapshotHome }), null)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
