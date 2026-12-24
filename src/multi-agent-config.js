@@ -5,6 +5,7 @@
 import { lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { stripTomlComment } from './toml-comment.js'
 
 export const BUILTIN_AGENT_ROLES = Object.freeze({
   default: Object.freeze({
@@ -57,26 +58,6 @@ const ROLE_CONFIG_KEYS = new Set([
   'personality',
   'service_tier',
 ])
-
-function stripTomlComment(line) {
-  let quote = null
-  let escaped = false
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index]
-    if (quote !== null) {
-      if (escaped) escaped = false
-      else if (char === '\\' && quote === '"') escaped = true
-      else if (char === quote) quote = null
-      continue
-    }
-    if (char === '"' || char === "'") {
-      quote = char
-      continue
-    }
-    if (char === '#') return line.slice(0, index)
-  }
-  return line
-}
 
 function parseKeyPath(raw) {
   const parts = []

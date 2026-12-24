@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { stripTomlComment } from './toml-comment.js'
 
 const profilesUrl = new URL('../assets/model-profiles.json', import.meta.url)
 export const MODEL_PROFILES = Object.freeze(JSON.parse(readFileSync(profilesUrl, 'utf8')).models)
@@ -41,28 +42,6 @@ function parseConfigString(text) {
     return trimmed.slice(1, -1).replaceAll("''", "'")
   }
   return trimmed
-}
-
-// Same single-line TOML comment rule as multi-agent-config.js: `#` only
-// starts a comment outside quoted strings; double-quoted strings honor escapes.
-function stripTomlComment(line) {
-  let quote = null
-  let escaped = false
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index]
-    if (quote !== null) {
-      if (escaped) escaped = false
-      else if (char === '\\' && quote === '"') escaped = true
-      else if (char === quote) quote = null
-      continue
-    }
-    if (char === '"' || char === "'") {
-      quote = char
-      continue
-    }
-    if (char === '#') return line.slice(0, index)
-  }
-  return line
 }
 
 function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false } = {}) {

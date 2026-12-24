@@ -25,6 +25,7 @@ import {
   resetCustomModelCatalogCache,
   snapshotModelCatalog,
 } from '../src/model-catalog.js'
+import { stripTomlComment } from '../src/toml-comment.js'
 import { buildModelSwitchBlocks } from '../src/model-switch.js'
 import { buildRliteAdditionalTools } from '../src/rlite-tools.js'
 
@@ -287,6 +288,10 @@ test('model switch renders target model custom catalog instructions, role, and m
 })
 
 test('quoted hash is part of catalog path', async () => {
+  assert.equal(
+    stripTomlComment('model_catalog_json = "escaped\\"#dir/models#escaped.json" # trailing comment'),
+    'model_catalog_json = "escaped\\"#dir/models#escaped.json" ',
+  )
   const root = await mkdtemp(join(tmpdir(), 'model-catalog-hash-'))
   try {
     const slug = 'custom-hash'
@@ -313,18 +318,20 @@ test('quoted hash is part of catalog path', async () => {
         line: (value) => `model_catalog_json = ${JSON.stringify(value)} # trailing comment`,
       },
       {
-        name: 'escaped double quote before hash with trailing comment',
-        home: 'escaped-quote',
-        catalog: join('escaped"#dir', 'models#escaped.json'),
-        line: (value) => `model_catalog_json = ${JSON.stringify(value)} # trailing comment`,
-      },
-      {
         name: 'unhashed control path with trailing comment',
         home: 'control',
         catalog: join('control-dir', 'models.json'),
         line: (value) => `model_catalog_json = ${JSON.stringify(value)} # trailing comment`,
       },
     ]
+    if (process.platform !== 'win32') {
+      cases.push({
+        name: 'escaped double quote before hash with trailing comment',
+        home: 'escaped-quote',
+        catalog: join('escaped"#dir', 'models#escaped.json'),
+        line: (value) => `model_catalog_json = ${JSON.stringify(value)} # trailing comment`,
+      })
+    }
     for (const testCase of cases) {
       const codexHome = join(root, testCase.home)
       const catalogPath = isAbsolute(testCase.catalog)
