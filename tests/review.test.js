@@ -732,6 +732,7 @@ test('streamResponses uses the review model for Responses Lite headers and defau
       tools: [],
     }, {
       baseURL: 'http://127.0.0.1:9/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
       reviewModel: 'gpt-6.3-astra',
       skillsInstructions: false,
     })) { /* drain */ }
@@ -749,6 +750,7 @@ test('streamResponses uses the review model for Responses Lite headers and defau
       tools: [],
     }, {
       baseURL: 'http://127.0.0.1:9/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
       reviewModel: 'gpt-6.3-astra',
       skillsInstructions: false,
     })) { /* drain */ }
@@ -766,6 +768,7 @@ test('streamResponses uses the review model for Responses Lite headers and defau
       tools: [],
     }, {
       baseURL: 'http://127.0.0.1:9/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
       reviewModel: 'openai/gpt-6.3-astra',
       skillsInstructions: false,
     })) { /* drain */ }
@@ -783,6 +786,7 @@ test('streamResponses uses the review model for Responses Lite headers and defau
       tools: [],
     }, {
       baseURL: 'http://127.0.0.1:9/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
       reviewModel: 'nonexistent-model',
       skillsInstructions: false,
     })) { /* drain */ }

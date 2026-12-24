@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { Readable, pipeline } from 'node:stream'
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib'
 import tls from 'node:tls'
+import { normalizeSubscriptionProxyUrl } from './account-proxy.js'
 import { requiresResponsesLite } from './model-profiles.js'
 import {
   buildCodexResponseHeaders,
@@ -148,6 +149,17 @@ function sameStoredCredential(left, right) {
     && left?.expires === right?.expires
 }
 
+function assertExpectedVaultAccount(expected, actual) {
+  if (expected === undefined) return
+  if (expected === null) {
+    if (actual !== undefined) throw new Error('ChatGPT subscription account changed during request')
+    return
+  }
+  if (typeof expected !== 'string' || expected.length === 0 || actual !== expected) {
+    throw new Error('ChatGPT subscription account changed during request')
+  }
+}
+
 function withCredentialMetadata(previous, refreshed) {
   const next = { ...refreshed }
   const email = emailFromAccessToken(next.access) ?? previous.email
@@ -160,6 +172,7 @@ function withCredentialMetadata(previous, refreshed) {
 async function resolveVaultCredential(credentials, options, refresh) {
   const snapshot = await readActiveFromVault(credentials)
   if (snapshot === undefined) return undefined
+  assertExpectedVaultAccount(options.expectedVaultAccountId, snapshot.accountId)
   if (snapshot.credential.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) return snapshot
 
   let outcome
@@ -172,6 +185,7 @@ async function resolveVaultCredential(credentials, options, refresh) {
     // plugin may have rotated the active account after our initial read.
     const payload = assertVaultPayload(record)
     const account = payload.accounts.find((candidate) => candidate.id === payload.activeId)
+    assertExpectedVaultAccount(options.expectedVaultAccountId, account.id)
     const previous = clone(account.credential)
     if (previous.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) {
       outcome = { ...vaultSnapshot(payload), legacySync: undefined }
@@ -244,12 +258,9 @@ export function resolveSubscriptionProxy(env = process.env) {
     }
     if (value.length === 0) throw new Error(`No proxy available: ${configured} is empty`)
   }
-  let parsed
-  try {
-    parsed = new URL(value)
-  } catch {
-    throw new Error('No proxy available: invalid proxy URL')
-  }
+  const normalized = normalizeSubscriptionProxyUrl(value)
+  if (normalized === undefined || !value.includes('://')) throw new Error('No proxy available: invalid proxy URL')
+  const parsed = new URL(normalized)
   if (parsed.protocol !== 'http:') throw new Error('No proxy available: only http proxies are supported')
   return parsed
 }
@@ -691,8 +702,12 @@ export async function resolveSubscriptionAuthWithCredentials(credentials, option
   const fetchImpl = options.fetchImpl ?? ((url, init) => proxyFetch(url, init, proxy))
   return withCredentialLock(credentials, async () => {
     const refresh = (credential) => refreshAccessToken(credential, { fetchImpl, signal, now, proxy })
-    let resolved = await resolveVaultCredential(credentials, { now }, refresh)
-    if (resolved === undefined) resolved = await resolveLegacyCredential(credentials, { now }, refresh)
+    const expectedVaultAccountId = options.expectedVaultAccountId
+    let resolved = await resolveVaultCredential(credentials, { now, expectedVaultAccountId }, refresh)
+    if (resolved === undefined) {
+      assertExpectedVaultAccount(expectedVaultAccountId, undefined)
+      resolved = await resolveLegacyCredential(credentials, { now }, refresh)
+    }
     const credential = resolved.credential
     const accountId = credential.accountId ?? accountIdFromAccessToken(credential.access)
     if (typeof accountId !== 'string' || accountId.length === 0) {
@@ -725,5 +740,6 @@ export async function resolveSubscriptionAuth(ctx, config = {}) {
     fetchImpl,
     proxy,
     signal: config.__signal,
+    expectedVaultAccountId: config.__expectedVaultAccountId,
   })
 }

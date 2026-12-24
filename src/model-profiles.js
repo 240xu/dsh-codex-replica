@@ -3,11 +3,15 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { customInstructionsTemplate, customModelCatalogEntry } from './model-catalog.js'
-
-const PROFILES_URL = new URL('../assets/model-profiles.json', import.meta.url)
-const profiled = JSON.parse(readFileSync(fileURLToPath(PROFILES_URL), 'utf8'))
-export const MODEL_PROFILES = Object.freeze(profiled.models)
+import {
+  catalogProfileSource,
+  customInstructionsTemplate,
+  customModelCatalogEntry,
+  findModelProfileMatch,
+  isModelCatalogSnapshot,
+  MODEL_PROFILES,
+} from './model-catalog.js'
+export { findModelProfileMatch, MODEL_PROFILES }
 
 export const CLASSIC_MODEL_PROFILE = Object.freeze({
   useResponsesLite: false,
@@ -89,36 +93,8 @@ export const SYNTHETIC_MODEL_PROFILE = Object.freeze({
   truncationPolicy: { mode: 'bytes', limit: 10000 },
 })
 
-const MODEL_SLUGS = Object.keys(MODEL_PROFILES)
-
-function longestPrefixMatch(model) {
-  let best
-  for (const slug of MODEL_SLUGS) {
-    if (!model.startsWith(slug)) continue
-    if (best === undefined || slug.length > best.slug.length) {
-      best = { slug, profile: MODEL_PROFILES[slug] }
-    }
-  }
-  return best
-}
-
-// Official `find_model_from_candidates`: longest prefix match first, then a
-// single namespaced suffix retry (`namespace/slug`) when the namespace looks
-// like a simple provider id.
-export function findModelProfileMatch(model) {
-  if (typeof model !== 'string' || model.length === 0) return undefined
-  const direct = longestPrefixMatch(model)
-  if (direct !== undefined) return direct
-  const slash = model.indexOf('/')
-  if (slash === -1) return undefined
-  const namespace = model.slice(0, slash)
-  const suffix = model.slice(slash + 1)
-  if (suffix.includes('/')) return undefined
-  if (namespace.length === 0 || !/^[A-Za-z0-9_-]+$/.test(namespace)) return undefined
-  return longestPrefixMatch(suffix)
-}
-
 function catalogOptionsFrom(options = {}) {
+  if (isModelCatalogSnapshot(options)) return { modelCatalogJson: options }
   const out = {}
   for (const key of ['modelCatalogJson', 'catalogPath', 'codexHome', 'codexProfile', 'env']) {
     if (options?.[key] !== undefined) out[key] = options[key]
@@ -140,22 +116,24 @@ export function resolveModelAssetSlug(model, options = {}) {
   return undefined
 }
 
-export function resolveReviewModelProfile(model) {
-  const match = findModelProfileMatch(model)
-  if (match === undefined) {
+export function resolveReviewModelProfile(model, options = {}) {
+  const catalogOptions = catalogOptionsFrom(options)
+  const custom = customModelCatalogEntry(model, catalogOptions)
+  const bundled = findModelProfileMatch(model)
+  if (custom === undefined && bundled === undefined) {
     return { profile: SYNTHETIC_MODEL_PROFILE, matchedSlug: undefined, synthetic: true }
   }
-  return { profile: match.profile, matchedSlug: match.slug, synthetic: false }
+  const profile = custom === undefined
+    ? bundled.profile
+    : custom.profile
+  return { profile, matchedSlug: custom === undefined ? bundled.slug : custom.slug, synthetic: false }
 }
 
 export function getModelProfile(model, options = {}) {
   if (typeof model !== 'string' || model.length === 0) return null
   const catalogOptions = catalogOptionsFrom(options)
   const custom = customModelCatalogEntry(model, catalogOptions)
-  if (custom !== undefined) {
-    const base = matchModelProfile(model)
-    return base === null ? custom.profile : { ...base, ...custom.profile }
-  }
+  if (custom !== undefined) return custom.profile
   return matchModelProfile(model)
 }
 
@@ -644,6 +622,78 @@ export function multiAgentModeTextForModel(model, effort, options = {}) {
 }
 
 const assetsCache = new Map()
+const customAssetsCache = new WeakMap()
+
+function formatAssetLikeBase(baseValue, body, tag) {
+  const value = String(body ?? '')
+  if (value.length === 0) return ''
+  return String(baseValue ?? '').startsWith(`<${tag}>`) ? wrapTag(value, tag) : value
+}
+
+function overlayGpt6Assets(baseAssets, custom) {
+  const cachedByBase = customAssetsCache.get(custom.profile)
+  if (cachedByBase?.has(baseAssets)) return cachedByBase.get(baseAssets)
+  const supplied = catalogProfileSource(custom.profile)?.supplied
+  const role = custom.profile.multiAgentRole
+  const mode = custom.profile.multiAgentMode
+  let instructions = baseAssets.instructions
+  let roleRoot = baseAssets.roleRoot
+  let roleSubagent = baseAssets.roleSubagent
+  let modeExplicit = baseAssets.modeExplicit
+  let modeProactive = baseAssets.modeProactive
+
+  if (supplied?.has('multiAgentRole') && role !== null && typeof role === 'object') {
+    if (typeof role.root === 'string') {
+      roleRoot = formatAssetLikeBase(baseAssets.roleRoot, composeMultiAgentRole(role.root), 'multi_agent_role')
+    }
+    if (typeof role.subagent === 'string') {
+      roleSubagent = formatAssetLikeBase(
+        baseAssets.roleSubagent,
+        composeMultiAgentRole(role.subagent),
+        'multi_agent_role',
+      )
+    }
+  }
+  if (supplied?.has('multiAgentMode') && mode !== null && typeof mode === 'object') {
+    if (typeof mode.explicit === 'string') {
+      modeExplicit = formatAssetLikeBase(baseAssets.modeExplicit, mode.explicit, 'multi_agent_mode')
+    }
+    if (typeof mode.proactive === 'string') {
+      modeProactive = formatAssetLikeBase(baseAssets.modeProactive, mode.proactive, 'multi_agent_mode')
+    }
+  }
+  if (supplied?.has('instructionsTemplate')
+    && typeof custom.profile.instructionsTemplate === 'string'
+    && custom.profile.instructionsTemplate.length > 0) {
+    instructions = custom.profile.instructionsTemplate
+  }
+
+  if (instructions === baseAssets.instructions
+    && roleRoot === baseAssets.roleRoot
+    && roleSubagent === baseAssets.roleSubagent
+    && modeExplicit === baseAssets.modeExplicit
+    && modeProactive === baseAssets.modeProactive) {
+    const byBase = cachedByBase ?? new WeakMap()
+    byBase.set(baseAssets, baseAssets)
+    if (cachedByBase === undefined) customAssetsCache.set(custom.profile, byBase)
+    return baseAssets
+  }
+  const assets = Object.freeze({
+    ...baseAssets,
+    matchedSlug: baseAssets.matchedSlug,
+    instructions,
+    roleRoot,
+    roleSubagent,
+    modeExplicit,
+    modeProactive,
+    multiAgentRole: roleRoot,
+    multiAgentMode: modeExplicit,
+  })
+  const byBase = cachedByBase ?? new WeakMap()
+  byBase.set(baseAssets, assets)
+  if (cachedByBase === undefined) customAssetsCache.set(custom.profile, byBase)
+  return assets
+}
 
 function buildCustomGpt6Assets(profile, slug) {
   const roleBase = (key, fallbackName) => typeof profile?.multiAgentRole?.[key] === 'string'
@@ -657,7 +707,7 @@ function buildCustomGpt6Assets(profile, slug) {
   const proactive = typeof profile?.multiAgentMode?.proactive === 'string'
     ? profile.multiAgentMode.proactive
     : readGpt6Default('mode_proactive.md')
-  const modeExplicit = wrapTag(explicit, 'multi_agent_mode')
+  const modeExplicit = explicit.length > 0 ? wrapTag(explicit, 'multi_agent_mode') : ''
   return Object.freeze({
     matchedSlug: slug,
     instructions: typeof profile?.instructionsTemplate === 'string' ? profile.instructionsTemplate : '',
@@ -671,15 +721,7 @@ function buildCustomGpt6Assets(profile, slug) {
   })
 }
 
-export function loadGpt6Assets(model = 'gpt-6.3-astra', options = {}) {
-  const requested = typeof model === 'string' && model.length > 0 ? model : 'gpt-6.3-astra'
-  const catalogOptions = catalogOptionsFrom(options)
-  const bundled = findModelProfileMatch(requested)
-  if (bundled === undefined) {
-    const custom = customModelCatalogEntry(requested, catalogOptions)
-    if (custom !== undefined) return buildCustomGpt6Assets(custom.profile, custom.slug)
-  }
-  const slug = bundled?.slug ?? (MODEL_PROFILES[requested] !== undefined ? requested : 'gpt-6.3-astra')
+function loadBundledGpt6Assets(slug) {
   const cached = assetsCache.get(slug)
   if (cached !== undefined) return cached
   const baseSlug = slug === 'gpt-6.3-astra'
@@ -714,6 +756,20 @@ export function loadGpt6Assets(model = 'gpt-6.3-astra', options = {}) {
   })
   assetsCache.set(slug, assets)
   return assets
+}
+
+export function loadGpt6Assets(model = 'gpt-6.3-astra', options = {}) {
+  const requested = typeof model === 'string' && model.length > 0 ? model : 'gpt-6.3-astra'
+  const catalogOptions = catalogOptionsFrom(options)
+  const bundled = findModelProfileMatch(requested)
+  const custom = customModelCatalogEntry(requested, catalogOptions)
+  if (bundled === undefined) {
+    if (custom !== undefined) return buildCustomGpt6Assets(custom.profile, custom.slug)
+    return loadBundledGpt6Assets(MODEL_PROFILES[requested] !== undefined ? requested : 'gpt-6.3-astra')
+  }
+  const base = loadBundledGpt6Assets(bundled.slug)
+  if (custom === undefined) return base
+  return overlayGpt6Assets(base, custom)
 }
 
 const GPT6_GOLDEN_ROOT_URL = new URL('../assets/gpt-6.3-astra/', import.meta.url)

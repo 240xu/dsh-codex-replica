@@ -23,12 +23,12 @@ function loadFromDisk() {
     if (parsed && typeof parsed === 'object') {
       if (parsed.assignments && typeof parsed.assignments === 'object') {
         for (const [id, index] of Object.entries(parsed.assignments)) {
-          if (typeof index === 'number' && Number.isFinite(index)) assignments.set(id, index)
+          if (Number.isInteger(index) && index >= 0) assignments.set(id, index)
         }
       }
       if (parsed.nextByRoot && typeof parsed.nextByRoot === 'object') {
         for (const [root, next] of Object.entries(parsed.nextByRoot)) {
-          if (typeof next === 'number' && Number.isFinite(next)) nextByRoot.set(root, next)
+          if (Number.isInteger(next) && next >= 1) nextByRoot.set(root, next)
         }
       }
     }

@@ -20,7 +20,6 @@ export const PROTECTED_PROVIDER_IDS = new Set(['openai-codex'])
 export const MAX_BRIDGE_BINDINGS = 32
 const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
 const DEFAULT_SUBSCRIPTION_BASE_URL = 'https://chatgpt.com/backend-api'
-const DEFAULT_WB_BASE_URL = 'https://workbuddy.sepic.space/v1'
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : ''
@@ -53,8 +52,8 @@ function requireBaseURL(value, label, index, { httpsOnly = false } = {}) {
 }
 
 /**
- * Validate and normalize one bridge binding. Unknown fields are preserved so
- * transport options such as captureFile remain usable.
+ * Preserve public transport extensions such as captureFile. Double-underscore
+ * fields belong to the live transport, never to a persisted binding.
  */
 export function normalizeBinding(input, index = 0) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
@@ -68,6 +67,9 @@ export function normalizeBinding(input, index = 0) {
     endpoint: rawEndpoint,
     ...rest
   } = input
+  for (const key of Object.keys(rest)) {
+    if (key.startsWith('__')) delete rest[key]
+  }
   const provider = requireProviderId(input.provider ?? input.id, 'provider', index)
   if (PROTECTED_PROVIDER_IDS.has(provider)) {
     throw new Error(`bindings[${index}].provider "${provider}" is owned by another provider plugin; choose an alias provider id`)
@@ -88,13 +90,12 @@ export function normalizeBinding(input, index = 0) {
   if (baseURL.length === 0) {
     baseURL = auth === 'subscription'
       ? DEFAULT_SUBSCRIPTION_BASE_URL
-      : upstreamProvider === 'wbcn' ? DEFAULT_WB_BASE_URL : ''
+      : ''
   }
   if (baseURL.length === 0) throw new Error(`bindings[${index}].baseURL is required`)
   baseURL = requireBaseURL(baseURL, 'baseURL', index, { httpsOnly: auth === 'subscription' })
   let apiKeyEnv = text(rawApiKeyEnv)
   if (auth === 'api-key') {
-    if (apiKeyEnv.length === 0 && upstreamProvider === 'wbcn') apiKeyEnv = 'WBCN_API_KEY'
     if (apiKeyEnv.length === 0) throw new Error(`bindings[${index}].apiKeyEnv is required for api-key auth`)
   }
   const displayName = text(input.displayName) || provider

@@ -47,6 +47,7 @@ import {
   resolveAgentProvider,
 } from './preset-config.js'
 import {
+  hostTimeZone,
   isAutoEnvironmentTimezone,
   localDateInTimezone,
   resolveEnvironmentTimezone,
@@ -235,18 +236,9 @@ export async function resolveShadowEnvironmentTimezone(ctx, sessionId, options =
   const raw = rawConfig?.environmentTimezone ?? rawConfig?.environment_timezone
   const session = options.session
   const agent = options.agent ?? (session !== undefined ? { session } : undefined)
-  let selection = options.modelSelection
-  if (selection === undefined) {
-    try {
-      const header = session?.requestHeader?.()
-      if (header?.config !== undefined) selection = header.config
-    } catch {
-      selection = undefined
-    }
-  }
   let provider
   try {
-    provider = resolveAgentProvider(agent, selection)
+    provider = resolveAgentProvider(agent, options.modelSelection)
   } catch {
     provider = undefined
   }
@@ -269,8 +261,20 @@ export async function resolveShadowEnvironmentTimezone(ctx, sessionId, options =
   if (typeof raw === 'string' && raw.trim().length > 0 && !isAutoEnvironmentTimezone(raw)) {
     return raw.trim()
   }
-  if (!isAutoEnvironmentTimezone(raw) && !isAutoEnvironmentTimezone(configured)) return undefined
-  if (environmentTimezoneProxyModeForProvider(provider) === undefined) {
+  const proxyMode = environmentTimezoneProxyModeForProvider(provider)
+  const knownProvider = typeof provider === 'string' && provider.length > 0
+  const auto = isAutoEnvironmentTimezone(raw) || isAutoEnvironmentTimezone(configured)
+  if (!auto) {
+    // A known API-key/stock route follows context.js host local time even when
+    // no preset/static timezone is configured; return it explicitly so
+    // shadowEnvironmentParts cannot revive a stale session cache.
+    return proxyMode === undefined && knownProvider ? hostTimeZone() : undefined
+  }
+  if (proxyMode === undefined) {
+    // Match context.js: a known API-key/stock provider stays on host local
+    // time even if the session previously resolved a subscription proxy
+    // zone. Only an unknown/absent route keeps the cache recovery fallback.
+    if (knownProvider) return hostTimeZone()
     return sessionEnvironmentTimezone(id)
       ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
   }
@@ -278,7 +282,6 @@ export async function resolveShadowEnvironmentTimezone(ctx, sessionId, options =
   const isSubagent = options.isSubagent === true
     || isSubagentHeader(header)
     || subagentProxyIndexForSession(id) !== undefined
-  const proxyMode = environmentTimezoneProxyModeForProvider(provider)
   try {
     const resolved = await resolveProxyTimezoneForSession(ctx, {
       sessionId: id,
@@ -289,21 +292,33 @@ export async function resolveShadowEnvironmentTimezone(ctx, sessionId, options =
     })
     if (typeof resolved === 'string' && resolved.length > 0) {
       const proxy = proxyMode === 'bridge' ? sessionEnvironmentProxy(id) : undefined
-      rememberSessionEnvironmentTimezone([
-        id,
-        options.agent?.id,
-        options.agent?.session?.id,
-      ], resolved, proxy === undefined ? {} : { proxy })
+      // Alias the agent id only when the agent actually belongs to this
+      // session; parent/child shadow calls can pass a parent agent for a child
+      // transcript and must not overwrite the parent's cached timezone.
+      const aliasIds = new Set([id])
+      const agentId = options.agent?.id
+      const agentSessionId = options.agent?.session?.id
+      if (typeof agentId === 'string' && agentId.length > 0
+        && (agentId === id || String(agentSessionId ?? '') === id)) {
+        aliasIds.add(agentId)
+      }
+      if (typeof agentSessionId === 'string' && agentSessionId.length > 0
+        && (agentSessionId === id || String(agentId ?? '') === id)) {
+        aliasIds.add(agentSessionId)
+      }
+      rememberSessionEnvironmentTimezone([...aliasIds], resolved, proxy === undefined ? {} : { proxy })
       if (typeof provider === 'string' && provider.length > 0) {
         rememberResolvedEnvironmentTimezone(provider, resolved)
       }
       return resolved
     }
   } catch {
-    // Proxy lookup failure falls back to cached or host-local time.
+    // Proxy lookup failure falls back to host-local time below.
   }
-  return sessionEnvironmentTimezone(id)
-    ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
+  // Known selected subscription routes reuse only matching proxy stale data
+  // (handled inside the resolver) or fall back to host time; never revive a
+  // mismatched session or sibling-session provider cache.
+  return hostTimeZone()
 }
 
 function sha1Fragment(role, text) {
@@ -964,41 +979,44 @@ export function buildInitialShadowContext(options = {}) {
   initialResponseItems.push(developerMessage)
   if (responsesLite && profile?.multiAgentVersion === 'v2' && !isReview && !legacyRliteSurface) {
     const defaultRole = isSubagent ? (rliteAssets?.roleSubagent ?? '') : (rliteAssets?.roleRoot ?? '')
-    const roleText = wrapMultiAgentTag(
-      (isSubagent ? multiAgentConfig.v2.subagentUsageHintText : multiAgentConfig.v2.rootAgentUsageHintText)
-        ?? applyRoleTextConfig(defaultRole, multiAgentConfig),
-      'multi_agent_role',
-    )
+    const roleBase = (isSubagent ? multiAgentConfig.v2.subagentUsageHintText : multiAgentConfig.v2.rootAgentUsageHintText)
+      ?? applyRoleTextConfig(defaultRole, multiAgentConfig)
+    const roleText = wrapMultiAgentTag(roleBase, 'multi_agent_role')
     const effort = typeof options.effort === 'string' && options.effort.length > 0
       ? options.effort
       : (profile?.defaultReasoningLevel ?? 'medium')
-    const modeText = wrapMultiAgentTag(
-      multiAgentConfig.v2.multiAgentModeHintText
-        ?? (effort === 'ultra' ? (rliteAssets?.modeProactive ?? '') : (rliteAssets?.modeExplicit ?? '')),
-      'multi_agent_mode',
-    )
-    initialResponseItems.push({
-      type: 'message',
-      id: `msg_${createHash('sha1').update(`shadow-multi-agent-role\0${sessionId}\0${model}`).digest('hex')}`,
-      role: 'developer',
-      content: [{ type: 'input_text', text: roleText }],
-      internal_chat_message_metadata_passthrough: shadowMessageMetadata(
-        ['multi_agent.role_instructions'],
-        [{ type: 'tool', namespace: 'collaboration' }],
-        metaOptions,
-      ),
-    })
-    initialResponseItems.push({
-      type: 'message',
-      id: `msg_${createHash('sha1').update(`shadow-multi-agent-mode\0${sessionId}\0${model}`).digest('hex')}`,
-      role: 'developer',
-      content: [{ type: 'input_text', text: modeText }],
-      internal_chat_message_metadata_passthrough: shadowMessageMetadata(
-        ['multi_agent.mode_instructions'],
-        [{ type: 'tool', namespace: 'collaboration' }],
-        metaOptions,
-      ),
-    })
+    const catalogModeHint = profile?.multiAgentMode?.hintText
+    const modeHint = multiAgentConfig.v2.multiAgentModeHintText
+      ?? (typeof catalogModeHint === 'string' ? catalogModeHint : undefined)
+    const modeText = modeHint !== undefined
+      ? modeHint
+      : (effort === 'ultra' ? (rliteAssets?.modeProactive ?? '') : (rliteAssets?.modeExplicit ?? ''))
+    if (roleBase.length > 0) {
+      initialResponseItems.push({
+        type: 'message',
+        id: `msg_${createHash('sha1').update(`shadow-multi-agent-role\0${sessionId}\0${model}`).digest('hex')}`,
+        role: 'developer',
+        content: [{ type: 'input_text', text: roleText }],
+        internal_chat_message_metadata_passthrough: shadowMessageMetadata(
+          ['multi_agent.role_instructions'],
+          [{ type: 'tool', namespace: 'collaboration' }],
+          metaOptions,
+        ),
+      })
+    }
+    if (modeText.length > 0) {
+      initialResponseItems.push({
+        type: 'message',
+        id: `msg_${createHash('sha1').update(`shadow-multi-agent-mode\0${sessionId}\0${model}`).digest('hex')}`,
+        role: 'developer',
+        content: [{ type: 'input_text', text: wrapMultiAgentTag(modeText, 'multi_agent_mode') }],
+        internal_chat_message_metadata_passthrough: shadowMessageMetadata(
+          ['multi_agent.mode_instructions'],
+          [{ type: 'tool', namespace: 'collaboration' }],
+          metaOptions,
+        ),
+      })
+    }
   }
   let persistentBudgetItem
   if (persistentBudgetText !== undefined) {

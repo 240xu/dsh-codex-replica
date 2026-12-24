@@ -2,9 +2,11 @@ import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createFilteredToolRoot } from '../src/tool-root.js'
-import { filterCodexMessages } from '../src/provider.js'
-import { createCodexResponsesAdapter } from '../src/responses-transport.js'
+import { createCodexForwardingAdapter, filterCodexMessages } from '../src/provider.js'
+import { buildResponsesRequest, createCodexResponsesAdapter } from '../src/responses-transport.js'
+import { resetPresetTransportConfig, setPresetTransportConfig } from '../src/preset-config.js'
 import { registerContext } from '../src/context.js'
+import { MODEL_PROFILES, profileFor } from '../src/model-profiles.js'
 
 const OFFICIAL_ASTRA_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 
@@ -150,4 +152,146 @@ test('known official Codex models ignore subscription runtime reasoning and capa
   assert.equal(info.supportsImageDetailOriginal, true)
   assert.equal(info.defaultReasoningSummary, 'none')
   assert.equal(info.supportsReasoningSummaryParameter, true)
+})
+
+function catalogAdapter(id, config = {}) {
+  const upstream = { id, name: id, contextWindow: 999, reasoning: { efforts: [{ id: 'turbo', name: 'Turbo' }], defaultEffort: 'turbo' } }
+  return createCodexResponsesAdapter({ get() {}, llm: {
+    async listModels() { return [upstream] },
+    async resolveModelInfo() { return upstream },
+  } }, { upstreamProvider: config.auth === 'subscription' ? 'openai-codex' : 'wbcn', ...config })
+}
+
+for (const [model, lite] of [['gpt-5.5', false], ['gpt-6.3-astra', true]]) {
+  test(`${model} does not manufacture an effort when the catalog has no default`, async () => {
+    for (const levels of [[], ['high'], ['medium', 'high']]) {
+      const entry = {
+        slug: model, use_responses_lite: lite, default_reasoning_level: null,
+        supported_reasoning_levels: levels.map(effort => ({ effort })),
+      }
+      const config = { modelCatalogJson: { models: [entry] } }
+      const adapter = catalogAdapter(model, config)
+      const [listed] = await adapter.listModels('route')
+      const resolved = await adapter.resolveModel('route', model)
+      assert.deepEqual(listed.reasoning, resolved.reasoning)
+      assert.deepEqual(resolved.reasoning?.efforts.map(e => e.id) ?? [], levels)
+      assert.equal(resolved.reasoning?.defaultEffort, undefined)
+      const build = (reasoningEffort) => buildResponsesRequest({ model, messages: [], reasoningEffort }, config).reasoning
+      assert.deepEqual(build(undefined), lite ? { context: 'all_turns' } : {})
+      assert.deepEqual(buildResponsesRequest({ model, purpose: 'session-title', messages: [] }, config).reasoning, {})
+      assert.equal(build('high').effort, 'high')
+      const bound = await catalogAdapter(model, { ...config, reasoningEffort: 'high' }).resolveModel('route', model)
+      assert.equal(bound.reasoning?.defaultEffort, levels.length ? 'high' : undefined)
+    }
+  })
+}
+
+test('a label-only override leaves all bundled capabilities intact', () => {
+  for (const [slug, profile] of Object.entries(MODEL_PROFILES)) {
+    const config = { modelCatalogJson: { models: [{ slug, description: 'local label' }] } }
+    const actual = profileFor(slug, config)
+    for (const key of Object.keys(profile)) {
+      assert.deepEqual(actual[key], key === 'description' ? 'local label' : profile[key], `${slug}: ${key}`)
+    }
+  }
+})
+
+test('null effort lists never split levels, picker descriptions and defaults', () => {
+  const slug = 'gpt-6.3-astra'
+  for (const field of ['supported_reasoning_levels', 'supportedReasoningEfforts']) {
+    const config = { modelCatalogJson: { models: [{ slug, [field]: null }] } }
+    const profile = profileFor(slug, config)
+    assert.deepEqual(profile.supportedReasoningLevels, OFFICIAL_ASTRA_EFFORTS)
+    assert.deepEqual(profile.supportedReasoningEfforts, MODEL_PROFILES[slug].supportedReasoningEfforts)
+    assert.equal(profile.defaultReasoningLevel, 'low')
+  }
+})
+
+test('a partial catalog override does not erase Astra routing, window or selectable levels', async () => {
+  const model = 'gpt-6.3-astra'
+  const config = { modelCatalogJson: { models: [{ slug: model, description: 'local label' }] } }
+  const info = await catalogAdapter(model, config).resolveModel('route', model)
+  assert.deepEqual(info.reasoning?.efforts.map(e => e.id), OFFICIAL_ASTRA_EFFORTS)
+  assert.equal(info.reasoning.defaultEffort, 'low')
+  assert.equal(info.contextWindow, 272000)
+  assert.deepEqual(buildResponsesRequest({ model, messages: [] }, config).reasoning, { effort: 'low', context: 'all_turns' })
+})
+
+test('an already registered adapter follows preset catalog changes unless the binding specifies its own', async t => {
+  t.after(resetPresetTransportConfig)
+  const model = 'gpt-5.5'
+  const catalog = effort => ({ models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] })
+  const adapter = catalogAdapter(model)
+  const pinned = catalogAdapter(model, { modelCatalogJson: catalog('low') })
+  setPresetTransportConfig({ modelCatalogJson: catalog('high') })
+  for (const [route, expected] of [[adapter, 'high'], [pinned, 'low']]) {
+    const [listed] = await route.listModels('route')
+    const resolved = await route.resolveModel('route', model)
+    assert.deepEqual(listed.reasoning, resolved.reasoning)
+    assert.deepEqual(resolved.reasoning.efforts.map(e => e.id), [expected])
+    assert.equal(resolved.reasoning.defaultEffort, undefined)
+  }
+  resetPresetTransportConfig()
+  assert.equal((await adapter.resolveModel('route', model)).reasoning.defaultEffort, 'medium')
+})
+
+test('a prepared call retains its catalog if the preset changes before dispatch', async t => {
+  t.after(resetPresetTransportConfig)
+  const model = 'gpt-5.5'
+  const sent = []
+  const adapter = catalogAdapter(model, {
+    auth: 'subscription', __subscriptionAuth: { access: 'fixture', accountId: 'fixture' },
+    __proxy: 'http://proxy.test',
+    __fetch: async (_, init) => {
+      sent.push(JSON.parse(init.body))
+      const output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }]
+      const event = { type: 'response.completed', response: { status: 'completed', output } }
+      return new Response(`data: ${JSON.stringify(event)}\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    },
+  })
+  setPresetTransportConfig({ modelCatalogJson: { models: [{ slug: model, supported_reasoning_levels: [] }] } })
+  const prepared = await adapter.prepareCall('route', model)
+  assert.equal(prepared.model.reasoning, undefined)
+  resetPresetTransportConfig()
+  for (const call of [prepared, adapter]) {
+    for await (const chunk of call.stream({ model, messages: [] })) {
+      if (chunk.type === 'finish') assert.equal(chunk.reason.kind, 'stop', chunk.reason.failure?.message)
+    }
+  }
+  assert.deepEqual(sent.map(body => body.reasoning), [{}, { effort: 'medium' }])
+})
+
+test('auxiliary calls exclude host snapshots without filtering human content or review evidence', async () => {
+  const user = text => ({ role: 'user', content: [{ type: 'text', text }] })
+  const fact = source => JSON.stringify({
+    kind: 'user-message', role: 'fact', source: { kind: source }, content: [{ type: 'text', text: 'snapshot' }],
+  }, null, 2)
+  const runtime = fact('runtime-context')
+  const forwarded = []
+  const adapter = createCodexForwardingAdapter({ llm: {
+    async *stream(options) { forwarded.push(options.messages); yield { type: 'finish' } },
+  } }, { upstreamProvider: 'wbcn' })
+  for (const purpose of ['timeline-report', 'session-title', 'auto-review']) {
+    const keep = [
+      user('ENVIRONMENT\n{\n  "cwd": "/example"\n}'),
+      { ...user(runtime), source: { kind: 'user' } },
+      user(fact('user')),
+      user(JSON.stringify({ kind: 'tool-call', role: 'fact', name: 'read', arguments: runtime })),
+      user('{unparsed'),
+    ]
+    const messages = [
+      { ...user('injected'), source: { kind: 'runtime-context' } },
+      ...keep,
+      user(runtime),
+    ]
+    const options = { purpose, model: 'gpt-5.5', system: 'task policy', messages }
+    const expected = purpose === 'auto-review' ? keep : [...keep, user(runtime)]
+    const body = buildResponsesRequest(options)
+    assert.deepEqual(body.input.map(i => i.content[0].text), ['task policy', ...expected.map(m => m.content[0].text)])
+    for await (const _ of adapter.stream(options)) { /* drain */ }
+    assert.deepEqual(forwarded.at(-1), expected)
+    assert.equal(messages.length, keep.length + 2)
+  }
 })

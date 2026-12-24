@@ -210,7 +210,7 @@ test('hook spill output uses a sanitized private path and cleans up on agent dis
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: outputDir })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: outputDir })
     const agent = { id: 'a-hoc', session: { id: 'sess-hook-clean' }, inject() {} }
     await listeners.get('agent/created')({ agent, source: 'startup' })
     const { readdir } = await import('node:fs/promises')
@@ -249,7 +249,7 @@ test('PreToolUse hook denies a tool with Codex block message and PostToolUse inj
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', trustProject: true })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, trustProject: true })
     const agent = { id: 'a1', session: { id: 's1' }, inject() {} }
     const denied = await listeners.get('tools/pre-execute')(
       { name: 'exec_command', arguments: { cmd: 'ls' }, callId: 'c1', agent, signal: undefined },
@@ -302,7 +302,7 @@ test('PreToolUse updatedInput rewrites exec_command and onFailure:block blocks f
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', trustProject: true })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, trustProject: true })
     const agent = { id: 'a1', session: { id: 's1' }, inject() {} }
     const allowed = await listeners.get('tools/pre-execute')(
       { name: 'exec_command', arguments: { cmd: 'ls' }, callId: 'c1', agent, signal: undefined },
@@ -343,7 +343,7 @@ test('PreToolUse rejects invalid updatedInput without permissionDecision:allow a
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', trustProject: true })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, trustProject: true })
     const agent = { id: 'a1', session: { id: 's1' }, inject() {} }
     const denied = await listeners.get('tools/pre-execute')(
       { name: 'exec_command', arguments: { cmd: 'ls' }, callId: 'c2', agent, signal: undefined },
@@ -380,7 +380,7 @@ test('hook additional context is truncated and spilled past the 2500-token budge
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', trustProject: true, hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, trustProject: true, hookOutputDir: join(dir, 'outputs') })
     const agent = { id: 'a1', session: { id: 's-hook-spill' }, inject(message) { injected.push(message) } }
     await listeners.get('agent/created')({ agent, source: 'startup', signal: undefined })
     assert.equal(injected.length, 1)
@@ -472,7 +472,7 @@ test('Stop hooks toggle stop_hook_active, honor continue:false and produce user 
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const steered = []
     const agent = { id: 'agent-stop', session: { id: 'sess-stop', header: {} }, steer(message) { steered.push(message) } }
     const stopping = listeners.get('agent/turn-stopping')
@@ -495,7 +495,7 @@ test('Stop hooks toggle stop_hook_active, honor continue:false and produce user 
       on(event, handler) { listeners2.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx2, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx2, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const steered2 = []
     const agent2 = { id: 'agent-stop-2', session: { id: 'sess-stop-2', header: {} }, steer(message) { steered2.push(message) } }
     await listeners2.get('agent/turn-stopping')({ agent: agent2, turn: 1, signal: undefined })
@@ -527,7 +527,7 @@ test('PostCompact is skipped when compaction/end reports an error', async () => 
       },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const sessionEvent = listeners.get('session/event')
     await sessionEvent({ id: 'sess-compact' }, { type: 'compaction/start', data: {} })
     await sessionEvent({ id: 'sess-compact' }, { type: 'compaction/end', data: { error: 'failed' } })
@@ -565,7 +565,7 @@ test('direct compaction hooks suppress duplicate automatic session-event hook ru
       },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const sessionEvent = listeners.get('session/event')
     markCompactionHooksHandled('cid-direct')
     await sessionEvent({ id: 'sess-compact-marked' }, { type: 'compaction/start', data: { compactionId: 'cid-direct' } })
@@ -605,7 +605,7 @@ test('hooks match Codex tool aliases, skip write_stdin and failed PostToolUse, a
       },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const agent = { id: 'a', session: { id: 's', header: {} }, inject() {} }
     const denied = await listeners.get('tools/pre-execute')(
       { name: 'apply_patch', arguments: {}, callId: 'c1', agent, signal: undefined },
@@ -672,7 +672,7 @@ test('PreToolUse updatedInput errors deny with explicit messages and rewrites ar
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const agent = { id: 'a', session: { id: 'sess-rw', header: {} }, inject() {} }
     const invalid = await listeners.get('tools/pre-execute')(
       { name: 'exec_command', arguments: { cmd: 'ls' }, callId: 'cr1', agent, signal: undefined },
@@ -686,7 +686,7 @@ test('PreToolUse updatedInput errors deny with explicit messages and rewrites ar
       on(event, handler) { listeners2.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx2, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx2, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const allowed = await listeners2.get('tools/pre-execute')(
       { name: 'exec_command', arguments: { cmd: 'ls' }, callId: 'cr2', agent, signal: undefined },
       async () => ({ kind: 'allow' }),
@@ -805,7 +805,7 @@ test('SessionStart stop/continue:false blocks agent creation via agent/created r
       on(event, handler, options) { listeners.set(event, handler); registrations.push({ event, options }) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const injected = []
     const agent = { id: 'a-stop', session: { id: 's-stop', header: {} }, inject(message) { injected.push(message) }, steer() {} }
     await assert.rejects(
@@ -844,7 +844,7 @@ test('async hook additionalContext is delivered on the next pre-step and config 
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const events = []
     const agent = {
       id: 'a-async',
@@ -899,7 +899,7 @@ test('write_stdin completion runs PostToolUse attributed to the original exec_co
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const agent = { id: 'a-write', session: { id: 'sess-verify', header: {} }, inject() {}, steer() {} }
     const origin = { callId: 'orig-call', toolName: 'exec_command', arguments: { cmd: 'sleep 0.35; echo done' } }
     const started = await manager.execCommand(
@@ -954,7 +954,7 @@ test('async hook concurrency cap is per session rather than plugin-global', asyn
     process.env.CODEX_HOME = home
     const listeners = new Map()
     const ctx = { on(event, handler) { listeners.set(event, handler) }, workingDirectory: { async ensure() { return dir } } }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     for (const id of ['sess-a', 'sess-b']) {
       const agent = { id, session: { id, header: {} }, inject() {}, steer() {} }
       const message = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
@@ -1026,8 +1026,8 @@ test('SubagentStart runs before spawn activation and injects context into the ch
       },
       effect() {},
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
-    registerTools(ctx, {})
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
+    registerTools(ctx, { hooksBypassTrust: true })
     const parent = { id: 'parent', session: { id: 'root-session', header: { id: 'root-session' } } }
     const result = JSON.parse(await tools.get('spawn_agent').execute({ message: 'work' }, { agent: parent, signal: undefined }))
     const spawnedId = result.agent_id
@@ -1067,7 +1067,7 @@ test('SubagentStop runs on serial turn-stopping and blocks child stop with a con
       },
       effect() {},
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const steered = []
     const child = {
       id: 'child-session',
@@ -1134,7 +1134,7 @@ test('PreToolUse deny keeps additionalContext and anchors it to the tool call', 
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const injected = []
     const agent = { id: 'a1', session: { id: 's1', header: {} }, inject(message) { injected.push(message) } }
     const denied = await listeners.get('tools/pre-execute')(
@@ -1179,7 +1179,7 @@ test('PreToolUse and PostToolUse additionalContext carry before-output tool anch
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const injected = []
     const agent = { id: 'a1', session: { id: 's1', header: {} }, inject(message) { injected.push(message) } }
     const allowed = await listeners.get('tools/pre-execute')(
@@ -1230,7 +1230,7 @@ test('Stop hooks use Codex hook_run_id and aggregate multiple blocking hooks', a
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const steered = []
     const agent = { id: 'agent-stop', session: { id: 'sess-stop', header: {} }, steer(message) { steered.push(message) } }
     await listeners.get('agent/turn-stopping')({ agent, turn: 1, signal: undefined })
@@ -1264,7 +1264,7 @@ test('Stop hooks do not cap repeated blocking continuations at eight', async () 
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const steered = []
     const agent = { id: 'agent-stop', session: { id: 'sess-stop', header: {} }, steer(message) { steered.push(message) } }
     for (let index = 0; index < 10; index += 1) {
@@ -1314,7 +1314,7 @@ test('hook stdin payload carries approval policy, current model, turn id, transc
         return undefined
       },
     }
-    registerHooks(ctx, { model: 'fallback-model', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'fallback-model', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const session = {
       id: 'sess-payload',
       header: { cwd: dir },
@@ -1437,7 +1437,7 @@ test('SubagentStart continue:false stays non-blocking and SubagentStart/Stop use
         return undefined
       },
     }
-    registerHooks(ctx, { model: 'fallback-model', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'fallback-model', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const parent = {
       id: 'root-session',
       session: {
@@ -1452,6 +1452,7 @@ test('SubagentStart continue:false stays non-blocking and SubagentStart/Stop use
     }
     const started = await runSubagentStartHook(ctx, parent, 'child-session', dir, undefined, {
       model: 'fallback-model',
+      bypassHookTrust: true,
       hookOutputDir: join(dir, 'outputs'),
     })
     assert.equal(started.outcome.stop, false)
@@ -1544,7 +1545,7 @@ test('async hook systemMessage stays out of model-visible hook context', async (
       on(event, handler) { listeners.set(event, handler) },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const events = []
     const agent = {
       id: 'a-async-warning',
@@ -1627,11 +1628,11 @@ test('compaction hooks use trigger matcher and omit permission_mode from stdin',
       inject() {},
       steer() {},
     }
-    const auto = await runCompactionHook(agent, 'PreCompact', 'auto', { cwd: dir, hookOutputDir: join(dir, 'outputs') })
+    const auto = await runCompactionHook(agent, 'PreCompact', 'auto', { cwd: dir, bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     assert.equal(auto.results.length, 0)
-    const manual = await runCompactionHook(agent, 'PreCompact', 'manual', { cwd: dir, hookOutputDir: join(dir, 'outputs') })
+    const manual = await runCompactionHook(agent, 'PreCompact', 'manual', { cwd: dir, bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     assert.equal(manual.results.length, 1)
-    const post = await runCompactionHook(agent, 'PostCompact', 'auto', { cwd: dir, hookOutputDir: join(dir, 'outputs') })
+    const post = await runCompactionHook(agent, 'PostCompact', 'auto', { cwd: dir, bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     assert.equal(post.results.length, 1)
     const lines = (await readFile(log, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
     assert.equal(lines.length, 2)
@@ -1662,7 +1663,7 @@ test('PreToolUse updatedInput covers view_image/generic tools and preserves envi
         on(event, handler) { listeners.set(event, handler) },
         workingDirectory: { async ensure() { return dir } },
       }
-      registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+      registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
       return listeners
     }
     process.env.CODEX_HOME = home
@@ -2069,7 +2070,7 @@ process.stdout.write(JSON.stringify({
       transcriptPath: null,
       model: 'gpt-5.5',
     }
-    const pre = await runModelRequestHook({}, { ...base, event: 'PreModelRequest' }, { enabled: true, cwd: dir })
+    const pre = await runModelRequestHook({}, { ...base, event: 'PreModelRequest' }, { enabled: true, bypassHookTrust: true, cwd: dir })
     assert.equal(pre.decision, undefined)
     assert.equal(pre.stop, false)
     assert.equal(pre.invalidReason, undefined)
@@ -2088,7 +2089,7 @@ process.stdout.write(JSON.stringify({
         total_tokens: 12,
       },
       responseId: 'resp_1',
-    }, { enabled: true, cwd: dir })
+    }, { enabled: true, bypassHookTrust: true, cwd: dir })
     assert.equal(post.decision, undefined)
     assert.equal(post.stop, false)
     assert.equal(post.invalidReason, undefined)
@@ -2115,7 +2116,7 @@ process.stdout.write(JSON.stringify({
     process.env.CODEX_HOME = await writeHookHome(join(dir, 'fail-home'), {
       PostModelRequest: [{ hooks: [{ type: 'command', command: failCommand }] }],
     })
-    const failed = await runModelRequestHook({}, { ...base, event: 'PostModelRequest', status: 'failed', error: 'boom' }, { enabled: true, cwd: dir })
+    const failed = await runModelRequestHook({}, { ...base, event: 'PostModelRequest', status: 'failed', error: 'boom' }, { enabled: true, bypassHookTrust: true, cwd: dir })
     assert.equal(failed.decision, undefined)
     assert.equal(failed.stop, false)
     assert.ok(failed.results[0].parsed.invalidReason)
@@ -2263,7 +2264,7 @@ if (mode === 'allow') {
       },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const approval = listeners.get('approval/request')
     assert.equal(approval.opts?.prepend, true)
     await listeners.get('tools/pre-execute').handler(
@@ -2377,7 +2378,7 @@ process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'Perm
       },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const patch = '*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch'
     await listeners.get('tools/pre-execute').handler(
       { name: 'apply_patch', arguments: { input: patch }, callId: 'call-patch-1', agent, signal: undefined },
@@ -2439,7 +2440,7 @@ process.stdout.write(JSON.stringify({ systemMessage: 'INTERRUPT-WARN' }))
       },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const sessionEvent = listeners.get('session/event').handler
     await sessionEvent(agent.session, {
       type: 'turn/end',
@@ -2538,8 +2539,11 @@ process.stdout.write(JSON.stringify({
       for await (const _chunk of streamResponses(ctx, options, {
         __state: state,
         hooksEnabled: true,
+        hooksBypassTrust: true,
         hookModel: 'gpt-5.5',
         hookOutputDir: join(dir, 'outputs'),
+        baseURL: 'http://mock.invalid/v1',
+        apiKeyEnv: 'WBCN_API_KEY',
       })) {
         // drain
       }
@@ -2711,7 +2715,7 @@ test('shadow rollout transcript maps DSH session events to official response ite
       },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: outputs })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: outputs })
     ensureShadowTranscript(session, { hookOutputDir: outputs, cwd: dir, model: 'gpt-5.5' })
     assert.equal(existsSync(path), true)
     await listeners.get('agent/disposed')({ agent })
@@ -2835,7 +2839,7 @@ process.stdout.write('{}')
       },
       workingDirectory: { async ensure() { return dir } },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs'), hooksEnvMode: 'official' })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs'), hooksEnvMode: 'official' })
     process.env.CODEX_HOOK_SNAPSHOT = 'after'
     await listeners.get('tools/pre-execute')(
       { name: 'exec_command', arguments: { cmd: 'ls' }, callId: 'call-env', agent, signal: undefined },
@@ -2976,7 +2980,7 @@ test('PostModelRequest MCP hook budget units follow official validation rules', 
         error: null,
         tokenUsage: { input_tokens: 1, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0, total_tokens: 2 },
         responseId: 'resp-charge',
-      }, { enabled: true, cwd: dir, hookOutputDir: join(dir, 'outputs') })
+      }, { enabled: true, bypassHookTrust: true, cwd: dir, hookOutputDir: join(dir, 'outputs') })
     }
     const valid = await run({ extra_codex_rollout_budget_units: 3 })
     assert.deepEqual(valid.hookCharge, { billable: true, charge: { units: 3 }, invalidPrice: null })
@@ -4447,7 +4451,7 @@ test('SessionStart sources map startup/resume/clear/fork and pending compact run
       workingDirectory: { async ensure() { return dir } },
       get() { return undefined },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     const lineCount = async (path) => {
       try {
         return (await readFile(path, 'utf8')).split('\n').filter(Boolean).length
@@ -4541,7 +4545,7 @@ test('token-budget reset completion queues SessionStart compact for the next pre
       workingDirectory: { async ensure() { return dir } },
       get() { return undefined },
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
     resetTokenBudgetRuntime()
     try {
       const appended = []
@@ -4657,8 +4661,8 @@ test('subagent role propagates to SubagentStart/Stop matchers, payloads, tool ho
       },
       effect() {},
     }
-    registerHooks(ctx, { model: 'gpt-5.5', hookOutputDir: join(dir, 'outputs') })
-    registerTools(ctx, {})
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
+    registerTools(ctx, { hooksBypassTrust: true })
     const parent = {
       id: 'parent-role',
       model: { current: () => ({ provider: 'codex-replica', model: 'gpt-5.5' }) },
@@ -4716,7 +4720,7 @@ test('subagent role propagates to SubagentStart/Stop matchers, payloads, tool ho
       event: 'PreModelRequest',
       agentId: childId,
       agentType: 'default',
-    }, { enabled: true, cwd: dir, hookOutputDir: join(dir, 'outputs'), agent: child, session: child.session })
+    }, { enabled: true, bypassHookTrust: true, cwd: dir, hookOutputDir: join(dir, 'outputs'), agent: child, session: child.session })
     const modelPayload = JSON.parse((await readFile(logs.modelRequest, 'utf8')).trim().split('\n').at(-1))
     assert.equal(modelPayload.agent_id, childId)
     assert.equal(modelPayload.agent_type, 'explorer')

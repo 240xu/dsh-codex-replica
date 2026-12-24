@@ -422,17 +422,26 @@ export function isReviewTurnMessages(messages) {
  * review model, use the middle supported level (or the review model default).
  * An omitted/defaulted effort follows the review model's default.
  */
-export function adjustReviewEffort({ parentModel, reviewModel, effort, defaulted = false } = {}) {
+export function adjustReviewEffort({
+  parentModel,
+  reviewModel,
+  effort,
+  defaulted = false,
+  catalogOptions = {},
+} = {}) {
   if (reviewModel === undefined || reviewModel === parentModel) return effort
-  const { profile, synthetic } = resolveReviewModelProfile(reviewModel)
+  const { profile, synthetic } = resolveReviewModelProfile(reviewModel, catalogOptions)
   // Codex skips effort clamping for Synthetic fallback metadata.
   if (synthetic) return effort
   if (defaulted || effort === undefined) {
     return profile?.defaultReasoningLevel ?? effort
   }
   const levels = profile?.supportedReasoningLevels
-  if (Array.isArray(levels) && levels.length > 0 && !levels.includes(effort)) {
-    return levels[Math.floor((levels.length - 1) / 2)] ?? profile?.defaultReasoningLevel ?? effort
+  if (Array.isArray(levels)) {
+    if (levels.length === 0) return profile?.defaultReasoningLevel ?? undefined
+    if (!levels.includes(effort)) {
+      return levels[Math.floor((levels.length - 1) / 2)] ?? profile?.defaultReasoningLevel ?? effort
+    }
   }
   return effort
 }

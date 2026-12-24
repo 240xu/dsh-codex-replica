@@ -1136,7 +1136,7 @@ test('inbound web_search_call SSE events become a text block and are recorded to
     const chunks = []
     for await (const chunk of streamResponses({ get() { return undefined } }, {
       model: 'm', sessionId: 'sess-web', messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'search' }] }],
-    }, { captureFile: join(dir, 'capture.jsonl') })) chunks.push(chunk)
+    }, { captureFile: join(dir, 'capture.jsonl'), baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const textBlocks = chunks.filter((chunk) => chunk.type === 'block-end' && chunk.block?.type === 'text')
     assert.equal(textBlocks.some((chunk) => chunk.block.text.includes('codex web search')), true)
     assert.equal(textBlocks.some((chunk) => chunk.block.text === 'done'), true)
@@ -1477,7 +1477,13 @@ test('history_initialization follows the agent/created source and compaction met
       get() { return undefined },
       llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
     }
-    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn', hooksEnabled: true })
+    const adapter = createCodexResponsesAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      hooksEnabled: true,
+    })
     const agent = { id: 'a1', session: { id: 'sess-meta' } }
     await listeners.get('agent/created')({ agent, source: 'resume' })
     for await (const _ of adapter.stream({
@@ -1536,7 +1542,7 @@ test('compaction window advances only after a completed stream response', async 
       { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'summary' }] } },
       { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
     ])
-    for await (const _ of streamResponses(ctx, options, { __state: state })) { /* drain */ }
+    for await (const _ of streamResponses(ctx, options, { __state: state, baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) { /* drain */ }
     let next = buildResponsesRequest({ model: 'm', sessionId: 'sess-win', messages: options.messages }, { __state: state })
     let meta = JSON.parse(next.client_metadata['x-codex-turn-metadata'])
     assert.equal(meta.window_number, 1)
@@ -1545,12 +1551,12 @@ test('compaction window advances only after a completed stream response', async 
     globalThis.fetch = async () => sseResponse([
       { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
     ])
-    for await (const _ of streamResponses(ctx, options, { __state: state })) { /* drain */ }
+    for await (const _ of streamResponses(ctx, options, { __state: state, baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) { /* drain */ }
     next = buildResponsesRequest({ model: 'm', sessionId: 'sess-win', messages: options.messages }, { __state: state })
     meta = JSON.parse(next.client_metadata['x-codex-turn-metadata'])
     assert.equal(meta.window_number, 1)
     globalThis.fetch = async () => new Response('boom', { status: 500 })
-    for await (const _ of streamResponses(ctx, options, { __state: state })) { /* drain */ }
+    for await (const _ of streamResponses(ctx, options, { __state: state, baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) { /* drain */ }
     next = buildResponsesRequest({ model: 'm', sessionId: 'sess-win', messages: options.messages }, { __state: state })
     meta = JSON.parse(next.client_metadata['x-codex-turn-metadata'])
     assert.equal(meta.window_number, 1)
@@ -1585,7 +1591,7 @@ test('duplicate compaction completion events record one response id and advance 
       { type: 'response.completed', response: completion },
       { type: 'response.done', response: completion },
     ])
-    for await (const _ of streamResponses(ctx, options, { __state: state, hookOutputDir: outputs })) { /* drain */ }
+    for await (const _ of streamResponses(ctx, options, { __state: state, hookOutputDir: outputs, baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) { /* drain */ }
     assert.equal(compactionResponseIdFor('sess-dup', 0, { hookOutputDir: outputs }), 'r-dup')
     assert.equal(compactionResponseIdFor('sess-dup', 1, { hookOutputDir: outputs }), null)
     const next = buildResponsesRequest({ model: 'm', sessionId: 'sess-dup', messages: options.messages }, { __state: state })
@@ -1650,7 +1656,7 @@ test('HTTP failures map to Codex-compatible error codes with status and redactio
   const run = async (status, body, headers = {}) => {
     globalThis.fetch = async () => new Response(body, { status, headers })
     const chunks = []
-    for await (const chunk of streamResponses(ctx, options, {})) chunks.push(chunk)
+    for await (const chunk of streamResponses(ctx, options, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     return chunks.find((chunk) => chunk.type === 'finish')
   }
   try {
@@ -1701,13 +1707,17 @@ test('aborted, idle-timeout, early-close and [DONE] streams produce the right te
   const options = { model: 'm', sessionId: 'sess-stream', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
   const collect = async (config = {}) => {
     const chunks = []
-    for await (const chunk of streamResponses(ctx, options, config)) chunks.push(chunk)
+    for await (const chunk of streamResponses(ctx, options, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      ...config,
+    })) chunks.push(chunk)
     return chunks
   }
   try {
     // pre-aborted signal
     const aborted = []
-    for await (const chunk of streamResponses(ctx, { ...options, signal: AbortSignal.abort() }, {})) aborted.push(chunk)
+    for await (const chunk of streamResponses(ctx, { ...options, signal: AbortSignal.abort() }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) aborted.push(chunk)
     assert.equal(aborted.at(-1).reason.failure.code, 'ABORTED')
 
     // idle timeout on an open stream with one delta
@@ -1774,7 +1784,7 @@ test('streamResponses parses function_call, custom_tool_call and tool_search_cal
     const chunks = []
     for await (const chunk of streamResponses({ get() { return undefined } }, {
       model: 'm', sessionId: 'sess-tools', messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const ends = chunks.filter((chunk) => chunk.type === 'block-end').map((chunk) => chunk.block)
     assert.equal(ends.length, 3)
     assert.equal(ends[0].name, 'exec_command')
@@ -1806,7 +1816,7 @@ test('response.incomplete maps max_output_tokens to an official error finish', a
       model: 'm',
       sessionId: 'sess-incomplete',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const usage = chunks.find((chunk) => chunk.type === 'usage')
     assert.equal(usage.usage.inputTokens, 10)
     assert.equal(usage.usage.outputTokens, 2)
@@ -1839,7 +1849,7 @@ test('response.incomplete content_filter maps to the retryable stream-disconnect
       model: 'm',
       sessionId: 'sess-content-filter',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const finish = chunks.find((chunk) => chunk.type === 'finish')
     assert.equal(finish.reason.kind, 'error')
     assert.equal(finish.reason.failure.code, 'TRANSPORT')
@@ -1869,7 +1879,7 @@ test('response.incomplete interrupted is treated as a normal interrupted complet
       model: 'm',
       sessionId: 'sess-interrupted',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const finishes = chunks.filter((chunk) => chunk.type === 'finish')
     assert.equal(finishes.length, 1)
     assert.equal(finishes[0].reason.kind, 'stop')
@@ -1899,7 +1909,7 @@ test('response.incomplete interrupted completes without output instead of failin
       model: 'm',
       sessionId: 'sess-empty-interrupted',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const finishes = chunks.filter((chunk) => chunk.type === 'finish')
     assert.equal(finishes.length, 1)
     assert.equal(finishes[0].reason.kind, 'stop')
@@ -1929,7 +1939,7 @@ test('response.completed with an incomplete status field still completes normall
       model: 'm',
       sessionId: 'sess-completed-status',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const finish = chunks.find((chunk) => chunk.type === 'finish')
     assert.equal(finish.reason.kind, 'stop')
     assert.equal(finish.reason.failure, undefined)
@@ -1951,7 +1961,7 @@ test('response.failed maps upstream error codes to failure categories', async ()
     const chunks = []
     for await (const chunk of streamResponses({ get() { return undefined } }, {
       model: 'm', sessionId: 'sess-fail', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     assert.equal(chunks.at(-1).reason.failure.code, 'RATE_LIMIT')
     assert.equal(chunks.at(-1).reason.failure.message, 'stream disconnected before completion: slow down')
   } finally {
@@ -1980,14 +1990,14 @@ test('capture files use private permissions and rotate past the size limit', asy
     const { mkdir, chmod } = await import('node:fs/promises')
     for await (const _ of streamResponses({ get() { return undefined } }, {
       model: 'm', sessionId: 'sess-cap', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-    }, { captureFile })) { /* drain */ }
+    }, { captureFile, baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) { /* drain */ }
     assert.equal((await stat(join(dir, 'nested'))).mode & 0o777, 0o700)
     assert.equal((await stat(captureFile)).mode & 0o777, 0o600)
     // Existing capture files with looser permissions are tightened on append.
     await chmod(captureFile, 0o644)
     for await (const _ of streamResponses({ get() { return undefined } }, {
       model: 'm', sessionId: 'sess-cap', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-    }, { captureFile })) { /* drain */ }
+    }, { captureFile, baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) { /* drain */ }
     assert.equal((await stat(captureFile)).mode & 0o777, 0o600)
     const seed = await open(captureFile, 'w')
     await seed.truncate(64 * 1024 * 1024)
@@ -1996,7 +2006,7 @@ test('capture files use private permissions and rotate past the size limit', asy
     await chmod(captureFile, 0o644)
     for await (const _ of streamResponses({ get() { return undefined } }, {
       model: 'm', sessionId: 'sess-cap', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-    }, { captureFile })) { /* drain */ }
+    }, { captureFile, baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) { /* drain */ }
     assert.equal((await stat(join(dir, 'nested'))).mode & 0o777, 0o755)
     assert.equal((await stat(captureFile)).mode & 0o777, 0o600)
     assert.equal((await stat(`${captureFile}.1`)).mode & 0o777, 0o600)
@@ -2050,7 +2060,12 @@ test('agent/disposed removes the session state so a new turn id is allocated', a
       get() { return undefined },
       llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
     }
-    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+    const adapter = createCodexResponsesAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })
     const agent = { id: 'a1', session: { id: 'sess-dispose' } }
     await listeners.get('agent/created')({ agent, source: 'startup' })
     const options = {
@@ -2329,7 +2344,7 @@ test('image_generation_call replay preserves response output order with assistan
         model: 'm',
         sessionId: `sess-image-order-${expected.join('-')}`,
         messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-      }, {})) chunks.push(chunk)
+      }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
       const finish = chunks.find((chunk) => chunk.type === 'finish')
       assert.equal(finish.reason.kind, 'stop')
       const assistant = {
@@ -2369,7 +2384,7 @@ test('pure image_generation_call responses complete and replay without a text me
       model: 'm',
       sessionId: 'sess-image-only',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'draw' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     assert.equal(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'error'), false)
     const finish = chunks.find((chunk) => chunk.type === 'finish')
     assert.equal(finish.reason.kind, 'stop')
@@ -2579,7 +2594,7 @@ test('reasoning output is carried in replayState and replayed before its assista
       model: 'm',
       sessionId: 'sess-reasoning',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const finish = chunks.find((chunk) => chunk.type === 'finish')
     assert.ok(finish)
     assert.deepEqual(finish.replayState, { response: {
@@ -2626,7 +2641,7 @@ test('response.completed output provides reasoning replayState when no output_it
       model: 'm',
       sessionId: 'sess-reasoning-2',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const finish = chunks.find((chunk) => chunk.type === 'finish')
     assert.deepEqual(finish.replayState, { response: {
       reasoningItems: [reasoningItem],
@@ -2728,7 +2743,12 @@ test('adapter resolves ref path and original bytes per occurrence when attachmen
       },
       llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
     }
-    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+    const adapter = createCodexResponsesAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })
     for await (const _ of adapter.stream({
       model: 'gpt-5.5',
       messages: [
@@ -2876,7 +2896,12 @@ test('adapter does not drop title-generation messages through the Codex source f
       get() { return undefined },
       llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
     }
-    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+    const adapter = createCodexResponsesAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })
     for await (const _ of adapter.stream({
       model: 'm',
       purpose: 'session-title',
@@ -2999,7 +3024,11 @@ test('API-key RLite header respects auxiliary purposes and responsesLite overrid
   }
   const ctx = { get() { return undefined } }
   const run = async (options, config = {}) => {
-    for await (const _ of streamResponses(ctx, options, config)) { /* drain */ }
+    for await (const _ of streamResponses(ctx, options, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      ...config,
+    })) { /* drain */ }
     return calls.at(-1).init.headers['x-openai-internal-codex-responses-lite']
   }
   const userMessage = [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]
@@ -3042,7 +3071,11 @@ test('API-key requests emit Codex functional headers correlated with body metada
   }
   const ctx = { get() { return undefined } }
   const run = async (options, config = {}) => {
-    for await (const _ of streamResponses(ctx, options, config)) { /* drain */ }
+    for await (const _ of streamResponses(ctx, options, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      ...config,
+    })) { /* drain */ }
     const call = calls.at(-1)
     return { call, body: JSON.parse(call.init.body), headers: call.init.headers }
   }
@@ -3247,7 +3280,7 @@ test('[DONE] terminal finish carries reasoning replayState', async () => {
       model: 'm',
       sessionId: 'sess-done-reasoning',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const finish = chunks.find((chunk) => chunk.type === 'finish')
     assert.equal(finish.reason.kind, 'stop')
     assert.deepEqual(finish.replayState, { response: { reasoningItems: [reasoningItem] } })
@@ -3291,7 +3324,7 @@ test('response.completed with only response.output synthesizes blocks, usage and
       model: 'm',
       sessionId: 'sess-output-fallback',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const ends = chunks.filter((chunk) => chunk.type === 'block-end').map((chunk) => chunk.block)
     assert.deepEqual(ends.map((block) => block.type), ['reasoning', 'text', 'tool-call', 'tool-call', 'tool-call', 'text'])
     assert.equal(ends[0].text, 'plan')
@@ -3342,7 +3375,7 @@ test('response.completed with only response.output synthesizes blocks, usage and
       model: 'm',
       sessionId: 'sess-output-fallback-2',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) messageChunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) messageChunks.push(chunk)
     assert.equal(messageChunks.some((chunk) => chunk.type === 'block-end' && chunk.block?.text === 'done'), true)
     const messageFinish = messageChunks.find((chunk) => chunk.type === 'finish')
     assert.equal(messageFinish.reason.kind, 'stop')
@@ -3369,7 +3402,7 @@ test('usage mapping forwards reasoning tokens only when positive', async () => {
       model: 'm',
       sessionId: 'sess-usage',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, {})) chunks.push(chunk)
+    }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     return chunks.find((chunk) => chunk.type === 'usage')
   }
   try {
@@ -3760,7 +3793,12 @@ test('tool call replay preserves provider item ids and reasoning content null', 
       model: 'm',
       sessionId: 'sess-tool-replay',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
-    }, { freeformApplyPatch: true, toolSearchCall: true })) chunks.push(chunk)
+    }, {
+      freeformApplyPatch: true,
+      toolSearchCall: true,
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })) chunks.push(chunk)
     const finish = chunks.find((chunk) => chunk.type === 'finish')
     assert.ok(finish)
     assert.deepEqual(finish.replayState, { response: {

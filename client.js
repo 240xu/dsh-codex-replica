@@ -20,14 +20,16 @@ window.__ModuleLoader__.load({
       discard: '放弃修改',
       add: '添加绑定',
       remove: '移除',
+      enabled: '启用绑定',
       noBindings: '尚未配置供应商绑定。',
       readonly: '当前配置层不可写。',
       account: 'ChatGPT 订阅账号',
       signedIn: '已登录',
-      signedOut: '未登录，请先在「设置 → Codex 订阅」登录。',
+      signedOut: '仅订阅路由需要登录；请先在「设置 → Codex 订阅」登录。',
       expires: '有效期至',
       source: '来源供应商',
-      sourceHint: '模型目录与认证来源，例如 openai-codex 或 wbcn',
+      selectSource: '选择来源供应商…',
+      sourceHint: '来源供应商提供模型目录与认证；从已注册的 DSH 供应商选择',
       provider: '桥接路由 ID',
       providerHint: '唯一的桥接路由 ID，不能是 openai-codex',
       displayName: '显示名称',
@@ -68,14 +70,16 @@ window.__ModuleLoader__.load({
       discard: 'Discard',
       add: 'Add binding',
       remove: 'Remove',
+      enabled: 'Enable binding',
       noBindings: 'No provider bindings configured.',
       readonly: 'This configuration layer is read-only.',
       account: 'ChatGPT subscription account',
       signedIn: 'Signed in',
-      signedOut: 'Not signed in. Sign in under Settings → Codex subscription.',
+      signedOut: 'Required only for the subscription route. Sign in under Settings → Codex subscription.',
       expires: 'Expires',
       source: 'Source provider',
-      sourceHint: 'Model catalog and auth source, e.g. openai-codex or wbcn',
+      selectSource: 'Select a source provider…',
+      sourceHint: 'Source provider supplies the model catalog and auth from registered DSH providers',
       provider: 'Bridge route ID',
       providerHint: 'Unique bridge route id; must not be openai-codex',
       displayName: 'Display name',
@@ -146,11 +150,12 @@ window.__ModuleLoader__.load({
       while ((existing || []).some((binding) => binding.provider === provider)) provider = `${base}-${suffix++}`
       return {
         provider,
-        upstreamProvider: 'openai-codex',
+        upstreamProvider: '',
         displayName: provider,
         transport: 'responses',
-        auth: 'subscription',
-        baseURL: 'https://chatgpt.com/backend-api',
+        auth: 'api-key',
+        baseURL: '',
+        apiKeyEnv: '',
         freeformApplyPatch: true,
         namespaces: true,
         toolSearch: true,
@@ -278,10 +283,6 @@ window.__ModuleLoader__.load({
           patch.auth = 'subscription'
           patch.baseURL = 'https://chatgpt.com/backend-api'
           patch.apiKeyEnv = undefined
-        } else if (value === 'wbcn') {
-          patch.auth = 'api-key'
-          patch.baseURL = 'https://workbuddy.sepic.space/v1'
-          patch.apiKeyEnv = 'WBCN_API_KEY'
         }
         update(index, patch)
       }
@@ -389,6 +390,7 @@ window.__ModuleLoader__.load({
         }
       }
       const reset = () => load()
+      const subscriptionEnabled = state.bindings.some((binding) => (binding.auth ?? 'api-key') === 'subscription' && binding.enabled !== false)
       const accountText = state.account?.signedIn
         ? `${t('signedIn')}${state.account.email ? `: ${state.account.email}` : ''}${state.account.expiresAt ? ` · ${t('expires')} ${new Date(state.account.expiresAt).toLocaleString()}` : ''}`
         : t('signedOut')
@@ -398,7 +400,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'crb-head' },
           h('h2', null, t('title')),
           h('p', null, t('intro')),
-          h('p', { className: 'crb-muted', style: { marginTop: 6 } }, `${t('account')}: ${accountText}`),
+          subscriptionEnabled && h('p', { className: 'crb-muted', style: { marginTop: 6 } }, `${t('account')}: ${accountText}`),
         ),
         state.loading
           ? h('p', { className: 'crb-status', role: 'status' }, t('loading'))
@@ -435,7 +437,17 @@ window.__ModuleLoader__.load({
                   return h('section', { className: 'crb-card', key: index, 'aria-labelledby': titleId },
                     h('div', { className: 'crb-row', style: { justifyContent: 'space-between' } },
                       h('h3', { className: 'crb-cardTitle', id: titleId }, title),
-                      h('button', { className: 'crb-btn crb-btnGhost crb-btnSmall crb-btnDanger', type: 'button', disabled: locked, 'aria-label': `${t('remove')} ${title}`, onClick: () => remove(index) }, t('remove'))),
+                      h('div', { className: 'crb-row' },
+                        h('label', { className: 'crb-check' },
+                          h('input', {
+                            id: `crb-${index}-enabled`,
+                            type: 'checkbox',
+                            checked: binding.enabled !== false,
+                            disabled: locked,
+                            onChange: (event) => update(index, { enabled: event.target.checked }),
+                          }),
+                          t('enabled')),
+                        h('button', { className: 'crb-btn crb-btnGhost crb-btnSmall crb-btnDanger', type: 'button', disabled: locked, 'aria-label': `${t('remove')} ${title}`, onClick: () => remove(index) }, t('remove')))),
                     h('div', { className: 'crb-grid' },
                       field('source', 'source', (id, describedBy, invalid) => h('select', {
                         id,
@@ -445,7 +457,9 @@ window.__ModuleLoader__.load({
                         'aria-describedby': describedBy,
                         'aria-invalid': invalid ? 'true' : undefined,
                         onChange: (event) => updateSource(index, event.target.value),
-                      }, sourceOptions(binding, state.sources).map((source) => h('option', { key: source.id, value: source.id }, sourceLabel(source)))), 'sourceHint'),
+                      },
+                      h('option', { value: '' }, t('selectSource')),
+                      sourceOptions(binding, state.sources).map((source) => h('option', { key: source.id, value: source.id }, sourceLabel(source)))), 'sourceHint'),
                       field('provider', 'provider', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',

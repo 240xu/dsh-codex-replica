@@ -53,25 +53,35 @@ export function sessionLooksLikeSubagent(ctx, sessionId) {
 export async function resolveSubscriptionProxyPlan(ctx, {
   sessionId,
   isSubagent,
+  native = false,
   accountId,
   env = process.env,
   profileDir,
 } = {}) {
   const activeAccount = await resolveActiveSubscriptionAccountId(ctx)
-  const resolvedAccount = accountId
-    ?? activeAccount
-    ?? sessionSubscriptionAccountId(sessionId)
-  let plan = resolveAccountProxyCandidates({ env, profileDir, ctx, accountId: resolvedAccount })
-  if (plan.source !== 'account-proxy' && plan.source !== 'env'
-    && typeof activeAccount === 'string' && activeAccount.length > 0
-    && activeAccount !== resolvedAccount) {
-    plan = resolveAccountProxyCandidates({ env, profileDir, ctx, accountId: activeAccount })
-  }
+  const resolvedAccount = accountId !== undefined
+    ? (typeof accountId === 'string' && accountId.length > 0 ? accountId : null)
+    : (activeAccount ?? sessionSubscriptionAccountId(sessionId) ?? null)
+  const plan = resolveAccountProxyCandidates({
+    env,
+    profileDir,
+    ctx,
+    accountId: resolvedAccount ?? undefined,
+  })
   const subagent = isSubagent ?? sessionLooksLikeSubagent(ctx, sessionId)
+  const proxy = selectProxyForSession(plan.candidates, { sessionId, isSubagent: subagent })
+  // Native state can contain HTTPS proxies. Only the bridge's selected route
+  // has to be usable by our HTTP CONNECT client; never silently change exits.
+  if (!native && proxy !== undefined && !proxy.startsWith('http://')) {
+    return {
+      ...plan, accountId: resolvedAccount, isSubagent: subagent, candidates: [],
+      error: new Error('No proxy available: only http proxies are supported'),
+    }
+  }
   return {
     ...plan,
     accountId: resolvedAccount,
     isSubagent: subagent,
-    proxy: selectProxyForSession(plan.candidates, { sessionId, isSubagent: subagent }),
+    proxy,
   }
 }

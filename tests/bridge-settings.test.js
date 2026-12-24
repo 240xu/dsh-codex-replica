@@ -138,6 +138,50 @@ test('bridge settings POST rejects invalid bindings without touching configEdito
   assert.equal(called, 0)
 })
 
+test('bridge settings requires explicit API gateway settings and saves a disabled subscription binding', async () => {
+  const edits = []
+  const editor = {
+    async edit(entry, mutate) {
+      const next = mutate({ bindings: [] })
+      edits.push(next)
+      return next
+    },
+  }
+  const { handler } = harness({ config: { bindings: [] }, editor })
+  for (const binding of [
+    { provider: 'custom-route', upstreamProvider: 'wbcn' },
+    { provider: 'custom-route', upstreamProvider: 'wbcn', baseURL: 'https://gateway.example/v1' },
+  ]) {
+    const response = await invoke(handler, 'POST', { bindings: [binding] })
+    assert.equal(response.status, 400)
+    assert.equal(JSON.parse(response.body).ok, false)
+  }
+  assert.equal(edits.length, 0)
+  const saved = await invoke(handler, 'POST', {
+    bindings: [
+      {
+        provider: 'custom-route',
+        upstreamProvider: 'custom',
+        auth: 'api-key',
+        baseURL: 'https://gateway.example/v1',
+        apiKeyEnv: 'GATEWAY_KEY',
+      },
+      {
+        provider: 'codex-replica-subscription',
+        upstreamProvider: 'openai-codex',
+        auth: 'subscription',
+        enabled: false,
+      },
+    ],
+  })
+  assert.equal(saved.status, 200)
+  const payload = JSON.parse(saved.body)
+  assert.equal(payload.bindings[0].baseURL, 'https://gateway.example/v1')
+  assert.equal(payload.bindings[0].apiKeyEnv, 'GATEWAY_KEY')
+  assert.equal(payload.bindings[1].enabled, false)
+  assert.equal(edits[0].bindings[1].enabled, false)
+})
+
 test('bridge settings returns read-only and 503 semantics without a writable editor', async () => {
   const { handler } = harness({ config: { bindings: [] } })
   const get = await invoke(handler, 'GET')

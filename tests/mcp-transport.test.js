@@ -185,7 +185,7 @@ test('incoming Responses Lite namespace function calls flatten to DSH MCP tool n
       system: 'BASE',
       messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
       tools: [{ name: 'exec', description: 'exec', parameters: { type: 'object', properties: {} } }, ...mcpTools],
-    }, { ...applyCodexTransportDefaults({}), skillsInstructions: false })) {
+    }, { ...applyCodexTransportDefaults({}), skillsInstructions: false, baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) {
       chunks.push(chunk)
     }
     const ends = chunks.filter((chunk) => chunk.type === 'block-end').map((chunk) => chunk.block)
@@ -265,7 +265,7 @@ test('incoming dotted namespace function calls preserve skills and MCP prefixes'
     for await (const chunk of streamResponses({ get() { return undefined } }, {
       model: 'm', system: 'BASE', messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'go' }] }],
       tools: [{ name: 'skills__read', description: 'read', parameters: { type: 'object', properties: {} } }, { name: 'mcp__mock__echo', description: 'echo', parameters: { type: 'object', properties: {} } }],
-    }, { ...applyCodexTransportDefaults({}), skillsInstructions: false })) chunks.push(chunk)
+    }, { ...applyCodexTransportDefaults({}), skillsInstructions: false, baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
     const ends = chunks.filter((chunk) => chunk.type === 'block-end').map((chunk) => chunk.block.name)
     assert.deepEqual(ends, ['skills__read', 'mcp__mock__echo'])
   } finally {
@@ -293,6 +293,7 @@ test('preset transport switches are read by the provider adapter at stream time'
       provider: 'codex-replica',
       upstreamProvider: 'wbcn',
       baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
       skillsInstructions: false,
       toolsContext: false,
     })

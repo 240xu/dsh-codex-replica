@@ -217,7 +217,7 @@ export function setPresetTransportConfig(config = {}) {
   if (config.hooksEnabled !== undefined) next.hooksEnabled = config.hooksEnabled === true
   if (typeof config.hookModel === 'string') next.hookModel = config.hookModel
   if (config.hooksTrustProject !== undefined) next.hooksTrustProject = config.hooksTrustProject === true
-  if (config.hooksBypassTrust !== undefined) next.hooksBypassTrust = config.hooksBypassTrust
+  if (config.hooksBypassTrust !== undefined) next.hooksBypassTrust = config.hooksBypassTrust === true
   if (config.hookStates !== undefined) next.hookStates = config.hookStates
   if (typeof config.hookOutputDir === 'string') next.hookOutputDir = config.hookOutputDir
   if (typeof config.codexProfile === 'string' && config.codexProfile.length > 0) next.codexProfile = config.codexProfile
@@ -239,9 +239,38 @@ export function resetPresetTransportConfig() {
   presetTransportConfig = {}
 }
 
+export function effectiveModelCatalog(config = {}) {
+  if (config.modelCatalogJson !== undefined) return config.modelCatalogJson
+  if (config.catalogPath !== undefined) return undefined
+  return presetTransportConfig.modelCatalogJson
+}
+
+export function effectiveCodexHome(config = {}) {
+  return config.codexHome === undefined ? presetTransportConfig.codexHome : config.codexHome
+}
+
+export function effectiveEnv(config = {}) {
+  return config.env === undefined ? presetTransportConfig.env : config.env
+}
+
+export function effectiveCatalogOptions(config = {}) {
+  const out = {}
+  const catalog = effectiveModelCatalog(config)
+  if (catalog !== undefined) out.modelCatalogJson = catalog
+  if (config.catalogPath !== undefined) out.catalogPath = config.catalogPath
+  const codexHome = effectiveCodexHome(config)
+  if (codexHome !== undefined) out.codexHome = codexHome
+  if (config.codexProfile !== undefined) out.codexProfile = config.codexProfile
+  const env = effectiveEnv(config)
+  if (env !== undefined) out.env = env
+  return out
+}
+
 export function presetConfigOverrides(config = {}) {
   const preset = getPresetTransportConfig()
   const overrides = {}
+  const catalog = effectiveModelCatalog(config)
+  if (catalog !== undefined) overrides.modelCatalogJson = catalog
   for (const key of [
     'mcpTools', 'extraTools', 'includeDshSkills', 'hostSkillsRead', 'pathlessHostSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel', 'indirectDescriptionPrefixes', 'functionsNamespaceFunctionPrefixes', 'namespaceDescriptions',
     'environmentTimezone',
@@ -250,7 +279,34 @@ export function presetConfigOverrides(config = {}) {
   ]) {
     if (preset[key] !== undefined) overrides[key] = preset[key]
   }
+  if (config.codexHome === undefined && preset.codexHome !== undefined) overrides.codexHome = preset.codexHome
+  if (config.env === undefined && preset.env !== undefined) overrides.env = preset.env
   const instructions = snapshotMcpServerInstructions()
   if (Object.keys(instructions).length > 0) overrides.mcpServerInstructions = instructions
   return { ...config, ...overrides }
+}
+
+// Resolve hook switches and trust policy from the current preset row plus the
+// caller's binding/entry config. The preset overrides binding fields when it
+// defines them (the preset row owns hook switches); config fields remain the
+// fallback for standalone rows and explicit transport/adapter configs.
+export function effectiveHooksConfig(config = {}) {
+  const effective = presetConfigOverrides(config)
+  return {
+    enabled: effective.hooksEnabled !== false && effective.hooks !== false,
+    model: typeof effective.hookModel === 'string' ? effective.hookModel : undefined,
+    trustProject: effective.hooksTrustProject === true,
+    bypassHookTrust: effective.hooksBypassTrust === true,
+    hookStates: effective.hookStates,
+    hookOutputDir: effective.hookOutputDir,
+    codexProfile: effective.codexProfile,
+    codexHome: effective.codexHome,
+    modelCatalogJson: effective.modelCatalogJson,
+    env: effective.env,
+    rawConfig: effective,
+    transportConfig: effective,
+    sessionFlagsToml: effective.sessionFlagsToml,
+    requirementsLayers: effective.requirementsLayers,
+    requirementsPath: effective.requirementsPath,
+  }
 }

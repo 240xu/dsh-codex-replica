@@ -197,11 +197,18 @@ DSH attachment admission happens before the bundle sees the message:
    `scripts/extract-gpt6-assets.py`)
    * Extracted `supportsImageDetailOriginal` from official `models.json` into
      every bundled profile (all true); `CLASSIC_MODEL_PROFILE` (unknown/fallback
-     models) sets it false.
+     models) sets it false, and standalone custom model-catalog entries that
+     omit the field also default to false (official serde default). A sparse
+     override of a bundled model inherits the bundled value unless it sets the
+     field explicitly.
    * `getModelProfile`/`profileFor` now mirror official longest-prefix lookup
      plus one leading namespace segment (`gpt-5.5-2026`, `custom/gpt-5.5`,
      `custom/gpt-6.3-astra`; multi-segment and case-mismatched names stay
      fallback).
+   * The effective catalog is the binding's `modelCatalogJson` when present,
+     otherwise the preset catalog (including `model_catalog_json` from a file
+     or `$CODEX_HOME/config.toml`). It is snapshotted before a call is admitted,
+     so later disk or preset changes affect only subsequent calls.
    * `input_image.detail` is omitted for RLite, `"high"` when the effective
      profile has `supportsImageDetailOriginal: false`, otherwise `"original"`,
      applied uniformly to user images and tool-result images.
@@ -340,4 +347,4 @@ Bundle-level entries that do reach the image pipeline:
 | Adapter path/schema admission errors | Invalid bytes/mislabeled/unsupported MIME declared through `session/prompt`, direct attachment admission, or the HTTP upload route (`uploadImageStream` with any declared `mediaType`) now reach the bundle wrapper and become official placeholder items. Remaining pre-bundle refusals: SDK `session/query`'s `queryContent` is a module function rejecting unsupported declared MIME (not a service seam; `session/prompt` bypasses it); standard Web UI's browser-side `ImageMediaType` switch only recognizes four types and routes other MIME as generic file drafts, while subagent continuation rejects non-image `file.type` in InputBar before the bundle; empty/non-canonical base64 is rejected by `admitEncodedImages` (`decodeBase64`) before `saveImages`. Missing/unreadable/directory user-image paths have no SDK/Web UI representation (their `view_image` tool errors already match official). | Host protocol schema/client validation and base64 decoding occur before the bundle is invoked; Web UI preflight is owned by InputBar/`ConversationController` (the `conversation.input.attachments` slot is a single slot owned by the built-in attachment plugin), so no safe bundle-only preflight hook exists. CLI/API clients can use HTTP `POST /api/session/uploadFileBinary?...&mediaType=<declared>` with the bundle wrapper as the unsupported-MIME entry; Web UI docs/behavior remain as above. |
 | Image count / aggregate bytes | 21+ encoded images pass through the SDK/direct `saveImages` path and 21+ stored or mixed stored+encoded prompts pass through the wrapped `admitPromptContent` path (bypassing the host stored+encoded count/aggregate-byte pre-check; `userimage-many` and unit admission tests). Web UI still enforces its own `imageLimits.maxImagesPerMessage` pre-check in InputBar before submit/upload; direct HTTP upload is per-image while prompt admission wrapper handles message-level count. | Host/UI client pre-check/config; could be raised via attachment provider configuration or a host/client change. |
 | Sidecar implementation risk | The bundle monkey-patches host `attachments` (`saveImages`, `saveImage`, `admitPromptContent`) and `fileUploads.uploadImageStream` methods; no public pre-normalization/admission hook exists. Ref metadata fields are bundle extensions ignored by DSH's type contract/UI; synthetic invalid refs are deterministic hashes and are not real stored objects; sidecar writes are synchronous disk I/O on admission. | Replace with first-class DSH original-bytes/path/admission hooks when available. |
-| Other models' detail support | Bundled catalog profiles mirror official `supports_image_detail_original: true`; unknown/fallback and remote-catalog models default to false (`high`). The replica does not ingest a remote/custom official model catalog, so per-model overrides beyond these rules are not configurable. | Add model profile/catalog overrides if remote catalog parity is needed. |
+| Other models' detail support | Bundled catalog profiles mirror official `supports_image_detail_original: true`; unknown/fallback models, standalone custom catalog entries omitting the field, and explicit `false` overrides use `high`. Sparse overrides of bundled models inherit omitted capabilities (including the bundled `true`) unless they set the field explicitly. The replica applies local custom `model_catalog_json` entries (binding overrides preset; snapshotted per call) but does not fetch or ingest a remote model catalog automatically. | Supply local catalog entries through `model_catalog_json`; remote catalog ingestion remains out of scope. |

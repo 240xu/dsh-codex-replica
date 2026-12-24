@@ -97,13 +97,14 @@
   core tool and context sources checked out)
 - Target profile: **`gpt-5.5`** catalog entry from
   `codex-rs/models-manager/models.json`
-- Test provider: **WorkBuddy `wbcn` / `deepseek-v4.1-flash`**, reached through
-  the `codex-replica` route. The current route uses the **Codex-shaped
-  Responses transport** (`src/responses-transport.js`) against WorkBuddy's
-  `/v1/responses` endpoint; the older Chat Completions forwarding transport
-  remains available only as an explicit `transport: chat-completions` (or
-  `forward`); omitting `transport` defaults to Responses, and unknown values
-  are rejected.
+- Historical test provider: **WorkBuddy `wbcn` / `deepseek-v4.1-flash`** (an
+  explicitly configured API-key deployment; not shipped as a public default),
+  reached through the `codex-replica` route. The route uses the **Codex-shaped
+  Responses transport** (`src/responses-transport.js`) against the configured
+  upstream's `/v1/responses` endpoint; the older Chat Completions forwarding
+  transport remains available only as an explicit `transport: chat-completions`
+  or `forward` (with an explicit `upstreamProvider`); omitting `transport`
+  defaults to Responses, and unknown values are rejected.
 - Test harness: `scripts/sdk-drive.js` on the `codesdk` SDK preset profile
   (`/home/dsh/.dsh/profiles/codesdk`). This profile runs the same DSH
   `agent-preset-registry` + `preset-codex` composition as the Web profile,
@@ -157,8 +158,12 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
   primary/backup → plugin default → legacy proxy file). Native `openai-codex`
   follows the account's candidate order (no subagent rotation); the bridge
   subscription transport keeps its per-session/subagent selected candidate.
-  API-key/stock providers stay on host local time; `environmentTimezone` (or
-  `environment_timezone`) may force a static IANA zone or `auto`. The internal
+  On a failed lookup, only a cached zone for that same normalized proxy URL is
+  reused; otherwise resolution uses host local time. Cached zones from another
+  proxy, session, sibling/parent agent, or provider are not reused, and warm and
+  cold processes agree. API-key/stock providers stay on host local time;
+  `environmentTimezone` (or `environment_timezone`) may force a static IANA
+  zone or `auto`. The internal
   `proxy-timezones.json` cache also keeps exit IP/region/city/source metadata
   for provenance; only `timezone` and derived `current_date` enter model
   context, matching official Codex (no country/city/locale fields).
@@ -677,14 +682,29 @@ provider.
   proxy without ever exposing geo metadata in `<environment_context>`.
   Review follow-up hardens subscription auth/refresh to the same fail-closed
   plan check (selected proxy used for subagent auth), validates the full
-  3.6.0 state contract (`version: 1`, all account entries, default proxy), and
+  3.6.2 state contract (`version: 1`, all account entries, default proxy), and
   clears stale bridge proxy bindings when native route resolution refreshes a
   session timezone.
 
+  Release-repair follow-up (2026-12-23) keeps those boundaries: catalog
+  resolution snapshots the effective catalog per call, collapses duplicate
+  reasoning levels, ignores invalid context windows, inherits omitted fields on
+  sparse shipped-model overrides, defaults standalone custom entries to
+  `supportsImageDetailOriginal: false`, and uses the effective catalog for
+  review models and efforts; proxy plans pin the account across credential
+  reads and stop before refresh/dispatch on an account change; failed
+  timezone resolution reuses only the selected proxy's cached zone or the host
+  zone; report evidence is converted to delimited untrusted text; the
+  distributed preset ships only the subscription bridge, requires explicit
+  API-key upstream/base URL/credential reference, and disables hooks for
+  `hooks:false`/`hooksEnabled:false` with bypass trust only for explicit
+  `true`.
+
 
 1. **Transport is now Codex-shaped Responses, but not byte-identical.**
-   `codex-replica` with `transport: responses` sends WorkBuddy `/v1/responses`
-   a request whose visible shape matches Codex: developer base prompt,
+   `codex-replica` with `transport: responses` sends the configured upstream's
+   `/v1/responses` (historically WorkBuddy) a request whose visible shape
+   matches Codex: developer base prompt,
    developer skills/permissions/deferred-tools context, user environment
    context, tools in Codex order, `tool_choice: "auto"`,
    `parallel_tool_calls: true`, `store: false`,
@@ -695,9 +715,14 @@ provider.
    - `view_image` tool results and user image blocks are sent as Codex's
      `input_image` content items with the stored attachment bytes as a
      `data:image/...;base64,...` URL and model-normalized `detail` (omitted for
-     Responses Lite; `high` when the model profile has
-     `supportsImageDetailOriginal: false`; otherwise `original`), verified
-     against the official captures and CLI probes. Codex wraps user-supplied
+     Responses Lite; `high` when the effective profile has
+     `supportsImageDetailOriginal: false` — unknown/fallback models,
+     standalone custom catalog entries omitting the field, or explicit false
+     overrides; otherwise `original`), verified against the official captures
+     and CLI probes. The effective profile uses the binding `modelCatalogJson`
+     when present, otherwise the preset catalog snapshot; sparse overrides of
+     shipped models inherit omitted fields unless supplied. Codex wraps
+     user-supplied
      local images in `<image name=[Image #N] path="...">` / `</image>` text tags
      in user messages; the replica emits the same tag pair, preferring the
      ref-level `codexClientPath` captured before DSH's display-name
@@ -730,7 +755,8 @@ provider.
    - omitting `transport` now defaults to the Responses route and unknown
      transport values are rejected; the explicit legacy Chat Completions
      forwarding adapter (`src/provider.js`, only `transport: chat-completions`/
-     `forward` or direct `createCodexForwardingAdapter`) best-effort prepends a
+     `forward` or direct `createCodexForwardingAdapter`) requires an explicit
+     `upstreamProvider` (no implicit `wbcn` fallback) and best-effort prepends a
      developer context message with optional skills, live permissions
      instructions and (when `toolsContext: true`) deferred namespace context
      when a sessionId/session is available, but it is still a Chat Completions
@@ -1021,15 +1047,19 @@ provider.
    override for review turns: the request model, classic/Responses Lite
    profile, metadata, headers, tools, and reasoning effort follow the review
    model, including the official defaulted-effort and unsupported-effort
-   fallback rules; the legacy Chat Completions/forward transport applies the
+   fallback rules. Review lookup and effort adjustment use the effective
+   catalog (binding `modelCatalogJson` over preset, including custom Lite
+   entries and sparse overrides; unknown models keep the synthetic fallback);
+   the legacy Chat Completions/forward transport applies the
    same model and effort override (profile-specific shaping stays on the
    Responses route). `/codex-review` option parsing follows official clap
    placement/terminator/conflict rules for the review flags (see Known
    differences), including `--` termination, flags after a positional prompt,
    and option-like flag values. Model lookup mirrors official
    `find_model_from_candidates`: a case-sensitive longest-prefix match over the
-   bundled catalog, then a single namespaced-suffix retry (`namespace/slug`
-   with an ASCII alphanumeric/`_`/`-` namespace and no additional slash).
+   effective custom/bundled catalog (custom entries overlay shipped models),
+   then a single namespaced-suffix retry (`namespace/slug` with an ASCII
+   alphanumeric/`_`/`-` namespace and no additional slash).
    Unmatched slugs resolve to official synthetic fallback metadata (classic
    Responses shape, no `text`/verbosity, `reasoning.summary: "auto"` with no
    default effort, no `apply_patch`/`tool_search`/deferred-tools block,
@@ -1200,16 +1230,20 @@ provider.
    `$CODEX_HOME/hooks.json` and (only after explicit trust via
    `config.hooksTrustProject: true` or `CODEX_REPLICA_TRUST_PROJECT_HOOKS=1`)
    the project `.codex/hooks.json`. Hook trust follows Codex's
-   bypass/trusted-hash split: `hooksBypassTrust: true` (or
-   `CODEX_REPLICA_BYPASS_HOOK_TRUST=1`) loads every enabled handler; with
-   `hooksBypassTrust: false`, a handler runs only when
-   `hookStates[hook.key]` (key `file:<path>:<event_label>:<group>:<handler>`)
-   carries a matching `trustedHash` (or string value) and is not
-   `enabled: false`. The bundled preset sets `hooksBypassTrust: false`
-   (official Codex's default-deny untrusted posture); parity
-   fixtures wire the flag explicitly (`--dangerously-bypass-hook-trust` maps to
-   `hooksBypassTrust: true`, and `hooks-untrusted` sets it false on both
-   sides). Config parsing accepts `description` and ignores unknown events;
+   bypass/trusted-hash split, fail-closed at the preset entry: the preset
+   bypasses trust only for the literal boolean `hooksBypassTrust: true`
+   (omitted, false, or non-boolean values do not bypass). The explicit
+   `CODEX_REPLICA_BYPASS_HOOK_TRUST=1` environment opt-in remains available.
+   Without bypass, a handler runs only when `hookStates[hook.key]` (key
+   `file:<path>:<event_label>:<group>:<handler>`, or matching `config.toml`
+   state) carries a matching trusted hash and is not `enabled: false`.
+   Preset `hooks: false` or `hooksEnabled: false` disables the hook bridge
+   entirely. The bundled preset preserves `enableExecTool: true` and sets
+   `hooksBypassTrust: false` (official Codex's default-deny untrusted
+   posture); parity fixtures wire the flag explicitly
+   (`--dangerously-bypass-hook-trust` maps to `hooksBypassTrust: true`, and
+   `hooks-untrusted` sets it false on both sides). Config parsing accepts
+   `description` and ignores unknown events;
    prompt/agent handlers are skipped like official discovery (DSH skips them
    silently while official logs a load warning).
    It supports regex/`Bash|apply_patch` matchers plus Codex tool aliases
@@ -1977,6 +2011,22 @@ provider.
     route still gets the Codex prompt/context/tools, but DSH Host-injected
     runtime context (for example the Web profile's timeline contexts) can
     remain in the transcript.
+11. **Auxiliary request evidence and explicit user actions.** Pre-step and
+    forwarding filtering preserve explicit user-action sources
+    (`user-question-reply`, `session-reference`, `plugin-reference`,
+    `skill-invocation`) and drop DSH `runtime-context` and unrelated host
+    injections. Auxiliary requests (`session-title`, `auto-review`,
+    `timeline-report`) omit executable request tools and skip hooks. Timeline
+    reports additionally drop `runtime-context` messages, strip tool-registry
+    tool-add/remove schema blocks (dropping messages left empty), and convert
+    host tool-call/tool-result evidence — including
+    error, non-text, and mixed assistant blocks — into ordered
+    `<tool_evidence untrusted="true">` JSON text blocks in assistant messages:
+    call names/arguments and resolved result names/call ids/error flags are
+    kept, text is preserved, binary image/file payloads are reduced to
+    metadata, and conversion is idempotent. Auto-review keeps its task/schema
+    evidence and drops runtime-context messages/fact envelopes; session titles
+    are not report-converted.
 
 ## How to use in the Web profile
 
@@ -1985,13 +2035,27 @@ provider.
 2. Create a new session and select the **Codex Replica** preset.
 3. Open **Settings → Codex Replica** to manage provider bindings (source
    provider, bridge route id, auth mode, base URL/API-key reference, Codex
-   shaping toggles); saving goes through DSH's config editor and reloads the
-   bridge plugin.
-4. Choose a model route in the model picker: WorkBuddy `wbcn` bindings (API-key
-   env `WBCN_API_KEY`), the stock WorkBuddy provider, or a ChatGPT subscription
-   binding (`codex-replica-subscription`) after signing in under **Settings →
-   Codex subscription**. Official `gpt-6.x`/`gpt-5.6` models automatically use
-   the Responses Lite envelope; `gpt-5.5` uses the classic shape.
+   shaping toggles, and binding enabled state); saving goes through DSH's
+   config editor and reloads the bridge plugin. The generated/distributed
+   preset ships only the standard subscription binding
+   `codex-replica-subscription` (upstream `openai-codex`, auth `subscription`,
+   default `https://chatgpt.com/backend-api`). It does not preload a
+   WorkBuddy/API-key binding, a proprietary gateway URL, or a
+   `WBCN_API_KEY`-style credential reference, and selecting a source provider
+   does not auto-fill those proprietary values. API-key bindings require an
+   explicit `upstreamProvider`, `baseURL`, and `apiKeyEnv` credential
+   reference; existing explicit gateway bindings remain valid. Subscription
+   login status applies only to enabled subscription bindings: **Add binding**
+   creates a blank API-key binding (empty source, base URL, and credential
+   reference), so API-only users can add that binding and disable the
+   subscription binding without signing in. The signed-out hint appears only
+   while a subscription binding is enabled.
+4. Choose a model route in the model picker: the ChatGPT subscription binding
+   (`codex-replica-subscription`) after signing in under **Settings → Codex
+   subscription**, an explicitly configured API-key binding (for example a
+   WorkBuddy `wbcn` route with its configured credential reference), or a
+   configured stock provider. Official `gpt-6.x`/`gpt-5.6` models automatically
+   use the Responses Lite envelope; `gpt-5.5` uses the classic shape.
 
 ## Files
 
@@ -2013,8 +2077,9 @@ provider.
 - `src/apply-patch.js` — Codex-style patch application
 - `src/goal-state.js` — goal token/budget state
 - `src/policy.js` — DSH sandbox/approval policy resolution and path enforcement
-- `src/model-profiles.js`, `assets/model-profiles.json` — official Codex model
-  profiles (including composed runtime multi-agent role hints);
+- `src/model-catalog.js`, `src/model-profiles.js`,
+  `assets/model-profiles.json` — official Codex model profiles (including
+  composed runtime multi-agent role hints) and custom catalog snapshots;
   `assets/gpt-6/provenance.json` records extracted prompt assets
 - `src/compaction-policy.js` — Codex 0.179.0 auto-compaction trigger policy
   (context-window limits, post-turn threshold, comp_hash/downshift decisions)
@@ -2025,7 +2090,8 @@ provider.
 - `src/responses-transport.js` — classical + RLite Responses transport
 - `src/codex-headers.js` — Codex functional HTTP request headers, metadata
   correlation, and derived User-Agent
-- `src/provider.js`, `src/provider-entry.js` — provider routes and bridge rows
+- `src/provider.js`, `src/report-evidence.js`, `src/provider-entry.js` —
+  provider routes, auxiliary report evidence conversion, and bridge rows
 - `src/subscription-auth.js` — WSL043 vault/OAuth/proxy bridge
 - `src/bridge-config.js`, `src/bridge-settings.js`, `client.js` — binding table
   and **Settings → Codex Replica** UI/API

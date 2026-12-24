@@ -42,7 +42,7 @@ test('normalizeBindings rejects protected, duplicate, and malformed bindings', (
   assert.throws(() => normalizeBindings({ bindings: [{ provider: 'openai-codex', upstreamProvider: 'wbcn' }] }), /owned by another provider plugin/)
   assert.throws(() => normalizeBindings({ bindings: [
     { provider: 'dup', upstreamProvider: 'openai-codex', auth: 'subscription' },
-    { provider: 'dup', upstreamProvider: 'wbcn' },
+    { provider: 'dup', upstreamProvider: 'wbcn', baseURL: 'https://gateway.example/v1', apiKeyEnv: 'GATEWAY_KEY' },
   ] }), /duplicate/)
   assert.throws(() => normalizeBindings({ bindings: [{ provider: 'same', upstreamProvider: 'same' }] }), /must differ/)
   assert.throws(() => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'custom', baseURL: 'https://example.test/v1' }] }), /apiKeyEnv is required/)
@@ -50,6 +50,23 @@ test('normalizeBindings rejects protected, duplicate, and malformed bindings', (
   assert.throws(() => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'openai-codex', auth: 'invalid' }] }), /auth must be/)
   assert.throws(() => normalizeBindings({ bindings: Array.from({ length: MAX_BRIDGE_BINDINGS + 1 }, (_, i) => ({ provider: `p${i}`, upstreamProvider: 'openai-codex', auth: 'subscription' })) }), /at most/)
   assert.throws(() => normalizeBinding(null), /must be an object/)
+})
+
+test('bridge configuration excludes private transport overrides but preserves public extensions', () => {
+  const binding = {
+    provider: 'test',
+    upstreamProvider: 'wbcn',
+    baseURL: 'https://gateway.example/v1',
+    apiKeyEnv: 'GATEWAY_KEY',
+    captureFile: 'capture',
+    __proxy: 'internal',
+    __modelProfile: {},
+  }
+  for (const config of [binding, { bindings: [binding] }]) {
+    const [normalized] = normalizeBindings(config)
+    assert.equal(normalized.captureFile, 'capture')
+    assert.deepEqual(Object.keys(normalized).filter(key => key.startsWith('__')), [])
+  }
 })
 
 test('normalizeBindings recognizes legacy single-provider aliases and defaults a missing provider', () => {

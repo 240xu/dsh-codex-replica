@@ -33,7 +33,7 @@ function makeHarness(dir, engine) {
       requestHeader: () => undefined,
     },
   }
-  apply(ctx, {})
+  apply(ctx, { hooksBypassTrust: true })
   const preStep = (payload = { agent }) => listeners.get('agent/pre-step')(payload, async () => ({ kind: 'enter', messages: [] }))
   return { agent, events, preStep, cleanups }
 }
@@ -392,7 +392,7 @@ process.stdout.write('{"continue":true}')
       on() {},
       effect() {},
       get(name) { return name === 'compaction' ? engine : undefined },
-    }, {})
+    }, { hooksBypassTrust: true })
     const result = await engine.compactNow(agent, new AbortController().signal, 'cmd-turn')
     assert.ok(result)
     const hooks = (await readFile(log, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))

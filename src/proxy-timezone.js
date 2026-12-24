@@ -167,10 +167,10 @@ export function sessionEnvironmentProxy(sessionId) {
   return sessionTimezones.get(String(sessionId))?.proxy
 }
 
-export function resetProxyTimezoneCacheForTest() {
+export function resetProxyTimezoneCacheForTest({ reloadDisk = false } = {}) {
   cache.clear()
   sessionTimezones.clear()
-  diskLoaded = true
+  diskLoaded = !reloadDisk
 }
 
 export async function resolveProxyTimezoneForSession(ctx, {
@@ -183,10 +183,18 @@ export async function resolveProxyTimezoneForSession(ctx, {
   provider,
   proxyMode,
 } = {}) {
-  const plan = await resolveSubscriptionProxyPlan(ctx, { sessionId, isSubagent, accountId, env, profileDir })
+  const native = proxyMode === 'native' || provider === 'openai-codex'
+  const plan = await resolveSubscriptionProxyPlan(ctx, {
+    sessionId,
+    isSubagent,
+    accountId,
+    env,
+    profileDir,
+    native,
+  })
   if (plan.error !== undefined) throw plan.error
   if (proxyMode === 'host') return undefined
-  if (proxyMode === 'native' || provider === 'openai-codex') {
+  if (native) {
     for (const candidate of plan.candidates) {
       const timezone = await lookupProxyTimezone(candidate, { env, fetchImpl, allowStale: false })
       if (timezone !== undefined) {

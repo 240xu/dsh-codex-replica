@@ -10,6 +10,7 @@ import { basename, extname, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { ExecSessionManager } from './exec-sessions.js'
 import { applyHookInputRewrite, consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
+import { effectiveHooksConfig } from './preset-config.js'
 import { searchDeferredTools } from './tool-search.js'
 import { getMcpServerInstructions } from './mcp-state.js'
 import {
@@ -3025,16 +3026,13 @@ export function registerTools(ctx, config = {}) {
             })
           }
         }
-        await runSubagentStartHook(ctx, exec.agent, reservedChildId, spawnCwd, exec.signal, {
-          model: config.hookModel ?? 'gpt-5.5',
-          trustProject: config.hooksTrustProject === true,
-          bypassHookTrust: config.hooksBypassTrust,
-          hookStates: config.hookStates,
-          hookOutputDir: config.hookOutputDir,
-          codexProfile: config.codexProfile,
-          sessionFlagsToml: config.sessionFlagsToml,
-          requirementsLayers: config.requirementsLayers,
-        })
+        const hookOptions = effectiveHooksConfig(config)
+        if (hookOptions.enabled) {
+          await runSubagentStartHook(ctx, exec.agent, reservedChildId, spawnCwd, exec.signal, {
+            ...hookOptions,
+            model: hookOptions.model ?? config.hookModel ?? 'gpt-5.5',
+          })
+        }
         const agentOptions = {}
         if (effectiveModel !== undefined && (roleModel !== undefined || candidateModel !== undefined)) {
           agentOptions.model = effectiveModel
@@ -3909,7 +3907,7 @@ export function registerTools(ctx, config = {}) {
     includeDshSkills: config.includeDshSkills,
     hostSkillsRead: config.hostSkillsRead === true || config.features?.host_skills_read === true,
     pathlessHostSkills: config.pathlessHostSkills === true || config.features?.pathless_host_skills === true,
-    trustProject: config.hooksTrustProject === true,
+    trustProject: effectiveHooksConfig(config).trustProject,
     requirementsLayers: config.requirementsLayers,
     requirementsPath: config.requirementsPath,
   }

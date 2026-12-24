@@ -54,23 +54,6 @@
       name: '@local/dsh-codex-replica/provider'
       config:
         bindings:
-          - provider: codex-replica
-            upstreamProvider: wbcn
-            displayName: Codex Replica
-            transport: responses
-            auth: api-key
-            baseURL: https://workbuddy.sepic.space/v1
-            apiKeyEnv: WBCN_API_KEY
-            freeformApplyPatch: true
-            namespaces: true
-            toolSearch: true
-            toolSearchCall: true
-            toolSearchOutput: true
-            goalObjectiveContext: true
-            hostedWebSearch: true
-            toolsContext: true
-            skillsInstructions: true
-            deferTools: true
           - provider: codex-replica-subscription
             upstreamProvider: openai-codex
             displayName: Codex Replica (ChatGPT Subscription)

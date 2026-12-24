@@ -10,9 +10,10 @@ import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsInstructions, dshSkillsFromMessages, isAuxiliaryRequestPurpose, resolveWorkspaceCwd } from './responses-transport.js'
-import { presetConfigOverrides } from './preset-config.js'
+import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
 import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
 import { resolveReviewModelProfile } from './model-profiles.js'
+import { convertTimelineReportMessages } from './report-evidence.js'
 
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
@@ -77,6 +78,12 @@ const CODEX_VISIBLE_SOURCE_KINDS = new Set([
   'codex-token-budget-fallback',
   'goal',
   'tool-goal',
+  // Explicit user-action context forwarded by DSH; keep these in the
+  // Codex-visible transcript while unrelated host injections remain dropped.
+  'user-question-reply',
+  'session-reference',
+  'plugin-reference',
+  'skill-invocation',
 ])
 
 export function filterCodexMessages(messages, options = {}) {
@@ -86,6 +93,30 @@ export function filterCodexMessages(messages, options = {}) {
     if (options.keepCodexSkills === true && kind === 'codex-skills') return true
     return CODEX_VISIBLE_SOURCE_KINDS.has(kind)
   })
+}
+
+// Auxiliary tasks have their own sources, so the agent-turn allowlist would
+// discard the task itself. DSH auto-review wraps each history block in a
+// source-less JSON message. Inspect only that envelope, never nested user text.
+export function filterAuxiliaryMessages(messages, purpose) {
+  if (!Array.isArray(messages)) return messages
+  const filtered = messages.filter(message => {
+    if (message.source?.kind === 'runtime-context') return false
+    if (purpose !== 'auto-review' || message.source !== undefined || message.role !== 'user'
+      || message.content?.length !== 1 || message.content[0]?.type !== 'text') return true
+    const text = message.content[0].text
+    if (typeof text !== 'string' || !text.includes('runtime-context')) return true
+    try {
+      const entry = JSON.parse(text)
+      return !(entry?.kind === 'user-message' && entry.role === 'fact'
+        && entry.source?.kind === 'runtime-context' && Array.isArray(entry.content))
+    } catch {
+      return true
+    }
+  })
+  return purpose === 'timeline-report'
+    ? convertTimelineReportMessages(filtered)
+    : filtered
 }
 
 export function reorderTools(tools, order = CODEX_TOOL_ORDER) {
@@ -157,7 +188,10 @@ function reasoningEffortDefaulted(ctx, sessionId) {
  */
 export function createCodexForwardingAdapter(ctx, config = {}) {
   const provider = config.provider || 'codex-replica'
-  const upstream = config.upstreamProvider || 'wbcn'
+  const upstream = config.upstreamProvider
+  if (typeof upstream !== 'string' || upstream.trim().length === 0) {
+    throw new Error('codex-replica: upstreamProvider is required')
+  }
   if (upstream === provider) throw new Error('codex-replica: upstreamProvider must differ from provider')
 
   const adapter = {
@@ -240,10 +274,9 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
       let effectiveEffort = options.reasoningEffort
       if (reviewModel !== undefined) {
         const defaulted = reasoningEffortDefaulted(ctx, options.sessionId)
-        const reviewProfile = resolveReviewModelProfile(reviewModel).profile
-        const defaultEffort = reviewProfile?.synthetic === true
-          ? undefined
-          : (reviewProfile?.defaultReasoningLevel ?? 'medium')
+        const catalogOptions = effectiveCatalogOptions(activeConfig)
+        const reviewProfile = resolveReviewModelProfile(reviewModel, catalogOptions).profile
+        const defaultEffort = reviewProfile?.defaultReasoningLevel ?? undefined
         const requestedEffort = defaulted ? undefined : options.reasoningEffort
         effectiveModel = reviewModel
         effectiveEffort = adjustReviewEffort({
@@ -251,6 +284,7 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
           reviewModel,
           effort: requestedEffort,
           defaulted,
+          catalogOptions,
         }) ?? defaultEffort
       }
       const upstreamOptions = {
@@ -263,8 +297,10 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
         else upstreamOptions.reasoningEffort = effectiveEffort
       }
       if (options.messages !== undefined) {
-        let messages = options.messages
-        if (!auxiliary) {
+        let messages
+        if (auxiliary) {
+          messages = filterAuxiliaryMessages(options.messages, options.purpose)
+        } else {
           // Keep the durable codex-skills catalog long enough to merge its
           // entries into the Codex skills instructions, but never forward the
           // internal catalog message as user input upstream.
@@ -306,7 +342,10 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
         }
         upstreamOptions.messages = messages
       }
-      if (options.tools !== undefined) {
+      if (auxiliary) {
+        delete upstreamOptions.tools
+        delete upstreamOptions.toolHistory
+      } else if (options.tools !== undefined) {
         const reordered = reorderTools(options.tools)
         upstreamOptions.tools = Array.isArray(reordered)
           ? reordered.filter((tool) => !RLITE_ONLY_TOOLS.has(tool?.name))

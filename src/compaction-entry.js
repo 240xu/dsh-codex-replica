@@ -14,6 +14,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { performTokenBudgetReset, resolveEnvironmentTimezoneForReset } from './context.js'
+import { effectiveHooksConfig } from './preset-config.js'
 import { getTokenBudgetRuntimeConfig, getTokenBudgetRuntimeRawConfig, resolveTokenBudgetForModel, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
 import {
   clearCompactionHooksHandledForSession,
@@ -501,16 +502,30 @@ export function apply(ctx, config = {}) {
       clearCompactionEffort(key)
     }
   }
-  const hookOptions = {
-    model: config.hookModel ?? 'gpt-5.5',
-    trustProject: config.hooksTrustProject === true,
-    bypassHookTrust: config.hooksBypassTrust,
-    hookStates: config.hookStates,
-    hookOutputDir: config.hookOutputDir,
-    codexProfile: config.codexProfile,
-    sessionFlagsToml: config.sessionFlagsToml,
-    requirementsLayers: config.requirementsLayers,
+  const hookOptionsFor = (hooks = effectiveHooksConfig(config)) => ({
+    enabled: hooks.enabled,
+    model: hooks.model ?? config.hookModel ?? 'gpt-5.5',
+    trustProject: hooks.trustProject,
+    bypassHookTrust: hooks.bypassHookTrust,
+    hookStates: hooks.hookStates,
+    hookOutputDir: hooks.hookOutputDir,
+    codexProfile: hooks.codexProfile,
+    codexHome: hooks.codexHome,
+    modelCatalogJson: hooks.modelCatalogJson,
+    env: hooks.env,
+    rawConfig: hooks.rawConfig,
+    transportConfig: hooks.transportConfig,
+    sessionFlagsToml: hooks.sessionFlagsToml,
+    requirementsLayers: hooks.requirementsLayers,
+    requirementsPath: hooks.requirementsPath,
     ctx,
+  })
+  const compactionHook = async (agent, event, trigger, options, extra = {}) => {
+    if (!options.enabled) return undefined
+    return runCompactionHook(agent, event, trigger, {
+      ...options,
+      ...extra,
+    })
   }
   const cwdFor = (agent) => agent?.session?.header?.cwd ?? process.cwd()
 
@@ -616,8 +631,8 @@ export function apply(ctx, config = {}) {
       const trigger = currentTrigger ?? 'auto'
       const cwd = cwdFor(agent)
       const compactSessionId = String(agent?.session?.id ?? agent?.id ?? '')
-      const pre = await runCompactionHook(agent, 'PreCompact', trigger, {
-        ...hookOptions,
+      const hookOptions = hookOptionsFor()
+      const pre = await compactionHook(agent, 'PreCompact', trigger, hookOptions, {
         cwd,
         signal,
       })
@@ -653,8 +668,7 @@ export function apply(ctx, config = {}) {
         queueSessionStartSource(compactSessionId, 'compact')
       }
       setCompactionCarryover(agentKey(agent), carryover)
-      const post = await runCompactionHook(agent, 'PostCompact', trigger, {
-        ...hookOptions,
+      const post = await compactionHook(agent, 'PostCompact', trigger, hookOptions, {
         cwd,
         signal,
       })
@@ -670,6 +684,7 @@ export function apply(ctx, config = {}) {
   if (typeof original.compactNow === 'function') {
     engine.compactNow = async function compactNow(agent, signal, sourceCommandId) {
       const cwd = cwdFor(agent)
+      const hookOptions = hookOptionsFor()
       if (getTokenBudgetRuntimeConfig() !== undefined) {
         let task
         const budgetModel = currentModelFor(agent) ?? previousModelFor(agent)
@@ -734,8 +749,7 @@ export function apply(ctx, config = {}) {
       const manualCompactionTurnId = randomUUID()
       bindStandaloneCompactionTurnId(manualSessionId, manualCompactionTurnId)
       try {
-        const pre = await runCompactionHook(agent, 'PreCompact', 'manual', {
-          ...hookOptions,
+        const pre = await compactionHook(agent, 'PreCompact', 'manual', hookOptions, {
           cwd,
           signal,
           turnId: manualCompactionTurnId,
@@ -892,8 +906,7 @@ export function apply(ctx, config = {}) {
         if (result === null || result === undefined) return result
         queueSessionStartSource(String(manualSessionId), 'compact')
         setCompactionCarryover(agentKey(agent), carryover)
-        const post = await runCompactionHook(agent, 'PostCompact', 'manual', {
-          ...hookOptions,
+        const post = await compactionHook(agent, 'PostCompact', 'manual', hookOptions, {
           cwd,
           signal,
           turnId: manualCompactionTurnId,

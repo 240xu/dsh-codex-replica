@@ -28,6 +28,7 @@ import { takeCompletedExecOrigin } from './exec-sessions.js'
 import { resolvePolicy } from './policy.js'
 import { spawnedAgentSettings } from './multi-agent-runtime.js'
 import { getPresetTransportConfig } from './preset-config.js'
+import { snapshotModelCatalog } from './model-catalog.js'
 import {
   clearHookTurnOverrides,
   disposeShadowTranscripts,
@@ -1239,7 +1240,7 @@ function legacyTrustBaseline(path) {
  */
 export function discoverHooks(cwd, options = {}) {
   const layers = hookLayerSources(cwd, options)
-  const bypassHookTrust = options.bypassHookTrust !== false
+  const bypassHookTrust = options.bypassHookTrust === true
     || process.env.CODEX_REPLICA_BYPASS_HOOK_TRUST === '1'
   const stateSources = officialHookStateSources(
     options,
@@ -2534,6 +2535,23 @@ function currentModelFor(agent, fallback, selection) {
   return fallback
 }
 
+function agentForSession(ctx, sessionId) {
+  if (sessionId === undefined || sessionId === null) return undefined
+  const id = String(sessionId)
+  try {
+    const agents = ctx?.get?.('agents')
+    const direct = agents?.get?.(id)
+    if (direct !== undefined) return direct
+    const list = agents?.list?.()
+    if (Array.isArray(list)) {
+      return list.find((candidate) => candidate?.session?.id === id || candidate?.id === id)
+    }
+  } catch {
+    // Agent lookup is best effort; the durable session header remains usable.
+  }
+  return undefined
+}
+
 function spawnedRoleNameFor(...ids) {
   for (const id of ids) {
     if (id === undefined || id === null) continue
@@ -2629,6 +2647,7 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
         agent: shadowAgent,
         session: resolvedOptions.session ?? session,
         isSubagent: resolvedOptions.isSubagent,
+        modelSelection: resolvedOptions.modelSelection,
         rawConfig: resolvedOptions.rawConfig,
         env: resolvedOptions.env,
       })
@@ -2637,19 +2656,32 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     }
   }
   const shadowPreset = getPresetTransportConfig() ?? {}
+  const effectiveCodexHome = resolvedOptions.codexHome === undefined
+    ? shadowPreset.codexHome
+    : resolvedOptions.codexHome
+  const effectiveCodexProfile = resolvedOptions.codexProfile === undefined
+    ? shadowPreset.codexProfile
+    : resolvedOptions.codexProfile
+  const effectiveModelCatalogJson = resolvedOptions.modelCatalogJson === undefined
+    ? shadowPreset.modelCatalogJson
+    : resolvedOptions.modelCatalogJson
+  const effectiveEnv = resolvedOptions.env === undefined ? shadowPreset.env : resolvedOptions.env
+  const catalogSnapshot = snapshotModelCatalog({
+    ...(effectiveModelCatalogJson === undefined ? {} : { modelCatalogJson: effectiveModelCatalogJson }),
+    ...(effectiveCodexHome === undefined ? {} : { codexHome: effectiveCodexHome }),
+    ...(effectiveCodexProfile === undefined ? {} : { codexProfile: effectiveCodexProfile }),
+    ...(effectiveEnv === undefined ? {} : { env: effectiveEnv }),
+  })
+  const capturedHookConfig = resolvedOptions.transportConfig ?? resolvedOptions.rawConfig
   const shadowOptions = {
     ...resolvedOptions,
     ...(transcriptAgentId === undefined ? {} : { agentId: transcriptAgentId }),
     ...(shadowEnvironmentTimezone === undefined ? {} : { environmentTimezone: shadowEnvironmentTimezone }),
-    ...(resolvedOptions.codexHome === undefined && typeof shadowPreset.codexHome === 'string'
-      ? { codexHome: shadowPreset.codexHome }
-      : {}),
-    ...(resolvedOptions.modelCatalogJson === undefined && shadowPreset.modelCatalogJson !== undefined
-      ? { modelCatalogJson: shadowPreset.modelCatalogJson }
-      : {}),
-    ...(resolvedOptions.codexProfile === undefined && typeof shadowPreset.codexProfile === 'string'
-      ? { codexProfile: shadowPreset.codexProfile }
-      : {}),
+    ...(effectiveCodexHome === undefined ? {} : { codexHome: effectiveCodexHome }),
+    ...(effectiveCodexProfile === undefined ? {} : { codexProfile: effectiveCodexProfile }),
+    ...(effectiveEnv === undefined ? {} : { env: effectiveEnv }),
+    modelCatalogJson: catalogSnapshot,
+    ...(capturedHookConfig === undefined ? {} : { transportConfig: capturedHookConfig }),
   }
   if (session !== undefined && session !== null) {
     try {
@@ -2793,6 +2825,19 @@ function permissionHookToolInput(rawName, args) {
  * wake message.
  */
 export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signal, options = {}) {
+  if (options.enabled === false) {
+    return {
+      outcome: {
+        decision: undefined,
+        reason: undefined,
+        additionalContexts: [],
+        updatedInput: undefined,
+        stop: false,
+        results: [],
+      },
+      context: undefined,
+    }
+  }
   const model = options.model ?? 'gpt-5.5'
   const agentType = options.agentType
     ?? options.agentRole
@@ -2800,9 +2845,9 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     ?? spawnedRoleNameFor(childId, options.agentId, parentAgent?.session?.id, parentAgent?.id)
     ?? 'default'
   const config = loadHooksConfig(cwd, {
+    ...hookConfigDiscoveryOptions(options),
     trustProject: options.trustProject === true,
-    bypassHookTrust: options.bypassHookTrust,
-    hookStates: options.hookStates,
+    bypassHookTrust: options.bypassHookTrust === true,
   })
   let rootId = String(parentAgent?.session?.id ?? parentAgent?.id ?? '')
   const seen = new Set()
@@ -2865,21 +2910,31 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
  * transaction. The caller owns aborting/rolling back on a stop/deny outcome.
  */
 export async function runCompactionHook(agent, event, trigger, options = {}) {
+  if (options.enabled === false) return undefined
   const cwd = options.cwd ?? agent?.session?.header?.cwd ?? process.cwd()
   const config = loadHooksConfig(cwd, {
+    ...hookConfigDiscoveryOptions(options),
     trustProject: options.trustProject === true,
-    bypassHookTrust: options.bypassHookTrust,
-    hookStates: options.hookStates,
-    codexProfile: options.codexProfile,
-    sessionFlagsToml: options.sessionFlagsToml,
-    requirementsLayers: options.requirementsLayers,
+    bypassHookTrust: options.bypassHookTrust === true,
   })
   const model = currentModelFor(agent, options.model ?? 'gpt-5.5')
   const turnId = options.turnId ?? currentTurnNumber(agent)
+  const hookConfigCapture = {
+    ...(options.modelCatalogJson === undefined ? {} : { modelCatalogJson: options.modelCatalogJson }),
+    ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
+    ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
+    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.rawConfig === undefined ? {} : { rawConfig: options.rawConfig }),
+    ...(options.transportConfig === undefined ? {} : { transportConfig: options.transportConfig }),
+    ...(options.requirementsLayers === undefined ? {} : { requirementsLayers: options.requirementsLayers }),
+    ...(options.requirementsPath === undefined ? {} : { requirementsPath: options.requirementsPath }),
+    ...(options.sessionFlagsToml === undefined ? {} : { sessionFlagsToml: options.sessionFlagsToml }),
+  }
   const payload = {
     ...hookBase(agent, event, model, cwd, turnId, {
       includePermissionMode: false,
       transcriptPath: await resolveTranscriptPath(options.ctx, agent?.session?.id ?? agent?.id, {
+        ...hookConfigCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
         model,
@@ -2983,9 +3038,9 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
   let config
   try {
     config = loadHooksConfig(cwd, {
+      ...hookConfigDiscoveryOptions(options),
       trustProject: options.trustProject === true,
-      bypassHookTrust: options.bypassHookTrust,
-      hookStates: options.hookStates,
+      bypassHookTrust: options.bypassHookTrust === true,
     })
   } catch {
     return undefined
@@ -3031,6 +3086,7 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
  * @param {{model?: string}} options
  */
 export function registerHooks(ctx, options = {}) {
+  if (options.enabled === false) return
   const model = options.model ?? 'gpt-5.5'
   runtimeHookEnv = {
     snapshot: { ...process.env },
@@ -3460,12 +3516,15 @@ export function registerHooks(ctx, options = {}) {
       roleName: info.roleName,
       agentRole: info.agentType,
     })
+    const parentSession = ctx.get?.('sessions')?.get?.(String(info.parentSessionId))
+    const parentAgent = agentForSession(ctx, info.parentSessionId)
     const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId, {
       hookOutputDir: options.hookOutputDir,
       cwd,
       model: currentModelFor(agent, model),
-      session: ctx.get?.('sessions')?.get?.(String(info.parentSessionId)),
-      ...(agent === undefined ? {} : { agent }),
+      session: parentSession,
+      ...(parentAgent === undefined ? {} : { agent: parentAgent }),
+      isSubagent: isSubagentSessionHeader(parentSession?.header),
     })
     const agentTranscript = await resolveTranscriptPath(ctx, info.id, {
       hookOutputDir: options.hookOutputDir,
@@ -3549,6 +3608,7 @@ export function registerHooks(ctx, options = {}) {
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(payload.agent, model, payload.modelSelection),
+        modelSelection: payload.modelSelection,
         session: payload.agent?.session,
         agent: payload.agent,
         permissionMode: hookPermissionMode(ctx, payload.agent, cwd),
@@ -3766,6 +3826,10 @@ export function registerHooks(ctx, options = {}) {
     const event = isSubagent ? 'SubagentStop' : 'Stop'
     const agentSessionId = String(agent?.session?.id ?? agent?.id ?? '')
     const parentSessionId = agent?.session?.header?.parentSession ?? agent?.session?.parentSession
+    const parentSession = isSubagent
+      ? ctx.get?.('sessions')?.get?.(String(parentSessionId))
+      : undefined
+    const parentAgent = isSubagent ? agentForSession(ctx, parentSessionId) : undefined
     const transcriptPath = await resolveTranscriptPath(
       ctx,
       isSubagent ? parentSessionId : agentSessionId,
@@ -3773,11 +3837,11 @@ export function registerHooks(ctx, options = {}) {
         hookOutputDir: options.hookOutputDir,
         cwd,
         model: currentModelFor(agent, model),
-        session: isSubagent
-          ? ctx.get?.('sessions')?.get?.(String(parentSessionId))
-          : agent?.session,
-        agent,
-        isSubagent,
+        session: isSubagent ? parentSession : agent?.session,
+        ...(isSubagent
+          ? (parentAgent === undefined ? {} : { agent: parentAgent })
+          : { agent }),
+        isSubagent: isSubagent ? isSubagentSessionHeader(parentSession?.header) : false,
         permissionMode: hookPermissionMode(ctx, agent, cwd),
       },
     )

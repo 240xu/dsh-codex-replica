@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
+import { resolveAccountProxyCandidates } from '../src/account-proxy.js'
 import {
   SUBSCRIPTION_LEGACY_REFS,
   SUBSCRIPTION_VAULT_KEY,
@@ -218,8 +219,9 @@ test('resolveSubscriptionProxyPlan prefers the current active account and proxy 
         accountId: 'acct_openai_not_vault_id',
         env: {},
       })
-      assert.equal(mismatched.source, 'account-proxy')
-      assert.equal(mismatched.proxy, 'http://127.0.0.1:32222/')
+      assert.equal(mismatched.accountId, 'acct_openai_not_vault_id')
+      assert.equal(mismatched.source, 'plugin-proxy')
+      assert.equal(mismatched.proxy, 'http://127.0.0.1:27891/')
     } finally {
       resetSessionSubscriptionAccountsForTest()
     }
@@ -474,6 +476,32 @@ test('legacy refresh does not overwrite a newer rotation written while refresh w
   assert.equal(auth.access, newerAccess)
   assert.equal(auth.source, 'legacy')
   assert.equal(JSON.parse(stored).refresh, 'refresh-newer')
+})
+
+test('account proxy parsing matches 3.6.2 URL validation, including unselected accounts', () => {
+  const primary = 'http://proxy.test:8080/'
+  const candidates = backup => resolveAccountProxyCandidates({
+    env: {}, accountId: 'selected', state: { version: 1, accounts: { selected: { backup: primary }, other: { backup } } },
+  })
+  assert.deepEqual(candidates('https://other.test').candidates, [primary])
+  assert.deepEqual(candidates('http://a%20b@other.test').candidates, [primary])
+  for (const invalid of ['http://a b@other.test', 'http://other.test\n:8080', 'http://a%zz@other.test',
+    'http://a:%ff@other.test', `http://${'a'.repeat(512)}@other.test`,
+    'http://other.test:8080/?', 'http://other.test:8080/#']) {
+    const plan = candidates(invalid)
+    assert.deepEqual(plan.candidates, [])
+    assert.match(plan.error.message, /invalid proxy URL/)
+    assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: invalid }), /No proxy available/)
+  }
+})
+
+test('bridge rejects empty overrides and unsupported selected proxy schemes before dispatch', async () => {
+  for (const override of ['  ', 'https://proxy.test:443']) {
+    const plan = await resolveSubscriptionProxyPlan({}, { env: { DSH_HOME: process.env.DSH_HOME, DSH_CODEX_SUBSCRIPTION_PROXY: override } })
+    assert.match(plan.error?.message ?? '', /No proxy available/)
+    assert.equal(plan.proxy, undefined)
+    assert.deepEqual(plan.candidates, [])
+  }
 })
 
 test('resolveSubscriptionProxy is fail-closed for missing, empty, invalid, and unsupported proxies', async () => {

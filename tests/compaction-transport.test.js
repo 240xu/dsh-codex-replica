@@ -39,7 +39,12 @@ test('mid-turn compaction metadata is shared from the trigger policy and keeps t
       get() { return undefined },
       llm: { async listModels() { return [] }, async resolveModelInfo() { return { provider: 'wbcn', id: 'm' } } },
     }
-    const adapter = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+    const adapter = createCodexResponsesAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })
     const base = {
       model: 'm',
       sessionId: 'sess-mid-transport',

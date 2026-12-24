@@ -13,7 +13,7 @@ import { basename, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { filterCodexMessages, reorderTools } from './provider.js'
+import { filterAuxiliaryMessages, filterCodexMessages, reorderTools } from './provider.js'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsInstructions, dshSkillsFromMessages } from './skills-instructions.js'
 export { buildSkillsInstructions, dshSkillsFromMessages }
@@ -57,7 +57,7 @@ import { getCompactionCarryover, getCompactionEffort, getCompactionTriggerMetada
 import { MODEL_SWITCH_SOURCE_KIND } from './model-switch.js'
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
-import { presetConfigOverrides } from './preset-config.js'
+import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
 import { renderContextWindowGuidance } from './token-budget.js'
 import {
   completedWindowCount,
@@ -66,7 +66,7 @@ import {
   uuidFrom,
 } from './token-budget-runtime.js'
 import { resolveModelCompactionProfile } from './compaction-policy.js'
-import { customInstructionsTemplate } from './model-catalog.js'
+import { customInstructionsTemplate, snapshotModelCatalog } from './model-catalog.js'
 import { resolveTranscriptPath, runModelRequestHook } from './hooks.js'
 import {
   currentTurnNumber as currentHookTurnNumber,
@@ -105,6 +105,7 @@ import {
   rememberSessionSubscriptionAccount,
   resolveSubscriptionProxyPlan,
   sessionLooksLikeSubagent,
+  isSubagentHeader,
 } from './subscription-proxy.js'
 import { serviceTierForSession, spawnedAgentSettings } from './multi-agent-runtime.js'
 import * as multiAgentConfigModule from './multi-agent-config.js'
@@ -165,11 +166,7 @@ function normalizeSyntheticBasePrompt(base, updatePlanEnabled = false) {
 }
 
 function catalogOptionsFor(config) {
-  return {
-    codexHome: config?.codexHome,
-    modelCatalogJson: config?.modelCatalogJson,
-    codexProfile: config?.codexProfile,
-  }
+  return effectiveCatalogOptions(config ?? {})
 }
 const APPLY_PATCH_FREEFORM_DESCRIPTION =
   'The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.'
@@ -1332,11 +1329,16 @@ function incrementalAdditionalTools(parentInput, childTools) {
 // Codex agent turns: keep their own system/user messages and do not inject the
 // Codex base prompt, permissions/skills/tools developer context, environment
 // context, turn state, or tools.
-function buildAuxiliaryResponsesRequest(options) {
+function buildAuxiliaryResponsesRequest(options, config) {
+  const catalogOptions = catalogOptionsFor(config)
+  const modelProfile = profileFor(options.model, catalogOptions)
+  const rawEffort = options.reasoningEffort ?? modelProfile?.defaultReasoningLevel
+  const effort = normalizeReasoningEffortForModel(options.model, rawEffort, catalogOptions)
+  const wireEffort = resolveReasoningEffortForModel(options.model, effort, catalogOptions)
   const input = []
   const leading = []
   let index = 0
-  const messages = options.messages ?? []
+  const messages = filterAuxiliaryMessages(options.messages ?? [], options.purpose)
   while (index < messages.length && messages[index].role === 'system') {
     leading.push(textOfContent(messages[index].content))
     index++
@@ -1392,7 +1394,7 @@ function buildAuxiliaryResponsesRequest(options) {
     stream: true,
     store: false,
     include: ['reasoning.encrypted_content'],
-    reasoning: { effort: options.reasoningEffort ?? 'medium' },
+    reasoning: wireEffort == null ? {} : { effort: wireEffort },
     text: { verbosity: 'low' },
     ...(options.sessionId === undefined ? {} : { prompt_cache_key: String(options.sessionId) }),
     ...(options.maxTokens === undefined ? {} : { max_output_tokens: options.maxTokens }),
@@ -1413,7 +1415,7 @@ function buildReasoningField(modelProfile, effort, context) {
 }
 
 export function buildResponsesRequest(options, config = {}, resolveImage = undefined, resolveImagePath = undefined, resolveImageLabel = undefined) {
-  if (isAuxiliaryRequestPurpose(options.purpose)) return buildAuxiliaryResponsesRequest(options)
+  if (isAuxiliaryRequestPurpose(options.purpose)) return buildAuxiliaryResponsesRequest(options, config)
   const isReview = isReviewTurnMessages(options.messages)
   const multiAgentConfig = loadMultiAgentConfig({
     codexHome: config.codexHome,
@@ -1424,7 +1426,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const reviewModel = isReview ? resolveReviewModel(config) : undefined
   const effectiveModel = reviewModel ?? options.model
   const catalogOptions = catalogOptionsFor(config)
-  const reviewProfile = reviewModel === undefined ? undefined : resolveReviewModelProfile(reviewModel)
+  const reviewProfile = reviewModel === undefined ? undefined : resolveReviewModelProfile(reviewModel, catalogOptions)
   const modelProfile = config.__modelProfile !== undefined && reviewModel === undefined
     ? config.__modelProfile
     : (reviewProfile?.profile ?? profileFor(effectiveModel, catalogOptions))
@@ -1527,23 +1529,38 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const forkParentHistory = forkSnapshot !== undefined
     && Array.isArray(forkSnapshot.parentInput)
     && forkSnapshot.parentInput.length > 0
-  const defaultEffort = modelProfile?.synthetic === true
-    ? undefined
-    : (modelProfile?.defaultReasoningLevel ?? 'medium')
+  // Codex omits reasoning.effort when neither the turn nor the catalog sets it.
+  const defaultEffort = modelProfile?.defaultReasoningLevel ?? undefined
   const requestedEffort = config.__reasoningEffortDefaulted === true ? undefined : options.reasoningEffort
   const compactionEffort = isCompaction && typeof config.__compactionEffort === 'string'
     && config.__compactionEffort.length > 0
     ? config.__compactionEffort
     : undefined
+  const supportedLevels = Array.isArray(modelProfile?.supportedReasoningLevels)
+    ? modelProfile.supportedReasoningLevels
+    : []
+  const effortSupported = (candidate) => {
+    if (typeof candidate !== 'string' || candidate.length === 0) return false
+    if (modelProfile?.synthetic === true) return true
+    return supportedLevels.includes(candidate)
+  }
+  const compactionCandidate = isCompaction && effortSupported(compactionEffort)
+    ? compactionEffort
+    : undefined
+  const optionCandidate = isCompaction
+    ? (effortSupported(options.reasoningEffort) ? options.reasoningEffort : undefined)
+    : options.reasoningEffort
   const adjustedEffort = reviewModel === undefined
-    ? (compactionEffort ?? options.reasoningEffort)
+    ? (compactionCandidate ?? optionCandidate)
     : adjustReviewEffort({
       parentModel: options.model,
       reviewModel,
       effort: requestedEffort,
       defaulted: config.__reasoningEffortDefaulted === true,
+      catalogOptions,
     })
-  const rawEffort = adjustedEffort ?? defaultEffort
+  let rawEffort = adjustedEffort ?? defaultEffort
+  if (isCompaction && !effortSupported(rawEffort)) rawEffort = undefined
   const effort = normalizeReasoningEffortForModel(effectiveModel, rawEffort, catalogOptions)
   const wireEffort = resolveReasoningEffortForModel(effectiveModel, effort, catalogOptions)
   const windowBaseEffort = typeof config.__windowBaseEffort === 'string' && config.__windowBaseEffort.length > 0
@@ -1706,11 +1723,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         : multiAgentConfig.v2.rootAgentUsageHintText
       const roleBase = configuredRole ?? applyRoleTextConfig(defaultRole, multiAgentConfig)
       const role = wrapMultiAgentTag(roleBase, 'multi_agent_role')
-      const mode = wrapMultiAgentTag(
-        multiAgentConfig.v2.multiAgentModeHintText
-          ?? (windowBaseEffort === 'ultra' ? baseRlite.modeProactive : baseRlite.modeExplicit),
-        'multi_agent_mode',
-      )
+      const catalogModeHint = modelProfile?.multiAgentMode?.hintText
+      const modeHint = multiAgentConfig.v2.multiAgentModeHintText
+        ?? (typeof catalogModeHint === 'string' ? catalogModeHint : undefined)
+      const modeText = modeHint !== undefined
+        ? modeHint
+        : (windowBaseEffort === 'ultra' ? baseRlite.modeProactive : baseRlite.modeExplicit)
       if (roleBase.length > 0) {
         pendingRliteWorldState.push({
           type: 'message',
@@ -1719,12 +1737,15 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           content: [{ type: 'input_text', text: role }],
         })
       }
-      pendingRliteWorldState.push({
-        type: 'message',
-        id: stableId('msg', mode),
-        role: 'developer',
-        content: [{ type: 'input_text', text: mode }],
-      })
+      if (modeText.length > 0) {
+        const mode = wrapMultiAgentTag(modeText, 'multi_agent_mode')
+        pendingRliteWorldState.push({
+          type: 'message',
+          id: stableId('msg', mode),
+          role: 'developer',
+          content: [{ type: 'input_text', text: mode }],
+        })
+      }
     }
   }
 
@@ -1962,17 +1983,23 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         if (roleSkillsText.trim().length > 0) forkSkillsParts.push(roleSkillsText)
       }
     }
-    const mode = wrapMultiAgentTag(
-      multiAgentConfig.v2.multiAgentModeHintText ?? (effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit),
-      'multi_agent_mode',
-    )
-    const modeContent = [...forkSkillsParts, mode]
-    input.push({
-      type: 'message',
-      id: stableId('msg', modeContent.join('\u0000')),
-      role: 'developer',
-      content: modeContent.map((text) => ({ type: 'input_text', text })),
-    })
+    const catalogModeHint = modelProfile?.multiAgentMode?.hintText
+    const modeHint = multiAgentConfig.v2.multiAgentModeHintText
+      ?? (typeof catalogModeHint === 'string' ? catalogModeHint : undefined)
+    const modeText = modeHint !== undefined
+      ? modeHint
+      : (effort === 'ultra' ? rlite.modeProactive : rlite.modeExplicit)
+    const modeContent = modeText.length > 0
+      ? [...forkSkillsParts, wrapMultiAgentTag(modeText, 'multi_agent_mode')]
+      : forkSkillsParts
+    if (modeContent.length > 0) {
+      input.push({
+        type: 'message',
+        id: stableId('msg', modeContent.join('\u0000')),
+        role: 'developer',
+        content: modeContent.map((text) => ({ type: 'input_text', text })),
+      })
+    }
     const author = forkSnapshot.authorPath ?? '/root'
     const recipient = forkSnapshot.taskPath
       ?? lookupSubagentPath(options.sessionId)?.taskPath
@@ -3618,23 +3645,49 @@ function appendContentFilterRetryHistory(ctx, options, config, partialMessages) 
  * StreamChunks.
  */
 export async function* streamResponses(ctx, options, config = {}) {
-  const catalogOptions = catalogOptionsFor(config)
+  const baseCatalogOptions = catalogOptionsFor(config)
+  const pinnedCatalog = snapshotModelCatalog(baseCatalogOptions)
+  const catalogOptions = { ...baseCatalogOptions, modelCatalogJson: pinnedCatalog }
+  config = { ...config, modelCatalogJson: pinnedCatalog }
+  const hookConfigCapture = {
+    ...(config.modelCatalogJson === undefined ? {} : { modelCatalogJson: config.modelCatalogJson }),
+    ...(config.codexHome === undefined ? {} : { codexHome: config.codexHome }),
+    ...(config.codexProfile === undefined ? {} : { codexProfile: config.codexProfile }),
+    ...(config.env === undefined ? {} : { env: config.env }),
+    rawConfig: config,
+    transportConfig: config,
+  }
   const subscription = config.auth === 'subscription'
-  const baseURL = String(config.baseURL || (subscription ? 'https://chatgpt.com/backend-api' : 'https://workbuddy.sepic.space/v1')).replace(/\/+$/, '')
-  const apiKeyEnv = config.apiKeyEnv || 'WBCN_API_KEY'
+  const configuredBaseURL = typeof config.baseURL === 'string' ? config.baseURL.trim().replace(/\/+$/, '') : ''
+  const baseURL = subscription
+    ? (configuredBaseURL || 'https://chatgpt.com/backend-api')
+    : configuredBaseURL
+  const apiKeyEnv = subscription
+    ? ''
+    : (typeof config.apiKeyEnv === 'string' ? config.apiKeyEnv.trim() : '')
   let apiKey
   let subscriptionAuth
   if (subscription) {
     try {
       let authProxy
+      let authPlan
       if (config.__proxy === undefined) {
         try {
+          let authSessionHeader
+          try {
+            authSessionHeader = config.__sessionHeader
+              ?? ctx?.get?.('sessions')?.get?.(options.sessionId)?.header
+          } catch {
+            authSessionHeader = config.__sessionHeader
+          }
           const plan = await resolveSubscriptionProxyPlan(ctx, {
             sessionId: options.sessionId,
-            isSubagent: sessionLooksLikeSubagent(ctx, options.sessionId),
+            isSubagent: sessionLooksLikeSubagent(ctx, options.sessionId)
+              || isSubagentHeader(authSessionHeader),
             env: config.env ?? process.env,
           })
           if (plan.error !== undefined) throw plan.error
+          authPlan = plan
           authProxy = plan.proxy ?? plan.candidates[0]
         } catch (error) {
           yield failureChunk(error?.message ?? String(error), options.signal)
@@ -3644,6 +3697,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       subscriptionAuth = config.__subscriptionAuth ?? await resolveSubscriptionAuth(ctx, {
         ...config,
         ...(authProxy === undefined ? {} : { __proxy: authProxy }),
+        ...(authPlan === undefined ? {} : { __expectedVaultAccountId: authPlan.accountId ?? null }),
         __signal: options.signal,
       })
       if (typeof subscriptionAuth?.vaultAccountId === 'string' && subscriptionAuth.vaultAccountId.length > 0) {
@@ -3654,6 +3708,13 @@ export async function* streamResponses(ctx, options, config = {}) {
       return
     }
   } else {
+    const missing = []
+    if (baseURL.length === 0) missing.push('baseURL')
+    if (apiKeyEnv.length === 0) missing.push('apiKeyEnv')
+    if (missing.length > 0) {
+      yield failureChunk(`codex-replica: api-key routes require explicit ${missing.join(' and ')}`, options.signal)
+      return
+    }
     try {
       apiKey = await resolveApiKey(ctx, apiKeyEnv)
     } catch (error) {
@@ -3664,7 +3725,8 @@ export async function* streamResponses(ctx, options, config = {}) {
   const filteredOptions = options.messages === undefined || isAuxiliaryRequestPurpose(options.purpose)
     ? options
     : { ...options, messages: filterCodexMessages(options.messages, { keepCodexSkills: true }) }
-  const attachments = ctx.get('attachments')
+  // Auxiliary builders do not use the agent's attachment cache.
+  const attachments = isAuxiliaryRequestPurpose(options.purpose) ? undefined : ctx.get('attachments')
   const imageCache = new Map()
   const imageLabelCache = new Map()
   const imageCacheKey = (attachment) => typeof attachment?.codexImageKey === 'string' && attachment.codexImageKey.length > 0
@@ -3871,6 +3933,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         ? options.model
         : (config.hookModel ?? '')
       const transcriptPath = await resolveTranscriptPath(ctx, sessionKey, {
+        ...hookConfigCapture,
         hookOutputDir: config.hookOutputDir,
         cwd: hookCwd,
         model: hookModel,
@@ -3878,6 +3941,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         permissionMode: policy?.approval === 'never' ? 'bypassPermissions' : 'default',
       })
       const hookOptions = {
+        ...hookConfigCapture,
         enabled: true,
         cwd: hookCwd,
         trustProject: config.hooksTrustProject === true,
@@ -3946,6 +4010,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       let postTranscriptPath = modelHook.baseInput.transcriptPath
       try {
         postTranscriptPath = await resolveTranscriptPath(ctx, modelHook.baseInput.threadId, {
+          ...hookConfigCapture,
           hookOutputDir: config.hookOutputDir,
           cwd: modelHook.baseInput.cwd,
           model: modelHook.baseInput.model,
@@ -4003,12 +4068,12 @@ export async function* streamResponses(ctx, options, config = {}) {
   resetIdle()
   let requestUrl
   let requestHeaders
-  let fetchImpl = fetch
+  let fetchImpl = config.__fetch ?? fetch
   const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
   const reviewTurn = !auxiliary && isReviewTurnMessages(options.messages)
   const reviewModelForHeader = reviewTurn ? resolveReviewModel(config) : undefined
   const modelIsResponsesLite = reviewTurn && reviewModelForHeader !== undefined
-    ? resolveReviewModelProfile(reviewModelForHeader).profile.useResponsesLite === true
+    ? resolveReviewModelProfile(reviewModelForHeader, catalogOptions).profile.useResponsesLite === true
     : requiresResponsesLite(body.model, catalogOptions)
   const responsesLite = !auxiliary
     && (config.responsesLite === true
@@ -4020,8 +4085,9 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (proxy === undefined) {
         const plan = await resolveSubscriptionProxyPlan(ctx, {
           sessionId: options.sessionId,
-          accountId: subscriptionAuth?.vaultAccountId,
-          isSubagent: sessionLooksLikeSubagent(ctx, options.sessionId),
+          accountId: subscriptionAuth?.vaultAccountId ?? null,
+          isSubagent: sessionLooksLikeSubagent(ctx, options.sessionId)
+            || isSubagentHeader(config.__sessionHeader ?? sessionHeader),
           env: config.env ?? process.env,
         })
         if (plan.error !== undefined) throw plan.error
@@ -4793,9 +4859,9 @@ function officialRouteReasoning(modelProfile, config = {}) {
   // DSH materializes the route's reasoning default when a call omits an
   // effort (notably compaction). Pin the official profile default rather than
   // an upstream provider preference.
-  const desiredEffort = (typeof config.reasoningEffort === 'string' && config.reasoningEffort.length > 0
+  const desiredEffort = efforts.some(effort => effort.id === config.reasoningEffort)
     ? config.reasoningEffort
-    : modelProfile?.defaultReasoningLevel) ?? 'medium'
+    : modelProfile?.defaultReasoningLevel
   const reasoning = { efforts }
   if (efforts.some((effort) => effort.id === desiredEffort)) reasoning.defaultEffort = desiredEffort
   return reasoning
@@ -4820,14 +4886,18 @@ function normalizeOfficialRouteModelInfo(modelProfile, baseInfo, config = {}) {
 
 export function createCodexResponsesAdapter(ctx, config = {}) {
   const provider = config.provider || 'codex-replica'
-  const upstream = config.upstreamProvider || (config.auth === 'subscription' ? 'openai-codex' : 'wbcn')
+  const upstream = config.upstreamProvider || (config.auth === 'subscription' ? 'openai-codex' : undefined)
+  if (typeof upstream !== 'string' || upstream.length === 0) {
+    throw new Error('codex-replica: upstreamProvider is required for api-key routes')
+  }
   if (upstream === provider) throw new Error('codex-replica: upstreamProvider must differ from provider')
 
   const state = { sessions: new Map() }
-  const baseConfig = applyCodexTransportDefaults(config)
-  config = { ...baseConfig, __state: state }
-  const effectiveConfig = () => ({ ...baseConfig, ...presetConfigOverrides({}), __state: state })
-  config = effectiveConfig()
+  config = { ...applyCodexTransportDefaults(config), __state: state }
+  const snapshotCatalog = () => {
+    const options = catalogOptionsFor(config)
+    return { ...options, modelCatalogJson: snapshotModelCatalog(options) }
+  }
   if (typeof ctx?.on === 'function') {
     ctx.on('agent/created', ({ agent, source }) => {
       const id = agent?.session?.id ?? agent?.id
@@ -4904,8 +4974,8 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
     async listModels(route) {
       // DSH validates that every catalog entry belongs to the queried route,
       // so re-brand upstream entries with this route's provider id.
+      const catalogOptions = snapshotCatalog()
       const models = await ctx.llm.listModels(upstream)
-      const catalogOptions = catalogOptionsFor(config)
       const seen = new Set()
       const out = []
       for (const model of models ?? []) {
@@ -4925,9 +4995,8 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       }
       return out
     },
-    async resolveModel(route, model, signal) {
+    async resolveModel(route, model, signal, catalogOptions = snapshotCatalog()) {
       const info = await ctx.llm.resolveModelInfo(upstream, model, signal)
-      const catalogOptions = catalogOptionsFor(config)
       const modelProfile = profileFor(model, catalogOptions)
       // Synthetic/unknown models do not invent Codex catalog capabilities, but
       // the upstream DSH provider still owns its selectable reasoning levels.
@@ -4944,14 +5013,18 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       }
     },
     async prepareCall(route, model, signal) {
-      const info = await this.resolveModel(route, model, signal)
+      // Keep the catalog selection used for DSH admission, but still snapshot
+      // live MCP instructions and other request-scoped settings at dispatch.
+      const catalog = snapshotCatalog()
+      const info = await this.resolveModel(route, model, signal, catalog)
       return {
         model: info,
-        stream: (options) => this.stream(options),
+        stream: (options) => streamResponses(ctx, options, { ...presetConfigOverrides(config), modelCatalogJson: catalog.modelCatalogJson }),
       }
     },
-    async *stream(options) {
-      yield* streamResponses(ctx, options, effectiveConfig())
+    stream(options) {
+      const catalog = snapshotCatalog()
+      return streamResponses(ctx, options, { ...presetConfigOverrides(config), modelCatalogJson: catalog.modelCatalogJson })
     },
   }
 }

@@ -23,7 +23,6 @@ import {
   getConfiguredEnvironmentTimezone,
   getConfiguredReviewModel,
   getPresetTransportConfig,
-  getResolvedEnvironmentTimezone,
   rememberResolvedEnvironmentTimezone,
   resolveAgentProvider,
 } from './preset-config.js'
@@ -36,7 +35,6 @@ import {
   rememberSessionEnvironmentTimezone,
   resolveProxyTimezoneForSession,
   sessionEnvironmentProxy,
-  sessionEnvironmentTimezone,
 } from './proxy-timezone.js'
 import { subagentProxyIndexForSession } from './subagent-proxy.js'
 import { isSubagentHeader } from './subscription-proxy.js'
@@ -545,10 +543,12 @@ async function configuredEnvironmentTimezoneFor(ctx, payload, options) {
       return resolved
     }
   } catch {
-    // A proxy plan/lookup failure falls back to cached or host-local time.
+    // A proxy plan/lookup failure falls back to host-local time below.
   }
-  return sessionEnvironmentTimezone(sessionId)
-    ?? (typeof provider === 'string' ? getResolvedEnvironmentTimezone(provider) : undefined)
+  // Known selected subscription routes must not reuse a timezone from a
+  // mismatched session proxy or a sibling session. Matching stale data is
+  // handled inside the resolver; otherwise environmentContextParts uses host.
+  return undefined
 }
 
 function rawConfigFallbackForReset() {
@@ -627,12 +627,18 @@ function sessionNeedsPostCompactionContext(agent) {
   }
 }
 
-// Human input, Codex's own context, and DSH's multi-agent relay/settlement
-// messages (the transport for Codex multi_agent_v1 input/results). Other DSH
-// host injections (repeat reminders, runtime context, etc.) are dropped.
+// Human input, explicit user actions (question replies, session/plugin
+// references, skill invocations), Codex's own context, and DSH's multi-agent
+// relay/settlement messages (the transport for Codex multi_agent_v1
+// input/results). Other DSH host injections (repeat reminders, runtime
+// context, etc.) are dropped.
 const ALLOWED_MESSAGE_SOURCES = new Set([
   undefined,
   'user',
+  'user-question-reply',
+  'session-reference',
+  'plugin-reference',
+  'skill-invocation',
   'codex-context',
   'codex-skills',
   'agent-message',

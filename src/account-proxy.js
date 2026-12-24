@@ -10,12 +10,17 @@ import { join } from 'node:path'
 export function normalizeSubscriptionProxyUrl(raw) {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
-  if (trimmed.length === 0) return undefined
+  if (trimmed.length === 0 || trimmed.length > 512 || /[\s\p{Cc}]/u.test(trimmed)) return undefined
+  if (/[?#]/.test(trimmed)) return undefined
   const withScheme = trimmed.includes('://') ? trimmed : `http://${trimmed}`
   try {
     const url = new URL(withScheme)
     if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) return undefined
     if ((url.pathname && url.pathname !== '/') || url.search || url.hash) return undefined
+    // The CONNECT client decodes userinfo. Reject malformed encodings here,
+    // during whole-store validation, even for an inactive account.
+    if (url.username) decodeURIComponent(url.username)
+    if (url.password) decodeURIComponent(url.password)
     return url.toString()
   } catch {
     return undefined
@@ -93,7 +98,7 @@ function normalizeOptionalStateProxyUrl(raw) {
 }
 
 // Mirror the subscription plugin's parseState() contract for the native
-// 3.6.0 account-proxy store: require version 1, validate every account entry
+// 3.6.2 account-proxy store: require version 1, validate every account entry
 // and the default proxy, and canonicalize optional/empty slots.
 function normalizeAccountProxyState(parsed) {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -110,7 +115,7 @@ function normalizeAccountProxyState(parsed) {
     }
     defaultProxy = normalized.value
   }
-  const accounts = {}
+  const accounts = Object.create(null)
   if (parsed.accounts !== undefined) {
     if (parsed.accounts === null || typeof parsed.accounts !== 'object' || Array.isArray(parsed.accounts)) {
       return accountProxyStateError('has an invalid accounts map')
@@ -157,7 +162,7 @@ function legacyProxyFilePath(env = process.env) {
  */
 export function resolveAccountProxyCandidates({ env = process.env, profileDir, ctx, accountId, state } = {}) {
   const envRaw = env.DSH_CODEX_SUBSCRIPTION_PROXY
-  if (typeof envRaw === 'string' && envRaw.trim().length > 0) {
+  if (Object.hasOwn(env, 'DSH_CODEX_SUBSCRIPTION_PROXY')) {
     const normalized = normalizeSubscriptionProxyUrl(envRaw)
     if (normalized === undefined) {
       return {

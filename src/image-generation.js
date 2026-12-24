@@ -27,6 +27,7 @@ import {
   accountPlanFromAccessToken,
 } from './subscription-auth.js'
 import {
+  isSubagentHeader,
   resolveSubscriptionProxyPlan,
   sessionLooksLikeSubagent,
 } from './subscription-proxy.js'
@@ -591,7 +592,8 @@ export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
       const proxyPlan = dependencies.resolveProxyPlan === undefined
         ? await resolveSubscriptionProxyPlan(ctx, {
           sessionId,
-          isSubagent: sessionLooksLikeSubagent(ctx, sessionId),
+          isSubagent: sessionLooksLikeSubagent(ctx, sessionId)
+            || isSubagentHeader(agent?.session?.header),
           env: config.env ?? process.env,
         })
         : await dependencies.resolveProxyPlan({ sessionId, config, signal })
@@ -602,9 +604,15 @@ export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
         ? await resolveSubscriptionAuth(ctx, {
           ...config,
           __proxy: proxy,
+          __expectedVaultAccountId: proxyPlan.accountId,
           __signal: signal,
         })
-        : await dependencies.resolveAuth({ config, proxy, signal })
+        : await dependencies.resolveAuth({
+          config,
+          proxy,
+          expectedVaultAccountId: proxyPlan.accountId,
+          signal,
+        })
       const planType = accountPlanFromAccessToken(auth.access)
       if (planType === 'free') throw new Error('image generation requires a paid ChatGPT plan')
       let cwd

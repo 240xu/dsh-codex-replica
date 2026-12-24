@@ -9,7 +9,7 @@
 
 import { cp, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync } from 'node:fs'
-import { dirname, extname, join, resolve } from 'node:path'
+import { dirname, extname, join, relative as relativeToRoot, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
@@ -51,7 +51,12 @@ async function copyEntry(relative) {
     recursive: true,
     force: true,
     preserveTimestamps: false,
-    filter: (path) => !path.split(/[\\/]/).some((part) => part === '.git' || part === 'node_modules' || part === '.superpowers'),
+    filter: (path) => {
+      if (path.split(/[\\/]/).some((part) => part === '.git' || part === 'node_modules' || part === '.superpowers')) return false
+      const relativePath = relativeToRoot(root, path).split(/[\\/]/).join('/')
+      if (relativePath === 'docs/superpowers' || relativePath.startsWith('docs/superpowers/')) return false
+      return true
+    },
   })
 }
 

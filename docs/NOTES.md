@@ -1163,16 +1163,59 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   (`codex_image_generate`, `codex_subscription_preferences`, connectors, voice,
   sketch, Skydive) and required prompt contexts (`persistent` / `ultra`) do not
   reach Codex Replica requests.
-- `resolveModel` / `listModels` normalize known official models strictly from
-  the official Codex profile for reasoning efforts/order/default and request
-  capability fields; upstream `openai-codex` supplies only account availability
-  and display names. Synthetic/unknown models keep upstream selectable levels
-  as documented.
+  Pre-step filtering drops DSH `runtime-context` and unrelated host injections
+  while preserving explicit user actions (`user-question-reply`,
+  `session-reference`, `plugin-reference`, `skill-invocation`); normal bridge
+  turns and explicit legacy forwarding repeat source filtering (forwarding
+  requires an explicit `upstreamProvider`; there is no implicit `wbcn` fallback).
+  Auxiliary requests omit executable tools and keep their task messages:
+  auto-review drops runtime-context messages and fact envelopes;
+  timeline-report drops runtime-context messages, strips tool-registry
+  tool-add/remove schema blocks (dropping messages left empty), and converts
+  host tool-call/tool-result evidence (including error, non-text and mixed
+  assistant blocks) into ordered, clearly delimited
+  `<tool_evidence untrusted="true">` JSON text. Tool names/arguments, linked
+  result names/call ids/error flags and text are preserved, binary image/file
+  payloads are reduced to metadata, and conversion is idempotent; session-title
+  and auto-review are not report-converted.
+- `resolveModel` / `listModels` share model-catalog normalization: known
+  official models take reasoning efforts/order/defaults and request capability
+  fields where defined from the effective profile, while upstream
+  `openai-codex` supplies availability, display names, and host update
+  policies. Synthetic/unknown models keep upstream selectable levels as
+  documented. Sparse custom overrides of shipped models inherit omitted fields
+  (including nested multi-agent role/mode/hint and capabilities); invalid
+  nonpositive or fractional context windows are ignored; standalone custom
+  entries default `supportsImageDetailOriginal` to false unless explicitly set;
+  duplicate reasoning levels collapse to the first entry. An explicit effort
+  list replaces both the selectable levels and its default, and a default absent
+  from the selectable levels yields no effective default; an omitted list
+  inherits. Empty lists expose no levels/default and DSH rejects explicit or
+  previously saved efforts before dispatch. Wire requests omit `effort` when
+  neither a turn choice nor catalog default exists (Lite still sends
+  `context: "all_turns"`), and a supported binding `reasoningEffort` may
+  override the profile default. Auxiliary requests use the official known-model
+  effort wire mapping without inventing defaults; compaction drops a stale
+  session/header effort unsupported by the effective catalog and falls back
+  only to a valid catalog default; unknown models keep requested efforts.
+  Review model lookup and effort adjustment use the effective catalog
+  (including custom Lite entries and sparse overrides) while unmatched review
+  models stay synthetic. The effective catalog is snapshotted before admission
+  and shared across prepared calls/hook shadow, so later disk or preset changes
+  affect only subsequent calls; a binding `modelCatalogJson` overrides the
+  preset catalog.
 - A corrupted or structurally invalid `account-proxies.json` fails closed with
-  `No proxy available: ...`; validation mirrors the 3.6.0 parser (`version: 1`,
+  `No proxy available: ...`; validation mirrors the 3.6.2 parser (`version: 1`,
   every account entry, `defaultProxy`), and a missing state file still permits
   legacy proxy fallback. The auth/refresh stage checks the same plan error
   before any refresh request and uses the selected `plan.proxy` for subagents.
+  Proxy plans pin the selected account across credential and refresh reads
+  (`plan.accountId` checked as the expected vault account; `null` means an
+  explicitly absent account). If the active vault account changes after
+  planning, resolution fails before any refresh request or dispatch with an
+  account-changed error that contains no proxy URLs or tokens. An explicitly
+  chosen account never falls back to another active account's proxy entries,
+  and invalid persisted subagent proxy indices are ignored.
   `isSubagentHeader` unifies origin/parentSession/delegationDepth checks for
   proxy selection across context, shadow transcript, transport, and image
   generation; model-facing subagent classification deliberately keeps its
@@ -1180,13 +1223,43 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   `parentSession` are not misclassified.
 - Bridge session timezone cache tracks `{ timezone, proxy }`; when the selected
   proxy changes after account/proxy updates, the next pre-step and shadow
-  resolution refresh the zone and emit one `<environment_context>` diff. The
+  resolution refresh the zone (or fall back to the host zone when the new proxy
+  cannot be resolved) and emit one `<environment_context>` diff. On failed
+  resolution for a selected subscription proxy, only cached data stored for
+  that same normalized proxy URL is reused; otherwise resolution uses the host
+  zone. A cached zone from another proxy, session, sibling/parent agent, or
+  provider is never reused, so warm and cold processes agree. Known
+  non-subscription routes use their static override or host time; existing
+  unknown-provider recovery is unchanged. The
   internal proxy cache keeps `exitIp`/country/region/city metadata but only
   official `<timezone>` / `<current_date>` fields are model-visible. Native
   `openai-codex` route keeps non-rotating candidate order as best-effort because
   Replica does not own that route's egress, and native resolution clears any
   stale bridge proxy binding from the session cache. Request-level proxy failover and
   automatic account switching remain out of scope.
+- Public package defaults: the generated and distributed patch ship only the
+  standard subscription binding `codex-replica-subscription` (upstream
+  `openai-codex`, auth `subscription`, ChatGPT backend default). No preloaded
+  WorkBuddy/API-key binding, proprietary gateway URL, or implicit key-reference
+  name is bundled, and `client.js` carries no implicit gateway/key values.
+  API-key bindings and dispatch require an explicit upstream provider, base URL,
+  and `apiKeyEnv` credential reference; existing explicit gateway bindings
+  remain valid. The settings UI shows subscription account status only while
+  an enabled subscription binding exists; API-only users can add a blank
+  API-key binding (`Add binding`) and disable the subscription binding without
+  signing in.
+  Preset `hooks: false` or `hooksEnabled: false` disables the hook bridge;
+  entry-level trust bypass happens only for literal `hooksBypassTrust: true`
+  (the explicit `CODEX_REPLICA_BYPASS_HOOK_TRUST=1` environment opt-in remains),
+  otherwise matching trusted-hash state is required. The distributed preset
+  keeps `enableExecTool: true` and `hooksBypassTrust: false`. Persisted bindings
+  drop internal `__`-prefixed transport fields, and npm staging excludes
+  `docs/superpowers` and `.superpowers`.
+
+Focused suites added in this wave: `tests/catalog-integrity.test.js`,
+`tests/account-egress.test.js`, `tests/timezone-fallback.test.js`,
+`tests/auxiliary-evidence.test.js`, `tests/public-defaults.test.js`, and
+`tests/request-lifetime.test.js`.
 
 ## Host-change-only residuals (not required for model-perceived correctness)
 

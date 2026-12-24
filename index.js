@@ -41,6 +41,9 @@ export function apply(ctx, config = {}) {
   // Host-level carrier row for the bundle's client settings page; it shares
   // the package manifest (and therefore dsh.client) without registering tools.
   if (config?.uiOnly === true) return
+  const hooksEnabled = config.hooks !== false && config.hooksEnabled !== false
+  const hooksTrustProject = config.hooksTrustProject === true
+  const hooksBypassTrust = config.hooksBypassTrust === true
   // Start resolving/patching the host MCP SDK immediately (Ajv compile
   // fallback must be in place before later mcp-client rows sync tools).
   const hostMcpBridgeReady = hostMcpBridgePreload
@@ -64,10 +67,10 @@ export function apply(ctx, config = {}) {
     namespaceDescriptions: config.namespaceDescriptions ?? config.namespace_descriptions,
     reviewModel: config.reviewModel ?? config.review_model,
     environmentTimezone: config.environmentTimezone ?? config.environment_timezone,
-    hooksEnabled: config.hooks !== false,
+    hooksEnabled,
     hookModel: config.hookModel,
-    hooksTrustProject: config.hooksTrustProject,
-    hooksBypassTrust: config.hooksBypassTrust,
+    hooksTrustProject,
+    hooksBypassTrust,
     hookStates: config.hookStates,
     hookOutputDir: config.hookOutputDir,
     codexProfile: config.codexProfile,
@@ -151,13 +154,16 @@ export function apply(ctx, config = {}) {
     rawConfig: config,
     codexHome: config.codexHome,
     hookOptions: {
-      enabled: config.hooks !== false,
-      trustProject: config.hooksTrustProject === true,
-      bypassHookTrust: config.hooksBypassTrust,
+      enabled: hooksEnabled,
+      trustProject: hooksTrustProject,
+      bypassHookTrust: hooksBypassTrust,
       hookStates: config.hookStates,
       hookOutputDir: config.hookOutputDir,
       codexProfile: config.codexProfile,
       codexHome: config.codexHome,
+      modelCatalogJson: config.modelCatalogJson,
+      env: config.env,
+      rawConfig: config,
       sessionFlagsToml: config.sessionFlagsToml,
       requirementsLayers: config.requirementsLayers,
     },
@@ -183,11 +189,11 @@ export function apply(ctx, config = {}) {
       }
     })
   }
-  if (config.hooks !== false) {
+  if (hooksEnabled) {
     registerHooks(ctx, {
       model: config.hookModel,
-      trustProject: config.hooksTrustProject === true,
-      bypassHookTrust: config.hooksBypassTrust,
+      trustProject: hooksTrustProject,
+      bypassHookTrust: hooksBypassTrust,
       hookStates: config.hookStates,
       hookOutputDir: config.hookOutputDir,
       codexProfile: config.codexProfile,

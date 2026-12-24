@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCodexForwardingAdapter, filterCodexMessages, CODEX_TOOL_ORDER } from '../src/provider.js'
+import { createCodexForwardingAdapter, filterCodexMessages, registerCodexProvider, CODEX_TOOL_ORDER } from '../src/provider.js'
 import { resetPresetTransportConfig, setPresetTransportConfig } from '../src/preset-config.js'
 
 test('Codex tool order is applied before forwarding upstream', async () => {
@@ -53,6 +53,17 @@ test('forwarding adapter refuses recursion', () => {
     }),
     /must differ/,
   )
+})
+
+test('forwarding adapter requires an explicit upstream provider', () => {
+  const ctx = { llm: { registerAdapter() { return () => {} } } }
+  assert.throws(() => createCodexForwardingAdapter(ctx, { provider: 'codex-replica' }), /upstreamProvider is required/)
+  assert.throws(() => createCodexForwardingAdapter(ctx, { provider: 'codex-replica', upstreamProvider: '' }), /upstreamProvider is required/)
+  assert.throws(() => registerCodexProvider(ctx, { provider: 'codex-replica' }), /upstreamProvider is required/)
+  assert.equal(typeof createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+  }).stream, 'function')
 })
 
 test('DSH host context injection is filtered out of the forwarded transcript', () => {
@@ -125,7 +136,7 @@ test('explicit legacy forwarding prepends permissions/skills/tools developer con
   assert.equal(seen[0].messages[1].role, 'user')
 })
 
-test('forwarded auxiliary requests bypass source filtering and Codex context injection without a session', async () => {
+test('forwarded auxiliary requests keep task messages but exclude runtime snapshots without a session', async () => {
   const seen = []
   const ctx = {
     get(name) { throw new Error(`unexpected service lookup: ${name}`) },
@@ -155,7 +166,7 @@ test('forwarded auxiliary requests bypass source filtering and Codex context inj
     messages,
   })) { /* drain */ }
   assert.equal(seen.length, 1)
-  assert.deepEqual(seen[0].messages, messages)
+  assert.deepEqual(seen[0].messages, messages.slice(0, 2))
   assert.equal(seen[0].messages.some((message) => message.source?.kind === 'codex-context'), false)
 })
 
@@ -362,6 +373,147 @@ test('forwarding adapter applies reviewModel and official review effort rules to
       /reviewModel must not be empty/,
     )
     assert.equal(seen.length, before)
+  } finally {
+    resetPresetTransportConfig()
+  }
+})
+
+test('forwarding adapter resolves review model profiles from the effective catalog', async () => {
+  const seen = []
+  let effortDefaulted = true
+  const session = {
+    requestHeader: () => (effortDefaulted ? { adapterDefaults: { reasoningEffort: true } } : undefined),
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') return { get: (id) => (id === 's1' ? session : undefined) }
+      return undefined
+    },
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream(options) {
+        seen.push(options)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+  const reviewMessages = [
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'change' }] },
+    { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'review' }] },
+  ]
+  const run = async (streamAdapter, reasoningEffort) => {
+    for await (const _chunk of streamAdapter.stream({
+      provider: 'codex-replica',
+      model: 'gpt-5.5',
+      sessionId: 's1',
+      messages: reviewMessages,
+      reasoningEffort,
+    })) { /* drain */ }
+    return seen.at(-1)
+  }
+  const catalog = {
+    models: [{
+      slug: 'custom-reviewer',
+      use_responses_lite: true,
+      supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }, { effort: 'high' }],
+      default_reasoning_level: 'low',
+    }],
+  }
+  try {
+    setPresetTransportConfig({ reviewModel: 'custom-reviewer', modelCatalogJson: catalog })
+    const presetAdapter = createCodexForwardingAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+    })
+    effortDefaulted = true
+    const presetDefault = await run(presetAdapter, 'medium')
+    assert.equal(presetDefault.model, 'custom-reviewer')
+    assert.equal(presetDefault.reasoningEffort, 'low')
+
+    effortDefaulted = false
+    const presetAdjusted = await run(presetAdapter, 'max')
+    assert.equal(presetAdjusted.model, 'custom-reviewer')
+    assert.equal(presetAdjusted.reasoningEffort, 'medium')
+
+    resetPresetTransportConfig()
+    const bindingAdapter = createCodexForwardingAdapter(ctx, {
+      provider: 'codex-replica',
+      upstreamProvider: 'wbcn',
+      reviewModel: 'custom-reviewer',
+      modelCatalogJson: catalog,
+    })
+    effortDefaulted = true
+    const bindingDefault = await run(bindingAdapter, 'medium')
+    assert.equal(bindingDefault.model, 'custom-reviewer')
+    assert.equal(bindingDefault.reasoningEffort, 'low')
+  } finally {
+    resetPresetTransportConfig()
+  }
+})
+
+test('forwarding adapter omits review effort when the effective catalog profile has no default', async () => {
+  const seen = []
+  let effortDefaulted = true
+  const session = {
+    requestHeader: () => (effortDefaulted ? { adapterDefaults: { reasoningEffort: true } } : undefined),
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') return { get: (id) => (id === 's1' ? session : undefined) }
+      return undefined
+    },
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream(options) {
+        seen.push(options)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+  })
+  const reviewMessages = [
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'change' }] },
+    { role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'review' }] },
+  ]
+  try {
+    // The partial override replaces the supported levels, so the inherited low
+    // default no longer applies and the adapter must not invent medium.
+    setPresetTransportConfig({
+      reviewModel: 'gpt-6.3-astra',
+      modelCatalogJson: {
+        models: [{
+          slug: 'gpt-6.3-astra',
+          supported_reasoning_levels: [{ effort: 'high' }],
+          default_reasoning_level: 'low',
+        }],
+      },
+    })
+    effortDefaulted = true
+    for await (const _chunk of adapter.stream({
+      provider: 'codex-replica',
+      model: 'gpt-5.5',
+      sessionId: 's1',
+      messages: reviewMessages,
+      reasoningEffort: 'medium',
+    })) { /* drain */ }
+    const defaulted = seen.at(-1)
+    assert.equal(defaulted.model, 'gpt-6.3-astra')
+    assert.equal(defaulted.reasoningEffort, undefined)
+    assert.equal(Object.hasOwn(defaulted, 'reasoningEffort'), false)
+
+    effortDefaulted = false
+    for await (const _chunk of adapter.stream({
+      provider: 'codex-replica',
+      model: 'gpt-5.5',
+      sessionId: 's1',
+      messages: reviewMessages,
+      reasoningEffort: 'high',
+    })) { /* drain */ }
+    const explicit = seen.at(-1)
+    assert.equal(explicit.reasoningEffort, 'high')
   } finally {
     resetPresetTransportConfig()
   }

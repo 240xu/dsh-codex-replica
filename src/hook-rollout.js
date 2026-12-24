@@ -33,6 +33,7 @@ import { deferredToolNamesFromSearchOutput, toolSearchOutputPayload } from './to
 import { CODEX_TRANSPORT_DEFAULTS } from './rlite-tools.js'
 import { parseApplyPatchOperations } from './apply-patch.js'
 import { presetConfigOverrides } from './preset-config.js'
+import { snapshotModelCatalog } from './model-catalog.js'
 import {
   bindHookTurnId,
   clearHookTurnOverrides as clearHookTurnIds,
@@ -521,11 +522,20 @@ function buildRolloutEntries(session, options = {}) {
   } catch {
     requestTools = Array.isArray(options.tools) ? options.tools : []
   }
-  const transportConfig = { ...CODEX_TRANSPORT_DEFAULTS, ...presetConfigOverrides({}) }
+  const transportConfig = {
+    ...CODEX_TRANSPORT_DEFAULTS,
+    ...(options.transportConfig ?? presetConfigOverrides({})),
+  }
+  const catalogSnapshot = snapshotModelCatalog({
+    ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
+    ...(options.modelCatalogJson === undefined ? {} : { modelCatalogJson: options.modelCatalogJson }),
+    ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
+    ...(options.env === undefined ? {} : { env: options.env }),
+  })
   const catalogOptions = {
-    codexHome: options.codexHome,
-    modelCatalogJson: options.modelCatalogJson,
-    codexProfile: options.codexProfile,
+    ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
+    modelCatalogJson: catalogSnapshot,
+    ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
     ...(options.env === undefined ? {} : { env: options.env }),
   }
   const turnStartEvents = events.filter((event) => event?.type === 'turn/start')
@@ -556,6 +566,7 @@ function buildRolloutEntries(session, options = {}) {
     exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier,
     tools: requestTools,
     transportConfig,
+    sessionFlagsToml: options.sessionFlagsToml ?? transportConfig.sessionFlagsToml,
     effort,
     turnId: initialTurnId,
     now,
@@ -1185,6 +1196,7 @@ function buildRolloutEntries(session, options = {}) {
         exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier,
         tools: requestTools,
         transportConfig,
+        sessionFlagsToml: options.sessionFlagsToml ?? transportConfig.sessionFlagsToml,
         effort,
         turnId: compactionTurnId,
         now: timestampMs,
