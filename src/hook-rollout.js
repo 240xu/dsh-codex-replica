@@ -727,13 +727,18 @@ function buildRolloutEntries(session, options = {}) {
   const entries = []
   let ordinal = 0
   const push = (timestampMs, type, payload) => {
-    entries.push({
+    const entry = {
       timestamp: iso(timestampMs ?? createdAt),
       ordinal: ordinal++,
       type,
       payload,
-    })
+    }
+    entries.push(entry)
+    return entry
   }
+  const anchoredHookGroups = []
+  const outputTargets = []
+  let compactionSegment = 0
   let systemText = ''
   for (const event of events) {
     if (event?.type !== 'system/message') continue
@@ -1912,11 +1917,17 @@ function buildRolloutEntries(session, options = {}) {
         if (texts.length > 0) {
           flushDeferredUserContext(timestampMs)
           const sourceId = String(message.id ?? `hook_${event.seq ?? eventIndex}`)
+          const anchoredCallId = message.source?.placement === 'before-tool-output'
+            && typeof message.source?.toolUseId === 'string'
+            && message.source.toolUseId.length > 0
+            ? message.source.toolUseId
+            : undefined
+          const groupEntries = []
           for (const [index, text] of texts.entries()) {
             const itemId = texts.length === 1
               ? officialMessageId(sourceId)
               : officialMessageId(`${sourceId}_${index}`)
-            push(timestampMs, 'response_item', {
+            groupEntries.push(push(timestampMs, 'response_item', {
               type: 'message',
               id: itemId,
               role: 'developer',
@@ -1926,6 +1937,14 @@ function buildRolloutEntries(session, options = {}) {
                 [{ type: 'harness', hook: true }],
                 { turnId: currentTurnId, time: timestampMs / 1000 },
               ),
+            }))
+          }
+          if (anchoredCallId !== undefined) {
+            anchoredHookGroups.push({
+              callId: anchoredCallId,
+              turn: currentTurn,
+              segment: compactionSegment,
+              entries: groupEntries,
             })
           }
         }
@@ -2196,12 +2215,20 @@ function buildRolloutEntries(session, options = {}) {
           ...buildFileChangeItem(callId, callInfo, output, timestampMs),
         }, callInfo?.timestampMs ?? timestampMs, timestampMs)
       }
-      push(timestampMs, 'response_item', {
+      const outputEntry = push(timestampMs, 'response_item', {
         type: kind === 'apply_patch' ? 'custom_tool_call_output' : 'function_call_output',
         id: `out_${event.seq ?? eventIndex}`,
         call_id: callId,
         output,
       })
+      if (callId.length > 0) {
+        outputTargets.push({
+          callId,
+          turn: currentTurn,
+          segment: compactionSegment,
+          entry: outputEntry,
+        })
+      }
       continue
     }
     if (event?.type === 'turn/end') {
@@ -2354,6 +2381,7 @@ function buildRolloutEntries(session, options = {}) {
           latestTokenUsageRecord,
           resumeMetadata: buildResumeMetadata(compactionTurnId),
         }))
+        compactionSegment += 1
         push(timestampMs, 'world_state', replacement.worldState ?? initialContext.worldState)
         pushTurnContext(compactionTurnId, timestampMs)
         const estimatedCompactedTokens = Math.max(0, Math.ceil(
@@ -2498,6 +2526,28 @@ function buildRolloutEntries(session, options = {}) {
       }, now, now)
     }
     push(now, 'response_item', mapped)
+  }
+  // Project before-tool-output hook context immediately before the matching
+  // tool output, but only when the match is unique within the same turn and
+  // compaction segment. Ambiguous, missing, or cross-boundary anchors stay
+  // in their original event position.
+  for (const group of anchoredHookGroups) {
+    const candidates = outputTargets.filter((candidate) =>
+      candidate.callId === group.callId
+      && candidate.turn === group.turn
+      && candidate.segment === group.segment)
+    if (candidates.length !== 1) continue
+    const target = candidates[0].entry
+    if (entries.indexOf(target) < 0) continue
+    const movable = group.entries.filter((entry) => entries.includes(entry))
+    if (movable.length === 0) continue
+    for (const entry of movable) {
+      const index = entries.indexOf(entry)
+      if (index >= 0) entries.splice(index, 1)
+    }
+    const targetIndex = entries.indexOf(target)
+    if (targetIndex < 0) continue
+    entries.splice(targetIndex, 0, ...movable)
   }
   // Re-number ordinals after inserting synthetic environment context.
   for (let index = 0; index < entries.length; index += 1) entries[index].ordinal = index
