@@ -3582,14 +3582,27 @@ function canonicalImageGenerationCallItem(item) {
   return out
 }
 
-const CONTENT_FILTER_GUIDANCE = '<content_filter_guidance>\nYour previous response was blocked by a content filter. Do not treat this as a transient failure or try to reproduce or work around the blocked content through repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later wakes. Briefly explain the limitation and offer a permitted alternative. Continue unrelated authorized work.\n</content_filter_guidance>'
+const DEFAULT_CONTENT_FILTER_GUIDANCE = 'Your previous response was blocked by a content filter. Do not treat this as a transient failure or try to reproduce or work around the blocked content through repeated attempts, altered formatting, splitting, encoding, tools, subagents, or later wakes. Briefly explain the limitation and offer a permitted alternative. Continue unrelated authorized work.'
+const MAX_CONTENT_FILTER_GUIDANCE_BYTES = 512
+// Official Rust str::trim() uses Unicode White_Space: U+0085 is whitespace
+// while U+FEFF is not, unlike JavaScript's String.prototype.trim().
+const CONTENT_FILTER_GUIDANCE_BLANK = /^\p{White_Space}*$/u
+
+function contentFilterGuidanceMessage(customText) {
+  const text = typeof customText === 'string'
+    && !CONTENT_FILTER_GUIDANCE_BLANK.test(customText)
+    && Buffer.byteLength(customText, 'utf8') <= MAX_CONTENT_FILTER_GUIDANCE_BYTES
+    ? customText
+    : DEFAULT_CONTENT_FILTER_GUIDANCE
+  return `<content_filter_guidance>\n${text}\n</content_filter_guidance>`
+}
 
 /**
  * Mirror official Codex's content-filter retry history: each failed attempt
  * commits its partial assistant message followed by the content-filter
  * guidance developer message, so the next retry request includes them.
  */
-function appendContentFilterRetryHistory(ctx, options, config, partialMessages) {
+function appendContentFilterRetryHistory(ctx, options, config, partialMessages, guidanceMessage) {
   try {
     if (options?.sessionId === undefined || options.sessionId === null) return
     const session = ctx?.get?.('sessions')?.get?.(String(options.sessionId))
@@ -3633,7 +3646,7 @@ function appendContentFilterRetryHistory(ctx, options, config, partialMessages) 
       id: `msg_${randomUUID()}`,
       role: 'user',
       source: { kind: 'codex-content-filter' },
-      content: [{ type: 'text', text: CONTENT_FILTER_GUIDANCE }],
+      content: [{ type: 'text', text: guidanceMessage }],
     }, { surfaceOp: 'append' })
   } catch {
     // Best effort: never fail the model request because retry history could not be persisted.
@@ -3903,6 +3916,12 @@ export async function* streamResponses(ctx, options, config = {}) {
     resolveImage,
     resolveImagePath,
     resolveImageLabel,
+  )
+  const selectedModelForGuidance = typeof body.model === 'string' && body.model.length > 0
+    ? body.model
+    : (typeof options.model === 'string' && options.model.length > 0 ? options.model : config.model)
+  const contentFilterGuidance = contentFilterGuidanceMessage(
+    profileFor(selectedModelForGuidance, catalogOptions)?.contentFilterGuidance,
   )
   recordBody(config.captureFile, body, 'responses', options.purpose)
   const turnStateContext = prepareTurnState(
@@ -4646,7 +4665,7 @@ export async function* streamResponses(ctx, options, config = {}) {
             // compaction must not append partial output or guidance to the
             // main session.
             if (!isAuxiliaryRequestPurpose(options.purpose) && options.purpose !== 'compaction') {
-              appendContentFilterRetryHistory(ctx, options, config, partialMessages)
+              appendContentFilterRetryHistory(ctx, options, config, partialMessages, contentFilterGuidance)
             }
           }
           push(failChunk(message, options.signal, contentFilter ? { code: 'TRANSPORT' } : {}))

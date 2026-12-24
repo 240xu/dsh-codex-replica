@@ -144,6 +144,11 @@ function normalizeCatalogProfile(entry) {
   const instructionsTemplate = typeof modelMessages?.instructions_template === 'string'
     ? modelMessages.instructions_template
     : (typeof modelMessages?.instructionsTemplate === 'string' ? modelMessages.instructionsTemplate : undefined)
+  const rawContentFilterGuidance = modelMessages?.content_filter_guidance
+    ?? modelMessages?.contentFilterGuidance
+  const contentFilterGuidance = typeof rawContentFilterGuidance === 'string'
+    ? rawContentFilterGuidance
+    : null
   const persistentInstructions = typeof modelMessages?.persistent_instructions === 'string'
     ? modelMessages.persistent_instructions
     : (typeof modelMessages?.persistentInstructions === 'string'
@@ -214,6 +219,7 @@ function normalizeCatalogProfile(entry) {
     defaultServiceTier: entry.default_service_tier ?? entry.defaultServiceTier ?? null,
     serviceTiers,
     instructionsTemplate,
+    contentFilterGuidance,
     modelSpecialty: entry.model_specialty ?? entry.modelSpecialty ?? null,
     codeModeAllToolsSchema: typeof (entry.code_mode_all_tools_schema ?? entry.codeModeAllToolsSchema) === 'boolean'
       ? (entry.code_mode_all_tools_schema ?? entry.codeModeAllToolsSchema)
@@ -245,6 +251,7 @@ function normalizeCatalogProfile(entry) {
     supplied.delete('supportedReasoningEfforts')
   }
   if (instructionsTemplate !== undefined) supplied.add('instructionsTemplate')
+  if (contentFilterGuidance !== null) supplied.add('contentFilterGuidance')
   if (modelMessages.persistent_instructions !== undefined || modelMessages.persistentInstructions !== undefined) supplied.add('persistentInstructions')
   if (modelMessages.persistent_turn_budget !== undefined || modelMessages.persistentTurnBudget !== undefined) supplied.add('persistentTurnBudget')
   if (multiAgent?.role !== undefined) supplied.add('multiAgentRole')
