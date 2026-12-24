@@ -790,6 +790,37 @@ const tomlCatalogExtensionCases = [
     config: (_, target) => `model_catalog_json = "${target}\n`,
     expectedSlug: undefined,
   },
+  {
+    id: 'bom_leading',
+    name: 'TOML catalog extension: single leading UTF-8 BOM is skipped',
+    catalog: ({ payload }) => join(payload, 'bom#dir', 'models#bom.json'),
+    config: (_, target) => `\uFEFFmodel_catalog_json = ${JSON.stringify(target)} # trailing comment\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'bom_control',
+    name: 'TOML catalog extension: non-BOM control still loads the same path form',
+    catalog: ({ payload }) => join(payload, 'control#dir', 'models#control.json'),
+    config: (_, target) => `model_catalog_json = ${JSON.stringify(target)} # trailing comment\n`,
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'bom_value_edge',
+    name: 'TOML catalog extension: leading BOM is skipped but BOM inside quoted path is preserved',
+    catalog: ({ codexHome }) => join(codexHome, '\uFEFFbom#dir', 'models\uFEFF.json'),
+    config: () => {
+      const value = '\uFEFFbom#dir/models\uFEFF.json'
+      return `\uFEFFmodel_catalog_json = ${JSON.stringify(value)} # trailing comment\n`
+    },
+    expectedSlug: 'cmp-model',
+  },
+  {
+    id: 'bom_double_rejected',
+    name: 'TOML catalog extension: only one leading BOM is accepted',
+    catalog: ({ payload }) => join(payload, 'double-bom#dir', 'models.json'),
+    config: (_, target) => `\uFEFF\uFEFFmodel_catalog_json = ${JSON.stringify(target)}\n`,
+    expectedSlug: undefined,
+  },
 ]
 
 test('model catalog config supports extended TOML forms and rejects malformed input', async (t) => {

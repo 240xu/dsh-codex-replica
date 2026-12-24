@@ -316,7 +316,9 @@ function parseKeySegment(text, start) {
 
 export function readTopLevelTomlString(text, key) {
   if (typeof text !== 'string' || typeof key !== 'string') return undefined
-  let index = 0
+  // Only a single UTF-8 BOM at the start of the file is skipped; BOMs
+  // elsewhere, including inside quoted values, remain part of the content.
+  let index = text.charCodeAt(0) === 0xFEFF ? 1 : 0
   let found = false
   let keyHadSubkey = false
   let value
