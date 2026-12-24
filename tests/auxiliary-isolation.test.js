@@ -77,7 +77,14 @@ function createCtx(session) {
 async function runIncomplete({ purpose, reason, partialText }) {
   const { session, appended } = createSession()
   const ctx = createCtx(session)
-  globalThis.fetch = async () => sseResponse(incompleteEvents(reason, partialText))
+  const requests = []
+  globalThis.fetch = async (url, init) => {
+    requests.push({
+      url: String(url),
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : init?.body,
+    })
+    return sseResponse(incompleteEvents(reason, partialText))
+  }
   const chunks = []
   const options = {
     model: 'm',
@@ -91,7 +98,7 @@ async function runIncomplete({ purpose, reason, partialText }) {
   })) {
     chunks.push(chunk)
   }
-  return { chunks, appended }
+  return { chunks, appended, requests }
 }
 
 function expectedFailure(reason) {
@@ -161,6 +168,50 @@ test('main content_filter still appends partial assistant and guidance history',
     assert.equal(
       finishes[0].reason?.failure?.message,
       'stream disconnected before completion: Incomplete response returned, reason: content_filter',
+    )
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env[API_KEY_ENV]
+    else process.env[API_KEY_ENV] = previousKey
+  }
+})
+
+test('failed compaction never appends retry history and keeps request, error and ordinary sampling', async () => {
+  const previousKey = process.env[API_KEY_ENV]
+  const previousFetch = globalThis.fetch
+  process.env[API_KEY_ENV] = 'test-key'
+  try {
+    const reasons = ['content_filter', 'max_output_tokens']
+    const partialVariants = [['with partial output', 'PARTIAL'], ['without partial output', undefined]]
+    for (const reason of reasons) {
+      for (const [label, partialText] of partialVariants) {
+        const context = `compaction / ${reason} / ${label}`
+        const { chunks, appended, requests } = await runIncomplete({ purpose: 'compaction', reason, partialText })
+        assert.deepEqual(appended, [], `${context}: failed compaction must not append session history`)
+        assert.equal(requests.length, 1, `${context}: expected exactly one upstream request`)
+        const body = requests[0].body
+        assert.equal(body.model, 'm', `${context}: request model`)
+        assert.equal(body.stream, true, `${context}: request stream flag`)
+        assert.equal(body.parallel_tool_calls, false, `${context}: compaction keeps parallel_tool_calls disabled`)
+        assert.deepEqual(body.tools, [], `${context}: classic compaction keeps empty tools`)
+        assert.equal(
+          body.input.some((item) => item.role === 'user' && item.content?.some((part) => part.text === 'go')),
+          true,
+          `${context}: request keeps user input`,
+        )
+        const finishes = chunks.filter((chunk) => chunk.type === 'finish')
+        assert.equal(finishes.length, 1, `${context}: expected exactly one finish chunk`)
+        const expected = expectedFailure(reason)
+        assert.equal(finishes[0].reason?.kind, expected.kind, `${context}: failure kind`)
+        assert.equal(finishes[0].reason?.failure?.code, expected.code, `${context}: failure code`)
+        assert.equal(finishes[0].reason?.failure?.message, expected.message, `${context}: failure message`)
+      }
+    }
+    const sampling = await runIncomplete({ purpose: undefined, reason: 'content_filter', partialText: 'PARTIAL' })
+    assert.deepEqual(
+      sampling.appended.map((entry) => entry.type),
+      ['assistant/message', 'user/message'],
+      'ordinary sampling content_filter must still append partial assistant and guidance history',
     )
   } finally {
     globalThis.fetch = previousFetch

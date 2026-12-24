@@ -4641,7 +4641,10 @@ export async function* streamResponses(ctx, options, config = {}) {
             const partialMessages = messageItems
               .filter((entry) => typeof entry.text === 'string' && entry.text.length > 0)
               .map((entry) => ({ id: entry.id, text: entry.text }))
-            if (!isAuxiliaryRequestPurpose(options.purpose)) {
+            // Official content-filter retry history is Sampling-only; failed
+            // compaction must not append partial output or guidance to the
+            // main session.
+            if (!isAuxiliaryRequestPurpose(options.purpose) && options.purpose !== 'compaction') {
               appendContentFilterRetryHistory(ctx, options, config, partialMessages)
             }
           }
