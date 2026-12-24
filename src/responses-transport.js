@@ -4638,7 +4638,9 @@ export async function* streamResponses(ctx, options, config = {}) {
             const partialMessages = messageItems
               .filter((entry) => typeof entry.text === 'string' && entry.text.length > 0)
               .map((entry) => ({ id: entry.id, text: entry.text }))
-            appendContentFilterRetryHistory(ctx, options, config, partialMessages)
+            if (!isAuxiliaryRequestPurpose(options.purpose)) {
+              appendContentFilterRetryHistory(ctx, options, config, partialMessages)
+            }
           }
           push(failChunk(message, options.signal, contentFilter ? { code: 'TRANSPORT' } : {}))
           finished = true
