@@ -2539,6 +2539,79 @@ function currentModelFor(agent, fallback, selection) {
   return fallback
 }
 
+function sameHookModelSelection(left, right) {
+  return left === right || (
+    left !== null && left !== undefined
+    && right !== null && right !== undefined
+    && left.provider === right.provider
+    && left.model === right.model
+    && (left.reasoningEffort ?? undefined) === (right.reasoningEffort ?? undefined)
+  )
+}
+
+function frozenTranscriptSession(session, model) {
+  if (session === undefined || session === null) return session
+  if (typeof model !== 'string' || model.length === 0) return session
+  if (typeof session.snapshotEvents !== 'function') return session
+  let events
+  try {
+    events = session.snapshotEvents()
+  } catch {
+    return session
+  }
+  if (!Array.isArray(events)) return session
+  // Mirror the host modelSelection projection: a selection recorded for a
+  // later step is pending until a matching request header retires it. When
+  // a pending selection names a different model than the one captured for
+  // this reset step, it belongs to a later step and must not leak into the
+  // reset transcript.
+  let pending = null
+  let pendingSelections = []
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]
+    if (event?.type === 'model/selection') {
+      const selection = event.data
+      if (selection !== null && typeof selection === 'object'
+        && typeof selection.model === 'string' && selection.model.length > 0) {
+        if (!sameHookModelSelection(pending, selection)) {
+          pending = selection
+          pendingSelections.push({ index, model: selection.model })
+        }
+      }
+      continue
+    }
+    if (event?.type !== 'request/header') continue
+    const header = event.data?.header
+    const config = header?.config
+    if (config === undefined || config === null) continue
+    const lastUsed = {
+      provider: config.provider,
+      model: config.model,
+      ...(header?.adapterDefaults?.reasoningEffort === true || config.reasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: config.reasoningEffort }),
+    }
+    if (sameHookModelSelection(pending, lastUsed)) {
+      pending = null
+      pendingSelections = []
+    }
+  }
+  const dropped = new Set(
+    pendingSelections
+      .filter((entry) => entry.model !== model)
+      .map((entry) => entry.index),
+  )
+  if (dropped.size === 0) return session
+  const frozenEvents = events.filter((_, index) => !dropped.has(index))
+  return new Proxy(session, {
+    get(target, property) {
+      if (property === 'snapshotEvents') return () => frozenEvents
+      const value = Reflect.get(target, property, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
 function agentForSession(ctx, sessionId) {
   if (sessionId === undefined || sessionId === null) return undefined
   const id = String(sessionId)
@@ -3097,7 +3170,13 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
     trustProject: options.trustProject === true,
     bypassHookTrust: options.bypassHookTrust === true,
   })
-  const model = currentModelFor(agent, options.model ?? 'gpt-5.5')
+  const frozenStepModel = typeof options.stepModel === 'string' && options.stepModel.length > 0
+  const captureTranscriptModel = frozenStepModel
+    || (options.modelSelection !== null && typeof options.modelSelection === 'object')
+  const modelSelection = frozenStepModel
+    ? { ...(options.modelSelection ?? {}), model: options.stepModel }
+    : options.modelSelection
+  const model = currentModelFor(agent, options.model ?? 'gpt-5.5', modelSelection)
   const turnId = options.turnId ?? currentTurnNumber(agent)
   const shadowRequirements = shadowRequirementsSnapshot(options, options.ctx, agent)
   const hookConfigCapture = {
@@ -3117,7 +3196,7 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
         hookOutputDir: options.hookOutputDir,
         cwd,
         model,
-        session: agent?.session,
+        session: captureTranscriptModel ? frozenTranscriptSession(agent?.session, model) : agent?.session,
         agent,
         compactionTurnId: event === 'PostCompact' && typeof options.turnId === 'string' ? options.turnId : undefined,
         preCompact: event === 'PreCompact',
