@@ -1281,7 +1281,14 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   const resolvedPolicy = resolvePolicy(ctx, session, cwd)
   const hookOptions = options.hookOptions ?? {}
   const shadowRequirements = tokenBudgetHooksEnabled(hookOptions)
-    ? shadowRequirementsSnapshot(hookOptions, ctx, agent)
+    ? shadowRequirementsSnapshot(
+        {
+          ...hookOptions,
+          ...(options.modelSelection === undefined ? {} : { modelSelection: options.modelSelection }),
+        },
+        ctx,
+        agent,
+      )
     : undefined
   const compactionHookOptions = {
     ...hookOptions,
@@ -1574,6 +1581,7 @@ export function registerContext(ctx, state = {
           signal: payload.signal,
           hookOptions: options.hookOptions,
           model,
+          modelSelection: payload.modelSelection,
           environmentTimezone,
         })
         if (reset !== undefined) {

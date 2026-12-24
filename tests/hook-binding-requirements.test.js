@@ -323,7 +323,7 @@ async function fire(shared, name, ...args) {
   for (const handler of shared.handlers.get(name) ?? []) await handler(...args)
 }
 
-async function runPreStep(shared, agent) {
+async function runPreStep(shared, agent, payloadOverrides = {}) {
   const handlers = shared.handlers.get('agent/pre-step') ?? []
   const message = {
     role: 'user',
@@ -333,7 +333,7 @@ async function runPreStep(shared, agent) {
   const dispatch = (index) => {
     if (index >= handlers.length) return Promise.resolve({ kind: 'enter', messages: [] })
     return handlers[index](
-      { agent, messages: [message], signal: undefined, turn: 1, step: 1 },
+      { agent, messages: [message], signal: undefined, turn: 1, step: 1, ...payloadOverrides },
       () => dispatch(index + 1),
     )
   }
@@ -356,6 +356,66 @@ async function runMain(adapter, sessionId, model = 'gpt-5.5') {
   }
   assert.ok(outbound.length > before, `expected a model wire request for ${sessionId}`)
   return { skills: skillsFromBody(outbound.at(-1).body), body: outbound.at(-1).body }
+}
+
+async function runAutoBudgetResetScenario(t, label, options = {}) {
+  const agentProvider = options.agentProvider === undefined ? 'codex-replica-a' : options.agentProvider
+  const sessionProvider = options.sessionProvider === undefined ? 'codex-replica-a' : options.sessionProvider
+  const fixture = createFixture(t)
+  const shared = makeShared()
+  const prePath = join(fixture.root, `${label}-pre.jsonl`)
+  const postPath = join(fixture.root, `${label}-post.jsonl`)
+  applyPresetHost(fixture, shared, {
+    hooksBypassTrust: true,
+    tokenBudget: { enabled: true },
+    ...(options.explicitEmpty === true ? { requirementsLayers: [] } : {}),
+    ...(options.presetDenyPath === true ? { requirementsPath: fixture.denyPath } : {}),
+  })
+  installCopyHooks(fixture, { PreCompact: prePath, PostCompact: postPath })
+  const row = applyProviderRow(fixture, shared, [
+    {
+      provider: 'codex-replica-a',
+      requirementsLayers: [fixture.allowLayer],
+      captureFile: join(fixture.root, `${label}-capture-a.jsonl`),
+    },
+    {
+      provider: 'codex-replica-b',
+      requirementsLayers: [fixture.denyLayer],
+      captureFile: join(fixture.root, `${label}-capture-b.jsonl`),
+    },
+  ])
+  const id = `auto-budget-${label}`
+  const { agent, session, events } = addSession(shared, fixture, id, {
+    provider: sessionProvider ?? 'codex-replica-a',
+  })
+  if (sessionProvider === null) {
+    session.requestHeader = () => ({ config: { model: 'gpt-5.5' }, tools: [] })
+    session.requestContext = () => ({ model: 'gpt-5.5' })
+  }
+  agent.model = agentProvider === null
+    ? { current: () => ({ model: 'gpt-5.5' }) }
+    : { current: () => ({ model: 'gpt-5.5', provider: agentProvider }) }
+  session.surface = { nodes: [] }
+  session.eventAt = () => undefined
+  session.append = (type, data, appendOptions = {}) => {
+    const event = { type, data, seq: events.length, ...appendOptions }
+    events.push(event)
+    return event
+  }
+  requestNewContextWindow(id)
+  const payload = options.selectionProvider === undefined
+    ? {}
+    : { modelSelection: { provider: options.selectionProvider, model: 'gpt-5.5' } }
+  const decision = await runPreStep(shared, agent, payload)
+  assert.equal(decision.kind, 'enter', `${label}: pre-step decision`)
+  assert.equal(existsSync(prePath), true, `${label}: automatic PreCompact shadow was written`)
+  assert.equal(existsSync(postPath), true, `${label}: automatic PostCompact shadow was written`)
+  const result = {
+    preSkills: skillsFromSnapshot(prePath),
+    postSkills: skillsFromSnapshot(postPath),
+  }
+  row.dispose()
+  return result
 }
 
 const PLUGIN_SKILL = 'plug:plgalpha'
@@ -770,6 +830,54 @@ test('automatic token-budget reset from the root preset snapshots binding requir
   assert.deepEqual(wire.skills, ALL_SKILLS)
   assert.deepEqual(skillsFromSnapshot(prePath), wire.skills)
   assert.deepEqual(skillsFromSnapshot(postPath), wire.skills)
+})
+
+test('automatic token-budget reset shadows explicit pre-step modelSelection provider over current and session route', async (t) => {
+  for (const [label, sessionProvider] of [
+    ['selection-b-session-a', 'codex-replica-a'],
+    ['selection-b-session-b', 'codex-replica-b'],
+  ]) {
+    const result = await runAutoBudgetResetScenario(t, label, {
+      agentProvider: 'codex-replica-a',
+      sessionProvider,
+      selectionProvider: 'codex-replica-b',
+    })
+    assert.deepEqual(result.preSkills, SYSTEM_ONLY, `${label}: PreCompact shadow follows explicit modelSelection`)
+    assert.deepEqual(result.postSkills, SYSTEM_ONLY, `${label}: PostCompact shadow follows explicit modelSelection`)
+  }
+})
+
+test('automatic token-budget reset keeps current over stale route and falls back for selection, route and explicit empty', async (t) => {
+  const currentOverStaleRoute = await runAutoBudgetResetScenario(t, 'no-selection-current-over-stale-route', {
+    agentProvider: 'codex-replica-a',
+    sessionProvider: 'codex-replica-b',
+  })
+  assert.deepEqual(currentOverStaleRoute.preSkills, ALL_SKILLS, 'PreCompact shadow prefers current over stale route')
+  assert.deepEqual(currentOverStaleRoute.postSkills, ALL_SKILLS, 'PostCompact shadow prefers current over stale route')
+
+  const routeFallback = await runAutoBudgetResetScenario(t, 'no-selection-no-current-route-fallback', {
+    agentProvider: null,
+    sessionProvider: 'codex-replica-b',
+  })
+  assert.deepEqual(routeFallback.preSkills, SYSTEM_ONLY, 'PreCompact shadow falls back to session route')
+  assert.deepEqual(routeFallback.postSkills, SYSTEM_ONLY, 'PostCompact shadow falls back to session route')
+
+  const presetFallback = await runAutoBudgetResetScenario(t, 'no-selection-no-route-preset-fallback', {
+    agentProvider: null,
+    sessionProvider: null,
+    presetDenyPath: true,
+  })
+  assert.deepEqual(presetFallback.preSkills, SYSTEM_ONLY, 'PreCompact shadow falls back to preset requirements')
+  assert.deepEqual(presetFallback.postSkills, SYSTEM_ONLY, 'PostCompact shadow falls back to preset requirements')
+
+  const explicitEmpty = await runAutoBudgetResetScenario(t, 'explicit-empty-with-selection-b', {
+    agentProvider: 'codex-replica-a',
+    sessionProvider: 'codex-replica-a',
+    selectionProvider: 'codex-replica-b',
+    explicitEmpty: true,
+  })
+  assert.deepEqual(explicitEmpty.preSkills, ALL_SKILLS, 'PreCompact shadow keeps explicit empty preset override')
+  assert.deepEqual(explicitEmpty.postSkills, ALL_SKILLS, 'PostCompact shadow keeps explicit empty preset override')
 })
 
 test('resume SessionStart prefers the same agent current provider over stale session metadata', async (t) => {

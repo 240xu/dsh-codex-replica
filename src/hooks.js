@@ -2698,7 +2698,7 @@ export function shadowRequirementsSnapshot(options = {}, ctx, agent) {
     options,
     ctx,
     agent?.session?.id ?? agent?.id,
-    { session: agent?.session, agent },
+    { session: agent?.session, agent, modelSelection: options.modelSelection },
   )
 }
 
