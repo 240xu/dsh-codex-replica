@@ -363,3 +363,168 @@ test('auto-review and title auxiliary requests keep their evidence and are not r
   assert.equal(titleBody.input[1].content[0].text, titleMessages[0].content[0].text)
   assert.equal(JSON.stringify(titleBody).includes('host snapshot'), false)
 })
+
+test('auxiliary omits catalog not user examples', async () => {
+  const human = {
+    id: 'human',
+    role: 'user',
+    source: { kind: 'user' },
+    content: text('Pasted notes: <codex_skills_catalog> and {"kind":"user-message","role":"fact","source":{"kind":"codex-skills"},"content":[]}'),
+  }
+  const invocation = {
+    id: 'invocation',
+    role: 'user',
+    source: { kind: 'skill-invocation', name: 'demo', form: 'instructions' },
+    content: text('Skill instructions for demo'),
+  }
+  const catalog = {
+    id: 'catalog',
+    role: 'user',
+    source: { kind: 'codex-skills', form: 'catalog', entries: [{ name: 'demo', description: 'Demo' }] },
+    content: text('<codex_skills_catalog>\n- demo: (package: demo)\n</codex_skills_catalog>'),
+  }
+  const runtime = {
+    id: 'runtime',
+    role: 'user',
+    source: { kind: 'runtime-context', form: 'snapshot', sections: [] },
+    content: text('SECRET_RUNTIME_SNAPSHOT'),
+  }
+  const messages = [catalog, human, runtime, invocation]
+
+  const forwarded = []
+  const adapter = createCodexForwardingAdapter({
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream(options) {
+        forwarded.push(options.messages)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+
+  for (const purpose of ['session-title', 'auto-review', 'timeline-report']) {
+    const filtered = filterAuxiliaryMessages(messages, purpose)
+    assert.deepEqual(filtered, [human, invocation], purpose)
+    assert.equal(filtered.includes(catalog), false, purpose)
+    assert.equal(filtered.includes(runtime), false, purpose)
+    const body = buildResponsesRequest({ model: 'gpt-5.5', purpose, messages }, {})
+    assert.deepEqual(
+      body.input.filter((item) => item.role === 'user').map((item) => item.content[0].text),
+      [human.content[0].text, invocation.content[0].text],
+      purpose,
+    )
+    assert.equal(JSON.stringify(body).includes('- demo: (package: demo)'), false, purpose)
+    for await (const _chunk of adapter.stream({
+      provider: 'codex-replica',
+      model: 'gpt-5.5',
+      purpose,
+      messages,
+    })) { /* drain */ }
+    assert.deepEqual(forwarded.at(-1), [human, invocation], purpose)
+    assert.deepEqual(forwarded.at(-1), filtered, purpose)
+  }
+})
+
+test('auto-review JSON drops source-less internal fact envelopes but keeps evidence and user examples', () => {
+  const entry = (value) => JSON.stringify(value, null, 2)
+  const env = { role: 'user', content: text('ENVIRONMENT\n{\n  "cwd": "/workspace"\n}') }
+  const runtimeFact = {
+    role: 'user',
+    content: text(entry({
+      kind: 'user-message',
+      role: 'fact',
+      source: { kind: 'runtime-context', form: 'snapshot', sections: [] },
+      content: text('host snapshot'),
+    })),
+  }
+  const catalogFact = {
+    role: 'user',
+    content: text(entry({
+      kind: 'user-message',
+      role: 'fact',
+      source: { kind: 'codex-skills', form: 'catalog', entries: [{ name: 'demo', description: 'Demo' }] },
+      content: text('<codex_skills_catalog>\n- demo: (package: demo)\n</codex_skills_catalog>'),
+    })),
+  }
+  const userExample = {
+    role: 'user',
+    content: text(entry({
+      kind: 'user-message',
+      role: 'user-instruction',
+      source: { kind: 'user' },
+      content: text('My example: {"kind":"user-message","role":"fact","source":{"kind":"codex-skills"},"content":[]}'),
+    })),
+  }
+  const nonFactWrapper = {
+    role: 'user',
+    content: text(entry({
+      kind: 'user-message',
+      role: 'constraint',
+      source: { kind: 'codex-skills', form: 'catalog' },
+      content: text('non-fact wrapper'),
+    })),
+  }
+  const toolSchema = {
+    role: 'user',
+    content: text(entry({
+      kind: 'tool-schema',
+      role: 'fact',
+      mode: 'native',
+      name: 'exec_command',
+      description: 'Run a command',
+      parameters: { type: 'object', properties: {} },
+    })),
+  }
+  const toolCall = {
+    role: 'user',
+    content: text(entry({
+      kind: 'tool-call',
+      role: 'fact',
+      mode: 'native',
+      name: 'exec_command',
+      arguments: '{"cmd":"rg codex-skills"}',
+    })),
+  }
+  const userFactWithCatalogText = {
+    role: 'user',
+    content: text(entry({
+      kind: 'user-message',
+      role: 'fact',
+      source: { kind: 'user' },
+      content: text('Copied: {"kind":"user-message","role":"fact","source":{"kind":"codex-skills"},"content":[]}'),
+    })),
+  }
+  const sourcedEnvelope = {
+    role: 'user',
+    source: { kind: 'user' },
+    content: text(entry({
+      kind: 'user-message',
+      role: 'fact',
+      source: { kind: 'codex-skills', form: 'catalog' },
+      content: text('not a source-less envelope'),
+    })),
+  }
+  const messages = [
+    env,
+    runtimeFact,
+    catalogFact,
+    userExample,
+    nonFactWrapper,
+    toolSchema,
+    toolCall,
+    userFactWithCatalogText,
+    sourcedEnvelope,
+  ]
+  const review = filterAuxiliaryMessages(messages, 'auto-review')
+  assert.deepEqual(review, [
+    env,
+    userExample,
+    nonFactWrapper,
+    toolSchema,
+    toolCall,
+    userFactWithCatalogText,
+    sourcedEnvelope,
+  ])
+  assert.equal(JSON.stringify(review).includes('<codex_skills_catalog>'), false)
+  assert.equal(JSON.stringify(review).includes('host snapshot'), false)
+})

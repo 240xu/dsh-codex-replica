@@ -95,21 +95,27 @@ export function filterCodexMessages(messages, options = {}) {
   })
 }
 
+// Internal DSH sources that auxiliary tasks must never see, both as
+// source-tagged messages and as auto-review fact envelopes.
+const AUXILIARY_HIDDEN_SOURCE_KINDS = new Set(['runtime-context', 'codex-skills'])
+
 // Auxiliary tasks have their own sources, so the agent-turn allowlist would
 // discard the task itself. DSH auto-review wraps each history block in a
-// source-less JSON message. Inspect only that envelope, never nested user text.
+// source-less JSON message. Inspect only that envelope's provenance, never
+// nested user text or body keywords.
 export function filterAuxiliaryMessages(messages, purpose) {
   if (!Array.isArray(messages)) return messages
   const filtered = messages.filter(message => {
-    if (message.source?.kind === 'runtime-context') return false
+    if (AUXILIARY_HIDDEN_SOURCE_KINDS.has(message.source?.kind)) return false
     if (purpose !== 'auto-review' || message.source !== undefined || message.role !== 'user'
       || message.content?.length !== 1 || message.content[0]?.type !== 'text') return true
     const text = message.content[0].text
-    if (typeof text !== 'string' || !text.includes('runtime-context')) return true
+    if (typeof text !== 'string'
+      || !(text.includes('runtime-context') || text.includes('codex-skills'))) return true
     try {
       const entry = JSON.parse(text)
       return !(entry?.kind === 'user-message' && entry.role === 'fact'
-        && entry.source?.kind === 'runtime-context' && Array.isArray(entry.content))
+        && AUXILIARY_HIDDEN_SOURCE_KINDS.has(entry.source?.kind) && Array.isArray(entry.content))
     } catch {
       return true
     }
