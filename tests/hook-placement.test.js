@@ -396,7 +396,7 @@ test('multiple Pre and Post contexts on the same anchor keep source order before
   })
 })
 
-test('parallel normal tool calls place anchored contexts before their own outputs without reordering tool events', async () => {
+test('parallel normal tool calls place anchored contexts in source order before the batch first output without reordering tool events', async () => {
   const id = 'r3-hook-placement-parallel-normal'
   const b = eventBuilder()
   const outputA = execOutput('A')
@@ -471,17 +471,18 @@ test('parallel normal tool calls place anchored contexts before their own output
     const before = JSON.stringify(events)
     const session = makeSession(id, dir, events)
     const { responseEntries, labels } = await render(session)
-    assert.deepEqual(labels, [
+    const expected = [
       'USER:parallel',
       'FC:call_a',
       'FC:call_b',
       'DEV:A-1',
       'DEV:A-2',
-      'FCO:call_a',
       'DEV:B',
+      'FCO:call_a',
       'FCO:call_b',
       'ASST:parallel',
-    ])
+    ]
+    assert.deepEqual(labels, expected)
     assert.equal(JSON.stringify(events), before)
     const callEntries = responseEntries.filter((entry) => entry.payload?.type === 'function_call')
     assert.deepEqual(callEntries.map((entry) => entry.payload.call_id), ['call_a', 'call_b'])
@@ -494,10 +495,39 @@ test('parallel normal tool calls place anchored contexts before their own output
         && entry.payload.content?.[0]?.text?.startsWith('DEV:')).length,
       3,
     )
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:parallel' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [
+            { type: 'tool-call', id: 'call_a', name: 'exec_command', arguments: '{"cmd":"echo a"}' },
+            { type: 'tool-call', id: 'call_b', name: 'exec_command', arguments: '{"cmd":"echo b"}' },
+          ],
+        },
+        { role: 'tool', toolCallId: 'call_a', content: [{ type: 'text', text: outputA }] },
+        { role: 'tool', toolCallId: 'call_b', content: [{ type: 'text', text: outputB }] },
+        {
+          role: 'user',
+          source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_a', placement: 'before-tool-output' },
+          content: [{ type: 'text', text: 'DEV:A-1' }, { type: 'text', text: 'DEV:A-2' }],
+        },
+        {
+          role: 'user',
+          source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_b', placement: 'before-tool-output' },
+          content: [{ type: 'text', text: 'DEV:B' }],
+        },
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:parallel' }] },
+      ],
+      tools: [],
+    }, {})
+    assert.deepEqual(wireLabels(body), expected)
   })
 })
 
-test('parallel normal and custom tool calls place each anchored context before its own output', async () => {
+test('parallel normal and custom tool calls place anchored contexts in source order before the shared batch first output', async () => {
   const id = 'r3-hook-placement-parallel-custom'
   const b = eventBuilder()
   const outputNorm = execOutput('NORM')
@@ -578,8 +608,8 @@ test('parallel normal and custom tool calls place each anchored context before i
       'CC:call_patch',
       'DEV:NORM-1',
       'DEV:NORM-2',
-      'FCO:call_norm',
       'DEV:PATCH',
+      'FCO:call_norm',
       'CCO:call_patch',
       'ASST:mixed',
     ])
@@ -710,18 +740,29 @@ test('reused call ids across turns anchor within each turn and never cross the t
     const before = JSON.stringify(events)
     const session = makeSession(id, dir, events)
     const { entries, responseEntries, items, labels } = await render(session)
-    assert.deepEqual(labels, [
+    const expected = [
       'USER:one',
       'FC:call_reused',
       'DEV:T1',
       'FCO:call_reused',
       'ASST:one',
       'USER:two',
+      'FC:call_reused',
       'DEV:T2',
       'FCO:call_reused',
       'ASST:two',
-    ])
+    ]
+    assert.deepEqual(labels, expected)
     assert.equal(JSON.stringify(events), before)
+    const calls = responseEntries.filter((entry) => entry.payload?.type === 'function_call')
+    assert.deepEqual(calls.map((entry) => entry.payload.call_id), ['call_reused', 'call_reused'])
+    assert.deepEqual(calls.map((entry) => entry.payload.arguments), [
+      '{"cmd":"echo one"}',
+      '{"cmd":"echo two"}',
+    ])
+    const outputs = responseEntries.filter((entry) =>
+      entry.payload?.type === 'function_call_output' && entry.payload.call_id === 'call_reused')
+    assert.deepEqual(outputs.map((entry) => entry.payload.output), [outputOne, outputTwo])
     const t1Index = items.findIndex((item) => item?.type === 'message' && item?.content?.[0]?.text === 'DEV:T1')
     const t2Index = items.findIndex((item) => item?.type === 'message' && item?.content?.[0]?.text === 'DEV:T2')
     const outputOneIndex = items.findIndex((item) => item?.type === 'function_call_output' && item?.output === outputOne)
@@ -738,6 +779,39 @@ test('reused call ids across turns anchor within each turn and never cross the t
         && entry.payload.content?.[0]?.text?.startsWith('USER:'))
       .map((entry) => entry.payload.content[0].text)
     assert.deepEqual(userTexts, ['USER:one', 'USER:two'])
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:one' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_reused', name: 'exec_command', arguments: '{"cmd":"echo one"}' }],
+        },
+        { role: 'tool', toolCallId: 'call_reused', content: [{ type: 'text', text: outputOne }] },
+        {
+          role: 'user',
+          source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_reused', placement: 'before-tool-output' },
+          content: [{ type: 'text', text: 'DEV:T1' }],
+        },
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:one' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:two' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_reused', name: 'exec_command', arguments: '{"cmd":"echo two"}' }],
+        },
+        { role: 'tool', toolCallId: 'call_reused', content: [{ type: 'text', text: outputTwo }] },
+        {
+          role: 'user',
+          source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_reused', placement: 'before-tool-output' },
+          content: [{ type: 'text', text: 'DEV:T2' }],
+        },
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:two' }] },
+      ],
+      tools: [],
+    }, {})
+    assert.deepEqual(wireLabels(body), expected)
   })
 })
 
@@ -988,9 +1062,9 @@ test('duplicate outputs for one call id use a safe fallback while a unique ancho
       'USER:conflict',
       'FC:call_dup',
       'FC:call_ok',
-      'FCO:call_dup',
-      'FCO:call_dup',
       'DEV:OK',
+      'FCO:call_dup',
+      'FCO:call_dup',
       'FCO:call_ok',
       'DEV:DUP',
       'ASST:conflict',
@@ -1001,6 +1075,258 @@ test('duplicate outputs for one call id use a safe fallback while a unique ancho
     assert.deepEqual(outputs.map((entry) => entry.payload.output), [outputA, outputB])
     assert.ok(hookItem(responseEntries, 'DEV:DUP'))
     assert.ok(hookItem(responseEntries, 'DEV:OK'))
+  })
+})
+
+test('pending shadow items keep a reused call id after an earlier turn used it', async () => {
+  const id = 'r3-hook-placement-pending-reuse'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-one',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:one' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [{ type: 'tool-call', id: 'call_pending', name: 'exec_command', arguments: '{"cmd":"echo one"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_pending', name: 'exec_command', arguments: '{"cmd":"echo one"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { id: 't1', role: 'tool', toolCallId: 'call_pending', content: [{ type: 'text', text: execOutput('ONE') }] },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: { id: 'a2', content: [{ type: 'text', text: 'ASST:one' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    b.append('turn/start', { turn: 2 }),
+    b.append('user/message', {
+      id: 'u-two',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:two' }],
+    }),
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const session = makeSession(id, dir, events)
+    const { responseEntries, labels } = await render(session, {
+      pendingResponseItems: [{
+        type: 'function_call',
+        id: 'fc_pending_call_pending',
+        call_id: 'call_pending',
+        name: 'exec_command',
+        arguments: '{"cmd":"echo pending"}',
+      }],
+    })
+    assert.deepEqual(labels, [
+      'USER:one',
+      'FC:call_pending',
+      'FCO:call_pending',
+      'ASST:one',
+      'USER:two',
+      'FC:call_pending',
+    ])
+    const calls = responseEntries
+      .filter((entry) => entry.payload?.type === 'function_call' && entry.payload.call_id === 'call_pending')
+      .map((entry) => entry.payload)
+    assert.deepEqual(calls.map((call) => call.arguments), [
+      '{"cmd":"echo one"}',
+      '{"cmd":"echo pending"}',
+    ])
+  })
+})
+
+test('repeated tool-call batches within one turn keep separate anchors and reuse the nearest batch', async () => {
+  const id = 'r3-hook-placement-same-turn-batches'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-batches',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:batches' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [{ type: 'tool-call', id: 'call_same', name: 'exec_command', arguments: '{"cmd":"echo one"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_same', name: 'exec_command', arguments: '{"cmd":"echo one"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { id: 't1', role: 'tool', toolCallId: 'call_same', content: [{ type: 'text', text: execOutput('ONE') }] },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: {
+        id: 'a2',
+        content: [{ type: 'tool-call', id: 'call_same', name: 'exec_command', arguments: '{"cmd":"echo two"}' }],
+      },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('tool/call', { turn: 1, step: 2, callId: 'call_same', name: 'exec_command', arguments: '{"cmd":"echo two"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 2,
+      message: { id: 't2', role: 'tool', toolCallId: 'call_same', content: [{ type: 'text', text: execOutput('TWO') }] },
+    }),
+    b.append('step/end', { turn: 1, step: 2 }),
+    b.append('step/start', { turn: 1, step: 3 }),
+    b.append('user/message', {
+      id: 'h-late',
+      role: 'user',
+      source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_same', placement: 'before-tool-output' },
+      content: [{ type: 'text', text: 'DEV:LATE' }],
+    }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 3,
+      message: { id: 'a3', content: [{ type: 'text', text: 'ASST:batches' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const session = makeSession(id, dir, events)
+    const { labels } = await render(session)
+    const expected = [
+      'USER:batches',
+      'FC:call_same',
+      'FCO:call_same',
+      'FC:call_same',
+      'DEV:LATE',
+      'FCO:call_same',
+      'ASST:batches',
+    ]
+    assert.deepEqual(labels, expected)
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:batches' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_same', name: 'exec_command', arguments: '{"cmd":"echo one"}' }],
+        },
+        { role: 'tool', toolCallId: 'call_same', content: [{ type: 'text', text: execOutput('ONE') }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_same', name: 'exec_command', arguments: '{"cmd":"echo two"}' }],
+        },
+        { role: 'tool', toolCallId: 'call_same', content: [{ type: 'text', text: execOutput('TWO') }] },
+        {
+          role: 'user',
+          source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_same', placement: 'before-tool-output' },
+          content: [{ type: 'text', text: 'DEV:LATE' }],
+        },
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:batches' }] },
+      ],
+      tools: [],
+    }, {})
+    assert.deepEqual(wireLabels(body), expected)
+  })
+})
+
+test('pending tool results for a reused call id are recorded in the later turn', async () => {
+  const id = 'r3-hook-placement-pending-tool-result-reuse'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-one',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:one' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [{ type: 'tool-call', id: 'call_result_reuse', name: 'exec_command', arguments: '{"cmd":"echo one"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_result_reuse', name: 'exec_command', arguments: '{"cmd":"echo one"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { id: 't1', role: 'tool', toolCallId: 'call_result_reuse', content: [{ type: 'text', text: execOutput('ONE') }] },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: { id: 'a2', content: [{ type: 'text', text: 'ASST:one' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    b.append('turn/start', { turn: 2 }),
+    b.append('user/message', {
+      id: 'u-two',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:two' }],
+    }),
+    b.append('step/start', { turn: 2, step: 1 }),
+    b.append('assistant/message', {
+      turn: 2,
+      step: 1,
+      message: {
+        id: 'a3',
+        content: [{ type: 'tool-call', id: 'call_result_reuse', name: 'exec_command', arguments: '{"cmd":"echo two"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', { turn: 2, step: 1, callId: 'call_result_reuse', name: 'exec_command', arguments: '{"cmd":"echo two"}' }),
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const session = makeSession(id, dir, events)
+    const { entries } = await render(session, {
+      pendingToolResult: {
+        callId: 'call_result_reuse',
+        name: 'exec_command',
+        arguments: { cmd: 'echo two' },
+        output: execOutput('TWO'),
+      },
+    })
+    const completed = entries.filter((entry) =>
+      entry.type === 'event_msg'
+      && entry.payload?.type === 'item_completed'
+      && entry.payload?.item?.type === 'CommandExecution'
+      && entry.payload.item.id === 'call_result_reuse')
+    assert.deepEqual(completed.map((entry) => entry.payload.item.aggregated_output), ['ONE', 'TWO'])
   })
 })
 

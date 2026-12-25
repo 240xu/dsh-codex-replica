@@ -737,8 +737,36 @@ function buildRolloutEntries(session, options = {}) {
     return entry
   }
   const anchoredHookGroups = []
-  const outputTargets = []
-  let compactionSegment = 0
+  let toolCallBatches = []
+  let activeToolCallBatch = null
+  const resetToolCallBatches = () => {
+    toolCallBatches = []
+    activeToolCallBatch = null
+  }
+  const findToolCallBatch = (callId) => {
+    for (let batchIndex = toolCallBatches.length - 1; batchIndex >= 0; batchIndex -= 1) {
+      const batch = toolCallBatches[batchIndex]
+      if (batch.callIds.includes(callId)) return batch
+    }
+    return undefined
+  }
+  const syntheticUserSourceKinds = new Set([
+    'codex-context',
+    'codex-skills',
+    'codex-hook',
+    'codex-hook-prompt',
+    'codex-token-budget',
+    'codex-token-budget-reminder',
+    'codex-token-budget-fallback',
+    'codex-mode',
+    'codex-model-switch',
+    'compact-checkpoint',
+    'subagent-settled',
+    'agent-message',
+    'codex-content-filter',
+    'codex-goal-budget',
+    'codex-goal-objective',
+  ])
   let systemText = ''
   for (const event of events) {
     if (event?.type !== 'system/message') continue
@@ -996,8 +1024,24 @@ function buildRolloutEntries(session, options = {}) {
   let lastAssistantText = null
   let lastEventTime = createdAt
   const callKinds = new Map()
-  const emittedCalls = new Set()
-  const emittedToolResults = new Set()
+  const emittedCallsByTurn = new Map()
+  const emittedToolResultsByTurn = new Map()
+  const emittedCallsForTurn = (turn) => {
+    let calls = emittedCallsByTurn.get(turn)
+    if (calls === undefined) {
+      calls = new Set()
+      emittedCallsByTurn.set(turn, calls)
+    }
+    return calls
+  }
+  const emittedResultsForTurn = (turn) => {
+    let results = emittedToolResultsByTurn.get(turn)
+    if (results === undefined) {
+      results = new Set()
+      emittedToolResultsByTurn.set(turn, results)
+    }
+    return results
+  }
   const completedToolResultIds = new Set()
   for (const event of events) {
     if (event?.type !== 'tool/result') continue
@@ -1020,10 +1064,8 @@ function buildRolloutEntries(session, options = {}) {
 
   const emitToolCall = (block, timestampMs, baseId, index) => {
     const mapped = mapAssistantBlock(block, baseId, index)
-    if (mapped === undefined) return
+    if (mapped === undefined) return undefined
     const callId = mapped.call_id
-    if (typeof callId === 'string' && emittedCalls.has(callId)) return
-    if (typeof callId === 'string') emittedCalls.add(callId)
     if (block?.type === 'tool-call') {
       const kind = isApplyPatch(block.name)
         ? 'apply_patch'
@@ -1040,6 +1082,7 @@ function buildRolloutEntries(session, options = {}) {
       if (isToolSearch(block.name)) callKinds.set(String(mapped.call_id ?? ''), 'tool_search')
     }
     push(timestampMs, 'response_item', mapped)
+    return mapped
   }
 
   const buildCommandExecutionItem = (callId, callInfo, output, timestampMs) => {
@@ -1800,6 +1843,7 @@ function buildRolloutEntries(session, options = {}) {
         const text = textParts(message.content).join('\n')
         if (text.length > 0) compactionCheckpointText = text
         if (activeCompaction !== null) activeCompaction.checkpointSeq = currentSeq
+        resetToolCallBatches()
         continue
       }
       if (sourceKind === 'codex-token-budget') {
@@ -1951,8 +1995,7 @@ function buildRolloutEntries(session, options = {}) {
           if (anchoredCallId !== undefined) {
             anchoredHookGroups.push({
               callId: anchoredCallId,
-              turn: currentTurn,
-              segment: compactionSegment,
+              targetBatch: findToolCallBatch(anchoredCallId),
               entries: groupEntries,
             })
           }
@@ -2025,6 +2068,7 @@ function buildRolloutEntries(session, options = {}) {
         }
       }
       if (userContent.length === 0) continue
+      if (!syntheticUserSourceKinds.has(sourceKind)) resetToolCallBatches()
       if (deferredTurnContext !== null) {
         pushTurnContext(deferredTurnContext.turnId, timestampMs, turnModel, { withThreadSettings: false })
         deferredTurnContext = null
@@ -2070,6 +2114,8 @@ function buildRolloutEntries(session, options = {}) {
       const baseId = String(message.id ?? `assistant_${event.seq ?? eventIndex}`)
       const texts = blocks.filter((block) => block?.type === 'text').map((block) => String(block.text ?? ''))
       const assistantTurnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
+      const assistantTurn = Number(event?.data?.turn) || currentTurn
+      let assistantToolBatch = null
       let emittedText = false
       for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
         const block = blocks[blockIndex]
@@ -2113,8 +2159,30 @@ function buildRolloutEntries(session, options = {}) {
           continue
         }
         if (block?.type === 'tool-call') {
-          emitToolCall(block, timestampMs, baseId, blockIndex)
+          const mapped = emitToolCall(block, timestampMs, baseId, blockIndex)
+          if (mapped !== undefined) {
+            const callId = String(mapped.call_id ?? '')
+            if (callId.length > 0) {
+              if (assistantToolBatch === null) {
+                assistantToolBatch = {
+                  callIds: [],
+                  outputs: [],
+                  pendingToolCallEvents: new Map(),
+                }
+              }
+              assistantToolBatch.callIds.push(callId)
+              const pendingCount = assistantToolBatch.pendingToolCallEvents.get(callId) ?? 0
+              assistantToolBatch.pendingToolCallEvents.set(callId, pendingCount + 1)
+              emittedCallsForTurn(assistantTurn).add(callId)
+            }
+          }
         }
+      }
+      if (assistantToolBatch !== null) {
+        toolCallBatches.push(assistantToolBatch)
+        activeToolCallBatch = assistantToolBatch
+      } else {
+        activeToolCallBatch = null
       }
       conversationMessages.push({
         seq: currentSeq,
@@ -2173,7 +2241,16 @@ function buildRolloutEntries(session, options = {}) {
     }
     if (event?.type === 'tool/call') {
       const callId = String(event?.data?.callId ?? '')
-      if (callId.length === 0 || emittedCalls.has(callId)) continue
+      if (callId.length === 0) continue
+      if (activeToolCallBatch !== null) {
+        const pendingCount = activeToolCallBatch.pendingToolCallEvents.get(callId) ?? 0
+        if (pendingCount > 0) {
+          if (pendingCount === 1) activeToolCallBatch.pendingToolCallEvents.delete(callId)
+          else activeToolCallBatch.pendingToolCallEvents.set(callId, pendingCount - 1)
+          continue
+        }
+        if (activeToolCallBatch.callIds.includes(callId)) continue
+      }
       const name = String(event?.data?.name ?? '')
       const argumentsText = String(event?.data?.arguments ?? '')
       const pseudoBlock = {
@@ -2182,7 +2259,11 @@ function buildRolloutEntries(session, options = {}) {
         name,
         arguments: argumentsText,
       }
-      emitToolCall(pseudoBlock, timestampMs, `tool_${event.seq ?? eventIndex}`, 0)
+      const mapped = emitToolCall(pseudoBlock, timestampMs, `tool_${event.seq ?? eventIndex}`, 0)
+      if (mapped !== undefined) {
+        const mappedCallId = String(mapped.call_id ?? '')
+        if (mappedCallId.length > 0) emittedCallsForTurn(currentTurn).add(mappedCallId)
+      }
       continue
     }
     if (event?.type === 'tool/result') {
@@ -2190,7 +2271,8 @@ function buildRolloutEntries(session, options = {}) {
       const callId = String(message.toolCallId ?? '')
       const output = textParts(message.content).join('\n')
       const kind = callKinds.get(callId)
-      if (callId.length > 0) emittedToolResults.add(callId)
+      const resultTurn = Number(event?.data?.turn) || currentTurn
+      if (callId.length > 0) emittedResultsForTurn(resultTurn).add(callId)
       if (kind === 'tool_search') {
         const matchedNames = deferredToolNamesFromSearchOutput(output)
         const headerTools = session?.requestHeader?.()?.tools ?? []
@@ -2231,12 +2313,10 @@ function buildRolloutEntries(session, options = {}) {
         output,
       })
       if (callId.length > 0) {
-        outputTargets.push({
-          callId,
-          turn: currentTurn,
-          segment: compactionSegment,
-          entry: outputEntry,
-        })
+        const targetBatch = findToolCallBatch(callId)
+        if (targetBatch !== undefined) {
+          targetBatch.outputs.push({ callId, entry: outputEntry })
+        }
       }
       continue
     }
@@ -2394,7 +2474,6 @@ function buildRolloutEntries(session, options = {}) {
           latestTokenUsageRecord,
           resumeMetadata: buildResumeMetadata(compactionTurnId),
         }))
-        compactionSegment += 1
         push(timestampMs, 'world_state', replacement.worldState ?? initialContext.worldState)
         pushTurnContext(compactionTurnId, timestampMs)
         const estimatedCompactedTokens = Math.max(0, Math.ceil(
@@ -2472,6 +2551,7 @@ function buildRolloutEntries(session, options = {}) {
           last_agent_message: null,
         })
       }
+      resetToolCallBatches()
       activeCompaction = null
       compactionSummaryText = undefined
       compactionCheckpointText = undefined
@@ -2482,7 +2562,7 @@ function buildRolloutEntries(session, options = {}) {
   if (pendingToolResult !== null && typeof pendingToolResult === 'object') {
     const callId = String(pendingToolResult.callId ?? '')
     const name = String(pendingToolResult.name ?? '')
-    if (callId.length > 0 && !emittedToolResults.has(callId)
+    if (callId.length > 0 && !emittedResultsForTurn(currentTurn).has(callId)
       && (name === 'exec_command' || name === 'apply_patch')) {
       const output = String(pendingToolResult.output ?? '')
       const callInfo = callInputs.get(callId) ?? {
@@ -2494,6 +2574,7 @@ function buildRolloutEntries(session, options = {}) {
         ? buildCommandExecutionItem(callId, callInfo, output, now)
         : buildFileChangeItem(callId, callInfo, output, now)
       pushItemCompleted(currentTurnId, item, callInfo?.timestampMs ?? now, now)
+      emittedResultsForTurn(currentTurn).add(callId)
     }
   }
   for (const compactionTurnId of compactionTurnIds) {
@@ -2507,8 +2588,8 @@ function buildRolloutEntries(session, options = {}) {
     if (mapped.type === 'function_call' || mapped.type === 'custom_tool_call') {
       const callId = String(mapped.call_id ?? '')
       if (callId.length > 0) {
-        if (emittedCalls.has(callId)) continue
-        emittedCalls.add(callId)
+        if (emittedCallsForTurn(currentTurn).has(callId)) continue
+        emittedCallsForTurn(currentTurn).add(callId)
         callKinds.set(callId, mapped.name === 'apply_patch' ? 'apply_patch' : String(mapped.name ?? ''))
       }
     }
@@ -2548,27 +2629,57 @@ function buildRolloutEntries(session, options = {}) {
     }
     push(now, 'response_item', mapped)
   }
-  // Project before-tool-output hook context immediately before the matching
-  // tool output, but only when the match is unique within the same turn and
-  // compaction segment. Ambiguous, missing, or cross-boundary anchors stay
-  // in their original event position.
+  // Project before-tool-output hook context before the first tool output of
+  // the nearest preceding assistant tool-call batch (within the current
+  // real-user/compaction scope) that contains the anchor call id. Contexts
+  // keep their source relative order. Missing, ambiguous, output-less, or
+  // cross-boundary anchors stay at their source position.
+  const movableHookGroups = new Map()
   for (const group of anchoredHookGroups) {
-    const candidates = outputTargets.filter((candidate) =>
-      candidate.callId === group.callId
-      && candidate.turn === group.turn
-      && candidate.segment === group.segment)
-    if (candidates.length !== 1) continue
-    const target = candidates[0].entry
-    if (entries.indexOf(target) < 0) continue
+    if (group.targetBatch === undefined) continue
+    const callMatches = group.targetBatch.callIds.filter((callId) => callId === group.callId).length
+    if (callMatches !== 1) continue
+    const outputMatches = group.targetBatch.outputs.filter((output) => output.callId === group.callId)
+    if (outputMatches.length !== 1) continue
+    if (entries.indexOf(outputMatches[0].entry) < 0) continue
     const movable = group.entries.filter((entry) => entries.includes(entry))
     if (movable.length === 0) continue
-    for (const entry of movable) {
-      const index = entries.indexOf(entry)
-      if (index >= 0) entries.splice(index, 1)
+    let items = movableHookGroups.get(group.targetBatch)
+    if (items === undefined) {
+      items = []
+      movableHookGroups.set(group.targetBatch, items)
     }
-    const targetIndex = entries.indexOf(target)
-    if (targetIndex < 0) continue
-    entries.splice(targetIndex, 0, ...movable)
+    items.push(...movable)
+  }
+  if (movableHookGroups.size > 0) {
+    const movableEntries = new Set()
+    for (const items of movableHookGroups.values()) {
+      for (const entry of items) movableEntries.add(entry)
+    }
+    for (let entryIndex = entries.length - 1; entryIndex >= 0; entryIndex -= 1) {
+      if (movableEntries.has(entries[entryIndex])) entries.splice(entryIndex, 1)
+    }
+    for (const [batch, items] of movableHookGroups) {
+      let anchorEntry
+      let anchorIndex = Number.POSITIVE_INFINITY
+      for (const output of batch.outputs) {
+        const outputIndex = entries.indexOf(output.entry)
+        if (outputIndex !== -1 && outputIndex < anchorIndex) {
+          anchorIndex = outputIndex
+          anchorEntry = output.entry
+        }
+      }
+      if (anchorEntry === undefined) {
+        entries.push(...items)
+        continue
+      }
+      const targetIndex = entries.indexOf(anchorEntry)
+      if (targetIndex === -1) {
+        entries.push(...items)
+        continue
+      }
+      entries.splice(targetIndex, 0, ...items)
+    }
   }
   // Re-number ordinals after inserting synthetic environment context.
   for (let index = 0; index < entries.length; index += 1) entries[index].ordinal = index
