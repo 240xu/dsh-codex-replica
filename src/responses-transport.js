@@ -1776,6 +1776,42 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   /** @type {Map<string, string>} call id -> tool name */
   const callNames = new Map()
   const anchoredHookItems = []
+  /**
+   * Tool-call batches for the current real-user/compaction scope. Each batch
+   * mirrors one assistant tool-call message; outputs are attached to the
+   * nearest preceding batch that contains their call id.
+   * @type {Array<{ callIds: string[], outputs: Array<{ callId: string, entry: object }> }>}
+   */
+  let toolCallBatches = []
+  const resetToolCallBatches = () => {
+    toolCallBatches = []
+  }
+  const findToolCallBatch = (callId) => {
+    for (let batchIndex = toolCallBatches.length - 1; batchIndex >= 0; batchIndex -= 1) {
+      const batch = toolCallBatches[batchIndex]
+      if (batch.callIds.includes(callId)) return batch
+    }
+    return undefined
+  }
+  const syntheticUserSourceKinds = new Set([
+    'codex-context',
+    'codex-skills',
+    'codex-hook',
+    'codex-hook-prompt',
+    'codex-token-budget',
+    'codex-token-budget-reminder',
+    'codex-token-budget-fallback',
+    'codex-mode',
+    MODEL_SWITCH_SOURCE_KIND,
+    'compact-checkpoint',
+    'subagent-settled',
+    'agent-message',
+    'codex-content-filter',
+    'codex-goal-budget',
+    'codex-goal-objective',
+  ])
+  const isRealUserMessage = (message) => message?.role === 'user'
+    && !syntheticUserSourceKinds.has(message?.source?.kind)
   const escapeHookPrompt = (value) => String(value)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
@@ -2032,6 +2068,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   for (; index < (options.messages?.length ?? 0); index++) {
     const message = options.messages[index]
+    if (message.source?.kind === 'compact-checkpoint' || isRealUserMessage(message)) {
+      resetToolCallBatches()
+    }
     if (pendingRliteWorldState.length > 0 && message?.source?.kind !== 'codex-token-budget') {
       flushRliteWorldState()
     }
@@ -2211,6 +2250,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         const anchored = message.source.placement === 'before-tool-output'
           && typeof message.source.toolUseId === 'string'
           && message.source.toolUseId.length > 0
+        const targetBatch = anchored ? findToolCallBatch(message.source.toolUseId) : undefined
         for (const text of contextTexts) {
           if (text.length === 0) continue
           const item = {
@@ -2219,8 +2259,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             role: 'developer',
             content: [{ type: 'input_text', text }],
           }
-          if (anchored) anchoredHookItems.push({ item, anchorCallId: message.source.toolUseId })
-          else input.push(item)
+          input.push(item)
+          if (anchored) {
+            anchoredHookItems.push({
+              item,
+              anchorCallId: message.source.toolUseId,
+              targetBatch,
+            })
+          }
         }
         continue
       }
@@ -2382,6 +2428,13 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       continue
     }
     if (message.role === 'assistant') {
+      const batchCallIds = (Array.isArray(message.content) ? message.content : [])
+        .filter((block) => block?.type === 'tool-call')
+        .map((block) => String(block.id ?? ''))
+        .filter((callId) => callId.length > 0)
+      if (batchCallIds.length > 0) {
+        toolCallBatches.push({ callIds: batchCallIds, outputs: [] })
+      }
       const replayReasoning = message.source?.replayState?.response?.reasoningItems
       if (Array.isArray(replayReasoning)) {
         for (const item of replayReasoning) {
@@ -2687,6 +2740,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           output = textBlocks.map((block) => ({ type: 'input_text', text: block.text }))
         }
       }
+      let outputItem
       if (name === 'tool_search' && config.toolSearchOutput === true) {
         // Codex replays a tool_search call as tool_search_call +
         // tool_search_output with the matched tools payload. The compat tool
@@ -2706,28 +2760,38 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           : []
         const toolDefs = buildAllowedToolDefs(options, isReview, isSubagent, config)
         const tools = toolSearchOutputPayload(matched, toolDefs, config)
-        input.push({
+        outputItem = {
           type: 'tool_search_output',
           id: stableId('tso', `${callId}:${text}`),
           call_id: callId,
           status: 'completed',
           execution: 'client',
           tools,
-        })
+        }
+        input.push(outputItem)
       } else if (name !== undefined && customTools.has(name)) {
-        input.push({
+        outputItem = {
           type: 'custom_tool_call_output',
           id: stableId('ctco', `${callId}:${text}`),
           call_id: callId,
           output,
-        })
+        }
+        input.push(outputItem)
       } else {
-        input.push({
+        outputItem = {
           type: 'function_call_output',
           id: stableId('fco', `${callId}:${text}`),
           call_id: callId,
           output,
-        })
+        }
+        input.push(outputItem)
+      }
+      if (outputItem !== undefined
+        && (outputItem.type === 'function_call_output' || outputItem.type === 'custom_tool_call_output')) {
+        const targetBatch = findToolCallBatch(callId)
+        if (targetBatch !== undefined) {
+          targetBatch.outputs.push({ callId, entry: outputItem })
+        }
       }
       if (name === 'exec' || name === 'wait') {
         const notifications = recallCodeModeNotificationRecordsForHistory(options.sessionId, callId)
@@ -2794,22 +2858,55 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   flushRliteWorldState()
   flushPendingCompaction()
-  for (const { item, anchorCallId } of anchoredHookItems) {
-    const outputIndex = input.findIndex((entry) =>
-      (entry?.type === 'function_call_output' || entry?.type === 'custom_tool_call_output')
-      && entry.call_id === anchorCallId)
-    if (outputIndex !== -1) {
-      input.splice(outputIndex, 0, item)
-      continue
+  // Project before-tool-output hook context before the first tool output of
+  // the nearest preceding assistant tool-call batch (within the current
+  // real-user/compaction scope) that contains the anchor call id. Contexts
+  // keep their source relative order. Missing, ambiguous, or output-less
+  // anchors stay at their source position.
+  const movableHookGroups = new Map()
+  for (const { item, anchorCallId, targetBatch } of anchoredHookItems) {
+    if (targetBatch === undefined) continue
+    const callMatches = targetBatch.callIds.filter((callId) => callId === anchorCallId).length
+    if (callMatches !== 1) continue
+    const outputMatches = targetBatch.outputs.filter((output) => output.callId === anchorCallId)
+    if (outputMatches.length !== 1 || !input.includes(outputMatches[0].entry)) continue
+    if (!input.includes(item)) continue
+    let group = movableHookGroups.get(targetBatch)
+    if (group === undefined) {
+      group = []
+      movableHookGroups.set(targetBatch, group)
     }
-    const callIndex = input.findIndex((entry) =>
-      (entry?.type === 'function_call' || entry?.type === 'custom_tool_call')
-      && entry.call_id === anchorCallId)
-    if (callIndex !== -1) {
-      input.splice(callIndex + 1, 0, item)
-      continue
+    group.push(item)
+  }
+  if (movableHookGroups.size > 0) {
+    const movableItems = new Set()
+    for (const items of movableHookGroups.values()) {
+      for (const item of items) movableItems.add(item)
     }
-    input.push(item)
+    for (let itemIndex = input.length - 1; itemIndex >= 0; itemIndex -= 1) {
+      if (movableItems.has(input[itemIndex])) input.splice(itemIndex, 1)
+    }
+    for (const [batch, items] of movableHookGroups) {
+      let anchorEntry
+      let anchorIndex = Number.POSITIVE_INFINITY
+      for (const output of batch.outputs) {
+        const outputIndex = input.indexOf(output.entry)
+        if (outputIndex !== -1 && outputIndex < anchorIndex) {
+          anchorIndex = outputIndex
+          anchorEntry = output.entry
+        }
+      }
+      if (anchorEntry === undefined) {
+        input.push(...items)
+        continue
+      }
+      const targetIndex = input.indexOf(anchorEntry)
+      if (targetIndex === -1) {
+        input.push(...items)
+        continue
+      }
+      input.splice(targetIndex, 0, ...items)
+    }
   }
   if (rlite !== undefined) {
     // Full-history forks inherit the parent's original additional_tools item
