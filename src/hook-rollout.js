@@ -963,6 +963,7 @@ function buildRolloutEntries(session, options = {}) {
   const conversationMessages = []
   const surfaceNodes = []
   let carryoverMessages = []
+  let carryoverCheckpointSeq = undefined
   let nextConversationOrder = 0
   let compactionSummaryText = undefined
   let compactionCheckpointText = undefined
@@ -1687,6 +1688,13 @@ function buildRolloutEntries(session, options = {}) {
         const startIndex = surfaceNodes.indexOf(startSeq)
         const endIndex = surfaceNodes.indexOf(endSeq)
         if (startIndex >= 0 && endIndex >= startIndex) {
+          const replacedNodes = surfaceNodes.slice(startIndex, endIndex + 1)
+          if (activeCompaction !== null
+            && activeCompaction.summary === undefined
+            && carryoverCheckpointSeq !== undefined
+            && replacedNodes.includes(carryoverCheckpointSeq)) {
+            activeCompaction.replacedCarryoverCheckpoint = true
+          }
           surfaceNodes.splice(startIndex, endIndex - startIndex + 1, currentSeq)
         } else {
           surfaceNodes.push(currentSeq)
@@ -1791,6 +1799,7 @@ function buildRolloutEntries(session, options = {}) {
       if (sourceKind === 'compact-checkpoint') {
         const text = textParts(message.content).join('\n')
         if (text.length > 0) compactionCheckpointText = text
+        if (activeCompaction !== null) activeCompaction.checkpointSeq = currentSeq
         continue
       }
       if (sourceKind === 'codex-token-budget') {
@@ -2262,6 +2271,8 @@ function buildRolloutEntries(session, options = {}) {
           tokenUsageRecord: undefined,
           preCheckpointMessages: undefined,
           summaryAssistantEntry: undefined,
+          checkpointSeq: undefined,
+          replacedCarryoverCheckpoint: false,
         }
       }
       compactionSummaryText = summary.length > 0 ? summary : undefined
@@ -2329,6 +2340,8 @@ function buildRolloutEntries(session, options = {}) {
         tokenUsageRecord: undefined,
         preCheckpointMessages: undefined,
         summaryAssistantEntry: undefined,
+        checkpointSeq: undefined,
+        replacedCarryoverCheckpoint: false,
       }
       compactionSummaryText = undefined
       compactionCheckpointText = undefined
@@ -2428,8 +2441,10 @@ function buildRolloutEntries(session, options = {}) {
           const liveSet = new Set(surfaceNodes)
           carryoverMessages = stateEligibleMessages
             .filter((message) => !liveSet.has(Number(message.seq)))
+          carryoverCheckpointSeq = activeCompaction.checkpointSeq
         } else {
           carryoverMessages = []
+          carryoverCheckpointSeq = undefined
           for (const message of conversationMessages) {
             const index = surfaceNodes.indexOf(Number(message.seq))
             if (index >= 0) surfaceNodes.splice(index, 1)
@@ -2441,6 +2456,12 @@ function buildRolloutEntries(session, options = {}) {
       if (event?.data?.error !== undefined && activeCompaction?.summaryAssistantEntry !== undefined) {
         const summaryIndex = entries.indexOf(activeCompaction.summaryAssistantEntry)
         if (summaryIndex >= 0) entries.splice(summaryIndex, 1)
+      }
+      if (event?.data?.error !== undefined
+        && activeCompaction?.summary === undefined
+        && activeCompaction?.replacedCarryoverCheckpoint === true) {
+        carryoverMessages = []
+        carryoverCheckpointSeq = undefined
       }
       if (event?.data?.error !== undefined && activeCompaction?.synthetic === true
         && typeof activeCompaction.turnId === 'string' && activeCompaction.turnId.length > 0) {

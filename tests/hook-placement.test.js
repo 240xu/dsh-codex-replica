@@ -8,7 +8,7 @@ import {
   ensureShadowTranscript,
   forgetShadowTranscript,
 } from '../src/hook-rollout.js'
-import { buildResponsesRequest } from '../src/responses-transport.js'
+import { buildResponsesRequest, CODEX_TRANSPORT_DEFAULTS } from '../src/responses-transport.js'
 
 const HARNESS_HOOK = { provenance: { type: 'harness', hook: true } }
 const USAGE_STEP_1 = { inputTokens: 5, cacheReadTokens: 0, outputTokens: 1, reasoningTokens: 0, totalTokens: 6 }
@@ -1488,5 +1488,132 @@ test('anchored contexts never cross a compacted boundary while post-compaction u
     assert.ok(crossEntryIndex < afterOutputIndex)
     assert.ok(postEntryIndex >= compactedIndex && postEntryIndex < afterOutputIndex)
     assert.equal(entryKinds.filter((kind) => kind === 'compacted').length, 1)
+  })
+})
+
+test('native tool_search_output keeps its source position and is not treated as a before-tool-output anchor target', async () => {
+  // Official Codex does not emit Pre/PostToolUse hook payloads for the
+  // ToolSearch tool payload, and the request wire's anchored pass only
+  // matches function/custom call outputs. Keep shadow ordering aligned with
+  // the real request instead of moving only the shadow transcript.
+  const id = 'r3-hook-placement-tool-search'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-tool-search',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:tool-search' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [{ type: 'tool-call', id: 'call_ts', name: 'tool_search', arguments: '{"query":"spawn_agent"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId: 'call_ts',
+      name: 'tool_search',
+      arguments: '{"query":"spawn_agent"}',
+    }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 't-tool-search',
+        role: 'tool',
+        toolCallId: 'call_ts',
+        content: [{ type: 'text', text: 'Available deferred tools: spawn_agent' }],
+      },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('user/message', {
+      id: 'h-tool-search',
+      role: 'user',
+      source: {
+        kind: 'codex-hook',
+        form: 'instructions',
+        toolUseId: 'call_ts',
+        placement: 'before-tool-output',
+      },
+      content: [{ type: 'text', text: 'DEV:TS-ANCHOR' }],
+    }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: { id: 'a2', content: [{ type: 'text', text: 'ASST:tool-search' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const before = JSON.stringify(events)
+    const session = makeSession(id, dir, events)
+    const { items, responseEntries } = await render(session)
+    assert.equal(JSON.stringify(events), before)
+
+    const tsCall = items.find((item) => item.type === 'tool_search_call')
+    const tsOutput = items.find((item) => item.type === 'tool_search_output')
+    const hookEntry = hookItem(responseEntries, 'DEV:TS-ANCHOR')
+    assert.ok(tsCall && tsOutput && hookEntry)
+    assert.equal(tsCall.call_id, 'call_ts')
+    assert.equal(tsOutput.call_id, 'call_ts')
+    const tsCallIndex = responseEntries.findIndex((entry) => entry.payload === tsCall)
+    const tsOutputIndex = responseEntries.findIndex((entry) => entry.payload === tsOutput)
+    const hookIndex = responseEntries.indexOf(hookEntry)
+    assert.ok(
+      tsCallIndex < tsOutputIndex && tsOutputIndex < hookIndex,
+      'shadow must keep the anchored context at its source position after tool_search_output',
+    )
+
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:tool-search' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_ts', name: 'tool_search', arguments: '{"query":"spawn_agent"}' }],
+        },
+        {
+          role: 'tool',
+          source: { kind: 'tool' },
+          toolCallId: 'call_ts',
+          content: [{ type: 'text', text: 'Available deferred tools: spawn_agent' }],
+        },
+        {
+          role: 'user',
+          source: {
+            kind: 'codex-hook',
+            form: 'instructions',
+            toolUseId: 'call_ts',
+            placement: 'before-tool-output',
+          },
+          content: [{ type: 'text', text: 'DEV:TS-ANCHOR' }],
+        },
+      ],
+      tools: [],
+    }, { ...CODEX_TRANSPORT_DEFAULTS })
+    const wireOrder = body.input
+      .map((item) => {
+        if (item.type === 'tool_search_call' || item.type === 'tool_search_output') return item.type
+        if (item.type === 'message' && item.content?.[0]?.text === 'DEV:TS-ANCHOR') return 'DEV'
+        return undefined
+      })
+      .filter((label) => label !== undefined)
+    assert.deepEqual(wireOrder, ['tool_search_call', 'tool_search_output', 'DEV'])
+    const wireCall = body.input.find((item) => item.type === 'tool_search_call')
+    const wireOutput = body.input.find((item) => item.type === 'tool_search_output')
+    assert.equal(wireCall.call_id, 'call_ts')
+    assert.equal(wireOutput.call_id, 'call_ts')
   })
 })

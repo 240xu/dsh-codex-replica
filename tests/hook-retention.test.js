@@ -557,6 +557,164 @@ test('manual reset clears prior retained content and later compactions do not re
   })
 })
 
+test('failed reset with a committed checkpoint replace clears earlier carryover for the next compaction', async () => {
+  const b = eventBuilder()
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.surface('user/message', { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CARRYOVER USER' }] }),
+    b.surface('assistant/message', { turn: 1, message: { id: 'a1', content: [{ type: 'text', text: 'answer one' }] } }),
+    b.append('compaction/start', { compactionId: 'c1' }),
+    b.append('compaction/summary', {
+      compactionId: 'c1',
+      summary: [{ type: 'text', text: 'SUMMARY-1' }],
+      shadowedSeqs: [2, 3],
+    }),
+    b.surface('user/message', {
+      id: 'cp1',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-1</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 3 }, sourceEventSeqs: [4, 5, 2, 3] }),
+    b.append('compaction/end', { compactionId: 'c1', turn: null }),
+    b.append('compaction/start', { compactionId: 'reset-2' }),
+    b.surface('user/message', {
+      id: 'tb-reset',
+      role: 'user',
+      source: { kind: 'codex-token-budget' },
+      content: [{ type: 'text', text: '<token_budget>reset window</token_budget>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 6, endSeq: 6 }, sourceEventSeqs: [8, 6] }),
+    b.surface('user/message', {
+      id: 'ctx-reset',
+      role: 'user',
+      source: { kind: 'codex-context' },
+      content: [{ type: 'text', text: '<environment_context>reset window</environment_context>' }],
+    }),
+    b.append('compaction/end', { compactionId: 'reset-2', error: 'reset failed after replace' }),
+    b.append('turn/start', { turn: 2 }),
+    b.append('compaction/start', { compactionId: 'c2' }),
+    b.append('compaction/summary', {
+      compactionId: 'c2',
+      summary: [{ type: 'text', text: 'SUMMARY-2' }],
+      shadowedSeqs: [9, 10],
+    }),
+    b.surface('user/message', {
+      id: 'cp2',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c2' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-2</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 9, endSeq: 10 }, sourceEventSeqs: [13, 14, 9, 10] }),
+    b.append('compaction/end', { compactionId: 'c2', turn: null }),
+  ]
+  await withShadow('sess-retain-failed-reset-carryover', events, async ({ entries }) => {
+    const compacted = entries.filter((entry) => entry.type === 'compacted').map((entry) => entry.payload)
+    assert.equal(compacted.length, 2)
+    assert.deepEqual(retainedReplacementUsers(compacted[0]).map((item) => item.id), ['msg_u1'])
+    assert.deepEqual(retainedReplacementUsers(compacted[1]).map((item) => item.id), [])
+    assert.deepEqual(compacted[1].retained_context.user_messages, [])
+    assert.equal(JSON.stringify(compacted[1]).includes('CARRYOVER USER'), false)
+  })
+})
+
+test('failed reset without a committed replace keeps earlier carryover for the next compaction', async () => {
+  const b = eventBuilder()
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.surface('user/message', { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CARRYOVER USER' }] }),
+    b.surface('assistant/message', { turn: 1, message: { id: 'a1', content: [{ type: 'text', text: 'answer one' }] } }),
+    b.append('compaction/start', { compactionId: 'c1' }),
+    b.append('compaction/summary', {
+      compactionId: 'c1',
+      summary: [{ type: 'text', text: 'SUMMARY-1' }],
+      shadowedSeqs: [2, 3],
+    }),
+    b.surface('user/message', {
+      id: 'cp1',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-1</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 3 }, sourceEventSeqs: [4, 5, 2, 3] }),
+    b.append('compaction/end', { compactionId: 'c1', turn: null }),
+    b.append('compaction/start', { compactionId: 'reset-2' }),
+    b.append('compaction/end', { compactionId: 'reset-2', error: 'reset failed before replace' }),
+    b.append('turn/start', { turn: 2 }),
+    b.append('compaction/start', { compactionId: 'c2' }),
+    b.append('compaction/summary', {
+      compactionId: 'c2',
+      summary: [{ type: 'text', text: 'SUMMARY-2' }],
+      shadowedSeqs: [6],
+    }),
+    b.surface('user/message', {
+      id: 'cp2',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c2' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-2</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 6, endSeq: 6 }, sourceEventSeqs: [11, 12, 6] }),
+    b.append('compaction/end', { compactionId: 'c2', turn: null }),
+  ]
+  await withShadow('sess-retain-failed-reset-no-replace', events, async ({ entries }) => {
+    const compacted = entries.filter((entry) => entry.type === 'compacted').map((entry) => entry.payload)
+    assert.equal(compacted.length, 2)
+    assert.deepEqual(retainedReplacementUsers(compacted[0]).map((item) => item.id), ['msg_u1'])
+    assert.deepEqual(retainedReplacementUsers(compacted[1]).map((item) => item.id), ['msg_u1'])
+    assert.deepEqual(compacted[1].retained_context.user_messages.map((entry) => entry.message_id), ['msg_u1'])
+  })
+})
+
+test('failed reset replacing an unrelated surface node keeps earlier carryover', async () => {
+  const b = eventBuilder()
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.surface('user/message', { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CARRYOVER USER' }] }),
+    b.surface('assistant/message', { turn: 1, message: { id: 'a1', content: [{ type: 'text', text: 'answer one' }] } }),
+    b.append('compaction/start', { compactionId: 'c1' }),
+    b.append('compaction/summary', {
+      compactionId: 'c1',
+      summary: [{ type: 'text', text: 'SUMMARY-1' }],
+      shadowedSeqs: [2, 3],
+    }),
+    b.surface('user/message', {
+      id: 'cp1',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-1</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 3 }, sourceEventSeqs: [4, 5, 2, 3] }),
+    b.append('compaction/end', { compactionId: 'c1', turn: null }),
+    b.append('turn/start', { turn: 2 }),
+    b.surface('user/message', { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'SECOND USER' }] }),
+    b.append('compaction/start', { compactionId: 'reset-3' }),
+    b.surface('user/message', {
+      id: 'tb-partial',
+      role: 'user',
+      source: { kind: 'codex-token-budget' },
+      content: [{ type: 'text', text: '<token_budget>partial reset</token_budget>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 9, endSeq: 9 }, sourceEventSeqs: [10, 9] }),
+    b.append('compaction/end', { compactionId: 'reset-3', error: 'reset failed after unrelated replace' }),
+    b.append('compaction/start', { compactionId: 'c2' }),
+    b.append('compaction/summary', {
+      compactionId: 'c2',
+      summary: [{ type: 'text', text: 'SUMMARY-2' }],
+      shadowedSeqs: [6, 11],
+    }),
+    b.surface('user/message', {
+      id: 'cp2',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c2' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-2</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 6, endSeq: 11 }, sourceEventSeqs: [13, 14, 6, 11] }),
+    b.append('compaction/end', { compactionId: 'c2', turn: null }),
+  ]
+  await withShadow('sess-retain-failed-reset-unrelated', events, async ({ entries }) => {
+    const compacted = entries.filter((entry) => entry.type === 'compacted').map((entry) => entry.payload)
+    assert.equal(compacted.length, 2)
+    assert.deepEqual(retainedReplacementUsers(compacted[0]).map((item) => item.id), ['msg_u1'])
+    assert.deepEqual(retainedReplacementUsers(compacted[1]).map((item) => item.id), ['msg_u1'])
+    assert.equal(JSON.stringify(compacted[1]).includes('SECOND USER'), false)
+  })
+})
+
 test('multi-fragment Stop hook keeps full content and provenance while additional context is excluded', async () => {
   const b = eventBuilder()
   const fragment1 = { prompt: `F1<&"${'A'.repeat(2000)}>END`, hookRunId: 'stop:0:/hooks/a' }

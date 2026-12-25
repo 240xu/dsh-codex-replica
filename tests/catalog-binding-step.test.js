@@ -1,13 +1,15 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { apply as applyPreset } from '../index.js'
 import { apply as applyProvider } from '../src/provider-entry.js'
+import { apply as applyPromptInstructions } from '../src/prompt-instructions-entry.js'
 import { resetPresetTransportConfig } from '../src/preset-config.js'
 import { resetCustomModelCatalogCache } from '../src/model-catalog.js'
-import { profileFor } from '../src/model-profiles.js'
+import { classicInstructionsText, profileFor } from '../src/model-profiles.js'
 import { resetTokenBudgetRuntime } from '../src/token-budget-runtime.js'
 import { isolatedTestEnv } from './helpers/isolated-env.js'
 
@@ -31,7 +33,7 @@ function catalogEntry(slug, template) {
   return {
     slug,
     display_name: slug,
-    model_messages: { instructions_template: template },
+    ...(template === undefined ? {} : { model_messages: { instructions_template: template } }),
     supported_reasoning_levels: [{ effort: 'high' }, { effort: 'medium' }],
     default_reasoning_level: 'high',
   }
@@ -84,10 +86,11 @@ function createHost(t) {
   const sessions = new Map()
   const agents = new Map()
   const adapters = new Map()
+  const promptVariables = new Map()
   const cleanups = []
   let disposed = false
   const sharedGet = makeSharedGet({ sessions, agents })
-  const host = { root, cwd, handlers, sessions, agents, adapters }
+  const host = { root, cwd, handlers, sessions, agents, adapters, promptVariables }
 
   host.applyPreset = (config = {}) => {
     const presetCtx = {
@@ -117,6 +120,31 @@ function createHost(t) {
       enableUpdatePlan: false,
       ...config,
     })
+  }
+
+  host.applyPromptRow = (config = {}) => {
+    const promptCtx = {
+      systemPrompt: {
+        variable(name, resolve) {
+          promptVariables.set(name, resolve)
+          return () => {
+            if (promptVariables.get(name) === resolve) promptVariables.delete(name)
+          }
+        },
+      },
+      effect(fn) {
+        const cleanup = fn()
+        if (typeof cleanup === 'function') cleanups.push(cleanup)
+        return cleanup
+      },
+    }
+    applyPromptInstructions(promptCtx, config)
+  }
+
+  host.instructionsFor = (agent, selection) => {
+    const resolve = promptVariables.get('codex_instructions')
+    assert.ok(resolve, 'prompt instructions variable must be registered')
+    return resolve({ agent, modelSelection: selection })
   }
 
   host.applyBindings = (bindings) => {
@@ -260,12 +288,12 @@ async function runPreStep(host, agent, selection) {
   return decision.messages
 }
 
-async function runAdapter(host, { provider, model = 'gpt-5.5', session, messages, reasoningEffort = 'high' }) {
+async function runAdapter(host, { provider, model = 'gpt-5.5', session, messages, reasoningEffort = 'high', systemText }) {
   const adapter = host.adapters.get(provider)
   assert.ok(adapter, `adapter must be registered for ${provider}`)
   const start = fetched.length
   const prepared = await adapter.prepareCall(provider, model)
-  const system = { id: 'sys', role: 'system', content: [{ type: 'text', text: 'DSH SYSTEM PROMPT' }] }
+  const system = { id: 'sys', role: 'system', content: [{ type: 'text', text: systemText ?? 'DSH SYSTEM PROMPT' }] }
   let chunks = 0
   for await (const _chunk of prepared.stream({
     model,
@@ -287,6 +315,27 @@ async function runPair(host, { provider, model = 'gpt-5.5', session, agent, reas
   const switchMsg = messages.find((message) => message?.source?.kind === 'codex-model-switch')
   const body = await runAdapter(host, { provider, model, session, messages, reasoningEffort })
   return { messages, switchMsg, body }
+}
+
+async function runVariablePair(host, {
+  provider,
+  model = 'gpt-5.5',
+  session,
+  agent,
+  reasoningEffort = 'high',
+}) {
+  const selection = { provider, model, reasoningEffort }
+  const instructions = host.instructionsFor(agent, selection)
+  const messages = await runPreStep(host, agent, selection)
+  const body = await runAdapter(host, {
+    provider,
+    model,
+    session,
+    messages,
+    reasoningEffort,
+    systemText: instructions,
+  })
+  return { instructions, messages, switchMsg: messages.find((message) => message?.source?.kind === 'codex-model-switch'), body }
 }
 
 function switchText(message) {
@@ -610,4 +659,179 @@ test('binding env CODEX_HOME stays scoped to its catalog and does not switch glo
   assert.equal(contextText.includes('BINDING_ENV_AGENTS'), false)
   assert.equal(JSON.stringify(result.messages).includes('BINDING_ENV_SECRET'), false)
   assert.equal(JSON.stringify(result.messages).includes(homes.homeB), false)
+})
+
+test('prompt instructions variable follows the selected binding catalog for real request shaping', async (t) => {
+  await t.test('binding catalog without an instructions template aligns variable, switch and request on built-in instructions', async (st) => {
+    const host = createHost(st)
+    const homeP = writeHome(host.root, 'variable-preset-p', { template: 'PRESET_TEMPLATE_P' })
+    const noTemplatePath = join(host.root, 'binding-no-template.json')
+    writeFileSync(noTemplatePath, JSON.stringify({ models: [catalogEntry('gpt-5.5', undefined)] }), 'utf8')
+    host.applyPreset({ codexHome: homeP })
+    host.applyPromptRow({})
+    host.applyBindings([{ provider: 'catalog-variable-no-template', modelCatalogJson: noTemplatePath }])
+    const { session, agent } = addSession(host, 'sess-variable-no-template', { provider: 'catalog-variable-no-template' })
+
+    const result = await runVariablePair(host, {
+      provider: 'catalog-variable-no-template',
+      session,
+      agent,
+    })
+    const builtin = classicInstructionsText(false)
+    assert.equal(result.instructions, builtin)
+    assert.equal(result.instructions.includes('PRESET_TEMPLATE_P'), false)
+    assert.ok(switchText(result.switchMsg).includes('You are Codex, a coding agent based on GPT-5.'))
+    assert.equal(switchText(result.switchMsg).includes('PRESET_TEMPLATE_P'), false)
+    assert.equal(result.body.input[0].content[0].text, builtin)
+    assert.equal(JSON.stringify(result.body).includes('PRESET_TEMPLATE_P'), false)
+  })
+
+  await t.test('binding explicit template wins over preset and reaches request base instructions', async (st) => {
+    const host = createHost(st)
+    const homes = makeCatalogHomes(host.root)
+    host.applyPreset({ codexHome: homes.homeA })
+    host.applyPromptRow({})
+    host.applyBindings([{ provider: 'catalog-variable-explicit', modelCatalogJson: homes.pathB }])
+    const { session, agent } = addSession(host, 'sess-variable-explicit', { provider: 'catalog-variable-explicit' })
+
+    const result = await runVariablePair(host, {
+      provider: 'catalog-variable-explicit',
+      session,
+      agent,
+    })
+    assert.equal(result.instructions, 'CATALOG_B_TEMPLATE')
+    assertCatalogConsistent(result, 'CATALOG_B_TEMPLATE', 'CATALOG_A_TEMPLATE')
+    assert.equal(JSON.stringify(result.body).includes('CATALOG_A_TEMPLATE'), false)
+  })
+
+  await t.test('binding without catalog fields inherits the preset template consistently', async (st) => {
+    const host = createHost(st)
+    const homes = makeCatalogHomes(host.root)
+    host.applyPreset({ codexHome: homes.homeA })
+    host.applyPromptRow({})
+    host.applyBindings([{ provider: 'catalog-variable-empty' }])
+    const { session, agent } = addSession(host, 'sess-variable-empty', { provider: 'catalog-variable-empty' })
+
+    const result = await runVariablePair(host, {
+      provider: 'catalog-variable-empty',
+      session,
+      agent,
+    })
+    assert.equal(result.instructions, 'CATALOG_A_TEMPLATE')
+    assertCatalogConsistent(result, 'CATALOG_A_TEMPLATE', 'CATALOG_B_TEMPLATE')
+  })
+
+  await t.test('explicit selection and the agent route follow their own bindings including chat and forward rows', async (st) => {
+    const host = createHost(st)
+    const homes = makeCatalogHomes(host.root)
+    const chatCatalog = join(host.root, 'chat-catalog.json')
+    writeCatalog(chatCatalog, [['gpt-5.5', 'CHAT_TEMPLATE']])
+    host.applyPreset({ codexHome: homes.homeA })
+    host.applyPromptRow({})
+    host.applyBindings([
+      { provider: 'catalog-variable-a', modelCatalogJson: homes.pathA },
+      { provider: 'catalog-variable-forward', transport: 'forward', modelCatalogJson: homes.pathB },
+      { provider: 'catalog-variable-chat', transport: 'chat-completions', modelCatalogJson: chatCatalog },
+    ])
+    const { agent, setRoute } = addSession(host, 'sess-variable-cross', { provider: 'catalog-variable-a' })
+
+    assert.equal(host.instructionsFor(agent, { provider: 'catalog-variable-a', model: 'gpt-5.5' }), 'CATALOG_A_TEMPLATE')
+    assert.equal(host.instructionsFor(agent, { provider: 'catalog-variable-forward', model: 'gpt-5.5' }), 'CATALOG_B_TEMPLATE')
+    assert.equal(host.instructionsFor(agent, { provider: 'catalog-variable-chat', model: 'gpt-5.5' }), 'CHAT_TEMPLATE')
+    assert.equal(host.instructionsFor(agent, { model: 'gpt-5.5' }), 'CATALOG_A_TEMPLATE')
+
+    setRoute({ provider: 'catalog-variable-forward' })
+    assert.equal(host.instructionsFor(agent, { model: 'gpt-5.5' }), 'CATALOG_B_TEMPLATE')
+    setRoute({ provider: 'catalog-variable-chat' })
+    assert.equal(host.instructionsFor(agent, { model: 'gpt-5.5' }), 'CHAT_TEMPLATE')
+    assert.equal(host.instructionsFor(agent, { provider: 'catalog-variable-a', model: 'gpt-5.5' }), 'CATALOG_A_TEMPLATE')
+    assert.equal(host.instructionsFor(agent, { provider: 'unregistered-provider', model: 'gpt-5.5' }), 'CATALOG_A_TEMPLATE')
+  })
+
+  await t.test('same size and mtime binding catalog rewrite is read fresh by the variable and request', async (st) => {
+    const host = createHost(st)
+    resetCustomModelCatalogCache()
+    const homeP = writeHome(host.root, 'variable-fresh-preset', { template: 'PRESET_TEMPLATE_P' })
+    const homeS = join(host.root, 'variable-fresh-home')
+    mkdirSync(homeS, { recursive: true })
+    const catalogPath = join(homeS, 'catalog.json')
+    writeCatalog(catalogPath, [['gpt-5.5', 'SAME_SIZE_V1']])
+    writeFileSync(join(homeS, 'config.toml'), 'model_catalog_json = "catalog.json"\n', 'utf8')
+    const fixed = new Date(1_700_000_000_000)
+    utimesSync(catalogPath, fixed, fixed)
+    host.applyPreset({ codexHome: homeP })
+    host.applyPromptRow({})
+    host.applyBindings([{ provider: 'catalog-variable-fresh', codexHome: homeS }])
+    const { session, agent } = addSession(host, 'sess-variable-fresh', { provider: 'catalog-variable-fresh' })
+
+    const first = await runVariablePair(host, { provider: 'catalog-variable-fresh', session, agent })
+    assert.equal(first.instructions, 'SAME_SIZE_V1')
+    assertCatalogConsistent(first, 'SAME_SIZE_V1', 'SAME_SIZE_V2')
+
+    assert.equal(profileFor('gpt-5.5', { codexHome: homeS })?.instructionsTemplate, 'SAME_SIZE_V1')
+    const before = statSync(catalogPath)
+    writeCatalog(catalogPath, [['gpt-5.5', 'SAME_SIZE_V2']])
+    utimesSync(catalogPath, fixed, fixed)
+    const after = statSync(catalogPath)
+    assert.equal(after.size, before.size)
+    assert.equal(after.mtimeMs, before.mtimeMs)
+
+    const second = await runVariablePair(host, { provider: 'catalog-variable-fresh', session, agent })
+    assert.equal(second.instructions, 'SAME_SIZE_V2')
+    assertCatalogConsistent(second, 'SAME_SIZE_V2', 'SAME_SIZE_V1')
+    assert.equal(JSON.stringify(second.body).includes('SAME_SIZE_V1'), false)
+  })
+
+  await t.test('row config and preset update plan remain fallbacks without a binding or old module support', async (st) => {
+    const host = createHost(st)
+    const rowHome = writeHome(host.root, 'variable-row-home', { template: 'ROW_TEMPLATE' })
+    resetPresetTransportConfig()
+    host.applyPromptRow({ codexHome: rowHome, enableUpdatePlan: false })
+    const rowSession = addSession(host, 'sess-variable-row', { provider: 'unregistered-row' })
+    assert.equal(
+      host.instructionsFor(rowSession.agent, { provider: 'unregistered-row', model: 'gpt-5.5' }),
+      'ROW_TEMPLATE',
+    )
+
+    const updateHost = createHost(st)
+    updateHost.applyPreset({ enableUpdatePlan: true })
+    updateHost.applyPromptRow({})
+    const updateSession = addSession(updateHost, 'sess-variable-update', { provider: 'unregistered-update' })
+    assert.equal(
+      updateHost.instructionsFor(updateSession.agent, { provider: 'unregistered-update', model: 'gpt-5.5' }),
+      classicInstructionsText(true),
+    )
+
+    const oldDir = join(updateHost.root, 'old-prompt-module')
+    mkdirSync(oldDir, { recursive: true })
+    writeFileSync(join(oldDir, 'model-catalog.js'), 'export const oldCatalog = true\n', 'utf8')
+    writeFileSync(join(oldDir, 'preset-config.js'), 'export function getPresetTransportConfig() { return { updatePlanEnabled: true, codexHome: \'old-home\' } }\n', 'utf8')
+    writeFileSync(join(oldDir, 'model-profiles.js'), 'export function profileFor() { return { useResponsesLite: false } }\nexport function classicInstructionsText(updatePlan) { return updatePlan ? \'OLD_CLASSIC_UPDATE\' : \'OLD_CLASSIC\' }\n', 'utf8')
+    writeFileSync(
+      join(oldDir, 'prompt-instructions-entry.js'),
+      readFileSync(new URL('../src/prompt-instructions-entry.js', import.meta.url), 'utf8'),
+      'utf8',
+    )
+    const oldModule = await import(`${pathToFileURL(join(oldDir, 'prompt-instructions-entry.js')).href}?v=${Date.now()}`)
+    let oldResolve
+    oldModule.apply({
+      systemPrompt: {
+        variable(name, resolve) {
+          assert.equal(name, 'codex_instructions')
+          oldResolve = resolve
+          return () => {}
+        },
+      },
+      effect(fn) {
+        return fn()
+      },
+    }, {})
+    assert.equal(
+      oldResolve({
+        agent: { model: { current: () => ({ provider: 'catalog-variable-old', model: 'gpt-5.5' }) } },
+        modelSelection: { provider: 'catalog-variable-old', model: 'gpt-5.5' },
+      }),
+      'OLD_CLASSIC_UPDATE',
+    )
+  })
 })
