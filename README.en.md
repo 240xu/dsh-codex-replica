@@ -33,7 +33,7 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 - **Auxiliary requests filter runtime snapshots.** Titles, automatic reviews, and progress reports exclude identifiable host runtime snapshots while preserving user text and review evidence. Regular turns still support MCP, skills, and explicit `extraTools`.
 - **Proxy errors surface before dispatch.** An empty proxy override, a corrupt account store, or an unsupported HTTPS proxy selected for the bridge stops the request. The bridge never switches to a direct connection.
 
-**Offline verification:** 1100+ offline tests pass in isolated environments. On DSH 0.3.0-rc.3, 90/90 catalog and binding cases across 15 built-in models and the preset-switch regression pass with mocked subscription responses. These checks do not cover live accounts or the full differential suite against the official CLI.
+**Offline verification:** 1158 offline tests pass in isolated environments. On DSH 0.3.0-rc.3, 90/90 catalog and binding cases across 15 built-in models and the preset-switch regression pass with mocked subscription responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway also match core model request bodies exactly (with minor residual timing differences in hook shadow metadata); live account testing is separate.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
