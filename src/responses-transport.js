@@ -1549,54 +1549,34 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   // replays the parent prefix and spawn call). Parent surface messages before
   // it are inherited duplicates and must not be rendered individually. The
   // parent seed may already contain relay agent-messages from earlier parent
-  // activity, so match the initial task from the spawn snapshot first, then
-  // fall back to the earliest child-owned delivery after the inherited cut.
+  // activity, so narrow the candidates by sender, inherited cut, snapshot
+  // text, and parent-history position before choosing the initial task.
   const firstChildTaskMessage = (() => {
     if (forkSnapshot === undefined || !Array.isArray(options.messages)) return undefined
     const candidates = options.messages.filter((message) =>
       message?.role === 'user' && message?.source?.kind === 'agent-message')
     if (candidates.length === 0) return undefined
-    const initialText = String(forkSnapshot.message ?? '').trim()
-    if (initialText.length > 0) {
-      // The spawn snapshot carries the exact initial task text. Follow-up
-      // deliveries carry different payloads and never contain it, so this
-      // uniquely selects the initial task even when inherited history also
-      // holds old relay agent-messages from earlier parent turns.
-      const initialCandidate = candidates.find((message) => {
-        const parsed = agentMessagePayload(message)
-        const payload = parsed?.payload ?? textOfContent(message.content)
-        return (typeof payload === 'string'
-          && (payload === initialText || payload.includes(initialText)))
-          || textOfContent(message.content).includes(initialText)
-      })
-      if (initialCandidate !== undefined) return initialCandidate
-    }
     if (candidates.length === 1) return candidates[0]
     const parentId = sessionHeader?.parentSession === undefined ? undefined : String(sessionHeader.parentSession)
-    const parentInputText = (Array.isArray(forkSnapshot.parentInput) ? forkSnapshot.parentInput : [])
-      .filter((item) => item?.type === 'message')
-      .map((item) => textOfContent(item.content))
-      .filter((text) => typeof text === 'string' && text.length > 0)
-      .join('\n')
+    const initialText = String(forkSnapshot.message ?? '').trim()
     const payloadOf = (message) => agentMessagePayload(message)?.payload ?? textOfContent(message.content)
-    const isInheritedParentMessage = (message) => {
-      if (parentInputText.length === 0) return false
-      const payload = payloadOf(message)
-      return typeof payload === 'string' && payload.length > 0 && parentInputText.includes(payload)
+    // 1) Sender affiliation is the hardest boundary: the initial task always
+    // comes from the parent session (or carries no sender field), while
+    // inherited relays can come from other sessions.
+    let pool = candidates
+    if (parentId !== undefined) {
+      const senderPool = candidates.filter((message) =>
+        message?.source?.senderSessionId == null
+        || String(message.source.senderSessionId) === parentId)
+      if (senderPool.length > 0) pool = senderPool
     }
-    const pickEarliest = (pool) => {
-      if (pool.length === 0) return undefined
-      const fresh = pool.filter((message) => !isInheritedParentMessage(message))
-      return (fresh.length > 0 ? fresh : pool)[0]
-    }
-    const preferParentSender = (pool) => {
-      if (parentId === undefined) return pool
-      const senderMatches = pool.filter((message) =>
-        message?.source?.senderSessionId !== undefined
-        && String(message.source.senderSessionId) === parentId)
-      return senderMatches.length > 0 ? senderMatches : pool
-    }
+    if (pool.length === 1) return pool[0]
     const events = Array.isArray(config.__sessionTurnEvents) ? config.__sessionTurnEvents : undefined
+    const candidateIds = new Set(candidates
+      .map((message) => (typeof message?.id === 'string' && message.id.length > 0 ? message.id : undefined))
+      .filter((id) => id !== undefined))
+    // 2) Seeded forks expose an explicit inherited cut. Use the first
+    // candidate whose user/message event lands after that cut.
     if (events !== undefined) {
       let markerIndex = -1
       for (let eventIndex = events.length - 1; eventIndex >= 0; eventIndex -= 1) {
@@ -1608,53 +1588,84 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const explicitCut = Number.isInteger(config.__forkInheritedEventCount)
         ? config.__forkInheritedEventCount
         : (Number.isInteger(config.__sessionInheritedEventCount) ? config.__sessionInheritedEventCount : undefined)
-      let ownEvents
-      if (markerIndex !== -1) ownEvents = events.slice(markerIndex + 1)
-      else if (explicitCut !== undefined && explicitCut >= 0) {
-        ownEvents = events.filter((event, eventIndex) =>
-          (Number.isInteger(event?.seq) ? event.seq : eventIndex) >= explicitCut)
-      } else {
-        // DSH does not append an inherited end-seed marker when the fork
-        // carries no inherited events (inheritedEventCount === 0). In that
-        // case every snapshotted event belongs to the child session itself;
-        // this branch is only reached when the snapshot text above missed.
-        ownEvents = events
+      if (markerIndex !== -1 || (explicitCut !== undefined && explicitCut >= 0)) {
+        const ownEvents = markerIndex !== -1
+          ? events.slice(markerIndex + 1)
+          : events.filter((event, eventIndex) =>
+            (Number.isInteger(event?.seq) ? event.seq : eventIndex) >= explicitCut)
+        const cutIds = new Set()
+        for (const event of ownEvents) {
+          if (event?.type !== 'user/message') continue
+          const eventId = event?.data?.id ?? event?.data?.message?.id
+          if (typeof eventId === 'string' && eventId.length > 0) cutIds.add(eventId)
+        }
+        const cutCandidate = candidates.find((message) =>
+          typeof message?.id === 'string' && cutIds.has(message.id))
+        if (cutCandidate !== undefined) return cutCandidate
       }
-      ownEvents = ownEvents.filter((event) => event?.data?.inherited !== true)
-      const ownIds = new Set()
-      const ownUserEvents = []
-      for (const event of ownEvents) {
-        if (event?.type !== 'user/message') continue
-        ownUserEvents.push(event)
-        const eventId = event?.data?.id ?? event?.data?.message?.id
-        if (typeof eventId === 'string' && eventId.length > 0) ownIds.add(eventId)
-      }
-      if (ownIds.size > 0) {
-        const ownCandidates = candidates.filter((message) =>
-          typeof message?.id === 'string' && ownIds.has(message.id))
-        const ownCandidate = pickEarliest(preferParentSender(ownCandidates))
-        if (ownCandidate !== undefined) return ownCandidate
-      }
-      const textMatches = []
-      for (const ownUserEvent of ownUserEvents) {
-        const rawContent = ownUserEvent?.data?.message?.content ?? ownUserEvent?.data?.content
-        if (rawContent === undefined) continue
-        const eventText = textOfContent(rawContent)
-        if (typeof eventText !== 'string' || eventText.length === 0) continue
-        const byText = candidates.find((message) => {
-          const parsed = agentMessagePayload(message)
-          const payload = parsed?.payload ?? textOfContent(message.content)
-          return typeof payload === 'string' && payload.length > 0
-            && (eventText === payload || eventText.includes(payload))
-        })
-        if (byText !== undefined && !textMatches.includes(byText)) textMatches.push(byText)
-      }
-      const byText = pickEarliest(preferParentSender(textMatches))
-      if (byText !== undefined) return byText
     }
-    // Earliest task delivery in time order is the initial child task; later
-    // deliveries are follow-up messages rendered by the normal loop.
-    return pickEarliest(preferParentSender(candidates)) ?? candidates[0]
+    // 3) Match the spawn snapshot text inside the sender-filtered pool.
+    let textMatches = pool
+    if (initialText.length > 0) {
+      const matches = pool.filter((message) => {
+        const payload = payloadOf(message)
+        return (typeof payload === 'string' && payload.includes(initialText))
+          || textOfContent(message.content).includes(initialText)
+      })
+      if (matches.length > 0) textMatches = matches
+    }
+    // 4) Without a seeded marker, drop candidates whose turn already saw
+    // parent assistant/tool output or a real parent user prompt before them;
+    // those are inherited history from an earlier parent turn.
+    if (events !== undefined) {
+      const inheritedIds = new Set()
+      let sawParentContext = false
+      for (const event of events) {
+        const type = event?.type
+        if (type === 'turn/start' || type === 'turn/end') {
+          sawParentContext = false
+          continue
+        }
+        if (type === 'assistant/message' || type === 'tool/result') {
+          sawParentContext = true
+          continue
+        }
+        if (type !== 'user/message') continue
+        const eventId = event?.data?.id ?? event?.data?.message?.id
+        if (typeof eventId === 'string' && candidateIds.has(eventId)) {
+          if (sawParentContext) inheritedIds.add(eventId)
+          continue
+        }
+        const sourceKind = event?.data?.source?.kind ?? event?.data?.message?.source?.kind
+        if (sourceKind === 'user' || sourceKind === undefined) sawParentContext = true
+      }
+      const nonInherited = textMatches.filter((message) =>
+        !(typeof message?.id === 'string' && inheritedIds.has(message.id)))
+      if (nonInherited.length > 0) textMatches = nonInherited
+    }
+    // Prefer an exact snapshot payload over a parent relay that merely
+    // contains the same task text.
+    if (initialText.length > 0 && textMatches.length > 1) {
+      const exactMatches = textMatches.filter((message) => payloadOf(message) === initialText)
+      if (exactMatches.length > 0) textMatches = exactMatches
+    }
+    // 5) The initial child task must follow the parent's real user prompt.
+    const realUserIndices = []
+    options.messages.forEach((message, messageIndex) => {
+      if (message?.role === 'user' && message?.source?.kind === 'user') realUserIndices.push(messageIndex)
+    })
+    if (realUserIndices.length > 0) {
+      const firstRealUserIndex = realUserIndices[0]
+      const lastRealUserIndex = realUserIndices[realUserIndices.length - 1]
+      const afterLast = textMatches.filter((message) => options.messages.indexOf(message) > lastRealUserIndex)
+      if (afterLast.length > 0) {
+        textMatches = afterLast
+      } else {
+        const afterFirst = textMatches.filter((message) => options.messages.indexOf(message) > firstRealUserIndex)
+        if (afterFirst.length > 0) textMatches = afterFirst
+      }
+    }
+    return textMatches[0] ?? pool[0] ?? candidates[0]
   })()
   // Codex omits reasoning.effort when neither the turn nor the catalog sets it.
   const defaultEffort = modelProfile?.defaultReasoningLevel ?? undefined
