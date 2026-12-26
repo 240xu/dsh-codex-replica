@@ -114,6 +114,18 @@ export function takePendingSessionStartSources(sessionId) {
   return [...list]
 }
 
+function takePendingSessionStartCompactSource(sessionId) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return false
+  const list = pendingSessionStartSources.get(id)
+  if (list === undefined) return false
+  const remaining = list.filter((source) => source !== 'compact')
+  if (remaining.length === list.length) return false
+  if (remaining.length === 0) pendingSessionStartSources.delete(id)
+  else pendingSessionStartSources.set(id, remaining)
+  return true
+}
+
 export function resetPendingSessionStartSourcesForTest() {
   pendingSessionStartSources.clear()
 }
@@ -2450,7 +2462,7 @@ export function hookContextMessage(texts, options = {}) {
     role: 'user',
     source: {
       kind: 'codex-hook',
-      form: 'instructions',
+      form: options.form ?? 'instructions',
       ...(options.toolUseId !== undefined ? { toolUseId: String(options.toolUseId) } : {}),
       ...(options.placement !== undefined ? { placement: options.placement } : {}),
     },
@@ -3139,6 +3151,95 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
     ctx: options.ctx,
     agent,
   })
+}
+
+async function compactSessionStartCwd(ctx, agent, options = {}) {
+  if (typeof options.cwd === 'string' && options.cwd.length > 0) return options.cwd
+  let service
+  try {
+    service = ctx?.get?.('workingDirectory')
+  } catch {
+    service = undefined
+  }
+  if (service === undefined) {
+    try {
+      service = ctx?.workingDirectory
+    } catch {
+      service = undefined
+    }
+  }
+  try {
+    if (typeof service?.ensure === 'function' && agent !== undefined) {
+      const ensured = await service.ensure(agent, options.signal)
+      if (typeof ensured === 'string' && ensured.length > 0) return ensured
+    }
+  } catch {
+    // Fall through to the session header cwd.
+  }
+  const headerCwd = agent?.session?.header?.cwd
+  return typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : process.cwd()
+}
+
+/**
+ * Run Codex's SessionStart(source=compact) hook immediately after a compaction
+ * transaction persists its fresh initial context. The queued compact source is
+ * consumed exactly once, so the next pre-step never reruns it; non-empty
+ * additionalContext is appended to the session surface as a codex-hook user
+ * message (rendered as developer context by the Responses transport).
+ */
+export async function runCompactSessionStartHook(agent, ctx, options = {}) {
+  if (options.enabled === false) return undefined
+  const session = agent?.session
+  const sessionId = String(session?.id ?? agent?.id ?? '')
+  if (sessionId.length === 0) return undefined
+  if (!takePendingSessionStartCompactSource(sessionId)) return undefined
+  if (isSubagentSessionHeader(session?.header)) return undefined
+  try {
+    const cwd = await compactSessionStartCwd(ctx, agent, options)
+    const config = loadHooksConfig(cwd, {
+      ...hookConfigDiscoveryOptions(options),
+      trustProject: options.trustProject === true,
+      bypassHookTrust: options.bypassHookTrust === true,
+    })
+    const model = currentModelFor(agent, options.model ?? 'gpt-5.5')
+    const permissionMode = hookPermissionMode(ctx, agent, cwd)
+    const transcriptPath = await resolveTranscriptPath(ctx, sessionId, {
+      ...shadowSnapshotOptionsFor(options),
+      requirementsSnapshot: true,
+      hookOutputDir: options.hookOutputDir,
+      cwd,
+      model,
+      session,
+      agent,
+      permissionMode,
+    })
+    const payload = {
+      ...hookBase(agent, 'SessionStart', model, cwd, undefined, {
+        permissionMode,
+        transcriptPath,
+      }),
+      source: 'compact',
+    }
+    const outcome = await runHookEvent(config, 'SessionStart', payload, {
+      cwd,
+      signal: options.signal,
+      matcherInput: 'compact',
+      hookOutputDir: options.hookOutputDir,
+      session,
+      ctx,
+      agent,
+    })
+    const contexts = (outcome?.additionalContexts ?? [])
+      .filter((text) => typeof text === 'string' && text.length > 0)
+    const message = hookContextMessage(contexts, { form: 'session_start' })
+    if (message !== undefined && typeof session?.append === 'function') {
+      session.append('user/message', message, { surfaceOp: 'append' })
+    }
+    return message
+  } catch {
+    // SessionStart(compact) context is best-effort; compaction already committed.
+    return undefined
+  }
 }
 
 function buildModelRequestHookPayload(input) {
