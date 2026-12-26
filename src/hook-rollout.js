@@ -1021,6 +1021,8 @@ function buildRolloutEntries(session, options = {}) {
   let tokenBudgetMessageSeen = undefined
   const conversationMessages = []
   const surfaceNodes = []
+  const pendingUserInputIds = new Set()
+  const resetDetachedMessages = new Set()
   let carryoverMessages = []
   let carryoverCheckpointSeq = undefined
   let nextConversationOrder = 0
@@ -1332,7 +1334,8 @@ function buildRolloutEntries(session, options = {}) {
     return live
   }
 
-  const eligibleMessagesForCompaction = () => {
+  const eligibleMessagesForCompaction = (options = {}) => {
+    const includeDetached = options.includeDetached === true
     const preCheckpoint = Array.isArray(activeCompaction?.preCheckpointMessages)
       ? activeCompaction.preCheckpointMessages
       : liveConversationMessages()
@@ -1347,7 +1350,8 @@ function buildRolloutEntries(session, options = {}) {
     const eligible = []
     for (const message of [...carryoverMessages, ...preCheckpoint]) {
       if (seen.has(message)) continue
-      if (preCheckpointSet.has(message)
+      if (!includeDetached
+        && preCheckpointSet.has(message)
         && !shadowed.has(Number(message.seq))
         && !liveAfter.has(message)) {
         continue
@@ -1677,15 +1681,17 @@ function buildRolloutEntries(session, options = {}) {
       sampled_through_sequence: isSummary ? startSeq : startSeq,
       client_authored: false,
     }))
-    const eligibleMessages = isSummary
-      ? eligibleMessagesForCompaction()
-      : []
+    const eligibleMessages = eligibleMessagesForCompaction({ includeDetached: !isSummary })
     const { retainedContext, entriesById, entryByMessage } = retainedContextFor(
       eligibleMessages,
-      isSummary ? {} : { nextOrder: 0 },
+      {},
     )
+    if (pendingUserInputIds.size > 0) {
+      retainedContext.next_order += pendingUserInputIds.size
+    }
     if (isSummary) {
-      const eligibleUserMessages = eligibleMessages.filter((message) => message.role === 'user')
+      const eligibleUserMessages = eligibleMessages.filter((message) =>
+        message.role === 'user' && !resetDetachedMessages.has(message))
       const selectedUsers = selectReplacementUsers(eligibleUserMessages)
       for (const source of eligibleUserMessages) {
         const selected = selectedUsers.get(source)
@@ -1753,6 +1759,20 @@ function buildRolloutEntries(session, options = {}) {
     const timestampMs = Number.isFinite(Number(event?.time)) ? Number(event.time) : lastEventTime
     lastEventTime = timestampMs
     const currentSeq = sequenceForEvent(event, eventIndex)
+    if (event?.type === 'agent/inbox/spliced') {
+      const inserted = Array.isArray(event?.data?.inserted) ? event.data.inserted : []
+      for (const item of inserted) {
+        if (item?.role !== 'user') continue
+        const kind = item?.source?.kind
+        if (kind !== undefined && kind !== 'user') continue
+        if (typeof item?.id !== 'string' || item.id.length === 0) continue
+        pendingUserInputIds.add(item.id)
+      }
+    } else if (event?.type === 'user/message'
+      && typeof event?.data?.id === 'string'
+      && event.data.id.length > 0) {
+      pendingUserInputIds.delete(event.data.id)
+    }
     finalizePendingSteerContext()
     if (event?.type !== undefined && SURFACE_EVENT_TYPES.has(event.type)) {
       const surfaceOp = event.surfaceOp
@@ -2484,7 +2504,7 @@ function buildRolloutEntries(session, options = {}) {
       const syntheticCompactionTurn = event?.data?.turn === null
       if (syntheticCompactionTurn) pushTaskStarted(compactionTurnId, timestampMs)
       if (compactionTurnIds.length > 0) pushCompactionTurnContext(compactionTurnId, timestampMs)
-      if ((syntheticCompactionTurn || !turnHasAssistant) && lastTokenUsageRecord !== undefined) {
+      if (event?.data?.turn !== undefined && lastTokenUsageRecord !== undefined) {
         push(timestampMs, 'event_msg', tokenCountPayload(lastTokenUsageRecord.usage))
       }
       activeCompaction = {
@@ -2498,7 +2518,7 @@ function buildRolloutEntries(session, options = {}) {
         freshContextMessage: undefined,
         responseId: null,
         tokenUsageRecord: undefined,
-        preCheckpointMessages: undefined,
+        preCheckpointMessages: liveConversationMessages(),
         summaryAssistantEntry: undefined,
         checkpointSeq: undefined,
         replacedCarryoverCheckpoint: false,
@@ -2602,13 +2622,13 @@ function buildRolloutEntries(session, options = {}) {
             .filter((message) => !liveSet.has(Number(message.seq)))
           carryoverCheckpointSeq = activeCompaction.checkpointSeq
         } else {
-          carryoverMessages = []
+          carryoverMessages = stateEligibleMessages
+          for (const message of stateEligibleMessages) resetDetachedMessages.add(message)
           carryoverCheckpointSeq = undefined
           for (const message of conversationMessages) {
             const index = surfaceNodes.indexOf(Number(message.seq))
             if (index >= 0) surfaceNodes.splice(index, 1)
           }
-          nextConversationOrder = 0
         }
       }
       if (event?.data?.error === undefined) lastCompactionEndSeq = event.seq ?? lastCompactionEndSeq
