@@ -1,17 +1,45 @@
-// Process-local snapshots used to reproduce Codex MultiAgentV2 full-history
-// forks. DSH's in-process fork backend seeds only completed parent turns, but
-// Codex forks a child while the parent's spawn_agent tool call is still in
-// flight, so the child request contains the parent's current request prefix
-// plus the spawn call with an "aborted" output. The Responses transport records
-// each non-auxiliary request input and the latest response tool items; spawn_agent
+// Snapshots used to reproduce Codex MultiAgentV2 full-history forks. DSH's
+// in-process fork backend seeds only completed parent turns, but Codex forks a
+// child while the parent's spawn_agent tool call is still in flight, so the
+// child request contains the parent's current request prefix plus the spawn
+// call with an "aborted" output. The Responses transport records each
+// non-auxiliary request input and the latest response tool items; spawn_agent
 // captures the pair at delegation time for the child session.
+//
+// The in-process tables are bounded FIFO caches. Fork snapshots are also
+// written once to a durable per-child sidecar under DSH_HOME so an evicted or
+// cold-restored child keeps its inherited prefix. The host Session log cannot
+// carry this metadata safely: unknown log-only event types are refused on
+// restore unless marked ignorable, which an out-of-repo plugin cannot set
+// through Session.append().
+//
+// Sidecars are deliberately bounded: oversized snapshots stay memory-only, and
+// records expire after 24 hours or are pruned when the per-directory file caps
+// are exceeded. Only hash-named files inside child-forks/{snapshots,aliases}
+// are ever touched.
 
+import { Buffer } from 'node:buffer'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { dshHomeDir } from './account-proxy.js'
 import { isPlaintextToolCall } from './multiagent-v2-messages.js'
 
 const MAX_ENTRIES = 64
+const STORE_VERSION = 1
+const FORK_STORE_TTL_MS = 24 * 60 * 60 * 1000
+const MAX_SNAPSHOT_FILES = 128
+const MAX_ALIAS_FILES = 512
+const MAX_PERSISTED_STRING_CHARS = 32 * 1024
+const MAX_PERSISTED_BYTES = 512 * 1024
+const STORE_FILE_PATTERN = /^[0-9a-f]{64}\.json$/
 const requestInputs = new Map()
 const responseToolItems = new Map()
+// Every child or alias key mapped to its snapshot.
 const childForks = new Map()
+// Distinct children in FIFO order. Aliases attach to one child entry and never
+// consume additional cache slots.
+const childForkPrimaries = new Map()
 
 function trimMap(map) {
   while (map.size > MAX_ENTRIES) {
@@ -24,6 +52,270 @@ function trimMap(map) {
 function cloneJson(value) {
   if (value === undefined) return undefined
   try { return JSON.parse(JSON.stringify(value)) } catch { return undefined }
+}
+
+export function childForkStoreDir(env = process.env) {
+  return join(dshHomeDir(env), 'state', 'codex-replica', 'child-forks')
+}
+
+function keyDigest(key) {
+  return createHash('sha256').update(String(key)).digest('hex')
+}
+
+function forkSnapshotPath(key) {
+  return join(childForkStoreDir(), 'snapshots', `${keyDigest(key)}.json`)
+}
+
+function forkAliasPath(key) {
+  return join(childForkStoreDir(), 'aliases', `${keyDigest(key)}.json`)
+}
+
+function removeStoreFile(file) {
+  try { rmSync(file, { force: true }) } catch { /* best effort */ }
+}
+
+function writeTextAtomic(file, text) {
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 })
+    renameSync(temporary, file)
+    return true
+  } catch {
+    removeStoreFile(temporary)
+    return false
+  }
+}
+
+function writeJsonAtomic(file, value) {
+  return writeTextAtomic(file, JSON.stringify(value))
+}
+
+function exceedsPersistedLimits(value, depth = 0) {
+  if (typeof value === 'string') return value.length > MAX_PERSISTED_STRING_CHARS
+  if (value === null || typeof value !== 'object') return false
+  if (depth > 32) return true
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (exceedsPersistedLimits(item, depth + 1)) return true
+    }
+    return false
+  }
+  for (const key of Object.keys(value)) {
+    if (exceedsPersistedLimits(value[key], depth + 1)) return true
+  }
+  return false
+}
+
+function serializeSnapshotRecord(key, snapshot) {
+  if (exceedsPersistedLimits(snapshot, 0)) return undefined
+  let text
+  try {
+    text = JSON.stringify({ version: STORE_VERSION, childId: key, createdAt: Date.now(), snapshot })
+  } catch {
+    return undefined
+  }
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_PERSISTED_BYTES) return undefined
+  return text
+}
+
+function sanitizeSnapshot(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const toolItem = raw.toolItem !== null && typeof raw.toolItem === 'object' && !Array.isArray(raw.toolItem)
+    ? cloneJson(raw.toolItem)
+    : undefined
+  const parentInput = Array.isArray(raw.parentInput) ? cloneJson(raw.parentInput) : undefined
+  const stringOrUndefined = (value) => (typeof value === 'string' ? value : undefined)
+  const format = raw.messageFormat === 'plaintext' || raw.messageFormat === 'encrypted'
+    ? raw.messageFormat
+    : (isPlaintextToolCall(toolItem) ? 'plaintext' : 'encrypted')
+  return {
+    parentSessionId: raw.parentSessionId === undefined || raw.parentSessionId === null
+      ? undefined
+      : String(raw.parentSessionId),
+    callId: raw.callId === undefined || raw.callId === null ? undefined : String(raw.callId),
+    taskName: stringOrUndefined(raw.taskName),
+    taskPath: stringOrUndefined(raw.taskPath),
+    message: stringOrUndefined(raw.message),
+    authorPath: stringOrUndefined(raw.authorPath),
+    fork: raw.fork === true,
+    messageFormat: format,
+    parentInput,
+    toolItem,
+  }
+}
+
+function storeFiles(directory) {
+  let entries
+  try {
+    entries = readdirSync(directory, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const files = []
+  for (const entry of entries) {
+    if (!entry.isFile() || !STORE_FILE_PATTERN.test(entry.name)) continue
+    const path = join(directory, entry.name)
+    try {
+      const stats = statSync(path)
+      files.push({ name: entry.name, path, mtimeMs: stats.mtimeMs })
+    } catch {
+      // Raced deletion; ignore.
+    }
+  }
+  return files
+}
+
+function pruneChildForkStore(now = Date.now()) {
+  const snapshotDirectory = join(childForkStoreDir(), 'snapshots')
+  const aliasDirectory = join(childForkStoreDir(), 'aliases')
+  const keptSnapshots = []
+  for (const file of storeFiles(snapshotDirectory)) {
+    if (now - file.mtimeMs > FORK_STORE_TTL_MS) removeStoreFile(file.path)
+    else keptSnapshots.push(file)
+  }
+  keptSnapshots.sort((left, right) => left.mtimeMs - right.mtimeMs)
+  while (keptSnapshots.length > MAX_SNAPSHOT_FILES) {
+    const oldest = keptSnapshots.shift()
+    removeStoreFile(oldest.path)
+  }
+  const remainingSnapshotNames = new Set(keptSnapshots.map((file) => file.name))
+
+  const keptAliases = []
+  for (const file of storeFiles(aliasDirectory)) {
+    if (now - file.mtimeMs > FORK_STORE_TTL_MS) {
+      removeStoreFile(file.path)
+      continue
+    }
+    let record
+    try {
+      record = JSON.parse(readFileSync(file.path, 'utf8'))
+    } catch {
+      removeStoreFile(file.path)
+      continue
+    }
+    if (record === null || typeof record !== 'object'
+      || typeof record.childId !== 'string' || record.childId.length === 0
+      || !remainingSnapshotNames.has(`${keyDigest(record.childId)}.json`)) {
+      removeStoreFile(file.path)
+      continue
+    }
+    keptAliases.push(file)
+  }
+  keptAliases.sort((left, right) => left.mtimeMs - right.mtimeMs)
+  while (keptAliases.length > MAX_ALIAS_FILES) {
+    const oldest = keptAliases.shift()
+    removeStoreFile(oldest.path)
+  }
+}
+
+function persistChildForkSnapshot(key, snapshot) {
+  const file = forkSnapshotPath(key)
+  const text = serializeSnapshotRecord(key, snapshot)
+  if (text === undefined) {
+    // Do not keep stale history for this child; memory still has the snapshot.
+    removeStoreFile(file)
+    return
+  }
+  if (writeTextAtomic(file, text)) pruneChildForkStore()
+}
+
+function persistChildForkAlias(alias, primary) {
+  if (alias === primary) return
+  const record = { version: STORE_VERSION, alias, childId: primary, createdAt: Date.now() }
+  if (writeJsonAtomic(forkAliasPath(alias), record)) pruneChildForkStore()
+}
+
+function readFreshRecord(file) {
+  let stats
+  let record
+  try {
+    stats = statSync(file)
+    record = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) return undefined
+  const createdAt = typeof record.createdAt === 'number' && Number.isFinite(record.createdAt)
+    ? record.createdAt
+    : stats.mtimeMs
+  if (Date.now() - createdAt > FORK_STORE_TTL_MS) {
+    removeStoreFile(file)
+    return undefined
+  }
+  return record
+}
+
+function readSnapshotRecord(primary) {
+  const record = readFreshRecord(forkSnapshotPath(primary))
+  if (record === undefined) return undefined
+  if (record.version !== STORE_VERSION || record.childId !== primary) return undefined
+  return sanitizeSnapshot(record.snapshot)
+}
+
+function readAliasRecord(alias) {
+  const record = readFreshRecord(forkAliasPath(alias))
+  if (record === undefined) return undefined
+  if (record.version !== STORE_VERSION || record.alias !== alias) return undefined
+  if (typeof record.childId !== 'string' || record.childId.length === 0 || record.childId === alias) return undefined
+  return record.childId
+}
+
+function loadChildForkFromStore(key) {
+  const direct = readSnapshotRecord(key)
+  if (direct !== undefined) return { primary: key, snapshot: direct }
+  const target = readAliasRecord(key)
+  if (target === undefined) return undefined
+  const snapshot = readSnapshotRecord(target)
+  if (snapshot === undefined) {
+    removeStoreFile(forkAliasPath(key))
+    return undefined
+  }
+  return { primary: target, snapshot }
+}
+
+function trimChildForks() {
+  while (childForkPrimaries.size > MAX_ENTRIES) {
+    const oldest = childForkPrimaries.entries().next().value
+    if (oldest === undefined) break
+    const [primary, entry] = oldest
+    childForkPrimaries.delete(primary)
+    for (const key of entry.aliases) {
+      if (childForks.get(key) === entry.snapshot) childForks.delete(key)
+    }
+    if (childForks.get(primary) === entry.snapshot) childForks.delete(primary)
+  }
+}
+
+function rememberChildFork(primary, snapshot, extraKey) {
+  let entry = childForkPrimaries.get(primary)
+  if (entry !== undefined) {
+    entry.snapshot = snapshot
+    childForkPrimaries.delete(primary)
+  } else {
+    entry = { snapshot, aliases: new Set() }
+  }
+  childForkPrimaries.set(primary, entry)
+  entry.aliases.add(primary)
+  if (extraKey !== undefined && extraKey !== null) {
+    const key = String(extraKey)
+    if (key.length > 0) entry.aliases.add(key)
+  }
+  for (const key of entry.aliases) childForks.set(key, snapshot)
+  trimChildForks()
+}
+
+function primaryInMemory(key) {
+  if (childForkPrimaries.has(key)) return key
+  for (const [primary, entry] of childForkPrimaries) {
+    if (entry.aliases.has(key)) return primary
+  }
+  const snapshot = childForks.get(key)
+  if (snapshot === undefined) return undefined
+  for (const [primary, entry] of childForkPrimaries) {
+    if (entry.snapshot === snapshot) return primary
+  }
+  return undefined
 }
 
 export function rememberRequestInput(sessionId, input) {
@@ -78,8 +370,7 @@ export function captureChildForkSnapshot({
   const format = messageFormat === 'plaintext' || messageFormat === 'encrypted'
     ? messageFormat
     : (isPlaintextToolCall(toolItem) ? 'plaintext' : 'encrypted')
-  childForks.delete(key)
-  childForks.set(key, {
+  const snapshot = {
     parentSessionId: parentKey,
     callId: callId === undefined || callId === null ? undefined : String(callId),
     taskName,
@@ -90,27 +381,66 @@ export function captureChildForkSnapshot({
     messageFormat: format,
     parentInput: cloneJson(parentInput),
     toolItem: cloneJson(toolItem),
-  })
-  trimMap(childForks)
+  }
+  for (const [primary, entry] of childForkPrimaries) {
+    if (primary === key) continue
+    if (entry.aliases.delete(key) && childForks.get(key) === entry.snapshot) childForks.delete(key)
+  }
+  rememberChildFork(key, snapshot)
+  persistChildForkSnapshot(key, snapshot)
 }
 
 export function aliasChildFork(aliasId, childId) {
   if (aliasId === undefined || aliasId === null) return
   const alias = String(aliasId)
   if (alias.length === 0 || alias === String(childId)) return
-  const snapshot = childForks.get(String(childId))
-  if (snapshot === undefined) return
-  childForks.set(alias, snapshot)
-  trimMap(childForks)
+  const childKey = String(childId)
+  let primary = primaryInMemory(childKey)
+  if (primary === undefined) {
+    const loaded = loadChildForkFromStore(childKey)
+    if (loaded !== undefined) {
+      primary = loaded.primary
+      rememberChildFork(primary, loaded.snapshot, childKey)
+    }
+  }
+  if (primary === undefined) return
+  if (primary !== alias && childForkPrimaries.has(alias)) return
+  const entry = childForkPrimaries.get(primary)
+  if (entry === undefined) return
+  for (const [otherPrimary, otherEntry] of childForkPrimaries) {
+    if (otherPrimary === primary) continue
+    if (otherEntry.aliases.delete(alias) && childForks.get(alias) === otherEntry.snapshot) {
+      childForks.delete(alias)
+    }
+  }
+  entry.aliases.add(alias)
+  childForks.set(alias, entry.snapshot)
+  persistChildForkAlias(alias, primary)
 }
 
 export function lookupChildFork(childSessionId) {
   if (childSessionId === undefined || childSessionId === null) return undefined
-  return childForks.get(String(childSessionId))
+  const key = String(childSessionId)
+  if (key.length === 0) return undefined
+  const cached = childForks.get(key)
+  if (cached !== undefined) return cached
+  const loaded = loadChildForkFromStore(key)
+  if (loaded === undefined) return undefined
+  rememberChildFork(loaded.primary, loaded.snapshot, key)
+  return loaded.snapshot
+}
+
+export function forkHistoryCacheStatsForTests() {
+  return { primaries: childForkPrimaries.size, keys: childForks.size }
 }
 
 export function resetForkHistoryForTests() {
   requestInputs.clear()
   responseToolItems.clear()
   childForks.clear()
+  childForkPrimaries.clear()
+}
+
+export function resetForkHistoryPersistenceForTests() {
+  try { rmSync(childForkStoreDir(), { recursive: true, force: true }) } catch { /* best effort */ }
 }

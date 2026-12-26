@@ -1520,8 +1520,18 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
   }
   const isCompaction = options.purpose === 'compaction'
-  const forkSnapshot = isSubagent && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2'
+  const forkCandidate = isSubagent && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2'
     ? lookupChildFork(options.sessionId)
+    : undefined
+  // Only replay inherited parent history when the child's durable header names
+  // the same parent session the fork metadata was captured from. This keeps a
+  // stale or unrelated persisted snapshot from crossing session boundaries or
+  // provider switches.
+  const forkSnapshot = forkCandidate !== undefined
+    && forkCandidate.parentSessionId !== undefined
+    && sessionHeader?.parentSession !== undefined
+    && String(sessionHeader.parentSession) === String(forkCandidate.parentSessionId)
+    ? forkCandidate
     : undefined
   // Full-history forks inherit the parent's complete request prefix
   // (initial developer context, role/mode blocks, environment, user prompt)
