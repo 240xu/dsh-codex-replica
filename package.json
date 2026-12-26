@@ -30,7 +30,7 @@
     ".": "./index.js",
     "./provider": "./src/provider-entry.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg",
+    "./icon": "./icon.png",
     "./package.json": "./package.json",
     "./compaction": "./src/compaction-entry.js",
     "./prompt-instructions": "./src/prompt-instructions-entry.js",
@@ -48,6 +48,7 @@
     "README.zh-CN.md",
     "README.en.md",
     "LICENSE",
+    "icon.png",
     "icon.svg",
     "scripts",
     "captures",
@@ -84,5 +85,5 @@
       ]
     }
   },
-  "icon": "./icon.svg"
+  "icon": "./icon.png"
 }

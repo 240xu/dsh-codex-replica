@@ -1,11 +1,14 @@
-<p align="center"><img src="icon.svg" width="128" height="128" alt="Codex Replica 图标"></p>
+<p align="center">
+  <img src="docs/brand/banner-zh.webp" alt="Codex Replica for DeepSeek Harness" width="100%">
+</p>
 
 <div align="center">
 
 # Codex Replica for DeepSeek Harness
 
-**简体中文** · [English](README.en.md)
+**简体中文** · [English](README.en.md) · [GitHub](https://github.com/240xu/dsh-codex-replica)
 
+<img src="icon.png" width="64" height="64" alt="Codex Replica 鲸鱼娘图标"><br>
 **在 DeepSeek Harness 里使用 Codex 预设和工具**
 
 Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指令、工具和上下文，处理长对话压缩与 Hooks。你可以使用 ChatGPT 订阅，也可以接入自己的 Responses 兼容网关。日常使用无需安装 Codex CLI。
@@ -30,11 +33,17 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 - **辅助任务只接收所需内容。** 生成标题、自动审查和进度报告时，过滤可识别的宿主运行时快照，保留用户原文和审查证据。普通对话仍可使用 MCP、Skills 和显式配置的 `extraTools`。
 - **订阅代理错误会在发送前报告。** 如果环境变量为空、账号代理文件损坏，或选中了桥接不支持的 HTTPS 代理，插件会停止请求，不会改为直连。
 
-**离线验证：** 925 项测试通过。另在 DSH 0.3.0-rc.3 上用模拟订阅响应核对了 15 个内置模型的 90 组目录与绑定配置。这些检查不代表真实账号联调或完整的官方 CLI 差分测试。
+**离线验证：** 1100+ 项离线测试通过（全部离线隔离运行）。另在 DSH 0.3.0-rc.3 上用模拟订阅响应核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归。这些检查不代表真实账号联调或完整的官方 CLI 差分测试。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
 ## 与 dsh-codex-subscription 的特别适配
+
+<p align="center">
+  <img src="docs/brand/bridge-diagram.webp" alt="Codex Replica 桥接转换示意" width="85%">
+</p>
+
+> 一句话理解分工：**订阅插件（或 API Key 网关）提供账号、额度、模型目录和代理；Codex Replica 是中间的“协议与上下文转换层”，让模型在 DSH 里拿到官方 Codex 的工具、指令、上下文压缩与 Hooks 行为。** 复用已有能力，不重复造登录与代理轮子。
 
 本插件专门对接 `dsh-codex-subscription`，账号代理格式已对照 **3.6.2** 源码和离线样例核验：
 
@@ -61,6 +70,16 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 | **统一管理桥接** | 在 **设置 → Codex Replica** 编辑并保存绑定；订阅登录与代理配置继续在 **设置 → Codex 订阅**。 |
 
 账号或网关决定你能调用哪些模型。已知模型的推理档位和能力由 Codex 目录决定。[查看完整功能 →](#全部功能)
+
+| 长对话不丢上下文 | 官方工具面与 Code Mode |
+| :---: | :---: |
+| ![上下文压缩与重建](docs/brand/feat-compaction.webp) | ![工具搜索与 Code Mode](docs/brand/feat-toolsearch.webp) |
+| **上下文压缩**：官方压缩提示与触发策略，AGENTS / 环境 / 技能完整重建 | **工具与 Code Mode**：BM25 `tool_search` 按需发现工具，RLite 模型使用 `exec` / `wait` |
+
+| 原生 Hooks 生命周期 | 多代理与子智能体 |
+| :---: | :---: |
+| ![Codex Hooks 桥接](docs/brand/feat-hooks.webp) | ![多代理与子智能体](docs/brand/feat-multiagent.webp) |
+| **Hooks 桥接**：支持 `hooks.json` 命令与 MCP 钩子，覆盖工具、会话、压缩事件 | **多代理协作**：对齐 V1 / V2 多代理工具与角色指令，子代理继承上下文与代理 |
 
 ## 准备 DSH
 
@@ -399,6 +418,8 @@ env -i PATH="$PATH" HOME="$(mktemp -d)" node tests/verify-host-matrix.mjs /path/
 - 源码仓库使用私有包名，方便本地 profile 链接。请用 `pack:npm` 在全新的暂存目录生成公共包 `@240xu/dsh-codex-replica`，不要从源码目录直接发布。
 
 ## 项目与支持
+
+> **形象说明**：README 与图标中的鲸鱼娘角色为社区二创形象（原型：上善无形「溟月」 / ZipZipPipe 女仆鲸鱼娘二创设定，CC BY-NC-SA），仅作项目非商业宣传与标识用途，与 DeepSeek 官方吉祥物无关。
 
 - **只做 Codex 复刻和协议桥接**：不内置任何账号或凭据，不接管 DSH 宿主的登录、额度或模型目录页面；订阅相关功能复用 `dsh-codex-subscription`。
 - **失败明确报错**：订阅代理 / 账号失败按文档链路 fail-closed，不静默直连或切到其他付费路由；上游 API 错误原样返回。

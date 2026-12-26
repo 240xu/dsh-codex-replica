@@ -1,11 +1,14 @@
-<p align="center"><img src="icon.svg" width="128" height="128" alt="Codex Replica icon"></p>
+<p align="center">
+  <img src="docs/brand/banner-en.webp" alt="Codex Replica for DeepSeek Harness" width="100%">
+</p>
 
 <div align="center">
 
 # Codex Replica for DeepSeek Harness
 
-**English** · [简体中文](README.md)
+**English** · [简体中文](README.md) · [GitHub](https://github.com/240xu/dsh-codex-replica)
 
+<img src="icon.png" width="64" height="64" alt="Codex Replica mascot icon"><br>
 **Use the Codex preset and tools in DeepSeek Harness**
 
 Codex Replica uses Codex CLI **v0.179.0** as its reference for model instructions, tools, context, conversation compaction, and hooks in DSH. Connect a ChatGPT subscription or your own Responses-compatible gateway. You don't need to install the Codex CLI for everyday use.
@@ -30,11 +33,17 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 - **Auxiliary requests filter runtime snapshots.** Titles, automatic reviews, and progress reports exclude identifiable host runtime snapshots while preserving user text and review evidence. Regular turns still support MCP, skills, and explicit `extraTools`.
 - **Proxy errors surface before dispatch.** An empty proxy override, a corrupt account store, or an unsupported HTTPS proxy selected for the bridge stops the request. The bridge never switches to a direct connection.
 
-**Offline verification:** 925 tests passed. On DSH 0.3.0-rc.3, 90 catalog and binding cases across 15 built-in models were checked with mocked subscription responses. These checks do not cover live accounts or the full differential suite against the official CLI.
+**Offline verification:** 1100+ offline tests pass in isolated environments. On DSH 0.3.0-rc.3, 90/90 catalog and binding cases across 15 built-in models and the preset-switch regression pass with mocked subscription responses. These checks do not cover live accounts or the full differential suite against the official CLI.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
 ## Special integration with dsh-codex-subscription
+
+<p align="center">
+  <img src="docs/brand/bridge-diagram.webp" alt="Codex Replica bridge architecture" width="85%">
+</p>
+
+> The division of labor in one sentence: **the subscription plugin (or an API-key gateway) owns accounts, quota, the model catalog, and proxies; Codex Replica is the protocol and context bridge in the middle**, shaping what the model sees in DSH to match official Codex tools, instructions, compaction, and hooks. Reuse existing capabilities instead of rebuilding login and proxy stacks.
 
 This plugin integrates with `dsh-codex-subscription`. The account-proxy format was checked against **3.6.2** source and offline fixtures:
 
@@ -61,6 +70,16 @@ If a future `dsh-codex-subscription` upgrade changes its account-vault or proxy-
 | **Manage the bridge** | Edit and save bridge bindings in **Settings → Codex Replica**; subscription login and proxies remain in **Settings → Codex subscription**. |
 
 Your account or gateway determines which models you can call. The Codex catalog defines reasoning options and capabilities for known models. [See all features →](#all-features)
+
+| Compaction that keeps context | Codex tool surface & Code Mode |
+| :---: | :---: |
+| ![Compaction and context](docs/brand/feat-compaction.webp) | ![Tool search and Code Mode](docs/brand/feat-toolsearch.webp) |
+| **Compaction**: Official prompts and triggers, rebuilding AGENTS, environment, and skills | **Tools & Code Mode**: BM25 `tool_search` for deferred tools and `exec` / `wait` for RLite |
+
+| Codex Hooks lifecycle | Multi-agent and subagents |
+| :---: | :---: |
+| ![Codex Hooks bridge](docs/brand/feat-hooks.webp) | ![Multi-agent and subagents](docs/brand/feat-multiagent.webp) |
+| **Hooks bridge**: `hooks.json` command and MCP hooks across tools, sessions, and compaction | **Multi-agent**: V1 / V2 tool surfaces and role instructions, with inherited context & proxies |
 
 ## Requirements
 
@@ -401,6 +420,8 @@ env -i PATH="$PATH" HOME="$(mktemp -d)" node tests/verify-host-matrix.mjs /path/
 - The source checkout uses a private package name for local profile links. Run `pack:npm` with a fresh staging directory to generate the public `@240xu/dsh-codex-replica` package. Do not publish the source directory directly.
 
 ## Project and support
+
+> **Mascot credit**: The whale-girl mascot shown in the README and icons is a community fan-art character (based on the "Mingyue" OC by 上善无形 and the maid whale-girl design by ZipZipPipe, CC BY-NC-SA), used here for non-commercial project illustration only. It is not an official DeepSeek mascot.
 
 - **Focused on Codex replication and protocol bridging**: no accounts or credentials are bundled, and the plugin does not take over DSH's login, quota, or model-catalog pages; subscription features reuse `dsh-codex-subscription`.
 - **Fail loudly**: subscription proxy/account failures follow the documented fail-closed chain without silently falling back to direct networking or another paid route; upstream API errors are returned as-is.

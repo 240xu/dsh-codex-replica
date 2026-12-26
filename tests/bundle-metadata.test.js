@@ -25,13 +25,14 @@ test('bundle metadata follows the DSH display and detail-document rules', async 
   await assert.rejects(stat(new URL('../docs/DETAIL.md', import.meta.url)))
 })
 
-test('bundle icon is a self-contained 36x36 SVG without a tile or text', async () => {
-  const svg = await read('icon.svg')
-  assert.ok(svg.length <= 256 * 1024)
-  assert.match(svg, /viewBox="0 0 36 36"/)
-  assert.match(svg, /width="36"/)
-  assert.match(svg, /height="36"/)
-  for (const forbidden of ['<style', '<text', '<script', '<image', '<foreignObject', '<rect']) {
-    assert.equal(svg.includes(forbidden), false, `icon must not contain ${forbidden}`)
-  }
+test('bundle icon is a square PNG mascot icon and is packed for publication', async () => {
+  const pkg = JSON.parse(await read('package.json'))
+  assert.equal(pkg.icon, './icon.png')
+  assert.equal(pkg.exports['./icon'], './icon.png')
+  assert.ok(pkg.files.includes('icon.png'))
+  const png = await readFile(new URL('../icon.png', import.meta.url))
+  assert.ok(png.length > 1024 && png.length <= 512 * 1024)
+  assert.equal(png.subarray(1, 4).toString('ascii'), 'PNG')
+  assert.equal(png.readUInt32BE(16), 256)
+  assert.equal(png.readUInt32BE(20), 256)
 })
