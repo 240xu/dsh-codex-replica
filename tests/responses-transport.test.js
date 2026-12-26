@@ -5616,3 +5616,143 @@ test('Code Mode notify and goal outputs stay attached to their own batch output 
   const firstOutputIndex = body.input.findIndex((item) => item.type === 'custom_tool_call_output')
   assert.ok(hookIndex >= 0 && hookIndex < firstOutputIndex)
 })
+
+test('streamResponses passes session turn events into cross-turn hook batch scoping', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  let captured
+  globalThis.fetch = async (_url, init) => {
+    captured = JSON.parse(init.body)
+    return sseResponse([
+      {
+        type: 'response.completed',
+        response: {
+          id: 'r-turn-scope',
+          status: 'completed',
+          output: [],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        },
+      },
+    ])
+  }
+  const hookMessage = {
+    id: 'h-late',
+    role: 'user',
+    source: {
+      kind: 'codex-hook',
+      form: 'instructions',
+      toolUseId: 'call_A',
+      placement: 'before-tool-output',
+    },
+    content: [{ type: 'text', text: 'DEV:LATE-A' }],
+  }
+  const events = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    {
+      seq: 1,
+      type: 'user/message',
+      data: {
+        id: 'u-one',
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'USER:one' }],
+      },
+    },
+    {
+      seq: 2,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'a1',
+          content: [{ type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }],
+        },
+      },
+    },
+    {
+      seq: 3,
+      type: 'tool/result',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 't-A',
+          role: 'tool',
+          toolCallId: 'call_A',
+          content: [{ type: 'text', text: 'A' }],
+        },
+      },
+    },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    { seq: 5, type: 'turn/start', data: { turn: 2 } },
+    {
+      seq: 6,
+      type: 'user/message',
+      data: {
+        id: 'u-two',
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'USER:two' }],
+      },
+    },
+    { seq: 7, type: 'user/message', data: hookMessage },
+    {
+      seq: 8,
+      type: 'assistant/message',
+      data: { turn: 2, step: 1, message: { id: 'a2', content: [{ type: 'text', text: 'FINAL' }] } },
+    },
+    { seq: 9, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+  ]
+  const session = {
+    id: 'sess-turn-scope',
+    header: { id: 'sess-turn-scope' },
+    snapshotEvents: () => events,
+    requestContext: () => ({ model: 'gpt-5.5', provider: 'mock' }),
+    requestHeader: () => ({ config: { provider: 'mock', model: 'gpt-5.5' }, tools: [] }),
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') {
+        return { get: (id) => (id === 'sess-turn-scope' ? session : undefined) }
+      }
+      return undefined
+    },
+  }
+  try {
+    for await (const _ of streamResponses(ctx, {
+      model: 'gpt-5.5',
+      sessionId: 'sess-turn-scope',
+      messages: [
+        { id: 'u-one', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:one' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }],
+        },
+        { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A' }] },
+        { id: 'u-two', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:two' }] },
+        hookMessage,
+        { id: 'a2', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+      ],
+      tools: [],
+    }, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })) { /* drain */ }
+    assert.deepEqual(captured.input.map(hookPlacementLabel), [
+      'USER:one',
+      'FC:call_A',
+      'FCO:call_A:A',
+      'USER:two',
+      'DEV:LATE-A',
+      'FINAL',
+    ])
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})

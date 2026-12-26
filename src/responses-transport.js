@@ -1818,6 +1818,58 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   ])
   const isRealUserMessage = (message) => message?.role === 'user'
     && !syntheticUserSourceKinds.has(message?.source?.kind)
+  const steerTransparentSourceKinds = new Set([
+    'codex-skills',
+    'codex-context',
+    'codex-token-budget',
+    'codex-token-budget-reminder',
+    'codex-token-budget-fallback',
+    'codex-mode',
+    'codex-goal-budget',
+    'codex-goal-objective',
+    'subagent-settled',
+    'agent-message',
+  ])
+  const turnByMessageId = new Map()
+  if (Array.isArray(config.__sessionTurnEvents)) {
+    let activeTurn
+    for (const event of config.__sessionTurnEvents) {
+      const type = event?.type
+      if (type === 'turn/start') {
+        const turn = Number(event?.data?.turn)
+        if (Number.isFinite(turn)) activeTurn = turn
+      } else if (type === 'turn/end') {
+        activeTurn = undefined
+      } else if (type === 'user/message') {
+        const id = event?.data?.id
+        if (activeTurn !== undefined && typeof id === 'string' && id.length > 0) {
+          turnByMessageId.set(id, activeTurn)
+        }
+      } else if (type === 'assistant/message' || type === 'developer/message' || type === 'tool/result') {
+        const id = event?.data?.message?.id
+        const eventTurn = Number(event?.data?.turn)
+        const resolvedTurn = Number.isFinite(eventTurn) ? eventTurn : activeTurn
+        if (resolvedTurn !== undefined && typeof id === 'string' && id.length > 0) {
+          turnByMessageId.set(id, resolvedTurn)
+        }
+      }
+    }
+  }
+  const turnForMessage = (message) => {
+    const id = typeof message?.id === 'string' && message.id.length > 0 ? message.id : undefined
+    if (id === undefined) return undefined
+    return turnByMessageId.get(id)
+  }
+  let currentWireTurn
+  let pendingSteerContextStart = null
+  const steerContextItems = new Set()
+  const finalizePendingSteerContext = () => {
+    if (pendingSteerContextStart === null) return
+    for (let itemIndex = pendingSteerContextStart; itemIndex < input.length; itemIndex += 1) {
+      steerContextItems.add(input[itemIndex])
+    }
+    pendingSteerContextStart = null
+  }
   const escapeHookPrompt = (value) => String(value)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
@@ -2074,6 +2126,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   for (; index < (options.messages?.length ?? 0); index++) {
     const message = options.messages[index]
+    finalizePendingSteerContext()
+    const messageTurn = turnForMessage(message)
+    if (messageTurn !== undefined) currentWireTurn = messageTurn
     const isCompactCheckpoint = message.source?.kind === 'compact-checkpoint'
     const isRealUser = isRealUserMessage(message)
     const isCodexHookMessage = message.role === 'user' && message.source?.kind === 'codex-hook'
@@ -2081,6 +2136,15 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       && message.source?.placement === 'before-tool-output'
       && typeof message.source?.toolUseId === 'string'
       && message.source.toolUseId.length > 0
+    const isSyntheticUserMessage = message.role === 'user'
+      && syntheticUserSourceKinds.has(message.source?.kind)
+    const isSteerTransparentMessage = steerWindowOpen
+      && latestToolCallBatch !== null
+      && isSyntheticUserMessage
+      && steerTransparentSourceKinds.has(message.source?.kind)
+      && !(messageTurn !== undefined
+        && latestToolCallBatch.turn !== undefined
+        && messageTurn !== latestToolCallBatch.turn)
     const inputLengthBeforeMessage = input.length
     if (!isAnchoredHookMessage) closeHookBlock()
     if (isCompactCheckpoint) {
@@ -2088,7 +2152,19 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       resetToolCallBatches()
     } else if (isRealUser) {
       closeHookBlock()
-      steerWindowOpen = latestToolCallBatch !== null
+      const batchTurn = latestToolCallBatch?.turn
+      if (latestToolCallBatch !== null && batchTurn !== undefined && messageTurn !== undefined) {
+        if (messageTurn === batchTurn) {
+          steerWindowOpen = true
+        } else {
+          resetToolCallBatches()
+        }
+      } else {
+        steerWindowOpen = latestToolCallBatch !== null
+      }
+    } else if (isSteerTransparentMessage) {
+      closeHookBlock()
+      pendingSteerContextStart = input.length
     } else if (!isCodexHookMessage && steerWindowOpen) {
       closeHookBlock()
       resetToolCallBatches()
@@ -2181,7 +2257,6 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           })),
         }
         input.push(promptItem)
-        hookContextItems.add(promptItem)
         continue
       }
       if (message.source?.kind === 'codex-token-budget') {
@@ -2286,8 +2361,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             content: [{ type: 'input_text', text }],
           }
           input.push(item)
-          hookContextItems.add(item)
           if (anchored) {
+            hookContextItems.add(item)
             messageHookItems.push({
               item,
               anchorCallId: message.source.toolUseId,
@@ -2473,7 +2548,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         .map((block) => String(block.id ?? ''))
         .filter((callId) => callId.length > 0)
       if (batchCallIds.length > 0) {
-        latestToolCallBatch = { callIds: batchCallIds, outputs: [] }
+        latestToolCallBatch = {
+          callIds: batchCallIds,
+          outputs: [],
+          turn: messageTurn ?? currentWireTurn,
+        }
       }
       const replayReasoning = message.source?.replayState?.response?.reasoningItems
       if (Array.isArray(replayReasoning)) {
@@ -2898,6 +2977,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   flushRliteWorldState()
   flushPendingCompaction()
+  finalizePendingSteerContext()
   // Project each contiguous before-tool-output hook block as a unit before
   // the first primary tool output of the latest assistant tool-call batch it
   // binds to. A block moves only when every anchor is unique and has exactly
@@ -2912,7 +2992,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     'tool_search_output',
   ])
   const isBarrierInputItem = (item) => {
-    if (hookContextItems.has(item) || realUserItems.has(item)) return false
+    if (hookContextItems.has(item) || realUserItems.has(item) || steerContextItems.has(item)) return false
     if (item?.type === 'message') return true
     return !crossableToolItemTypes.has(item?.type)
   }
@@ -4042,6 +4122,14 @@ export async function* streamResponses(ctx, options, config = {}) {
     ? (standaloneCompactionTurnIdFor(String(options.sessionId)) ?? hookTurnId)
     : hookTurnId
   const modelWindow = deriveSessionModelWindow(ctx, options.sessionId)
+  let sessionTurnEvents
+  if (!isAuxiliaryRequestPurpose(options.purpose)) {
+    try {
+      sessionTurnEvents = session?.snapshotEvents?.() ?? []
+    } catch {
+      sessionTurnEvents = []
+    }
+  }
   let compactionEffort
   if (options.purpose === 'compaction') {
     try {
@@ -4074,6 +4162,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       ...(modelWindow?.baseModel === undefined ? {} : { __windowBaseModel: modelWindow.baseModel }),
       ...(modelWindow?.baseEffort === undefined ? {} : { __windowBaseEffort: modelWindow.baseEffort }),
       ...(compactionEffort === undefined ? {} : { __compactionEffort: compactionEffort }),
+      ...(sessionTurnEvents === undefined ? {} : { __sessionTurnEvents: sessionTurnEvents }),
       __permissionText: permissionTextFor(promptPolicy),
       __policy: policy,
     },

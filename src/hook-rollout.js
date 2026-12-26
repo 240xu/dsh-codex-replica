@@ -739,6 +739,7 @@ function buildRolloutEntries(session, options = {}) {
   const anchoredHookBlocks = []
   const hookContextEntries = new Set()
   const realUserEntries = new Set()
+  const steerContextEntries = new Set()
   let openHookBlock = null
   let latestToolCallBatch = null
   let activeToolCallBatch = null
@@ -777,6 +778,26 @@ function buildRolloutEntries(session, options = {}) {
     'codex-goal-budget',
     'codex-goal-objective',
   ])
+  const steerTransparentSourceKinds = new Set([
+    'codex-skills',
+    'codex-context',
+    'codex-token-budget',
+    'codex-token-budget-reminder',
+    'codex-token-budget-fallback',
+    'codex-mode',
+    'codex-goal-budget',
+    'codex-goal-objective',
+    'subagent-settled',
+    'agent-message',
+  ])
+  let pendingSteerContextEntryStart = null
+  const finalizePendingSteerContext = () => {
+    if (pendingSteerContextEntryStart === null) return
+    for (let entryIndex = pendingSteerContextEntryStart; entryIndex < entries.length; entryIndex += 1) {
+      steerContextEntries.add(entries[entryIndex])
+    }
+    pendingSteerContextEntryStart = null
+  }
   let systemText = ''
   for (const event of events) {
     if (event?.type !== 'system/message') continue
@@ -1732,6 +1753,7 @@ function buildRolloutEntries(session, options = {}) {
     const timestampMs = Number.isFinite(Number(event?.time)) ? Number(event.time) : lastEventTime
     lastEventTime = timestampMs
     const currentSeq = sequenceForEvent(event, eventIndex)
+    finalizePendingSteerContext()
     if (event?.type !== undefined && SURFACE_EVENT_TYPES.has(event.type)) {
       const surfaceOp = event.surfaceOp
       if (surfaceOp === 'append' || surfaceOp === undefined) {
@@ -1845,7 +1867,17 @@ function buildRolloutEntries(session, options = {}) {
       const message = event?.data ?? {}
       const sourceKind = message?.source?.kind
       const isCodexHookSource = sourceKind === 'codex-hook'
-      if (!isCodexHookSource) leaveSteerWindow()
+      const isSteerTransparentSource = steerWindowOpen
+        && latestToolCallBatch !== null
+        && !isCodexHookSource
+        && steerTransparentSourceKinds.has(sourceKind)
+        && (latestToolCallBatch.turn === undefined
+          || latestToolCallBatch.turn === currentTurn)
+      if (!isCodexHookSource) {
+        closeHookBlock()
+        if (steerWindowOpen && !isSteerTransparentSource) resetToolCallBatches()
+        if (isSteerTransparentSource) pendingSteerContextEntryStart = entries.length
+      }
       if (sourceKind === 'codex-model-switch') {
         if (syntheticModelSwitchTurnIds.has(currentTurnId)) {
           syntheticModelSwitchTurnIds.delete(currentTurnId)
@@ -2015,7 +2047,7 @@ function buildRolloutEntries(session, options = {}) {
               ),
             })
             groupEntries.push(entry)
-            hookContextEntries.add(entry)
+            if (anchoredCallId !== undefined) hookContextEntries.add(entry)
           }
           if (anchoredCallId !== undefined && targetBatch !== undefined && groupEntries.length > 0) {
             const blockItems = groupEntries.map((entry) => ({ entry, callId: anchoredCallId }))
@@ -2053,7 +2085,6 @@ function buildRolloutEntries(session, options = {}) {
               })),
             },
           })
-          hookContextEntries.add(promptEntry)
           pushItemCompleted(currentTurnId, {
             type: 'HookPrompt',
             id: itemId,
@@ -2610,6 +2641,7 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
   }
+  finalizePendingSteerContext()
   const pendingToolResult = options.pendingToolResult
   if (pendingToolResult !== null && typeof pendingToolResult === 'object') {
     const callId = String(pendingToolResult.callId ?? '')
@@ -2697,6 +2729,7 @@ function buildRolloutEntries(session, options = {}) {
     && entry.payload?.type === 'message'
     && !hookContextEntries.has(entry)
     && !realUserEntries.has(entry)
+    && !steerContextEntries.has(entry)
   const movableHookBlocks = []
   for (const block of anchoredHookBlocks) {
     const batch = block.targetBatch
