@@ -1549,39 +1549,34 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   // replays the parent prefix and spawn call). Parent surface messages before
   // it are inherited duplicates and must not be rendered individually. The
   // parent seed may already contain relay agent-messages from earlier parent
-  // activity, so anchor the task after the inherited cut (turn events marker,
-  // explicit inherited count, parent sender, or parentInput containment).
-  const forkMessageTurn = (message) => {
-    const events = config.__sessionTurnEvents
-    if (!Array.isArray(events)) return undefined
-    const id = typeof message?.id === 'string' && message.id.length > 0 ? message.id : undefined
-    if (id === undefined) return undefined
-    let activeTurn
-    for (const event of events) {
-      const type = event?.type
-      if (type === 'turn/start') {
-        const turn = Number(event?.data?.turn)
-        if (Number.isFinite(turn)) activeTurn = turn
-      } else if (type === 'turn/end') {
-        activeTurn = undefined
-      } else if (type === 'user/message') {
-        const eventId = event?.data?.id ?? event?.data?.message?.id
-        if (eventId === id && activeTurn !== undefined) return activeTurn
-      } else if (type === 'assistant/message' || type === 'developer/message' || type === 'tool/result') {
-        const eventId = event?.data?.message?.id ?? event?.data?.id
-        const eventTurn = Number(event?.data?.turn)
-        const resolved = Number.isFinite(eventTurn) ? eventTurn : activeTurn
-        if (eventId === id && resolved !== undefined) return resolved
-      }
-    }
-    return undefined
-  }
+  // activity, so narrow the candidates by sender, inherited cut, snapshot
+  // text, and parent-history position before choosing the initial task.
   const firstChildTaskMessage = (() => {
     if (forkSnapshot === undefined || !Array.isArray(options.messages)) return undefined
     const candidates = options.messages.filter((message) =>
       message?.role === 'user' && message?.source?.kind === 'agent-message')
-    if (candidates.length <= 1) return candidates[0]
+    if (candidates.length === 0) return undefined
+    if (candidates.length === 1) return candidates[0]
+    const parentId = sessionHeader?.parentSession === undefined ? undefined : String(sessionHeader.parentSession)
+    const initialText = String(forkSnapshot.message ?? '').trim()
+    const payloadOf = (message) => agentMessagePayload(message)?.payload ?? textOfContent(message.content)
+    // 1) Sender affiliation is the hardest boundary: the initial task always
+    // comes from the parent session (or carries no sender field), while
+    // inherited relays can come from other sessions.
+    let pool = candidates
+    if (parentId !== undefined) {
+      const senderPool = candidates.filter((message) =>
+        message?.source?.senderSessionId == null
+        || String(message.source.senderSessionId) === parentId)
+      if (senderPool.length > 0) pool = senderPool
+    }
+    if (pool.length === 1) return pool[0]
     const events = Array.isArray(config.__sessionTurnEvents) ? config.__sessionTurnEvents : undefined
+    const candidateIds = new Set(candidates
+      .map((message) => (typeof message?.id === 'string' && message.id.length > 0 ? message.id : undefined))
+      .filter((id) => id !== undefined))
+    // 2) Seeded forks expose an explicit inherited cut. Use the first
+    // candidate whose user/message event lands after that cut.
     if (events !== undefined) {
       let markerIndex = -1
       for (let eventIndex = events.length - 1; eventIndex >= 0; eventIndex -= 1) {
@@ -1593,69 +1588,98 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const explicitCut = Number.isInteger(config.__forkInheritedEventCount)
         ? config.__forkInheritedEventCount
         : (Number.isInteger(config.__sessionInheritedEventCount) ? config.__sessionInheritedEventCount : undefined)
-      let ownEvents
-      if (markerIndex !== -1) ownEvents = events.slice(markerIndex + 1)
-      else if (explicitCut !== undefined && explicitCut >= 0) {
-        ownEvents = events.filter((event, eventIndex) =>
-          (Number.isInteger(event?.seq) ? event.seq : eventIndex) >= explicitCut
-          && event?.data?.inherited !== true)
-      }
-      if (ownEvents !== undefined) {
-        const ownIds = new Set()
-        let firstOwnUserEvent
+      if (markerIndex !== -1 || (explicitCut !== undefined && explicitCut >= 0)) {
+        const ownEvents = markerIndex !== -1
+          ? events.slice(markerIndex + 1)
+          : events.filter((event, eventIndex) =>
+            (Number.isInteger(event?.seq) ? event.seq : eventIndex) >= explicitCut)
+        const cutIds = new Set()
         for (const event of ownEvents) {
           if (event?.type !== 'user/message') continue
           const eventId = event?.data?.id ?? event?.data?.message?.id
-          if (typeof eventId === 'string' && eventId.length > 0) ownIds.add(eventId)
-          if (firstOwnUserEvent === undefined) firstOwnUserEvent = event
+          if (typeof eventId === 'string' && eventId.length > 0) cutIds.add(eventId)
         }
-        if (ownIds.size > 0) {
-          const ownCandidate = candidates.find((message) =>
-            typeof message?.id === 'string' && ownIds.has(message.id))
-          if (ownCandidate !== undefined) return ownCandidate
-        }
-        if (firstOwnUserEvent !== undefined) {
-          const firstId = firstOwnUserEvent?.data?.id ?? firstOwnUserEvent?.data?.message?.id
-          if (typeof firstId === 'string' && firstId.length > 0) {
-            const byFirstId = candidates.find((message) => message?.id === firstId)
-            if (byFirstId !== undefined) return byFirstId
-          }
-          const rawContent = firstOwnUserEvent?.data?.message?.content ?? firstOwnUserEvent?.data?.content
-          if (rawContent !== undefined) {
-            const eventText = textOfContent(rawContent)
-            const byText = candidates.find((message) => {
-              const parsed = agentMessagePayload(message)
-              const payload = parsed?.payload ?? textOfContent(message.content)
-              return payload.length > 0 && (eventText === payload || eventText.includes(payload))
-            })
-            if (byText !== undefined) return byText
-          }
-        }
+        const cutCandidate = candidates.find((message) =>
+          typeof message?.id === 'string' && cutIds.has(message.id))
+        if (cutCandidate !== undefined) return cutCandidate
       }
     }
-    const parentId = sessionHeader?.parentSession === undefined ? undefined : String(sessionHeader.parentSession)
-    const senderMatches = parentId === undefined ? [] : candidates.filter((message) =>
-      message?.source?.senderSessionId !== undefined && String(message.source.senderSessionId) === parentId)
-    const pool = senderMatches.length > 0 ? senderMatches : candidates
-    if (senderMatches.length > 0 && pool.length === 1) return pool[0]
-    const turns = new Map(candidates.map((message) => [message, forkMessageTurn(message)]))
-    let maxTurn
-    for (const message of options.messages) {
-      const turn = forkMessageTurn(message)
-      if (typeof turn === 'number' && (maxTurn === undefined || turn > maxTurn)) maxTurn = turn
+    // 3) Match the spawn snapshot text inside the sender-filtered pool.
+    let textMatches = pool
+    if (initialText.length > 0) {
+      const matches = pool.filter((message) => {
+        const payload = payloadOf(message)
+        return (typeof payload === 'string' && payload.includes(initialText))
+          || textOfContent(message.content).includes(initialText)
+      })
+      if (matches.length > 0) textMatches = matches
     }
-    if (maxTurn !== undefined) {
-      const atMax = pool.filter((message) => turns.get(message) === maxTurn)
-      if (atMax.length > 0) return atMax[atMax.length - 1]
+    // 4) Without a seeded marker, drop candidates whose turn already saw
+    // parent assistant/tool output or a real parent user prompt before them;
+    // those are inherited history from an earlier parent turn.
+    if (events !== undefined) {
+      const inheritedIds = new Set()
+      let sawParentContext = false
+      for (const event of events) {
+        const type = event?.type
+        if (type === 'turn/start' || type === 'turn/end') {
+          sawParentContext = false
+          continue
+        }
+        if (type === 'assistant/message' || type === 'tool/result') {
+          sawParentContext = true
+          continue
+        }
+        if (type !== 'user/message') continue
+        const eventId = event?.data?.id ?? event?.data?.message?.id
+        if (typeof eventId === 'string' && candidateIds.has(eventId)) {
+          if (sawParentContext) inheritedIds.add(eventId)
+          continue
+        }
+        const sourceKind = event?.data?.source?.kind ?? event?.data?.message?.source?.kind
+        if (sourceKind === 'user' || sourceKind === undefined) sawParentContext = true
+      }
+      const nonInherited = textMatches.filter((message) =>
+        !(typeof message?.id === 'string' && inheritedIds.has(message.id)))
+      if (nonInherited.length > 0) textMatches = nonInherited
     }
-    const parentInputJson = JSON.stringify(forkSnapshot.parentInput ?? [])
-    const fresh = pool.filter((message) => {
-      const parsed = agentMessagePayload(message)
-      const payload = parsed?.payload ?? textOfContent(message.content)
-      return typeof payload === 'string' && payload.length > 0 && !parentInputJson.includes(payload)
+    // Prefer an exact snapshot payload over a parent relay that merely
+    // contains the same task text.
+    if (initialText.length > 0 && textMatches.length > 1) {
+      const exactMatches = textMatches.filter((message) => payloadOf(message) === initialText)
+      if (exactMatches.length > 0) textMatches = exactMatches
+    }
+    // 5) The initial child task must follow the parent's real user prompt.
+    const realUserIndices = []
+    options.messages.forEach((message, messageIndex) => {
+      if (message?.role === 'user' && message?.source?.kind === 'user') realUserIndices.push(messageIndex)
     })
-    if (fresh.length > 0) return fresh[fresh.length - 1]
-    return pool[pool.length - 1] ?? candidates[0]
+    if (realUserIndices.length > 0) {
+      const firstRealUserIndex = realUserIndices[0]
+      const lastRealUserIndex = realUserIndices[realUserIndices.length - 1]
+      const afterLast = textMatches.filter((message) => options.messages.indexOf(message) > lastRealUserIndex)
+      if (afterLast.length > 0) {
+        textMatches = afterLast
+      } else {
+        const afterFirst = textMatches.filter((message) => options.messages.indexOf(message) > firstRealUserIndex)
+        if (afterFirst.length > 0) textMatches = afterFirst
+      }
+    }
+    // Candidates separated from later ones by assistant/tool turns belong to
+    // completed earlier turns (e.g. inherited parent relays that repeated the
+    // same text); keep only candidates after the last completed-turn separator.
+    const positions = textMatches.map((message) => options.messages.indexOf(message)).sort((a, b) => a - b)
+    let cutAfterPos = -1
+    for (let positionIndex = 0; positionIndex + 1 < positions.length; positionIndex += 1) {
+      const between = options.messages.slice(positions[positionIndex] + 1, positions[positionIndex + 1])
+      if (between.some((item) => item?.role === 'assistant' || item?.role === 'tool')) {
+        cutAfterPos = positions[positionIndex]
+      }
+    }
+    if (cutAfterPos !== -1) {
+      textMatches = textMatches.filter((message) => options.messages.indexOf(message) > cutAfterPos)
+    }
+    return textMatches[0] ?? pool[0] ?? candidates[0]
   })()
   // Codex omits reasoning.effort when neither the turn nor the catalog sets it.
   const defaultEffort = modelProfile?.defaultReasoningLevel ?? undefined
@@ -2256,14 +2280,28 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     const taskText = typeof payload === 'string' && payload.length > 0
       ? payload
       : String(forkSnapshot.message ?? '')
-    input.push(v2AgentMessageItem({
-      kind: 'NEW_TASK',
-      format: forkSnapshot.messageFormat === 'plaintext' ? 'plaintext' : 'encrypted',
-      payload: taskText,
-      author,
-      recipient,
-      seed: `${spawnItem.call_id}:${taskText}`,
-    }))
+    const deliveries = parseV2Deliveries(taskText)
+    if (deliveries !== undefined) {
+      for (const [deliveryIndex, delivery] of deliveries.entries()) {
+        input.push(v2AgentMessageItem({
+          kind: delivery.kind,
+          format: delivery.plaintext ? 'plaintext' : 'encrypted',
+          payload: delivery.payload,
+          author,
+          recipient,
+          seed: `${delivery.kind}:${delivery.payload}:${deliveryIndex}`,
+        }))
+      }
+    } else {
+      input.push(v2AgentMessageItem({
+        kind: 'NEW_TASK',
+        format: forkSnapshot.messageFormat === 'plaintext' ? 'plaintext' : 'encrypted',
+        payload: taskText,
+        author,
+        recipient,
+        seed: `${spawnItem.call_id}:${taskText}`,
+      }))
+    }
   }
 
   if (forkSnapshot !== undefined && firstChildTaskMessage === undefined) {

@@ -6102,6 +6102,811 @@ test('fork child ignores inherited parent agent-message and anchors NEW_TASK to 
   }
 })
 
+function buildForkV2ChildRequest({
+  parentId,
+  childId,
+  taskMessage,
+  messages,
+  events,
+  parentInput,
+}) {
+  rememberRequestInput(parentId, parentInput ?? [
+    { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'BASE' }] },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: `parent prompt ${parentId}` }] },
+  ])
+  rememberResponseToolItems(parentId, [{
+    type: 'function_call',
+    id: 'fc_spawn',
+    call_id: 'call_spawn_1',
+    name: 'spawn_agent',
+    namespace: 'collaboration',
+    arguments: JSON.stringify({ task_name: 'worker', message: taskMessage }),
+    status: 'completed',
+  }])
+  captureChildForkSnapshot({
+    childId,
+    parentSessionId: parentId,
+    callId: 'call_spawn_1',
+    taskName: 'worker',
+    taskPath: '/root/worker',
+    message: taskMessage,
+    authorPath: '/root',
+    fork: true,
+  })
+  return buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: childId,
+    messages,
+    tools: [],
+  }, {
+    skillsInstructions: false,
+    toolsContext: true,
+    __sessionHeader: {
+      id: childId,
+      parentSession: parentId,
+      origin: 'subagent',
+      delegationDepth: 1,
+    },
+    __sessionTurnEvents: events,
+    __state: { sessions: new Map([[parentId, { contextWindowId: 'ctx-parent' }], [childId, {}]]) },
+  })
+}
+
+function forkV2AgentMessage(id, senderSessionId, text) {
+  return {
+    id,
+    role: 'user',
+    source: { kind: 'agent-message', form: 'relay', senderSessionId },
+    content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text }],
+  }
+}
+
+function forkV2DeliveriesMessage(id, senderSessionId, deliveries) {
+  return forkV2AgentMessage(
+    id,
+    senderSessionId,
+    `[[codex-v2-deliveries:${JSON.stringify(deliveries)}]]`,
+  )
+}
+
+function forkV2TaskOwnerEvents({ childContextId, taskId, followUpIds = [], extraEvents = [] }) {
+  const events = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    {
+      seq: 1,
+      type: 'user/message',
+      data: {
+        id: childContextId,
+        role: 'user',
+        source: { kind: 'codex-context' },
+        content: [{ type: 'text', text: '<environment_context>child</environment_context>' }],
+      },
+    },
+    { seq: 2, type: 'user/message', data: { id: taskId, role: 'user' } },
+  ]
+  let seq = 3
+  for (const extra of extraEvents) events.push({ ...extra, seq: seq++ })
+  events.push({ seq: seq++, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  events.push({ seq: seq++, type: 'session/end-seed', data: {} })
+  events.push({ seq: seq++, type: 'turn/start', data: { turn: 2 } })
+  for (const followUpId of followUpIds) {
+    events.push({ seq: seq++, type: 'user/message', data: { id: followUpId, role: 'user' } })
+  }
+  events.push({
+    seq: seq++,
+    type: 'assistant/message',
+    data: { turn: 2, step: 1, message: { id: 'child-final', content: [{ type: 'text', text: 'DONE' }] } },
+  })
+  events.push({ seq: seq++, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  return events
+}
+
+test('fork child keeps initial NEW_TASK and expands a later v2 deliveries envelope', () => {
+  const parentId = 'fork-v2-envelope-parent'
+  const childId = 'fork-v2-envelope-child'
+  const taskId = 'fork-v2-envelope-task'
+  const deliveryId = 'fork-v2-envelope-delivery'
+  try {
+    const body = buildForkV2ChildRequest({
+      parentId,
+      childId,
+      taskMessage: 'Reply with exactly CHILD-OK. Do not call any tools.',
+      messages: [
+        {
+          id: 'fork-v2-envelope-ctx',
+          role: 'user',
+          source: { kind: 'codex-context' },
+          content: [{ type: 'text', text: '<environment_context>child</environment_context>' }],
+        },
+        forkV2AgentMessage(taskId, parentId, 'Reply with exactly CHILD-OK. Do not call any tools.'),
+        forkV2DeliveriesMessage(deliveryId, parentId, [
+          { kind: 'NEW_TASK', payload: 'Reply with exactly SECOND-OK. Do not call any tools.', plaintext: false },
+        ]),
+      ],
+      events: forkV2TaskOwnerEvents({
+        childContextId: 'fork-v2-envelope-ctx',
+        taskId,
+        followUpIds: [deliveryId],
+        extraEvents: [{
+          type: 'assistant/message',
+          data: { turn: 1, step: 1, message: { id: 'child-reply', content: [{ type: 'text', text: 'CHILD-OK' }] } },
+        }],
+      }),
+    })
+    const agentMessages = body.input.filter((item) => item.type === 'agent_message')
+    const initial = agentMessages.find((item) => String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+      && item.content?.some((part) => part?.encrypted_content === 'Reply with exactly CHILD-OK. Do not call any tools.'))
+    const delivery = agentMessages.find((item) => String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+      && item.content?.some((part) => part?.encrypted_content === 'Reply with exactly SECOND-OK. Do not call any tools.'))
+    assert.ok(initial, 'initial task is rendered as NEW_TASK')
+    assert.ok(delivery, 'delivery envelope is expanded into its own NEW_TASK')
+    assert.ok(body.input.indexOf(initial) < body.input.indexOf(delivery), 'initial task precedes the delivery')
+    assert.equal(
+      agentMessages.some((item) => item.content?.some((part) => String(part?.encrypted_content ?? part?.text ?? '').includes('[[codex-v2-deliveries:'))),
+      false,
+      'raw delivery envelope is not leaked into payload',
+    )
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
+test('fork child keeps assistant reply and expands later delivery envelopes in order', () => {
+  const parentId = 'fork-v2-assistant-parent'
+  const childId = 'fork-v2-assistant-child'
+  const taskId = 'fork-v2-assistant-task'
+  const messageId = 'fork-v2-assistant-delivery-message'
+  const followUpId = 'fork-v2-assistant-delivery-task'
+  try {
+    const body = buildForkV2ChildRequest({
+      parentId,
+      childId,
+      taskMessage: 'Reply with exactly CHILD-OK. Do not call any tools.',
+      messages: [
+        {
+          id: 'fork-v2-assistant-ctx',
+          role: 'user',
+          source: { kind: 'codex-context' },
+          content: [{ type: 'text', text: '<environment_context>child</environment_context>' }],
+        },
+        forkV2AgentMessage(taskId, parentId, 'Reply with exactly CHILD-OK. Do not call any tools.'),
+        {
+          id: 'child-assistant-ok',
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'text', text: 'CHILD-OK' }],
+        },
+        forkV2DeliveriesMessage(messageId, parentId, [
+          { kind: 'MESSAGE', payload: 'QUEUED-MSG', plaintext: false },
+        ]),
+        forkV2DeliveriesMessage(followUpId, parentId, [
+          { kind: 'NEW_TASK', payload: 'Reply with exactly SECOND-OK. Do not call any tools.', plaintext: false },
+        ]),
+      ],
+      events: forkV2TaskOwnerEvents({
+        childContextId: 'fork-v2-assistant-ctx',
+        taskId,
+        followUpIds: [messageId, followUpId],
+        extraEvents: [{
+          type: 'assistant/message',
+          data: { turn: 1, step: 1, message: { id: 'child-assistant-ok', content: [{ type: 'text', text: 'CHILD-OK' }] } },
+        }],
+      }),
+    })
+    const indexOfItem = (predicate) => body.input.findIndex(predicate)
+    const initialIndex = indexOfItem((item) => item.type === 'agent_message'
+      && String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+      && item.content?.some((part) => part?.encrypted_content === 'Reply with exactly CHILD-OK. Do not call any tools.'))
+    const assistantIndex = indexOfItem((item) => item.type === 'message' && item.role === 'assistant'
+      && (item.content ?? []).some((part) => part?.text === 'CHILD-OK'))
+    const messageIndex = indexOfItem((item) => item.type === 'agent_message'
+      && String(item.content?.[0]?.text ?? '').includes('Message Type: MESSAGE')
+      && item.content?.some((part) => part?.encrypted_content === 'QUEUED-MSG'))
+    const followUpIndex = indexOfItem((item) => item.type === 'agent_message'
+      && String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+      && item.content?.some((part) => part?.encrypted_content === 'Reply with exactly SECOND-OK. Do not call any tools.'))
+    assert.notEqual(initialIndex, -1, 'initial task is rendered once')
+    assert.notEqual(assistantIndex, -1, 'child assistant reply is retained')
+    assert.notEqual(messageIndex, -1, 'first delivery envelope is expanded')
+    assert.notEqual(followUpIndex, -1, 'second delivery envelope is expanded')
+    assert.ok(initialIndex < assistantIndex && assistantIndex < messageIndex && messageIndex < followUpIndex,
+      'child history keeps initial task, assistant reply, then deliveries in order')
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
+test('fork child keeps tool calls, aborted output, turn_aborted marker, and follow-up delivery', () => {
+  const parentId = 'fork-v2-interrupt-parent'
+  const childId = 'fork-v2-interrupt-child'
+  const taskId = 'fork-v2-interrupt-task'
+  const followUpId = 'fork-v2-interrupt-delivery'
+  try {
+    const body = buildForkV2ChildRequest({
+      parentId,
+      childId,
+      taskMessage: 'Wait for interrupt.',
+      messages: [
+        {
+          id: 'fork-v2-interrupt-ctx',
+          role: 'user',
+          source: { kind: 'codex-context' },
+          content: [{ type: 'text', text: '<environment_context>child</environment_context>' }],
+        },
+        forkV2AgentMessage(taskId, parentId, 'Wait for interrupt.'),
+        {
+          id: 'child-tool-assistant',
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [
+            { type: 'tool-call', id: 'call_child_send_1', name: 'send_message', arguments: '{"target":"/root","message":"CHILD-STARTED"}' },
+            { type: 'tool-call', id: 'call_child_sleep_1', name: 'sleep', arguments: '{"duration_ms":30000}' },
+          ],
+        },
+        {
+          role: 'tool',
+          toolCallId: 'call_child_send_1',
+          content: [{ type: 'text', text: '' }],
+        },
+        {
+          role: 'tool',
+          toolCallId: 'call_child_sleep_1',
+          isError: true,
+          content: [{ type: 'text', text: 'Error: tool call aborted' }],
+        },
+        forkV2DeliveriesMessage(followUpId, parentId, [
+          { kind: 'NEW_TASK', payload: 'Reply with exactly AFTER-INTERRUPT. Do not call any tools.', plaintext: false },
+        ]),
+      ],
+      events: forkV2TaskOwnerEvents({
+        childContextId: 'fork-v2-interrupt-ctx',
+        taskId,
+        followUpIds: [followUpId],
+        extraEvents: [
+          {
+            type: 'assistant/message',
+            data: {
+              turn: 1,
+              step: 1,
+              message: {
+                id: 'child-tool-assistant',
+                content: [
+                  { type: 'tool-call', id: 'call_child_send_1', name: 'send_message', arguments: '{"target":"/root","message":"CHILD-STARTED"}' },
+                  { type: 'tool-call', id: 'call_child_sleep_1', name: 'sleep', arguments: '{"duration_ms":30000}' },
+                ],
+              },
+            },
+          },
+          {
+            type: 'tool/result',
+            data: {
+              turn: 1,
+              step: 1,
+              message: { id: 'tool-send', role: 'tool', toolCallId: 'call_child_send_1', content: [{ type: 'text', text: '' }] },
+            },
+          },
+          {
+            type: 'tool/result',
+            data: {
+              turn: 1,
+              step: 1,
+              message: { id: 'tool-sleep', role: 'tool', toolCallId: 'call_child_sleep_1', isError: true, content: [{ type: 'text', text: 'Error: tool call aborted' }] },
+            },
+          },
+          {
+            type: 'turn/end',
+            data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'parent' } } },
+          },
+        ],
+      }),
+    })
+    const initialIndex = body.input.findIndex((item) => item.type === 'agent_message'
+      && String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+      && item.content?.some((part) => part?.encrypted_content === 'Wait for interrupt.'))
+    assert.notEqual(initialIndex, -1, 'initial NEW_TASK is rendered')
+    const suffix = body.input.slice(initialIndex + 1).map((item) => {
+      if (item.type === 'function_call') return `FC:${item.call_id}`
+      if (item.type === 'function_call_output') return `FCO:${item.call_id}:${item.output}`
+      if (item.type === 'message' && item.role === 'developer' && String(item.content?.[0]?.text ?? '').startsWith('<turn_aborted>')) return 'DEV:turn_aborted'
+      if (item.type === 'agent_message') {
+        const payload = item.content?.find((part) => part?.type === 'encrypted_content')?.encrypted_content
+        return `AM:${payload}`
+      }
+      return `OTHER:${item.type}`
+    })
+    assert.deepEqual(suffix, [
+      'FC:call_child_send_1',
+      'FC:call_child_sleep_1',
+      'FCO:call_child_send_1:',
+      'FCO:call_child_sleep_1:aborted by user after 0.0s',
+      'DEV:turn_aborted',
+      'AM:Reply with exactly AFTER-INTERRUPT. Do not call any tools.',
+    ])
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
+test('fork child matches initial task from snapshot text before inherited old agent message', () => {
+  const taskMark = 'REAL_CHILD_TASK_MARK'
+  const oldPayload = 'OLD_PARENT_AGENT_MSG'
+  const cases = [
+    {
+      name: 'inherited old agent message in an earlier turn with events',
+      taskPayload: taskMark,
+      withEvents: true,
+      oldSender: 'other-session',
+    },
+    {
+      name: 'no turn events with both senders matching the parent',
+      taskPayload: taskMark,
+      withEvents: false,
+      oldSender: 'fork-c-group-parent-noevents',
+    },
+    {
+      name: 'envelope-encoded initial task with inherited old agent message',
+      taskPayload: `[[codex-v2-deliveries:${JSON.stringify([
+        { kind: 'NEW_TASK', payload: taskMark, plaintext: false },
+      ])}]]`,
+      withEvents: true,
+      oldSender: 'other-session',
+    },
+  ]
+  for (const entry of cases) {
+    const suffix = entry.withEvents ? 'events' : 'noevents'
+    const parentId = `fork-c-group-parent-${suffix}`
+    const childId = `fork-c-group-child-${suffix}`
+    const oldSender = entry.oldSender === 'fork-c-group-parent-noevents' ? parentId : entry.oldSender
+    try {
+      const oldMessage = {
+        id: `fork-c-group-old-${suffix}`,
+        role: 'user',
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: oldSender },
+        content: [{ type: 'text', text: 'Agent other sent a message: ' }, { type: 'text', text: oldPayload }],
+      }
+      const realTaskMessage = {
+        id: `fork-c-group-task-${suffix}`,
+        role: 'user',
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId },
+        content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: entry.taskPayload }],
+      }
+      const events = entry.withEvents
+        ? [
+          { seq: 0, type: 'turn/start', data: { turn: 1 } },
+          {
+            seq: 1,
+            type: 'user/message',
+            data: {
+              id: `fork-c-group-parent-q-${suffix}`,
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: 'PARENT_Q' }],
+            },
+          },
+          {
+            seq: 2,
+            type: 'assistant/message',
+            data: {
+              turn: 1,
+              step: 1,
+              message: {
+                id: `fork-c-group-parent-a-${suffix}`,
+                content: [{ type: 'text', text: 'PARENT_ANS' }],
+              },
+            },
+          },
+          {
+            seq: 3,
+            type: 'user/message',
+            data: {
+              id: oldMessage.id,
+              role: 'user',
+              source: oldMessage.source,
+              content: oldMessage.content,
+            },
+          },
+          { seq: 4, type: 'session/end-seed', data: {} },
+          { seq: 5, type: 'turn/start', data: { turn: 2 } },
+          {
+            seq: 6,
+            type: 'user/message',
+            data: {
+              id: realTaskMessage.id,
+              role: 'user',
+              source: realTaskMessage.source,
+              content: realTaskMessage.content,
+            },
+          },
+          { seq: 7, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+        ]
+        : undefined
+      const body = buildForkV2ChildRequest({
+        parentId,
+        childId,
+        taskMessage: taskMark,
+        messages: [
+          {
+            id: `fork-c-group-parent-q-${suffix}`,
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'PARENT_Q' }],
+          },
+          {
+            id: `fork-c-group-parent-a-${suffix}`,
+            role: 'assistant',
+            source: { kind: 'model' },
+            content: [{ type: 'text', text: 'PARENT_ANS' }],
+          },
+          oldMessage,
+          realTaskMessage,
+        ],
+        events,
+      })
+      const initialTask = body.input.find((item) => item.type === 'agent_message'
+        && String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+        && item.content?.some((part) => part?.encrypted_content === taskMark))
+      assert.ok(initialTask, `${entry.name}: NEW_TASK uses the snapshot initial task`)
+      const oldAgentMessages = body.input.filter((item) => item.type === 'agent_message'
+        && JSON.stringify(item).includes(oldPayload))
+      assert.equal(oldAgentMessages.length, 0, `${entry.name}: inherited old agent message is not selected`)
+      assert.equal(
+        body.input.some((item) => JSON.stringify(item).includes('[[codex-v2-deliveries:')),
+        false,
+        `${entry.name}: raw delivery envelope is not leaked`,
+      )
+    } finally {
+      resetForkHistoryForTests()
+    }
+  }
+})
+
+const forkV2Sequenced = (events) => events.map((event, seq) => ({ seq, ...event }))
+
+test('fork child picks initial task over inherited old agent-message in earlier turn', () => {
+  const parentId = 'fork-c-group-events-parent'
+  const childId = 'fork-c-group-events-child'
+  const oldMessage = forkV2AgentMessage('fork-c-group-events-old', 'other-session', 'OLD_PARENT_AGENT_MSG')
+  const taskMessage = forkV2AgentMessage('fork-c-group-events-task', parentId, 'REAL_CHILD_TASK_MARK')
+  try {
+    const body = buildForkV2ChildRequest({
+      parentId,
+      childId,
+      taskMessage: 'REAL_CHILD_TASK_MARK',
+      messages: [
+        {
+          id: 'fork-c-group-events-parent-q',
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'PARENT_Q' }],
+        },
+        {
+          id: 'fork-c-group-events-parent-a',
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'text', text: 'PARENT_ANS' }],
+        },
+        oldMessage,
+        taskMessage,
+      ],
+      events: forkV2Sequenced([
+        { type: 'turn/start', data: { turn: 1 } },
+        {
+          type: 'user/message',
+          data: {
+            id: 'fork-c-group-events-parent-q',
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'PARENT_Q' }],
+          },
+        },
+        {
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            step: 1,
+            message: { id: 'fork-c-group-events-parent-a', content: [{ type: 'text', text: 'PARENT_ANS' }] },
+          },
+        },
+        {
+          type: 'user/message',
+          data: { id: oldMessage.id, role: 'user', source: oldMessage.source, content: oldMessage.content },
+        },
+        { type: 'session/end-seed', data: {} },
+        { type: 'turn/start', data: { turn: 2 } },
+        {
+          type: 'user/message',
+          data: { id: taskMessage.id, role: 'user', source: taskMessage.source, content: taskMessage.content },
+        },
+        { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+      ]),
+    })
+    const initial = body.input.find((item) => item.type === 'agent_message'
+      && String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+      && item.content?.some((part) => part?.encrypted_content === 'REAL_CHILD_TASK_MARK'))
+    assert.ok(initial, 'initial task is rendered as NEW_TASK')
+    assert.equal(
+      body.input.some((item) => item.type === 'agent_message' && JSON.stringify(item).includes('OLD_PARENT_AGENT_MSG')),
+      false,
+      'inherited old agent message is not selected',
+    )
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
+test('fork child picks newer task without turn events when both senders are the parent', () => {
+  const parentId = 'fork-same-sender-parent'
+  const childId = 'fork-same-sender-child'
+  try {
+    const body = buildForkV2ChildRequest({
+      parentId,
+      childId,
+      taskMessage: 'REAL_CHILD_TASK_MARK',
+      messages: [
+        {
+          id: 'fork-same-sender-parent-q',
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'PARENT_Q' }],
+        },
+        forkV2AgentMessage('fork-same-sender-old', parentId, 'OLD_PARENT_AGENT_MSG'),
+        forkV2AgentMessage('fork-same-sender-task', parentId, 'REAL_CHILD_TASK_MARK'),
+      ],
+    })
+    const initial = body.input.find((item) => item.type === 'agent_message'
+      && String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+      && item.content?.some((part) => part?.encrypted_content === 'REAL_CHILD_TASK_MARK'))
+    assert.ok(initial, 'initial task is rendered as NEW_TASK')
+    assert.equal(
+      body.input.some((item) => item.type === 'agent_message' && JSON.stringify(item).includes('OLD_PARENT_AGENT_MSG')),
+      false,
+      'old parent-sent agent message is not selected',
+    )
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
+test('fork child ignores same-text inherited old relay before the real task', () => {
+  const taskText = 'Reply with exactly CHILD-OK. Do not call any tools.'
+  const oldText = `OLD relay text: ${taskText}`
+  const cases = [
+    {
+      name: 'events, old sender other-session, old after parent prompt in turn 1',
+      sender: 'other-session',
+      withEvents: true,
+      oldBeforeParentPrompt: false,
+    },
+    {
+      name: 'events, old sender parent, old after parent prompt in turn 1',
+      sender: 'parent',
+      withEvents: true,
+      oldBeforeParentPrompt: false,
+    },
+    {
+      name: 'no events, old sender parent before parent prompt',
+      sender: 'parent',
+      withEvents: false,
+      oldBeforeParentPrompt: true,
+    },
+  ]
+  for (const entry of cases) {
+    const slot = entry.withEvents ? (entry.sender === 'parent' ? 'p' : 'o') : 'n'
+    const parentId = `fork-reverse-parent-${slot}`
+    const childId = `fork-reverse-child-${slot}`
+    const oldSender = entry.sender === 'parent' ? parentId : entry.sender
+    try {
+      const oldMessage = forkV2AgentMessage(`fork-reverse-old-${slot}`, oldSender, oldText)
+      const taskMessage = forkV2AgentMessage(`fork-reverse-task-${slot}`, parentId, taskText)
+      const parentQuestion = {
+        id: `fork-reverse-parent-q-${slot}`,
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'PARENT_Q' }],
+      }
+      const parentAssistant = {
+        id: `fork-reverse-parent-a-${slot}`,
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'text', text: 'PARENT_ANS' }],
+      }
+      const messages = entry.oldBeforeParentPrompt
+        ? [oldMessage, parentQuestion, parentAssistant, taskMessage]
+        : [parentQuestion, parentAssistant, oldMessage, taskMessage]
+      const events = entry.withEvents
+        ? forkV2Sequenced([
+          { type: 'turn/start', data: { turn: 1 } },
+          {
+            type: 'user/message',
+            data: {
+              id: parentQuestion.id,
+              role: 'user',
+              source: parentQuestion.source,
+              content: parentQuestion.content,
+            },
+          },
+          {
+            type: 'assistant/message',
+            data: {
+              turn: 1,
+              step: 1,
+              message: { id: parentAssistant.id, content: parentAssistant.content },
+            },
+          },
+          {
+            type: 'user/message',
+            data: { id: oldMessage.id, role: 'user', source: oldMessage.source, content: oldMessage.content },
+          },
+          { type: 'session/end-seed', data: {} },
+          { type: 'turn/start', data: { turn: 2 } },
+          {
+            type: 'user/message',
+            data: { id: taskMessage.id, role: 'user', source: taskMessage.source, content: taskMessage.content },
+          },
+          { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+        ])
+        : undefined
+      const body = buildForkV2ChildRequest({
+        parentId,
+        childId,
+        taskMessage: taskText,
+        messages,
+        events,
+      })
+      const initial = body.input.find((item) => item.type === 'agent_message'
+        && String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+        && item.content?.some((part) => part?.encrypted_content === taskText))
+      assert.ok(initial, `${entry.name}: real initial task is rendered as NEW_TASK`)
+      assert.equal(
+        body.input.some((item) => item.type === 'agent_message' && JSON.stringify(item).includes('OLD relay text:')),
+        false,
+        `${entry.name}: same-text inherited old relay is not selected`,
+      )
+    } finally {
+      resetForkHistoryForTests()
+    }
+  }
+})
+
+test('fork child picks initial task A over later delivery envelope without markers', () => {
+  const parentId = 'fork-no-seed-multiturn-parent'
+  const childId = 'fork-no-seed-multiturn-child'
+  const taskText = 'Reply with exactly CHILD-OK. Do not call any tools.'
+  const taskMessage = forkV2AgentMessage('fork-no-seed-task', parentId, taskText)
+  const deliveryMessage = forkV2DeliveriesMessage('fork-no-seed-delivery', parentId, [
+    { kind: 'MESSAGE', payload: 'QUEUED-MSG', plaintext: false },
+    { kind: 'NEW_TASK', payload: 'Reply with exactly SECOND-OK. Do not call any tools.', plaintext: false },
+  ])
+  try {
+    const body = buildForkV2ChildRequest({
+      parentId,
+      childId,
+      taskMessage: taskText,
+      messages: [
+        taskMessage,
+        {
+          id: 'fork-no-seed-assistant-initial',
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'text', text: 'CHILD-OK' }],
+        },
+        deliveryMessage,
+      ],
+      events: forkV2Sequenced([
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { id: taskMessage.id, role: 'user', source: taskMessage.source, content: taskMessage.content } },
+        {
+          type: 'assistant/message',
+          data: { turn: 1, step: 1, message: { id: 'fork-no-seed-assistant-initial', content: [{ type: 'text', text: 'CHILD-OK' }] } },
+        },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+        { type: 'session/end-seed', data: {} },
+        { type: 'turn/start', data: { turn: 2 } },
+        { type: 'user/message', data: { id: deliveryMessage.id, role: 'user', source: deliveryMessage.source, content: deliveryMessage.content } },
+        { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+      ]),
+    })
+    const indices = body.input.map((item, index) => {
+      if (item.type === 'agent_message' && String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+        && item.content?.some((part) => part?.encrypted_content === taskText)) return { kind: 'initial', index }
+      if (item.type === 'message' && item.role === 'assistant') return { kind: 'assistant', index }
+      if (item.type === 'agent_message' && String(item.content?.[0]?.text ?? '').includes('Message Type: MESSAGE')
+        && item.content?.some((part) => part?.encrypted_content === 'QUEUED-MSG')) return { kind: 'delivery', index }
+      return undefined
+    }).filter(Boolean)
+    assert.deepEqual(indices.map((entry) => entry.kind), ['initial', 'assistant', 'delivery'])
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
+test('fork child selects initial task A among old parent message and later delivery envelope', () => {
+  const parentId = 'fork-old-task-delivery-parent'
+  const childId = 'fork-old-task-delivery-child'
+  const taskText = 'Reply with exactly CHILD-OK. Do not call any tools.'
+  const oldMessage = forkV2AgentMessage('fork-old-task-delivery-old', parentId, 'OLD_PARENT_AGENT_MSG')
+  const taskMessage = forkV2DeliveriesMessage('fork-old-task-delivery-task', parentId, [
+    { kind: 'NEW_TASK', payload: taskText, plaintext: false },
+  ])
+  const deliveryMessage = forkV2DeliveriesMessage('fork-old-task-delivery-followup', parentId, [
+    { kind: 'MESSAGE', payload: 'QUEUED-MSG', plaintext: false },
+  ])
+  try {
+    const body = buildForkV2ChildRequest({
+      parentId,
+      childId,
+      taskMessage: taskText,
+      messages: [
+        oldMessage,
+        taskMessage,
+        {
+          id: 'fork-old-task-delivery-assistant',
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'text', text: 'CHILD-OK' }],
+        },
+        deliveryMessage,
+      ],
+      events: forkV2Sequenced([
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { id: oldMessage.id, role: 'user', source: oldMessage.source, content: oldMessage.content } },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+        { type: 'turn/start', data: { turn: 2 } },
+        { type: 'user/message', data: { id: taskMessage.id, role: 'user', source: taskMessage.source, content: taskMessage.content } },
+        {
+          type: 'assistant/message',
+          data: { turn: 2, step: 1, message: { id: 'fork-old-task-delivery-assistant', content: [{ type: 'text', text: 'CHILD-OK' }] } },
+        },
+        { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+        { type: 'turn/start', data: { turn: 3 } },
+        { type: 'user/message', data: { id: deliveryMessage.id, role: 'user', source: deliveryMessage.source, content: deliveryMessage.content } },
+        { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } },
+      ]),
+    })
+    const kinds = body.input.map((item) => {
+      if (item.type === 'message' && item.role === 'assistant') return 'assistant'
+      if (item.type !== 'agent_message') return undefined
+      const header = String(item.content?.[0]?.text ?? '')
+      const payload = item.content?.find((part) => part?.type === 'encrypted_content')?.encrypted_content
+      if (header.includes('Message Type: NEW_TASK') && payload === taskText) return 'initial'
+      if (header.includes('Message Type: MESSAGE') && payload === 'QUEUED-MSG') return 'delivery'
+      if (header.includes('Message Type: NEW_TASK') && payload === 'OLD_PARENT_AGENT_MSG') return 'old'
+      return undefined
+    }).filter(Boolean)
+    assert.deepEqual(kinds, ['initial', 'assistant', 'delivery'])
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
+test('fork child skips prior-turn same-text relay separated by assistant without events', () => {
+  const parentId = 'fork-bare-boundary-parent'
+  const childId = 'fork-bare-boundary-child'
+  try {
+    const body = buildForkV2ChildRequest({
+      parentId,
+      childId,
+      taskMessage: 'Reply CHILD-OK',
+      messages: [
+        forkV2AgentMessage('fork-bare-boundary-old', parentId, 'Reply CHILD-OK'),
+        {
+          id: 'fork-bare-boundary-parent-assistant',
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'text', text: 'PARENT-ASSISTANT' }],
+        },
+        forkV2AgentMessage('fork-bare-boundary-task', parentId, 'Reply CHILD-OK'),
+      ],
+    })
+    const agentMessages = body.input.filter((item) => item.type === 'agent_message')
+    assert.equal(agentMessages.length, 1, 'only the real initial task is rendered as agent_message')
+    assert.ok(String(agentMessages[0].content?.[0]?.text ?? '').includes('Message Type: NEW_TASK'))
+    assert.ok(agentMessages[0].content?.some((part) => part?.encrypted_content === 'Reply CHILD-OK'))
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
 const plainHookLabel = (item) => {
   if (item?.type === 'function_call_output' && item.name === 'thread_hint') return 'FCO:thread_hint'
   return hookPlacementLabel(item)
