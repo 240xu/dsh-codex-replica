@@ -62,34 +62,189 @@ const BLOCKING_EXIT2_EVENTS = new Set([
   'PreToolUse', 'PermissionRequest', 'PostToolUse', 'UserPromptSubmit', 'Stop', 'SubagentStop',
 ])
 
-const activeHookProcesses = new Set()
-const asyncHookRunningByKey = new Map()
-const asyncHookQueue = []
-let hookRuntimeDisposed = false
-const pendingAsyncHookResults = new Map()
-const subagentStartContexts = new Map()
-const subagentStartBlocked = new Map()
+const SESSION_START_SOURCES = new Set(['startup', 'resume', 'clear', 'compact', 'fork'])
+const MAX_SESSION_OWNERS = 1000
+const MAX_ASYNC_HOOKS_PER_KEY = 8
 
-function queueAsyncHookResult(threadId, parsed) {
-  if (threadId === undefined || threadId === null) return
-  const key = String(threadId)
-  if (key.length === 0) return
-  const texts = []
-  if (typeof parsed.additionalContext === 'string' && parsed.additionalContext.length > 0) texts.push(parsed.additionalContext)
-  if (texts.length === 0) return
-  let entry = pendingAsyncHookResults.get(key)
-  if (entry === undefined) {
-    entry = []
-    pendingAsyncHookResults.set(key, entry)
+// Every registerHooks() call owns one runtime state object. Event listeners
+// close over their own runtime; context-free exports route to the runtime that
+// last observed the session (or the most recently registered live runtime).
+const hookRuntimes = new Set()
+const hookRuntimeByCtx = new WeakMap()
+const hookSessionOwners = new Map()
+let standaloneHookRuntime
+
+function createHookRuntimeState(ownerCtx = null) {
+  const runtime = {
+    ctx: ownerCtx,
+    env: null,
+    disposed: false,
+    activeProcesses: new Set(),
+    asyncHookRunningByKey: new Map(),
+    asyncHookQueue: [],
+    pendingAsyncHookResults: new Map(),
+    subagentStartContexts: new Map(),
+    subagentStartBlocked: new Map(),
+    pendingSessionStartSources: new Map(),
+    directCompactionHookIds: new Set(),
+    directCompactionSessionSkips: new Map(),
+    hookInputRewrites: new Map(),
+    queueAsyncHookResult(threadId, parsed) {
+      if (runtime.disposed) return
+      if (threadId === undefined || threadId === null) return
+      const key = String(threadId)
+      if (key.length === 0) return
+      const texts = []
+      if (typeof parsed.additionalContext === 'string' && parsed.additionalContext.length > 0) texts.push(parsed.additionalContext)
+      if (texts.length === 0) return
+      let entry = runtime.pendingAsyncHookResults.get(key)
+      if (entry === undefined) {
+        entry = []
+        runtime.pendingAsyncHookResults.set(key, entry)
+      }
+      entry.push(...texts)
+    },
+    drainAsyncHookResults(threadId) {
+      const key = String(threadId ?? '')
+      const entry = runtime.pendingAsyncHookResults.get(key)
+      if (entry === undefined) return []
+      runtime.pendingAsyncHookResults.delete(key)
+      return entry
+    },
+    scheduleAsyncHook(task, key = 'global') {
+      if (runtime.disposed) return
+      runtime.asyncHookQueue.push({ key: String(key ?? 'global'), task })
+      runtime.drainAsyncHookQueue()
+    },
+    drainAsyncHookQueue() {
+      if (runtime.disposed) {
+        runtime.asyncHookQueue.length = 0
+        runtime.asyncHookRunningByKey.clear()
+        return
+      }
+      for (let index = 0; index < runtime.asyncHookQueue.length; index += 1) {
+        const entry = runtime.asyncHookQueue[index]
+        const running = runtime.asyncHookRunningByKey.get(entry.key) ?? 0
+        if (running >= MAX_ASYNC_HOOKS_PER_KEY) continue
+        runtime.asyncHookQueue.splice(index, 1)
+        runtime.asyncHookRunningByKey.set(entry.key, running + 1)
+        Promise.resolve().then(entry.task).catch(() => {}).finally(() => {
+          if (runtime.disposed) return
+          const next = (runtime.asyncHookRunningByKey.get(entry.key) ?? 1) - 1
+          if (next <= 0) runtime.asyncHookRunningByKey.delete(entry.key)
+          else runtime.asyncHookRunningByKey.set(entry.key, next)
+          runtime.drainAsyncHookQueue()
+        })
+        return
+      }
+    },
+    queueSessionStartSource(sessionId, source) {
+      const id = String(sessionId ?? '')
+      const resolved = SESSION_START_SOURCES.has(source) ? source : 'startup'
+      if (id.length === 0) return
+      const list = runtime.pendingSessionStartSources.get(id) ?? []
+      if (list.at(-1) === resolved) return
+      list.push(resolved)
+      runtime.pendingSessionStartSources.set(id, list)
+    },
+    takePendingSessionStartSources(sessionId) {
+      const id = String(sessionId ?? '')
+      const list = runtime.pendingSessionStartSources.get(id)
+      if (list === undefined) return []
+      runtime.pendingSessionStartSources.delete(id)
+      return [...list]
+    },
+    recordHookInputRewrite(callId, rewrite, sessionId) {
+      pruneRuntimeHookInputRewrites(runtime)
+      const key = `${sessionId ?? ''}:${String(callId)}`
+      runtime.hookInputRewrites.set(key, { rewrite, expiresAt: Date.now() + HOOK_REWRITE_TTL_MS })
+    },
+    consumeHookInputRewrite(callId, sessionId) {
+      return consumeRuntimeHookInputRewrite(runtime, callId, sessionId)
+    },
+    dispose() {
+      if (runtime.disposed) return false
+      runtime.disposed = true
+      runtime.env = null
+      for (const child of runtime.activeProcesses) {
+        try {
+          if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL')
+          else child.kill('SIGKILL')
+        } catch {
+          try { child.kill('SIGKILL') } catch { /* already gone */ }
+        }
+      }
+      runtime.activeProcesses.clear()
+      runtime.asyncHookQueue.length = 0
+      runtime.asyncHookRunningByKey.clear()
+      runtime.pendingAsyncHookResults.clear()
+      runtime.subagentStartContexts.clear()
+      runtime.subagentStartBlocked.clear()
+      runtime.pendingSessionStartSources.clear()
+      runtime.directCompactionHookIds.clear()
+      runtime.directCompactionSessionSkips.clear()
+      runtime.hookInputRewrites.clear()
+      return true
+    },
   }
-  entry.push(...texts)
+  return runtime
 }
 
-const directCompactionHookIds = new Set()
-const directCompactionSessionSkips = new Map()
-const pendingSessionStartSources = new Map()
+function latestHookRuntime() {
+  let latest
+  for (const runtime of hookRuntimes) latest = runtime
+  return latest
+}
 
-const SESSION_START_SOURCES = new Set(['startup', 'resume', 'clear', 'compact', 'fork'])
+function standaloneRuntime() {
+  if (standaloneHookRuntime === undefined) standaloneHookRuntime = createHookRuntimeState(null)
+  return standaloneHookRuntime
+}
+
+function primaryHookRuntime() {
+  return latestHookRuntime() ?? standaloneRuntime()
+}
+
+function hookRuntimeForCtx(ctx) {
+  if (ctx === null || ctx === undefined) return undefined
+  if (typeof ctx !== 'object' && typeof ctx !== 'function') return undefined
+  return hookRuntimeByCtx.get(ctx)
+}
+
+function hookRuntimeForSession(sessionId) {
+  const id = sessionId === undefined || sessionId === null ? '' : String(sessionId)
+  if (id.length === 0) return undefined
+  const owner = hookSessionOwners.get(id)
+  if (owner !== undefined && !owner.disposed) return owner
+  return undefined
+}
+
+function rememberHookSessionOwner(runtime, sessionId) {
+  const id = sessionId === undefined || sessionId === null ? '' : String(sessionId)
+  if (id.length === 0 || runtime === null || runtime === undefined) return
+  if (!hookRuntimes.has(runtime) || runtime.disposed) return
+  if (hookSessionOwners.get(id) === runtime) return
+  hookSessionOwners.delete(id)
+  hookSessionOwners.set(id, runtime)
+  while (hookSessionOwners.size > MAX_SESSION_OWNERS) {
+    const oldest = hookSessionOwners.keys().next().value
+    if (oldest === undefined) break
+    hookSessionOwners.delete(oldest)
+  }
+}
+
+function resolveHookRuntime({ ctx, sessionId, runtime } = {}) {
+  if (runtime !== undefined && runtime !== null) return runtime
+  const byCtx = hookRuntimeForCtx(ctx)
+  if (byCtx !== undefined) return byCtx
+  const bySession = hookRuntimeForSession(sessionId)
+  if (bySession !== undefined) return bySession
+  return primaryHookRuntime()
+}
+
+function runtimeForSessionOrPrimary(sessionId) {
+  return hookRuntimeForSession(sessionId) ?? primaryHookRuntime()
+}
 
 /**
  * Queue a pending SessionStart source for a session's next turn boundary.
@@ -97,25 +252,16 @@ const SESSION_START_SOURCES = new Set(['startup', 'resume', 'clear', 'compact', 
  * direct token-budget resets) collapse into one hook run.
  */
 export function queueSessionStartSource(sessionId, source) {
-  const id = String(sessionId ?? '')
-  const resolved = SESSION_START_SOURCES.has(source) ? source : 'startup'
-  if (id.length === 0) return
-  const list = pendingSessionStartSources.get(id) ?? []
-  if (list.at(-1) === resolved) return
-  list.push(resolved)
-  pendingSessionStartSources.set(id, list)
+  runtimeForSessionOrPrimary(sessionId).queueSessionStartSource(sessionId, source)
 }
 
 export function takePendingSessionStartSources(sessionId) {
-  const id = String(sessionId ?? '')
-  const list = pendingSessionStartSources.get(id)
-  if (list === undefined) return []
-  pendingSessionStartSources.delete(id)
-  return [...list]
+  return runtimeForSessionOrPrimary(sessionId).takePendingSessionStartSources(sessionId)
 }
 
 export function resetPendingSessionStartSourcesForTest() {
-  pendingSessionStartSources.clear()
+  for (const runtime of hookRuntimes) runtime.pendingSessionStartSources.clear()
+  standaloneHookRuntime?.pendingSessionStartSources.clear()
 }
 
 /**
@@ -126,7 +272,7 @@ export function resetPendingSessionStartSourcesForTest() {
  */
 export function markCompactionHooksHandled(compactionId) {
   if (typeof compactionId === 'string' && compactionId.length > 0) {
-    directCompactionHookIds.add(compactionId)
+    primaryHookRuntime().directCompactionHookIds.add(compactionId)
   }
 }
 
@@ -134,19 +280,17 @@ export function markCompactionHooksHandled(compactionId) {
 export function markCompactionHooksHandledForSession(sessionId) {
   const id = String(sessionId ?? '')
   if (id.length === 0) return
-  directCompactionSessionSkips.set(id, (directCompactionSessionSkips.get(id) ?? 0) + 1)
+  const runtime = runtimeForSessionOrPrimary(id)
+  runtime.directCompactionSessionSkips.set(id, (runtime.directCompactionSessionSkips.get(id) ?? 0) + 1)
 }
 
 export function clearCompactionHooksHandledForSession(sessionId) {
-  directCompactionSessionSkips.delete(String(sessionId ?? ''))
+  const id = String(sessionId ?? '')
+  runtimeForSessionOrPrimary(id).directCompactionSessionSkips.delete(id)
 }
 
 export function drainAsyncHookResults(threadId) {
-  const key = String(threadId ?? '')
-  const entry = pendingAsyncHookResults.get(key)
-  if (entry === undefined) return []
-  pendingAsyncHookResults.delete(key)
-  return entry
+  return runtimeForSessionOrPrimary(threadId).drainAsyncHookResults(threadId)
 }
 
 export function hookToolName(name) {
@@ -262,8 +406,6 @@ const CONTEXT_LIMIT_EVENTS = new Set([
   'PreToolUse', 'PostToolUse', 'SessionStart', 'UserPromptSubmit', 'SubagentStart',
 ])
 const MAX_MCP_HOOK_CONTEXT_TOKENS = 10_000
-
-let runtimeHookEnv = null
 
 function sortDeep(value) {
   if (Array.isArray(value)) return value.map(sortDeep)
@@ -1788,9 +1930,10 @@ function effectiveHookTimeoutMs(hook, event) {
 
 function runHookProcess(hook, payload, cwd, signal, event, envOptions = {}) {
   return new Promise((resolve) => {
+    const ownerRuntime = envOptions.runtime ?? null
     const timeoutMs = effectiveHookTimeoutMs(hook, event)
-    const envSnapshot = envOptions.envSnapshot ?? runtimeHookEnv?.snapshot
-    const envMode = envOptions.envMode ?? runtimeHookEnv?.mode ?? 'scrubbed'
+    const envSnapshot = envOptions.envSnapshot ?? ownerRuntime?.env?.snapshot
+    const envMode = envOptions.envMode ?? ownerRuntime?.env?.mode ?? 'scrubbed'
     const stdoutDecoder = new StringDecoder('utf8')
     const stderrDecoder = new StringDecoder('utf8')
     let stdout = ''
@@ -1817,7 +1960,7 @@ function runHookProcess(hook, payload, cwd, signal, event, envOptions = {}) {
       resolve({ exitCode: undefined, stdout: '', stderr: String(error?.message ?? error) })
       return
     }
-    activeHookProcesses.add(child)
+    ownerRuntime?.activeProcesses.add(child)
     const finish = (result) => {
       if (settled) return
       settled = true
@@ -1825,7 +1968,7 @@ function runHookProcess(hook, payload, cwd, signal, event, envOptions = {}) {
       clearTimeout(killTimer)
       clearTimeout(hardTimer)
       signal?.removeEventListener('abort', onAbort)
-      activeHookProcesses.delete(child)
+      ownerRuntime?.activeProcesses.delete(child)
       resolve(result)
     }
     const sendSignal = (name) => {
@@ -1916,7 +2059,7 @@ function expandMcpHookTemplate(value, payload) {
   return value
 }
 
-async function runMcpHookProcess(hook, payload, options, event) {
+async function runMcpHookProcess(hook, payload, options, event, runtime = null) {
   let input
   try {
     input = expandMcpHookTemplate(hook.input ?? {}, payload)
@@ -1932,8 +2075,8 @@ async function runMcpHookProcess(hook, payload, options, event) {
   const toolName = `mcp__${hook.server}__${hook.tool}`
   if (hook.pluginId !== undefined && hook.env !== undefined
     && typeof hook.mcpServerConfig?.command === 'string' && hook.mcpServerConfig.command.length > 0) {
-    const envSnapshot = options?.envSnapshot ?? runtimeHookEnv?.snapshot
-    const envMode = options?.envMode ?? runtimeHookEnv?.mode ?? 'scrubbed'
+    const envSnapshot = options?.envSnapshot ?? runtime?.env?.snapshot
+    const envMode = options?.envMode ?? runtime?.env?.mode ?? 'scrubbed'
     const baseEnv = hookChildEnv({ snapshot: envSnapshot, mode: envMode })
     const result = await callMcpServerTool({
       config: hook.mcpServerConfig,
@@ -2076,34 +2219,6 @@ function parseModelRequestHookOutput(result) {
   }
 }
 
-function drainAsyncHookQueue() {
-  if (hookRuntimeDisposed) {
-    asyncHookQueue.length = 0
-    asyncHookRunningByKey.clear()
-    return
-  }
-  for (let index = 0; index < asyncHookQueue.length; index += 1) {
-    const entry = asyncHookQueue[index]
-    const running = asyncHookRunningByKey.get(entry.key) ?? 0
-    if (running >= 8) continue
-    asyncHookQueue.splice(index, 1)
-    asyncHookRunningByKey.set(entry.key, running + 1)
-    Promise.resolve().then(entry.task).catch(() => {}).finally(() => {
-      const next = (asyncHookRunningByKey.get(entry.key) ?? 1) - 1
-      if (next <= 0) asyncHookRunningByKey.delete(entry.key)
-      else asyncHookRunningByKey.set(entry.key, next)
-      drainAsyncHookQueue()
-    })
-    return
-  }
-}
-
-function scheduleAsyncHook(task, key = 'global') {
-  if (hookRuntimeDisposed) return
-  asyncHookQueue.push({ key: String(key ?? 'global'), task })
-  drainAsyncHookQueue()
-}
-
 function recordHookSessionEvent(options, type, data) {
   try {
     if (typeof options?.session?.append === 'function') options.session.append(type, data)
@@ -2113,6 +2228,13 @@ function recordHookSessionEvent(options, type, data) {
 }
 
 export async function runHookEvent(config, event, payload, options) {
+  const sessionId = options?.threadId ?? payload?.session_id ?? options?.session?.id
+  const runtime = resolveHookRuntime({
+    ctx: options?.ctx,
+    sessionId,
+    runtime: options?.hookRuntime ?? options?.runtime,
+  })
+  if (event !== 'SessionEnd') rememberHookSessionOwner(runtime, sessionId)
   const groups = matchingHookGroups(config, event, options?.matcherInput)
   let decision
   let reason
@@ -2163,9 +2285,10 @@ export async function runHookEvent(config, event, payload, options) {
       // Codex starts async hooks without waiting for their result; they do not
       // affect the current operation.
       const asyncKey = String(options?.threadId ?? payload?.session_id ?? options?.session?.id ?? 'global')
-      scheduleAsyncHook(async () => {
+      runtime.scheduleAsyncHook(async () => {
         const startedAt = Date.now()
         const result = await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event, {
+          runtime,
           envSnapshot: options?.envSnapshot,
           envMode: options?.envMode,
         })
@@ -2186,15 +2309,16 @@ export async function runHookEvent(config, event, payload, options) {
           )
         recordResult(hook, parsed, result, Date.now() - startedAt)
         if (parsed.invalidReason === undefined && parsed.decision !== 'deny' && !parsed.stop) {
-          queueAsyncHookResult(options?.threadId ?? payload?.session_id ?? options?.session?.id, parsed)
+          runtime.queueAsyncHookResult(options?.threadId ?? payload?.session_id ?? options?.session?.id, parsed)
         }
       }, asyncKey)
       continue
     }
     const startedAt = Date.now()
     const result = hook.type === 'mcp_tool'
-      ? await runMcpHookProcess(hook, payloadForHook, options, event)
+      ? await runMcpHookProcess(hook, payloadForHook, options, event, runtime)
       : await runHookProcess(hook, payloadForHook, options.cwd, options.signal, event, {
+        runtime,
         envSnapshot: options?.envSnapshot,
         envMode: options?.envMode,
       })
@@ -2278,46 +2402,68 @@ export async function runHookEvent(config, event, payload, options) {
 // Codex PreToolUse `updatedInput` rewrites a tool's arguments for this call.
 // DSH freezes the parsed ToolExecution arguments before policy, so the hook
 // bridge records the rewrite keyed by callId and the tool body consumes it.
-const hookInputRewrites = new Map()
 const HOOK_REWRITE_TTL_MS = 5 * 60 * 1000
 const MAX_HOOK_REWRITES = 1000
 
-function pruneHookInputRewrites() {
+function pruneRuntimeHookInputRewrites(runtime) {
   const now = Date.now()
-  for (const [key, entry] of hookInputRewrites) {
-    if (entry.expiresAt <= now) hookInputRewrites.delete(key)
+  for (const [key, entry] of runtime.hookInputRewrites) {
+    if (entry.expiresAt <= now) runtime.hookInputRewrites.delete(key)
   }
-  while (hookInputRewrites.size >= MAX_HOOK_REWRITES) {
-    const oldest = hookInputRewrites.keys().next().value
+  while (runtime.hookInputRewrites.size >= MAX_HOOK_REWRITES) {
+    const oldest = runtime.hookInputRewrites.keys().next().value
     if (oldest === undefined) break
-    hookInputRewrites.delete(oldest)
+    runtime.hookInputRewrites.delete(oldest)
   }
 }
 
-export function recordHookInputRewrite(callId, rewrite, sessionId) {
-  pruneHookInputRewrites()
-  const key = `${sessionId ?? ''}:${String(callId)}`
-  hookInputRewrites.set(key, { rewrite, expiresAt: Date.now() + HOOK_REWRITE_TTL_MS })
-}
-
-export function consumeHookInputRewrite(callId, sessionId) {
-  pruneHookInputRewrites()
+function consumeRuntimeHookInputRewrite(runtime, callId, sessionId) {
+  pruneRuntimeHookInputRewrites(runtime)
+  const rewrites = runtime.hookInputRewrites
   if (sessionId !== undefined) {
     const key = `${sessionId}:${String(callId)}`
-    const entry = hookInputRewrites.get(key)
-    hookInputRewrites.delete(key)
+    const entry = rewrites.get(key)
+    rewrites.delete(key)
     return entry?.rewrite
   }
-  const exact = hookInputRewrites.get(`:${String(callId)}`)
+  const exact = rewrites.get(`:${String(callId)}`)
   if (exact !== undefined) {
-    hookInputRewrites.delete(`:${String(callId)}`)
+    rewrites.delete(`:${String(callId)}`)
     return exact.rewrite
   }
   const suffix = `:${String(callId)}`
-  for (const [key, entry] of hookInputRewrites) {
+  for (const [key, entry] of rewrites) {
     if (!key.endsWith(suffix)) continue
-    hookInputRewrites.delete(key)
+    rewrites.delete(key)
     return entry.rewrite
+  }
+  return undefined
+}
+
+function hookRewriteRuntimes(sessionId) {
+  const ordered = []
+  const seen = new Set()
+  const push = (runtime) => {
+    if (runtime === null || runtime === undefined || seen.has(runtime)) return
+    seen.add(runtime)
+    ordered.push(runtime)
+  }
+  if (sessionId !== undefined) push(hookRuntimeForSession(sessionId))
+  push(primaryHookRuntime())
+  for (const runtime of [...hookRuntimes].reverse()) push(runtime)
+  if (standaloneHookRuntime !== undefined) push(standaloneHookRuntime)
+  return ordered
+}
+
+export function recordHookInputRewrite(callId, rewrite, sessionId) {
+  const runtime = sessionId !== undefined ? runtimeForSessionOrPrimary(sessionId) : primaryHookRuntime()
+  runtime.recordHookInputRewrite(callId, rewrite, sessionId)
+}
+
+export function consumeHookInputRewrite(callId, sessionId) {
+  for (const runtime of hookRewriteRuntimes(sessionId)) {
+    const rewrite = runtime.consumeHookInputRewrite(callId, sessionId)
+    if (rewrite !== undefined) return rewrite
   }
   return undefined
 }
@@ -3010,6 +3156,13 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
       context: undefined,
     }
   }
+  const sessionId = String(parentAgent?.session?.id ?? parentAgent?.id ?? '')
+  const runtime = resolveHookRuntime({
+    ctx,
+    sessionId,
+    runtime: options.hookRuntime ?? options.runtime,
+  })
+  rememberHookSessionOwner(runtime, sessionId)
   const model = options.model ?? 'gpt-5.5'
   const agentType = options.agentType
     ?? options.agentRole
@@ -3070,17 +3223,18 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     session: parentAgent?.session,
     ctx,
     agent: parentAgent,
+    hookRuntime: runtime,
   })
   const key = String(childId)
   if (outcome.stop || outcome.decision === 'deny') {
-    subagentStartBlocked.set(key, outcome.reason ?? 'Subagent start stopped by hook')
+    runtime.subagentStartBlocked.set(key, outcome.reason ?? 'Subagent start stopped by hook')
     return { outcome, context: undefined }
   }
   const context = hookContextMessage(outcome.additionalContexts)
   if (context !== undefined) {
-    const existing = subagentStartContexts.get(key) ?? []
+    const existing = runtime.subagentStartContexts.get(key) ?? []
     existing.push(context)
-    subagentStartContexts.set(key, existing)
+    runtime.subagentStartContexts.set(key, existing)
   }
   return { outcome, context }
 }
@@ -3091,6 +3245,13 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
  */
 export async function runCompactionHook(agent, event, trigger, options = {}) {
   if (options.enabled === false) return undefined
+  const sessionId = String(agent?.session?.id ?? agent?.id ?? '')
+  const runtime = resolveHookRuntime({
+    ctx: options.ctx,
+    sessionId,
+    runtime: options.hookRuntime ?? options.runtime,
+  })
+  rememberHookSessionOwner(runtime, sessionId)
   const cwd = options.cwd ?? agent?.session?.header?.cwd ?? process.cwd()
   const config = loadHooksConfig(cwd, {
     ...hookConfigDiscoveryOptions(options),
@@ -3138,6 +3299,7 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
     session: agent?.session,
     ctx: options.ctx,
     agent,
+    hookRuntime: runtime,
   })
 }
 
@@ -3216,6 +3378,13 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
   const event = input.event
   if (event !== 'PreModelRequest' && event !== 'PostModelRequest') return undefined
   if (options.enabled === false) return undefined
+  const sessionId = input.sessionId ?? input.threadId ?? options.session?.id ?? options.agent?.session?.id
+  const runtime = resolveHookRuntime({
+    ctx,
+    sessionId,
+    runtime: options.hookRuntime ?? options.runtime,
+  })
+  rememberHookSessionOwner(runtime, sessionId)
   const cwd = typeof input.cwd === 'string' && input.cwd.length > 0
     ? input.cwd
     : (typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : process.cwd())
@@ -3254,6 +3423,7 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
       turn: options.turn,
       ctx,
       agent: options.agent,
+      hookRuntime: runtime,
     })
     if (event === 'PostModelRequest') {
       outcome.hookCharge = modelRequestHookCharge(outcome, input)
@@ -3273,7 +3443,12 @@ export function registerHooks(ctx, options = {}) {
   if (options.enabled === false) return
   const shadowSnapshotCapture = { ...shadowSnapshotOptionsFor(options), requirementsSnapshot: true }
   const model = options.model ?? 'gpt-5.5'
-  runtimeHookEnv = {
+  const hookRuntime = createHookRuntimeState(ctx)
+  hookRuntimes.add(hookRuntime)
+  if (ctx !== null && (typeof ctx === 'object' || typeof ctx === 'function')) {
+    hookRuntimeByCtx.set(ctx, hookRuntime)
+  }
+  hookRuntime.env = {
     snapshot: { ...process.env },
     mode: (options.hooksEnvMode ?? options.envMode) === 'official' ? 'official' : 'scrubbed',
   }
@@ -3313,22 +3488,16 @@ export function registerHooks(ctx, options = {}) {
     }
     return id
   }
-  hookRuntimeDisposed = false
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
-      hookRuntimeDisposed = true
-      runtimeHookEnv = null
-      disposeShadowTranscripts()
-      asyncHookQueue.length = 0
-      for (const child of activeHookProcesses) {
-        try {
-          if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL')
-          else child.kill('SIGKILL')
-        } catch {
-          try { child.kill('SIGKILL') } catch { /* already gone */ }
-        }
+      if (!hookRuntime.dispose()) return
+      hookRuntimes.delete(hookRuntime)
+      for (const [sessionId, owner] of hookSessionOwners) {
+        if (owner === hookRuntime) hookSessionOwners.delete(sessionId)
       }
-      activeHookProcesses.clear()
+      // Shadow transcripts live in a process-global store; only the last live
+      // hook runtime may dispose it without clearing another instance's work.
+      if (hookRuntimes.size === 0) disposeShadowTranscripts()
     }, 'codex-replica hook processes')
   }
   let cachedSignature
@@ -3387,6 +3556,7 @@ export function registerHooks(ctx, options = {}) {
   ctx.on('approval/request', async (request, next) => {
     const agent = request?.agent
     if (agent === undefined) return next()
+    rememberHookSessionOwner(hookRuntime, agentStateKey(agent))
     const cwd = await ensureCwd(agent, request.signal)
     const config = configFor(cwd)
     if ((config?.PermissionRequest?.length ?? 0) === 0) return next()
@@ -3435,6 +3605,7 @@ export function registerHooks(ctx, options = {}) {
         ctx,
         agent,
         turn: currentTurnNumber(agent),
+        hookRuntime,
       })
     } catch {
       return next()
@@ -3458,8 +3629,9 @@ export function registerHooks(ctx, options = {}) {
     // Spawned subagents dispatch SubagentStart (from subagent/start), not
     // SessionStart; Codex skips SessionStart for subagent sessions.
     if (isSubagentSessionHeader(agent?.session?.header)) return
+    rememberHookSessionOwner(hookRuntime, agentStateKey(agent))
     const resolvedSource = sessionStartSourceFor(agent, source)
-    queueSessionStartSource(agentStateKey(agent), resolvedSource)
+    hookRuntime.queueSessionStartSource(agentStateKey(agent), resolvedSource)
     // Keep DSH's serial creation contract (stop/deny rejects creation and
     // additionalContext is injected before the first turn) while tracking the
     // source through the pending queue consumed at the turn boundary.
@@ -3468,11 +3640,11 @@ export function registerHooks(ctx, options = {}) {
 
   async function consumePendingSessionStartSources(agent, { signal, atCreation = false } = {}) {
     if (isSubagentSessionHeader(agent?.session?.header)) {
-      takePendingSessionStartSources(agentStateKey(agent))
+      hookRuntime.takePendingSessionStartSources(agentStateKey(agent))
       return { blockedReason: undefined, contexts: [] }
     }
     const stateKey = agentStateKey(agent)
-    const sources = takePendingSessionStartSources(stateKey)
+    const sources = hookRuntime.takePendingSessionStartSources(stateKey)
     if (sources.length === 0) return { blockedReason: undefined, contexts: [] }
     const cwd = await ensureCwd(agent, signal)
     const config = configFor(cwd)
@@ -3502,6 +3674,7 @@ export function registerHooks(ctx, options = {}) {
         session: agent?.session,
         ctx,
         agent,
+        hookRuntime,
       })
       if (outcome.stop || outcome.decision === 'deny') {
         const reason = outcome.reason ?? 'Session start stopped by hook'
@@ -3530,6 +3703,7 @@ export function registerHooks(ctx, options = {}) {
   // trigger label matches Codex: a manual command carries sourceCommandId.
   ctx.on('session/event', async (session, event) => {
     const type = event?.type
+    rememberHookSessionOwner(hookRuntime, session?.id)
     if (type === 'turn/start') {
       const sessionId = String(session?.id ?? '')
       stopHookActive.delete(sessionId)
@@ -3571,29 +3745,30 @@ export function registerHooks(ctx, options = {}) {
         session,
         ctx,
         agent,
+        hookRuntime,
       })
       return
     }
     if (type !== 'compaction/start' && type !== 'compaction/end') return
     if (type === 'compaction/end' && event?.data?.error === undefined) {
       const compactionSessionId = String(session?.id ?? '')
-      if (compactionSessionId.length > 0) queueSessionStartSource(compactionSessionId, 'compact')
+      if (compactionSessionId.length > 0) hookRuntime.queueSessionStartSource(compactionSessionId, 'compact')
     }
     const directCompactionId = event?.data?.compactionId
     if (type === 'compaction/start') {
       const sessionId = String(session?.id ?? '')
-      const pending = directCompactionSessionSkips.get(sessionId) ?? 0
+      const pending = hookRuntime.directCompactionSessionSkips.get(sessionId) ?? 0
       if (pending > 0) {
-        if (pending === 1) directCompactionSessionSkips.delete(sessionId)
-        else directCompactionSessionSkips.set(sessionId, pending - 1)
+        if (pending === 1) hookRuntime.directCompactionSessionSkips.delete(sessionId)
+        else hookRuntime.directCompactionSessionSkips.set(sessionId, pending - 1)
         if (typeof directCompactionId === 'string' && directCompactionId.length > 0) {
-          directCompactionHookIds.add(directCompactionId)
+          hookRuntime.directCompactionHookIds.add(directCompactionId)
         }
         return
       }
     }
-    if (typeof directCompactionId === 'string' && directCompactionHookIds.has(directCompactionId)) {
-      if (type === 'compaction/end') directCompactionHookIds.delete(directCompactionId)
+    if (typeof directCompactionId === 'string' && hookRuntime.directCompactionHookIds.has(directCompactionId)) {
+      if (type === 'compaction/end') hookRuntime.directCompactionHookIds.delete(directCompactionId)
       return
     }
     if (type === 'compaction/end' && event?.data?.error !== undefined) return
@@ -3630,6 +3805,7 @@ export function registerHooks(ctx, options = {}) {
       session,
       ctx,
       agent,
+      hookRuntime,
     })
   }, { global: true })
 
@@ -3642,11 +3818,11 @@ export function registerHooks(ctx, options = {}) {
     stopHookActive.delete(stateKey)
     stopContinuations.delete(stateKey)
     startBlocked.delete(stateKey)
-    pendingAsyncHookResults.delete(stateKey)
-    subagentStartContexts.delete(stateKey)
-    subagentStartBlocked.delete(stateKey)
-    pendingSessionStartSources.delete(stateKey)
-    if (sessionId !== stateKey) pendingSessionStartSources.delete(sessionId)
+    hookRuntime.pendingAsyncHookResults.delete(stateKey)
+    hookRuntime.subagentStartContexts.delete(stateKey)
+    hookRuntime.subagentStartBlocked.delete(stateKey)
+    hookRuntime.pendingSessionStartSources.delete(stateKey)
+    if (sessionId !== stateKey) hookRuntime.pendingSessionStartSources.delete(sessionId)
     const cleanupSpill = () => {
       try {
         rmSync(join(hookOutputRoot(options), safeThreadComponent(sessionId)), { recursive: true, force: true })
@@ -3684,6 +3860,7 @@ export function registerHooks(ctx, options = {}) {
         session,
         ctx,
         agent,
+        hookRuntime,
       })
     } finally {
       cleanupSpill()
@@ -3746,15 +3923,16 @@ export function registerHooks(ctx, options = {}) {
       session: agent?.session,
       ctx,
       agent,
+      hookRuntime,
     })
   })
 
   const withPendingAsyncHooks = (payload, decision) => {
     if (decision.kind !== 'enter') return decision
     const stateKey = agentStateKey(payload.agent)
-    const startContexts = subagentStartContexts.get(stateKey)
-    if (startContexts !== undefined) subagentStartContexts.delete(stateKey)
-    const pending = [...(startContexts ?? []).map((message) => contentText(message.content)), ...drainAsyncHookResults(stateKey)]
+    const startContexts = hookRuntime.subagentStartContexts.get(stateKey)
+    if (startContexts !== undefined) hookRuntime.subagentStartContexts.delete(stateKey)
+    const pending = [...(startContexts ?? []).map((message) => contentText(message.content)), ...hookRuntime.drainAsyncHookResults(stateKey)]
       .filter((text) => typeof text === 'string' && text.length > 0)
     if (pending.length === 0) return decision
     const context = hookContextMessage(pending)
@@ -3763,10 +3941,11 @@ export function registerHooks(ctx, options = {}) {
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const stateKeyForStart = agentStateKey(payload.agent)
-    const subagentStartReason = subagentStartBlocked.get(stateKeyForStart)
+    rememberHookSessionOwner(hookRuntime, stateKeyForStart)
+    const subagentStartReason = hookRuntime.subagentStartBlocked.get(stateKeyForStart)
     if (subagentStartReason !== undefined) {
-      subagentStartBlocked.delete(stateKeyForStart)
-      subagentStartContexts.delete(stateKeyForStart)
+      hookRuntime.subagentStartBlocked.delete(stateKeyForStart)
+      hookRuntime.subagentStartContexts.delete(stateKeyForStart)
       return { kind: 'reject', reason: subagentStartReason }
     }
     const blockedKey = stateKeyForStart
@@ -3827,6 +4006,7 @@ export function registerHooks(ctx, options = {}) {
         session: payload.agent?.session,
         ctx,
         agent: payload.agent,
+        hookRuntime,
       })
       // Codex's UserPromptSubmit decision:block or continue:false stops the
       // submitted prompt before the turn proceeds.
@@ -3852,6 +4032,7 @@ export function registerHooks(ctx, options = {}) {
     const toolName = hookToolName(exec.name)
     const matcherInputs = [toolName, ...(HOOK_TOOL_ALIASES.get(exec.name) ?? [])]
     const sessionId = agentStateKey(exec.agent)
+    rememberHookSessionOwner(hookRuntime, sessionId)
     const payloadCwd = hookToolCwd(exec.name, exec.arguments, cwd)
     const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
       ...shadowSnapshotCapture,
@@ -3881,6 +4062,7 @@ export function registerHooks(ctx, options = {}) {
       session: exec.agent?.session,
       ctx,
       agent: exec.agent,
+      hookRuntime,
     })
     const context = hookContextMessage(outcome.additionalContexts, {
       toolUseId: exec.callId,
@@ -3888,7 +4070,7 @@ export function registerHooks(ctx, options = {}) {
     })
     if (context !== undefined) exec.agent?.inject?.(context)
     if (outcome.decision === 'deny') {
-      consumeHookInputRewrite(exec.callId, sessionId)
+      hookRuntime.consumeHookInputRewrite(exec.callId, sessionId)
       pendingPermissionInputs.delete(permissionInputKey(exec.agent, exec.callId))
       const reason = String(outcome.reason ?? 'blocked by PreToolUse hook').replace(/\.+$/, '')
       const message = toolName === 'Bash' || toolName === 'apply_patch'
@@ -3899,7 +4081,7 @@ export function registerHooks(ctx, options = {}) {
     if (outcome.updatedInput !== undefined) {
       try {
         const rewrite = hookInputRewriteFor(exec.name, outcome.updatedInput, exec.arguments)
-        recordHookInputRewrite(exec.callId, rewrite, sessionId)
+        hookRuntime.recordHookInputRewrite(exec.callId, rewrite, sessionId)
       } catch (error) {
         pendingPermissionInputs.delete(permissionInputKey(exec.agent, exec.callId))
         return {
@@ -3929,6 +4111,7 @@ export function registerHooks(ctx, options = {}) {
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     if (exec.callId !== undefined) pendingPermissionInputs.delete(permissionInputKey(exec.agent, exec.callId))
+    rememberHookSessionOwner(hookRuntime, agentStateKey(exec.agent))
     let effective = exec
     if (exec.name === 'write_stdin') {
       if (result?.isError === true) return next()
@@ -3943,7 +4126,7 @@ export function registerHooks(ctx, options = {}) {
       }
       if (effective.callId !== undefined) pendingPermissionInputs.delete(permissionInputKey(exec.agent, effective.callId))
     } else {
-      consumeHookInputRewrite(exec.callId, agentStateKey(exec.agent))
+      hookRuntime.consumeHookInputRewrite(exec.callId, agentStateKey(exec.agent))
       if (result?.isError === true) return next()
     }
     const cwd = await ensureCwd(exec.agent, exec.signal)
@@ -3987,6 +4170,7 @@ export function registerHooks(ctx, options = {}) {
       session: exec.agent?.session,
       ctx,
       agent: exec.agent,
+      hookRuntime,
     })
     const context = hookContextMessage(outcome.additionalContexts, {
       toolUseId: effective.callId,
@@ -4017,6 +4201,7 @@ export function registerHooks(ctx, options = {}) {
     const cwd = await ensureCwd(agent, signal)
     const config = configFor(cwd)
     const stateKey = agentStateKey(agent)
+    rememberHookSessionOwner(hookRuntime, stateKey)
     const isSubagent = isSubagentSessionHeader(agent?.session?.header)
     const event = isSubagent ? 'SubagentStop' : 'Stop'
     const agentSessionId = String(agent?.session?.id ?? agent?.id ?? '')
@@ -4085,6 +4270,7 @@ export function registerHooks(ctx, options = {}) {
       session: agent?.session,
       ctx,
       agent,
+      hookRuntime,
     })
     if (outcome.stop) {
       stopHookActive.set(stateKey, false)
