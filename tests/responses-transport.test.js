@@ -6108,8 +6108,9 @@ function buildForkV2ChildRequest({
   taskMessage,
   messages,
   events,
+  parentInput,
 }) {
-  rememberRequestInput(parentId, [
+  rememberRequestInput(parentId, parentInput ?? [
     { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'BASE' }] },
     { type: 'message', role: 'user', content: [{ type: 'input_text', text: `parent prompt ${parentId}` }] },
   ])
@@ -6423,6 +6424,139 @@ test('fork child keeps tool calls, aborted output, turn_aborted marker, and foll
     ])
   } finally {
     resetForkHistoryForTests()
+  }
+})
+
+test('fork child matches initial task from snapshot text before inherited old agent message', () => {
+  const taskMark = 'REAL_CHILD_TASK_MARK'
+  const oldPayload = 'OLD_PARENT_AGENT_MSG'
+  const cases = [
+    {
+      name: 'inherited old agent message in an earlier turn with events',
+      taskPayload: taskMark,
+      withEvents: true,
+      oldSender: 'other-session',
+    },
+    {
+      name: 'no turn events with both senders matching the parent',
+      taskPayload: taskMark,
+      withEvents: false,
+      oldSender: 'fork-c-group-parent-noevents',
+    },
+    {
+      name: 'envelope-encoded initial task with inherited old agent message',
+      taskPayload: `[[codex-v2-deliveries:${JSON.stringify([
+        { kind: 'NEW_TASK', payload: taskMark, plaintext: false },
+      ])}]]`,
+      withEvents: true,
+      oldSender: 'other-session',
+    },
+  ]
+  for (const entry of cases) {
+    const suffix = entry.withEvents ? 'events' : 'noevents'
+    const parentId = `fork-c-group-parent-${suffix}`
+    const childId = `fork-c-group-child-${suffix}`
+    const oldSender = entry.oldSender === 'fork-c-group-parent-noevents' ? parentId : entry.oldSender
+    try {
+      const oldMessage = {
+        id: `fork-c-group-old-${suffix}`,
+        role: 'user',
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: oldSender },
+        content: [{ type: 'text', text: 'Agent other sent a message: ' }, { type: 'text', text: oldPayload }],
+      }
+      const realTaskMessage = {
+        id: `fork-c-group-task-${suffix}`,
+        role: 'user',
+        source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId },
+        content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: entry.taskPayload }],
+      }
+      const events = entry.withEvents
+        ? [
+          { seq: 0, type: 'turn/start', data: { turn: 1 } },
+          {
+            seq: 1,
+            type: 'user/message',
+            data: {
+              id: `fork-c-group-parent-q-${suffix}`,
+              role: 'user',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: 'PARENT_Q' }],
+            },
+          },
+          {
+            seq: 2,
+            type: 'assistant/message',
+            data: {
+              turn: 1,
+              step: 1,
+              message: {
+                id: `fork-c-group-parent-a-${suffix}`,
+                content: [{ type: 'text', text: 'PARENT_ANS' }],
+              },
+            },
+          },
+          {
+            seq: 3,
+            type: 'user/message',
+            data: {
+              id: oldMessage.id,
+              role: 'user',
+              source: oldMessage.source,
+              content: oldMessage.content,
+            },
+          },
+          { seq: 4, type: 'session/end-seed', data: {} },
+          { seq: 5, type: 'turn/start', data: { turn: 2 } },
+          {
+            seq: 6,
+            type: 'user/message',
+            data: {
+              id: realTaskMessage.id,
+              role: 'user',
+              source: realTaskMessage.source,
+              content: realTaskMessage.content,
+            },
+          },
+          { seq: 7, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+        ]
+        : undefined
+      const body = buildForkV2ChildRequest({
+        parentId,
+        childId,
+        taskMessage: taskMark,
+        messages: [
+          {
+            id: `fork-c-group-parent-q-${suffix}`,
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'PARENT_Q' }],
+          },
+          {
+            id: `fork-c-group-parent-a-${suffix}`,
+            role: 'assistant',
+            source: { kind: 'model' },
+            content: [{ type: 'text', text: 'PARENT_ANS' }],
+          },
+          oldMessage,
+          realTaskMessage,
+        ],
+        events,
+      })
+      const initialTask = body.input.find((item) => item.type === 'agent_message'
+        && String(item.content?.[0]?.text ?? '').includes('Message Type: NEW_TASK')
+        && item.content?.some((part) => part?.encrypted_content === taskMark))
+      assert.ok(initialTask, `${entry.name}: NEW_TASK uses the snapshot initial task`)
+      const oldAgentMessages = body.input.filter((item) => item.type === 'agent_message'
+        && JSON.stringify(item).includes(oldPayload))
+      assert.equal(oldAgentMessages.length, 0, `${entry.name}: inherited old agent message is not selected`)
+      assert.equal(
+        body.input.some((item) => JSON.stringify(item).includes('[[codex-v2-deliveries:')),
+        false,
+        `${entry.name}: raw delivery envelope is not leaked`,
+      )
+    } finally {
+      resetForkHistoryForTests()
+    }
   }
 })
 

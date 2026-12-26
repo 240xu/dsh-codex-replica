@@ -1549,14 +1549,53 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   // replays the parent prefix and spawn call). Parent surface messages before
   // it are inherited duplicates and must not be rendered individually. The
   // parent seed may already contain relay agent-messages from earlier parent
-  // activity, so anchor the task at the earliest child-owned delivery after
-  // the inherited cut (turn events marker, explicit inherited count, or all
-  // events when the child session was never seeded with inherited events).
+  // activity, so match the initial task from the spawn snapshot first, then
+  // fall back to the earliest child-owned delivery after the inherited cut.
   const firstChildTaskMessage = (() => {
     if (forkSnapshot === undefined || !Array.isArray(options.messages)) return undefined
     const candidates = options.messages.filter((message) =>
       message?.role === 'user' && message?.source?.kind === 'agent-message')
-    if (candidates.length <= 1) return candidates[0]
+    if (candidates.length === 0) return undefined
+    const initialText = String(forkSnapshot.message ?? '').trim()
+    if (initialText.length > 0) {
+      // The spawn snapshot carries the exact initial task text. Follow-up
+      // deliveries carry different payloads and never contain it, so this
+      // uniquely selects the initial task even when inherited history also
+      // holds old relay agent-messages from earlier parent turns.
+      const initialCandidate = candidates.find((message) => {
+        const parsed = agentMessagePayload(message)
+        const payload = parsed?.payload ?? textOfContent(message.content)
+        return (typeof payload === 'string'
+          && (payload === initialText || payload.includes(initialText)))
+          || textOfContent(message.content).includes(initialText)
+      })
+      if (initialCandidate !== undefined) return initialCandidate
+    }
+    if (candidates.length === 1) return candidates[0]
+    const parentId = sessionHeader?.parentSession === undefined ? undefined : String(sessionHeader.parentSession)
+    const parentInputText = (Array.isArray(forkSnapshot.parentInput) ? forkSnapshot.parentInput : [])
+      .filter((item) => item?.type === 'message')
+      .map((item) => textOfContent(item.content))
+      .filter((text) => typeof text === 'string' && text.length > 0)
+      .join('\n')
+    const payloadOf = (message) => agentMessagePayload(message)?.payload ?? textOfContent(message.content)
+    const isInheritedParentMessage = (message) => {
+      if (parentInputText.length === 0) return false
+      const payload = payloadOf(message)
+      return typeof payload === 'string' && payload.length > 0 && parentInputText.includes(payload)
+    }
+    const pickEarliest = (pool) => {
+      if (pool.length === 0) return undefined
+      const fresh = pool.filter((message) => !isInheritedParentMessage(message))
+      return (fresh.length > 0 ? fresh : pool)[0]
+    }
+    const preferParentSender = (pool) => {
+      if (parentId === undefined) return pool
+      const senderMatches = pool.filter((message) =>
+        message?.source?.senderSessionId !== undefined
+        && String(message.source.senderSessionId) === parentId)
+      return senderMatches.length > 0 ? senderMatches : pool
+    }
     const events = Array.isArray(config.__sessionTurnEvents) ? config.__sessionTurnEvents : undefined
     if (events !== undefined) {
       let markerIndex = -1
@@ -1577,7 +1616,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       } else {
         // DSH does not append an inherited end-seed marker when the fork
         // carries no inherited events (inheritedEventCount === 0). In that
-        // case every snapshotted event belongs to the child session itself.
+        // case every snapshotted event belongs to the child session itself;
+        // this branch is only reached when the snapshot text above missed.
         ownEvents = events
       }
       ownEvents = ownEvents.filter((event) => event?.data?.inherited !== true)
@@ -1590,10 +1630,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         if (typeof eventId === 'string' && eventId.length > 0) ownIds.add(eventId)
       }
       if (ownIds.size > 0) {
-        const ownCandidate = candidates.find((message) =>
+        const ownCandidates = candidates.filter((message) =>
           typeof message?.id === 'string' && ownIds.has(message.id))
+        const ownCandidate = pickEarliest(preferParentSender(ownCandidates))
         if (ownCandidate !== undefined) return ownCandidate
       }
+      const textMatches = []
       for (const ownUserEvent of ownUserEvents) {
         const rawContent = ownUserEvent?.data?.message?.content ?? ownUserEvent?.data?.content
         if (rawContent === undefined) continue
@@ -1605,16 +1647,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           return typeof payload === 'string' && payload.length > 0
             && (eventText === payload || eventText.includes(payload))
         })
-        if (byText !== undefined) return byText
+        if (byText !== undefined && !textMatches.includes(byText)) textMatches.push(byText)
       }
+      const byText = pickEarliest(preferParentSender(textMatches))
+      if (byText !== undefined) return byText
     }
-    const parentId = sessionHeader?.parentSession === undefined ? undefined : String(sessionHeader.parentSession)
-    const senderMatches = parentId === undefined ? [] : candidates.filter((message) =>
-      message?.source?.senderSessionId !== undefined && String(message.source.senderSessionId) === parentId)
-    const pool = senderMatches.length > 0 ? senderMatches : candidates
     // Earliest task delivery in time order is the initial child task; later
     // deliveries are follow-up messages rendered by the normal loop.
-    return pool[0] ?? candidates[0]
+    return pickEarliest(preferParentSender(candidates)) ?? candidates[0]
   })()
   // Codex omits reasoning.effort when neither the turn nor the catalog sets it.
   const defaultEffort = modelProfile?.defaultReasoningLevel ?? undefined
