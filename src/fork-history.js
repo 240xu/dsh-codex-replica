@@ -20,7 +20,7 @@
 
 import { Buffer } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { dshHomeDir } from './account-proxy.js'
 import { isPlaintextToolCall } from './multiagent-v2-messages.js'
@@ -230,7 +230,8 @@ function readFreshRecord(file) {
   let stats
   let record
   try {
-    stats = statSync(file)
+    stats = lstatSync(file)
+    if (stats.isSymbolicLink() || !stats.isFile()) return undefined
     record = JSON.parse(readFileSync(file, 'utf8'))
   } catch {
     return undefined

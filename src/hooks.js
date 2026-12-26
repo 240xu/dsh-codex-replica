@@ -9,10 +9,10 @@
 // PostToolUse, and Stop.
 
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, readdirSync, rmdirSync, statSync, unlinkSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { hookChildEnv } from './env.js'
@@ -95,6 +95,7 @@ function createHookRuntimeState(ownerCtx = null) {
     directCompactionSessionSkips: new Map(),
     hookInputRewrites: new Map(),
     shadowTranscripts: new Map(),
+    spillFiles: new Map(),
     queueAsyncHookResult(threadId, parsed) {
       if (runtime.disposed) return
       if (runtime === standaloneHookRuntime && hookRuntimes.size > 0) {
@@ -184,6 +185,24 @@ function createHookRuntimeState(ownerCtx = null) {
         runtime.shadowTranscripts.set(key, entry)
       }
       entry.paths.add(transcriptPath)
+    },
+    recordSpillFile(sessionId, path) {
+      if (runtime.disposed) return
+      const id = String(sessionId ?? '')
+      if (id.length === 0 || typeof path !== 'string' || path.length === 0) return
+      let paths = runtime.spillFiles.get(id)
+      if (paths === undefined) {
+        paths = new Set()
+        runtime.spillFiles.set(id, paths)
+      }
+      paths.add(path)
+    },
+    takeSpillFiles(sessionId) {
+      const id = String(sessionId ?? '')
+      const paths = runtime.spillFiles.get(id)
+      if (paths === undefined) return []
+      runtime.spillFiles.delete(id)
+      return [...paths]
     },
     dispose() {
       if (runtime.disposed) return false
@@ -457,6 +476,19 @@ function handOffDisposedRuntimeState(runtime) {
   }
   runtime.hookInputRewrites.clear()
 
+  for (const [sessionId, paths] of runtime.spillFiles) {
+    const key = String(sessionId)
+    const target = handoffTargetForSession(key, runtime, successor)
+    let existing = target.spillFiles.get(key)
+    if (existing === undefined) {
+      existing = new Set()
+      target.spillFiles.set(key, existing)
+    }
+    for (const path of paths) existing.add(path)
+    noteHandoffOwner(target, key)
+  }
+  runtime.spillFiles.clear()
+
   const ownedSessions = []
   for (const [sessionId, owner] of hookSessionOwners) {
     if (owner === runtime) ownedSessions.push(sessionId)
@@ -516,8 +548,67 @@ function absorbStandaloneRuntimeState(target) {
     if (split >= 0) claimedSessions.add(key.slice(0, split))
   }
   source.hookInputRewrites.clear()
+  for (const [sessionId, paths] of source.spillFiles) {
+    const key = String(sessionId)
+    let existing = target.spillFiles.get(key)
+    if (existing === undefined) {
+      existing = new Set()
+      target.spillFiles.set(key, existing)
+    }
+    for (const path of paths) existing.add(path)
+    claimedSessions.add(key)
+  }
+  source.spillFiles.clear()
   for (const sessionId of claimedSessions) rememberHookSessionOwner(target, sessionId)
   pendingHookSessionClaims.clear()
+}
+
+function unlinkRecordedFile(path) {
+  if (typeof path !== 'string' || path.length === 0) return false
+  try {
+    const stats = lstatSync(path)
+    if (stats.isSymbolicLink() || !stats.isFile()) return false
+    unlinkSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isRealDirectory(path) {
+  try {
+    const stats = lstatSync(path)
+    return stats.isDirectory() && !stats.isSymbolicLink()
+  } catch {
+    return false
+  }
+}
+
+// Remove empty directories inside a session root without ever following a
+// symlinked component. rmdirSync is non-recursive, so non-empty directories
+// (including any untracked external file) are left untouched.
+function removeEmptyDirectoriesUpTo(filePath, sessionRoot) {
+  if (!isRealDirectory(sessionRoot)) return
+  const startDir = dirname(filePath)
+  const rel = relative(sessionRoot, startDir)
+  if (rel.startsWith('..') || isAbsolute(rel)) return
+  const chain = [sessionRoot]
+  if (rel !== '') {
+    let current = sessionRoot
+    for (const part of rel.split(sep)) {
+      if (part === '' || part === '.') continue
+      current = join(current, part)
+      if (!isRealDirectory(current)) return
+      chain.push(current)
+    }
+  }
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    try {
+      rmdirSync(chain[index])
+    } catch {
+      break
+    }
+  }
 }
 
 function cleanupRuntimeShadowTranscripts(runtime) {
@@ -531,13 +622,10 @@ function cleanupRuntimeShadowTranscripts(runtime) {
       }
     }
     if (shared) continue
+    const sessionRoot = join(entry.root, safeThreadComponent(entry.sessionId))
     for (const transcriptPath of entry.paths) {
-      try { rmSync(transcriptPath, { force: true }) } catch { /* best effort */ }
-    }
-    try {
-      rmSync(join(entry.root, safeThreadComponent(entry.sessionId), 'sessions'), { recursive: true, force: true })
-    } catch {
-      // Best effort cleanup of this instance's session shadow directory.
+      unlinkRecordedFile(transcriptPath)
+      removeEmptyDirectoriesUpTo(transcriptPath, sessionRoot)
     }
     try {
       forgetShadowTranscript(entry.sessionId, { hookOutputDir: entry.root })
@@ -561,9 +649,95 @@ export function takePendingSessionStartSources(sessionId) {
   return runtimeForSessionOrPrimary(sessionId).takePendingSessionStartSources(sessionId)
 }
 
+const compactSessionStartStops = new Map()
+const MAX_COMPACT_SESSION_START_STOPS = 1024
+const COMPACT_SESSION_START_STOP_TTL_MS = 15_000
+const MAX_COMPACTION_END_KEYS_PER_SESSION = 512
+const handledCompactionEndBySession = new WeakMap()
+
+function compactionEndDedupKey(event) {
+  const compactionId = event?.data?.compactionId
+  if (typeof compactionId === 'string' && compactionId.length > 0) return `compaction:${compactionId}`
+  return `seq:${String(event?.seq ?? event?.data?.seq ?? event?.time ?? '')}`
+}
+
+function rememberQueuedCompactSessionEvent(session, event) {
+  if (session === null || typeof session !== 'object') return true
+  const key = compactionEndDedupKey(event)
+  let keys = handledCompactionEndBySession.get(session)
+  if (keys === undefined) {
+    keys = new Set()
+    handledCompactionEndBySession.set(session, keys)
+  }
+  if (keys.has(key)) return false
+  keys.add(key)
+  while (keys.size > MAX_COMPACTION_END_KEYS_PER_SESSION) {
+    const oldest = keys.values().next().value
+    if (oldest === undefined) break
+    keys.delete(oldest)
+  }
+  return true
+}
+
+function forgetQueuedCompactSessionEvents(session) {
+  if (session !== null && typeof session === 'object') {
+    handledCompactionEndBySession.delete(session)
+  }
+}
+
+function takePendingSessionStartCompactSource(sessionId) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return false
+  // Consume the compact source from every runtime instance so a second
+  // registerHooks() instance that observed the same global compaction event
+  // cannot rerun SessionStart(compact) on a later pre-step.
+  const runtimes = new Set(hookRuntimes)
+  const owner = hookRuntimeForSession(id)
+  if (owner !== undefined) runtimes.add(owner)
+  if (standaloneHookRuntime !== undefined) runtimes.add(standaloneHookRuntime)
+  let found = false
+  for (const runtime of runtimes) {
+    if (runtime === undefined || runtime === null) continue
+    const list = runtime.pendingSessionStartSources.get(id)
+    if (!Array.isArray(list)) continue
+    const remaining = list.filter((source) => source !== 'compact')
+    if (remaining.length === list.length) continue
+    found = true
+    if (remaining.length === 0) runtime.pendingSessionStartSources.delete(id)
+    else runtime.pendingSessionStartSources.set(id, remaining)
+  }
+  return found
+}
+
+function rememberCompactSessionStartStop(sessionId, reason) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return
+  compactSessionStartStops.delete(id)
+  compactSessionStartStops.set(id, {
+    reason,
+    expiresAt: Date.now() + COMPACT_SESSION_START_STOP_TTL_MS,
+  })
+  while (compactSessionStartStops.size > MAX_COMPACT_SESSION_START_STOPS) {
+    const oldest = compactSessionStartStops.keys().next().value
+    if (oldest === undefined) break
+    compactSessionStartStops.delete(oldest)
+  }
+}
+
+function takeCompactSessionStartStop(sessionId) {
+  const id = String(sessionId ?? '')
+  const entry = compactSessionStartStops.get(id)
+  if (entry === undefined) return undefined
+  compactSessionStartStops.delete(id)
+  if (entry === null || typeof entry !== 'object') return undefined
+  if (typeof entry.expiresAt === 'number' && Date.now() > entry.expiresAt) return undefined
+  return typeof entry.reason === 'string' ? entry.reason : undefined
+}
+
 export function resetPendingSessionStartSourcesForTest() {
   for (const runtime of hookRuntimes) runtime.pendingSessionStartSources.clear()
   standaloneHookRuntime?.pendingSessionStartSources.clear()
+  compactSessionStartStops.clear()
 }
 
 /**
@@ -2197,7 +2371,11 @@ async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, optio
   // additionalContextLimit overrides it. Plain stdout contexts are subject to
   // the same limit.
   if (context !== undefined) {
-    context = await spillHookText(context, hookLimit, { threadId: options?.threadId, hookOutputDir: options?.hookOutputDir })
+    context = await spillHookText(context, hookLimit, {
+      threadId: options?.threadId,
+      hookOutputDir: options?.hookOutputDir,
+      runtime: options?.runtime,
+    })
   }
   // PreToolUse updatedInput is honored only with permissionDecision:allow;
   // the last hook's rewrite wins in Codex.
@@ -2602,6 +2780,7 @@ export async function runHookEvent(config, event, payload, options) {
             {
               threadId: options?.threadId ?? payload?.session_id,
               hookOutputDir: options?.hookOutputDir,
+              runtime,
               timedOut: result.timedOut === true,
               aborted: result.aborted === true,
             },
@@ -2632,6 +2811,7 @@ export async function runHookEvent(config, event, payload, options) {
         {
           threadId: options?.threadId ?? payload?.session_id,
           hookOutputDir: options?.hookOutputDir,
+          runtime,
           timedOut: result.timedOut === true,
           aborted: result.aborted === true,
           ...(result.error !== undefined ? { error: result.error } : {}),
@@ -2881,6 +3061,7 @@ async function spillHookText(text, tokenLimit, options = {}) {
     await mkdir(dir, { recursive: true, mode: 0o700 })
     const path = join(dir, `${randomUUID()}.txt`)
     await writeFile(path, text, { encoding: 'utf8', mode: 0o600 })
+    options.runtime?.recordSpillFile(options.threadId, path)
     footer = `\n\nFull hook output saved to: ${path}`
     previewLimit = Math.max(0, limit - approxTokenCount(footer))
   } catch {
@@ -2895,7 +3076,7 @@ export function hookContextMessage(texts, options = {}) {
     role: 'user',
     source: {
       kind: 'codex-hook',
-      form: 'instructions',
+      form: options.form ?? 'instructions',
       ...(options.toolUseId !== undefined ? { toolUseId: String(options.toolUseId) } : {}),
       ...(options.placement !== undefined ? { placement: options.placement } : {}),
     },
@@ -3610,6 +3791,100 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
   })
 }
 
+async function compactSessionStartCwd(ctx, agent, options = {}) {
+  if (typeof options.cwd === 'string' && options.cwd.length > 0) return options.cwd
+  let service
+  try {
+    service = ctx?.get?.('workingDirectory')
+  } catch {
+    service = undefined
+  }
+  if (service === undefined) {
+    try {
+      service = ctx?.workingDirectory
+    } catch {
+      service = undefined
+    }
+  }
+  try {
+    if (typeof service?.ensure === 'function' && agent !== undefined) {
+      const ensured = await service.ensure(agent, options.signal)
+      if (typeof ensured === 'string' && ensured.length > 0) return ensured
+    }
+  } catch {
+    // Fall through to the session header cwd.
+  }
+  const headerCwd = agent?.session?.header?.cwd
+  return typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : process.cwd()
+}
+
+/**
+ * Run Codex's SessionStart(source=compact) hook immediately after a compaction
+ * transaction persists its fresh initial context. The queued compact source is
+ * consumed exactly once, so the next pre-step never reruns it; non-empty
+ * additionalContext is appended to the session surface as a codex-hook user
+ * message (rendered as developer context by the Responses transport).
+ */
+export async function runCompactSessionStartHook(agent, ctx, options = {}) {
+  if (options.enabled === false) return undefined
+  const session = agent?.session
+  const sessionId = String(session?.id ?? agent?.id ?? '')
+  if (sessionId.length === 0) return undefined
+  if (!takePendingSessionStartCompactSource(sessionId)) return undefined
+  if (isSubagentSessionHeader(session?.header)) return undefined
+  try {
+    const cwd = await compactSessionStartCwd(ctx, agent, options)
+    const config = loadHooksConfig(cwd, {
+      ...hookConfigDiscoveryOptions(options),
+      trustProject: options.trustProject === true,
+      bypassHookTrust: options.bypassHookTrust === true,
+    })
+    const model = currentModelFor(agent, options.model ?? 'gpt-5.5')
+    const permissionMode = hookPermissionMode(ctx, agent, cwd)
+    const transcriptPath = await resolveTranscriptPath(ctx, sessionId, {
+      ...shadowSnapshotOptionsFor(options),
+      requirementsSnapshot: true,
+      hookOutputDir: options.hookOutputDir,
+      cwd,
+      model,
+      session,
+      agent,
+      permissionMode,
+    })
+    const payload = {
+      ...hookBase(agent, 'SessionStart', model, cwd, undefined, {
+        permissionMode,
+        transcriptPath,
+      }),
+      source: 'compact',
+    }
+    const outcome = await runHookEvent(config, 'SessionStart', payload, {
+      cwd,
+      signal: options.signal,
+      matcherInput: 'compact',
+      hookOutputDir: options.hookOutputDir,
+      session,
+      ctx,
+      agent,
+    })
+    if (outcome?.stop || outcome?.decision === 'deny') {
+      const reason = String(outcome.reason ?? 'Session start stopped by hook')
+      rememberCompactSessionStartStop(sessionId, reason)
+      return undefined
+    }
+    const contexts = (outcome?.additionalContexts ?? [])
+      .filter((text) => typeof text === 'string' && text.length > 0)
+    const message = hookContextMessage(contexts, { form: 'session_start' })
+    if (message !== undefined && typeof session?.append === 'function') {
+      session.append('user/message', message, { surfaceOp: 'append' })
+    }
+    return message
+  } catch {
+    // SessionStart(compact) context is best-effort; compaction already committed.
+    return undefined
+  }
+}
+
 function buildModelRequestHookPayload(input) {
   const event = input.event
   const payload = {
@@ -4058,7 +4333,10 @@ export function registerHooks(ctx, options = {}) {
     if (type !== 'compaction/start' && type !== 'compaction/end') return
     if (type === 'compaction/end' && event?.data?.error === undefined) {
       const compactionSessionId = String(session?.id ?? '')
-      if (compactionSessionId.length > 0) hookRuntime.queueSessionStartSource(compactionSessionId, 'compact')
+      if (compactionSessionId.length > 0
+        && rememberQueuedCompactSessionEvent(session, event)) {
+        runtimeForSessionOrPrimary(compactionSessionId).queueSessionStartSource(compactionSessionId, 'compact')
+      }
     }
     const directCompactionId = event?.data?.compactionId
     if (type === 'compaction/start') {
@@ -4129,11 +4407,25 @@ export function registerHooks(ctx, options = {}) {
     hookRuntime.subagentStartBlocked.delete(stateKey)
     hookRuntime.pendingSessionStartSources.delete(stateKey)
     if (sessionId !== stateKey) hookRuntime.pendingSessionStartSources.delete(sessionId)
+    compactSessionStartStops.delete(stateKey)
+    compactSessionStartStops.delete(sessionId)
+    forgetQueuedCompactSessionEvents(session)
     const cleanupSpill = () => {
-      try {
-        rmSync(join(hookOutputRoot(options), safeThreadComponent(sessionId)), { recursive: true, force: true })
-      } catch {
-        // Best effort cleanup of this session's spill directory.
+      const keys = new Set([stateKey, sessionId].filter((key) => key.length > 0))
+      for (const key of keys) {
+        const spillRoot = join(hookOutputRoot(options), safeThreadComponent(key))
+        for (const path of hookRuntime.takeSpillFiles(key)) {
+          unlinkRecordedFile(path)
+          removeEmptyDirectoriesUpTo(path, spillRoot)
+        }
+      }
+      for (const entry of hookRuntime.shadowTranscripts.values()) {
+        if (!keys.has(entry.sessionId)) continue
+        const sessionRoot = join(entry.root, safeThreadComponent(entry.sessionId))
+        for (const transcriptPath of entry.paths) {
+          unlinkRecordedFile(transcriptPath)
+          removeEmptyDirectoriesUpTo(transcriptPath, sessionRoot)
+        }
       }
       forgetShadowTranscript(sessionId)
       clearHookTurnOverrides(sessionId)
@@ -4264,6 +4556,10 @@ export function registerHooks(ctx, options = {}) {
     const config = configFor(cwd)
     // SessionStart sources queued after creation (compaction/clear/fork) are
     // consumed at the turn boundary before UserPromptSubmit.
+    const compactStopReason = takeCompactSessionStartStop(stateKeyForStart)
+    if (compactStopReason !== undefined) {
+      return { kind: 'reject', reason: compactStopReason }
+    }
     const pendingStart = await consumePendingSessionStartSources(payload.agent, { signal: payload.signal })
     if (pendingStart.blockedReason !== undefined) {
       return { kind: 'reject', reason: pendingStart.blockedReason }
@@ -4486,7 +4782,7 @@ export function registerHooks(ctx, options = {}) {
       const feedbackText = await spillHookText(
         String(outcome.reason ?? 'blocked by PostToolUse hook'),
         undefined,
-        { threadId: agentStateKey(exec.agent), hookOutputDir: options.hookOutputDir },
+        { threadId: agentStateKey(exec.agent), hookOutputDir: options.hookOutputDir, runtime: hookRuntime },
       )
       return {
         kind: 'block',

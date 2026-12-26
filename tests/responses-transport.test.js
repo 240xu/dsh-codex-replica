@@ -31,6 +31,12 @@ import {
 } from '../src/model-profiles.js'
 import { buildModelSwitchBlocks, makeModelSwitchMessage } from '../src/model-switch.js'
 import { bindStandaloneCompactionTurnId, clearStandaloneCompactionTurnId } from '../src/hook-rollout.js'
+import {
+  captureChildForkSnapshot,
+  rememberRequestInput,
+  rememberResponseToolItems,
+  resetForkHistoryForTests,
+} from '../src/fork-history.js'
 
 function sseResponse(events, status = 200) {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
@@ -5755,4 +5761,519 @@ test('streamResponses passes session turn events into cross-turn hook batch scop
     if (previousKey === undefined) delete process.env.WBCN_API_KEY
     else process.env.WBCN_API_KEY = previousKey
   }
+})
+
+test('plain hook batch projects hooks before outputs and steer before post-tool context', () => {
+  const messages = () => [
+    { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+    {
+      id: 'a1',
+      role: 'assistant',
+      source: { kind: 'model' },
+      content: [
+        { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+        { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+      ],
+    },
+    { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
+    { role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] },
+    { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS+ENV' }] },
+    { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:INTERJECT' }] },
+    {
+      id: 'h-a',
+      role: 'user',
+      source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_A', placement: 'before-tool-output' },
+      content: [{ type: 'text', text: 'DEV:HOOK-A' }],
+    },
+    {
+      id: 'h-b',
+      role: 'user',
+      source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_B', placement: 'before-tool-output' },
+      content: [{ type: 'text', text: 'DEV:HOOK-B' }],
+    },
+    { id: 'synth-skills', role: 'user', source: { kind: 'codex-skills' }, content: [{ type: 'text', text: 'SKILLS' }] },
+    { id: 'a2', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+  ]
+  const expectedBase = [
+    'USER:run',
+    'FC:call_A',
+    'FC:call_B',
+    'DEV:HOOK-A',
+    'DEV:HOOK-B',
+    'FCO:call_A:A-OUT',
+    'FCO:call_B:B-OUT',
+  ]
+  const expectedWithoutEvents = [
+    ...expectedBase,
+    'AGENTS+ENV',
+    'USER:INTERJECT',
+    'FINAL',
+  ]
+  const expectedWithEvents = [
+    ...expectedBase,
+    'USER:INTERJECT',
+    'AGENTS+ENV',
+    'FINAL',
+  ]
+  const withoutEvents = buildResponsesRequest({
+    model: 'm',
+    sessionId: 'sess-plain-hook-order',
+    messages: messages(),
+    tools: [],
+  }, {})
+  assert.deepEqual(withoutEvents.input.map(hookPlacementLabel), expectedWithoutEvents)
+
+  const events = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    {
+      seq: 1,
+      type: 'user/message',
+      data: { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+    },
+    {
+      seq: 2,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'a1',
+          content: [
+            { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+            { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+          ],
+        },
+      },
+    },
+    {
+      seq: 3,
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { id: 't-A', role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] } },
+    },
+    {
+      seq: 4,
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { id: 't-B', role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] } },
+    },
+    {
+      seq: 5,
+      type: 'user/message',
+      data: { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS+ENV' }] },
+    },
+    {
+      seq: 6,
+      type: 'user/message',
+      data: { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:INTERJECT' }] },
+    },
+    {
+      seq: 7,
+      type: 'user/message',
+      data: {
+        id: 'h-a',
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_A', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:HOOK-A' }],
+      },
+    },
+    {
+      seq: 8,
+      type: 'user/message',
+      data: {
+        id: 'h-b',
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_B', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:HOOK-B' }],
+      },
+    },
+    {
+      seq: 9,
+      type: 'user/message',
+      data: { id: 'synth-skills', role: 'user', source: { kind: 'codex-skills' }, content: [{ type: 'text', text: 'SKILLS' }] },
+    },
+    {
+      seq: 10,
+      type: 'assistant/message',
+      data: { turn: 1, step: 2, message: { id: 'a2', content: [{ type: 'text', text: 'FINAL' }] } },
+    },
+    { seq: 11, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const withEvents = buildResponsesRequest({
+    model: 'm',
+    sessionId: 'sess-plain-hook-order',
+    messages: messages(),
+    tools: [],
+  }, { __sessionTurnEvents: events })
+  assert.deepEqual(withEvents.input.map(hookPlacementLabel), expectedWithEvents)
+})
+
+test('plain-hooks-before-outputs-with-model-instructions', () => {
+  const modelInstructions = '<model_instructions>The current model is gpt-6.2-astra</model_instructions>'
+  const anchored = (text, toolUseId) => ({
+    role: 'user',
+    source: { kind: 'codex-hook', form: 'instructions', toolUseId, placement: 'before-tool-output' },
+    content: [{ type: 'text', text }],
+  })
+  const messages = () => [
+    { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+    {
+      id: 'a1',
+      role: 'assistant',
+      source: { kind: 'model' },
+      content: [
+        { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+        { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+      ],
+    },
+    { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
+    { role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] },
+    {
+      id: 'switch-1',
+      role: 'user',
+      source: { kind: 'codex-model-switch', form: 'world-state' },
+      content: [{ type: 'text', text: modelInstructions }],
+    },
+    { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS/env' }] },
+    { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'INTERJECTION-1' }] },
+    { ...anchored('PRE-A', 'call_A'), id: 'h-pre-a' },
+    { ...anchored('PRE-B', 'call_B'), id: 'h-pre-b' },
+    { ...anchored('POST-A', 'call_A'), id: 'h-post-a' },
+    { ...anchored('POST-B', 'call_B'), id: 'h-post-b' },
+  ]
+  const expectedBase = [
+    'USER:run',
+    'FC:call_A',
+    'FC:call_B',
+    'PRE-A',
+    'PRE-B',
+    'POST-A',
+    'POST-B',
+    'FCO:call_A:A-OUT',
+    'FCO:call_B:B-OUT',
+  ]
+  const body = buildResponsesRequest({ model: 'm', messages: messages(), tools: [] }, {})
+  assert.deepEqual(body.input.map(hookPlacementLabel), [
+    ...expectedBase,
+    modelInstructions,
+    'AGENTS/env',
+    'INTERJECTION-1',
+  ])
+
+  const events = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'user/message', data: { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] } },
+    {
+      seq: 2,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'a1',
+          content: [
+            { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+            { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+          ],
+        },
+      },
+    },
+    { seq: 3, type: 'user/message', data: { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS/env' }] } },
+    { seq: 4, type: 'user/message', data: { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'INTERJECTION-1' }] } },
+    { seq: 5, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const withEvents = buildResponsesRequest({ model: 'm', messages: messages(), tools: [] }, { __sessionTurnEvents: events })
+  assert.deepEqual(withEvents.input.map(hookPlacementLabel), [
+    ...expectedBase,
+    'INTERJECTION-1',
+    modelInstructions,
+    'AGENTS/env',
+  ])
+})
+
+test('fork child ignores inherited parent agent-message and anchors NEW_TASK to the real child task', () => {
+  const parentId = 'fork-old-relay-parent'
+  const childId = 'fork-old-relay-child'
+  try {
+    rememberRequestInput(parentId, [
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'BASE' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'PARENT_Q' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'PARENT_ANS' }] },
+    ])
+    rememberResponseToolItems(parentId, [{
+      type: 'function_call',
+      id: 'fc_spawn',
+      call_id: 'call_spawn_1',
+      name: 'spawn_agent',
+      namespace: 'collaboration',
+      arguments: '{"task_name":"worker","message":"REAL_CHILD_TASK"}',
+      status: 'completed',
+    }])
+    captureChildForkSnapshot({
+      childId,
+      parentSessionId: parentId,
+      callId: 'call_spawn_1',
+      taskName: 'worker',
+      taskPath: '/root/worker',
+      message: 'REAL_CHILD_TASK',
+      authorPath: '/root',
+      fork: true,
+    })
+    const events = [
+      { seq: 0, type: 'turn/start', data: { turn: 1 } },
+      {
+        seq: 1,
+        type: 'user/message',
+        data: { id: 'parent-user', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'PARENT_Q' }] },
+      },
+      {
+        seq: 2,
+        type: 'assistant/message',
+        data: { turn: 1, step: 1, message: { id: 'parent-assistant', content: [{ type: 'text', text: 'PARENT_ANS' }] } },
+      },
+      {
+        seq: 3,
+        type: 'user/message',
+        data: {
+          id: 'old-parent-msg',
+          role: 'user',
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: 'other-session' },
+          content: [{ type: 'text', text: 'Agent other sent a message: ' }, { type: 'text', text: 'OLD-PARENT-MSG' }],
+        },
+      },
+      { seq: 4, type: 'session/end-seed', data: { inherited: true } },
+      { seq: 5, type: 'turn/start', data: { turn: 2 } },
+      {
+        seq: 6,
+        type: 'user/message',
+        data: {
+          id: 'child-task',
+          role: 'user',
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId },
+          content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: 'REAL_CHILD_TASK' }],
+        },
+      },
+    ]
+    const body = buildResponsesRequest({
+      model: 'gpt-6.3-astra',
+      sessionId: childId,
+      messages: [
+        { id: 'parent-user', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'PARENT_Q' }] },
+        { id: 'parent-assistant', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'PARENT_ANS' }] },
+        {
+          id: 'old-parent-msg',
+          role: 'user',
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: 'other-session' },
+          content: [{ type: 'text', text: 'Agent other sent a message: ' }, { type: 'text', text: 'OLD-PARENT-MSG' }],
+        },
+        {
+          id: 'child-task',
+          role: 'user',
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: parentId },
+          content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: 'REAL_CHILD_TASK' }],
+        },
+      ],
+      tools: [],
+    }, {
+      skillsInstructions: false,
+      toolsContext: true,
+      __sessionHeader: {
+        id: childId,
+        parentSession: parentId,
+        origin: 'subagent',
+        delegationDepth: 1,
+      },
+      __sessionTurnEvents: events,
+      __state: { sessions: new Map([[parentId, { contextWindowId: 'ctx-parent' }], [childId, {}]]) },
+    })
+    const agentMessages = body.input.filter((item) => item.type === 'agent_message')
+    const newTask = agentMessages.find((item) => String(item.content?.[0]?.text ?? '').startsWith('Message Type: NEW_TASK'))
+    assert.ok(newTask, 'NEW_TASK agent message is present')
+    assert.equal(newTask.content[1]?.encrypted_content, 'REAL_CHILD_TASK')
+    assert.equal(
+      body.input.some((item) => item.type === 'agent_message'
+        && item.content?.some((part) => part?.encrypted_content === 'OLD-PARENT-MSG')),
+      false,
+      'inherited parent relay must not become NEW_TASK',
+    )
+    const parentAnswerCount = body.input.filter((item) =>
+      (item.content ?? []).some((part) => part?.text === 'PARENT_ANS')).length
+    assert.equal(parentAnswerCount, 1, 'parent inherited assistant is rendered once via parentInput')
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
+const plainHookLabel = (item) => {
+  if (item?.type === 'function_call_output' && item.name === 'thread_hint') return 'FCO:thread_hint'
+  return hookPlacementLabel(item)
+}
+
+test('hook reorder stops at a non-batch token-budget output without turn events', () => {
+  const anchored = (text, toolUseId) => ({
+    role: 'user',
+    source: { kind: 'codex-hook', form: 'instructions', toolUseId, placement: 'before-tool-output' },
+    content: [{ type: 'text', text }],
+  })
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [
+          { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+          { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+        ],
+      },
+      { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
+      { role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'STEER-1' }] },
+      {
+        role: 'user',
+        source: { kind: 'codex-token-budget', form: 'tool-output' },
+        content: [{ type: 'text', text: 'TOKEN-HINT' }],
+      },
+      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'CTX-1' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'STEER-2' }] },
+      anchored('PRE-A', 'call_A'),
+      anchored('PRE-B', 'call_B'),
+    ],
+    tools: [],
+  }, {})
+  assert.deepEqual(body.input.map(plainHookLabel), [
+    'USER:run',
+    'FC:call_A',
+    'FC:call_B',
+    'PRE-A',
+    'PRE-B',
+    'FCO:call_A:A-OUT',
+    'FCO:call_B:B-OUT',
+    'STEER-1',
+    'FCO:thread_hint',
+    'CTX-1',
+    'STEER-2',
+  ])
+})
+
+test('hook reorder without turn events does not pull a following user prompt across context', () => {
+  const anchored = (text, toolUseId) => ({
+    role: 'user',
+    source: { kind: 'codex-hook', form: 'instructions', toolUseId, placement: 'before-tool-output' },
+    content: [{ type: 'text', text }],
+  })
+  const makeMessages = () => [
+    { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+    {
+      id: 'a1',
+      role: 'assistant',
+      source: { kind: 'model' },
+      content: [
+        { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+        { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+      ],
+    },
+    { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
+    { role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] },
+    { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'CTX-1' }] },
+    { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'INTERJECT-1' }] },
+    { ...anchored('PRE-A', 'call_A'), id: 'h-a' },
+    { ...anchored('POST-A', 'call_A'), id: 'h-a2' },
+    { id: 'u-followup', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'FOLLOWUP-2' }] },
+    { id: 'a2', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+  ]
+  const expectedWithoutEvents = [
+    'USER:run',
+    'FC:call_A',
+    'FC:call_B',
+    'PRE-A',
+    'POST-A',
+    'FCO:call_A:A-OUT',
+    'FCO:call_B:B-OUT',
+    'CTX-1',
+    'INTERJECT-1',
+    'FOLLOWUP-2',
+    'FINAL',
+  ]
+  const expectedWithEvents = [
+    'USER:run',
+    'FC:call_A',
+    'FC:call_B',
+    'PRE-A',
+    'POST-A',
+    'FCO:call_A:A-OUT',
+    'FCO:call_B:B-OUT',
+    'INTERJECT-1',
+    'CTX-1',
+    'FOLLOWUP-2',
+    'FINAL',
+  ]
+  const withoutEvents = buildResponsesRequest({ model: 'm', messages: makeMessages(), tools: [] }, {})
+  assert.deepEqual(withoutEvents.input.map(hookPlacementLabel), expectedWithoutEvents)
+
+  const events = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'user/message', data: { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] } },
+    {
+      seq: 2,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'a1',
+          content: [
+            { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+            { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+          ],
+        },
+      },
+    },
+    { seq: 3, type: 'user/message', data: { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'CTX-1' }] } },
+    { seq: 4, type: 'user/message', data: { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'INTERJECT-1' }] } },
+    { seq: 5, type: 'user/message', data: { id: 'h-a', role: 'user', source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_A', placement: 'before-tool-output' }, content: [{ type: 'text', text: 'PRE-A' }] } },
+    { seq: 6, type: 'user/message', data: { id: 'h-a2', role: 'user', source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_A', placement: 'before-tool-output' }, content: [{ type: 'text', text: 'POST-A' }] } },
+    { seq: 7, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { seq: 8, type: 'turn/start', data: { turn: 2 } },
+    { seq: 9, type: 'user/message', data: { id: 'u-followup', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'FOLLOWUP-2' }] } },
+    { seq: 10, type: 'assistant/message', data: { turn: 2, step: 1, message: { id: 'a2', content: [{ type: 'text', text: 'FINAL' }] } } },
+  ]
+  const withEvents = buildResponsesRequest(
+    { model: 'm', messages: makeMessages(), tools: [] },
+    { __sessionTurnEvents: events },
+  )
+  assert.deepEqual(withEvents.input.map(hookPlacementLabel), expectedWithEvents)
+})
+
+test('hook reorder without turn events keeps context before a following user prompt', () => {
+  const anchored = (text, toolUseId) => ({
+    role: 'user',
+    source: { kind: 'codex-hook', form: 'instructions', toolUseId, placement: 'before-tool-output' },
+    content: [{ type: 'text', text }],
+  })
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
+      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'CTX' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:next-turn' }] },
+      anchored('PRE-A', 'call_A'),
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+    ],
+    tools: [],
+  }, {})
+  assert.deepEqual(body.input.map(hookPlacementLabel), [
+    'USER:run',
+    'FC:call_A',
+    'PRE-A',
+    'FCO:call_A:A-OUT',
+    'CTX',
+    'USER:next-turn',
+    'FINAL',
+  ])
 })

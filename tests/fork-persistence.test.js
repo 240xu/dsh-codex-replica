@@ -10,11 +10,12 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { buildResponsesRequest } from '../src/responses-transport.js'
 import { rememberSubagentPath, resetSubagentPaths } from '../src/subagent-paths.js'
 import {
@@ -649,4 +650,208 @@ test('fork store follows explicit DSH_HOME/HOME and restores the process environ
   assert.equal(process.env.DSH_HOME, originalDshHome)
   assert.equal(process.env.HOME, originalHome)
   assert.deepEqual(pathState(outerStore), outerBefore)
+})
+
+function buildForkRequestWithMessages(childId, parentId, messages) {
+  const sessionState = {}
+  const parentState = { contextWindowId: `ctx-${parentId}` }
+  return buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: childId,
+    system: 'BASE\n\nFilesystem sandboxing defines which files can be read or written.',
+    messages,
+    tools: RLITE_TOOLS,
+  }, {
+    skillsInstructions: false,
+    toolsContext: true,
+    __permissionText: 'Filesystem sandboxing defines which files can be read or written.',
+    __sessionHeader: {
+      id: childId,
+      parentSession: parentId,
+      origin: 'subagent',
+      delegationDepth: 1,
+    },
+    __state: { sessions: new Map([[parentId, parentState], [childId, sessionState]]) },
+  })
+}
+
+test('fork child skips inherited parent history before the child task and keeps child followups', () => {
+  withTestStore(() => {
+    const parentId = 'fork-order-parent'
+    const childId = 'fork-order-child'
+    const parentInput = [
+      ...parentInputFor(parentId),
+      {
+        type: 'function_call',
+        status: 'completed',
+        id: 'fc_parent_tool',
+        name: 'exec_command',
+        namespace: 'functions',
+        arguments: '{"cmd":"echo parent"}',
+        call_id: 'call_parent_tool',
+      },
+      {
+        type: 'function_call_output',
+        id: 'fco_parent_tool',
+        call_id: 'call_parent_tool',
+        output: 'PARENT-TOOL-OUT',
+      },
+    ]
+    rememberRequestInput(parentId, parentInput)
+    rememberResponseToolItems(parentId, spawnToolItems('call_spawn_1', 'worker', 'Reply CHILD'))
+    captureFork({ childId, parentId })
+
+    const body = buildForkRequestWithMessages(childId, parentId, [
+      { role: 'system', content: [{ type: 'text', text: 'CHILD-SYSTEM' }] },
+      { id: 'parent-user', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `parent prompt ${parentId}` }] },
+      {
+        id: 'parent-assistant',
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_parent_tool', name: 'exec_command', arguments: '{"cmd":"echo parent"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_parent_tool', content: [{ type: 'text', text: 'PARENT-TOOL-OUT' }] },
+      {
+        id: 'child-task',
+        role: 'user',
+        source: { kind: 'agent-message', senderSessionId: parentId },
+        content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: 'Reply CHILD' }],
+      },
+      { id: 'child-context', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'CHILD-CTX' }] },
+      { id: 'child-followup', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'CHILD-FOLLOWUP' }] },
+      {
+        id: 'child-assistant',
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_child_tool', name: 'exec_command', arguments: '{"cmd":"echo child"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_child_tool', content: [{ type: 'text', text: 'CHILD-TOOL-OUT' }] },
+      { id: 'child-final', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'CHILD-FINAL' }] },
+    ])
+
+    const parentCalls = body.input.filter((item) => item.type === 'function_call' && item.call_id === 'call_parent_tool')
+    assert.equal(parentCalls.length, 1, 'inherited parent tool call is not rendered twice')
+    const parentOutputs = body.input.filter((item) => item.type === 'function_call_output' && item.call_id === 'call_parent_tool')
+    assert.equal(parentOutputs.length, 1, 'inherited parent tool output is not rendered twice')
+    const parentPromptItems = body.input.filter((item) =>
+      item.type === 'message'
+      && (item.content ?? []).some((part) => part?.text === `parent prompt ${parentId}`))
+    assert.equal(parentPromptItems.length, 1, 'inherited parent prompt is not rendered twice')
+
+    const spawnIndex = body.input.findIndex((item) => item.type === 'function_call' && item.call_id === 'call_spawn_1')
+    assert.notEqual(spawnIndex, -1, 'spawn call is replayed')
+    assert.equal(
+      body.input[spawnIndex + 1]?.type === 'function_call_output' && body.input[spawnIndex + 1].output,
+      'aborted',
+    )
+    const newTaskIndex = body.input.findIndex((item) => item.type === 'agent_message')
+    assert.ok(newTaskIndex > spawnIndex, 'NEW_TASK follows the replayed spawn call')
+    assert.equal(body.input[newTaskIndex].content[1]?.encrypted_content, 'Reply CHILD')
+
+    const textIndex = (text) => body.input.findIndex((item) =>
+      item.type === 'message' && (item.content ?? []).some((part) => part?.text === text))
+    assert.ok(textIndex('CHILD-CTX') > newTaskIndex, 'child codex-context follows fork history')
+    assert.ok(textIndex('CHILD-FOLLOWUP') > textIndex('CHILD-CTX'), 'child followup user message is kept')
+    const childCallIndex = body.input.findIndex((item) => item.type === 'function_call' && item.call_id === 'call_child_tool')
+    assert.ok(childCallIndex > textIndex('CHILD-FOLLOWUP'), 'child tool call is kept')
+    assert.ok(textIndex('CHILD-FINAL') > childCallIndex, 'child final assistant message is kept')
+    const childOutputs = body.input.filter((item) => item.type === 'function_call_output' && item.call_id === 'call_child_tool')
+    assert.equal(childOutputs.length, 1)
+    assert.equal(childOutputs[0].output, 'CHILD-TOOL-OUT')
+  })
+})
+
+test('fork child with a compaction checkpoint disables fork replay and keeps new history', () => {
+  withTestStore(() => {
+    const parentId = 'fork-compact-parent'
+    const childId = 'fork-compact-child'
+    rememberRequestInput(parentId, parentInputFor(parentId))
+    rememberResponseToolItems(parentId, spawnToolItems('call_spawn_1', 'worker', 'Reply CHILD'))
+    captureFork({ childId, parentId })
+
+    const body = buildForkRequestWithMessages(childId, parentId, [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'OLD-INHERITED' }] },
+      { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: '<compacted-summary>SUMMARY</compacted-summary>' }] },
+      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'FRESH-CTX' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'NEW-PROMPT' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'NEW-ANSWER' }] },
+    ])
+    const texts = body.input.map((item) => item?.content?.map((part) => part?.text).join('') ?? item?.type)
+    assert.equal(texts.some((text) => String(text).includes('SUMMARY')), true, 'compaction summary is kept')
+    assert.equal(texts.includes('FRESH-CTX'), true, 'post-compaction context is kept')
+    assert.equal(texts.includes('NEW-PROMPT'), true, 'new user prompt is kept')
+    assert.equal(texts.includes('NEW-ANSWER'), true, 'new assistant answer is kept')
+    assert.equal(texts.includes(`parent prompt ${parentId}`), false, 'old parent history is not replayed')
+    assert.equal(texts.includes('Reply CHILD'), false, 'old child task is not replayed')
+    assert.equal(body.input.some((item) => item.type === 'function_call' && item.name === 'spawn_agent'), false)
+    assert.equal(body.input.some((item) => item.type === 'function_call_output' && item.output === 'aborted'), false)
+    assert.equal(body.input.some((item) => item.type === 'agent_message'), false)
+    assert.equal(body.input.some((item) => item.role === 'developer'
+      && String(item.content?.[0]?.text).startsWith('You are now a newly spawned child agent.')), false)
+    const meta = JSON.parse(body.client_metadata['x-codex-turn-metadata'])
+    assert.notEqual(meta.history_initialization, 'warm_fork')
+  })
+})
+
+test('fork snapshot without an agent-message replays parent input once and never swallows user messages', () => {
+  withTestStore(() => {
+    const parentId = 'fork-no-task-parent'
+    const childId = 'fork-no-task-child'
+    rememberRequestInput(parentId, parentInputFor(parentId))
+    rememberResponseToolItems(parentId, spawnToolItems('call_spawn_1', 'worker', 'Reply CHILD'))
+    captureFork({ childId, parentId })
+
+    const body = buildForkRequestWithMessages(childId, parentId, [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'KEEP-ME' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ANSWER-ME' }] },
+    ])
+    const textIndex = (text) => body.input.findIndex((item) =>
+      item.type === 'message' && (item.content ?? []).some((part) => part?.text === text))
+    assert.notEqual(textIndex('KEEP-ME'), -1, 'user message is not swallowed')
+    assert.notEqual(textIndex('ANSWER-ME'), -1, 'assistant message is kept')
+    const parentPromptItems = body.input.filter((item) =>
+      item.type === 'message'
+      && (item.content ?? []).some((part) => part?.text === `parent prompt ${parentId}`))
+    assert.equal(parentPromptItems.length, 1, 'parent input is replayed once')
+    assert.equal(body.input.filter((item) => item.type === 'function_call' && item.call_id === 'call_spawn_1').length, 1)
+    assert.ok(textIndex('KEEP-ME') > textIndex(`parent prompt ${parentId}`), 'parent replay stays at the beginning')
+  })
+})
+
+test('symlinked fork sidecars are ignored without reading their targets', () => {
+  withTestStore(({ root }) => {
+    const childId = 'symlink-child'
+    const external = join(root, 'external-snapshot.json')
+    writeFileSync(external, JSON.stringify({
+      version: 1,
+      childId,
+      createdAt: Date.now(),
+      snapshot: {
+        parentSessionId: 'parent',
+        parentInput: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'FROM-SYMLINK' }] }],
+        fork: true,
+      },
+    }))
+    const snapshotPath = snapshotPathFor(childId)
+    mkdirSync(dirname(snapshotPath), { recursive: true })
+    symlinkSync(external, snapshotPath)
+    assert.equal(lookupChildFork(childId), undefined)
+    assert.equal(existsSync(external), true)
+
+    rememberRequestInput('real-parent', parentInputFor('real-parent'))
+    rememberResponseToolItems('real-parent', spawnToolItems('call_real', 'worker', 'Real'))
+    captureFork({ childId: 'real-child', parentId: 'real-parent', callId: 'call_real', message: 'Real' })
+    const aliasExternal = join(root, 'external-alias.json')
+    writeFileSync(aliasExternal, JSON.stringify({
+      version: 1,
+      alias: 'symlink-alias',
+      childId: 'real-child',
+      createdAt: Date.now(),
+    }))
+    const aliasPath = aliasPathFor('symlink-alias')
+    mkdirSync(dirname(aliasPath), { recursive: true })
+    symlinkSync(aliasExternal, aliasPath)
+    assert.equal(lookupChildFork('symlink-alias'), undefined)
+    assert.equal(existsSync(aliasExternal), true)
+  })
 })
