@@ -14,6 +14,7 @@ import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.
 import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
 import { resolveReviewModelProfile } from './model-profiles.js'
 import { convertTimelineReportMessages } from './report-evidence.js'
+import { CODEX_NAMESPACES } from './tool-search-output.js'
 
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
@@ -47,6 +48,61 @@ const RLITE_ONLY_TOOLS = new Set([
   'exec', 'wait', 'request_user_input_async', 'send_message_to_user_async', 'sleep',
   'followup_task', 'interrupt_agent', 'list_agents', 'send_message',
 ])
+
+// Forward (chat-completions) requests advertise only the classic deferred
+// namespaces, and only when a tool from that namespace is actually available.
+const FORWARD_DEFERRED_NAMESPACE_DESCRIPTIONS = new Map([
+  ['goals', 'Tools in the goals namespace.'],
+  ['message_user', 'Ask the user questions.'],
+  ['multi_agent_v1', 'Tools for spawning and managing sub-agents.'],
+])
+
+// RLite spells the user-question tool request_user_input_async; both names map
+// to the message_user namespace on Codex's surface.
+const FORWARD_DEFERRED_TOOL_NAMES = new Map([
+  ['request_user_input_async', 'message_user'],
+])
+
+function forwardDeferredNamespaces(tools) {
+  const namespaces = new Set()
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    if (tool === null || typeof tool !== 'object') continue
+    const explicit = typeof tool.namespace === 'string'
+      && FORWARD_DEFERRED_NAMESPACE_DESCRIPTIONS.has(tool.namespace)
+      ? tool.namespace
+      : undefined
+    const mapped = typeof tool.name === 'string'
+      ? (CODEX_NAMESPACES.get(tool.name)?.name ?? FORWARD_DEFERRED_TOOL_NAMES.get(tool.name))
+      : undefined
+    const namespace = explicit ?? mapped
+    if (namespace !== undefined && FORWARD_DEFERRED_NAMESPACE_DESCRIPTIONS.has(namespace)) {
+      namespaces.add(namespace)
+    }
+  }
+  return [...namespaces]
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+    .map((namespace) => [namespace, FORWARD_DEFERRED_NAMESPACE_DESCRIPTIONS.get(namespace)])
+}
+
+function forwardToolsContext(options) {
+  let tools
+  if (options.tools !== undefined) {
+    tools = options.tools
+  } else if (options.toolHistory !== undefined) {
+    // DSH's agent loop omits `tools` when the active tool set is empty, while
+    // `toolHistory` still carries the complete active declarations.
+    tools = options.toolHistory?.tools
+  }
+  // A hand-built legacy call with neither `tools` nor `toolHistory` keeps the
+  // historical default namespace list; any explicit tool surface is authoritative.
+  const entries = tools === undefined
+    ? [...FORWARD_DEFERRED_NAMESPACE_DESCRIPTIONS.entries()]
+      .sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
+    : forwardDeferredNamespaces(tools)
+  if (entries.length === 0) return undefined
+  const lines = entries.map(([namespace, description]) => `- ${namespace}: ${description}`)
+  return `<tools>\nDeferred tool namespaces:\n${lines.join('\n')}\n</tools>`
+}
 
 // Sources whose messages are part of the Codex-visible transcript. DSH host
 // injections (runtime-context from timeline/subagent identity, repeat-tool
@@ -333,7 +389,8 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
               if (skills.trim().length > 0) blocks.push(skills)
               blocks.push(`<permissions instructions>\n${permissionTextFor(policy)}\n</permissions instructions>`)
               if (config.toolsContext === true) {
-                blocks.push('<tools>\nDeferred tool namespaces:\n- goals: Tools in the goals namespace.\n- message_user: Ask the user questions.\n- multi_agent_v1: Tools for spawning and managing sub-agents.\n</tools>')
+                const toolsContext = forwardToolsContext(options)
+                if (toolsContext !== undefined) blocks.push(toolsContext)
               }
               messages = [{
                 role: 'developer',
