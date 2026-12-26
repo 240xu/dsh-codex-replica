@@ -3240,16 +3240,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
     }
     if (blocked) continue
-    movableHookBlocks.push({ block, batch, sourceFirstBlockIndex: firstBlockIndex })
-  }
-  const sourceIndexByItem = new Map()
-  input.forEach((item, itemIndex) => sourceIndexByItem.set(item, itemIndex))
-  const sourceHookIndexByBatch = new Map()
-  for (const entry of movableHookBlocks) {
-    const existing = sourceHookIndexByBatch.get(entry.batch)
-    if (existing === undefined || entry.sourceFirstBlockIndex < existing) {
-      sourceHookIndexByBatch.set(entry.batch, entry.sourceFirstBlockIndex)
-    }
+    movableHookBlocks.push({ block, batch })
   }
   for (const { block, batch } of movableHookBlocks) {
     const items = block.items.map((entry) => entry.item)
@@ -3272,10 +3263,15 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   // then steer user input, then AGENTS/environment delta context. The segment
   // ends at the next barrier (assistant message, next tool batch, compaction,
   // or ordinary message), so followups and summaries are never relocated.
+  const hasTurnEvents = Array.isArray(config.__sessionTurnEvents)
   const reorderedBatches = new Set()
   for (const { batch } of movableHookBlocks) {
     if (reorderedBatches.has(batch)) continue
     reorderedBatches.add(batch)
+    // Without turn events we cannot distinguish a same-batch steer from the
+    // next turn's user prompt; keep the source relative order instead of
+    // swapping a user message ahead of context.
+    if (!hasTurnEvents) continue
     let lastOutputIndex = -1
     for (const output of batch.outputs) {
       const outputIndex = input.indexOf(output.entry)
@@ -3283,17 +3279,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     if (lastOutputIndex === -1) continue
     const batchOutputSet = new Set(batch.outputs.map((output) => output.entry))
-    const sourceFirstHookIndex = sourceHookIndexByBatch.get(batch)
-    const hasTurnEvents = Array.isArray(config.__sessionTurnEvents)
     const isAllowedSteer = (item) => {
       const itemTurn = realUserItemTurns.get(item)
-      if (hasTurnEvents && batch.turn !== undefined) {
-        if (itemTurn === undefined) return false
-        return itemTurn === batch.turn
-      }
-      const originalIndex = sourceIndexByItem.get(item)
-      return originalIndex !== undefined && sourceFirstHookIndex !== undefined
-        && originalIndex + 1 === sourceFirstHookIndex
+      return batch.turn !== undefined && itemTurn !== undefined && itemTurn === batch.turn
     }
     const segment = []
     for (let scanIndex = lastOutputIndex + 1; scanIndex < input.length; scanIndex += 1) {

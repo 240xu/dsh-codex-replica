@@ -5794,7 +5794,7 @@ test('plain hook batch projects hooks before outputs and steer before post-tool 
     { id: 'synth-skills', role: 'user', source: { kind: 'codex-skills' }, content: [{ type: 'text', text: 'SKILLS' }] },
     { id: 'a2', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
   ]
-  const expected = [
+  const expectedBase = [
     'USER:run',
     'FC:call_A',
     'FC:call_B',
@@ -5802,6 +5802,15 @@ test('plain hook batch projects hooks before outputs and steer before post-tool 
     'DEV:HOOK-B',
     'FCO:call_A:A-OUT',
     'FCO:call_B:B-OUT',
+  ]
+  const expectedWithoutEvents = [
+    ...expectedBase,
+    'AGENTS+ENV',
+    'USER:INTERJECT',
+    'FINAL',
+  ]
+  const expectedWithEvents = [
+    ...expectedBase,
     'USER:INTERJECT',
     'AGENTS+ENV',
     'FINAL',
@@ -5812,7 +5821,7 @@ test('plain hook batch projects hooks before outputs and steer before post-tool 
     messages: messages(),
     tools: [],
   }, {})
-  assert.deepEqual(withoutEvents.input.map(hookPlacementLabel), expected)
+  assert.deepEqual(withoutEvents.input.map(hookPlacementLabel), expectedWithoutEvents)
 
   const events = [
     { seq: 0, type: 'turn/start', data: { turn: 1 } },
@@ -5894,7 +5903,7 @@ test('plain hook batch projects hooks before outputs and steer before post-tool 
     messages: messages(),
     tools: [],
   }, { __sessionTurnEvents: events })
-  assert.deepEqual(withEvents.input.map(hookPlacementLabel), expected)
+  assert.deepEqual(withEvents.input.map(hookPlacementLabel), expectedWithEvents)
 })
 
 test('plain-hooks-before-outputs-with-model-instructions', () => {
@@ -5904,35 +5913,33 @@ test('plain-hooks-before-outputs-with-model-instructions', () => {
     source: { kind: 'codex-hook', form: 'instructions', toolUseId, placement: 'before-tool-output' },
     content: [{ type: 'text', text }],
   })
-  const body = buildResponsesRequest({
-    model: 'm',
-    messages: [
-      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
-      {
-        role: 'assistant',
-        source: { kind: 'model' },
-        content: [
-          { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
-          { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
-        ],
-      },
-      { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
-      { role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] },
-      {
-        role: 'user',
-        source: { kind: 'codex-model-switch', form: 'world-state' },
-        content: [{ type: 'text', text: modelInstructions }],
-      },
-      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS/env' }] },
-      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'INTERJECTION-1' }] },
-      anchored('PRE-A', 'call_A'),
-      anchored('PRE-B', 'call_B'),
-      anchored('POST-A', 'call_A'),
-      anchored('POST-B', 'call_B'),
-    ],
-    tools: [],
-  }, {})
-  assert.deepEqual(body.input.map(hookPlacementLabel), [
+  const messages = () => [
+    { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+    {
+      id: 'a1',
+      role: 'assistant',
+      source: { kind: 'model' },
+      content: [
+        { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+        { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+      ],
+    },
+    { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
+    { role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] },
+    {
+      id: 'switch-1',
+      role: 'user',
+      source: { kind: 'codex-model-switch', form: 'world-state' },
+      content: [{ type: 'text', text: modelInstructions }],
+    },
+    { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS/env' }] },
+    { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'INTERJECTION-1' }] },
+    { ...anchored('PRE-A', 'call_A'), id: 'h-pre-a' },
+    { ...anchored('PRE-B', 'call_B'), id: 'h-pre-b' },
+    { ...anchored('POST-A', 'call_A'), id: 'h-post-a' },
+    { ...anchored('POST-B', 'call_B'), id: 'h-post-b' },
+  ]
+  const expectedBase = [
     'USER:run',
     'FC:call_A',
     'FC:call_B',
@@ -5942,6 +5949,40 @@ test('plain-hooks-before-outputs-with-model-instructions', () => {
     'POST-B',
     'FCO:call_A:A-OUT',
     'FCO:call_B:B-OUT',
+  ]
+  const body = buildResponsesRequest({ model: 'm', messages: messages(), tools: [] }, {})
+  assert.deepEqual(body.input.map(hookPlacementLabel), [
+    ...expectedBase,
+    modelInstructions,
+    'AGENTS/env',
+    'INTERJECTION-1',
+  ])
+
+  const events = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'user/message', data: { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] } },
+    {
+      seq: 2,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'a1',
+          content: [
+            { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+            { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+          ],
+        },
+      },
+    },
+    { seq: 3, type: 'user/message', data: { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS/env' }] } },
+    { seq: 4, type: 'user/message', data: { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'INTERJECTION-1' }] } },
+    { seq: 5, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const withEvents = buildResponsesRequest({ model: 'm', messages: messages(), tools: [] }, { __sessionTurnEvents: events })
+  assert.deepEqual(withEvents.input.map(hookPlacementLabel), [
+    ...expectedBase,
     'INTERJECTION-1',
     modelInstructions,
     'AGENTS/env',
@@ -6140,7 +6181,20 @@ test('hook reorder without turn events does not pull a following user prompt acr
     { id: 'u-followup', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'FOLLOWUP-2' }] },
     { id: 'a2', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
   ]
-  const expected = [
+  const expectedWithoutEvents = [
+    'USER:run',
+    'FC:call_A',
+    'FC:call_B',
+    'PRE-A',
+    'POST-A',
+    'FCO:call_A:A-OUT',
+    'FCO:call_B:B-OUT',
+    'CTX-1',
+    'INTERJECT-1',
+    'FOLLOWUP-2',
+    'FINAL',
+  ]
+  const expectedWithEvents = [
     'USER:run',
     'FC:call_A',
     'FC:call_B',
@@ -6154,7 +6208,7 @@ test('hook reorder without turn events does not pull a following user prompt acr
     'FINAL',
   ]
   const withoutEvents = buildResponsesRequest({ model: 'm', messages: makeMessages(), tools: [] }, {})
-  assert.deepEqual(withoutEvents.input.map(hookPlacementLabel), expected)
+  assert.deepEqual(withoutEvents.input.map(hookPlacementLabel), expectedWithoutEvents)
 
   const events = [
     { seq: 0, type: 'turn/start', data: { turn: 1 } },
@@ -6187,5 +6241,39 @@ test('hook reorder without turn events does not pull a following user prompt acr
     { model: 'm', messages: makeMessages(), tools: [] },
     { __sessionTurnEvents: events },
   )
-  assert.deepEqual(withEvents.input.map(hookPlacementLabel), expected)
+  assert.deepEqual(withEvents.input.map(hookPlacementLabel), expectedWithEvents)
+})
+
+test('hook reorder without turn events keeps context before a following user prompt', () => {
+  const anchored = (text, toolUseId) => ({
+    role: 'user',
+    source: { kind: 'codex-hook', form: 'instructions', toolUseId, placement: 'before-tool-output' },
+    content: [{ type: 'text', text }],
+  })
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
+      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'CTX' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:next-turn' }] },
+      anchored('PRE-A', 'call_A'),
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+    ],
+    tools: [],
+  }, {})
+  assert.deepEqual(body.input.map(hookPlacementLabel), [
+    'USER:run',
+    'FC:call_A',
+    'PRE-A',
+    'FCO:call_A:A-OUT',
+    'CTX',
+    'USER:next-turn',
+    'FINAL',
+  ])
 })
