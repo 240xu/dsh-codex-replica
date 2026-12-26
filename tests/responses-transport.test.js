@@ -6879,6 +6879,34 @@ test('fork child selects initial task A among old parent message and later deliv
   }
 })
 
+test('fork child skips prior-turn same-text relay separated by assistant without events', () => {
+  const parentId = 'fork-bare-boundary-parent'
+  const childId = 'fork-bare-boundary-child'
+  try {
+    const body = buildForkV2ChildRequest({
+      parentId,
+      childId,
+      taskMessage: 'Reply CHILD-OK',
+      messages: [
+        forkV2AgentMessage('fork-bare-boundary-old', parentId, 'Reply CHILD-OK'),
+        {
+          id: 'fork-bare-boundary-parent-assistant',
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'text', text: 'PARENT-ASSISTANT' }],
+        },
+        forkV2AgentMessage('fork-bare-boundary-task', parentId, 'Reply CHILD-OK'),
+      ],
+    })
+    const agentMessages = body.input.filter((item) => item.type === 'agent_message')
+    assert.equal(agentMessages.length, 1, 'only the real initial task is rendered as agent_message')
+    assert.ok(String(agentMessages[0].content?.[0]?.text ?? '').includes('Message Type: NEW_TASK'))
+    assert.ok(agentMessages[0].content?.some((part) => part?.encrypted_content === 'Reply CHILD-OK'))
+  } finally {
+    resetForkHistoryForTests()
+  }
+})
+
 const plainHookLabel = (item) => {
   if (item?.type === 'function_call_output' && item.name === 'thread_hint') return 'FCO:thread_hint'
   return hookPlacementLabel(item)

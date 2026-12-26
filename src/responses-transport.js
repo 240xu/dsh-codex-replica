@@ -1665,6 +1665,20 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         if (afterFirst.length > 0) textMatches = afterFirst
       }
     }
+    // Candidates separated from later ones by assistant/tool turns belong to
+    // completed earlier turns (e.g. inherited parent relays that repeated the
+    // same text); keep only candidates after the last completed-turn separator.
+    const positions = textMatches.map((message) => options.messages.indexOf(message)).sort((a, b) => a - b)
+    let cutAfterPos = -1
+    for (let positionIndex = 0; positionIndex + 1 < positions.length; positionIndex += 1) {
+      const between = options.messages.slice(positions[positionIndex] + 1, positions[positionIndex + 1])
+      if (between.some((item) => item?.role === 'assistant' || item?.role === 'tool')) {
+        cutAfterPos = positions[positionIndex]
+      }
+    }
+    if (cutAfterPos !== -1) {
+      textMatches = textMatches.filter((message) => options.messages.indexOf(message) > cutAfterPos)
+    }
     return textMatches[0] ?? pool[0] ?? candidates[0]
   })()
   // Codex omits reasoning.effort when neither the turn nor the catalog sets it.
