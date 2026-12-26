@@ -1764,6 +1764,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   if (rlite !== undefined) customTools.add('exec')
   const compactionSessionId = String(options.sessionId ?? config.__sessionHeader?.id ?? '')
   let pendingCompaction
+  const pendingCompactionTail = []
+  let pendingCompactionAwaitingContext = false
   const appendCompactionCarryover = () => {
     const carryover = getCompactionCarryover(compactionSessionId)
     if (carryover === undefined) return
@@ -1880,11 +1882,22 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     pendingSteerContextStart = null
   }
+  const isCompactionBoundaryMessage = (message) => message?.source?.kind === 'compact-checkpoint'
+    || (message?.role === 'user' && isRealUserMessage(message))
+  const hasCodexContextBeforeBoundary = (messages, fromIndex) => {
+    for (let candidateIndex = fromIndex; candidateIndex < messages.length; candidateIndex += 1) {
+      const candidate = messages[candidateIndex]
+      if (candidate?.role === 'user' && candidate?.source?.kind === 'codex-context') return true
+      if (isCompactionBoundaryMessage(candidate)) return false
+    }
+    return false
+  }
   const escapeHookPrompt = (value) => String(value)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
     .replaceAll("'", '&#39;')
 
   let forkRendered = false
@@ -2134,8 +2147,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       : [textOfContent(message.content)]
     for (const text of texts) if (typeof text === 'string' && text.length > 0) modelSwitchTexts.push(text)
   }
-  for (; index < (options.messages?.length ?? 0); index++) {
-    const message = options.messages[index]
+  const messageQueue = Array.isArray(options.messages) ? [...options.messages] : []
+  for (; index < messageQueue.length; index++) {
+    const message = messageQueue[index]
     finalizePendingSteerContext()
     const messageTurn = turnForMessage(message)
     if (messageTurn !== undefined) currentWireTurn = messageTurn
@@ -2184,7 +2198,26 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }
     if (pendingCompaction !== undefined
       && !(message.role === 'user' && message.source?.kind === 'codex-context')) {
-      flushPendingCompaction()
+      if (pendingCompactionAwaitingContext) {
+        if (isCompactionBoundaryMessage(message)) {
+          // The forward scan promised no boundary before codex-context; keep
+          // source order as a safe fallback if alignment ever changes.
+          pendingCompactionAwaitingContext = false
+          const tail = pendingCompactionTail.splice(0)
+          if (tail.length > 0) {
+            messageQueue.splice(index, 0, ...tail)
+            flushPendingCompaction()
+            index -= 1
+            continue
+          }
+          flushPendingCompaction()
+        } else {
+          pendingCompactionTail.push(message)
+          continue
+        }
+      } else {
+        flushPendingCompaction()
+      }
     }
     if (pendingAbortedTurnMarker && message.role !== 'tool') {
       input.push({
@@ -2525,12 +2558,21 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         }
         if (message.source?.kind === 'compact-checkpoint') {
           pendingCompaction = item
+          pendingCompactionTail.length = 0
+          pendingCompactionAwaitingContext = hasCodexContextBeforeBoundary(messageQueue, index + 1)
           continue
         }
         input.push(item)
         if (isRealUser) realUserItems.add(item)
         if (message.source?.kind !== 'codex-context') sawRealUserItem = true
-        else if (pendingCompaction !== undefined) flushPendingCompaction()
+      }
+      if (message.role === 'user' && message.source?.kind === 'codex-context') {
+        if (pendingCompaction !== undefined) flushPendingCompaction()
+        pendingCompactionAwaitingContext = false
+        if (pendingCompactionTail.length > 0) {
+          const tail = pendingCompactionTail.splice(0)
+          messageQueue.splice(index + 1, 0, ...tail)
+        }
       }
       continue
     }
