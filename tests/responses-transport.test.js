@@ -4793,7 +4793,7 @@ test('reused call ids across turns anchor hook contexts to the nearest preceding
   ])
 })
 
-test('same-batch duplicate outputs keep the conflicting context in place while unique calls move before the first output', () => {
+test('same-batch duplicate outputs keep the whole contiguous hook block in place', () => {
   const body = buildResponsesRequest({
     model: 'm',
     messages: [
@@ -4827,11 +4827,11 @@ test('same-batch duplicate outputs keep the conflicting context in place while u
     'USER:dup',
     'FC:call_dup',
     'FC:call_ok',
-    'DEV:OK',
     'FCO:call_dup:DUP-1',
     'FCO:call_dup:DUP-2',
     'FCO:call_ok:OK',
     'DEV:DUP',
+    'DEV:OK',
     'FINAL',
   ])
 })
@@ -4874,11 +4874,11 @@ test('missing outputs, unknown anchors, and ordinary messages keep their source 
     'USER:missing',
     'FC:call_a',
     'FC:call_no_output',
-    'DEV:A',
     'FCO:call_a:A',
     'ORDINARY',
     'DEV:NO-OUTPUT',
     'DEV:UNKNOWN',
+    'DEV:A',
     'FINAL',
   ])
 })
@@ -5297,4 +5297,322 @@ test('compressed audio duration probes match official MP3 and Ogg token boundari
   assert.equal(estimateCompressedAudioTokens('audio/ogg', Buffer.from('not an ogg')), undefined)
   const invalid = `data:audio/mpeg;base64,${Buffer.from('not an mp3').toString('base64')}`
   assert.equal(estimateToolAudioTokensForHistory(invalid), Math.ceil(Buffer.byteLength(invalid) / 4))
+})
+
+test('partial batch outputs keep the whole contiguous hook block in source order', () => {
+  for (const [resultCall, expected] of [
+    ['call_a', [
+      'USER:partial',
+      'FC:call_a',
+      'FC:call_b',
+      'FCO:call_a:A',
+      'DEV:ctxA',
+      'DEV:ctxB',
+      'FINAL',
+    ]],
+    ['call_b', [
+      'USER:partial',
+      'FC:call_a',
+      'FC:call_b',
+      'FCO:call_b:B',
+      'DEV:ctxA',
+      'DEV:ctxB',
+      'FINAL',
+    ]],
+  ]) {
+    const body = buildResponsesRequest({
+      model: 'm',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:partial' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [
+            { type: 'tool-call', id: 'call_a', name: 'exec_command', arguments: '{"cmd":"echo a"}' },
+            { type: 'tool-call', id: 'call_b', name: 'exec_command', arguments: '{"cmd":"echo b"}' },
+          ],
+        },
+        { role: 'tool', toolCallId: resultCall, content: [{ type: 'text', text: resultCall === 'call_a' ? 'A' : 'B' }] },
+        {
+          role: 'user',
+          source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_a', placement: 'before-tool-output' },
+          content: [{ type: 'text', text: 'DEV:ctxA' }],
+        },
+        {
+          role: 'user',
+          source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_b', placement: 'before-tool-output' },
+          content: [{ type: 'text', text: 'DEV:ctxB' }],
+        },
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+      ],
+      tools: [],
+    }, {})
+    assert.deepEqual(body.input.map(hookPlacementLabel), expected, resultCall)
+  }
+})
+
+test('a newer assistant tool batch is the only rebinding target for delayed hook contexts', () => {
+  for (const secondHasOutput of [false, true]) {
+    const messages = [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:old-batch' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_a', name: 'exec_command', arguments: '{"cmd":"echo a"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_a', content: [{ type: 'text', text: 'A' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_b', name: 'exec_command', arguments: '{"cmd":"echo b"}' }],
+      },
+      ...(secondHasOutput
+        ? [{ role: 'tool', toolCallId: 'call_b', content: [{ type: 'text', text: 'B' }] }]
+        : []),
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_a', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:LATE-A' }],
+      },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+    ]
+    const body = buildResponsesRequest({ model: 'm', messages, tools: [] }, {})
+    const expected = secondHasOutput
+      ? [
+        'USER:old-batch',
+        'FC:call_a',
+        'FCO:call_a:A',
+        'FC:call_b',
+        'FCO:call_b:B',
+        'DEV:LATE-A',
+        'FINAL',
+      ]
+      : [
+        'USER:old-batch',
+        'FC:call_a',
+        'FCO:call_a:A',
+        'FC:call_b',
+        'DEV:LATE-A',
+        'FINAL',
+      ]
+    assert.deepEqual(body.input.map(hookPlacementLabel), expected, String(secondHasOutput))
+  }
+})
+
+test('steer user input in the same claim batch keeps following hooks bound to the previous batch', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:one' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_steer', name: 'exec_command', arguments: '{"cmd":"echo s"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_steer', content: [{ type: 'text', text: 'S' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:steer' }] },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_steer', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:PRE' }],
+      },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_steer', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:POST' }],
+      },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+    ],
+    tools: [],
+  }, {})
+  assert.deepEqual(body.input.map(hookPlacementLabel), [
+    'USER:one',
+    'FC:call_steer',
+    'DEV:PRE',
+    'DEV:POST',
+    'FCO:call_steer:S',
+    'USER:steer',
+    'FINAL',
+  ])
+})
+
+test('a new-turn assistant message prevents late hooks from rebinding to the previous batch', () => {
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:one' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [{ type: 'tool-call', id: 'call_old', name: 'exec_command', arguments: '{"cmd":"echo old"}' }],
+      },
+      { role: 'tool', toolCallId: 'call_old', content: [{ type: 'text', text: 'OLD' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:one' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:two' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:two' }] },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_old', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:LATE-OLD' }],
+      },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:three' }] },
+    ],
+    tools: [],
+  }, {})
+  assert.deepEqual(body.input.map(hookPlacementLabel), [
+    'USER:one',
+    'FC:call_old',
+    'FCO:call_old:OLD',
+    'ASST:one',
+    'USER:two',
+    'ASST:two',
+    'DEV:LATE-OLD',
+    'ASST:three',
+  ])
+})
+
+test('hook projection does not cross an intervening non-hook developer message', () => {
+  const afterOutput = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:barrier' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [
+          { type: 'tool-call', id: 'call_a', name: 'exec_command', arguments: '{"cmd":"echo a"}' },
+          { type: 'tool-call', id: 'call_b', name: 'exec_command', arguments: '{"cmd":"echo b"}' },
+        ],
+      },
+      { role: 'tool', toolCallId: 'call_a', content: [{ type: 'text', text: 'A' }] },
+      { role: 'tool', toolCallId: 'call_b', content: [{ type: 'text', text: 'B' }] },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_a', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:ctxA' }],
+      },
+      { role: 'developer', content: [{ type: 'text', text: 'ORDINARY' }] },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_b', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:ctxB' }],
+      },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+    ],
+    tools: [],
+  }, {})
+  assert.deepEqual(afterOutput.input.map(hookPlacementLabel), [
+    'USER:barrier',
+    'FC:call_a',
+    'FC:call_b',
+    'DEV:ctxA',
+    'FCO:call_a:A',
+    'FCO:call_b:B',
+    'ORDINARY',
+    'DEV:ctxB',
+    'FINAL',
+  ])
+
+  const beforeOutput = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:barrier-before' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [
+          { type: 'tool-call', id: 'call_a', name: 'exec_command', arguments: '{"cmd":"echo a"}' },
+          { type: 'tool-call', id: 'call_b', name: 'exec_command', arguments: '{"cmd":"echo b"}' },
+        ],
+      },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_a', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:ctxA' }],
+      },
+      { role: 'developer', content: [{ type: 'text', text: 'ORDINARY' }] },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_b', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:ctxB' }],
+      },
+      { role: 'tool', toolCallId: 'call_a', content: [{ type: 'text', text: 'A' }] },
+      { role: 'tool', toolCallId: 'call_b', content: [{ type: 'text', text: 'B' }] },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+    ],
+    tools: [],
+  }, {})
+  assert.deepEqual(beforeOutput.input.map(hookPlacementLabel), [
+    'USER:barrier-before',
+    'FC:call_a',
+    'FC:call_b',
+    'DEV:ctxA',
+    'ORDINARY',
+    'DEV:ctxB',
+    'FCO:call_a:A',
+    'FCO:call_b:B',
+    'FINAL',
+  ])
+})
+
+test('Code Mode notify and goal outputs stay attached to their own batch output while hooks move before the first primary output', async () => {
+  const { rememberCodeModeNotification } = await import('../src/code-mode-notify.js')
+  const sessionId = 'sess-hook-batch-notify'
+  rememberCodeModeNotification(sessionId, 'call_n_a', 'NOTIFY-A')
+  rememberCodeModeNotification(sessionId, 'call_n_b', 'NOTIFY-B')
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId,
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:notify' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [
+          { type: 'tool-call', id: 'call_n_a', name: 'exec', arguments: '{"input":"notify(\\"NOTIFY-A\\")"}' },
+          { type: 'tool-call', id: 'call_n_b', name: 'exec', arguments: '{"input":"notify(\\"NOTIFY-B\\")"}' },
+        ],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_n_a' },
+        toolCallId: 'call_n_a',
+        content: [
+          { type: 'text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+          { type: 'text', text: 'A' },
+        ],
+      },
+      {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call_n_b' },
+        toolCallId: 'call_n_b',
+        content: [
+          { type: 'text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+          { type: 'text', text: 'B' },
+        ],
+      },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_n_a', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:A' }],
+      },
+      {
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_n_b', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:B' }],
+      },
+      { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+    ],
+    tools: [],
+  }, { freeformApplyPatch: true, toolSearchCall: true })
+  const outputs = body.input.filter((item) => item.type === 'custom_tool_call_output')
+  assert.deepEqual(outputs.map((item) => item.name === 'exec' ? `N:${item.output}` : `O:${item.call_id}`), [
+    'O:call_n_a',
+    'N:NOTIFY-A',
+    'O:call_n_b',
+    'N:NOTIFY-B',
+  ])
+  const hookIndex = body.input.findIndex((item) => item.type === 'message' && item.content?.[0]?.text === 'DEV:B')
+  const firstOutputIndex = body.input.findIndex((item) => item.type === 'custom_tool_call_output')
+  assert.ok(hookIndex >= 0 && hookIndex < firstOutputIndex)
 })

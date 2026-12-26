@@ -1775,23 +1775,29 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   /** @type {Map<string, string>} call id -> tool name */
   const callNames = new Map()
-  const anchoredHookItems = []
+  const hookContextItems = new Set()
+  const realUserItems = new Set()
+  const anchoredHookBlocks = []
+  let openHookBlock = null
   /**
-   * Tool-call batches for the current real-user/compaction scope. Each batch
-   * mirrors one assistant tool-call message; outputs are attached to the
-   * nearest preceding batch that contains their call id.
-   * @type {Array<{ callIds: string[], outputs: Array<{ callId: string, entry: object }> }>}
+   * Latest assistant tool-call batch. Hooks and outputs may only bind to this
+   * batch; once a newer batch, assistant message, compaction, or new-turn
+   * boundary supersedes it, older batches stay untouched in source order.
+   * @type {{ callIds: string[], outputs: Array<{ callId: string, entry: object }> } | null}
    */
-  let toolCallBatches = []
+  let latestToolCallBatch = null
+  let steerWindowOpen = false
+  const closeHookBlock = () => {
+    openHookBlock = null
+  }
   const resetToolCallBatches = () => {
-    toolCallBatches = []
+    latestToolCallBatch = null
+    steerWindowOpen = false
   }
   const findToolCallBatch = (callId) => {
-    for (let batchIndex = toolCallBatches.length - 1; batchIndex >= 0; batchIndex -= 1) {
-      const batch = toolCallBatches[batchIndex]
-      if (batch.callIds.includes(callId)) return batch
-    }
-    return undefined
+    const batch = latestToolCallBatch
+    if (batch === null || !batch.callIds.includes(callId)) return undefined
+    return batch
   }
   const syntheticUserSourceKinds = new Set([
     'codex-context',
@@ -2068,7 +2074,23 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   for (; index < (options.messages?.length ?? 0); index++) {
     const message = options.messages[index]
-    if (message.source?.kind === 'compact-checkpoint' || isRealUserMessage(message)) {
+    const isCompactCheckpoint = message.source?.kind === 'compact-checkpoint'
+    const isRealUser = isRealUserMessage(message)
+    const isCodexHookMessage = message.role === 'user' && message.source?.kind === 'codex-hook'
+    const isAnchoredHookMessage = isCodexHookMessage
+      && message.source?.placement === 'before-tool-output'
+      && typeof message.source?.toolUseId === 'string'
+      && message.source.toolUseId.length > 0
+    const inputLengthBeforeMessage = input.length
+    if (!isAnchoredHookMessage) closeHookBlock()
+    if (isCompactCheckpoint) {
+      closeHookBlock()
+      resetToolCallBatches()
+    } else if (isRealUser) {
+      closeHookBlock()
+      steerWindowOpen = latestToolCallBatch !== null
+    } else if (!isCodexHookMessage && steerWindowOpen) {
+      closeHookBlock()
       resetToolCallBatches()
     }
     if (pendingRliteWorldState.length > 0 && message?.source?.kind !== 'codex-token-budget') {
@@ -2149,7 +2171,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         const idSeed = fragments.length === 1
           ? `hook_prompt:${fragments[0].hookRunId}:${fragments[0].prompt}`
           : `hook_prompt:${fragments.map((fragment) => `${fragment.hookRunId}:${fragment.prompt}`).join('|')}`
-        input.push({
+        const promptItem = {
           type: 'message',
           id: stableId('msg', idSeed),
           role: 'user',
@@ -2157,7 +2179,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             type: 'input_text',
             text: `<hook_prompt hook_run_id="${fragment.hookRunId}">${escapeHookPrompt(fragment.prompt)}</hook_prompt>`,
           })),
-        })
+        }
+        input.push(promptItem)
+        hookContextItems.add(promptItem)
         continue
       }
       if (message.source?.kind === 'codex-token-budget') {
@@ -2241,6 +2265,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         continue
       }
       if (message.source?.kind === 'codex-hook') {
+        if (inputLengthBeforeMessage !== input.length) closeHookBlock()
         const texts = Array.isArray(message.content)
           ? message.content
             .filter((block) => block?.type === 'text' && typeof block.text === 'string')
@@ -2251,6 +2276,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           && typeof message.source.toolUseId === 'string'
           && message.source.toolUseId.length > 0
         const targetBatch = anchored ? findToolCallBatch(message.source.toolUseId) : undefined
+        const messageHookItems = []
         for (const text of contextTexts) {
           if (text.length === 0) continue
           const item = {
@@ -2260,13 +2286,24 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             content: [{ type: 'input_text', text }],
           }
           input.push(item)
+          hookContextItems.add(item)
           if (anchored) {
-            anchoredHookItems.push({
+            messageHookItems.push({
               item,
               anchorCallId: message.source.toolUseId,
-              targetBatch,
             })
           }
+        }
+        if (anchored && targetBatch !== undefined && messageHookItems.length > 0) {
+          if (openHookBlock !== null && openHookBlock.targetBatch === targetBatch) {
+            openHookBlock.items.push(...messageHookItems)
+          } else {
+            const block = { targetBatch, items: [...messageHookItems] }
+            anchoredHookBlocks.push(block)
+            openHookBlock = block
+          }
+        } else {
+          closeHookBlock()
         }
         continue
       }
@@ -2406,6 +2443,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           continue
         }
         input.push(item)
+        if (isRealUser) realUserItems.add(item)
         if (message.source?.kind !== 'codex-context') sawRealUserItem = true
         else if (pendingCompaction !== undefined) flushPendingCompaction()
       }
@@ -2428,12 +2466,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       continue
     }
     if (message.role === 'assistant') {
+      closeHookBlock()
+      resetToolCallBatches()
       const batchCallIds = (Array.isArray(message.content) ? message.content : [])
         .filter((block) => block?.type === 'tool-call')
         .map((block) => String(block.id ?? ''))
         .filter((callId) => callId.length > 0)
       if (batchCallIds.length > 0) {
-        toolCallBatches.push({ callIds: batchCallIds, outputs: [] })
+        latestToolCallBatch = { callIds: batchCallIds, outputs: [] }
       }
       const replayReasoning = message.source?.replayState?.response?.reasoningItems
       if (Array.isArray(replayReasoning)) {
@@ -2858,55 +2898,82 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   }
   flushRliteWorldState()
   flushPendingCompaction()
-  // Project before-tool-output hook context before the first tool output of
-  // the nearest preceding assistant tool-call batch (within the current
-  // real-user/compaction scope) that contains the anchor call id. Contexts
-  // keep their source relative order. Missing, ambiguous, or output-less
-  // anchors stay at their source position.
-  const movableHookGroups = new Map()
-  for (const { item, anchorCallId, targetBatch } of anchoredHookItems) {
-    if (targetBatch === undefined) continue
-    const callMatches = targetBatch.callIds.filter((callId) => callId === anchorCallId).length
-    if (callMatches !== 1) continue
-    const outputMatches = targetBatch.outputs.filter((output) => output.callId === anchorCallId)
-    if (outputMatches.length !== 1 || !input.includes(outputMatches[0].entry)) continue
-    if (!input.includes(item)) continue
-    let group = movableHookGroups.get(targetBatch)
-    if (group === undefined) {
-      group = []
-      movableHookGroups.set(targetBatch, group)
-    }
-    group.push(item)
+  // Project each contiguous before-tool-output hook block as a unit before
+  // the first primary tool output of the latest assistant tool-call batch it
+  // binds to. A block moves only when every anchor is unique and has exactly
+  // one primary output, and only when projection does not cross a non-hook
+  // message. Invalid, ambiguous, or already-projected blocks stay in place.
+  const crossableToolItemTypes = new Set([
+    'function_call',
+    'custom_tool_call',
+    'tool_search_call',
+    'function_call_output',
+    'custom_tool_call_output',
+    'tool_search_output',
+  ])
+  const isBarrierInputItem = (item) => {
+    if (hookContextItems.has(item) || realUserItems.has(item)) return false
+    if (item?.type === 'message') return true
+    return !crossableToolItemTypes.has(item?.type)
   }
-  if (movableHookGroups.size > 0) {
-    const movableItems = new Set()
-    for (const items of movableHookGroups.values()) {
-      for (const item of items) movableItems.add(item)
-    }
-    for (let itemIndex = input.length - 1; itemIndex >= 0; itemIndex -= 1) {
-      if (movableItems.has(input[itemIndex])) input.splice(itemIndex, 1)
-    }
-    for (const [batch, items] of movableHookGroups) {
-      let anchorEntry
-      let anchorIndex = Number.POSITIVE_INFINITY
-      for (const output of batch.outputs) {
-        const outputIndex = input.indexOf(output.entry)
-        if (outputIndex !== -1 && outputIndex < anchorIndex) {
-          anchorIndex = outputIndex
-          anchorEntry = output.entry
-        }
+  const movableHookBlocks = []
+  for (const block of anchoredHookBlocks) {
+    const batch = block.targetBatch
+    if (batch === undefined || block.items.length === 0) continue
+    let firstBlockIndex = Number.POSITIVE_INFINITY
+    let valid = true
+    for (const { item, anchorCallId } of block.items) {
+      const callMatches = batch.callIds.filter((callId) => callId === anchorCallId).length
+      if (callMatches !== 1) {
+        valid = false
+        break
       }
-      if (anchorEntry === undefined) {
-        input.push(...items)
-        continue
+      const outputMatches = batch.outputs.filter((output) => output.callId === anchorCallId)
+      if (outputMatches.length !== 1 || !input.includes(outputMatches[0].entry)) {
+        valid = false
+        break
       }
-      const targetIndex = input.indexOf(anchorEntry)
-      if (targetIndex === -1) {
-        input.push(...items)
-        continue
+      const itemIndex = input.indexOf(item)
+      if (itemIndex === -1) {
+        valid = false
+        break
       }
-      input.splice(targetIndex, 0, ...items)
+      if (itemIndex < firstBlockIndex) firstBlockIndex = itemIndex
     }
+    if (!valid) continue
+    let anchorIndex = Number.POSITIVE_INFINITY
+    for (const output of batch.outputs) {
+      const outputIndex = input.indexOf(output.entry)
+      if (outputIndex !== -1 && outputIndex < anchorIndex) anchorIndex = outputIndex
+    }
+    if (anchorIndex === Number.POSITIVE_INFINITY) continue
+    if (firstBlockIndex < anchorIndex) continue
+    let blocked = false
+    for (let scanIndex = anchorIndex + 1; scanIndex < firstBlockIndex; scanIndex += 1) {
+      if (isBarrierInputItem(input[scanIndex])) {
+        blocked = true
+        break
+      }
+    }
+    if (blocked) continue
+    movableHookBlocks.push({ block, batch })
+  }
+  for (const { block, batch } of movableHookBlocks) {
+    const items = block.items.map((entry) => entry.item)
+    for (const item of items) {
+      const itemIndex = input.indexOf(item)
+      if (itemIndex !== -1) input.splice(itemIndex, 1)
+    }
+    let anchorIndex = Number.POSITIVE_INFINITY
+    for (const output of batch.outputs) {
+      const outputIndex = input.indexOf(output.entry)
+      if (outputIndex !== -1 && outputIndex < anchorIndex) anchorIndex = outputIndex
+    }
+    if (anchorIndex === Number.POSITIVE_INFINITY) {
+      input.push(...items)
+      continue
+    }
+    input.splice(anchorIndex, 0, ...items)
   }
   if (rlite !== undefined) {
     // Full-history forks inherit the parent's original additional_tools item

@@ -102,6 +102,7 @@ function labelOf(item) {
     if (text.startsWith('DEV:')) return text
     if (text.startsWith('USER:')) return text
     if (text.startsWith('ASST:')) return text
+    if (text.startsWith('ORDINARY')) return text
   }
   return undefined
 }
@@ -126,6 +127,23 @@ function hookItem(responseEntries, text) {
 
 function responseItem(responseEntries, predicate) {
   return responseEntries.find((entry) => predicate(entry.payload))
+}
+
+function anchoredHookMessage(text, toolUseId) {
+  return {
+    role: 'user',
+    source: {
+      kind: 'codex-hook',
+      form: 'instructions',
+      toolUseId,
+      placement: 'before-tool-output',
+    },
+    content: [{ type: 'text', text }],
+  }
+}
+
+function ordinaryDeveloperMessage(text) {
+  return { role: 'developer', content: [{ type: 'text', text }] }
 }
 
 test('anchored PostToolUse context is placed before its function_call_output across steps and matches the wire order', async () => {
@@ -977,7 +995,7 @@ test('cross-turn, missing-output, and unknown anchors stay at their source posit
   })
 })
 
-test('duplicate outputs for one call id use a safe fallback while a unique anchor in the same turn still moves', async () => {
+test('duplicate outputs for one call id keep the whole contiguous shadow hook block in place', async () => {
   const id = 'r3-hook-placement-duplicate'
   const b = eventBuilder()
   const outputA = execOutput('DUP-1')
@@ -1062,11 +1080,11 @@ test('duplicate outputs for one call id use a safe fallback while a unique ancho
       'USER:conflict',
       'FC:call_dup',
       'FC:call_ok',
-      'DEV:OK',
       'FCO:call_dup',
       'FCO:call_dup',
       'FCO:call_ok',
       'DEV:DUP',
+      'DEV:OK',
       'ASST:conflict',
     ])
     assert.equal(JSON.stringify(events), before)
@@ -1941,5 +1959,611 @@ test('native tool_search_output keeps its source position and is not treated as 
     const wireOutput = body.input.find((item) => item.type === 'tool_search_output')
     assert.equal(wireCall.call_id, 'call_ts')
     assert.equal(wireOutput.call_id, 'call_ts')
+  })
+})
+
+test('partial batch outputs keep the whole contiguous shadow hook block in source order', async () => {
+  for (const [resultCall, resultText, expected] of [
+    ['call_A', 'A', ['FCO:call_A']],
+    ['call_B', 'B', ['FCO:call_B']],
+  ]) {
+    const id = `r3-hook-placement-partial-${resultCall}`
+    const b = eventBuilder()
+    const events = [
+      b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+      b.append('turn/start', { turn: 1 }),
+      b.append('user/message', {
+        id: 'u-partial',
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'USER:partial' }],
+      }),
+      b.append('step/start', { turn: 1, step: 1 }),
+      b.append('assistant/message', {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'a1',
+          content: [
+            { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+            { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+          ],
+        },
+        usage: { inputTokens: 12, cacheReadTokens: 0, outputTokens: 3, reasoningTokens: 0, totalTokens: 15 },
+      }),
+      b.append('tool/call', { turn: 1, step: 1, callId: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }),
+      b.append('tool/call', { turn: 1, step: 1, callId: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' }),
+      b.append('tool/result', {
+        turn: 1,
+        step: 1,
+        message: {
+          id: `t-${resultCall}`,
+          role: 'tool',
+          toolCallId: resultCall,
+          content: [{ type: 'text', text: execOutput(resultText) }],
+        },
+      }),
+      b.append('step/end', { turn: 1, step: 1 }),
+      b.append('step/start', { turn: 1, step: 2 }),
+      b.append('user/message', anchoredHookMessage('DEV:ctxA', 'call_A')),
+      b.append('user/message', anchoredHookMessage('DEV:ctxB', 'call_B')),
+      b.append('assistant/message', {
+        turn: 1,
+        step: 2,
+        message: { id: 'a2', content: [{ type: 'text', text: 'ASST:end' }] },
+        usage: USAGE_STEP_2,
+      }),
+      b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    ]
+    const expectedLabels = [
+      'USER:partial',
+      'FC:call_A',
+      'FC:call_B',
+      ...expected,
+      'DEV:ctxA',
+      'DEV:ctxB',
+      'ASST:end',
+    ]
+    await withFixture(id, async ({ dir, render }) => {
+      const session = makeSession(id, dir, events)
+      const { labels } = await render(session)
+      assert.deepEqual(labels, expectedLabels)
+      const body = buildResponsesRequest({
+        model: 'gpt-5.5',
+        messages: [
+          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:partial' }] },
+          {
+            role: 'assistant',
+            source: { kind: 'model' },
+            content: [
+              { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+              { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+            ],
+          },
+          { role: 'tool', toolCallId: resultCall, content: [{ type: 'text', text: execOutput(resultText) }] },
+          anchoredHookMessage('DEV:ctxA', 'call_A'),
+          anchoredHookMessage('DEV:ctxB', 'call_B'),
+          { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:end' }] },
+        ],
+        tools: [],
+      }, { ...CODEX_TRANSPORT_DEFAULTS })
+      assert.deepEqual(wireLabels(body), expectedLabels)
+    })
+  }
+})
+
+test('a newer assistant tool batch is the only rebinding target for delayed shadow hooks', async () => {
+  const id = 'r3-hook-placement-late-old-batch'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-old-batch',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:old-batch' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [{ type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { id: 't-A', role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: execOutput('A') }] },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: {
+        id: 'a2',
+        content: [{ type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' }],
+      },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('tool/call', { turn: 1, step: 2, callId: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 2,
+      message: { id: 't-B', role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: execOutput('B') }] },
+    }),
+    b.append('step/end', { turn: 1, step: 2 }),
+    b.append('step/start', { turn: 1, step: 3 }),
+    b.append('user/message', anchoredHookMessage('DEV:LATE-A', 'call_A')),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 3,
+      message: { id: 'a3', content: [{ type: 'text', text: 'ASST:end' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const expectedLabels = [
+    'USER:old-batch',
+    'FC:call_A',
+    'FCO:call_A',
+    'FC:call_B',
+    'FCO:call_B',
+    'DEV:LATE-A',
+    'ASST:end',
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const session = makeSession(id, dir, events)
+    const { labels } = await render(session)
+    assert.deepEqual(labels, expectedLabels)
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:old-batch' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }],
+        },
+        { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: execOutput('A') }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' }],
+        },
+        { role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: execOutput('B') }] },
+        anchoredHookMessage('DEV:LATE-A', 'call_A'),
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:end' }] },
+      ],
+      tools: [],
+    }, { ...CODEX_TRANSPORT_DEFAULTS })
+    assert.deepEqual(wireLabels(body), expectedLabels)
+  })
+})
+
+test('steer user input keeps following hooks in the preceding claim batch for shadow and wire', async () => {
+  const id = 'r3-hook-placement-steer-batch'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-one',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:one' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [{ type: 'tool-call', id: 'call_steer', name: 'exec_command', arguments: '{"cmd":"echo s"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_steer', name: 'exec_command', arguments: '{"cmd":"echo s"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 't-steer',
+        role: 'tool',
+        toolCallId: 'call_steer',
+        content: [{ type: 'text', text: execOutput('S') }],
+      },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('user/message', {
+      id: 'u-steer',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:steer' }],
+    }),
+    b.append('user/message', anchoredHookMessage('DEV:PRE', 'call_steer')),
+    b.append('user/message', anchoredHookMessage('DEV:POST', 'call_steer')),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: { id: 'a2', content: [{ type: 'text', text: 'ASST:end' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const expectedLabels = [
+    'USER:one',
+    'FC:call_steer',
+    'DEV:PRE',
+    'DEV:POST',
+    'FCO:call_steer',
+    'USER:steer',
+    'ASST:end',
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const session = makeSession(id, dir, events)
+    const { labels } = await render(session)
+    assert.deepEqual(labels, expectedLabels)
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:one' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_steer', name: 'exec_command', arguments: '{"cmd":"echo s"}' }],
+        },
+        { role: 'tool', toolCallId: 'call_steer', content: [{ type: 'text', text: execOutput('S') }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:steer' }] },
+        anchoredHookMessage('DEV:PRE', 'call_steer'),
+        anchoredHookMessage('DEV:POST', 'call_steer'),
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:end' }] },
+      ],
+      tools: [],
+    }, { ...CODEX_TRANSPORT_DEFAULTS })
+    assert.deepEqual(wireLabels(body), expectedLabels)
+  })
+})
+
+test('a new-turn assistant message prevents late shadow hooks from rebinding to the previous batch', async () => {
+  const id = 'r3-hook-placement-new-turn-assistant'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-one',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:one' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [{ type: 'tool-call', id: 'call_old', name: 'exec_command', arguments: '{"cmd":"echo old"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_old', name: 'exec_command', arguments: '{"cmd":"echo old"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { id: 't-old', role: 'tool', toolCallId: 'call_old', content: [{ type: 'text', text: execOutput('OLD') }] },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: { id: 'a2', content: [{ type: 'text', text: 'ASST:one' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    b.append('turn/start', { turn: 2 }),
+    b.append('user/message', {
+      id: 'u-two',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:two' }],
+    }),
+    b.append('step/start', { turn: 2, step: 1 }),
+    b.append('assistant/message', {
+      turn: 2,
+      step: 1,
+      message: { id: 'a3', content: [{ type: 'text', text: 'ASST:two' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('step/end', { turn: 2, step: 1 }),
+    b.append('step/start', { turn: 2, step: 2 }),
+    b.append('user/message', anchoredHookMessage('DEV:LATE-OLD', 'call_old')),
+    b.append('assistant/message', {
+      turn: 2,
+      step: 2,
+      message: { id: 'a4', content: [{ type: 'text', text: 'ASST:three' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 2, reason: { kind: 'completed' } }),
+  ]
+  const expectedLabels = [
+    'USER:one',
+    'FC:call_old',
+    'FCO:call_old',
+    'ASST:one',
+    'USER:two',
+    'ASST:two',
+    'DEV:LATE-OLD',
+    'ASST:three',
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const session = makeSession(id, dir, events)
+    const { labels } = await render(session)
+    assert.deepEqual(labels, expectedLabels)
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:one' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'tool-call', id: 'call_old', name: 'exec_command', arguments: '{"cmd":"echo old"}' }],
+        },
+        { role: 'tool', toolCallId: 'call_old', content: [{ type: 'text', text: execOutput('OLD') }] },
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:one' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:two' }] },
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:two' }] },
+        anchoredHookMessage('DEV:LATE-OLD', 'call_old'),
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:three' }] },
+      ],
+      tools: [],
+    }, { ...CODEX_TRANSPORT_DEFAULTS })
+    assert.deepEqual(wireLabels(body), expectedLabels)
+  })
+})
+
+test('hook projection in shadow and wire does not cross an intervening non-hook developer message', async () => {
+  const id = 'r3-hook-placement-non-hook-barrier'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-barrier',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:barrier' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [
+          { type: 'tool-call', id: 'call_a', name: 'exec_command', arguments: '{"cmd":"echo a"}' },
+          { type: 'tool-call', id: 'call_b', name: 'exec_command', arguments: '{"cmd":"echo b"}' },
+        ],
+      },
+      usage: { inputTokens: 12, cacheReadTokens: 0, outputTokens: 3, reasoningTokens: 0, totalTokens: 15 },
+    }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_a', name: 'exec_command', arguments: '{"cmd":"echo a"}' }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_b', name: 'exec_command', arguments: '{"cmd":"echo b"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { id: 't-a', role: 'tool', toolCallId: 'call_a', content: [{ type: 'text', text: execOutput('A') }] },
+    }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { id: 't-b', role: 'tool', toolCallId: 'call_b', content: [{ type: 'text', text: execOutput('B') }] },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('user/message', anchoredHookMessage('DEV:ctxA', 'call_a')),
+    b.append('developer/message', {
+      turn: 1,
+      step: 2,
+      message: { id: 'dev-ordinary', content: [{ type: 'text', text: 'ORDINARY' }] },
+    }),
+    b.append('user/message', anchoredHookMessage('DEV:ctxB', 'call_b')),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: { id: 'a2', content: [{ type: 'text', text: 'ASST:end' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const expectedLabels = [
+    'USER:barrier',
+    'FC:call_a',
+    'FC:call_b',
+    'DEV:ctxA',
+    'FCO:call_a',
+    'FCO:call_b',
+    'ORDINARY',
+    'DEV:ctxB',
+    'ASST:end',
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const session = makeSession(id, dir, events)
+    const { labels } = await render(session)
+    assert.deepEqual(labels, expectedLabels)
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      messages: [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:barrier' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [
+            { type: 'tool-call', id: 'call_a', name: 'exec_command', arguments: '{"cmd":"echo a"}' },
+            { type: 'tool-call', id: 'call_b', name: 'exec_command', arguments: '{"cmd":"echo b"}' },
+          ],
+        },
+        { role: 'tool', toolCallId: 'call_a', content: [{ type: 'text', text: execOutput('A') }] },
+        { role: 'tool', toolCallId: 'call_b', content: [{ type: 'text', text: execOutput('B') }] },
+        anchoredHookMessage('DEV:ctxA', 'call_a'),
+        ordinaryDeveloperMessage('ORDINARY'),
+        anchoredHookMessage('DEV:ctxB', 'call_b'),
+        { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'ASST:end' }] },
+      ],
+      tools: [],
+    }, { ...CODEX_TRANSPORT_DEFAULTS })
+    assert.deepEqual(wireLabels(body), expectedLabels)
+  })
+})
+
+test('failed compaction keeps the current shadow tool batch available to following hooks', async () => {
+  const id = 'r3-hook-placement-failed-compaction'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-fail-compact',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:fail-compact' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [{ type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: { id: 't-A', role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: execOutput('A') }] },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('compaction/start', { compactionId: 'c-fail', turn: 1 }),
+    b.append('compaction/end', { compactionId: 'c-fail', turn: 1, error: 'compaction failed' }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('user/message', anchoredHookMessage('DEV:ctxA', 'call_A')),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: { id: 'a2', content: [{ type: 'text', text: 'ASST:end' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const session = makeSession(id, dir, events)
+    const { labels } = await render(session)
+    assert.deepEqual(labels, [
+      'USER:fail-compact',
+      'FC:call_A',
+      'DEV:ctxA',
+      'FCO:call_A',
+      'ASST:end',
+    ])
+  })
+})
+
+test('pending write_stdin results do not duplicate an already persisted original exec result', async () => {
+  const id = 'r3-hook-placement-write-stdin-origin-reuse'
+  const b = eventBuilder()
+  const events = [
+    b.append('system/message', { turn: 1, step: 0, message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.append('user/message', {
+      id: 'u-one',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:one' }],
+    }),
+    b.append('step/start', { turn: 1, step: 1 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'a1',
+        content: [{ type: 'tool-call', id: 'call_origin', name: 'exec_command', arguments: '{"cmd":"echo one"}' }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', { turn: 1, step: 1, callId: 'call_origin', name: 'exec_command', arguments: '{"cmd":"echo one"}' }),
+    b.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 't-origin',
+        role: 'tool',
+        toolCallId: 'call_origin',
+        content: [{ type: 'text', text: execOutput('ONE') }],
+      },
+    }),
+    b.append('step/end', { turn: 1, step: 1 }),
+    b.append('step/start', { turn: 1, step: 2 }),
+    b.append('assistant/message', {
+      turn: 1,
+      step: 2,
+      message: { id: 'a2', content: [{ type: 'text', text: 'ASST:one' }] },
+      usage: USAGE_STEP_2,
+    }),
+    b.append('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    b.append('turn/start', { turn: 2 }),
+    b.append('user/message', {
+      id: 'u-two',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'USER:two' }],
+    }),
+    b.append('step/start', { turn: 2, step: 1 }),
+    b.append('assistant/message', {
+      turn: 2,
+      step: 1,
+      message: {
+        id: 'a3',
+        content: [{
+          type: 'tool-call',
+          id: 'call_write',
+          name: 'write_stdin',
+          arguments: '{"session_id":7}',
+        }],
+      },
+      usage: USAGE_STEP_1,
+    }),
+    b.append('tool/call', {
+      turn: 2,
+      step: 1,
+      callId: 'call_write',
+      name: 'write_stdin',
+      arguments: '{"session_id":7}',
+    }),
+  ]
+  await withFixture(id, async ({ dir, render }) => {
+    const session = makeSession(id, dir, events)
+    const { entries } = await render(session, {
+      pendingToolResult: {
+        callId: 'call_origin',
+        name: 'exec_command',
+        arguments: { cmd: 'echo two' },
+        output: execOutput('TWO'),
+      },
+    })
+    const completed = entries.filter((entry) =>
+      entry.type === 'event_msg'
+      && entry.payload?.type === 'item_completed'
+      && entry.payload?.item?.type === 'CommandExecution'
+      && entry.payload.item.id === 'call_origin')
+    assert.deepEqual(completed.map((entry) => entry.payload.item.aggregated_output), ['ONE'])
   })
 })

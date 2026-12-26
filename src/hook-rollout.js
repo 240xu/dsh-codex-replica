@@ -736,19 +736,29 @@ function buildRolloutEntries(session, options = {}) {
     entries.push(entry)
     return entry
   }
-  const anchoredHookGroups = []
-  let toolCallBatches = []
+  const anchoredHookBlocks = []
+  const hookContextEntries = new Set()
+  const realUserEntries = new Set()
+  let openHookBlock = null
+  let latestToolCallBatch = null
   let activeToolCallBatch = null
+  let steerWindowOpen = false
+  const closeHookBlock = () => {
+    openHookBlock = null
+  }
   const resetToolCallBatches = () => {
-    toolCallBatches = []
+    latestToolCallBatch = null
     activeToolCallBatch = null
+    steerWindowOpen = false
+  }
+  const leaveSteerWindow = () => {
+    closeHookBlock()
+    if (steerWindowOpen) resetToolCallBatches()
   }
   const findToolCallBatch = (callId) => {
-    for (let batchIndex = toolCallBatches.length - 1; batchIndex >= 0; batchIndex -= 1) {
-      const batch = toolCallBatches[batchIndex]
-      if (batch.callIds.includes(callId)) return batch
-    }
-    return undefined
+    const batch = latestToolCallBatch
+    if (batch === null || !batch.callIds.includes(callId)) return undefined
+    return batch
   }
   const syntheticUserSourceKinds = new Set([
     'codex-context',
@@ -1048,6 +1058,7 @@ function buildRolloutEntries(session, options = {}) {
     const callId = String(event?.data?.message?.toolCallId ?? '')
     if (callId.length > 0) completedToolResultIds.add(callId)
   }
+  const persistedToolResultIds = new Set(completedToolResultIds)
   if (typeof options.pendingToolResult?.callId === 'string' && options.pendingToolResult.callId.length > 0) {
     completedToolResultIds.add(options.pendingToolResult.callId)
   }
@@ -1751,6 +1762,7 @@ function buildRolloutEntries(session, options = {}) {
       flushTokenCount(timestampMs)
     }
     if (event?.type === 'model/selection') {
+      leaveSteerWindow()
       const nextModel = event?.data?.model
       if (typeof nextModel === 'string' && nextModel.length > 0 && nextModel !== activeModel) {
         const previousModel = activeModel
@@ -1791,6 +1803,7 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
     if (event?.type === 'system/message' || event?.type === 'developer/message') {
+      leaveSteerWindow()
       if (event.type === 'developer/message') {
         const text = textParts(event?.data?.message?.content).join('\n')
         if (text.length > 0) {
@@ -1805,6 +1818,8 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
     if (event?.type === 'turn/start') {
+      closeHookBlock()
+      resetToolCallBatches()
       const turn = Number(event?.data?.turn) || currentTurn + 1
       currentTurn = turn
       currentTurnId = hookTurnIdForSession(sessionId, turn)
@@ -1829,6 +1844,8 @@ function buildRolloutEntries(session, options = {}) {
     if (event?.type === 'user/message') {
       const message = event?.data ?? {}
       const sourceKind = message?.source?.kind
+      const isCodexHookSource = sourceKind === 'codex-hook'
+      if (!isCodexHookSource) leaveSteerWindow()
       if (sourceKind === 'codex-model-switch') {
         if (syntheticModelSwitchTurnIds.has(currentTurnId)) {
           syntheticModelSwitchTurnIds.delete(currentTurnId)
@@ -1843,6 +1860,7 @@ function buildRolloutEntries(session, options = {}) {
         const text = textParts(message.content).join('\n')
         if (text.length > 0) compactionCheckpointText = text
         if (activeCompaction !== null) activeCompaction.checkpointSeq = currentSeq
+        closeHookBlock()
         resetToolCallBatches()
         continue
       }
@@ -1968,19 +1986,24 @@ function buildRolloutEntries(session, options = {}) {
       if (sourceKind === 'codex-hook') {
         const texts = textParts(message.content)
         if (texts.length > 0) {
+          const entriesBeforeContext = entries.length
           flushDeferredUserContext(timestampMs)
+          if (entries.length > entriesBeforeContext) closeHookBlock()
           const sourceId = String(message.id ?? `hook_${event.seq ?? eventIndex}`)
           const anchoredCallId = message.source?.placement === 'before-tool-output'
             && typeof message.source?.toolUseId === 'string'
             && message.source.toolUseId.length > 0
             ? message.source.toolUseId
             : undefined
+          const targetBatch = anchoredCallId === undefined
+            ? undefined
+            : findToolCallBatch(anchoredCallId)
           const groupEntries = []
           for (const [index, text] of texts.entries()) {
             const itemId = texts.length === 1
               ? officialMessageId(sourceId)
               : officialMessageId(`${sourceId}_${index}`)
-            groupEntries.push(push(timestampMs, 'response_item', {
+            const entry = push(timestampMs, 'response_item', {
               type: 'message',
               id: itemId,
               role: 'developer',
@@ -1990,15 +2013,24 @@ function buildRolloutEntries(session, options = {}) {
                 [{ type: 'harness', hook: true }],
                 { turnId: currentTurnId, time: timestampMs / 1000 },
               ),
-            }))
-          }
-          if (anchoredCallId !== undefined) {
-            anchoredHookGroups.push({
-              callId: anchoredCallId,
-              targetBatch: findToolCallBatch(anchoredCallId),
-              entries: groupEntries,
             })
+            groupEntries.push(entry)
+            hookContextEntries.add(entry)
           }
+          if (anchoredCallId !== undefined && targetBatch !== undefined && groupEntries.length > 0) {
+            const blockItems = groupEntries.map((entry) => ({ entry, callId: anchoredCallId }))
+            if (openHookBlock !== null && openHookBlock.targetBatch === targetBatch) {
+              openHookBlock.items.push(...blockItems)
+            } else {
+              const block = { targetBatch, items: [...blockItems] }
+              anchoredHookBlocks.push(block)
+              openHookBlock = block
+            }
+          } else {
+            closeHookBlock()
+          }
+        } else {
+          closeHookBlock()
         }
         continue
       }
@@ -2008,7 +2040,7 @@ function buildRolloutEntries(session, options = {}) {
           flushDeferredUserContext(timestampMs)
           const itemId = officialMessageId(String(message.id ?? `hook_prompt_${event.seq ?? eventIndex}`))
           const content = fragments.map((fragment) => ({ type: 'input_text', text: fragment.xml }))
-          push(timestampMs, 'response_item', {
+          const promptEntry = push(timestampMs, 'response_item', {
             type: 'message',
             id: itemId,
             role: 'user',
@@ -2021,6 +2053,7 @@ function buildRolloutEntries(session, options = {}) {
               })),
             },
           })
+          hookContextEntries.add(promptEntry)
           pushItemCompleted(currentTurnId, {
             type: 'HookPrompt',
             id: itemId,
@@ -2068,13 +2101,19 @@ function buildRolloutEntries(session, options = {}) {
         }
       }
       if (userContent.length === 0) continue
-      if (!syntheticUserSourceKinds.has(sourceKind)) resetToolCallBatches()
+      if (!syntheticUserSourceKinds.has(sourceKind)) {
+        if (latestToolCallBatch !== null && latestToolCallBatch.turn === currentTurn) {
+          steerWindowOpen = true
+        } else {
+          resetToolCallBatches()
+        }
+      }
       if (deferredTurnContext !== null) {
         pushTurnContext(deferredTurnContext.turnId, timestampMs, turnModel, { withThreadSettings: false })
         deferredTurnContext = null
       }
       const userMessageId = String(message.id ?? `user_${event.seq ?? eventIndex}`)
-      push(timestampMs, 'response_item', {
+      const userEntry = push(timestampMs, 'response_item', {
         type: 'message',
         id: userMessageId,
         role: 'user',
@@ -2085,6 +2124,7 @@ function buildRolloutEntries(session, options = {}) {
           { turnId: currentTurnId, time: timestampMs / 1000 },
         ),
       })
+      if (!syntheticUserSourceKinds.has(sourceKind)) realUserEntries.add(userEntry)
       if (texts.length > 0) {
         pushItemCompleted(currentTurnId, {
           type: 'UserMessage',
@@ -2108,6 +2148,8 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
     if (event?.type === 'assistant/message') {
+      closeHookBlock()
+      resetToolCallBatches()
       turnHasAssistant = true
       const message = event?.data?.message ?? {}
       const blocks = contentBlocks(message.content)
@@ -2168,6 +2210,7 @@ function buildRolloutEntries(session, options = {}) {
                   callIds: [],
                   outputs: [],
                   pendingToolCallEvents: new Map(),
+                  turn: assistantTurn,
                 }
               }
               assistantToolBatch.callIds.push(callId)
@@ -2179,9 +2222,10 @@ function buildRolloutEntries(session, options = {}) {
         }
       }
       if (assistantToolBatch !== null) {
-        toolCallBatches.push(assistantToolBatch)
+        latestToolCallBatch = assistantToolBatch
         activeToolCallBatch = assistantToolBatch
       } else {
+        latestToolCallBatch = null
         activeToolCallBatch = null
       }
       conversationMessages.push({
@@ -2251,6 +2295,7 @@ function buildRolloutEntries(session, options = {}) {
         }
         if (activeToolCallBatch.callIds.includes(callId)) continue
       }
+      leaveSteerWindow()
       const name = String(event?.data?.name ?? '')
       const argumentsText = String(event?.data?.arguments ?? '')
       const pseudoBlock = {
@@ -2267,6 +2312,7 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
     if (event?.type === 'tool/result') {
+      leaveSteerWindow()
       const message = event?.data?.message ?? {}
       const callId = String(message.toolCallId ?? '')
       const output = textParts(message.content).join('\n')
@@ -2321,6 +2367,8 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
     if (event?.type === 'turn/end') {
+      closeHookBlock()
+      resetToolCallBatches()
       turnActive = false
       turnHasAssistant = false
       const turn = Number(event?.data?.turn) || currentTurn
@@ -2337,6 +2385,7 @@ function buildRolloutEntries(session, options = {}) {
       continue
     }
     if (event?.type === 'compaction/summary') {
+      closeHookBlock()
       const summary = textParts(event?.data?.summary).join('')
       if (activeCompaction === null) {
         activeCompaction = {
@@ -2551,7 +2600,10 @@ function buildRolloutEntries(session, options = {}) {
           last_agent_message: null,
         })
       }
-      resetToolCallBatches()
+      if (event?.data?.error === undefined) {
+        closeHookBlock()
+        resetToolCallBatches()
+      }
       activeCompaction = null
       compactionSummaryText = undefined
       compactionCheckpointText = undefined
@@ -2562,7 +2614,14 @@ function buildRolloutEntries(session, options = {}) {
   if (pendingToolResult !== null && typeof pendingToolResult === 'object') {
     const callId = String(pendingToolResult.callId ?? '')
     const name = String(pendingToolResult.name ?? '')
-    if (callId.length > 0 && !emittedResultsForTurn(currentTurn).has(callId)
+    const currentTurnResults = emittedResultsForTurn(currentTurn)
+    const hasPendingCurrentCall = callId.length > 0
+      && emittedCallsForTurn(currentTurn).has(callId)
+      && !currentTurnResults.has(callId)
+    const isBrandNewCall = callId.length > 0
+      && !persistedToolResultIds.has(callId)
+      && !currentTurnResults.has(callId)
+    if ((hasPendingCurrentCall || isBrandNewCall)
       && (name === 'exec_command' || name === 'apply_patch')) {
       const output = String(pendingToolResult.output ?? '')
       const callInfo = callInputs.get(callId) ?? {
@@ -2629,57 +2688,73 @@ function buildRolloutEntries(session, options = {}) {
     }
     push(now, 'response_item', mapped)
   }
-  // Project before-tool-output hook context before the first tool output of
-  // the nearest preceding assistant tool-call batch (within the current
-  // real-user/compaction scope) that contains the anchor call id. Contexts
-  // keep their source relative order. Missing, ambiguous, output-less, or
-  // cross-boundary anchors stay at their source position.
-  const movableHookGroups = new Map()
-  for (const group of anchoredHookGroups) {
-    if (group.targetBatch === undefined) continue
-    const callMatches = group.targetBatch.callIds.filter((callId) => callId === group.callId).length
-    if (callMatches !== 1) continue
-    const outputMatches = group.targetBatch.outputs.filter((output) => output.callId === group.callId)
-    if (outputMatches.length !== 1) continue
-    if (entries.indexOf(outputMatches[0].entry) < 0) continue
-    const movable = group.entries.filter((entry) => entries.includes(entry))
-    if (movable.length === 0) continue
-    let items = movableHookGroups.get(group.targetBatch)
-    if (items === undefined) {
-      items = []
-      movableHookGroups.set(group.targetBatch, items)
+  // Project each contiguous before-tool-output hook block as a unit before
+  // the first primary tool output of the latest assistant tool-call batch it
+  // binds to. A block moves only when every anchor is unique and has exactly
+  // one primary output, and only when projection does not cross a non-hook
+  // message. Invalid, ambiguous, or already-projected blocks stay in place.
+  const isBarrierEntry = (entry) => entry?.type === 'response_item'
+    && entry.payload?.type === 'message'
+    && !hookContextEntries.has(entry)
+    && !realUserEntries.has(entry)
+  const movableHookBlocks = []
+  for (const block of anchoredHookBlocks) {
+    const batch = block.targetBatch
+    if (batch === undefined || block.items.length === 0) continue
+    let firstBlockIndex = Number.POSITIVE_INFINITY
+    let valid = true
+    for (const { entry, callId } of block.items) {
+      const callMatches = batch.callIds.filter((batchCallId) => batchCallId === callId).length
+      if (callMatches !== 1) {
+        valid = false
+        break
+      }
+      const outputMatches = batch.outputs.filter((output) => output.callId === callId)
+      if (outputMatches.length !== 1 || entries.indexOf(outputMatches[0].entry) < 0) {
+        valid = false
+        break
+      }
+      const entryIndex = entries.indexOf(entry)
+      if (entryIndex === -1) {
+        valid = false
+        break
+      }
+      if (entryIndex < firstBlockIndex) firstBlockIndex = entryIndex
     }
-    items.push(...movable)
+    if (!valid) continue
+    let anchorIndex = Number.POSITIVE_INFINITY
+    for (const output of batch.outputs) {
+      const outputIndex = entries.indexOf(output.entry)
+      if (outputIndex !== -1 && outputIndex < anchorIndex) anchorIndex = outputIndex
+    }
+    if (anchorIndex === Number.POSITIVE_INFINITY) continue
+    if (firstBlockIndex < anchorIndex) continue
+    let blocked = false
+    for (let scanIndex = anchorIndex + 1; scanIndex < firstBlockIndex; scanIndex += 1) {
+      if (isBarrierEntry(entries[scanIndex])) {
+        blocked = true
+        break
+      }
+    }
+    if (blocked) continue
+    movableHookBlocks.push({ block, batch })
   }
-  if (movableHookGroups.size > 0) {
-    const movableEntries = new Set()
-    for (const items of movableHookGroups.values()) {
-      for (const entry of items) movableEntries.add(entry)
+  for (const { block, batch } of movableHookBlocks) {
+    const movable = block.items.map((item) => item.entry)
+    for (const entry of movable) {
+      const entryIndex = entries.indexOf(entry)
+      if (entryIndex !== -1) entries.splice(entryIndex, 1)
     }
-    for (let entryIndex = entries.length - 1; entryIndex >= 0; entryIndex -= 1) {
-      if (movableEntries.has(entries[entryIndex])) entries.splice(entryIndex, 1)
+    let anchorIndex = Number.POSITIVE_INFINITY
+    for (const output of batch.outputs) {
+      const outputIndex = entries.indexOf(output.entry)
+      if (outputIndex !== -1 && outputIndex < anchorIndex) anchorIndex = outputIndex
     }
-    for (const [batch, items] of movableHookGroups) {
-      let anchorEntry
-      let anchorIndex = Number.POSITIVE_INFINITY
-      for (const output of batch.outputs) {
-        const outputIndex = entries.indexOf(output.entry)
-        if (outputIndex !== -1 && outputIndex < anchorIndex) {
-          anchorIndex = outputIndex
-          anchorEntry = output.entry
-        }
-      }
-      if (anchorEntry === undefined) {
-        entries.push(...items)
-        continue
-      }
-      const targetIndex = entries.indexOf(anchorEntry)
-      if (targetIndex === -1) {
-        entries.push(...items)
-        continue
-      }
-      entries.splice(targetIndex, 0, ...items)
+    if (anchorIndex === Number.POSITIVE_INFINITY) {
+      entries.push(...movable)
+      continue
     }
+    entries.splice(anchorIndex, 0, ...movable)
   }
   // Re-number ordinals after inserting synthetic environment context.
   for (let index = 0; index < entries.length; index += 1) entries[index].ordinal = index
