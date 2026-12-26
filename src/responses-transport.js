@@ -1523,11 +1523,17 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const forkCandidate = isSubagent && rlite !== undefined && modelProfile?.multiAgentVersion === 'v2'
     ? lookupChildFork(options.sessionId)
     : undefined
+  // A compacted child surface already carries its own summary and fresh
+  // context; replaying the inherited fork prefix would swallow that history
+  // and resurrect the pre-compaction parent transcript.
+  const hasCompactionCheckpoint = Array.isArray(options.messages)
+    && options.messages.some((message) => message?.source?.kind === 'compact-checkpoint')
   // Only replay inherited parent history when the child's durable header names
   // the same parent session the fork metadata was captured from. This keeps a
   // stale or unrelated persisted snapshot from crossing session boundaries or
   // provider switches.
   const forkSnapshot = forkCandidate !== undefined
+    && !hasCompactionCheckpoint
     && forkCandidate.parentSessionId !== undefined
     && sessionHeader?.parentSession !== undefined
     && String(sessionHeader.parentSession) === String(forkCandidate.parentSessionId)
@@ -1539,6 +1545,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const forkParentHistory = forkSnapshot !== undefined
     && Array.isArray(forkSnapshot.parentInput)
     && forkSnapshot.parentInput.length > 0
+  // The first child task delivery is rendered by appendForkHistory (which also
+  // replays the parent prefix and spawn call). Parent surface messages before
+  // it are inherited duplicates and must not be rendered individually.
+  const firstChildTaskMessage = forkSnapshot !== undefined && Array.isArray(options.messages)
+    ? options.messages.find((message) => message?.role === 'user' && message?.source?.kind === 'agent-message')
+    : undefined
   // Codex omits reasoning.effort when neither the turn nor the catalog sets it.
   const defaultEffort = modelProfile?.defaultReasoningLevel ?? undefined
   const requestedEffort = config.__reasoningEffortDefaulted === true ? undefined : options.reasoningEffort
@@ -1789,6 +1801,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const callNames = new Map()
   const hookContextItems = new Set()
   const realUserItems = new Set()
+  const batchContextItems = new Set()
   const anchoredHookBlocks = []
   let openHookBlock = null
   /**
@@ -1841,6 +1854,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     'codex-goal-objective',
     'subagent-settled',
     'agent-message',
+  ])
+  const batchContextSourceKinds = new Set([
+    'codex-context',
+    'codex-skills',
+    'codex-token-budget',
+    'codex-token-budget-reminder',
+    'codex-token-budget-fallback',
+    'codex-mode',
+    'codex-goal-budget',
+    'codex-goal-objective',
   ])
   const turnByMessageId = new Map()
   if (Array.isArray(config.__sessionTurnEvents)) {
@@ -2134,6 +2157,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     }))
   }
 
+  if (forkSnapshot !== undefined && firstChildTaskMessage === undefined) {
+    // Defensive fallback for an abnormal fork surface without a first child
+    // task message: replay the parent prefix once up front and then render
+    // every message normally instead of swallowing user input.
+    appendForkHistory(String(forkSnapshot.message ?? ''))
+    forkRendered = true
+    sawRealUserItem = true
+  }
   const flushRliteWorldState = () => {
     while (pendingRliteWorldState.length > 0) input.push(pendingRliteWorldState.shift())
   }
@@ -2162,6 +2193,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       && message.source.toolUseId.length > 0
     const isSyntheticUserMessage = message.role === 'user'
       && syntheticUserSourceKinds.has(message.source?.kind)
+    const isBatchContextMessage = message.role === 'user'
+      && batchContextSourceKinds.has(message.source?.kind)
     const isSteerTransparentMessage = steerWindowOpen
       && latestToolCallBatch !== null
       && isSyntheticUserMessage
@@ -2170,7 +2203,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         && latestToolCallBatch.turn !== undefined
         && messageTurn !== latestToolCallBatch.turn)
     const inputLengthBeforeMessage = input.length
-    if (!isAnchoredHookMessage) closeHookBlock()
+    if (!isAnchoredHookMessage && !isBatchContextMessage) closeHookBlock()
     if (isCompactCheckpoint) {
       closeHookBlock()
       resetToolCallBatches()
@@ -2187,9 +2220,9 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         steerWindowOpen = latestToolCallBatch !== null
       }
     } else if (isSteerTransparentMessage) {
-      closeHookBlock()
+      if (!isBatchContextMessage) closeHookBlock()
       pendingSteerContextStart = input.length
-    } else if (!isCodexHookMessage && steerWindowOpen) {
+    } else if (!isCodexHookMessage && !isBatchContextMessage && steerWindowOpen) {
       closeHookBlock()
       resetToolCallBatches()
     }
@@ -2228,8 +2261,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       })
       pendingAbortedTurnMarker = false
     }
-    if (forkSnapshot !== undefined && !forkRendered) {
-      if (message.source?.kind === 'agent-message') {
+    if (forkSnapshot !== undefined && !forkRendered && firstChildTaskMessage !== undefined) {
+      if (message === firstChildTaskMessage) {
         const parsed = agentMessagePayload(message)
         const payload = parsed?.payload ?? textOfContent(message.content)
         appendForkHistory(payload)
@@ -2237,7 +2270,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         sawRealUserItem = true
         continue
       }
-      if (message.role === 'user' || message.role === 'developer') continue
+      if (message.role !== 'system') continue
     }
     if (message.role === 'system') {
       const rawTexts = Array.isArray(message.content)
@@ -2318,12 +2351,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             output: blocks.join(''),
           })
         } else {
-          input.push({
+          const item = {
             type: 'message',
             id: stableId('msg', blocks.join('\n')),
             role: 'developer',
             content: blocks.map((text) => ({ type: 'input_text', text })),
-          })
+          }
+          input.push(item)
+          batchContextItems.add(item)
         }
         continue
       }
@@ -2331,12 +2366,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         || message.source?.kind === 'codex-token-budget-fallback') {
         const text = textOfContent(message.content)
         if (text.length > 0) {
-          input.push({
+          const item = {
             type: 'message',
             id: stableId('msg', text),
             role: 'developer',
             content: [{ type: 'input_text', text }],
-          })
+          }
+          input.push(item)
+          batchContextItems.add(item)
         }
         continue
       }
@@ -2356,12 +2393,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         continue
       }
       if (message.source?.kind === 'codex-mode') {
-        input.push({
+        const item = {
           type: 'message',
           id: stableId('msg', textOfContent(message.content)),
           role: 'developer',
           content: [{ type: 'input_text', text: textOfContent(message.content) }],
-        })
+        }
+        input.push(item)
+        batchContextItems.add(item)
         continue
       }
       if (message.source?.kind === MODEL_SWITCH_SOURCE_KIND) {
@@ -2564,6 +2603,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         }
         input.push(item)
         if (isRealUser) realUserItems.add(item)
+        if (isBatchContextMessage) batchContextItems.add(item)
         if (message.source?.kind !== 'codex-context') sawRealUserItem = true
       }
       if (message.role === 'user' && message.source?.kind === 'codex-context') {
@@ -2583,12 +2623,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           && typeof message.id === 'string' && message.id.length > 0
           ? message.id
           : stableId('msg', text)
-        input.push({
+        const item = {
           type: 'message',
           id: messageId,
           role: 'developer',
           content: [{ type: 'input_text', text }],
-        })
+        }
+        input.push(item)
+        if (batchContextSourceKinds.has(message.source?.kind)) batchContextItems.add(item)
       }
       continue
     }
@@ -3022,11 +3064,6 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     })
     pendingAbortedTurnMarker = false
   }
-  if (forkSnapshot !== undefined && !forkRendered) {
-    appendForkHistory(String(forkSnapshot.message ?? ''))
-    forkRendered = true
-    sawRealUserItem = true
-  }
   flushRliteWorldState()
   flushPendingCompaction()
   finalizePendingSteerContext()
@@ -3044,7 +3081,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     'tool_search_output',
   ])
   const isBarrierInputItem = (item) => {
-    if (hookContextItems.has(item) || realUserItems.has(item) || steerContextItems.has(item)) return false
+    if (hookContextItems.has(item) || realUserItems.has(item) || steerContextItems.has(item)
+      || batchContextItems.has(item)) return false
     if (item?.type === 'message') return true
     return !crossableToolItemTypes.has(item?.type)
   }
@@ -3106,6 +3144,34 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       continue
     }
     input.splice(anchorIndex, 0, ...items)
+  }
+  // Keep the post-batch steer/context tail in official order: tool outputs,
+  // then steer user input, then AGENTS/environment delta context. The segment
+  // ends at the next barrier (assistant message, next tool batch, compaction,
+  // or ordinary message), so followups and summaries are never relocated.
+  const reorderedBatches = new Set()
+  for (const { batch } of movableHookBlocks) {
+    if (reorderedBatches.has(batch)) continue
+    reorderedBatches.add(batch)
+    let lastOutputIndex = -1
+    for (const output of batch.outputs) {
+      const outputIndex = input.indexOf(output.entry)
+      if (outputIndex > lastOutputIndex) lastOutputIndex = outputIndex
+    }
+    if (lastOutputIndex === -1) continue
+    const segment = []
+    for (let scanIndex = lastOutputIndex + 1; scanIndex < input.length; scanIndex += 1) {
+      const item = input[scanIndex]
+      if (!realUserItems.has(item) && !batchContextItems.has(item) && !steerContextItems.has(item)) break
+      segment.push(item)
+    }
+    if (segment.length < 2) continue
+    const steerItems = segment.filter((item) => realUserItems.has(item))
+    const contextItems = segment.filter((item) => !realUserItems.has(item))
+    const ordered = [...steerItems, ...contextItems]
+    if (ordered.some((item, itemIndex) => item !== segment[itemIndex])) {
+      input.splice(lastOutputIndex + 1, segment.length, ...ordered)
+    }
   }
   if (rlite !== undefined) {
     // Full-history forks inherit the parent's original additional_tools item

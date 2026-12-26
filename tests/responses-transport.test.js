@@ -5756,3 +5756,137 @@ test('streamResponses passes session turn events into cross-turn hook batch scop
     else process.env.WBCN_API_KEY = previousKey
   }
 })
+
+test('plain hook batch projects hooks before outputs and steer before post-tool context', () => {
+  const messages = () => [
+    { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+    {
+      id: 'a1',
+      role: 'assistant',
+      source: { kind: 'model' },
+      content: [
+        { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+        { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+      ],
+    },
+    { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
+    { role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] },
+    { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS+ENV' }] },
+    { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:INTERJECT' }] },
+    {
+      id: 'h-a',
+      role: 'user',
+      source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_A', placement: 'before-tool-output' },
+      content: [{ type: 'text', text: 'DEV:HOOK-A' }],
+    },
+    {
+      id: 'h-b',
+      role: 'user',
+      source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_B', placement: 'before-tool-output' },
+      content: [{ type: 'text', text: 'DEV:HOOK-B' }],
+    },
+    { id: 'synth-skills', role: 'user', source: { kind: 'codex-skills' }, content: [{ type: 'text', text: 'SKILLS' }] },
+    { id: 'a2', role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'FINAL' }] },
+  ]
+  const expected = [
+    'USER:run',
+    'FC:call_A',
+    'FC:call_B',
+    'DEV:HOOK-A',
+    'DEV:HOOK-B',
+    'FCO:call_A:A-OUT',
+    'FCO:call_B:B-OUT',
+    'USER:INTERJECT',
+    'AGENTS+ENV',
+    'FINAL',
+  ]
+  const withoutEvents = buildResponsesRequest({
+    model: 'm',
+    sessionId: 'sess-plain-hook-order',
+    messages: messages(),
+    tools: [],
+  }, {})
+  assert.deepEqual(withoutEvents.input.map(hookPlacementLabel), expected)
+
+  const events = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    {
+      seq: 1,
+      type: 'user/message',
+      data: { id: 'u-run', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+    },
+    {
+      seq: 2,
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'a1',
+          content: [
+            { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+            { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+          ],
+        },
+      },
+    },
+    {
+      seq: 3,
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { id: 't-A', role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] } },
+    },
+    {
+      seq: 4,
+      type: 'tool/result',
+      data: { turn: 1, step: 1, message: { id: 't-B', role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] } },
+    },
+    {
+      seq: 5,
+      type: 'user/message',
+      data: { id: 'ctx-1', role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS+ENV' }] },
+    },
+    {
+      seq: 6,
+      type: 'user/message',
+      data: { id: 'u-interject', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:INTERJECT' }] },
+    },
+    {
+      seq: 7,
+      type: 'user/message',
+      data: {
+        id: 'h-a',
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_A', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:HOOK-A' }],
+      },
+    },
+    {
+      seq: 8,
+      type: 'user/message',
+      data: {
+        id: 'h-b',
+        role: 'user',
+        source: { kind: 'codex-hook', form: 'instructions', toolUseId: 'call_B', placement: 'before-tool-output' },
+        content: [{ type: 'text', text: 'DEV:HOOK-B' }],
+      },
+    },
+    {
+      seq: 9,
+      type: 'user/message',
+      data: { id: 'synth-skills', role: 'user', source: { kind: 'codex-skills' }, content: [{ type: 'text', text: 'SKILLS' }] },
+    },
+    {
+      seq: 10,
+      type: 'assistant/message',
+      data: { turn: 1, step: 2, message: { id: 'a2', content: [{ type: 'text', text: 'FINAL' }] } },
+    },
+    { seq: 11, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  const withEvents = buildResponsesRequest({
+    model: 'm',
+    sessionId: 'sess-plain-hook-order',
+    messages: messages(),
+    tools: [],
+  }, { __sessionTurnEvents: events })
+  assert.deepEqual(withEvents.input.map(hookPlacementLabel), expected)
+})

@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync, symlinkSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +15,7 @@ import {
   parseHooksConfig,
   queueSessionStartSource,
   registerHooks,
+  runCompactSessionStartHook,
   runSubagentStartHook,
   takePendingSessionStartSources,
 } from '../src/hooks.js'
@@ -896,6 +897,225 @@ test('disposing one instance removes only its own shadow transcripts', async () 
   } finally {
     older.dispose()
     newer.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('SessionStart(compact) runs once across multiple hook instances for the same compaction event', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-compact-once-'))
+  const older = makeInstance(dir)
+  const newer = makeInstance(dir)
+  try {
+    const log = join(dir, 'compact-once.jsonl')
+    const home = await writeHooksHome(dir, 'home-compact-once', {
+      SessionStart: [{
+        matcher: 'compact',
+        hooks: [{
+          type: 'command',
+          command: `cat >> ${JSON.stringify(log)}; echo >> ${JSON.stringify(log)}; printf '%s' ${JSON.stringify(hookOutput('SessionStart', 'COMPACT_ONCE_CTX'))}`,
+        }],
+      }],
+    })
+    registerHooks(older.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: home,
+      hookOutputDir: join(dir, 'out-a'),
+    })
+    registerHooks(newer.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: home,
+      hookOutputDir: join(dir, 'out-b'),
+    })
+    const sessionId = 'sess-compact-once'
+    const session = { id: sessionId, header: { id: sessionId, cwd: dir } }
+    const event = { seq: 50, type: 'compaction/end', data: {} }
+    await newer.listeners.get('session/event')(session, event)
+    await older.listeners.get('session/event')(session, event)
+    assert.equal(await countLines(log), 0, 'compaction/end only queues the compact SessionStart source')
+
+    const compactAgent = makeAgent(sessionId)
+    const injected = await runCompactSessionStartHook(compactAgent, older.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: home,
+      hookOutputDir: join(dir, 'out-a'),
+      cwd: dir,
+    })
+    assert.ok(injected)
+    assert.equal(await countLines(log), 1)
+
+    const decisionA = await runPreStep(older.listeners.get('agent/pre-step'), makeAgent(sessionId))
+    const decisionB = await runPreStep(newer.listeners.get('agent/pre-step'), makeAgent(sessionId))
+    assert.equal(await countLines(log), 1, 'no instance reruns SessionStart(compact)')
+    const appendedContexts = compactAgent.events
+      .filter((entry) => entry.type === 'user/message' && entry.data?.source?.kind === 'codex-hook')
+      .length
+    const preStepContexts = [decisionA, decisionB]
+      .flatMap((decision) => (decision.messages ?? []).filter((message) => message?.source?.kind === 'codex-hook'))
+      .length
+    assert.ok(appendedContexts + preStepContexts <= 1, 'compact context is injected at most once')
+  } finally {
+    older.dispose()
+    newer.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('SessionStart(compact) stop expires so a later prompt is not rejected', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-compact-stop-ttl-'))
+  const instance = makeInstance(dir)
+  const realNow = Date.now
+  let fakeNow = realNow()
+  try {
+    const home = await writeHooksHome(dir, 'home-compact-stop-ttl', {
+      SessionStart: [{
+        matcher: 'compact',
+        hooks: [{
+          type: 'command',
+          command: `printf '%s' ${JSON.stringify(JSON.stringify({ continue: false, stopReason: 'compact-stop' }))}`,
+        }],
+      }],
+    })
+    const registerOptions = {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: home,
+      hookOutputDir: join(dir, 'out'),
+      cwd: dir,
+    }
+    registerHooks(instance.ctx, registerOptions)
+    Date.now = () => fakeNow
+
+    const sessionId = 'sess-compact-stop-ttl'
+    await instance.listeners.get('session/event')(
+      { id: sessionId, header: { id: sessionId, cwd: dir } },
+      { seq: 60, type: 'compaction/end', data: {} },
+    )
+    assert.equal(
+      await runCompactSessionStartHook(makeAgent(sessionId), instance.ctx, registerOptions),
+      undefined,
+    )
+    fakeNow += 16_000
+    const expiredDecision = await runPreStep(instance.listeners.get('agent/pre-step'), makeAgent(sessionId))
+    assert.equal(expiredDecision.kind, 'enter', 'expired compact stop must not reject a later prompt')
+
+    const immediateSessionId = 'sess-compact-stop-ttl-immediate'
+    await instance.listeners.get('session/event')(
+      { id: immediateSessionId, header: { id: immediateSessionId, cwd: dir } },
+      { seq: 61, type: 'compaction/end', data: {} },
+    )
+    fakeNow += 500
+    assert.equal(
+      await runCompactSessionStartHook(makeAgent(immediateSessionId), instance.ctx, registerOptions),
+      undefined,
+    )
+    fakeNow += 5_000
+    const immediateDecision = await runPreStep(
+      instance.listeners.get('agent/pre-step'),
+      makeAgent(immediateSessionId),
+    )
+    assert.equal(immediateDecision.kind, 'reject')
+    assert.equal(immediateDecision.reason, 'compact-stop')
+  } finally {
+    Date.now = realNow
+    instance.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('disposing a hook instance does not follow a symlinked session directory during shadow cleanup', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-shadow-symlink-'))
+  const instance = makeInstance(dir)
+  try {
+    const out = join(dir, 'out')
+    const external = join(dir, 'external')
+    await mkdir(out, { recursive: true })
+    await mkdir(join(external, 'sessions'), { recursive: true })
+    await writeFile(join(external, 'sessions', 'secret.txt'), 'EXTERNAL-SECRET', 'utf8')
+    const log = join(dir, 'pre.jsonl')
+    const home = await writeHooksHome(dir, 'home-shadow-symlink', {
+      PreToolUse: [{
+        matcher: 'Bash',
+        hooks: [{
+          type: 'command',
+          command: `cat >> ${JSON.stringify(log)}; echo >> ${JSON.stringify(log)}; printf '{}'`,
+        }],
+      }],
+    })
+    registerHooks(instance.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: home,
+      hookOutputDir: out,
+    })
+    const sessionId = 'sess-shadow-link'
+    symlinkSync(external, join(out, sessionId), 'dir')
+    const agent = makeAgent(sessionId)
+    const result = await instance.listeners.get('tools/pre-execute')(
+      { name: 'exec_command', arguments: { cmd: 'echo hi' }, callId: 'call-shadow-link', agent, signal: undefined },
+      async () => ({ kind: 'allow' }),
+    )
+    assert.equal(result.kind, 'allow')
+    const payload = JSON.parse((await readFile(log, 'utf8')).trim().split('\n').at(-1))
+    const transcriptPath = payload.transcript_path
+    assert.ok(typeof transcriptPath === 'string' && transcriptPath.startsWith(join(out, sessionId)))
+    assert.equal(existsSync(transcriptPath), true)
+    assert.equal(lstatSync(join(out, sessionId)).isSymbolicLink(), true)
+
+    instance.dispose()
+
+    assert.equal(existsSync(transcriptPath), false)
+    assert.equal(existsSync(join(external, 'sessions', 'secret.txt')), true)
+    assert.equal(existsSync(join(external, 'sessions')), true)
+  } finally {
+    instance.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('agent disposal removes only recorded spill files and keeps untracked files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-spill-exact-'))
+  const instance = makeInstance(dir)
+  try {
+    const out = join(dir, 'out')
+    const sessionId = 'sess-spill-exact'
+    await mkdir(join(out, sessionId), { recursive: true })
+    await writeFile(join(out, sessionId, 'secret.txt'), 'KEEP-ME', 'utf8')
+    const spam = 'x'.repeat(20_000)
+    const home = await writeHooksHome(dir, 'home-spill-exact', {
+      SessionStart: [{
+        hooks: [{
+          type: 'command',
+          command: `node -e "console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'SessionStart',additionalContext:'${spam}'}}))"`,
+          additionalContextLimit: 10,
+        }],
+      }],
+    })
+    registerHooks(instance.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: home,
+      hookOutputDir: out,
+    })
+    const agent = makeAgent(sessionId)
+    await instance.listeners.get('agent/created')({ agent, source: 'startup', signal: undefined })
+    const injectedText = agent.injected
+      .flatMap((message) => (message.content ?? []).map((part) => part?.text ?? ''))
+      .join('\n')
+    const match = /Full hook output saved to: (.+)/.exec(injectedText)
+    assert.ok(match, 'hook context should spill to a file')
+    const saved = match[1].trim()
+    assert.equal(saved.startsWith(join(out, sessionId)), true)
+    assert.equal(existsSync(saved), true)
+
+    await instance.listeners.get('agent/disposed')({ agent })
+
+    assert.equal(existsSync(saved), false)
+    assert.equal(existsSync(join(out, sessionId, 'secret.txt')), true)
+  } finally {
+    instance.dispose()
     await rm(dir, { recursive: true, force: true })
   }
 })
