@@ -561,6 +561,35 @@ export function takePendingSessionStartSources(sessionId) {
   return runtimeForSessionOrPrimary(sessionId).takePendingSessionStartSources(sessionId)
 }
 
+const compactSessionStartStops = new Map()
+
+function takePendingSessionStartCompactSource(sessionId) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return false
+  // Check the session's current runtime first; if the hook was queued on
+  // another live runtime (e.g. compaction-entry without a session owner map
+  // entry yet), fall back to the primary runtime.
+  for (const runtime of [hookRuntimeForSession(id), primaryHookRuntime()]) {
+    if (runtime === undefined || runtime === null) continue
+    const list = runtime.pendingSessionStartSources.get(id)
+    if (!Array.isArray(list)) continue
+    const remaining = list.filter((source) => source !== 'compact')
+    if (remaining.length === list.length) continue
+    if (remaining.length === 0) runtime.pendingSessionStartSources.delete(id)
+    else runtime.pendingSessionStartSources.set(id, remaining)
+    return true
+  }
+  return false
+}
+
+function takeCompactSessionStartStop(sessionId) {
+  const id = String(sessionId ?? '')
+  const reason = compactSessionStartStops.get(id)
+  if (reason === undefined) return undefined
+  compactSessionStartStops.delete(id)
+  return reason
+}
+
 export function resetPendingSessionStartSourcesForTest() {
   for (const runtime of hookRuntimes) runtime.pendingSessionStartSources.clear()
   standaloneHookRuntime?.pendingSessionStartSources.clear()
@@ -2895,7 +2924,7 @@ export function hookContextMessage(texts, options = {}) {
     role: 'user',
     source: {
       kind: 'codex-hook',
-      form: 'instructions',
+      form: options.form ?? 'instructions',
       ...(options.toolUseId !== undefined ? { toolUseId: String(options.toolUseId) } : {}),
       ...(options.placement !== undefined ? { placement: options.placement } : {}),
     },
@@ -3610,6 +3639,104 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
   })
 }
 
+async function compactSessionStartCwd(ctx, agent, options = {}) {
+  if (typeof options.cwd === 'string' && options.cwd.length > 0) return options.cwd
+  let service
+  try {
+    service = ctx?.get?.('workingDirectory')
+  } catch {
+    service = undefined
+  }
+  if (service === undefined) {
+    try {
+      service = ctx?.workingDirectory
+    } catch {
+      service = undefined
+    }
+  }
+  try {
+    if (typeof service?.ensure === 'function' && agent !== undefined) {
+      const ensured = await service.ensure(agent, options.signal)
+      if (typeof ensured === 'string' && ensured.length > 0) return ensured
+    }
+  } catch {
+    // Fall through to the session header cwd.
+  }
+  const headerCwd = agent?.session?.header?.cwd
+  return typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : process.cwd()
+}
+
+/**
+ * Run Codex's SessionStart(source=compact) hook immediately after a compaction
+ * transaction persists its fresh initial context. The queued compact source is
+ * consumed exactly once, so the next pre-step never reruns it; non-empty
+ * additionalContext is appended to the session surface as a codex-hook user
+ * message (rendered as developer context by the Responses transport).
+ */
+export async function runCompactSessionStartHook(agent, ctx, options = {}) {
+  if (options.enabled === false) return undefined
+  const session = agent?.session
+  const sessionId = String(session?.id ?? agent?.id ?? '')
+  if (sessionId.length === 0) return undefined
+  if (!takePendingSessionStartCompactSource(sessionId)) return undefined
+  if (isSubagentSessionHeader(session?.header)) return undefined
+  try {
+    const cwd = await compactSessionStartCwd(ctx, agent, options)
+    const config = loadHooksConfig(cwd, {
+      ...hookConfigDiscoveryOptions(options),
+      trustProject: options.trustProject === true,
+      bypassHookTrust: options.bypassHookTrust === true,
+    })
+    const model = currentModelFor(agent, options.model ?? 'gpt-5.5')
+    const permissionMode = hookPermissionMode(ctx, agent, cwd)
+    const transcriptPath = await resolveTranscriptPath(ctx, sessionId, {
+      ...shadowSnapshotOptionsFor(options),
+      requirementsSnapshot: true,
+      hookOutputDir: options.hookOutputDir,
+      cwd,
+      model,
+      session,
+      agent,
+      permissionMode,
+    })
+    const payload = {
+      ...hookBase(agent, 'SessionStart', model, cwd, undefined, {
+        permissionMode,
+        transcriptPath,
+      }),
+      source: 'compact',
+    }
+    const outcome = await runHookEvent(config, 'SessionStart', payload, {
+      cwd,
+      signal: options.signal,
+      matcherInput: 'compact',
+      hookOutputDir: options.hookOutputDir,
+      session,
+      ctx,
+      agent,
+    })
+    if (outcome?.stop || outcome?.decision === 'deny') {
+      const reason = String(outcome.reason ?? 'Session start stopped by hook')
+      compactSessionStartStops.set(sessionId, reason)
+      if (compactSessionStartStops.size > 1024) {
+        const oldest = compactSessionStartStops.keys().next().value
+        if (oldest !== undefined) compactSessionStartStops.delete(oldest)
+      }
+      return undefined
+    }
+    const contexts = (outcome?.additionalContexts ?? [])
+      .filter((text) => typeof text === 'string' && text.length > 0)
+    const message = hookContextMessage(contexts, { form: 'session_start' })
+    if (message !== undefined && typeof session?.append === 'function') {
+      session.append('user/message', message, { surfaceOp: 'append' })
+    }
+    return message
+  } catch {
+    // SessionStart(compact) context is best-effort; compaction already committed.
+    return undefined
+  }
+}
+
 function buildModelRequestHookPayload(input) {
   const event = input.event
   const payload = {
@@ -4129,6 +4256,8 @@ export function registerHooks(ctx, options = {}) {
     hookRuntime.subagentStartBlocked.delete(stateKey)
     hookRuntime.pendingSessionStartSources.delete(stateKey)
     if (sessionId !== stateKey) hookRuntime.pendingSessionStartSources.delete(sessionId)
+    compactSessionStartStops.delete(stateKey)
+    compactSessionStartStops.delete(sessionId)
     const cleanupSpill = () => {
       try {
         rmSync(join(hookOutputRoot(options), safeThreadComponent(sessionId)), { recursive: true, force: true })
@@ -4264,6 +4393,10 @@ export function registerHooks(ctx, options = {}) {
     const config = configFor(cwd)
     // SessionStart sources queued after creation (compaction/clear/fork) are
     // consumed at the turn boundary before UserPromptSubmit.
+    const compactStopReason = takeCompactSessionStartStop(stateKeyForStart)
+    if (compactStopReason !== undefined) {
+      return { kind: 'reject', reason: compactStopReason }
+    }
     const pendingStart = await consumePendingSessionStartSources(payload.agent, { signal: payload.signal })
     if (pendingStart.blockedReason !== undefined) {
       return { kind: 'reject', reason: pendingStart.blockedReason }

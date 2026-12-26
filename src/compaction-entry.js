@@ -13,7 +13,11 @@
 // after compaction-basic's listener in this preset.
 
 import { randomUUID } from 'node:crypto'
-import { performTokenBudgetReset, resolveEnvironmentTimezoneForReset } from './context.js'
+import {
+  performTokenBudgetReset,
+  persistPostCompactionContext,
+  resolveEnvironmentTimezoneForReset,
+} from './context.js'
 import {
   effectiveHooksConfig,
   resolveAgentProvider,
@@ -672,10 +676,13 @@ export function apply(ctx, config = {}) {
       } else {
         result = await callOriginalCompactRegion(start, end)
       }
-      if (result !== null && result !== undefined && compactSessionId.length > 0) {
-        queueSessionStartSource(compactSessionId, 'compact')
+      if (result !== null && result !== undefined) {
+        if (compactSessionId.length > 0) queueSessionStartSource(compactSessionId, 'compact')
+        setCompactionCarryover(agentKey(agent), carryover)
+        await persistPostCompactionContext(agent, ctx, { ...hookOptions, signal, postCompactionStep: true })
+      } else {
+        setCompactionCarryover(agentKey(agent), carryover)
       }
-      setCompactionCarryover(agentKey(agent), carryover)
       const post = await compactionHook(agent, 'PostCompact', trigger, hookOptions, {
         cwd,
         signal,
@@ -914,6 +921,7 @@ export function apply(ctx, config = {}) {
         if (result === null || result === undefined) return result
         queueSessionStartSource(String(manualSessionId), 'compact')
         setCompactionCarryover(agentKey(agent), carryover)
+        await persistPostCompactionContext(agent, ctx, { ...hookOptions, signal, postCompactionStep: true })
         const post = await compactionHook(agent, 'PostCompact', 'manual', hookOptions, {
           cwd,
           signal,

@@ -59,6 +59,7 @@ import { lookupSubagentPath, subagentRosterLines } from './subagent-paths.js'
 import {
   markCompactionHooksHandled,
   queueSessionStartSource,
+  runCompactSessionStartHook,
   runCompactionHook,
   shadowRequirementsSnapshot,
 } from './hooks.js'
@@ -90,6 +91,35 @@ import { resolveModelCompactionProfile } from './compaction-policy.js'
 
 const PROJECT_DOC_MAX_BYTES = 32_768
 const PROJECT_DOC_SEPARATOR = '\n\n--- project-doc ---\n\n'
+/** @type {Map<string, Map<object, string>>} */
+const contextBaselineStates = new Map()
+const registeredContextStates = new Set()
+const pendingPostCompactionSteps = new Set()
+
+function registerContextBaselineState(key, agentKey, state) {
+  if (key.length === 0) return
+  let entries = contextBaselineStates.get(key)
+  if (entries === undefined) {
+    entries = new Map()
+    contextBaselineStates.set(key, entries)
+  }
+  entries.set(state, agentKey)
+}
+
+function postCompactionStepKey(agent) {
+  return String(agent?.session?.id ?? agent?.id ?? '')
+}
+
+function markPostCompactionStep(agent) {
+  const key = postCompactionStepKey(agent)
+  if (key.length > 0) pendingPostCompactionSteps.add(key)
+}
+
+function consumePostCompactionStep(agent) {
+  const key = postCompactionStepKey(agent)
+  if (key.length === 0) return false
+  return pendingPostCompactionSteps.delete(key)
+}
 
 const PERSISTENT_MODE_REPLACEMENT_NOTICE =
   'These persistent-mode instructions replace all previously provided persistent-mode instructions.'
@@ -965,35 +995,46 @@ function isBridgeSkillsProvider(provider, ctx) {
   return false
 }
 
-async function injectCodexSkills(ctx, payload, messages, options = {}) {
-  const provider = skillsCatalogProviderFor(payload, options)
-  if (!isBridgeSkillsProvider(provider, ctx)) {
-    // Native and stock providers keep the host's own skills mechanism; never
-    // forward the internal codex-skills catalog user message (and never forge
-    // a developer-message substitute).
-    return messages.filter((message) => message?.source?.kind !== 'codex-skills')
+function getContextService(ctx, name) {
+  try {
+    const service = ctx?.get?.(name)
+    if (service !== undefined) return service
+  } catch {
+    // Fall through to direct property access.
   }
-  const skillsService = ctx.get?.('skills')
-  if (skillsService === undefined || typeof skillsService.snapshot !== 'function') return messages
-  const agent = payload.agent
-  const signal = payload.signal
+  try {
+    return ctx?.[name]
+  } catch {
+    return undefined
+  }
+}
+
+function workingDirectoryServiceFor(ctx) {
+  return getContextService(ctx, 'workingDirectory')
+}
+
+async function currentCodexSkillsSnapshot(ctx, agent, options = {}) {
+  const skillsService = getContextService(ctx, 'skills')
+  if (skillsService === undefined || typeof skillsService.snapshot !== 'function') return undefined
+  const signal = options.signal
   signal?.throwIfAborted?.()
   let lookup
   try {
-    const host = typeof ctx.workingDirectory?.host === 'function' ? ctx.workingDirectory.host(agent.session) : undefined
+    const workingDirectory = workingDirectoryServiceFor(ctx)
+    const host = typeof workingDirectory?.host === 'function' ? workingDirectory.host(agent.session) : undefined
     lookup = host === undefined
-      ? { cwd: await ctx.workingDirectory.ensure(agent, signal), signal, scope: agent }
+      ? { cwd: await workingDirectory.ensure(agent, signal), signal, scope: agent }
       : { cwd: host.cwd, host: host.id, signal, scope: agent }
   } catch {
-    return messages
+    return undefined
   }
   let snapshot
   try {
     snapshot = await skillsService.snapshot(lookup)
   } catch {
-    return messages
+    return undefined
   }
-  if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.skills)) return messages
+  if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.skills)) return undefined
   const incomplete = snapshot.complete === false
   const entries = snapshot.skills
     .filter((skill) => skill?.invocation?.modelInvocable !== false)
@@ -1009,8 +1050,25 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
     })
     .filter((entry) => typeof entry.name === 'string' && entry.name.length > 0)
     .sort((left, right) => left.name.localeCompare(right.name))
-  const digest = codexSkillCatalogDigest(entries, incomplete)
-  const history = codexSkillCatalogHistory(agent)
+  return {
+    entries,
+    incomplete,
+    digest: codexSkillCatalogDigest(entries, incomplete),
+  }
+}
+
+async function injectCodexSkills(ctx, payload, messages, options = {}) {
+  const provider = skillsCatalogProviderFor(payload, options)
+  if (!isBridgeSkillsProvider(provider, ctx)) {
+    // Native and stock providers keep the host's own skills mechanism; never
+    // forward the internal codex-skills catalog user message (and never forge
+    // a developer-message substitute).
+    return messages.filter((message) => message?.source?.kind !== 'codex-skills')
+  }
+  const snapshot = await currentCodexSkillsSnapshot(ctx, payload.agent, { ...options, signal: payload.signal })
+  if (snapshot === undefined) return messages
+  const { entries, incomplete, digest } = snapshot
+  const history = codexSkillCatalogHistory(payload.agent)
   const existing = existingCodexSkillCatalog(messages)
   if (history.visibleDigest === digest) {
     if (existing === undefined) return messages
@@ -1027,6 +1085,190 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
   return existing === undefined
     ? [...messages, catalog]
     : messages.map((message) => (message.id === existing.message.id ? catalog : message))
+}
+
+function eventMessageSourceKind(event) {
+  return event?.data?.source?.kind ?? event?.data?.message?.source?.kind
+}
+
+/**
+ * Whether the visible surface already contains a codex-context message after
+ * its newest compaction checkpoint.
+ */
+export function sessionHasPostCompactionContext(agent) {
+  const session = agent?.session
+  if (session === undefined) return false
+  try {
+    const nodes = session.surface?.nodes
+    if (Array.isArray(nodes) && typeof session.eventAt === 'function') {
+      let checkpointIndex = -1
+      for (let index = nodes.length - 1; index >= 0; index -= 1) {
+        const event = session.eventAt(nodes[index])
+        if (event?.type === 'user/message' && eventMessageSourceKind(event) === 'compact-checkpoint') {
+          checkpointIndex = index
+          break
+        }
+      }
+      if (checkpointIndex !== -1) {
+        for (let index = checkpointIndex + 1; index < nodes.length; index += 1) {
+          const event = session.eventAt(nodes[index])
+          if (event?.type === 'user/message' && eventMessageSourceKind(event) === 'codex-context') return true
+        }
+        return false
+      }
+    }
+  } catch {
+    // Fall through to the durable event log.
+  }
+  try {
+    const events = session.snapshotEvents?.() ?? []
+    let lastCheckpoint = -1
+    let lastContext = -1
+    for (let index = 0; index < events.length; index += 1) {
+      const event = events[index]
+      if (event?.type !== 'user/message') continue
+      const kind = eventMessageSourceKind(event)
+      if (kind === 'compact-checkpoint') lastCheckpoint = index
+      if (kind === 'codex-context') lastContext = index
+    }
+    return lastCheckpoint !== -1 && lastContext > lastCheckpoint
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Build the canonical Codex initial context (AGENTS.md + environment) and its
+ * baseline fingerprint/snapshot for post-compaction persistence.
+ */
+export async function buildPostCompactionInitialContext(agent, ctx, options = {}) {
+  let cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : undefined
+  if (cwd === undefined) {
+    const workingDirectory = workingDirectoryServiceFor(ctx)
+    try {
+      if (typeof workingDirectory?.ensure === 'function') {
+        const ensured = await workingDirectory.ensure(agent, options.signal)
+        if (typeof ensured === 'string' && ensured.length > 0) cwd = ensured
+      }
+    } catch {
+      cwd = undefined
+    }
+  }
+  if (cwd === undefined) {
+    const headerCwd = agent?.session?.header?.cwd
+    cwd = typeof headerCwd === 'string' && headerCwd.length > 0 ? headerCwd : process.cwd()
+  }
+  const policy = options.policy ?? resolvePolicy(ctx, agent?.session, cwd)
+  const environmentTimezone = typeof options.environmentTimezone === 'string' && options.environmentTimezone.length > 0
+    ? options.environmentTimezone
+    : await resolveEnvironmentTimezoneForReset(agent, ctx, options)
+  const catalogOptions = catalogOptionsForStep(agent, options.modelSelection, options)
+  const subagents = subagentEnvironmentLinesFor(agent, catalogOptions)
+  const noEnvironment = agentLacksEnvironment(agent)
+  const agentsOptions = contextAgentsOptions(options)
+  return {
+    cwd,
+    policy,
+    environmentTimezone,
+    catalogOptions,
+    subagents,
+    noEnvironment,
+    agentsOptions,
+    message: makeCodexContextMessage(cwd, policy, environmentTimezone, subagents, noEnvironment, agentsOptions),
+    fingerprint: contextFingerprint(cwd, policy, environmentTimezone, noEnvironment, agentsOptions),
+    snapshot: contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment, agentsOptions),
+  }
+}
+
+/**
+ * Build a fresh codex-skills catalog message for a compaction/reset surface.
+ * Returns undefined when the provider is not a bridge, the skills service is
+ * unavailable, the same catalog is already visible (unless ignoreVisible), or
+ * no catalog has ever been published and no skills exist.
+ */
+export async function buildCompactedCodexSkillsCatalog(agent, ctx, options = {}, settings = {}) {
+  if (options.includeDshSkills === false) return undefined
+  if (options.includeDshSkills === undefined && getPresetTransportConfig()?.includeDshSkills === false) return undefined
+  const provider = skillsCatalogProviderFor({ agent }, options)
+  if (!isBridgeSkillsProvider(provider, ctx)) return undefined
+  const snapshot = await currentCodexSkillsSnapshot(ctx, agent, options)
+  if (snapshot === undefined) return undefined
+  const history = codexSkillCatalogHistory(agent)
+  if (settings.ignoreVisible !== true && history.visibleDigest === snapshot.digest) return undefined
+  if (!history.published && snapshot.entries.length === 0 && !snapshot.incomplete) return undefined
+  return makeCodexSkillCatalogMessage(snapshot.entries, snapshot.incomplete, history.published === true)
+}
+
+/**
+ * Synchronize the pre-step world-state baseline after a compaction or
+ * token-budget reset persists a fresh codex-context snapshot.
+ */
+export function syncContextBaseline(
+  sessionId,
+  cwd,
+  policy,
+  environmentTimezone,
+  noEnvironment = false,
+  agentsOptions = {},
+  subagents = undefined,
+) {
+  const fingerprint = contextFingerprint(cwd, policy, environmentTimezone, noEnvironment, agentsOptions)
+  const snapshot = contextSnapshot(cwd, policy, environmentTimezone, subagents, noEnvironment, agentsOptions)
+  const entries = contextBaselineStates.get(String(sessionId ?? ''))
+  if (entries !== undefined) {
+    for (const [state, agentKey] of entries) {
+      state.fingerprints?.set(agentKey, fingerprint)
+      state.snapshots?.set(agentKey, snapshot)
+      state.startInjected?.add(agentKey)
+    }
+  } else {
+    // A reset/compaction can run before this process has seen a pre-step for
+    // the session (for example a manual reset immediately after resume).
+    for (const state of registeredContextStates) {
+      state.fingerprints?.set(String(sessionId ?? ''), fingerprint)
+      state.snapshots?.set(String(sessionId ?? ''), snapshot)
+      state.startInjected?.add(String(sessionId ?? ''))
+    }
+  }
+  return { fingerprint, snapshot }
+}
+
+/**
+ * Persist the atomic post-compaction window prefix: initial codex-context,
+ * visible codex-skills catalog, synchronized baseline, and SessionStart
+ * compact hook context. Ordering in the surface is context -> skills -> hook;
+ * the transport emits context/carryover/summary before later messages.
+ */
+export async function persistPostCompactionContext(agent, ctx, options = {}) {
+  const session = agent?.session
+  if (session === undefined) return undefined
+  const bundle = options.bundle ?? await buildPostCompactionInitialContext(agent, ctx, options)
+  let contextMessage
+  if (options.includeContext !== false && !sessionHasPostCompactionContext(agent)) {
+    if (typeof session.append === 'function') {
+      session.append('user/message', bundle.message, { surfaceOp: 'append' })
+      contextMessage = bundle.message
+    }
+  }
+  let skillsMessage
+  if (options.includeSkills !== false) {
+    skillsMessage = await buildCompactedCodexSkillsCatalog(agent, ctx, options)
+    if (skillsMessage !== undefined && typeof session.append === 'function') {
+      session.append('user/message', skillsMessage, { surfaceOp: 'append' })
+    }
+  }
+  syncContextBaseline(
+    String(session.id ?? agent.id ?? ''),
+    bundle.cwd,
+    bundle.policy,
+    bundle.environmentTimezone,
+    bundle.noEnvironment,
+    bundle.agentsOptions,
+    bundle.subagents,
+  )
+  if (options.postCompactionStep === true) markPostCompactionStep(agent)
+  const hookMessage = await runCompactSessionStartHook(agent, ctx, options.hookOptions ?? options)
+  return { bundle, contextMessage, skillsMessage, hookMessage }
 }
 
 function currentModelForAgent(agent, modelSelection) {
@@ -1347,22 +1589,21 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
     const preStop = hookStopReason(pre)
     if (preStop !== undefined) throw new Error(preStop)
   }
-  const fresh = []
   const environmentTimezone = options.environmentTimezone
     ?? await resolveEnvironmentTimezoneForReset(agent, ctx, options)
-  const catalogOptions = catalogOptionsForStep(agent, options.modelSelection, options)
-  const agentsOptions = contextAgentsOptions(options)
+  const bundle = await buildPostCompactionInitialContext(agent, ctx, {
+    ...options,
+    cwd,
+    policy: resolvedPolicy,
+    environmentTimezone,
+  })
+  const fresh = []
   if (contextEnabled) {
     fresh.push(makeTokenBudgetContextMessage(agent, tokenBudget, windowNumber, { agentPath: options.agentPath }))
   }
-  fresh.push(makeCodexContextMessage(
-    cwd,
-    resolvedPolicy,
-    environmentTimezone,
-    subagentEnvironmentLinesFor(agent, catalogOptions),
-    agentLacksEnvironment(agent),
-    agentsOptions,
-  ))
+  fresh.push(bundle.message)
+  const skillsMessage = await buildCompactedCodexSkillsCatalog(agent, ctx, options, { ignoreVisible: true })
+  if (skillsMessage !== undefined) fresh.push(skillsMessage)
   const compactionId = randomUUID()
   markCompactionHooksHandled(compactionId)
   const lifecycle = {
@@ -1396,6 +1637,13 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
     const endEvent = session.append('compaction/end', lifecycle)
     closed = true
     queueSessionStartSource(sessionId, 'compact')
+    await persistPostCompactionContext(agent, ctx, {
+      ...options,
+      bundle,
+      includeContext: false,
+      includeSkills: false,
+      hookOptions,
+    })
     if (options.flush === true) {
       try {
         const sessions = ctx?.get?.('sessions')
@@ -1453,6 +1701,7 @@ export function registerContext(ctx, state = {
   snapshots: new Map(),
   goalObjectives: new Map(),
 }, options = {}) {
+  registeredContextStates.add(state)
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     if (decision.kind === 'reject') return decision
@@ -1469,6 +1718,11 @@ export function registerContext(ctx, state = {
     // as prompts. Recognize them here so the replica behaves the same on every
     // surface, and keep them out of the model-visible history.
     const agentKey = String(payload.agent.id)
+    const baselineSessionKey = String(payload.agent?.session?.id ?? payload.agent?.id ?? '')
+    registerContextBaselineState(agentKey, agentKey, state)
+    if (baselineSessionKey.length > 0) {
+      registerContextBaselineState(baselineSessionKey, agentKey, state)
+    }
     const environmentTimezone = await configuredEnvironmentTimezoneFor(ctx, payload, options)
     const modelCatalogOptions = catalogOptionsForStep(payload.agent, payload.modelSelection, options)
     const subagents = subagentEnvironmentLinesFor(payload.agent, modelCatalogOptions)
@@ -1611,6 +1865,7 @@ export function registerContext(ctx, state = {
           profile,
         })
         : undefined
+      let tokenBudgetResetDone = false
       if (hadExplicitRequest || (tokenBudgetPriorResponse && tokenBudgetStatus?.tokenLimitReached === true)) {
         if (hadExplicitRequest) takeNewContextWindowRequest(tokenBudgetSessionId)
         const reset = await performTokenBudgetReset(payload.agent, ctx, {
@@ -1618,18 +1873,18 @@ export function registerContext(ctx, state = {
           tokenBudget: tokenBudgetConfig,
           signal: payload.signal,
           hookOptions: options.hookOptions,
+          includeDshSkills: options.includeDshSkills,
           model,
           modelSelection: payload.modelSelection,
           environmentTimezone,
         })
         if (reset !== undefined) {
-          state.fingerprints?.set(agentKey, contextFingerprint(reset.cwd, reset.policy, environmentTimezone, noEnvironment, agentsOptions))
-          state.snapshots?.set(agentKey, contextSnapshot(reset.cwd, reset.policy, environmentTimezone, subagents, noEnvironment, agentsOptions))
-          state.startInjected.add(agentKey)
-          return { ...decision, messages }
+          tokenBudgetResetDone = true
+          tokenBudgetPriorResponse = false
+          tokenBudgetStatus = undefined
         }
       }
-      if (contextAvailable) {
+      if (contextAvailable && !tokenBudgetResetDone) {
         tokenBudgetContextMessage = makeTokenBudgetContextMessage(
           payload.agent,
           tokenBudgetConfig,
@@ -1650,7 +1905,11 @@ export function registerContext(ctx, state = {
         && message?.source?.kind !== 'codex-token-budget-reminder'
         && message?.source?.kind !== 'codex-token-budget-fallback',
     )
-    const needsPostCompactionContext = !hasContext && sessionNeedsPostCompactionContext(payload.agent)
+    const legacyNeedsPostCompaction = !hasContext && sessionNeedsPostCompactionContext(payload.agent)
+    const markedPostCompaction = consumePostCompactionStep(payload.agent)
+    const postCompactionStep = markedPostCompaction || legacyNeedsPostCompaction
+    const needsPostCompactionContext = !hasContext && postCompactionStep
+      && (legacyNeedsPostCompaction || !sessionHasPostCompactionContext(payload.agent))
     const resolveContextCwd = async () => {
       try {
         if (typeof ctx.workingDirectory?.ensure === 'function') {
@@ -1791,12 +2050,12 @@ export function registerContext(ctx, state = {
       modelCatalogOptions,
     )
     const persistentBlocks = persistentUpdateBlocks(persistentPrevious, persistentState, {
-      forceFull: needsPostCompactionContext,
+      forceFull: postCompactionStep,
     })
     if (persistentState.active || persistentPrevious !== undefined) {
       state.persistentModes.set(agentKey, persistentState)
     }
-    const switchBlocks = needsPostCompactionContext
+    const switchBlocks = postCompactionStep
       ? []
       : buildModelSwitchBlocks({
           previousModel,
@@ -1812,7 +2071,7 @@ export function registerContext(ctx, state = {
     if (switchMessage !== undefined) {
       messages = [deepFreeze(switchMessage), ...messages]
     }
-    if (!needsPostCompactionContext && typeof currentModel === 'string' && currentModel.length > 0) {
+    if (!postCompactionStep && typeof currentModel === 'string' && currentModel.length > 0) {
       state.modelSnapshots.set(agentKey, {
         model: currentModel,
         effort: currentEffort,
