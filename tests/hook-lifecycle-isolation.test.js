@@ -1119,3 +1119,52 @@ test('agent disposal removes only recorded spill files and keeps untracked files
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('compaction/end dedup keys on compactionId so a reused seq is not swallowed', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-compact-dedup-id-'))
+  const instance = makeInstance(dir)
+  try {
+    const log = join(dir, 'compact-dedup.jsonl')
+    const home = await writeHooksHome(dir, 'home-compact-dedup', {
+      SessionStart: [{
+        matcher: 'compact',
+        hooks: [{
+          type: 'command',
+          command: `cat >> ${JSON.stringify(log)}; echo >> ${JSON.stringify(log)}; printf '%s' ${JSON.stringify(hookOutput('SessionStart', 'COMPACT_DEDUP_CTX'))}`,
+        }],
+      }],
+    })
+    const options = {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: home,
+      hookOutputDir: join(dir, 'out'),
+      cwd: dir,
+    }
+    registerHooks(instance.ctx, options)
+    const sessionId = 'sess-compact-dedup-id'
+    const session = { id: sessionId, header: { id: sessionId, cwd: dir } }
+    await instance.listeners.get('session/event')(
+      session,
+      { seq: 50, type: 'compaction/end', data: { compactionId: 'cid-a' } },
+    )
+    assert.ok(await runCompactSessionStartHook(makeAgent(sessionId), instance.ctx, options))
+    assert.equal(await countLines(log), 1)
+
+    await instance.listeners.get('session/event')(
+      session,
+      { seq: 50, type: 'compaction/end', data: { compactionId: 'cid-b' } },
+    )
+    assert.ok(await runCompactSessionStartHook(makeAgent(sessionId), instance.ctx, options))
+    assert.equal(await countLines(log), 2)
+
+    const repeatedEvent = { seq: 50, type: 'compaction/end', data: { compactionId: 'cid-c' } }
+    await instance.listeners.get('session/event')(session, repeatedEvent)
+    await instance.listeners.get('session/event')(session, repeatedEvent)
+    assert.ok(await runCompactSessionStartHook(makeAgent(sessionId), instance.ctx, options))
+    assert.equal(await countLines(log), 3)
+  } finally {
+    instance.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

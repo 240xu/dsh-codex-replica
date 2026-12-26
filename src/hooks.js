@@ -652,30 +652,36 @@ export function takePendingSessionStartSources(sessionId) {
 const compactSessionStartStops = new Map()
 const MAX_COMPACT_SESSION_START_STOPS = 1024
 const COMPACT_SESSION_START_STOP_TTL_MS = 15_000
-const MAX_QUEUED_COMPACT_SESSION_EVENTS = 2048
-const queuedCompactSessionEvents = new Map()
+const MAX_COMPACTION_END_KEYS_PER_SESSION = 512
+const handledCompactionEndBySession = new WeakMap()
 
-function rememberQueuedCompactSessionEvent(sessionId, event) {
-  const id = String(sessionId ?? '')
-  if (id.length === 0) return false
-  const seq = event?.seq ?? event?.data?.seq ?? event?.data?.compactionId ?? event?.time ?? ''
-  const key = `${id}:${String(seq)}`
-  if (queuedCompactSessionEvents.has(key)) return false
-  queuedCompactSessionEvents.set(key, true)
-  while (queuedCompactSessionEvents.size > MAX_QUEUED_COMPACT_SESSION_EVENTS) {
-    const oldest = queuedCompactSessionEvents.keys().next().value
+function compactionEndDedupKey(event) {
+  const compactionId = event?.data?.compactionId
+  if (typeof compactionId === 'string' && compactionId.length > 0) return `compaction:${compactionId}`
+  return `seq:${String(event?.seq ?? event?.data?.seq ?? event?.time ?? '')}`
+}
+
+function rememberQueuedCompactSessionEvent(session, event) {
+  if (session === null || typeof session !== 'object') return true
+  const key = compactionEndDedupKey(event)
+  let keys = handledCompactionEndBySession.get(session)
+  if (keys === undefined) {
+    keys = new Set()
+    handledCompactionEndBySession.set(session, keys)
+  }
+  if (keys.has(key)) return false
+  keys.add(key)
+  while (keys.size > MAX_COMPACTION_END_KEYS_PER_SESSION) {
+    const oldest = keys.values().next().value
     if (oldest === undefined) break
-    queuedCompactSessionEvents.delete(oldest)
+    keys.delete(oldest)
   }
   return true
 }
 
-function forgetQueuedCompactSessionEvents(sessionId) {
-  const id = String(sessionId ?? '')
-  if (id.length === 0) return
-  const prefix = `${id}:`
-  for (const key of [...queuedCompactSessionEvents.keys()]) {
-    if (key.startsWith(prefix)) queuedCompactSessionEvents.delete(key)
+function forgetQueuedCompactSessionEvents(session) {
+  if (session !== null && typeof session === 'object') {
+    handledCompactionEndBySession.delete(session)
   }
 }
 
@@ -731,7 +737,6 @@ function takeCompactSessionStartStop(sessionId) {
 export function resetPendingSessionStartSourcesForTest() {
   for (const runtime of hookRuntimes) runtime.pendingSessionStartSources.clear()
   standaloneHookRuntime?.pendingSessionStartSources.clear()
-  queuedCompactSessionEvents.clear()
   compactSessionStartStops.clear()
 }
 
@@ -4329,7 +4334,7 @@ export function registerHooks(ctx, options = {}) {
     if (type === 'compaction/end' && event?.data?.error === undefined) {
       const compactionSessionId = String(session?.id ?? '')
       if (compactionSessionId.length > 0
-        && rememberQueuedCompactSessionEvent(compactionSessionId, event)) {
+        && rememberQueuedCompactSessionEvent(session, event)) {
         runtimeForSessionOrPrimary(compactionSessionId).queueSessionStartSource(compactionSessionId, 'compact')
       }
     }
@@ -4404,8 +4409,7 @@ export function registerHooks(ctx, options = {}) {
     if (sessionId !== stateKey) hookRuntime.pendingSessionStartSources.delete(sessionId)
     compactSessionStartStops.delete(stateKey)
     compactSessionStartStops.delete(sessionId)
-    forgetQueuedCompactSessionEvents(stateKey)
-    if (sessionId !== stateKey) forgetQueuedCompactSessionEvents(sessionId)
+    forgetQueuedCompactSessionEvents(session)
     const cleanupSpill = () => {
       const keys = new Set([stateKey, sessionId].filter((key) => key.length > 0))
       for (const key of keys) {

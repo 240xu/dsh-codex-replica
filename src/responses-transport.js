@@ -1545,12 +1545,118 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const forkParentHistory = forkSnapshot !== undefined
     && Array.isArray(forkSnapshot.parentInput)
     && forkSnapshot.parentInput.length > 0
-  // The first child task delivery is rendered by appendForkHistory (which also
+  // The child task delivery is rendered by appendForkHistory (which also
   // replays the parent prefix and spawn call). Parent surface messages before
-  // it are inherited duplicates and must not be rendered individually.
-  const firstChildTaskMessage = forkSnapshot !== undefined && Array.isArray(options.messages)
-    ? options.messages.find((message) => message?.role === 'user' && message?.source?.kind === 'agent-message')
-    : undefined
+  // it are inherited duplicates and must not be rendered individually. The
+  // parent seed may already contain relay agent-messages from earlier parent
+  // activity, so anchor the task after the inherited cut (turn events marker,
+  // explicit inherited count, parent sender, or parentInput containment).
+  const forkMessageTurn = (message) => {
+    const events = config.__sessionTurnEvents
+    if (!Array.isArray(events)) return undefined
+    const id = typeof message?.id === 'string' && message.id.length > 0 ? message.id : undefined
+    if (id === undefined) return undefined
+    let activeTurn
+    for (const event of events) {
+      const type = event?.type
+      if (type === 'turn/start') {
+        const turn = Number(event?.data?.turn)
+        if (Number.isFinite(turn)) activeTurn = turn
+      } else if (type === 'turn/end') {
+        activeTurn = undefined
+      } else if (type === 'user/message') {
+        const eventId = event?.data?.id ?? event?.data?.message?.id
+        if (eventId === id && activeTurn !== undefined) return activeTurn
+      } else if (type === 'assistant/message' || type === 'developer/message' || type === 'tool/result') {
+        const eventId = event?.data?.message?.id ?? event?.data?.id
+        const eventTurn = Number(event?.data?.turn)
+        const resolved = Number.isFinite(eventTurn) ? eventTurn : activeTurn
+        if (eventId === id && resolved !== undefined) return resolved
+      }
+    }
+    return undefined
+  }
+  const firstChildTaskMessage = (() => {
+    if (forkSnapshot === undefined || !Array.isArray(options.messages)) return undefined
+    const candidates = options.messages.filter((message) =>
+      message?.role === 'user' && message?.source?.kind === 'agent-message')
+    if (candidates.length <= 1) return candidates[0]
+    const events = Array.isArray(config.__sessionTurnEvents) ? config.__sessionTurnEvents : undefined
+    if (events !== undefined) {
+      let markerIndex = -1
+      for (let eventIndex = events.length - 1; eventIndex >= 0; eventIndex -= 1) {
+        if (events[eventIndex]?.data?.inherited === true) {
+          markerIndex = eventIndex
+          break
+        }
+      }
+      const explicitCut = Number.isInteger(config.__forkInheritedEventCount)
+        ? config.__forkInheritedEventCount
+        : (Number.isInteger(config.__sessionInheritedEventCount) ? config.__sessionInheritedEventCount : undefined)
+      let ownEvents
+      if (markerIndex !== -1) ownEvents = events.slice(markerIndex + 1)
+      else if (explicitCut !== undefined && explicitCut >= 0) {
+        ownEvents = events.filter((event, eventIndex) =>
+          (Number.isInteger(event?.seq) ? event.seq : eventIndex) >= explicitCut
+          && event?.data?.inherited !== true)
+      }
+      if (ownEvents !== undefined) {
+        const ownIds = new Set()
+        let firstOwnUserEvent
+        for (const event of ownEvents) {
+          if (event?.type !== 'user/message') continue
+          const eventId = event?.data?.id ?? event?.data?.message?.id
+          if (typeof eventId === 'string' && eventId.length > 0) ownIds.add(eventId)
+          if (firstOwnUserEvent === undefined) firstOwnUserEvent = event
+        }
+        if (ownIds.size > 0) {
+          const ownCandidate = candidates.find((message) =>
+            typeof message?.id === 'string' && ownIds.has(message.id))
+          if (ownCandidate !== undefined) return ownCandidate
+        }
+        if (firstOwnUserEvent !== undefined) {
+          const firstId = firstOwnUserEvent?.data?.id ?? firstOwnUserEvent?.data?.message?.id
+          if (typeof firstId === 'string' && firstId.length > 0) {
+            const byFirstId = candidates.find((message) => message?.id === firstId)
+            if (byFirstId !== undefined) return byFirstId
+          }
+          const rawContent = firstOwnUserEvent?.data?.message?.content ?? firstOwnUserEvent?.data?.content
+          if (rawContent !== undefined) {
+            const eventText = textOfContent(rawContent)
+            const byText = candidates.find((message) => {
+              const parsed = agentMessagePayload(message)
+              const payload = parsed?.payload ?? textOfContent(message.content)
+              return payload.length > 0 && (eventText === payload || eventText.includes(payload))
+            })
+            if (byText !== undefined) return byText
+          }
+        }
+      }
+    }
+    const parentId = sessionHeader?.parentSession === undefined ? undefined : String(sessionHeader.parentSession)
+    const senderMatches = parentId === undefined ? [] : candidates.filter((message) =>
+      message?.source?.senderSessionId !== undefined && String(message.source.senderSessionId) === parentId)
+    const pool = senderMatches.length > 0 ? senderMatches : candidates
+    if (senderMatches.length > 0 && pool.length === 1) return pool[0]
+    const turns = new Map(candidates.map((message) => [message, forkMessageTurn(message)]))
+    let maxTurn
+    for (const message of options.messages) {
+      const turn = forkMessageTurn(message)
+      if (typeof turn === 'number' && (maxTurn === undefined || turn > maxTurn)) maxTurn = turn
+    }
+    if (maxTurn !== undefined) {
+      const atMax = pool.filter((message) => turns.get(message) === maxTurn)
+      if (atMax.length > 0) return atMax[atMax.length - 1]
+    }
+    const parentInputJson = JSON.stringify(forkSnapshot.parentInput ?? [])
+    const fresh = pool.filter((message) => {
+      const parsed = agentMessagePayload(message)
+      const payload = parsed?.payload ?? textOfContent(message.content)
+      return typeof payload === 'string' && payload.length > 0 && !parentInputJson.includes(payload)
+    })
+    if (fresh.length > 0) return fresh[fresh.length - 1]
+    return pool[pool.length - 1] ?? candidates[0]
+  })()
   // Codex omits reasoning.effort when neither the turn nor the catalog sets it.
   const defaultEffort = modelProfile?.defaultReasoningLevel ?? undefined
   const requestedEffort = config.__reasoningEffortDefaulted === true ? undefined : options.reasoningEffort
@@ -1801,6 +1907,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const callNames = new Map()
   const hookContextItems = new Set()
   const realUserItems = new Set()
+  const realUserItemTurns = new Map()
   const batchContextItems = new Set()
   const anchoredHookBlocks = []
   let openHookBlock = null
@@ -2606,7 +2713,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           continue
         }
         input.push(item)
-        if (isRealUser) realUserItems.add(item)
+        if (isRealUser) {
+          realUserItems.add(item)
+          realUserItemTurns.set(item, messageTurn)
+        }
         if (isBatchContextMessage) batchContextItems.add(item)
         if (message.source?.kind !== 'codex-context') sawRealUserItem = true
       }
@@ -3130,7 +3240,16 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       }
     }
     if (blocked) continue
-    movableHookBlocks.push({ block, batch })
+    movableHookBlocks.push({ block, batch, sourceFirstBlockIndex: firstBlockIndex })
+  }
+  const sourceIndexByItem = new Map()
+  input.forEach((item, itemIndex) => sourceIndexByItem.set(item, itemIndex))
+  const sourceHookIndexByBatch = new Map()
+  for (const entry of movableHookBlocks) {
+    const existing = sourceHookIndexByBatch.get(entry.batch)
+    if (existing === undefined || entry.sourceFirstBlockIndex < existing) {
+      sourceHookIndexByBatch.set(entry.batch, entry.sourceFirstBlockIndex)
+    }
   }
   for (const { block, batch } of movableHookBlocks) {
     const items = block.items.map((entry) => entry.item)
@@ -3163,10 +3282,32 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       if (outputIndex > lastOutputIndex) lastOutputIndex = outputIndex
     }
     if (lastOutputIndex === -1) continue
+    const batchOutputSet = new Set(batch.outputs.map((output) => output.entry))
+    const sourceFirstHookIndex = sourceHookIndexByBatch.get(batch)
+    const hasTurnEvents = Array.isArray(config.__sessionTurnEvents)
+    const isAllowedSteer = (item) => {
+      const itemTurn = realUserItemTurns.get(item)
+      if (hasTurnEvents && batch.turn !== undefined) {
+        if (itemTurn === undefined) return false
+        return itemTurn === batch.turn
+      }
+      const originalIndex = sourceIndexByItem.get(item)
+      return originalIndex !== undefined && sourceFirstHookIndex !== undefined
+        && originalIndex + 1 === sourceFirstHookIndex
+    }
     const segment = []
     for (let scanIndex = lastOutputIndex + 1; scanIndex < input.length; scanIndex += 1) {
       const item = input[scanIndex]
-      if (!realUserItems.has(item) && !batchContextItems.has(item) && !steerContextItems.has(item)) break
+      if (item?.type === 'function_call_output' || item?.type === 'custom_tool_call_output') {
+        if (batchOutputSet.has(item)) continue
+        break
+      }
+      if (realUserItems.has(item)) {
+        if (!isAllowedSteer(item)) break
+        segment.push(item)
+        continue
+      }
+      if (!batchContextItems.has(item) && !steerContextItems.has(item)) break
       segment.push(item)
     }
     if (segment.length < 2) continue
