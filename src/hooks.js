@@ -65,6 +65,9 @@ const BLOCKING_EXIT2_EVENTS = new Set([
 const SESSION_START_SOURCES = new Set(['startup', 'resume', 'clear', 'compact', 'fork'])
 const MAX_SESSION_OWNERS = 1000
 const MAX_ASYNC_HOOKS_PER_KEY = 8
+const MAX_COMPACTION_HOOK_IDS = 1024
+const MAX_COMPLETED_COMPACTION_HOOK_IDS = 1024
+const COMPLETED_COMPACTION_HOOK_TTL_MS = 60 * 1000
 
 // Every registerHooks() call owns one runtime state object. Event listeners
 // close over their own runtime; context-free exports route to the runtime that
@@ -72,6 +75,8 @@ const MAX_ASYNC_HOOKS_PER_KEY = 8
 const hookRuntimes = new Set()
 const hookRuntimeByCtx = new WeakMap()
 const hookSessionOwners = new Map()
+const pendingHookSessionClaims = new Set()
+const completedCompactionHookIds = new Map()
 let standaloneHookRuntime
 
 function createHookRuntimeState(ownerCtx = null) {
@@ -89,8 +94,13 @@ function createHookRuntimeState(ownerCtx = null) {
     directCompactionHookIds: new Set(),
     directCompactionSessionSkips: new Map(),
     hookInputRewrites: new Map(),
+    shadowTranscripts: new Map(),
     queueAsyncHookResult(threadId, parsed) {
       if (runtime.disposed) return
+      if (runtime === standaloneHookRuntime && hookRuntimes.size > 0) {
+        primaryHookRuntime().queueAsyncHookResult(threadId, parsed)
+        return
+      }
       if (threadId === undefined || threadId === null) return
       const key = String(threadId)
       if (key.length === 0) return
@@ -162,10 +172,25 @@ function createHookRuntimeState(ownerCtx = null) {
     consumeHookInputRewrite(callId, sessionId) {
       return consumeRuntimeHookInputRewrite(runtime, callId, sessionId)
     },
+    recordShadowTranscript(sessionId, root, transcriptPath) {
+      if (runtime.disposed) return
+      const id = String(sessionId ?? '')
+      if (id.length === 0 || typeof transcriptPath !== 'string' || transcriptPath.length === 0) return
+      const resolvedRoot = typeof root === 'string' && root.length > 0 ? root : DEFAULT_HOOK_OUTPUT_DIR
+      const key = `${resolvedRoot}\u0000${id}`
+      let entry = runtime.shadowTranscripts.get(key)
+      if (entry === undefined) {
+        entry = { root: resolvedRoot, sessionId: id, paths: new Set() }
+        runtime.shadowTranscripts.set(key, entry)
+      }
+      entry.paths.add(transcriptPath)
+    },
     dispose() {
       if (runtime.disposed) return false
       runtime.disposed = true
       runtime.env = null
+      handOffDisposedRuntimeState(runtime)
+      cleanupRuntimeShadowTranscripts(runtime)
       for (const child of runtime.activeProcesses) {
         try {
           if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL')
@@ -177,13 +202,7 @@ function createHookRuntimeState(ownerCtx = null) {
       runtime.activeProcesses.clear()
       runtime.asyncHookQueue.length = 0
       runtime.asyncHookRunningByKey.clear()
-      runtime.pendingAsyncHookResults.clear()
-      runtime.subagentStartContexts.clear()
-      runtime.subagentStartBlocked.clear()
-      runtime.pendingSessionStartSources.clear()
       runtime.directCompactionHookIds.clear()
-      runtime.directCompactionSessionSkips.clear()
-      runtime.hookInputRewrites.clear()
       return true
     },
   }
@@ -246,6 +265,289 @@ function runtimeForSessionOrPrimary(sessionId) {
   return hookRuntimeForSession(sessionId) ?? primaryHookRuntime()
 }
 
+function appendMapList(target, key, values) {
+  if (values.length === 0) return
+  const existing = target.get(key)
+  if (existing === undefined) target.set(key, [...values])
+  else existing.push(...values)
+}
+
+function addDirectCompactionHookIdToRuntime(runtime, compactionId) {
+  if (runtime === null || runtime === undefined || runtime.disposed) return
+  const ids = runtime.directCompactionHookIds
+  ids.delete(compactionId)
+  ids.add(compactionId)
+  while (ids.size > MAX_COMPACTION_HOOK_IDS) {
+    const oldest = ids.values().next().value
+    if (oldest === undefined) break
+    ids.delete(oldest)
+  }
+}
+
+function rememberDirectCompactionHookId(compactionId) {
+  if (typeof compactionId !== 'string' || compactionId.length === 0) return
+  for (const runtime of hookRuntimes) addDirectCompactionHookIdToRuntime(runtime, compactionId)
+  addDirectCompactionHookIdToRuntime(standaloneRuntime(), compactionId)
+}
+
+function forgetDirectCompactionHookId(compactionId) {
+  for (const runtime of hookRuntimes) runtime.directCompactionHookIds.delete(compactionId)
+  standaloneHookRuntime?.directCompactionHookIds.delete(compactionId)
+}
+
+function pruneCompletedCompactionHookIds() {
+  const now = Date.now()
+  for (const [compactionId, expiresAt] of completedCompactionHookIds) {
+    if (expiresAt <= now) completedCompactionHookIds.delete(compactionId)
+  }
+  while (completedCompactionHookIds.size > MAX_COMPLETED_COMPACTION_HOOK_IDS) {
+    const oldest = completedCompactionHookIds.keys().next().value
+    if (oldest === undefined) break
+    completedCompactionHookIds.delete(oldest)
+  }
+}
+
+function compactionHookHandled(runtime, compactionId) {
+  if (runtime.directCompactionHookIds.has(compactionId)) return true
+  pruneCompletedCompactionHookIds()
+  return completedCompactionHookIds.has(compactionId)
+}
+
+function completeHandledCompactionHookId(compactionId) {
+  forgetDirectCompactionHookId(compactionId)
+  pruneCompletedCompactionHookIds()
+  completedCompactionHookIds.delete(compactionId)
+  completedCompactionHookIds.set(compactionId, Date.now() + COMPLETED_COMPACTION_HOOK_TTL_MS)
+  while (completedCompactionHookIds.size > MAX_COMPLETED_COMPACTION_HOOK_IDS) {
+    const oldest = completedCompactionHookIds.keys().next().value
+    if (oldest === undefined) break
+    completedCompactionHookIds.delete(oldest)
+  }
+}
+
+function compactionSessionSkipCandidates(preferredRuntime) {
+  const ordered = []
+  const seen = new Set()
+  const push = (runtime) => {
+    if (runtime === null || runtime === undefined || runtime.disposed || seen.has(runtime)) return
+    seen.add(runtime)
+    ordered.push(runtime)
+  }
+  push(preferredRuntime)
+  for (const runtime of [...hookRuntimes].reverse()) push(runtime)
+  if (standaloneHookRuntime !== undefined) push(standaloneHookRuntime)
+  return ordered
+}
+
+function consumeCompactionHookSessionSkip(sessionId, preferredRuntime) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return false
+  for (const runtime of compactionSessionSkipCandidates(preferredRuntime)) {
+    const pending = runtime.directCompactionSessionSkips.get(id) ?? 0
+    if (pending <= 0) continue
+    if (pending === 1) runtime.directCompactionSessionSkips.delete(id)
+    else runtime.directCompactionSessionSkips.set(id, pending - 1)
+    return true
+  }
+  return false
+}
+
+function clearCompactionHookSessionSkips(sessionId) {
+  const id = String(sessionId ?? '')
+  for (const runtime of hookRuntimes) runtime.directCompactionSessionSkips.delete(id)
+  standaloneHookRuntime?.directCompactionSessionSkips.delete(id)
+}
+
+function activeSuccessorRuntime(exclude) {
+  let latest
+  for (const candidate of hookRuntimes) {
+    if (candidate === exclude || candidate.disposed) continue
+    latest = candidate
+  }
+  return latest
+}
+
+function handoffTargetForSession(sessionId, exclude, successor) {
+  const id = sessionId === undefined || sessionId === null ? '' : String(sessionId)
+  if (id.length > 0) {
+    const owner = hookSessionOwners.get(id)
+    if (owner !== undefined && owner !== exclude && !owner.disposed && hookRuntimes.has(owner)) return owner
+  }
+  return successor ?? standaloneRuntime()
+}
+
+function noteHandoffOwner(target, sessionId) {
+  const id = sessionId === undefined || sessionId === null ? '' : String(sessionId)
+  if (id.length === 0) return
+  if (target !== null && target !== undefined && hookRuntimes.has(target) && !target.disposed) {
+    rememberHookSessionOwner(target, id)
+  } else {
+    claimPendingHookSession(id)
+  }
+}
+
+function claimPendingHookSession(sessionId) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return
+  pendingHookSessionClaims.delete(id)
+  pendingHookSessionClaims.add(id)
+  while (pendingHookSessionClaims.size > MAX_SESSION_OWNERS) {
+    const oldest = pendingHookSessionClaims.values().next().value
+    if (oldest === undefined) break
+    pendingHookSessionClaims.delete(oldest)
+  }
+}
+
+// Disposal must not lose queued per-session work: hand it to the active owner
+// (or the newest live runtime), or park it in the standalone handoff pool
+// until the next registerHooks() call absorbs it.
+function handOffDisposedRuntimeState(runtime) {
+  const successor = activeSuccessorRuntime(runtime)
+
+  for (const [sessionId, texts] of runtime.pendingAsyncHookResults) {
+    const key = String(sessionId)
+    const target = handoffTargetForSession(sessionId, runtime, successor)
+    appendMapList(target.pendingAsyncHookResults, key, texts)
+    noteHandoffOwner(target, key)
+  }
+  runtime.pendingAsyncHookResults.clear()
+
+  for (const [sessionId, sources] of runtime.pendingSessionStartSources) {
+    const key = String(sessionId)
+    const target = handoffTargetForSession(sessionId, runtime, successor)
+    for (const source of sources) target.queueSessionStartSource(key, source)
+    noteHandoffOwner(target, key)
+  }
+  runtime.pendingSessionStartSources.clear()
+
+  for (const [childId, contexts] of runtime.subagentStartContexts) {
+    const key = String(childId)
+    const target = handoffTargetForSession(childId, runtime, successor)
+    appendMapList(target.subagentStartContexts, key, contexts)
+    noteHandoffOwner(target, key)
+  }
+  runtime.subagentStartContexts.clear()
+
+  for (const [childId, reason] of runtime.subagentStartBlocked) {
+    const key = String(childId)
+    const target = handoffTargetForSession(childId, runtime, successor)
+    if (!target.subagentStartBlocked.has(key)) target.subagentStartBlocked.set(key, reason)
+  }
+  runtime.subagentStartBlocked.clear()
+
+  for (const [sessionId, count] of runtime.directCompactionSessionSkips) {
+    const key = String(sessionId)
+    const target = handoffTargetForSession(sessionId, runtime, successor)
+    target.directCompactionSessionSkips.set(key, (target.directCompactionSessionSkips.get(key) ?? 0) + count)
+    noteHandoffOwner(target, key)
+  }
+  runtime.directCompactionSessionSkips.clear()
+
+  for (const compactionId of runtime.directCompactionHookIds) {
+    addDirectCompactionHookIdToRuntime(successor ?? standaloneRuntime(), compactionId)
+  }
+  runtime.directCompactionHookIds.clear()
+
+  for (const [key, entry] of runtime.hookInputRewrites) {
+    const split = key.lastIndexOf(':')
+    const sessionPart = split >= 0 ? key.slice(0, split) : ''
+    const target = handoffTargetForSession(sessionPart, runtime, successor)
+    if (!target.hookInputRewrites.has(key)) target.hookInputRewrites.set(key, entry)
+    noteHandoffOwner(target, sessionPart)
+  }
+  runtime.hookInputRewrites.clear()
+
+  const ownedSessions = []
+  for (const [sessionId, owner] of hookSessionOwners) {
+    if (owner === runtime) ownedSessions.push(sessionId)
+  }
+  for (const sessionId of ownedSessions) {
+    if (successor !== undefined) {
+      rememberHookSessionOwner(successor, sessionId)
+    } else {
+      hookSessionOwners.delete(sessionId)
+      claimPendingHookSession(sessionId)
+    }
+  }
+}
+
+function absorbStandaloneRuntimeState(target) {
+  const source = standaloneHookRuntime
+  if (source === undefined || source === target) {
+    for (const sessionId of pendingHookSessionClaims) rememberHookSessionOwner(target, sessionId)
+    pendingHookSessionClaims.clear()
+    return
+  }
+  const claimedSessions = new Set(pendingHookSessionClaims)
+  for (const [sessionId, texts] of source.pendingAsyncHookResults) {
+    const key = String(sessionId)
+    appendMapList(target.pendingAsyncHookResults, key, texts)
+    claimedSessions.add(key)
+  }
+  source.pendingAsyncHookResults.clear()
+  for (const [sessionId, sources] of source.pendingSessionStartSources) {
+    const key = String(sessionId)
+    for (const sourceType of sources) target.queueSessionStartSource(key, sourceType)
+    claimedSessions.add(key)
+  }
+  source.pendingSessionStartSources.clear()
+  for (const [childId, contexts] of source.subagentStartContexts) {
+    const key = String(childId)
+    appendMapList(target.subagentStartContexts, key, contexts)
+    claimedSessions.add(key)
+  }
+  source.subagentStartContexts.clear()
+  for (const [childId, reason] of source.subagentStartBlocked) {
+    const key = String(childId)
+    if (!target.subagentStartBlocked.has(key)) target.subagentStartBlocked.set(key, reason)
+  }
+  source.subagentStartBlocked.clear()
+  for (const [sessionId, count] of source.directCompactionSessionSkips) {
+    const key = String(sessionId)
+    target.directCompactionSessionSkips.set(key, (target.directCompactionSessionSkips.get(key) ?? 0) + count)
+    claimedSessions.add(key)
+  }
+  source.directCompactionSessionSkips.clear()
+  for (const compactionId of source.directCompactionHookIds) addDirectCompactionHookIdToRuntime(target, compactionId)
+  source.directCompactionHookIds.clear()
+  for (const [key, entry] of source.hookInputRewrites) {
+    if (!target.hookInputRewrites.has(key)) target.hookInputRewrites.set(key, entry)
+    const split = key.lastIndexOf(':')
+    if (split >= 0) claimedSessions.add(key.slice(0, split))
+  }
+  source.hookInputRewrites.clear()
+  for (const sessionId of claimedSessions) rememberHookSessionOwner(target, sessionId)
+  pendingHookSessionClaims.clear()
+}
+
+function cleanupRuntimeShadowTranscripts(runtime) {
+  for (const [key, entry] of runtime.shadowTranscripts) {
+    let shared = false
+    for (const candidate of hookRuntimes) {
+      if (candidate === runtime || candidate.disposed) continue
+      if (candidate.shadowTranscripts.has(key)) {
+        shared = true
+        break
+      }
+    }
+    if (shared) continue
+    for (const transcriptPath of entry.paths) {
+      try { rmSync(transcriptPath, { force: true }) } catch { /* best effort */ }
+    }
+    try {
+      rmSync(join(entry.root, safeThreadComponent(entry.sessionId), 'sessions'), { recursive: true, force: true })
+    } catch {
+      // Best effort cleanup of this instance's session shadow directory.
+    }
+    try {
+      forgetShadowTranscript(entry.sessionId, { hookOutputDir: entry.root })
+    } catch {
+      // Best effort cleanup of the global shadow state entry for this root.
+    }
+  }
+  runtime.shadowTranscripts.clear()
+}
+
 /**
  * Queue a pending SessionStart source for a session's next turn boundary.
  * Duplicate consecutive sources (for example automatic compaction markers and
@@ -271,9 +573,7 @@ export function resetPendingSessionStartSourcesForTest() {
  * @param {string} compactionId
  */
 export function markCompactionHooksHandled(compactionId) {
-  if (typeof compactionId === 'string' && compactionId.length > 0) {
-    primaryHookRuntime().directCompactionHookIds.add(compactionId)
-  }
+  rememberDirectCompactionHookId(compactionId)
 }
 
 /** Skip the automatic marker hook for the next compaction of this session. */
@@ -285,8 +585,7 @@ export function markCompactionHooksHandledForSession(sessionId) {
 }
 
 export function clearCompactionHooksHandledForSession(sessionId) {
-  const id = String(sessionId ?? '')
-  runtimeForSessionOrPrimary(id).directCompactionSessionSkips.delete(id)
+  clearCompactionHookSessionSkips(sessionId)
 }
 
 export function drainAsyncHookResults(threadId) {
@@ -2993,17 +3292,23 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
   else shadowOptions.requirementsPath = effectiveRequirementsPath
   if (session !== undefined && session !== null) {
     try {
-      return ensureShadowTranscript(session, { ...shadowOptions, sessionId: id })
+      const transcriptPath = ensureShadowTranscript(session, { ...shadowOptions, sessionId: id })
+      const trackingRuntime = resolvedOptions.hookRuntime ?? options.hookRuntime ?? hookRuntimeForCtx(ctx)
+      trackingRuntime?.recordShadowTranscript(id, hookOutputRoot(resolvedOptions), transcriptPath)
+      return transcriptPath
     } catch {
       // Fall through to the persistence path if shadow materialization fails.
     }
   }
   if (typeof options.cwd === 'string' && options.cwd.length > 0) {
     try {
-      return ensureShadowTranscript(
+      const transcriptPath = ensureShadowTranscript(
         { id, header: { id, cwd: options.cwd }, snapshotEvents: () => [] },
         { ...shadowOptions, sessionId: id },
       )
+      const trackingRuntime = resolvedOptions.hookRuntime ?? options.hookRuntime ?? hookRuntimeForCtx(ctx)
+      trackingRuntime?.recordShadowTranscript(id, hookOutputRoot(resolvedOptions), transcriptPath)
+      return transcriptPath
     } catch {
       // Fall through to the persistence path.
     }
@@ -3201,6 +3506,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
         ...shadowSnapshotOptionsFor(options),
         shadowRequirements,
         hookOutputDir: options.hookOutputDir,
+        hookRuntime: runtime,
         cwd,
         model: currentModelFor(parentAgent, model),
         policy: resolvePolicy(ctx, parentAgent?.session, cwd),
@@ -3281,6 +3587,7 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
       transcriptPath: await resolveTranscriptPath(options.ctx, agent?.session?.id ?? agent?.id, {
         ...hookConfigCapture,
         hookOutputDir: options.hookOutputDir,
+        hookRuntime: runtime,
         cwd,
         model,
         session: agent?.session,
@@ -3452,6 +3759,7 @@ export function registerHooks(ctx, options = {}) {
     snapshot: { ...process.env },
     mode: (options.hooksEnvMode ?? options.envMode) === 'official' ? 'official' : 'scrubbed',
   }
+  absorbStandaloneRuntimeState(hookRuntime)
   let cachedConfig
   let cachedCwd
   const stopHookActive = new Map()
@@ -3492,11 +3800,9 @@ export function registerHooks(ctx, options = {}) {
     ctx.effect(() => () => {
       if (!hookRuntime.dispose()) return
       hookRuntimes.delete(hookRuntime)
-      for (const [sessionId, owner] of hookSessionOwners) {
-        if (owner === hookRuntime) hookSessionOwners.delete(sessionId)
-      }
-      // Shadow transcripts live in a process-global store; only the last live
-      // hook runtime may dispose it without clearing another instance's work.
+      // Per-instance shadow transcripts were removed by dispose(); the global
+      // store still holds turn/compaction ids and is cleared when no instance
+      // remains live.
       if (hookRuntimes.size === 0) disposeShadowTranscripts()
     }, 'codex-replica hook processes')
   }
@@ -3757,19 +4063,19 @@ export function registerHooks(ctx, options = {}) {
     const directCompactionId = event?.data?.compactionId
     if (type === 'compaction/start') {
       const sessionId = String(session?.id ?? '')
-      const pending = hookRuntime.directCompactionSessionSkips.get(sessionId) ?? 0
-      if (pending > 0) {
-        if (pending === 1) hookRuntime.directCompactionSessionSkips.delete(sessionId)
-        else hookRuntime.directCompactionSessionSkips.set(sessionId, pending - 1)
+      if (consumeCompactionHookSessionSkip(sessionId, hookRuntime)) {
         if (typeof directCompactionId === 'string' && directCompactionId.length > 0) {
-          hookRuntime.directCompactionHookIds.add(directCompactionId)
+          rememberDirectCompactionHookId(directCompactionId)
         }
         return
       }
     }
-    if (typeof directCompactionId === 'string' && hookRuntime.directCompactionHookIds.has(directCompactionId)) {
-      if (type === 'compaction/end') hookRuntime.directCompactionHookIds.delete(directCompactionId)
-      return
+    if (typeof directCompactionId === 'string' && directCompactionId.length > 0) {
+      if (type === 'compaction/end' && hookRuntime.directCompactionHookIds.has(directCompactionId)) {
+        completeHandledCompactionHookId(directCompactionId)
+        return
+      }
+      if (compactionHookHandled(hookRuntime, directCompactionId)) return
     }
     if (type === 'compaction/end' && event?.data?.error !== undefined) return
     const agents = ctx.get?.('agents')

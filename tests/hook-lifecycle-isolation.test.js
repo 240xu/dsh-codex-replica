@@ -15,6 +15,7 @@ import {
   parseHooksConfig,
   queueSessionStartSource,
   registerHooks,
+  runSubagentStartHook,
   takePendingSessionStartSources,
 } from '../src/hooks.js'
 
@@ -360,7 +361,7 @@ test('agent disposal in one instance keeps another instance pending async result
   }
 })
 
-test('disposing a single instance cleans its hook processes, env, pending results and scheduling', async () => {
+test('disposing a single instance cleans its hook processes, env and scheduling while pending results stay handoff-ready', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'hooklife-single-'))
   const previousMark = process.env.PROBE_MARK
   const instance = makeInstance(dir)
@@ -422,7 +423,7 @@ test('disposing a single instance cleans its hook processes, env, pending result
         return true
       }
     }, { timeoutMs: 5000, message: 'single instance disposal did not kill its hook child' })
-    assert.deepEqual(drainAsyncHookResults('s-single'), [])
+    assert.deepEqual(drainAsyncHookResults('s-single'), ['PENDING'])
 
     const afterDispose = await runHookEventForTest(envConfig, 's-single-env-after', dir, instance.ctx)
     assert.deepEqual(afterDispose.additionalContexts, ['ENV:LIVE'])
@@ -536,6 +537,365 @@ test('no-context hook state exports keep single-instance behavior with isolated 
     assert.deepEqual(drainAsyncHookResults('sess-drain'), [])
   } finally {
     instance.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('markCompactionHooksHandled coordinates duplicate suppression across active instances', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-compact-cross-'))
+  const older = makeInstance(dir)
+  const newer = makeInstance(dir)
+  try {
+    const markerA = join(dir, 'marker-a.txt')
+    const markerB = join(dir, 'marker-b.txt')
+    const hookDefs = (marker) => ({
+      PreCompact: [{ hooks: [{ type: 'command', command: `printf pre >> ${JSON.stringify(marker)}; printf '{}'` }] }],
+      PostCompact: [{ hooks: [{ type: 'command', command: `printf post >> ${JSON.stringify(marker)}; printf '{}'` }] }],
+    })
+    const homeA = await writeHooksHome(dir, 'home-a', hookDefs(markerA))
+    const homeB = await writeHooksHome(dir, 'home-b', hookDefs(markerB))
+    registerHooks(older.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeA,
+      hookOutputDir: join(dir, 'out-a'),
+    })
+    registerHooks(newer.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeB,
+      hookOutputDir: join(dir, 'out-b'),
+    })
+    const session = { id: 'sess-compact-cross', header: {} }
+    markCompactionHooksHandled('cid-cross')
+    await older.listeners.get('session/event')(session, { type: 'compaction/start', data: { compactionId: 'cid-cross' } })
+    await older.listeners.get('session/event')(session, { type: 'compaction/end', data: { compactionId: 'cid-cross' } })
+    assert.equal(existsSync(markerA), false)
+    await newer.listeners.get('session/event')(session, { type: 'compaction/start', data: { compactionId: 'cid-cross' } })
+    await newer.listeners.get('session/event')(session, { type: 'compaction/end', data: { compactionId: 'cid-cross' } })
+    assert.equal(existsSync(markerB), false)
+
+    await older.listeners.get('session/event')(session, { type: 'compaction/start', data: { compactionId: 'cid-auto-cross' } })
+    await older.listeners.get('session/event')(session, { type: 'compaction/end', data: { compactionId: 'cid-auto-cross' } })
+    assert.equal(await readFile(markerA, 'utf8'), 'prepost')
+  } finally {
+    older.dispose()
+    newer.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('pending async hook results are handed to a runtime registered after disposal', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-handoff-late-'))
+  const older = makeInstance(dir)
+  const newer = makeInstance(dir)
+  try {
+    const homeA = await writeHooksHome(dir, 'home-a', {
+      SessionStart: [{
+        hooks: [{
+          type: 'command',
+          command: `sleep 0.05; printf '%s' ${JSON.stringify(hookOutput('SessionStart', 'HANDOFF_LATE'))}`,
+          async: true,
+        }],
+      }],
+    })
+    const homeB = await writeHooksHome(dir, 'home-b', {})
+    registerHooks(older.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeA,
+      hookOutputDir: join(dir, 'out-a'),
+    })
+    const agentA = makeAgent('sess-handoff-late')
+    await older.listeners.get('agent/created')({ agent: agentA, source: 'startup', signal: undefined })
+    await waitForCondition(() => agentA.events.some((event) => event.type === 'hook/result'), {
+      timeoutMs: 5000,
+      message: 'older instance async hook did not complete',
+    })
+    older.dispose()
+    registerHooks(newer.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeB,
+      hookOutputDir: join(dir, 'out-b'),
+    })
+    const agentB = makeAgent('sess-handoff-late')
+    const decision = await runPreStep(newer.listeners.get('agent/pre-step'), agentB)
+    assert.match(preStepHookTexts(decision), /HANDOFF_LATE/)
+  } finally {
+    older.dispose()
+    newer.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('pending async hook results are handed to an already active newer runtime on disposal', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-handoff-active-'))
+  const older = makeInstance(dir)
+  const newer = makeInstance(dir)
+  try {
+    const homeA = await writeHooksHome(dir, 'home-a', {
+      SessionStart: [{
+        hooks: [{
+          type: 'command',
+          command: `sleep 0.05; printf '%s' ${JSON.stringify(hookOutput('SessionStart', 'HANDOFF_ACTIVE'))}`,
+          async: true,
+        }],
+      }],
+    })
+    const homeB = await writeHooksHome(dir, 'home-b', {})
+    registerHooks(older.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeA,
+      hookOutputDir: join(dir, 'out-a'),
+    })
+    registerHooks(newer.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeB,
+      hookOutputDir: join(dir, 'out-b'),
+    })
+    const agentA = makeAgent('sess-handoff-active')
+    await older.listeners.get('agent/created')({ agent: agentA, source: 'startup', signal: undefined })
+    await waitForCondition(() => agentA.events.some((event) => event.type === 'hook/result'), {
+      timeoutMs: 5000,
+      message: 'older instance async hook did not complete',
+    })
+    older.dispose()
+    const agentB = makeAgent('sess-handoff-active')
+    const decision = await runPreStep(newer.listeners.get('agent/pre-step'), agentB)
+    assert.match(preStepHookTexts(decision), /HANDOFF_ACTIVE/)
+  } finally {
+    older.dispose()
+    newer.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('pending SessionStart sources are handed to a runtime registered after disposal', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-handoff-source-'))
+  const older = makeInstance(dir)
+  const newer = makeInstance(dir)
+  try {
+    const logB = join(dir, 'session-start-b.jsonl')
+    const homeA = await writeHooksHome(dir, 'home-a', {})
+    const homeB = await writeHooksHome(dir, 'home-b', {
+      SessionStart: [{
+        hooks: [{
+          type: 'command',
+          command: `cat >> ${JSON.stringify(logB)}; echo >> ${JSON.stringify(logB)}; printf '%s' ${JSON.stringify(hookOutput('SessionStart', 'COMPACT_HANDOFF'))}`,
+        }],
+      }],
+    })
+    registerHooks(older.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeA,
+      hookOutputDir: join(dir, 'out-a'),
+    })
+    queueSessionStartSource('sess-handoff-compact', 'compact')
+    older.dispose()
+    registerHooks(newer.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeB,
+      hookOutputDir: join(dir, 'out-b'),
+    })
+    const agentB = makeAgent('sess-handoff-compact')
+    const decision = await runPreStep(newer.listeners.get('agent/pre-step'), agentB)
+    assert.equal(existsSync(logB), true)
+    const entries = (await readFile(logB, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].hook_event_name, 'SessionStart')
+    assert.equal(entries[0].source, 'compact')
+    assert.match(preStepHookTexts(decision), /COMPACT_HANDOFF/)
+  } finally {
+    older.dispose()
+    newer.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('hook input rewrites are handed across instance disposal in both HMR orders', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-handoff-rewrite-'))
+  const first = makeInstance(dir)
+  const late = makeInstance(dir)
+  const second = makeInstance(dir)
+  const active = makeInstance(dir)
+  try {
+    const homeA = await writeHooksHome(dir, 'home-a', {
+      PreToolUse: [{
+        matcher: 'Bash',
+        hooks: [{
+          type: 'command',
+          command: `printf '%s' ${JSON.stringify(JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'allow',
+              updatedInput: { command: 'echo handed' },
+            },
+          }))}`,
+        }],
+      }],
+    })
+    const homeB = await writeHooksHome(dir, 'home-b', {})
+    const register = (instance, home, suffix) => registerHooks(instance.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: home,
+      hookOutputDir: join(dir, `out-${suffix}`),
+    })
+    const preExecute = async (instance, agent, callId) => {
+      const result = await instance.listeners.get('tools/pre-execute')(
+        { name: 'exec_command', arguments: { cmd: 'echo old' }, callId, agent, signal: undefined },
+        async () => ({ kind: 'allow' }),
+      )
+      assert.equal(result.kind, 'allow')
+    }
+
+    register(first, homeA, 'a1')
+    await preExecute(first, makeAgent('sess-handoff-rw-late'), 'call-handoff-rw-late')
+    first.dispose()
+    register(late, homeB, 'b1')
+    assert.deepEqual(
+      consumeHookInputRewrite('call-handoff-rw-late', 'sess-handoff-rw-late'),
+      { cmd: 'echo handed' },
+    )
+    assert.equal(consumeHookInputRewrite('call-handoff-rw-late', 'sess-handoff-rw-late'), undefined)
+
+    register(second, homeA, 'a2')
+    await preExecute(second, makeAgent('sess-handoff-rw-active'), 'call-handoff-rw-active')
+    register(active, homeB, 'b2')
+    second.dispose()
+    assert.deepEqual(
+      consumeHookInputRewrite('call-handoff-rw-active', 'sess-handoff-rw-active'),
+      { cmd: 'echo handed' },
+    )
+  } finally {
+    first.dispose()
+    late.dispose()
+    second.dispose()
+    active.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('subagent start context is handed to a runtime registered after disposal', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-handoff-subagent-'))
+  const older = makeInstance(dir)
+  const newer = makeInstance(dir)
+  try {
+    const homeA = await writeHooksHome(dir, 'home-a', {
+      SubagentStart: [{
+        hooks: [{
+          type: 'command',
+          command: `printf '%s' ${JSON.stringify(hookOutput('SubagentStart', 'SUBAGENT_HANDOFF'))}`,
+        }],
+      }],
+    })
+    const homeB = await writeHooksHome(dir, 'home-b', {})
+    registerHooks(older.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeA,
+      hookOutputDir: join(dir, 'out-a'),
+    })
+    const parent = { id: 'parent-handoff', session: { id: 'parent-handoff', header: { cwd: dir } } }
+    const started = await runSubagentStartHook(older.ctx, parent, 'child-handoff', dir, undefined, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeA,
+      hookOutputDir: join(dir, 'out-a'),
+    })
+    assert.ok(started.context)
+    older.dispose()
+    registerHooks(newer.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeB,
+      hookOutputDir: join(dir, 'out-b'),
+    })
+    const child = makeAgent('child-handoff')
+    child.session.header = { id: 'child-handoff', origin: 'subagent', parentSession: 'parent-handoff', cwd: dir }
+    const decision = await runPreStep(newer.listeners.get('agent/pre-step'), child)
+    assert.match(preStepHookTexts(decision), /SUBAGENT_HANDOFF/)
+  } finally {
+    older.dispose()
+    newer.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('disposing one instance removes only its own shadow transcripts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hooklife-shadow-'))
+  const older = makeInstance(dir)
+  const newer = makeInstance(dir)
+  try {
+    const outA = join(dir, 'out-a')
+    const outB = join(dir, 'out-b')
+    const logA = join(dir, 'pre-a.jsonl')
+    const logB = join(dir, 'pre-b.jsonl')
+    const hookDefs = (log) => ({
+      PreToolUse: [{
+        matcher: 'Bash',
+        hooks: [{
+          type: 'command',
+          command: `cat >> ${JSON.stringify(log)}; echo >> ${JSON.stringify(log)}; printf '{}'`,
+        }],
+      }],
+    })
+    const homeA = await writeHooksHome(dir, 'home-a', hookDefs(logA))
+    const homeB = await writeHooksHome(dir, 'home-b', hookDefs(logB))
+    registerHooks(older.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeA,
+      hookOutputDir: outA,
+    })
+    registerHooks(newer.ctx, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      codexHome: homeB,
+      hookOutputDir: outB,
+    })
+    const agentA = makeAgent('sess-shadow-a')
+    const agentB = makeAgent('sess-shadow-b')
+    const runPreTool = async (instance, agent, callId, cmd) => {
+      const result = await instance.listeners.get('tools/pre-execute')(
+        { name: 'exec_command', arguments: { cmd }, callId, agent, signal: undefined },
+        async () => ({ kind: 'allow' }),
+      )
+      assert.equal(result.kind, 'allow')
+    }
+    await runPreTool(older, agentA, 'shadow-a', 'echo a')
+    await runPreTool(newer, agentB, 'shadow-b', 'echo b')
+    const payloadA = JSON.parse((await readFile(logA, 'utf8')).trim().split('\n').at(-1))
+    const payloadB = JSON.parse((await readFile(logB, 'utf8')).trim().split('\n').at(-1))
+    const transcriptA = payloadA.transcript_path
+    const transcriptB = payloadB.transcript_path
+    assert.ok(typeof transcriptA === 'string' && transcriptA.startsWith(outA))
+    assert.ok(typeof transcriptB === 'string' && transcriptB.startsWith(outB))
+    assert.equal(existsSync(transcriptA), true)
+    assert.equal(existsSync(transcriptB), true)
+    const contentB = await readFile(transcriptB, 'utf8')
+
+    older.dispose()
+
+    assert.equal(existsSync(transcriptA), false)
+    assert.equal(existsSync(join(outA, 'sess-shadow-a', 'sessions')), false)
+    assert.equal(existsSync(transcriptB), true)
+    assert.equal(await readFile(transcriptB, 'utf8'), contentB)
+    await runPreTool(newer, agentB, 'shadow-b2', 'echo b2')
+    const payloadB2 = JSON.parse((await readFile(logB, 'utf8')).trim().split('\n').at(-1))
+    assert.equal(payloadB2.transcript_path, transcriptB)
+    assert.equal(existsSync(transcriptB), true)
+
+    newer.dispose()
+    assert.equal(existsSync(transcriptB), false)
+  } finally {
+    older.dispose()
+    newer.dispose()
     await rm(dir, { recursive: true, force: true })
   }
 })
