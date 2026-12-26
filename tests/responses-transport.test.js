@@ -5890,3 +5890,54 @@ test('plain hook batch projects hooks before outputs and steer before post-tool 
   }, { __sessionTurnEvents: events })
   assert.deepEqual(withEvents.input.map(hookPlacementLabel), expected)
 })
+
+test('plain-hooks-before-outputs-with-model-instructions', () => {
+  const modelInstructions = '<model_instructions>The current model is gpt-6.2-astra</model_instructions>'
+  const anchored = (text, toolUseId) => ({
+    role: 'user',
+    source: { kind: 'codex-hook', form: 'instructions', toolUseId, placement: 'before-tool-output' },
+    content: [{ type: 'text', text }],
+  })
+  const body = buildResponsesRequest({
+    model: 'm',
+    messages: [
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'USER:run' }] },
+      {
+        role: 'assistant',
+        source: { kind: 'model' },
+        content: [
+          { type: 'tool-call', id: 'call_A', name: 'exec_command', arguments: '{"cmd":"echo A"}' },
+          { type: 'tool-call', id: 'call_B', name: 'exec_command', arguments: '{"cmd":"echo B"}' },
+        ],
+      },
+      { role: 'tool', toolCallId: 'call_A', content: [{ type: 'text', text: 'A-OUT' }] },
+      { role: 'tool', toolCallId: 'call_B', content: [{ type: 'text', text: 'B-OUT' }] },
+      {
+        role: 'user',
+        source: { kind: 'codex-model-switch', form: 'world-state' },
+        content: [{ type: 'text', text: modelInstructions }],
+      },
+      { role: 'user', source: { kind: 'codex-context' }, content: [{ type: 'text', text: 'AGENTS/env' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'INTERJECTION-1' }] },
+      anchored('PRE-A', 'call_A'),
+      anchored('PRE-B', 'call_B'),
+      anchored('POST-A', 'call_A'),
+      anchored('POST-B', 'call_B'),
+    ],
+    tools: [],
+  }, {})
+  assert.deepEqual(body.input.map(hookPlacementLabel), [
+    'USER:run',
+    'FC:call_A',
+    'FC:call_B',
+    'PRE-A',
+    'PRE-B',
+    'POST-A',
+    'POST-B',
+    'FCO:call_A:A-OUT',
+    'FCO:call_B:B-OUT',
+    'INTERJECTION-1',
+    modelInstructions,
+    'AGENTS/env',
+  ])
+})

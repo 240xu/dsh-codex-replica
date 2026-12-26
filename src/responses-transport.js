@@ -1850,6 +1850,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     'codex-token-budget-reminder',
     'codex-token-budget-fallback',
     'codex-mode',
+    MODEL_SWITCH_SOURCE_KIND,
     'codex-goal-budget',
     'codex-goal-objective',
     'subagent-settled',
@@ -1862,6 +1863,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     'codex-token-budget-reminder',
     'codex-token-budget-fallback',
     'codex-mode',
+    MODEL_SWITCH_SOURCE_KIND,
     'codex-goal-budget',
     'codex-goal-objective',
   ])
@@ -2412,12 +2414,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         const blocks = texts.length > 0 ? texts : [textOfContent(message.content)]
         for (const text of blocks) {
           if (text.length === 0) continue
-          input.push({
+          const item = {
             type: 'message',
             id: stableId('msg', text),
             role: 'developer',
             content: [{ type: 'input_text', text }],
-          })
+          }
+          input.push(item)
+          batchContextItems.add(item)
         }
         continue
       }
