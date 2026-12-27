@@ -2650,7 +2650,7 @@ test('Code Mode ALL_TOOLS structured catalog exposes signatures without inline d
 test('Code Mode ALL_TOOLS generates MCP, skills, and unknown tool declarations', async () => {
   const { setMcpServerInstructions, resetMcpServerInstructions } = await import('../src/mcp-state.js')
   setMcpServerInstructions('open-design', 'Design server instructions.')
-  const { tools, dispose } = makeExecHarness({ services: { skills: {} } })
+  const { tools, dispose } = makeExecHarness({ services: { skills: {} }, config: { hostSkillsRead: true } })
   try {
     tools.set('mcp__open-design__get_file', {
       name: 'mcp__open-design__get_file',
@@ -2755,6 +2755,7 @@ test('Code Mode ALL_TOOLS applies indirect description prefixes and custom names
   const { tools, dispose } = makeExecHarness({
     services: { skills: {} },
     config: {
+      hostSkillsRead: true,
       indirectDescriptionPrefixes: {
         namespaces: {
           skills: 'Skill namespace guidance.',

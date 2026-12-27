@@ -17,27 +17,27 @@ test('MCP tool names parse into Codex namespace and member while excluding on-de
   assert.equal(isMcpToolName('mcp__server__nested__tool'), true)
   assert.equal(isMcpToolName('web_search'), false)
   assert.deepEqual(parseMcpToolName('mcp__open-design__get_file'), {
-    server: 'open-design', namespace: 'mcp__open-design', member: 'get_file',
+    server: 'open-design', namespace: 'mcp__open_design', member: 'get_file', rawMember: 'get_file',
   })
   assert.deepEqual(parseMcpToolName('mcp__server__nested__tool'), {
-    server: 'server', namespace: 'mcp__server', member: 'nested__tool',
+    server: 'server', namespace: 'mcp__server', member: 'nested__tool', rawMember: 'nested__tool',
   })
   assert.deepEqual(parseMcpToolName('mcp__my__server__tool', ['my__server']), {
-    server: 'my__server', namespace: 'mcp__my__server', member: 'tool',
+    server: 'my__server', namespace: 'mcp__my__server', member: 'tool', rawMember: 'tool',
   })
   assert.equal(parseMcpToolName('mcp__justserver'), undefined)
   assert.equal(parseMcpToolName('exec_command'), undefined)
 })
 
 test('MCP namespace descriptions and search text follow Codex conventions', () => {
-  assert.equal(mcpNamespaceDescription('mcp__open-design'), 'Tools in the mcp__open-design namespace.')
-  assert.equal(mcpNamespaceDescription('mcp__open-design', 'Design server.\nMore details.'), 'Design server.\nMore details.')
+  assert.equal(mcpNamespaceDescription('mcp__open_design'), 'Tools in the mcp__open_design namespace.')
+  assert.equal(mcpNamespaceDescription('mcp__open_design', 'Design server.\nMore details.'), 'Design server.\nMore details.')
   const text = mcpToolSearchText(
     { name: 'mcp__open-design__get_file', description: 'Read a design file', parameters: { properties: { file_id: { type: 'string' } } } },
     [],
     { instructionsByServer: { 'open-design': 'Design server.\nMore details.' } },
   )
-  assert.match(text, /^mcp__open-designget_file get_file get_file open-design Read a design file Design server\./)
+  assert.match(text, /^mcp__open_designget_file get_file get_file open-design Read a design file Design server\./)
   assert.match(text, /file_id$/)
   const loader = mcpToolSearchText({ name: 'mcp__open-design__load_tools', description: 'Load tools' })
   assert.equal(loader, '')

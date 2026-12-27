@@ -43,6 +43,7 @@ import { subagentProxyIndexForSession } from './subagent-proxy.js'
 import { isSubagentHeader } from './subscription-proxy.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
+import { mirrorDshSkills } from './skills-mirror.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
 import { buildModelSwitchBlocks, buildMultiAgentModeBlock, makeModelSwitchMessage } from './model-switch.js'
 import {
@@ -688,6 +689,7 @@ const ALLOWED_MESSAGE_SOURCES = new Set([
   'codex-hook',
   'codex-goal-budget',
   'codex-goal-objective',
+  'codex-user-goal',
   'codex-hook-prompt',
   'codex-model-switch',
   'codex-token-budget',
@@ -834,11 +836,13 @@ function readCodexSkillEntries(source) {
     if (typeof entry.description !== 'string') return undefined
     if (entry.filePath !== undefined && typeof entry.filePath !== 'string') return undefined
     if (entry.source !== undefined && typeof entry.source !== 'string') return undefined
+    if (entry.unmirrored !== undefined && typeof entry.unmirrored !== 'boolean') return undefined
     entries.push({
       name: entry.name,
       description: entry.description,
       ...(entry.filePath === undefined ? {} : { filePath: entry.filePath }),
       ...(entry.source === undefined ? {} : { source: entry.source }),
+      ...(entry.unmirrored === true ? { unmirrored: true } : {}),
     })
   }
   return entries
@@ -846,7 +850,7 @@ function readCodexSkillEntries(source) {
 
 function codexSkillCatalogDigest(entries, incomplete = false) {
   const canonical = entries
-    .map((entry) => JSON.stringify([entry.name, entry.description, entry.filePath ?? null, entry.source ?? null]))
+    .map((entry) => JSON.stringify([entry.name, entry.description, entry.filePath ?? null, entry.source ?? null, entry.unmirrored === true]))
     .join('\n')
   return createHash('sha256')
     .update(incomplete ? 'incomplete\n' : '')
@@ -1036,7 +1040,7 @@ async function currentCodexSkillsSnapshot(ctx, agent, options = {}) {
   }
   if (snapshot === null || typeof snapshot !== 'object' || !Array.isArray(snapshot.skills)) return undefined
   const incomplete = snapshot.complete === false
-  const entries = snapshot.skills
+  const basicEntries = snapshot.skills
     .filter((skill) => skill?.invocation?.modelInvocable !== false)
     .filter((skill) => codexSkillUsable(ctx, lookup, skill))
     .map((skill) => {
@@ -1046,8 +1050,34 @@ async function currentCodexSkillsSnapshot(ctx, agent, options = {}) {
         description: normalizeSkillDescription(skill.description),
         ...(filePath === undefined ? {} : { filePath }),
         ...(typeof skill.source === 'string' && skill.source.length > 0 ? { source: skill.source } : {}),
+        rawSkill: skill,
       }
     })
+    .filter((entry) => typeof entry.name === 'string' && entry.name.length > 0)
+  const withContent = await Promise.all(basicEntries.map(async (entry) => {
+    if (entry.filePath !== undefined) return entry
+    let content = typeof entry.rawSkill?.content === 'string' ? entry.rawSkill.content : undefined
+    if (content === undefined && typeof skillsService.get === 'function') {
+      try {
+        const definition = await skillsService.get(entry.name, lookup)
+        if (typeof definition?.content === 'string') content = definition.content
+      } catch {
+        // Fall through to the pathless skills-tool fallback.
+      }
+    }
+    return content === undefined ? entry : { ...entry, content }
+  }))
+  const mirrored = mirrorDshSkills(defaultCodexHome(options), withContent)
+  const entries = mirrored
+    .map((entry) => ({
+      name: entry.name,
+      description: entry.description,
+      ...(typeof entry.filePath === 'string' && entry.filePath.length > 0 ? { filePath: entry.filePath } : {}),
+      ...(typeof entry.source === 'string' && entry.source.length > 0 ? { source: entry.source } : {}),
+      ...(entry.unmirrored === true && (typeof entry.filePath !== 'string' || entry.filePath.length === 0)
+        ? { unmirrored: true }
+        : {}),
+    }))
     .filter((entry) => typeof entry.name === 'string' && entry.name.length > 0)
     .sort((left, right) => left.name.localeCompare(right.name))
   return {
@@ -1772,7 +1802,7 @@ export function registerContext(ctx, state = {
         state.modes?.set(agentKey, 'default')
         return []
       }
-      const review = /^\/codex-review(?:\s+([\s\S]*))?$/.exec(raw)
+      const review = /^\/(?:codex-review|review)(?:\s+([\s\S]*))?$/.exec(raw)
       if (review !== null) {
         const input = review[1] ?? ''
         const target = parseReviewInput(input)
@@ -2243,7 +2273,6 @@ export function registerContext(ctx, state = {
       }
       return
     }
-    if (change?.operation !== 'edit') return
     let goal = change.goal
     if (goal === undefined) {
       try {
@@ -2253,8 +2282,14 @@ export function registerContext(ctx, state = {
       }
     }
     if (goal === undefined) return
-    const previousObjective = lastKnownGoalObjective(agent, goal)
     const key = goalObjectiveKey(agent, goal.id)
+    if (change?.operation !== 'edit') {
+      if (goal.id !== undefined && typeof goal.objective === 'string') {
+        state.goalObjectives.set(key, goal.objective)
+      }
+      return
+    }
+    const previousObjective = lastKnownGoalObjective(agent, goal)
     state.goalObjectives.set(key, goal.objective)
     if (goal.phase !== undefined && goal.phase !== 'active') return
     if (previousObjective === goal.objective) return

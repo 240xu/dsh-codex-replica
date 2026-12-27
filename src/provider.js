@@ -126,6 +126,7 @@ const CODEX_VISIBLE_SOURCE_KINDS = new Set([
   'codex-hook',
   'codex-goal-budget',
   'codex-goal-objective',
+  'codex-user-goal',
   'codex-hook-prompt',
   'codex-content-filter',
   'codex-model-switch',

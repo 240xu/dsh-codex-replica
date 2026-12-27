@@ -26,21 +26,22 @@ async function withCodexHome(fn) {
 
 test('DSH skills merge into Codex skills instructions with roots and package entries', async () => {
   await withCodexHome(async (root) => {
+    const mirrorRoot = join(root, 'skills', '.dsh-skills')
     const instructions = buildSkillsInstructions(root, true, [
-      { name: 'demo', description: 'Demo skill', filePath: '/opt/skills/demo/SKILL.md' },
-      { name: 'builtin', description: 'Duplicate builtin', filePath: '/opt/skills/dupe/SKILL.md' },
+      { name: 'demo', description: 'Demo skill', filePath: join(mirrorRoot, 'demo', 'SKILL.md') },
+      { name: 'builtin', description: 'Duplicate builtin', filePath: join(mirrorRoot, 'dupe', 'SKILL.md') },
       { name: 'runtime', description: 'Runtime skill' },
     ])
     assert.match(instructions, /- `r0` = `.*skills\/\.system`/)
-    assert.match(instructions, /- `r1` = `\/opt\/skills\/demo`/)
+    assert.ok(instructions.includes(`- \`r1\` = \`${mirrorRoot}\``))
     assert.match(instructions, /- builtin: \(file: r0\/builtin\/SKILL\.md\)/)
-    assert.match(instructions, /- demo: \(file: r1\/SKILL\.md\)/)
+    assert.match(instructions, /- demo: \(file: r1\/demo\/SKILL\.md\)/)
     assert.match(instructions, /- runtime: \(package: runtime\)/)
     assert.equal(instructions.match(/- builtin:/g)?.length, 1)
     assert.match(instructions, /skills\.read/)
     assert.match(instructions, /skills\.list/)
     const noPackages = buildSkillsInstructions(root, false, [
-      { name: 'demo', description: 'Demo skill', filePath: '/opt/skills/demo/SKILL.md' },
+      { name: 'demo', description: 'Demo skill', filePath: join(mirrorRoot, 'demo', 'SKILL.md') },
     ])
     assert.doesNotMatch(noPackages, /skills\.read/)
     assert.doesNotMatch(noPackages, /How to use skills/)
@@ -179,7 +180,7 @@ test('codex-skills catalog messages are merged and not replayed as user input', 
       system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
       messages: [
         { role: 'user', source: { kind: 'codex-skills', entries: [
-          { name: 'demo', description: 'Demo skill', filePath: '/opt/skills/demo/SKILL.md' },
+          { name: 'demo', description: 'Demo skill', filePath: join(root, 'skills', '.dsh-skills', 'demo', 'SKILL.md') },
           { name: 'runtime', description: 'Runtime skill' },
         ] }, id: 'skills-1', content: [{ type: 'text', text: 'CATALOG-MARKER' }] },
         { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'do it' }] },
@@ -193,7 +194,7 @@ test('codex-skills catalog messages are merged and not replayed as user input', 
     })
     const skillsText = body.input[1].content[0].text
     assert.match(skillsText, /- builtin: \(file: r0\/builtin\/SKILL\.md\)/)
-    assert.match(skillsText, /- demo: \(file: r1\/SKILL\.md\)/)
+    assert.match(skillsText, /- demo: \(file: r1\/demo\/SKILL\.md\)/)
     assert.match(skillsText, /- runtime: \(package: runtime\)/)
     assert.equal(body.input.some((item) => JSON.stringify(item).includes('CATALOG-MARKER')), false)
     assert.equal(body.input.filter((item) => item.role === 'user').length, 1)
@@ -232,9 +233,18 @@ test('classic and RLite expose the skills namespace only when pathless DSH skill
       messages: withEntry([{ name: 'runtime', description: 'Runtime' }]),
       tools,
     }, config)
-    const skillsNamespace = withPathless.tools.find((tool) => tool.name === 'skills')
-    assert.equal(skillsNamespace.type, 'namespace')
-    assert.deepEqual(skillsNamespace.tools.map((tool) => tool.name), ['list', 'read'])
+    assert.equal(withPathless.tools.some((tool) => tool.name === 'skills'), false)
+
+    for (const flag of ['hostSkillsRead', 'pathlessHostSkills']) {
+      const explicit = buildResponsesRequest({
+        model: 'm', system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+        messages: withEntry([{ name: 'demo', description: 'Demo', filePath: '/opt/skills/demo/SKILL.md' }]),
+        tools,
+      }, { ...config, [flag]: true })
+      const skillsNamespace = explicit.tools.find((tool) => tool.name === 'skills')
+      assert.equal(skillsNamespace.type, 'namespace', flag)
+      assert.deepEqual(skillsNamespace.tools.map((tool) => tool.name), ['list', 'read'], flag)
+    }
 
     const rliteFileOnly = buildResponsesRequest({
       model: 'gpt-6.3-astra', system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
@@ -345,9 +355,15 @@ test('agent/pre-step publishes durable codex-skills catalog and updates it only 
       cwd,
       skills: {
         snapshot: () => harnessSnapshot(),
+        async get(name) {
+          if (name === 'opaque') return { name: 'opaque', description: 'Opaque skill', content: 'OPAQUE BODY\n' }
+          return undefined
+        },
       },
     })
-    registerContext(ctx, state, {})
+    const codexHome = join(dir, 'codex-home')
+    registerContext(ctx, state, { codexHome })
+    const mirrorRoot = join(codexHome, 'skills', '.dsh-skills')
     const preStep = listeners.get('agent/pre-step')[0]
     const user = { role: 'user', source: { kind: 'user' }, id: 'u1', content: [{ type: 'text', text: 'hello' }] }
     const payload = { agent: { id: 'agent-skills', session: sessionWith([]) }, messages: [user], signal: new AbortController().signal }
@@ -356,10 +372,11 @@ test('agent/pre-step publishes durable codex-skills catalog and updates it only 
     assert.ok(catalog)
     assert.equal(catalog.source.entries.length, 3)
     assert.deepEqual(catalog.source.entries.map((entry) => entry.name), ['demo', 'opaque', 'runtime'])
-    assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').filePath, join(cwd, '.dsh', 'skills', 'demo', 'SKILL.md'))
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').filePath, join(mirrorRoot, 'demo', 'SKILL.md'))
     assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').source, 'project-dsh')
-    assert.equal(catalog.source.entries.find((entry) => entry.name === 'runtime').filePath, join(skillDir, 'SKILL.md'))
-    assert.equal(catalog.source.entries.find((entry) => entry.name === 'opaque').filePath, undefined)
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'runtime').filePath, join(mirrorRoot, 'runtime', 'SKILL.md'))
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'opaque').filePath, join(mirrorRoot, 'opaque', 'SKILL.md'))
+    assert.equal(readFileSync(join(mirrorRoot, 'opaque', 'SKILL.md'), 'utf8'), 'OPAQUE BODY\n')
     assert.equal(catalog.source.entries.some((entry) => entry.name === 'hidden'), false)
     assert.match(catalog.content[0].text, /demo/)
 

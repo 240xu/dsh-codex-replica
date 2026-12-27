@@ -5,7 +5,8 @@ import { registerContext } from './src/context.js'
 import { tokenBudgetFromConfig } from './src/token-budget.js'
 import { setTokenBudgetRuntimeConfig, setTokenBudgetRuntimeRawConfig } from './src/token-budget-runtime.js'
 import { registerTools } from './src/tools.js'
-import { registerModeCommands, resolveMode } from './src/modes.js'
+import { resolveMode } from './src/modes.js'
+import { registerCodexCommands } from './src/commands.js'
 import { registerHooks } from './src/hooks.js'
 import { installFilteredToolRoot } from './src/tool-root.js'
 import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
@@ -222,10 +223,10 @@ export function apply(ctx, config = {}) {
   }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['commands'], (commandCtx) => {
-      registerModeCommands(commandCtx, state, commandOptions)
+      registerCodexCommands(commandCtx, state, commandOptions)
     })
   } else {
-    registerModeCommands(ctx, state, commandOptions)
+    registerCodexCommands(ctx, state, commandOptions)
   }
   return hostMcpBridgeReady
 }

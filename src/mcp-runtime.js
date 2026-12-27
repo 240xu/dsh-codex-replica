@@ -393,7 +393,7 @@ function invalidMcpContentResult(parsed, started) {
   const out = {
     content: [{
       type: 'text',
-      text: `tool call error: tool call failed for \`${parsed.server}/${parsed.member}\`\n\nCaused by:\n    Unexpected response type`,
+      text: `tool call error: tool call failed for \`${parsed.server}/${parsed.rawMember ?? parsed.member}\`\n\nCaused by:\n    Unexpected response type`,
     }],
     isError: true,
   }
@@ -406,7 +406,7 @@ function mcpErrorResult(error, parsed, started) {
   let contentText = message
   const rpc = /^MCP tool "(.*?)" failed: JSON-RPC error (-?\d+): ([\s\S]*)$/.exec(message)
   if (rpc !== null) {
-    contentText = officialMcpRpcErrorText(parsed.server, parsed.member, rpc[2], rpc[3])
+    contentText = officialMcpRpcErrorText(parsed.server, parsed.rawMember ?? parsed.member, rpc[2], rpc[3])
   }
   const out = {
     content: [{ type: 'text', text: contentText }],

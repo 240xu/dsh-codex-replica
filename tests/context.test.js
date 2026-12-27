@@ -285,6 +285,10 @@ test('registerContext routes /codex-plan and /codex-review fallback lines', asyn
   const reviewMessage = review.messages.find((m) => m.source.kind === 'codex-review')
   assert.ok(reviewMessage)
   assert.equal(reviewMessage.content[0].text, 'focus on tests')
+  const officialReview = await run('/review focus on docs')
+  const officialReviewMessage = officialReview.messages.find((m) => m.source.kind === 'codex-review')
+  assert.ok(officialReviewMessage)
+  assert.equal(officialReviewMessage.content[0].text, 'focus on docs')
 })
 
 test('AGENTS.md byte budget counts UTF-8 bytes and skips whitespace-only files', async () => {
@@ -459,6 +463,32 @@ test('goal edit events inject the Codex objective_updated steering fragment', as
   } finally {
     clearGoalTokenBudget(agent, 'goal-edit')
   }
+})
+
+test('goal create events record objective state without injecting duplicate context or steering', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const listeners = new Map()
+  const ctx = {
+    on(event, handler) { listeners.set(event, handler) },
+    get() { return undefined },
+  }
+  const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map(), goalObjectives: new Map() }
+  registerContext(ctx, state, {})
+  const steered = []
+  const appended = []
+  const agent = {
+    id: 'a-goal-create',
+    steer(message) { steered.push(message) },
+    session: {
+      snapshotEvents: () => [],
+      append(...args) { appended.push(args) },
+    },
+  }
+  const goal = { id: 'goal-create', revision: 1, objective: 'Created objective', phase: 'active', createdAt: 1, updatedAt: 1 }
+  listeners.get('goal/changed')({ agent, change: { operation: 'create', goal } })
+  assert.equal(steered.length, 0)
+  assert.equal(appended.length, 0)
+  assert.equal(state.goalObjectives.get('a-goal-create:goal-create'), 'Created objective')
 })
 
 test('goal edit only steers when the active objective actually changes', async () => {

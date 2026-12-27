@@ -18,6 +18,7 @@ import {
   isMcpResourceToolName,
   isMcpToolName,
   mcpCodeModeMetadata,
+  mcpModelToolName,
   parseMcpToolName,
   resourceCodeModeMetadata,
 } from './mcp-tools.js'
@@ -218,9 +219,14 @@ export function resolveCodeModeToolMeta({
   prefixes,
   builtinNamespaces,
 }) {
-  const exposedName = CODEX_NESTED_TOOL_NAME_MAP.get(dshName) ?? dshName
+  const isMcp = isMcpToolName(dshName)
+  const exposedName = CODEX_NESTED_TOOL_NAME_MAP.get(dshName)
+    ?? (isMcp ? (mcpModelToolName(dshName) ?? dshName) : dshName)
   const rawDescription = String(description ?? '')
-  const { namespace, server } = namespaceForCodeModeName(exposedName)
+  const mcpParsed = isMcp ? parseMcpToolName(dshName) : undefined
+  const { namespace, server } = mcpParsed !== undefined
+    ? { namespace: mcpParsed.namespace, server: mcpParsed.server }
+    : namespaceForCodeModeName(exposedName)
   const { namespacePrefix, headerPrefix, functionPrefix } = resolveIndirectPrefixesForTool({
     name: dshName,
     namespace,
@@ -238,8 +244,8 @@ export function resolveCodeModeToolMeta({
     metadata = { description: rawDescription, ...NESTED_SUFFIX_METADATA.get(dshName) }
   } else if (isMcpResourceToolName(dshName)) {
     metadata = resourceCodeModeMetadata(dshName) ?? { description: rawDescription }
-  } else if (isMcpToolName(dshName)) {
-    const parsed = parseMcpToolName(dshName)
+  } else if (isMcp) {
+    const parsed = mcpParsed
     metadata = mcpCodeModeMetadata({
       name: dshName,
       description: rawDescription,

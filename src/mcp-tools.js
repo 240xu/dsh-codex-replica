@@ -23,6 +23,15 @@ export function isMcpLoaderName(name) {
   return typeof name === 'string' && name.startsWith(MCP_PREFIX) && name.endsWith(MCP_LOADER_SUFFIX)
 }
 
+// Codex's Responses API sanitizer:
+// codex-rs/codex-mcp/src/mcp/mod.rs sanitize_responses_api_tool_name keeps
+// only ASCII alphanumerics and `_`, replacing everything else (including
+// hyphens) with `_`, and falls back to `_` when nothing remains.
+export function sanitizeMcpToolNameComponent(value) {
+  const sanitized = String(value ?? '').replace(/[^A-Za-z0-9_]/g, '_')
+  return sanitized.length > 0 ? sanitized : '_'
+}
+
 export function parseMcpToolName(name, knownServers = []) {
   if (!isMcpToolName(name)) return undefined
   const rest = name.slice(MCP_PREFIX.length)
@@ -31,13 +40,99 @@ export function parseMcpToolName(name, knownServers = []) {
     .sort((left, right) => right.length - left.length)
   for (const server of servers) {
     if (rest.startsWith(`${server}__`) && rest.length > server.length + 2) {
-      return { server, namespace: `${MCP_PREFIX}${server}`, member: rest.slice(server.length + 2) }
+      const rawMember = rest.slice(server.length + 2)
+      return {
+        server,
+        namespace: `${MCP_PREFIX}${sanitizeMcpToolNameComponent(server)}`,
+        member: sanitizeMcpToolNameComponent(rawMember),
+        rawMember,
+      }
     }
   }
   const index = rest.indexOf('__')
   if (index <= 0 || index + 2 >= rest.length) return undefined
   const server = rest.slice(0, index)
-  return { server, namespace: `${MCP_PREFIX}${server}`, member: rest.slice(index + 2) }
+  const rawMember = rest.slice(index + 2)
+  return {
+    server,
+    namespace: `${MCP_PREFIX}${sanitizeMcpToolNameComponent(server)}`,
+    member: sanitizeMcpToolNameComponent(rawMember),
+    rawMember,
+  }
+}
+
+// Model-visible flat Code Mode identifier for one raw DSH MCP tool name.
+// Official code_mode identifiers already normalize every non-identifier
+// character to `_`; keeping the same rule here makes the exposed declaration
+// and dispatch lookup agree.
+export function mcpModelToolName(name, knownServers = []) {
+  const parsed = parseMcpToolName(name, knownServers)
+  if (parsed === undefined) return undefined
+  return `${parsed.namespace}__${parsed.member}`
+}
+
+function mcpLookupKeysForDefinition(name, knownServers = []) {
+  const parsed = parseMcpToolName(name, knownServers)
+  if (parsed === undefined) return undefined
+  const callKey = `${parsed.namespace}\u0000${parsed.member}`
+  const withDelimiter = `${parsed.namespace}__${parsed.member}`
+  const officialFlat = `${parsed.namespace}${parsed.member}`
+  const sanitizedFull = String(name).replace(/[^A-Za-z0-9_]/g, '_')
+  return { callKey, withDelimiter, officialFlat, sanitizedFull }
+}
+
+/**
+ * Build a reverse lookup from the model-visible sanitized MCP names to the
+ * exact host tool definition names. Sanitization is lossy (hyphens and
+ * underscores collide), so receive-side routing always consults the known
+ * tool definitions instead of guessing with replaceAll.
+ */
+export function buildMcpToolLookup(tools, knownServers = []) {
+  const byCall = new Map()
+  const byFlat = new Map()
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const rawName = tool?.name
+    if (!isMcpToolName(rawName)) continue
+    const keys = mcpLookupKeysForDefinition(rawName, knownServers)
+    if (keys === undefined) continue
+    if (!byCall.has(keys.callKey)) byCall.set(keys.callKey, rawName)
+    if (!byFlat.has(rawName)) byFlat.set(rawName, rawName)
+    for (const key of [keys.withDelimiter, keys.officialFlat, keys.sanitizedFull]) {
+      if (!byFlat.has(key)) byFlat.set(key, rawName)
+    }
+  }
+  return { byCall, byFlat }
+}
+
+export function resolveMcpToolCallName(tools, namespace, name, options = {}) {
+  if (typeof namespace !== 'string' || !namespace.startsWith(MCP_PREFIX)) return undefined
+  if (typeof name !== 'string' || name.length === 0) return undefined
+  const knownServers = Array.isArray(options.knownServers) ? options.knownServers : []
+  const lookup = options.lookup ?? buildMcpToolLookup(tools, knownServers)
+  const member = sanitizeMcpToolNameComponent(name)
+  const namespaces = [namespace]
+  const sanitizedNamespace = `${MCP_PREFIX}${sanitizeMcpToolNameComponent(namespace.slice(MCP_PREFIX.length))}`
+  if (sanitizedNamespace !== namespace) namespaces.push(sanitizedNamespace)
+  for (const candidate of namespaces) {
+    const found = lookup.byCall.get(`${candidate}\u0000${member}`)
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
+export function resolveMcpFlatToolName(tools, name, options = {}) {
+  if (typeof name !== 'string' || !isMcpToolName(name)) return undefined
+  const knownServers = Array.isArray(options.knownServers) ? options.knownServers : []
+  const lookup = options.lookup ?? buildMcpToolLookup(tools, knownServers)
+  const candidates = [
+    name,
+    name.replace(/[^A-Za-z0-9_]/g, '_'),
+  ]
+  for (const candidate of candidates) {
+    const found = lookup.byFlat.get(candidate)
+    if (found !== undefined) return found
+  }
+  return undefined
 }
 
 // Codex's built-in MCP resource tools (core/src/tools/handlers/mcp_resource_spec.rs).
@@ -581,7 +676,7 @@ export function mcpToolSearchText(tool, knownServers = [], options = {}) {
   const parts = []
   pushSearchPart(parts, `${parsed.namespace}${parsed.member}`)
   pushSearchPart(parts, parsed.member)
-  pushSearchPart(parts, parsed.member)
+  pushSearchPart(parts, parsed.rawMember)
   pushSearchPart(parts, parsed.server)
   pushSearchPart(parts, tool?.title)
   pushSearchPart(parts, tool?.description)
