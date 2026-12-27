@@ -31,14 +31,14 @@ test('mode commands update per-agent state', async () => {
   }
   const state = { modes: new Map() }
   registerModeCommands(ctx, state)
-  assert.deepEqual([...registered.keys()].sort(), ['codex-default', 'codex-plan', 'codex-review', 'plan'])
-  await registered.get('codex-plan').handler({ agent: { id: 'a1' } })
+  assert.deepEqual([...registered.keys()].sort(), ['plan', 'review'])
+  await registered.get('plan').handler({ agent: { id: 'a1' } })
   assert.equal(state.modes.get('a1'), 'plan')
-  await registered.get('codex-default').handler({ agent: { id: 'a1' } })
+  await registered.get('plan').handler({ agent: { id: 'a1' }, rawInput: 'off' })
   assert.equal(state.modes.get('a1'), 'default')
 })
 
-test('plan command steer messages carry an id and codex-review wakes the agent with followup', async () => {
+test('plan command steer messages carry an id and review wakes the agent with followup', async () => {
   const registered = new Map()
   const ctx = {
     get(name) {
@@ -66,7 +66,7 @@ test('plan command steer messages carry an id and codex-review wakes the agent w
   assert.equal(steered.length, 1)
   assert.equal(typeof steered[0].id, 'string')
   assert.equal(steered[0].content[0].text, 'build the feature')
-  const review = await registered.get('codex-review').handler({ agent, rawInput: 'focus on tests' })
+  const review = await registered.get('review').handler({ agent, rawInput: 'focus on tests' })
   assert.equal(followups.length, 1)
   assert.equal(typeof followups[0].id, 'string')
   assert.equal(followups[0].source.kind, 'codex-review')

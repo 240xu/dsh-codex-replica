@@ -142,20 +142,7 @@ export function resolveMode(agent, state) {
 export function registerModeCommands(ctx, state, options = {}) {
   const commands = ctx.commands ?? ctx.get?.('commands')
   if (commands === undefined) return
-  const define = (name, description, mode, text) => ({
-    definitionId: `@local/dsh-codex-replica/mode-${name}`,
-    name,
-    description,
-    handler: (invocation) => {
-      const agentId = invocation.agent?.id
-      if (agentId !== undefined) state.modes.set(String(agentId), mode)
-      return { kind: 'success', text }
-    },
-  })
-  const entries = [
-    define('codex-plan', 'Switch the Codex preset to Plan mode', 'plan', 'Codex Plan mode selected; applies from the next step.'),
-    define('codex-default', 'Switch the Codex preset to Default mode', 'default', 'Codex Default mode selected; applies from the next step.'),
-  ]
+  const entries = []
   // DSH adapters (including the SDK JSON-RPC server) only dispatch the
   // first-party built-in command identities. Register `plan` under the
   // built-in plan-mode definition id so `/plan` and `/plan off` work through
@@ -163,7 +150,7 @@ export function registerModeCommands(ctx, state, options = {}) {
   entries.push({
     definitionId: '@deepseek-ai/dsh-plan-mode',
     name: 'plan',
-    description: 'Enter or leave Codex Plan mode',
+    description: 'switch to Plan mode',
     input: { hint: '[off|message]' },
     handler: (invocation) => {
       const agentId = invocation.agent?.id
@@ -185,9 +172,9 @@ export function registerModeCommands(ctx, state, options = {}) {
     },
   })
   entries.push({
-    definitionId: '@local/dsh-codex-replica/mode-codex-review',
-    name: 'codex-review',
-    description: 'Review code changes using Codex review mode',
+    definitionId: '@local/dsh-codex-replica/review',
+    name: 'review',
+    description: 'review my current changes and find issues',
     input: { hint: '[--uncommitted | --base <branch> | --commit <sha> [--title <title>] | <instructions>]', attachments: false },
     handler: async (invocation) => {
       try {

@@ -17,7 +17,9 @@ import {
   isMcpResourceToolName,
   isMcpToolName,
   mcpCodeModeMetadata,
+  mcpModelToolName,
   parseMcpToolName,
+  resolveMcpFlatToolName,
   resourceCodeModeMetadata,
 } from './mcp-tools.js'
 import {
@@ -1969,9 +1971,9 @@ export function registerTools(ctx, config = {}) {
       const add = (name, description, tool) => {
         if (typeof name !== 'string' || name.length === 0) return
         if (nestedBlockedTools.has(name)) return
-        if (config.includeDshSkills === false && !hostSkillsReadEnabled()
-          && (name === 'skills__list' || name === 'skills__read')) return
-        const exposedName = nestedToolNameMap.get(name) ?? name
+        if (!hostSkillsReadEnabled() && (name === 'skills__list' || name === 'skills__read')) return
+        const exposedName = nestedToolNameMap.get(name)
+          ?? (isMcpToolName(name) ? (mcpModelToolName(name) ?? name) : name)
         const seenName = normalizeCodeModeIdentifier(exposedName)
         if (seen.has(seenName)) return
         seen.add(seenName)
@@ -2065,7 +2067,19 @@ export function registerTools(ctx, config = {}) {
       if (name === 'clock__curr_time') {
         return { current_time: `${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC` }
       }
-      const dshName = nestedToolDshName.get(name) ?? name
+      const resolveDshName = (nestedName) => {
+        const direct = nestedToolDshName.get(nestedName)
+        if (direct !== undefined) return direct
+        if (!isMcpToolName(nestedName)) return nestedName
+        let definitions = []
+        try {
+          definitions = exec?.agent !== undefined ? ctx.tools.getAll?.(exec.agent) : ctx.tools.getAll?.()
+        } catch {
+          definitions = []
+        }
+        return resolveMcpFlatToolName(Array.isArray(definitions) ? definitions : [], nestedName) ?? nestedName
+      }
+      const dshName = resolveDshName(name)
       const registeredNames = nestedRegisteredNames(exec)
       if (nestedMcpResourceTools.some((tool) => tool.name === dshName)
         && registeredNames !== undefined && !registeredNames.has(dshName)) {

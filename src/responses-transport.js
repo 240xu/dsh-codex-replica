@@ -90,6 +90,7 @@ import {
 } from './model-profiles.js'
 import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import {
+  buildMcpToolLookup,
   formatMcpToolSpecs,
   isMcpResourceToolName,
   isMcpToolName,
@@ -99,6 +100,8 @@ import {
   namespaceForFlatTool,
   normalizeMcpSchema,
   parseMcpToolName,
+  resolveMcpFlatToolName,
+  resolveMcpToolCallName,
 } from './mcp-tools.js'
 import { proxyFetch, resolveSubscriptionAuth, resolveSubscriptionProxy, subscriptionEndpoint, subscriptionHeaders } from './subscription-auth.js'
 import {
@@ -1469,7 +1472,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const supportsAudio = Array.isArray(modelProfile?.inputModalities)
     && modelProfile.inputModalities.includes('audio')
   const dshSkills = config.includeDshSkills === false ? [] : dshSkillsFromMessages(options.messages)
-  const pathlessSkills = dshSkills.some((skill) => skill.filePath === undefined)
+  const pathlessSkills = dshSkills.some((skill) => skill.filePath === undefined && skill.unmirrored === true)
   const pathlessHostSkills = config.pathlessHostSkills === true
   const hostSkillsRead = config.hostSkillsRead === true || pathlessHostSkills
   const skillsToolsVisible = (pathlessSkills || hostSkillsRead) && config.skillsInstructions !== false
@@ -1971,6 +1974,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     'codex-content-filter',
     'codex-goal-budget',
     'codex-goal-objective',
+    'codex-user-goal',
   ])
   const isRealUserMessage = (message) => message?.role === 'user'
     && !syntheticUserSourceKinds.has(message?.source?.kind)
@@ -1984,6 +1988,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     MODEL_SWITCH_SOURCE_KIND,
     'codex-goal-budget',
     'codex-goal-objective',
+    'codex-user-goal',
     'subagent-settled',
     'agent-message',
   ])
@@ -1997,6 +2002,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     MODEL_SWITCH_SOURCE_KIND,
     'codex-goal-budget',
     'codex-goal-objective',
+    'codex-user-goal',
   ])
   const turnByMessageId = new Map()
   if (Array.isArray(config.__sessionTurnEvents)) {
@@ -3589,6 +3595,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       && message?.source?.kind !== 'codex-hook'
       && message?.source?.kind !== 'codex-goal-budget'
       && message?.source?.kind !== 'codex-goal-objective'
+      && message?.source?.kind !== 'codex-user-goal'
       && message?.source?.kind !== 'codex-hook-prompt'
       // Codex injects multi-agent traffic without starting a new user turn.
       && message?.source?.kind !== 'agent-message'
@@ -4847,6 +4854,10 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
   }
   const FLAT_NAMESPACE_PREFIXES = new Set(['functions', 'clock', 'collaboration', 'multi_agent_v1', 'goals', 'message_user'])
+  const mcpToolDefinitions = Array.isArray(options.tools)
+    ? options.tools
+    : (Array.isArray(options.toolHistory?.tools) ? options.toolHistory.tools : [])
+  const mcpToolLookup = buildMcpToolLookup(mcpToolDefinitions)
   const normalizeToolName = (item, fallback) => {
     let name = String(item?.name ?? fallback ?? '')
     const explicitNamespace = typeof item?.namespace === 'string' && item.namespace.length > 0
@@ -4858,13 +4869,24 @@ export async function* streamResponses(ctx, options, config = {}) {
         const [, prefix, member] = dotted
         if (FLAT_NAMESPACE_PREFIXES.has(prefix)) name = member
         else if (prefix === 'skills') name = `skills__${member}`
-        else if (prefix.startsWith('mcp__')) name = `${prefix}__${member}`
+        else if (prefix.startsWith('mcp__')) {
+          name = resolveMcpToolCallName(mcpToolDefinitions, prefix, member, { lookup: mcpToolLookup })
+            ?? `${prefix}__${member}`
+        }
+      } else if (isMcpToolName(name)) {
+        name = resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: mcpToolLookup }) ?? name
       }
     } else {
       const namespace = explicitNamespace ?? CODEX_NAMESPACES.get(name)?.name
       if (name.startsWith(`${namespace}.`)) name = name.slice(namespace.length + 1)
       if (namespace.startsWith('mcp__')) {
-        if (!name.startsWith(`${namespace}__`)) name = `${namespace}__${name}`
+        if (name.startsWith(`${namespace}__`)) {
+          name = resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: mcpToolLookup }) ?? name
+        } else {
+          const resolved = resolveMcpToolCallName(mcpToolDefinitions, namespace, name, { lookup: mcpToolLookup })
+          if (resolved !== undefined) name = resolved
+          else if (!name.startsWith(`${namespace}__`)) name = `${namespace}__${name}`
+        }
       } else if (namespace === 'skills') {
         if (!name.startsWith('skills__')) name = `skills__${name}`
       } else if (namespace === 'image_gen') {

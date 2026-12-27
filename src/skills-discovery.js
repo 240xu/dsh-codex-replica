@@ -11,7 +11,7 @@
 
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   isYamlScalar,
   parseYamlDocument,
@@ -2029,6 +2029,13 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
         inputOrder: entry.inputOrder,
       })
     } else {
+      const mirrorRoot = join(String(codexHome), 'skills', '.dsh-skills')
+      const resolvedMirrorRoot = resolve(mirrorRoot)
+      const resolvedFilePath = resolve(entry.filePath)
+      const rootPath = resolvedFilePath === resolvedMirrorRoot
+        || resolvedFilePath.startsWith(`${resolvedMirrorRoot}${sep}`)
+        ? mirrorRoot
+        : dirname(entry.filePath)
       dshRows.push({
         kind: 'dsh-file',
         name: entry.name,
@@ -2036,7 +2043,7 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
         scopeRank: entry.scopeRank,
         canonicalPath: entry.canonicalPath,
         filePath: entry.filePath,
-        rootPath: dirname(entry.filePath),
+        rootPath,
         inputOrder: entry.inputOrder,
       })
     }
@@ -2149,7 +2156,11 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
     } else {
       const root = rootByKey.get(rootSlashTrimmed(row.rootPath))
         ?? rootByKey.get(canonicalPath(row.rootPath))
-      const file = basename(row.filePath) || SKILL_FILE
+      let file = basename(row.filePath) || SKILL_FILE
+      if (row.kind === 'dsh-file' && typeof row.rootPath === 'string' && row.rootPath.length > 0) {
+        const rel = relative(row.rootPath, row.filePath).replaceAll('\\', '/')
+        if (rel.length > 0 && !rel.startsWith('../')) file = rel
+      }
       locator = `${root.name}/${file}`
       usedRoots.add(root.name)
     }

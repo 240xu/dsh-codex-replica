@@ -234,7 +234,7 @@ test('codex-review command and context fallback resolve target prompts identical
     registerModeCommands(commandCtx, state, { resolveCwd: async () => repo.dir })
     const followups = []
     const agent = { id: 'a1', session: { header: { cwd: repo.dir } }, followup(message) { followups.push(message) }, steer() {} }
-    const handler = registered.get('codex-review').handler
+    const handler = registered.get('review').handler
     const ok = await handler({ agent, rawInput: ' --base main' })
     assert.equal(ok.kind, 'success')
     assert.equal(followups.length, 1)
@@ -282,7 +282,7 @@ test('empty and whitespace reviewModel interrupt command and fallback reviews wi
       effect(fn) { return fn() },
     }
     registerModeCommands(commandCtx, { modes: new Map() }, { resolveCwd: async () => repo.dir })
-    const handler = registered.get('codex-review').handler
+    const handler = registered.get('review').handler
     const followups = []
     const appendedEvents = []
     const agent = {

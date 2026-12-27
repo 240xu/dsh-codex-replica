@@ -19,11 +19,13 @@ export function dshSkillsFromMessages(messages) {
       const description = typeof entry.description === 'string' ? entry.description : ''
       const filePath = typeof entry.filePath === 'string' && entry.filePath.length > 0 ? entry.filePath : undefined
       const source = typeof entry.source === 'string' && entry.source.length > 0 ? entry.source : undefined
+      const unmirrored = entry.unmirrored === true
       validated.push({
         name: entry.name,
         description,
         ...(filePath === undefined ? {} : { filePath }),
         ...(source === undefined ? {} : { source }),
+        ...(unmirrored ? { unmirrored: true } : {}),
       })
     }
     entries = validated

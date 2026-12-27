@@ -35,14 +35,14 @@ test('classic deferred MCP tools stay out of top-level tools and appear in defer
   assert.equal(body.tools.some((tool) => tool.type === 'namespace'), false)
   const developer = body.input.find((item) => item.role === 'developer' && item.content.some((part) => part.text.startsWith('<tools>')))
   const toolsText = developer.content.find((part) => part.text.startsWith('<tools>')).text
-  assert.match(toolsText, /- mcp__chrome-devtools\n/)
-  assert.match(toolsText, /- mcp__open-design\n/)
+  assert.match(toolsText, /- mcp__chrome_devtools\n/)
+  assert.match(toolsText, /- mcp__open_design\n/)
   const output = body.input.find((item) => item.type === 'tool_search_output')
   assert.ok(output)
-  const mcpNamespace = output.tools.find((entry) => entry.name === 'mcp__open-design')
+  const mcpNamespace = output.tools.find((entry) => entry.name === 'mcp__open_design')
   assert.ok(mcpNamespace)
   assert.equal(mcpNamespace.type, 'namespace')
-  assert.equal(mcpNamespace.description, 'Tools in the mcp__open-design namespace.')
+  assert.equal(mcpNamespace.description, 'Tools in the mcp__open_design namespace.')
   const getFile = mcpNamespace.tools.find((entry) => entry.name === 'get_file')
   assert.ok(getFile)
   assert.equal(getFile.defer_loading, true)
@@ -109,13 +109,14 @@ test('classic direct MCP tools serialize as namespace declarations and history r
       ...mcpTools,
     ],
   }, config)
-  const namespace = body.tools.find((tool) => tool.name === 'mcp__open-design')
+  const namespace = body.tools.find((tool) => tool.name === 'mcp__open_design')
   assert.ok(namespace)
   assert.equal(namespace.type, 'namespace')
   assert.deepEqual(namespace.tools.map((tool) => tool.name), ['get_file', 'list_files'])
   assert.equal(body.tools.some((tool) => tool.name === 'mcp__open-design__get_file'), false)
+  assert.equal(body.tools.some((tool) => tool.name === 'mcp__open_design__get_file'), false)
   const call = body.input.find((item) => item.type === 'function_call' && item.call_id === 'call_mcp')
-  assert.equal(call.namespace, 'mcp__open-design')
+  assert.equal(call.namespace, 'mcp__open_design')
   assert.equal(call.name, 'get_file')
   const output = body.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_mcp')
   assert.ok(output)
@@ -124,7 +125,7 @@ test('classic direct MCP tools serialize as namespace declarations and history r
     .flatMap((item) => item.content)
     .find((part) => part.text.startsWith('<tools>'))?.text
   assert.ok(toolsText)
-  assert.equal(toolsText.includes('- mcp__open-design:'), false)
+  assert.equal(toolsText.includes('- mcp__open_design:'), false)
 })
 
 test('RLite MCP tools stay out of additional_tools, appear in deferred namespace context, and replay with namespace', () => {
@@ -157,10 +158,10 @@ test('RLite MCP tools stay out of additional_tools, appear in deferred namespace
   assert.equal(allAdditionalNames.some((name) => name.startsWith('mcp__')), false)
   const developer = body.input.find((item) => item.role === 'developer' && Array.isArray(item.content) && item.content.some((part) => part.text.startsWith('<tools>')))
   const toolsText = developer.content.find((part) => part.text.startsWith('<tools>')).text
-  assert.match(toolsText, /- mcp__chrome-devtools\n/)
-  assert.match(toolsText, /- mcp__open-design\n/)
+  assert.match(toolsText, /- mcp__chrome_devtools\n/)
+  assert.match(toolsText, /- mcp__open_design\n/)
   const call = body.input.find((item) => item.type === 'function_call' && item.call_id === 'call_mcp')
-  assert.equal(call.namespace, 'mcp__open-design')
+  assert.equal(call.namespace, 'mcp__open_design')
   assert.equal(call.name, 'get_file')
 })
 
@@ -172,9 +173,9 @@ test('incoming Responses Lite namespace function calls flatten to DSH MCP tool n
   globalThis.fetch = async (_url, init) => {
     captured.push(JSON.parse(init.body))
     return sseResponse([
-      { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call_mcp', namespace: 'mcp__open-design', name: 'get_file', arguments: '' } },
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call_mcp', namespace: 'mcp__open_design', name: 'get_file', arguments: '' } },
       { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"file_id":"f1"}' },
-      { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', call_id: 'call_mcp', namespace: 'mcp__open-design', name: 'get_file', arguments: '{"file_id":"f1"}' } },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', call_id: 'call_mcp', namespace: 'mcp__open_design', name: 'get_file', arguments: '{"file_id":"f1"}' } },
       { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
     ])
   }
