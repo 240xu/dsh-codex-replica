@@ -2057,6 +2057,87 @@ provider.
    configured stock provider. Official `gpt-6.x`/`gpt-5.6` models automatically
    use the Responses Lite envelope; `gpt-5.5` uses the classic shape.
 
+## Codex Replica R7 严格对齐更新
+
+本节记录 R7 轮恢复后的严格对齐修复与最终保留残差。官方对照为固定版本
+Codex CLI v0.179.0（`def35dcf1e9d26e96d542cbe87d9db15d088cb6b`），全部差分在本地
+mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访问真实外网或
+账号凭据；DSH 侧为 0.3.0-rc.3。
+
+### 已修复并对齐
+
+- **Code Mode**：同步/重复 `yield`、嵌套参数校验字符串错误、栈帧过滤、顶层畸形/空参数、
+  unified exec result 字段顺序与 `original_token_count` 与官方对齐；`edge-malformed-args`、
+  `edge-empty-args`、`rlite-sync-yield`、`rlite-plan-mode-yield` 差分通过。
+- **协议 ID**：outbound header、`client_metadata`、`prompt_cache_key`、
+  `x-codex-turn-metadata`、`context_window_id` 以及 auxiliary/review/subagent 请求统一映射为
+  确定性 UUIDv7；`installation_id` 为确定性 UUIDv4；子代理 `agent_id` 与 manual compaction
+  turn id 使用 UUIDv7，保持跨字段一致；shadow transcript 的 session/thread/usage/turn
+  attribution id 经 `protocolUuid` 与 wire 请求一致（旧 `codex-<uuidv4>` 可稳定映射），
+  内部 DSH session key 保持 raw。
+- **Hooks**：子代理 `UserPromptSubmit`、`SubagentStop` parent `permission_mode`、父策略传子
+  transcript、`wait_agent` → `multi_agent_v1wait_agent`、`tool_search` 跳过、stdin key 顺序、
+  `SubagentStart.turn_id` 全链路一致；压缩与 token-budget reset 路径均为
+  `PreCompact → PostCompact → SessionStart(compact) → UserPromptSubmit`；`SessionEnd` hook
+  在进程/插件 dispose 前被等待完成；只读 session 不再错误补发
+  `active_permission_profile`/`thread_settings_applied`。
+- **影子 transcript**：初始/摘要合成消息 UUIDv7（压缩摘要助手消息使用模型响应 item id，
+  如 `msg_ok`）；`token_usage_record` 使用裸 root/thread id、response_id 去重、子代理
+  `root_turn_id` 一致；`CollabAgentToolCall` 字段、`task_complete` 计时字段、B4 子代理
+  metadata、`<subagent_notification>` 告知、父会话 `<subagents>` world_state patch 时机、
+  嵌套 subagent 直接父 id、V2 spawn/wait task path → thread id（限定当前 root）、
+  压缩后错误路径清理未消费的 SessionStart(compact) 源。
+- **并行工具批次**：PostToolUse 快照聚合同批 item_completed；只等待已开始的兄弟调用
+  （pre-execute 拒绝、审批拒绝或并发池上限不再空等 30s 超时）；混合 parallel/exclusive
+  批次不误抑制已完成兄弟输出；首个快照 15 行、官方 16 行分支的第二个 PostToolUse 快照为
+  `item(echo) → item(err) → fco(echo)`（Stop 为 `item → item → fco → fco`）。
+- **Node 兼容**：`protocol-ids.js` 改为运行时检测 `crypto.randomUUIDv7`，避免 Node 22
+  静态命名导入在链接期失败。
+
+### 验证记录
+
+- 离线全量测试：**1226/1226 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+  **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
+- Hooks 官方差分：最终提交 `ab0d74d` 上 **35/35 PASS**（3 路并行）；候选 `c115f64`
+  同样 35/35 PASS。`hooks-transcript` 在 `c115f64` 的额外 5 次稳定性运行中 4 PASS /
+  1 FAIL，唯一失败来自官方异步写盘造成的 PreToolUse `token_usage_record` 快照竞态
+  （失败后重跑 2/2 PASS，属非结构性波动；`ab0d74d` 初跑 PASS）。
+- 核心官方差分：`default`（双模型）、`followup`、`model-switch-classic`、`hooks-subagent`、
+  `hooks-transcript`、`compaction-manual`、`shadow-compaction-auto`、
+  `shadow-token-budget-fallback-reminder`、`toolsearch`、`classic-multiagent`、
+  `rlite-multiagent-messages`、`rlite-multiagent-config-role-fork-all`、`rlite-alltools`、
+  `skills`、`repo-skills`、`review --model gpt-5.5` 共 16/16 PASS；MCP baselines/flows/content
+  5/5 PASS；自定义边界场景 4/5 PASS（`rlite-nested-tool-errors` 仅余
+  `chunk_id`/`wall_time_seconds`/`current_time` 动态值，归一化后完全一致）。
+- 独立 deephooks 复核（`ab0d74d`）：stdin 官方 23 / 复刻 21 条，未配对仅官方
+  `SessionStart(resume)` 驱动产物，配对差异仅随机 nickname；A1–A6/B9 无回归；A3 顺序与
+  `SubagentStart.turn_id` 一致；B1–B9 通过（R2 第二次 PostToolUse 顺序已与官方 16 行分支
+  逐项一致）；transcript 字段级对比除约定噪声与官方 15/16 行竞态分支外无新增结构差异。
+- Fresh-eyes 终审：P1（并行批次空等、shadow id 未走协议映射）与 P2 全部修复并复探；
+  最终结论“可以发布”。
+
+### 保留残差（诚实记录）
+
+- API-key 路由经 Node fetch 仍发送 `accept-language: *`、`connection: keep-alive`、
+  `sec-fetch-mode: cors` 三个传输头；订阅 `proxyFetch` 路由不发（undici 拒绝显式
+  `connection` 空值）。请求体与功能头不受影响。
+- 确定性 UUIDv7 仅满足 UUIDv7 形态与稳定性，不保证时间递增（新生成的子代理/manual
+  compaction id 使用时间有序的 `randomUUIDv7`）。
+- Hooks stdin 根 `session_id` 与 shadow `transcript_path` 保留 DSH `codex-<uuid>` 与插件
+  私有 `hook_outputs` 路径；影子 transcript 内部的 session_meta/thread/usage id 已映射为
+  裸 UUIDv7。如此避免破坏 DSH 内部 session 关联与清理路径。
+- 随机 agent nickname、动态时间/耗时、`Chunk ID`/`Wall time`/`current_time`、权限路径
+  hash、`model_provider` 配置命名、token 估算数值按规范化或噪声排除；MCP `[redacted]`
+  是防凭据泄露的有意安全边界，未为 parity 去掉。
+- `history_initialization` 为官方会话级常量（New/Cleared/Resumed/Forked →
+  new/cleared/cold_resume/supplied_history）；官方 parity 中 followup 显示 `cold_resume`
+  来自官方 `codex exec resume` 新进程驱动，DSH 进程内 follow-up 保持 `new` 属语义正确，
+  未改成 `cold_resume`。
+- 官方 `hooks-transcript` 的 PreToolUse 快照存在官方异步持久化竞态（同场景偶发包含/
+  不含 `token_usage_record`），DSH 按常见稳态顺序生成，无法同时匹配两种时序；官方并行
+  第二个 PostToolUse 亦有偶发 15/16 行分支，DSH 对齐其 16 行结构。
+- 未做真实账号联调；本机运行版/profile/宿主未在本轮改动或部署。
+
 ## Files
 
 - `index.js` — host plugin: context + tools registration
@@ -2103,4 +2184,4 @@ provider.
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 696 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1226 passing)
