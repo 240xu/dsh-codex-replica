@@ -239,7 +239,7 @@ test('token_usage_record advances response_id after compaction and child records
     events.push(b.append('turn/start', { turn: 2 }))
     events.push(b.append('user/message', { id: 'u-2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'two' }] }))
     ensureShadowTranscript(session, optionsFor(dir, outputs, { responseId: 'resp_mock_3' }))
-    rememberCompactionResponseId(ROOT_RAW, 'resp_mock_3', { hookOutputDir: outputs })
+    rememberCompactionResponseId(ROOT_RAW, 'resp_mock_3', { hookOutputDir: outputs }, 'msg_summary_1')
     events.push(b.append('compaction/start', { compactionId: 'c1', turn: 2 }))
     events.push(b.append('compaction/summary', {
       compactionId: 'c1',
@@ -259,6 +259,15 @@ test('token_usage_record advances response_id after compaction and child records
     ])
     const compacted = entries.find((entry) => entry.type === 'compacted').payload
     assert.equal(compacted.latest_token_usage_record.response_id, 'resp_mock_3')
+    const summaryMessage = entries.find((entry) =>
+      entry.type === 'response_item'
+      && entry.payload?.type === 'message'
+      && entry.payload?.role === 'assistant'
+      && entry.payload?.content?.some?.((part) => part?.text === 'SUMMARY'))
+    assert.equal(summaryMessage?.payload?.id, 'msg_summary_1')
+    const replacementSummary = compacted.replacement_history?.find((item) =>
+      item?.content?.some?.((part) => typeof part?.text === 'string' && part.text.includes('SUMMARY')))
+    assert.match(replacementSummary?.id ?? '', /^msg_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
     assert.equal(compacted.latest_token_usage_record.thread_id, ROOT_BARE)
     assert.equal(compacted.latest_token_usage_record.session_id, ROOT_BARE)
     for (const entry of entries.filter((item) => item.type === 'token_usage_record')) {

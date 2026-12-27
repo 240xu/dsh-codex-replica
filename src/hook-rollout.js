@@ -60,6 +60,7 @@ const COMPACT_USER_MESSAGE_MAX_TOKENS = 20_000
 const APPROX_BYTES_PER_TOKEN = 4
 const standaloneCompactionTurnIds = new Map()
 const compactionResponseIds = new Map()
+const compactionSummaryMessageIds = new Map()
 const shadowStates = new Map()
 const lastTurnStateBySession = new Map()
 
@@ -239,14 +240,17 @@ function compactionResponseSidecarPath(sessionId, options = {}) {
   return join(root, '.state', 'compaction-response-ids', `${safeComponent(sessionId)}.json`)
 }
 
-function readPersistedCompactionResponseIds(sessionId, options = {}) {
+function readPersistedCompactionSidecar(sessionId, options = {}) {
   const path = compactionResponseSidecarPath(sessionId, options)
   try {
     if (!existsSync(path)) return undefined
     const parsed = JSON.parse(readFileSync(path, 'utf8'))
     const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.responseIds) ? parsed.responseIds : undefined)
     if (list === undefined) return undefined
-    return list.map((entry) => (typeof entry === 'string' && entry.length > 0 ? entry : null))
+    const responseIds = list.map((entry) => (typeof entry === 'string' && entry.length > 0 ? entry : null))
+    const summaryMessageIds = (Array.isArray(parsed?.summaryMessageIds) ? parsed.summaryMessageIds : [])
+      .map((entry) => (typeof entry === 'string' && entry.length > 0 ? entry : null))
+    return { responseIds, summaryMessageIds }
   } catch {
     return undefined
   }
@@ -255,9 +259,16 @@ function readPersistedCompactionResponseIds(sessionId, options = {}) {
 function persistCompactionResponseIds(sessionId, list, options = {}) {
   const path = compactionResponseSidecarPath(sessionId, options)
   const tempPath = `${path}.tmp-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+  const summaryMessageIds = compactionSummaryMessageIds.get(String(sessionId ?? '')) ?? []
+  const paddedSummaryMessageIds = list.map((_, index) => summaryMessageIds[index] ?? null)
+  const includeSummaryMessageIds = paddedSummaryMessageIds.some((entry) => typeof entry === 'string' && entry.length > 0)
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    writeFileSync(tempPath, `${JSON.stringify({ version: 1, responseIds: list })}\n`, { encoding: 'utf8', mode: 0o600 })
+    writeFileSync(tempPath, `${JSON.stringify({
+      version: 1,
+      responseIds: list,
+      ...(includeSummaryMessageIds ? { summaryMessageIds: paddedSummaryMessageIds } : {}),
+    })}\n`, { encoding: 'utf8', mode: 0o600 })
     try { chmodSync(tempPath, 0o600) } catch { /* best effort */ }
     renameSync(tempPath, path)
     try { chmodSync(path, 0o600) } catch { /* best effort */ }
@@ -271,15 +282,25 @@ function hydrateCompactionResponseIds(sessionId, options = {}) {
   const id = String(sessionId ?? '')
   if (id.length === 0) return []
   let list = compactionResponseIds.get(id)
-  const persisted = readPersistedCompactionResponseIds(id, options)
-  if (persisted !== undefined && (list === undefined || persisted.length > list.length)) {
-    list = persisted
+  let summaryList = compactionSummaryMessageIds.get(id)
+  const persisted = readPersistedCompactionSidecar(id, options)
+  if (persisted !== undefined && (list === undefined || persisted.responseIds.length > list.length)) {
+    list = persisted.responseIds
     compactionResponseIds.set(id, list)
+    if (summaryList === undefined || persisted.summaryMessageIds.length > summaryList.length) {
+      summaryList = persisted.summaryMessageIds
+      compactionSummaryMessageIds.set(id, summaryList)
+    }
   }
   if (list === undefined) {
     list = []
     compactionResponseIds.set(id, list)
   }
+  if (summaryList === undefined) {
+    summaryList = []
+    compactionSummaryMessageIds.set(id, summaryList)
+  }
+  while (summaryList.length < list.length) summaryList.push(null)
   return list
 }
 
@@ -289,13 +310,16 @@ function compactionResponseOptions(hookOutputDirOrOptions) {
   return {}
 }
 
-/** Record the response id of a completed compaction model request. */
-export function rememberCompactionResponseId(sessionId, responseId, hookOutputDirOrOptions = undefined) {
+/** Record the response id and optional summary message item id of a completed compaction request. */
+export function rememberCompactionResponseId(sessionId, responseId, hookOutputDirOrOptions = undefined, summaryMessageId = undefined) {
   const id = String(sessionId ?? '')
   if (id.length === 0) return
   const hookOptions = compactionResponseOptions(hookOutputDirOrOptions)
   const list = hydrateCompactionResponseIds(id, hookOptions)
   list.push(typeof responseId === 'string' && responseId.length > 0 ? responseId : null)
+  const summaryList = compactionSummaryMessageIds.get(id) ?? []
+  summaryList.push(typeof summaryMessageId === 'string' && summaryMessageId.length > 0 ? summaryMessageId : null)
+  compactionSummaryMessageIds.set(id, summaryList)
   persistCompactionResponseIds(id, list, hookOptions)
 }
 
@@ -307,9 +331,24 @@ export function compactionResponseIdFor(sessionId, index, hookOutputDirOrOptions
   return list[index] ?? null
 }
 
+export function compactionSummaryMessageIdFor(sessionId, index, hookOutputDirOrOptions = undefined) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return null
+  const hookOptions = compactionResponseOptions(hookOutputDirOrOptions)
+  hydrateCompactionResponseIds(id, hookOptions)
+  const list = compactionSummaryMessageIds.get(id) ?? []
+  const value = list[index]
+  return typeof value === 'string' && value.length > 0 ? value : null
+}
+
 export function clearCompactionResponseIds(sessionId) {
-  if (sessionId === undefined || sessionId === null) compactionResponseIds.clear()
-  else compactionResponseIds.delete(String(sessionId))
+  if (sessionId === undefined || sessionId === null) {
+    compactionResponseIds.clear()
+    compactionSummaryMessageIds.clear()
+  } else {
+    compactionResponseIds.delete(String(sessionId))
+    compactionSummaryMessageIds.delete(String(sessionId))
+  }
 }
 
 function iso(timestampMs) {
@@ -3177,6 +3216,7 @@ function buildRolloutEntries(session, options = {}) {
       const summaryIndex = compactionSummaryIndex
       compactionSummaryIndex += 1
       const responseId = compactionResponseIdFor(sessionId, summaryIndex, options)
+      const summaryMessageId = compactionSummaryMessageIdFor(sessionId, summaryIndex, options)
       activeCompaction.responseId = responseId
       const summaryModel = activeModel
       activeCompaction.summaryModel = summaryModel
@@ -3190,7 +3230,7 @@ function buildRolloutEntries(session, options = {}) {
         pushResponseItem(timestampMs, {
           type: 'message',
           status: 'completed',
-          id: syntheticMessageId(`shadow-compaction-summary\0${sessionId}\0${summaryIndex}`),
+          id: summaryMessageId ?? syntheticMessageId(`shadow-compaction-summary\0${sessionId}\0${summaryIndex}`),
           role: 'assistant',
           content: [{ type: 'output_text', text: summary, annotations: [] }],
           internal_chat_message_metadata_passthrough: responseItemMetadata(
@@ -3709,6 +3749,7 @@ export function disposeShadowTranscripts() {
   clearHookTurnIds()
   standaloneCompactionTurnIds.clear()
   compactionResponseIds.clear()
+  compactionSummaryMessageIds.clear()
 }
 
 export function shadowTranscriptPathFor(session, options = {}) {

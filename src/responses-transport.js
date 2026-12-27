@@ -4857,7 +4857,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     sessionState.contextWindowId = uuidFrom(`${String(options.sessionId)}:${sessionState.windowNumber}`)
     delete sessionState.compactionMetadata
   }
-  const recordCompactionCompletion = (responseId) => {
+  const recordCompactionCompletion = (responseId, summaryMessageId) => {
     if (compactionResponseRemembered) return
     compactionResponseRemembered = true
     advanceCompactionWindow()
@@ -4866,6 +4866,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         String(options.sessionId),
         responseId,
         { hookOutputDir: config.hookOutputDir },
+        summaryMessageId,
       )
     }
   }
@@ -5266,8 +5267,13 @@ export async function* streamResponses(ctx, options, config = {}) {
         return
       }
       if ((type === 'response.completed' || type === 'response.done') && options.purpose === 'compaction') {
+        const summaryMessageId = messageItems.find((entry) => typeof entry?.id === 'string' && entry.id.length > 0)?.id
+          ?? (Array.isArray(responseInfo.output)
+            ? responseInfo.output.find((item) => item?.type === 'message' && typeof item.id === 'string' && item.id.length > 0)?.id
+            : undefined)
         recordCompactionCompletion(
           typeof responseInfo.id === 'string' ? responseInfo.id : (modelHook?.latestResponseId ?? null),
+          summaryMessageId,
         )
       }
       let reason
