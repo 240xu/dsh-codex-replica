@@ -49,6 +49,7 @@ import {
   CODEX_NESTED_BLOCKED_TOOLS,
   CODEX_NESTED_TOOL_NAME_MAP,
   augmentCodeModeExecDescription,
+  rememberModelToolArgumentError,
   resolveCodeModeToolMeta,
   resolveDescriptionPrefixes,
   namespaceForCodeModeName,
@@ -5021,6 +5022,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           })
         } else {
           const args = String(item.arguments ?? '{}')
+          rememberModelToolArgumentError(options.sessionId, String(item.call_id ?? block.id), args)
           block.text = args
           push({
             type: 'block-end',
@@ -5174,6 +5176,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           })
         } else {
           const args = String(item?.arguments ?? block.text ?? '{}')
+          rememberModelToolArgumentError(options.sessionId, String(item?.call_id ?? block.id), args)
           block.text = args
           push({
             type: 'block-end',

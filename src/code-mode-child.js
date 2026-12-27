@@ -51,6 +51,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   const sendStoreHost = globalThis.__dshSendStore;
   const sendNotifyHost = globalThis.__dshSendNotify;
   const sendYieldHost = globalThis.__dshSendYield;
+  const setYieldResumeHost = globalThis.__dshSetYieldResume;
   const exitHost = globalThis.__dshRequestExit;
   const setTimerHost = globalThis.__dshSetTimer;
   const clearTimerHost = globalThis.__dshClearTimer;
@@ -63,6 +64,7 @@ const BOOTSTRAP_SOURCE = String.raw`
   delete globalThis.__dshSendStore;
   delete globalThis.__dshSendNotify;
   delete globalThis.__dshSendYield;
+  delete globalThis.__dshSetYieldResume;
   delete globalThis.__dshRequestExit;
   delete globalThis.__dshSetTimer;
   delete globalThis.__dshClearTimer;
@@ -75,6 +77,11 @@ const BOOTSTRAP_SOURCE = String.raw`
 
   const toolWaiters = new Map();
   let nextToolId = 1;
+  const yieldResolvers = [];
+  setYieldResumeHost(() => {
+    const resolvers = yieldResolvers.splice(0);
+    for (const resolve of resolvers) resolve();
+  });
   setToolResultHandlerHost((responseJson) => {
     let response;
     try { response = JSON.parse(responseJson); } catch { return; }
@@ -83,8 +90,16 @@ const BOOTSTRAP_SOURCE = String.raw`
     if (waiter === undefined) return;
     toolWaiters.delete(response.id);
     if (response.ok === true) waiter.resolve(response.value);
+    else if (response.stringError === true) waiter.reject(String(response.error ?? 'Tool call failed'));
     else waiter.reject(new Error(String(response.error ?? 'Tool call failed')));
   });
+
+  function yieldControl() {
+    return new Promise((resolve) => {
+      yieldResolvers.push(resolve);
+      sendYieldHost();
+    });
+  }
 
   function requestTool(name, input) {
     return new Promise((resolve, reject) => {
@@ -629,12 +644,167 @@ const BOOTSTRAP_SOURCE = String.raw`
     exit: { value: exitNow, enumerable: true, writable: true, configurable: true },
     setTimeout: { value: setTimeoutInContext, enumerable: true, writable: true, configurable: true },
     clearTimeout: { value: clearTimeoutInContext, enumerable: true, writable: true, configurable: true },
-    yield_control: { value: () => { sendYieldHost(); }, enumerable: true, writable: true, configurable: true },
+    yield_control: { value: yieldControl, enumerable: true, writable: true, configurable: true },
   });
 })()
 `
 
-function renderScriptError(error) {
+function rewriteYieldControlCalls(source) {
+  const text = String(source)
+  const calls = []
+  const regexAllowedAfter = new Set(['', '(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '+', '-', '*', '%', '^', '~', '<', '>', 'return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'new', 'yield', 'await', 'else', 'do'])
+  const skipString = (index, quote) => {
+    let cursor = index + 1
+    while (cursor < text.length) {
+      if (text[cursor] === '\\') cursor += 2
+      else if (text[cursor] === quote) return cursor + 1
+      else cursor += 1
+    }
+    return cursor
+  }
+  const skipLineComment = (index) => {
+    let cursor = index + 2
+    while (cursor < text.length && text[cursor] !== '\n') cursor += 1
+    return cursor
+  }
+  const skipBlockComment = (index) => {
+    const end = text.indexOf('*/', index + 2)
+    return end === -1 ? text.length : end + 2
+  }
+  const skipRegex = (index) => {
+    let cursor = index + 1
+    let inClass = false
+    while (cursor < text.length) {
+      const ch = text[cursor]
+      if (ch === '\\') {
+        cursor += 2
+        continue
+      }
+      if (ch === '[') inClass = true
+      else if (ch === ']') inClass = false
+      else if (ch === '/' && !inClass) {
+        cursor += 1
+        while (cursor < text.length && /[a-z]/i.test(text[cursor])) cursor += 1
+        return cursor
+      } else if (ch === '\n') {
+        return cursor
+      }
+      cursor += 1
+    }
+    return cursor
+  }
+  const skipTemplate = (index) => {
+    let cursor = index + 1
+    while (cursor < text.length) {
+      const ch = text[cursor]
+      if (ch === '\\') {
+        cursor += 2
+        continue
+      }
+      if (ch === '`') return cursor + 1
+      if (ch === '$' && text[cursor + 1] === '{') {
+        cursor += 2
+        let depth = 1
+        while (cursor < text.length && depth > 0) {
+          const inner = text[cursor]
+          if (inner === "'" || inner === '"') {
+            cursor = skipString(cursor, inner)
+            continue
+          }
+          if (inner === '`') {
+            cursor = skipTemplate(cursor)
+            continue
+          }
+          if (inner === '/' && text[cursor + 1] === '/') {
+            cursor = skipLineComment(cursor)
+            continue
+          }
+          if (inner === '/' && text[cursor + 1] === '*') {
+            cursor = skipBlockComment(cursor)
+            continue
+          }
+          if (inner === '{') depth += 1
+          else if (inner === '}') depth -= 1
+          cursor += 1
+        }
+        continue
+      }
+      cursor += 1
+    }
+    return cursor
+  }
+  let cursor = 0
+  let previous = ''
+  while (cursor < text.length) {
+    const ch = text[cursor]
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      cursor += 1
+      continue
+    }
+    if (ch === '/' && text[cursor + 1] === '/') {
+      cursor = skipLineComment(cursor)
+      continue
+    }
+    if (ch === '/' && text[cursor + 1] === '*') {
+      cursor = skipBlockComment(cursor)
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      cursor = skipString(cursor, ch)
+      previous = 'value'
+      continue
+    }
+    if (ch === '`') {
+      cursor = skipTemplate(cursor)
+      previous = 'value'
+      continue
+    }
+    if (ch === '/') {
+      if (regexAllowedAfter.has(previous)) {
+        cursor = skipRegex(cursor)
+        previous = 'value'
+      } else {
+        cursor += 1
+        previous = '/'
+      }
+      continue
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = cursor
+      cursor += 1
+      while (cursor < text.length && /[A-Za-z0-9_$]/.test(text[cursor])) cursor += 1
+      const word = text.slice(start, cursor)
+      if (word === 'yield_control' && previous !== '.' && previous !== '?.' && previous !== 'function' && previous !== 'await') {
+        let lookahead = cursor
+        while (lookahead < text.length && /\s/.test(text[lookahead])) lookahead += 1
+        if (text[lookahead] === '(') {
+          lookahead += 1
+          while (lookahead < text.length && /\s/.test(text[lookahead])) lookahead += 1
+          if (text[lookahead] === ')') calls.push(start)
+        }
+      }
+      previous = word
+      continue
+    }
+    if (/[0-9]/.test(ch)) {
+      while (cursor < text.length && /[0-9A-Za-z._]/.test(text[cursor])) cursor += 1
+      previous = 'value'
+      continue
+    }
+    previous = ch
+    cursor += 1
+  }
+  if (calls.length === 0) return text
+  let result = ''
+  let last = 0
+  for (const index of calls) {
+    result += text.slice(last, index) + 'await '
+    last = index
+  }
+  return result + text.slice(last)
+}
+
+function renderScriptError(error, maxExecMainLine) {
   try {
     if (error !== null && typeof error === 'object') {
       const name = typeof error.name === 'string' && error.name.length > 0 ? error.name : undefined
@@ -645,7 +815,15 @@ function renderScriptError(error) {
         const stack = typeof error.stack === 'string' ? error.stack : ''
         const frames = stack
           .split('\n')
-          .filter((line) => /\bexec_main\.mjs:\d+:\d+/.test(line))
+          .filter((line) => {
+            const match = /\bexec_main\.mjs:(\d+):(\d+)/.exec(line)
+            if (match === null) return false
+            if (typeof maxExecMainLine === 'number' && maxExecMainLine >= 0) {
+              const lineNumber = Number(match[1])
+              return lineNumber >= 1 && lineNumber <= maxExecMainLine
+            }
+            return true
+          })
         return frames.length > 0 ? `${heading}\n${frames.join('\n')}` : heading
       }
       const stack = typeof error.stack === 'string' ? error.stack : undefined
@@ -679,6 +857,7 @@ let started = false
 const activeHostTimers = new Map()
 let nextHostTimerId = 1
 let deliverToolResult = undefined
+let deliverYieldResume = undefined
 
 function sendMessage(message) {
   try {
@@ -691,6 +870,8 @@ function sendMessage(message) {
 function handleStart(message) {
   if (started) return
   started = true
+  const source = String(message.code ?? '')
+  const maxExecMainLine = source.split('\n').length
   const context = vm.createContext(vm.constants.DONT_CONTEXTIFY, {
     name: 'codex-exec',
     codeGeneration: { strings: false, wasm: false },
@@ -712,6 +893,9 @@ function handleStart(message) {
   }
   context.__dshSetToolResultHandler = (handler) => {
     if (typeof handler === 'function') deliverToolResult = handler
+  }
+  context.__dshSetYieldResume = (handler) => {
+    if (typeof handler === 'function') deliverYieldResume = handler
   }
   context.__dshSendOutput = (text) => {
     if (finished || typeof text !== 'string') return
@@ -753,7 +937,7 @@ function handleStart(message) {
       try {
         callback()
       } catch (error) {
-        if (!finished) finish({ type: 'done', ok: false, error: renderScriptError(error) })
+        if (!finished) finish({ type: 'done', ok: false, error: renderScriptError(error, maxExecMainLine) })
       }
     }, safeDelay)
     activeHostTimers.set(id, handle)
@@ -778,14 +962,17 @@ function handleStart(message) {
     return
   }
 
-  const source = String(message.code ?? '')
-  const wrapped = `(async () => {\n${source}\n})()`
+  const wrapSource = (code) => `(async () => {\n${code}\n})()`
   let script
   try {
-    script = new vm.Script(wrapped, { filename: 'exec_main.mjs', lineOffset: -1 })
+    script = new vm.Script(wrapSource(rewriteYieldControlCalls(source)), { filename: 'exec_main.mjs', lineOffset: -1 })
   } catch (error) {
-    finish({ type: 'done', ok: false, error: renderScriptError(error) })
-    return
+    try {
+      script = new vm.Script(wrapSource(source), { filename: 'exec_main.mjs', lineOffset: -1 })
+    } catch {
+      finish({ type: 'done', ok: false, error: renderScriptError(error, maxExecMainLine) })
+      return
+    }
   }
 
   Promise.resolve()
@@ -799,7 +986,7 @@ function handleStart(message) {
         finish({ type: 'done', ok: true })
         return
       }
-      finish({ type: 'done', ok: false, error: renderScriptError(error) })
+      finish({ type: 'done', ok: false, error: renderScriptError(error, maxExecMainLine) })
     })
 }
 
@@ -821,12 +1008,21 @@ process.on('message', (message) => {
   if (message === null || typeof message !== 'object') return
   if (message.type === 'start') {
     handleStart(message)
+  } else if (message.type === 'yield-resume') {
+    if (typeof deliverYieldResume === 'function') {
+      try { deliverYieldResume() } catch { /* context handler failure */ }
+    }
   } else if (message.type === 'tool-result') {
     if (typeof deliverToolResult !== 'function') return
     const response = {
       id: message.id,
       ok: message.ok === true,
-      ...(message.ok === true ? { value: message.value } : { error: String(message.error ?? 'Tool call failed') }),
+      ...(message.ok === true
+        ? { value: message.value }
+        : {
+            error: String(message.error ?? 'Tool call failed'),
+            ...(message.stringError === true ? { stringError: true } : {}),
+          }),
     }
     let responseJson
     try {

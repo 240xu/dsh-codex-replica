@@ -428,3 +428,296 @@ export function augmentCodeModeExecDescription(description, entries, config = {}
   for (const group of namedGroups) out.push(...renderGroupSections(group))
   return out.join('\n\n')
 }
+
+// Strict function-argument parsing for Codex-compatible model-visible errors.
+// Official Codex parses function_call arguments with serde_json and exposes
+// messages such as "failed to parse function arguments: trailing comma at
+// line 1 column 20"; nested Code Mode tool calls use the same serde errors for
+// schema validation (for example `cmd: 123` or a missing required field).
+// This small parser tracks token end offsets so line/column positions match
+// serde_json for both malformed JSON and field type errors.
+
+function serdePosition(text, offset) {
+  let line = 1
+  let lineStart = 0
+  const end = Math.max(0, Math.min(text.length, offset))
+  for (let index = 0; index < end; index += 1) {
+    if (text.charCodeAt(index) === 10) {
+      line += 1
+      lineStart = index + 1
+    }
+  }
+  return { line, column: end - lineStart }
+}
+
+function serdeFail(message, offset) {
+  const error = new Error(message)
+  error.serdeOffset = offset
+  throw error
+}
+
+function skipJsonWhitespace(text, index) {
+  let cursor = index
+  while (cursor < text.length) {
+    const code = text.charCodeAt(cursor)
+    if (code === 32 || code === 9 || code === 10 || code === 13) cursor += 1
+    else break
+  }
+  return cursor
+}
+
+function parseJsonStringNode(text, start) {
+  let cursor = start + 1
+  let value = ''
+  while (cursor < text.length) {
+    const ch = text[cursor]
+    if (ch === '"') {
+      cursor += 1
+      return { kind: 'string', start, end: cursor, value }
+    }
+    if (ch === '\\') {
+      cursor += 1
+      if (cursor >= text.length) serdeFail('EOF while parsing a string', cursor)
+      const esc = text[cursor]
+      if (esc === '"' || esc === '\\' || esc === '/') { value += esc; cursor += 1; continue }
+      if (esc === 'b') { value += '\b'; cursor += 1; continue }
+      if (esc === 'f') { value += '\f'; cursor += 1; continue }
+      if (esc === 'n') { value += '\n'; cursor += 1; continue }
+      if (esc === 'r') { value += '\r'; cursor += 1; continue }
+      if (esc === 't') { value += '\t'; cursor += 1; continue }
+      if (esc === 'u') {
+        const hex = text.slice(cursor + 1, cursor + 5)
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) serdeFail('invalid unicode code point', cursor + 1)
+        value += String.fromCharCode(Number.parseInt(hex, 16))
+        cursor += 5
+        continue
+      }
+      serdeFail('invalid escape', cursor + 1)
+    }
+    const code = text.charCodeAt(cursor)
+    if (code < 0x20) serdeFail('control character (\\u0000-\\u001F) found while parsing a string', cursor + 1)
+    value += ch
+    cursor += 1
+  }
+  serdeFail('EOF while parsing a string', cursor)
+}
+
+function parseJsonNumberNode(text, start) {
+  let cursor = start
+  if (text[cursor] === '-') cursor += 1
+  if (cursor >= text.length) serdeFail('EOF while parsing a value', cursor)
+  if (text[cursor] === '0') {
+    cursor += 1
+    if (cursor < text.length && text[cursor] >= '0' && text[cursor] <= '9') {
+      serdeFail('invalid number', cursor + 1)
+    }
+  } else if (text[cursor] >= '1' && text[cursor] <= '9') {
+    while (cursor < text.length && text[cursor] >= '0' && text[cursor] <= '9') cursor += 1
+  } else {
+    serdeFail('expected value', cursor + 1)
+  }
+  let isInteger = true
+  if (text[cursor] === '.') {
+    isInteger = false
+    cursor += 1
+    if (cursor >= text.length) serdeFail('EOF while parsing a value', cursor)
+    if (text[cursor] < '0' || text[cursor] > '9') serdeFail('invalid number', cursor + 1)
+    while (cursor < text.length && text[cursor] >= '0' && text[cursor] <= '9') cursor += 1
+  }
+  if (text[cursor] === 'e' || text[cursor] === 'E') {
+    isInteger = false
+    cursor += 1
+    if (text[cursor] === '+' || text[cursor] === '-') cursor += 1
+    if (cursor >= text.length) serdeFail('EOF while parsing a value', cursor)
+    if (text[cursor] < '0' || text[cursor] > '9') serdeFail('invalid number', cursor + 1)
+    while (cursor < text.length && text[cursor] >= '0' && text[cursor] <= '9') cursor += 1
+  }
+  const raw = text.slice(start, cursor)
+  return { kind: 'number', start, end: cursor, raw, value: Number(raw), isInteger }
+}
+
+function parseJsonValueNode(text, start) {
+  let cursor = skipJsonWhitespace(text, start)
+  if (cursor >= text.length) serdeFail('EOF while parsing a value', cursor)
+  const ch = text[cursor]
+  if (ch === '{') return parseJsonObjectNode(text, cursor)
+  if (ch === '[') return parseJsonArrayNode(text, cursor)
+  if (ch === '"') return parseJsonStringNode(text, cursor)
+  if (ch === 't') {
+    if (text.slice(cursor, cursor + 4) === 'true') return { kind: 'boolean', start: cursor, end: cursor + 4, raw: 'true', value: true }
+    serdeFail('expected ident', cursor + 1)
+  }
+  if (ch === 'f') {
+    if (text.slice(cursor, cursor + 5) === 'false') return { kind: 'boolean', start: cursor, end: cursor + 5, raw: 'false', value: false }
+    serdeFail('expected ident', cursor + 1)
+  }
+  if (ch === 'n') {
+    if (text.slice(cursor, cursor + 4) === 'null') return { kind: 'null', start: cursor, end: cursor + 4, raw: 'null', value: null }
+    serdeFail('expected ident', cursor + 1)
+  }
+  if (ch === '-' || (ch >= '0' && ch <= '9')) return parseJsonNumberNode(text, cursor)
+  serdeFail('expected value', cursor + 1)
+}
+
+function parseJsonObjectNode(text, start) {
+  let cursor = skipJsonWhitespace(text, start + 1)
+  if (cursor >= text.length) serdeFail('EOF while parsing an object', cursor)
+  const props = []
+  if (text[cursor] === '}') return { kind: 'object', start, end: cursor + 1, props }
+  for (;;) {
+    cursor = skipJsonWhitespace(text, cursor)
+    if (cursor >= text.length) serdeFail('EOF while parsing an object', cursor)
+    if (text[cursor] === '}') serdeFail('trailing comma', cursor + 1)
+    if (text[cursor] !== '"') serdeFail('key must be a string', cursor + 1)
+    const keyNode = parseJsonStringNode(text, cursor)
+    cursor = skipJsonWhitespace(text, keyNode.end)
+    if (cursor >= text.length) serdeFail('EOF while parsing an object', cursor)
+    if (text[cursor] !== ':') serdeFail('expected `:`', cursor + 1)
+    const valueNode = parseJsonValueNode(text, cursor + 1)
+    props.push({ key: keyNode.value, keyNode, value: valueNode })
+    cursor = skipJsonWhitespace(text, valueNode.end)
+    if (cursor >= text.length) serdeFail('EOF while parsing an object', cursor)
+    if (text[cursor] === ',') {
+      cursor = skipJsonWhitespace(text, cursor + 1)
+      if (cursor >= text.length) serdeFail('EOF while parsing an object', cursor)
+      continue
+    }
+    if (text[cursor] === '}') return { kind: 'object', start, end: cursor + 1, props }
+    serdeFail('expected `,` or `}`', cursor + 1)
+  }
+}
+
+function parseJsonArrayNode(text, start) {
+  let cursor = skipJsonWhitespace(text, start + 1)
+  if (cursor >= text.length) serdeFail('EOF while parsing a list', cursor)
+  const items = []
+  if (text[cursor] === ']') return { kind: 'array', start, end: cursor + 1, items }
+  for (;;) {
+    cursor = skipJsonWhitespace(text, cursor)
+    if (cursor >= text.length) serdeFail('EOF while parsing a list', cursor)
+    if (text[cursor] === ']') serdeFail('trailing comma', cursor + 1)
+    const item = parseJsonValueNode(text, cursor)
+    items.push(item)
+    cursor = skipJsonWhitespace(text, item.end)
+    if (cursor >= text.length) serdeFail('EOF while parsing a list', cursor)
+    if (text[cursor] === ',') {
+      cursor = skipJsonWhitespace(text, cursor + 1)
+      if (cursor >= text.length) serdeFail('EOF while parsing a list', cursor)
+      continue
+    }
+    if (text[cursor] === ']') return { kind: 'array', start, end: cursor + 1, items }
+    serdeFail('expected `,` or `]`', cursor + 1)
+  }
+}
+
+function parseSerdeJsonNode(text) {
+  try {
+    const node = parseJsonValueNode(text, 0)
+    const end = skipJsonWhitespace(text, node.end)
+    if (end < text.length) {
+      const position = serdePosition(text, end + 1)
+      return {
+        ok: false,
+        error: `trailing characters at line ${position.line} column ${position.column}`,
+      }
+    }
+    return { ok: true, node }
+  } catch (error) {
+    if (error !== null && typeof error === 'object' && typeof error.serdeOffset === 'number') {
+      const position = serdePosition(text, error.serdeOffset)
+      return {
+        ok: false,
+        error: `${error.message} at line ${position.line} column ${position.column}`,
+      }
+    }
+    throw error
+  }
+}
+
+export function parseStrictToolArguments(raw) {
+  const text = typeof raw === 'string' ? raw : String(raw ?? '')
+  const parsed = parseSerdeJsonNode(text)
+  if (!parsed.ok) {
+    return { ok: false, error: `failed to parse function arguments: ${parsed.error}` }
+  }
+  let value
+  try {
+    value = JSON.parse(text)
+  } catch {
+    return { ok: false, error: 'failed to parse function arguments: expected value at line 1 column 1' }
+  }
+  return { ok: true, value }
+}
+
+function describeSerdeNodeType(node) {
+  if (node === undefined) return 'null'
+  if (node.kind === 'number') {
+    return node.isInteger ? `integer \`${node.raw}\`` : `floating point \`${node.raw}\``
+  }
+  if (node.kind === 'boolean') return `boolean \`${node.raw}\``
+  if (node.kind === 'null') return 'null'
+  if (node.kind === 'string') return `string ${JSON.stringify(node.value)}`
+  if (node.kind === 'array') return 'sequence'
+  if (node.kind === 'object') return 'map'
+  return 'value'
+}
+
+export function validateCodeModeNestedToolArguments(name, inputJson) {
+  const text = typeof inputJson === 'string' ? inputJson : 'null'
+  if (name === 'apply_patch') {
+    const parsed = parseSerdeJsonNode(text)
+    if (!parsed.ok || parsed.node.kind !== 'string') return 'tool `apply_patch` expects a string input'
+    return undefined
+  }
+  if (name !== 'exec_command') return undefined
+  const parsed = parseSerdeJsonNode(text)
+  if (!parsed.ok) return `failed to parse function arguments: ${parsed.error}`
+  const root = parsed.node
+  if (root.kind !== 'object') {
+    const position = serdePosition(text, root.end)
+    return `failed to parse function arguments: invalid type: ${describeSerdeNodeType(root)}, expected struct ExecCommandArgs at line ${position.line} column ${position.column}`
+  }
+  let cmd
+  for (const prop of root.props) {
+    if (prop.key === 'cmd') cmd = prop
+  }
+  if (cmd === undefined) {
+    const position = serdePosition(text, root.end)
+    return `failed to parse function arguments: missing field \`cmd\` at line ${position.line} column ${position.column}`
+  }
+  if (cmd.value.kind !== 'string') {
+    const position = serdePosition(text, cmd.value.end)
+    return `failed to parse function arguments: invalid type: ${describeSerdeNodeType(cmd.value)}, expected a string at line ${position.line} column ${position.column}`
+  }
+  return undefined
+}
+
+const modelToolArgumentErrors = new Map()
+
+function modelToolArgumentKey(sessionId, callId) {
+  return `${String(sessionId ?? '')}\u0000${String(callId ?? '')}`
+}
+
+export function rememberModelToolArgumentError(sessionId, callId, rawArguments) {
+  if (typeof callId !== 'string' || callId.length === 0) return
+  if (typeof rawArguments !== 'string') return
+  const key = modelToolArgumentKey(sessionId, callId)
+  const parsed = parseStrictToolArguments(rawArguments)
+  if (parsed.ok) {
+    modelToolArgumentErrors.delete(key)
+    return
+  }
+  if (modelToolArgumentErrors.size >= 512) {
+    const oldest = modelToolArgumentErrors.keys().next().value
+    if (oldest !== undefined) modelToolArgumentErrors.delete(oldest)
+  }
+  modelToolArgumentErrors.set(key, parsed.error)
+}
+
+export function takeModelToolArgumentError(sessionId, callId) {
+  if (typeof callId !== 'string' || callId.length === 0) return undefined
+  const key = modelToolArgumentKey(sessionId, callId)
+  const error = modelToolArgumentErrors.get(key)
+  if (error !== undefined) modelToolArgumentErrors.delete(key)
+  return error
+}

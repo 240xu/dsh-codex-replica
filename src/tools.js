@@ -31,9 +31,12 @@ import {
   CODEX_NESTED_BLOCKED_TOOLS,
   CODEX_NESTED_TOOL_DSH_NAME,
   CODEX_NESTED_TOOL_NAME_MAP,
+  parseStrictToolArguments,
   resolveCodeModeToolMeta,
   resolveDescriptionPrefixes,
   namespaceForCodeModeName,
+  takeModelToolArgumentError,
+  validateCodeModeNestedToolArguments,
 } from './code-mode-meta.js'
 import { applyCodexPatch, formatApplyPatchExecOutput, parseApplyPatchOperations } from './apply-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
@@ -962,6 +965,13 @@ export function registerTools(ctx, config = {}) {
     return ctx.tools.register({
       ...definition,
       execute(args, exec) {
+        const sessionId = exec?.agent?.session?.id ?? exec?.agent?.id
+        let argumentError = takeModelToolArgumentError(sessionId, exec?.callId)
+        if (argumentError === undefined && typeof args === 'string') {
+          const parsed = parseStrictToolArguments(args)
+          if (!parsed.ok) argumentError = parsed.error
+        }
+        if (argumentError !== undefined) throw new Error(argumentError)
         const rewrite = consumeHookInputRewrite(exec?.callId, hookSessionKeyOf(exec))
         if (rewrite === undefined) return execute(args, exec)
         return execute(applyHookInputRewrite(definition.name, args, rewrite), exec)
@@ -2250,6 +2260,7 @@ export function registerTools(ctx, config = {}) {
         output: [],
         waiters: new Set(),
         yieldPending: false,
+        paused: false,
         terminal: undefined,
         disposed: false,
         registered: false,
@@ -2277,6 +2288,12 @@ export function registerTools(ctx, config = {}) {
         } catch {
           // The exit handler reports a lost child.
         }
+      }
+      cell.resumeYield = () => {
+        if (!cell.paused) return
+        cell.paused = false
+        cell.yieldPending = false
+        sendToChild({ type: 'yield-resume' })
       }
       const releaseChild = () => {
         const child = cell.child
@@ -2307,15 +2324,21 @@ export function registerTools(ctx, config = {}) {
       const handleToolRequest = async (message) => {
         const id = message.id
         const name = String(message.name ?? '')
+        const inputJson = typeof message.inputJson === 'string' ? message.inputJson : 'null'
         let input
         try {
-          input = JSON.parse(typeof message.inputJson === 'string' ? message.inputJson : 'null')
+          input = JSON.parse(inputJson)
         } catch {
           sendToChild({ type: 'tool-result', id, ok: false, error: 'nested tool input is not valid JSON' })
           return
         }
         try {
           if (cell.disposed) return
+          const argumentError = validateCodeModeNestedToolArguments(name, inputJson)
+          if (argumentError !== undefined) {
+            sendToChild({ type: 'tool-result', id, ok: false, stringError: true, error: argumentError })
+            return
+          }
           const normalized = normalizeNestedArgs(name, input)
           cell.callCounter += 1
           const callId = `${String(exec?.callId ?? 'exec')}:exec:${cell.callCounter}`
@@ -2380,6 +2403,7 @@ export function registerTools(ctx, config = {}) {
           return
         }
         if (message.type === 'yield') {
+          cell.paused = true
           cell.yieldPending = true
           notifyWaiters()
           return
@@ -2505,6 +2529,7 @@ export function registerTools(ctx, config = {}) {
           maxOutputTokens: maxTokens,
         })
       }
+      if (cell.paused) cell.resumeYield()
       for (;;) {
         if (exec?.signal?.aborted) throw codeModeWaitAbortError(exec.signal)
         if (cell.terminal !== undefined) {
