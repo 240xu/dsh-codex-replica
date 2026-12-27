@@ -34,6 +34,8 @@ import { CODEX_TRANSPORT_DEFAULTS } from './rlite-tools.js'
 import { parseApplyPatchOperations } from './apply-patch.js'
 import { presetConfigOverrides } from './preset-config.js'
 import { snapshotModelCatalog } from './model-catalog.js'
+import { PROTECTED_METADATA_PATHS, normalizedWorkspaceRoots } from './policy.js'
+import { lookupSubagentPath } from './subagent-paths.js'
 import {
   bindHookTurnId,
   clearHookTurnOverrides as clearHookTurnIds,
@@ -59,6 +61,125 @@ const APPROX_BYTES_PER_TOKEN = 4
 const standaloneCompactionTurnIds = new Map()
 const compactionResponseIds = new Map()
 const shadowStates = new Map()
+const lastTurnStateBySession = new Map()
+
+function rememberSessionTurnState(sessionId, state) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return
+  lastTurnStateBySession.set(id, state)
+  while (lastTurnStateBySession.size > 500) {
+    const oldest = lastTurnStateBySession.keys().next().value
+    if (oldest === undefined) break
+    lastTurnStateBySession.delete(oldest)
+  }
+}
+
+function lookupSessionTurnState(sessionId) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return undefined
+  return lastTurnStateBySession.get(id) ?? lastTurnStateBySession.get(bareSessionId(id))
+}
+
+function bareSessionId(value) {
+  const id = String(value ?? '')
+  return /^codex-/.test(id) ? id.slice('codex-'.length) : id
+}
+
+function officialSessionId(value) {
+  return bareSessionId(value)
+}
+
+function shadowPolicyFor(options, cwd) {
+  if (options.policy !== null && typeof options.policy === 'object') return options.policy
+  return { mode: 'read-only', workspaceRoot: cwd, approval: 'ask' }
+}
+
+function shadowApprovalPolicy(options, policy) {
+  if (options.permissionMode === 'bypassPermissions') return 'never'
+  return policy?.approval === 'never' ? 'never' : 'on-request'
+}
+
+function activePermissionProfileId(mode) {
+  if (mode === 'danger-full-access') return ':danger-full-access'
+  if (mode === 'workspace-write') return ':workspace'
+  return ':read-only'
+}
+
+function shadowFilesystemEntries(policy, cwd) {
+  const mode = policy?.mode ?? 'danger-full-access'
+  const entries = []
+  if (mode === 'danger-full-access') return entries
+  entries.push({
+    path: { type: 'special', value: { kind: 'root' } },
+    access: 'read',
+  })
+  if (mode !== 'workspace-write') return entries
+  const rawRoots = normalizedWorkspaceRoots(policy, cwd)
+  const roots = rawRoots.length > 0 ? rawRoots : [cwd]
+  for (const root of roots) {
+    entries.push({
+      path: { type: 'path', path: root },
+      access: 'write',
+    })
+  }
+  entries.push({
+    path: { type: 'special', value: { kind: 'slash_tmp' } },
+    access: 'write',
+  })
+  entries.push({
+    path: { type: 'special', value: { kind: 'tmpdir' } },
+    access: 'write',
+  })
+  for (const root of roots) {
+    for (const name of PROTECTED_METADATA_PATHS) {
+      entries.push({
+        path: { type: 'path', path: join(root, name) },
+        access: 'read',
+        missing_path_behavior: 'skip',
+      })
+    }
+  }
+  return entries
+}
+
+function shadowPermissionProfile(policy, cwd) {
+  const mode = policy?.mode ?? 'danger-full-access'
+  if (mode === 'danger-full-access') return { type: 'disabled' }
+  const entries = shadowFilesystemEntries(policy, cwd)
+  const network = policy?.networkAccess === 'enabled' ? 'enabled' : 'restricted'
+  return {
+    type: 'managed',
+    file_system: { type: 'restricted', entries },
+    network,
+  }
+}
+
+function shadowFileSystemSandboxPolicy(policy, cwd) {
+  const mode = policy?.mode ?? 'danger-full-access'
+  if (mode === 'danger-full-access') return { kind: 'unrestricted' }
+  return { kind: 'restricted', entries: shadowFilesystemEntries(policy, cwd) }
+}
+
+function shadowSandboxPolicy(policy, cwd) {
+  const mode = policy?.mode ?? 'danger-full-access'
+  if (mode === 'danger-full-access') return { type: 'danger-full-access' }
+  const networkAccess = policy?.networkAccess === 'enabled'
+  if (mode === 'read-only') {
+    return {
+      type: 'read-only',
+      ...(networkAccess ? { network_access: true } : {}),
+    }
+  }
+  const roots = normalizedWorkspaceRoots(policy, cwd)
+  const extraRoots = roots.filter((root) => root !== cwd)
+  return {
+    type: 'workspace-write',
+    ...(extraRoots.length > 0 ? { writable_roots: extraRoots } : {}),
+    network_access: networkAccess,
+    exclude_tmpdir_env_var: false,
+    exclude_slash_tmp: false,
+  }
+}
 
 function safeComponent(value) {
   let cleaned = String(value ?? 'hook')
@@ -508,45 +629,66 @@ function unwrapAgentMessageContent(message) {
   return rest.length > 0 ? rest.join('\n') : [{ type: 'text', text: '' }]
 }
 
-function mapAssistantBlock(block, baseId, index) {
+function mapAssistantBlock(block, baseId, index, info = {}) {
+  const passthrough = typeof info.turnId === 'string' && info.turnId.length > 0
+    ? { internal_chat_message_metadata_passthrough: { turn_id: info.turnId } }
+    : {}
   if (block?.type === 'reasoning') {
     return {
       type: 'reasoning',
-      id: `${baseId}_reasoning_${index}`,
+      id: typeof info.itemId === 'string' && info.itemId.length > 0
+        ? info.itemId
+        : `rs_${uuidFrom(`shadow-reasoning\0${baseId}\0${index}`)}`,
       summary: [{ type: 'summary_text', text: String(block.text ?? '') }],
       content: null,
+      ...passthrough,
     }
   }
   if (block?.type === 'tool-call') {
     const callId = String(block.id ?? `${baseId}_call_${index}`)
     const name = String(block.name ?? '')
+    const itemId = typeof info.itemId === 'string' && info.itemId.length > 0
+      ? info.itemId
+      : (isToolSearch(name)
+          ? `tsc_${uuidFrom(`shadow-tool-search\0${baseId}\0${callId}`)}`
+          : isApplyPatch(name)
+            ? `ctc_${uuidFrom(`shadow-custom-call\0${baseId}\0${callId}`)}`
+            : `fc_${uuidFrom(`shadow-function-call\0${baseId}\0${callId}`)}`)
+    const namespace = typeof info.namespace === 'string' && info.namespace.length > 0
+      ? { namespace: info.namespace }
+      : {}
     if (isToolSearch(name)) {
       return {
         type: 'tool_search_call',
-        status: 'completed',
-        id: callId,
+        id: itemId,
         call_id: callId,
+        status: 'completed',
         execution: 'client',
         arguments: parsedToolSearchArguments(block.arguments),
+        ...passthrough,
       }
     }
     if (isApplyPatch(name)) {
       return {
         type: 'custom_tool_call',
-        id: callId,
+        id: itemId,
         status: 'completed',
         call_id: callId,
         name: 'apply_patch',
+        ...namespace,
         input: extractPatchInput(block.arguments),
+        ...passthrough,
       }
     }
     return {
       type: 'function_call',
       status: 'completed',
-      id: callId,
+      id: itemId,
       name,
+      ...namespace,
       arguments: String(block.arguments ?? ''),
       call_id: callId,
+      ...passthrough,
     }
   }
   return undefined
@@ -577,6 +719,7 @@ function mapPendingResponseItem(item) {
         status: item.status ?? 'completed',
         ...(typeof item.id === 'string' ? { id: item.id } : {}),
         name: item.name,
+        ...(typeof item.namespace === 'string' && item.namespace.length > 0 ? { namespace: item.namespace } : {}),
         arguments: item.arguments ?? '',
         call_id: item.call_id,
       }
@@ -586,6 +729,7 @@ function mapPendingResponseItem(item) {
         status: item.status ?? 'completed',
         ...(typeof item.id === 'string' ? { id: item.id } : {}),
         name: item.name,
+        ...(typeof item.namespace === 'string' && item.namespace.length > 0 ? { namespace: item.namespace } : {}),
         input: item.input ?? '',
         call_id: item.call_id,
       }
@@ -655,6 +799,47 @@ function buildRolloutEntries(session, options = {}) {
   const isSubagent = options.isSubagent === true
     || session?.header?.origin === 'subagent'
     || (typeof session?.header?.delegationDepth === 'number' && session.header.delegationDepth > 0)
+  const policy = shadowPolicyFor(options, cwd)
+  const approvalPolicy = shadowApprovalPolicy(options, policy)
+  const permissionProfile = shadowPermissionProfile(policy, cwd)
+  const fileSystemSandboxPolicy = shadowFileSystemSandboxPolicy(policy, cwd)
+  const sandboxPolicy = shadowSandboxPolicy(policy, cwd)
+  const activePermissionProfile = { id: activePermissionProfileId(policy?.mode) }
+  const pathInfo = (options.agentId === undefined ? undefined : lookupSubagentPath(options.agentId))
+    ?? lookupSubagentPath(sessionId)
+    ?? (options.agentSessionId === undefined ? undefined : lookupSubagentPath(options.agentSessionId))
+  const rawParentSession = session?.header?.parentSession ?? session?.parentSession
+  let parentRawSessionId
+  if (isSubagent) {
+    parentRawSessionId = options.parentSessionId ?? rawParentSession ?? pathInfo?.rootId
+    if (parentRawSessionId === undefined) {
+      const agentSessionId = options.agent?.session?.id ?? options.agent?.id
+      if (typeof agentSessionId === 'string' && agentSessionId.length > 0 && agentSessionId !== sessionId) {
+        parentRawSessionId = agentSessionId
+      }
+    }
+  }
+  const rootRawSessionId = options.rootSessionId
+    ?? pathInfo?.rootId
+    ?? parentRawSessionId
+    ?? sessionId
+  const parentSessionKey = parentRawSessionId === undefined ? undefined : String(parentRawSessionId)
+  const parentTurnState = parentSessionKey === undefined ? undefined : lookupSessionTurnState(parentSessionKey)
+  const parentTurnId = options.parentTurnId
+    ?? parentTurnState?.turnId
+    ?? (isSubagent ? hookTurnIdForSession(parentSessionKey ?? rootRawSessionId, 1) : undefined)
+  const parentRootTurnId = options.rootTurnId
+    ?? parentTurnState?.rootTurnId
+    ?? parentTurnState?.turnId
+    ?? parentTurnId
+  const agentNickname = typeof options.agentNickname === 'string' && options.agentNickname.length > 0
+    ? options.agentNickname
+    : (typeof pathInfo?.nickname === 'string' && pathInfo.nickname.length > 0 ? pathInfo.nickname : undefined)
+  const shadowThreadId = officialSessionId(sessionId)
+  const parentThreadId = parentRawSessionId === undefined
+    ? (isSubagent ? officialSessionId(rootRawSessionId) : undefined)
+    : officialSessionId(parentRawSessionId)
+  const rootThreadId = officialSessionId(rootRawSessionId)
   let requestTools = []
   try {
     const headerTools = session?.requestHeader?.()?.tools
@@ -701,7 +886,7 @@ function buildRolloutEntries(session, options = {}) {
     agentId: options.agentId,
     cwd,
     model,
-    policy: options.policy,
+    policy,
     events,
     codexHome: options.codexHome,
     environmentTimezone: options.environmentTimezone,
@@ -726,15 +911,50 @@ function buildRolloutEntries(session, options = {}) {
   })
   const entries = []
   let ordinal = 0
-  const push = (timestampMs, type, payload) => {
+  const push = (timestampMs, type, payload, metadata = undefined) => {
     const entry = {
       timestamp: iso(timestampMs ?? createdAt),
       ordinal: ordinal++,
       type,
       payload,
+      ...(metadata === undefined ? {} : { metadata }),
     }
     entries.push(entry)
     return entry
+  }
+  let historySequenceCounter = 0
+  let currentSampledThrough = 0
+  const toolFallbackTokenLimit = (() => {
+    const profile = profileFor(model, catalogOptions)
+    const limit = profile?.truncationPolicy?.mode === 'tokens' && Number.isFinite(profile.truncationPolicy.limit)
+      ? profile.truncationPolicy.limit
+      : 10000
+    return limit + 2000
+  })()
+  const metadataForResponseItem = (metaOptions = {}) => {
+    const seq = historySequenceCounter + 1
+    historySequenceCounter = seq
+    const type = metaOptions.payloadType
+    const fallback = metaOptions.fallbackTokenLimit
+      ?? ((type === 'function_call_output' || type === 'custom_tool_call_output') ? toolFallbackTokenLimit : undefined)
+    const metadata = {
+      history_sequence: seq,
+      sampled_through_sequence: metaOptions.sampledThrough ?? currentSampledThrough,
+      ...(metaOptions.retainedSource === undefined ? {} : { retained_source: metaOptions.retainedSource }),
+      client_authored: false,
+      ...(fallback === undefined ? {} : { fallback_token_limit_override: fallback }),
+      ...(metaOptions.userInputOrder === undefined ? {} : { user_input_order: metaOptions.userInputOrder }),
+      ...(metaOptions.compactionOutput === true ? { compaction_output: true } : {}),
+    }
+    return { historySequence: seq, metadata }
+  }
+  const pushResponseItem = (timestampMs, payload, metaOptions = {}) => {
+    const { historySequence, metadata } = metadataForResponseItem({
+      ...metaOptions,
+      payloadType: payload?.type,
+    })
+    const entry = push(timestampMs, 'response_item', payload, metadata)
+    return { entry, historySequence, metadata }
   }
   const anchoredHookBlocks = []
   const hookContextEntries = new Set()
@@ -808,27 +1028,49 @@ function buildRolloutEntries(session, options = {}) {
     }
   }
   const baseInstructionsText = shadowBaseInstructions(model, catalogOptions) || systemText
+  const sessionWindowId = contextWindowIdsFor(sessionId, 0).firstWindowId
   push(createdAt, 'session_meta', {
     account_scoped: true,
-    session_id: sessionId,
-    id: sessionId,
+    session_id: isSubagent ? rootThreadId : shadowThreadId,
+    id: shadowThreadId,
+    ...(isSubagent ? { parent_thread_id: parentThreadId ?? rootThreadId } : {}),
     timestamp: iso(createdAt),
     cwd,
     runtime_workspace_roots: [cwd],
     originator: 'codex_exec',
     cli_version: '0.179.0',
-    source: 'exec',
-    thread_source: 'user',
+    source: isSubagent
+      ? {
+          subagent: {
+            thread_spawn: {
+              parent_thread_id: parentThreadId ?? rootThreadId,
+              depth: Number.isFinite(Number(session?.header?.delegationDepth))
+                ? Math.max(1, Math.trunc(Number(session.header.delegationDepth)))
+                : 1,
+              agent_path: null,
+              agent_nickname: agentNickname ?? null,
+              agent_role: null,
+            },
+          },
+        }
+      : 'exec',
+    thread_source: isSubagent ? 'subagent' : 'user',
+    ...(isSubagent && agentNickname !== undefined ? { agent_nickname: agentNickname } : {}),
     model_provider: provider,
     base_instructions: {
       text: baseInstructionsText,
       provenance: { type: 'model', model },
     },
+    history_mode: 'paginated',
+    ...(isSubagent ? { multi_agent_version: shadowMultiAgentVersion(model, catalogOptions) } : {}),
+    context_window: { window_id: sessionWindowId },
   })
   let currentTurn = initialTurn
   let activeModel = initialModel
   let turnModel = initialModel
   let lastWorldStateModel = initialModel
+  let activePermissionProfileAvailable = isSubagent
+  let lastThreadSettingsSignature
   let turnActive = false
   let turnHasAssistant = false
   const syntheticTurnContextIds = new Set()
@@ -844,27 +1086,37 @@ function buildRolloutEntries(session, options = {}) {
     : (typeof options.compactionTurnId === 'string' && options.compactionTurnId.length > 0 ? [options.compactionTurnId] : [])
   const emittedCompactionTurnIds = new Set()
   let compactionStartIndex = 0
+  const buildTurnContextPayload = (turnId, contextModel) => ({
+    turn_id: turnId,
+    root_turn_id: isSubagent ? (parentRootTurnId ?? turnId) : turnId,
+    disabled_plugin_ids: [],
+    cwd,
+    approval_policy: approvalPolicy,
+    approvals_reviewer: 'user',
+    permission_profile: permissionProfile,
+    ...(activePermissionProfileAvailable ? { active_permission_profile: activePermissionProfile } : {}),
+    model: contextModel,
+    comp_hash: shadowCompHash(contextModel, catalogOptions),
+    multi_agent_version: shadowMultiAgentVersion(contextModel, catalogOptions),
+    realtime_active: false,
+    effort,
+    summary: 'none',
+    sandbox_policy: sandboxPolicy,
+    file_system_sandbox_policy: fileSystemSandboxPolicy,
+  })
   const pushCompactionTurnContext = (compactionTurnId, timestampMs) => {
     if (compactionTurnId === undefined || emittedCompactionTurnIds.has(compactionTurnId)) return
     emittedCompactionTurnIds.add(compactionTurnId)
-    push(timestampMs, 'turn_context', {
-      turn_id: compactionTurnId,
-      root_turn_id: compactionTurnId,
-      cwd,
-      approval_policy: options.permissionMode === 'bypassPermissions' ? 'never' : 'on-request',
-      model: turnModel,
-      comp_hash: shadowCompHash(turnModel, catalogOptions),
-      effort,
-    })
+    push(timestampMs, 'turn_context', buildTurnContextPayload(compactionTurnId, turnModel))
   }
   const pushInitialContext = (timestampMs) => {
     if (initialContextEmitted) return
     initialContextEmitted = true
     for (const item of initialContext.initialResponseItems ?? []) {
-      push(timestampMs, 'response_item', item)
+      pushResponseItem(timestampMs, item, { sampledThrough: 0 })
     }
     if (initialContext.agentsUserMessage === undefined) {
-      push(timestampMs, 'response_item', initialContext.envContextUserMessage)
+      pushResponseItem(timestampMs, initialContext.envContextUserMessage, { sampledThrough: 0 })
       push(timestampMs, 'world_state', initialContext.worldState)
     } else {
       // Official Codex groups AGENTS.md instructions with the environment
@@ -880,7 +1132,7 @@ function buildRolloutEntries(session, options = {}) {
   const pushDeferredAgentsContext = (timestampMs) => {
     if (initialContext.agentsUserMessage === undefined || deferredAgentsContextEmitted) return
     deferredAgentsContextEmitted = true
-    push(timestampMs, 'response_item', initialContext.agentsUserMessage)
+    pushResponseItem(timestampMs, initialContext.agentsUserMessage, { sampledThrough: 0 })
     push(timestampMs, 'world_state', initialContext.agentsWorldStatePatch)
   }
   const flushDeferredUserContext = (timestampMs) => {
@@ -892,12 +1144,23 @@ function buildRolloutEntries(session, options = {}) {
       deferredTurnContext = null
     }
   }
-  const pushTaskStarted = (turnId, timestampMs) => {
+  const pushTaskStarted = (turnId, timestampMs, contextModel = activeModel) => {
+    const rootTurnId = isSubagent ? (parentRootTurnId ?? turnId) : turnId
+    const attributionParentTurnId = isSubagent ? (parentTurnId ?? rootTurnId) : null
+    const modelWindow = modelContextWindow(contextModel)
     push(timestampMs, 'event_msg', {
       type: 'task_started',
+      turn_attribution: {
+        turn_id: turnId,
+        turn_trigger: 'exec',
+        parent_turn_id: attributionParentTurnId,
+        initiating_agent_path: null,
+        root_turn_id: rootTurnId,
+      },
       turn_id: turnId,
-      root_turn_id: turnId,
+      root_turn_id: rootTurnId,
       started_at: Math.floor((Number(timestampMs) || Date.now()) / 1000),
+      ...(modelWindow === null ? {} : { model_context_window: modelWindow }),
       collaboration_mode_kind: 'default',
     })
   }
@@ -936,29 +1199,49 @@ function buildRolloutEntries(session, options = {}) {
       },
     })
   }
-  const pushThreadSettingsApplied = (contextModel, timestampMs) => {
+  const threadSettingsFor = (contextModel) => ({
+    model: contextModel,
+    model_provider_id: provider,
+    approval_policy: approvalPolicy,
+    approvals_reviewer: 'user',
+    requested_approvals_reviewer: 'user',
+    permission_profile: permissionProfile,
+    ...(activePermissionProfileAvailable ? { active_permission_profile: activePermissionProfile } : {}),
+    cwd,
+    runtime_workspace_roots: [cwd],
+    reasoning_effort: effort,
+    ...(isSubagent ? { reasoning_summary: 'none' } : {}),
+    collaboration_mode: {
+      mode: 'default',
+      settings: {
+        model: contextModel,
+        reasoning_effort: effort,
+        developer_instructions: null,
+      },
+    },
+    disabled_plugin_ids: [],
+    guardian_retention: { assistant_record_bytes: 3600, user_record_bytes: 3600 },
+  })
+  const pushThreadSettingsApplied = (contextModel, timestampMs, settingsOptions = {}) => {
+    const threadSettings = threadSettingsFor(contextModel)
+    const signature = JSON.stringify(threadSettings)
+    if (settingsOptions.force === false && signature === lastThreadSettingsSignature) return false
+    lastThreadSettingsSignature = signature
     push(timestampMs, 'event_msg', {
       type: 'thread_settings_applied',
-      thread_id: sessionId,
-      thread_settings: { model: contextModel, model_provider_id: provider, cwd, reasoning_effort: effort },
+      thread_id: shadowThreadId,
+      thread_settings: threadSettings,
     })
+    return true
   }
   const pushTurnContext = (turnId, timestampMs, contextModel = turnModel, options = {}) => {
-    push(timestampMs, 'turn_context', {
-      turn_id: turnId,
-      root_turn_id: turnId,
-      cwd,
-      approval_policy: options.permissionMode === 'bypassPermissions' ? 'never' : 'on-request',
-      model: contextModel,
-      comp_hash: shadowCompHash(contextModel, catalogOptions),
-      effort,
-    })
-    if (options.withThreadSettings !== false) pushThreadSettingsApplied(contextModel, timestampMs)
+    push(timestampMs, 'turn_context', buildTurnContextPayload(turnId, contextModel))
+    if (options.withThreadSettings !== false) pushThreadSettingsApplied(contextModel, timestampMs, { force: true })
   }
   const pushItemCompleted = (turnId, item, startedMs, completedMs = startedMs) => {
     push(completedMs, 'event_msg', {
       type: 'item_completed',
-      thread_id: sessionId,
+      thread_id: shadowThreadId,
       turn_id: turnId,
       item,
       started_at_ms: Math.round(Number(startedMs) || 0),
@@ -991,7 +1274,7 @@ function buildRolloutEntries(session, options = {}) {
       const provenance = kind === 'multi_agent.role_instructions' || kind === 'multi_agent.mode_instructions'
         ? [{ type: 'tool', namespace: 'collaboration' }]
         : [{ type: 'harness', hook: false }]
-      push(timestampMs, 'response_item', {
+      pushResponseItem(timestampMs, {
         type: 'message',
         id: `msg_${uuidFrom(`shadow-model-switch\0${sessionId}\0${turnId}\0${blockIndex}\0${modelName}`)}`,
         role: 'developer',
@@ -1007,9 +1290,10 @@ function buildRolloutEntries(session, options = {}) {
     return emitted
   }
   const pushTurnStarted = (turn, turnId, timestampMs, initial = false) => {
-    pushTaskStarted(turnId, timestampMs)
+    pushTaskStarted(turnId, timestampMs, initial ? model : turnModel)
     if (initial) pushInitialContext(timestampMs)
     pushTurnContext(turnId, timestampMs)
+    if (initial && !isSubagent) activePermissionProfileAvailable = true
   }
   let skippedInitialEnvMessage = false
   let activeCompaction = null
@@ -1082,8 +1366,47 @@ function buildRolloutEntries(session, options = {}) {
     if (callId.length > 0) completedToolResultIds.add(callId)
   }
   const persistedToolResultIds = new Set(completedToolResultIds)
-  if (typeof options.pendingToolResult?.callId === 'string' && options.pendingToolResult.callId.length > 0) {
-    completedToolResultIds.add(options.pendingToolResult.callId)
+  const pendingResults = Array.isArray(options.pendingToolResults) && options.pendingToolResults.length > 0
+    ? options.pendingToolResults.filter((entry) => entry !== null && typeof entry === 'object')
+    : (options.pendingToolResult !== null && typeof options.pendingToolResult === 'object'
+      ? [options.pendingToolResult]
+      : [])
+  for (const pending of pendingResults) {
+    if (typeof pending?.callId === 'string' && pending.callId.length > 0) {
+      completedToolResultIds.add(pending.callId)
+    }
+  }
+  const pendingCallIds = new Set(pendingResults
+    .map((entry) => String(entry?.callId ?? ''))
+    .filter((id) => id.length > 0))
+  let pendingBatchStartIndex = -1
+  let pendingBatchCallIds = new Set()
+  if (pendingCallIds.size > 0) {
+    for (let index = 0; index < events.length; index += 1) {
+      const candidate = events[index]
+      if (candidate?.type !== 'assistant/message') continue
+      const blocks = contentBlocks(candidate?.data?.message?.content)
+      const callIds = blocks
+        .filter((block) => block?.type === 'tool-call')
+        .map((block) => String(block.id ?? ''))
+        .filter((id) => id.length > 0)
+      if (callIds.some((id) => pendingCallIds.has(id))) {
+        pendingBatchStartIndex = index
+        pendingBatchCallIds = new Set(callIds)
+      }
+    }
+    if (pendingBatchStartIndex < 0) pendingBatchCallIds = new Set(pendingCallIds)
+  }
+  const deferredToolOutputs = []
+  const flushDeferredToolOutputs = (timestampMs) => {
+    if (deferredToolOutputs.length === 0) return
+    const queued = deferredToolOutputs.splice(0, deferredToolOutputs.length)
+    for (const output of queued) {
+      const pushed = pushResponseItem(output.timestampMs ?? timestampMs, output.payload)
+      if (output.batch !== undefined && output.batch !== null) {
+        output.batch.outputs.push({ callId: output.callId, entry: pushed.entry })
+      }
+    }
   }
   const turnUsage = new Map()
   const responseUsageIndex = new Map()
@@ -1095,11 +1418,38 @@ function buildRolloutEntries(session, options = {}) {
     reasoning_output_tokens: 0,
     total_tokens: 0,
   }
+  const toolResponseItemInfo = new Map()
+  const replayStateForMessage = (message) => {
+    const response = message?.source?.replayState?.response
+    const toolItems = Array.isArray(response?.toolItems)
+      ? response.toolItems.filter((item) => item !== null && typeof item === 'object')
+      : []
+    const messageItems = Array.isArray(response?.messageItems)
+      ? response.messageItems.filter((item) => item !== null && typeof item === 'object' && typeof item.id === 'string' && item.id.length > 0)
+      : []
+    const reasoningItems = Array.isArray(response?.reasoningItems)
+      ? response.reasoningItems.filter((item) => item !== null && typeof item === 'object')
+      : []
+    return { toolItems, messageItems, reasoningItems }
+  }
 
-  const emitToolCall = (block, timestampMs, baseId, index) => {
-    const mapped = mapAssistantBlock(block, baseId, index)
+  const emitToolCall = (block, timestampMs, baseId, index, blockInfo = {}) => {
+    const callIdForInfo = String(block?.id ?? '')
+    const knownInfo = callIdForInfo.length > 0 ? toolResponseItemInfo.get(callIdForInfo) : undefined
+    const mapped = mapAssistantBlock(block, baseId, index, {
+      turnId: blockInfo.turnId ?? currentTurnId,
+      itemId: blockInfo.itemId ?? knownInfo?.id,
+      namespace: blockInfo.namespace ?? knownInfo?.namespace,
+    })
     if (mapped === undefined) return undefined
     const callId = mapped.call_id
+    if (callIdForInfo.length > 0 && mapped.type !== 'tool_search_call') {
+      toolResponseItemInfo.set(callIdForInfo, {
+        id: mapped.id,
+        namespace: mapped.namespace,
+        name: mapped.name,
+      })
+    }
     if (block?.type === 'tool-call') {
       const kind = isApplyPatch(block.name)
         ? 'apply_patch'
@@ -1115,7 +1465,10 @@ function buildRolloutEntries(session, options = {}) {
       }
       if (isToolSearch(block.name)) callKinds.set(String(mapped.call_id ?? ''), 'tool_search')
     }
-    push(timestampMs, 'response_item', mapped)
+    const userOrder = mapped.type === 'function_call' ? nextConversationOrder++ : undefined
+    pushResponseItem(timestampMs, mapped, {
+      ...(userOrder === undefined ? {} : { userInputOrder: userOrder }),
+    })
     return mapped
   }
 
@@ -1223,6 +1576,21 @@ function buildRolloutEntries(session, options = {}) {
     const value = String(id ?? '')
     return value.startsWith('msg_') ? value : `msg_${value}`
   }
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const assistantFallbackId = (id) => officialMessageId(id)
+  const retainedSourceFor = (messageId, role, turnId, complete) => ({
+    id: {
+      message_id: officialMessageId(messageId),
+      turn_id: turnId,
+      role,
+    },
+    revision: shadowRetainedRevision(`${sessionId}:${role}:${officialMessageId(messageId)}`),
+    complete,
+  })
+  const textByteLength = (text) => Buffer.byteLength(String(text ?? ''), 'utf8')
+  const retainedCompleteFor = (text) => textByteLength(text) <= 3600
+  const fallbackToolOutputId = (prefix, callId, eventIndex) =>
+    `${prefix}_${uuidFrom(`shadow-tool-output\0${sessionId}\0${callId}\0${eventIndex}`)}`
 
   const initialDeveloperReplacement = (turnId) => withMetadata({
     type: 'message',
@@ -1525,8 +1893,8 @@ function buildRolloutEntries(session, options = {}) {
       // they are never marked complete even when their XML fits the record cap.
       const complete = message.kind === 'hook-prompt' ? false : withinBytes
       const text = withinBytes ? message.text : ''
-      const revision = shadowRetainedRevision(`${sessionId}:${message.role}:${message.id}`)
       const messageId = officialMessageId(message.id)
+      const revision = shadowRetainedRevision(`${sessionId}:${message.role}:${messageId}`)
       const order = Number.isFinite(message.order) ? message.order : fallbackOrder++
       maxOrder = Math.max(maxOrder, order)
       const entry = {
@@ -1616,12 +1984,22 @@ function buildRolloutEntries(session, options = {}) {
   const buildCompactionReplacement = ({ windowNumber, timestampMs }) => {
     const compactionTurnId = activeCompaction.turnId
     const isSummary = activeCompaction.summary !== undefined
-    const startSeq = activeCompaction.startSeq
     const seenTokenBudget = tokenBudgetContextSeen || activeCompaction.tokenBudgetMessage !== undefined
     const replacementIsRlite = profileFor(activeModel, catalogOptions)?.useResponsesLite === true
-    const historySequenceStart = 6 + Math.max(0, (initialContext.initialResponseItems?.length ?? 1) - 1)
     let replacementWorldState = initialContext.worldState
     const replacement = []
+    const metadataEntries = []
+    const addNewReplacementItem = (item) => {
+      const historySequence = historySequenceCounter + 1
+      historySequenceCounter = historySequence
+      replacement.push(item)
+      metadataEntries.push({
+        history_sequence: historySequence,
+        sampled_through_sequence: currentSampledThrough,
+        client_authored: false,
+      })
+      return item
+    }
     if (replacementIsRlite) {
       const sessionV2 = shadowMultiAgentVersion(model, catalogOptions) === 'v2'
       const replacementContext = buildInitialShadowContext({
@@ -1629,7 +2007,7 @@ function buildRolloutEntries(session, options = {}) {
         agentId: options.agentId,
         cwd,
         model: activeModel,
-        policy: options.policy,
+        policy,
         events,
         codexHome: options.codexHome,
         environmentTimezone: options.environmentTimezone,
@@ -1660,27 +2038,22 @@ function buildRolloutEntries(session, options = {}) {
         toolsMapOverride: initialContext.toolsMap,
         ...catalogOptions,
       })
-      replacement.push(...(replacementContext.initialResponseItems ?? []))
+      for (const item of replacementContext.initialResponseItems ?? []) addNewReplacementItem(item)
       if (seenTokenBudget) {
-        replacement.push(initialTokenBudgetReplacement(compactionTurnId, isSummary ? windowNumber - 1 : windowNumber))
+        addNewReplacementItem(initialTokenBudgetReplacement(compactionTurnId, isSummary ? windowNumber - 1 : windowNumber))
       }
-      replacement.push(initialEnvironmentReplacement(compactionTurnId, replacementContext.envContextUserMessage))
+      addNewReplacementItem(initialEnvironmentReplacement(compactionTurnId, replacementContext.envContextUserMessage))
       replacementWorldState = replacementContext.worldState
     } else {
-      replacement.push(initialDeveloperReplacement(compactionTurnId))
+      addNewReplacementItem(initialDeveloperReplacement(compactionTurnId))
       if (seenTokenBudget) {
-        replacement.push(initialTokenBudgetReplacement(compactionTurnId, isSummary ? windowNumber - 1 : windowNumber))
+        addNewReplacementItem(initialTokenBudgetReplacement(compactionTurnId, isSummary ? windowNumber - 1 : windowNumber))
       }
       const envMessage = isSummary
         ? initialEnvironmentReplacement(compactionTurnId)
         : initialEnvironmentReplacement(compactionTurnId, activeCompaction.freshContextMessage)
-      replacement.push(envMessage)
+      addNewReplacementItem(envMessage)
     }
-    const metadataEntries = replacement.map((_, index) => ({
-      history_sequence: historySequenceStart + index,
-      sampled_through_sequence: isSummary ? startSeq : startSeq,
-      client_authored: false,
-    }))
     const eligibleMessages = eligibleMessagesForCompaction({ includeDetached: !isSummary })
     const { retainedContext, entriesById, entryByMessage } = retainedContextFor(
       eligibleMessages,
@@ -1708,9 +2081,12 @@ function buildRolloutEntries(session, options = {}) {
           ...selected.metadataFields,
         })
         replacement.push(item)
+        const retainedHistorySequence = Number.isInteger(source?.historySequence)
+          ? source.historySequence
+          : (source?.seq ?? replacement.length - 1)
         metadataEntries.push({
-          history_sequence: source?.seq ?? replacement.length - 1,
-          sampled_through_sequence: 0,
+          history_sequence: retainedHistorySequence,
+          sampled_through_sequence: Number.isInteger(source?.sampledThrough) ? source.sampledThrough : 0,
           retained_source: {
             id: {
               message_id: entry.message_id,
@@ -1725,7 +2101,7 @@ function buildRolloutEntries(session, options = {}) {
         })
       }
       const summaryMessage = shadowSummaryMessage(activeCompaction.summary)
-      replacement.push(withMetadata({
+      addNewReplacementItem(withMetadata({
         type: 'message',
         id: `msg_${createHash('sha1').update(`shadow-summary\0${sessionId}\0${compactionTurnId}\0${windowNumber}`).digest('hex')}`,
         role: 'user',
@@ -1735,11 +2111,6 @@ function buildRolloutEntries(session, options = {}) {
         content_item_kinds: ['compaction.summary'],
         content_item_metadata: [{ provenance: { type: 'harness', hook: false } }],
       }))
-      metadataEntries.push({
-        history_sequence: historySequenceStart + replacement.length - 1,
-        sampled_through_sequence: startSeq,
-        client_authored: false,
-      })
     }
     return {
       replacementHistory: replacement,
@@ -1773,6 +2144,13 @@ function buildRolloutEntries(session, options = {}) {
       && event.data.id.length > 0) {
       pendingUserInputIds.delete(event.data.id)
     }
+    const toolResultCallId = event?.type === 'tool/result'
+      ? String(event?.data?.message?.toolCallId ?? '')
+      : ''
+    const isActiveBatchToolResult = event?.type === 'tool/result'
+      && activeToolCallBatch !== null
+      && activeToolCallBatch.callIds.includes(toolResultCallId)
+    if (!isActiveBatchToolResult) flushDeferredToolOutputs(timestampMs)
     finalizePendingSteerContext()
     if (event?.type !== undefined && SURFACE_EVENT_TYPES.has(event.type)) {
       const surfaceOp = event.surfaceOp
@@ -1815,7 +2193,7 @@ function buildRolloutEntries(session, options = {}) {
             if (!entries.some((entry) => entry.type === 'turn_context' && entry.payload?.turn_id === nextTurnId)) {
               const compactionFollows = modelSwitchFollowedByCompaction(eventIndex)
               pushThreadSettingsApplied(activeModel, timestampMs)
-              pushTaskStarted(nextTurnId, timestampMs)
+              pushTaskStarted(nextTurnId, timestampMs, activeModel)
               syntheticTurnStartedIds.add(nextTurnId)
               if (!compactionFollows) {
                 const blocks = buildModelSwitchBlocks({
@@ -1849,7 +2227,7 @@ function buildRolloutEntries(session, options = {}) {
       if (event.type === 'developer/message') {
         const text = textParts(event?.data?.message?.content).join('\n')
         if (text.length > 0) {
-          push(timestampMs, 'response_item', {
+          pushResponseItem(timestampMs, {
             type: 'message',
             id: String(event?.data?.message?.id ?? `dev_${event.seq ?? eventIndex}`),
             role: 'developer',
@@ -1876,9 +2254,10 @@ function buildRolloutEntries(session, options = {}) {
         syntheticTurnContextIds.delete(currentTurnId)
       } else if (syntheticTurnContextIds.has(currentTurnId)) {
         syntheticTurnContextIds.delete(currentTurnId)
-        pushTaskStarted(currentTurnId, timestampMs)
+        pushTaskStarted(currentTurnId, timestampMs, activeModel)
       } else {
-        pushTaskStarted(currentTurnId, timestampMs)
+        pushThreadSettingsApplied(activeModel, timestampMs, { force: false })
+        pushTaskStarted(currentTurnId, timestampMs, activeModel)
         deferredTurnContext = { turnId: currentTurnId, timestampMs }
       }
       continue
@@ -1967,14 +2346,18 @@ function buildRolloutEntries(session, options = {}) {
             && entry.payload?.content?.[0]?.text?.startsWith('<environment_context>'))
           : -1
         if (envIndex >= 0) {
+          const tokenBudgetMetadata = metadataForResponseItem({
+            payloadType: tokenBudgetItem.type,
+          }).metadata
           entries.splice(envIndex, 0, {
             timestamp: iso(timestampMs),
             ordinal: 0,
             type: 'response_item',
             payload: tokenBudgetItem,
+            metadata: tokenBudgetMetadata,
           })
         } else {
-          push(timestampMs, 'response_item', tokenBudgetItem)
+          pushResponseItem(timestampMs, tokenBudgetItem)
         }
         continue
       }
@@ -2002,14 +2385,19 @@ function buildRolloutEntries(session, options = {}) {
             ),
           }
           if (priorCompleteIndex >= 0 && noticeTurnId !== currentTurnId) {
+            const noticeMetadata = metadataForResponseItem({
+              payloadType: noticeItem.type,
+              sampledThrough: currentSampledThrough,
+            }).metadata
             entries.splice(priorCompleteIndex, 0, {
               timestamp: iso(timestampMs),
               ordinal: 0,
               type: 'response_item',
               payload: noticeItem,
+              metadata: noticeMetadata,
             })
           } else {
-            push(timestampMs, 'response_item', noticeItem)
+            pushResponseItem(timestampMs, noticeItem)
           }
         }
         continue
@@ -2055,7 +2443,7 @@ function buildRolloutEntries(session, options = {}) {
             const itemId = texts.length === 1
               ? officialMessageId(sourceId)
               : officialMessageId(`${sourceId}_${index}`)
-            const entry = push(timestampMs, 'response_item', {
+            const pushed = pushResponseItem(timestampMs, {
               type: 'message',
               id: itemId,
               role: 'developer',
@@ -2066,6 +2454,7 @@ function buildRolloutEntries(session, options = {}) {
                 { turnId: currentTurnId, time: timestampMs / 1000 },
               ),
             })
+            const entry = pushed.entry
             groupEntries.push(entry)
             if (anchoredCallId !== undefined) hookContextEntries.add(entry)
           }
@@ -2092,7 +2481,10 @@ function buildRolloutEntries(session, options = {}) {
           flushDeferredUserContext(timestampMs)
           const itemId = officialMessageId(String(message.id ?? `hook_prompt_${event.seq ?? eventIndex}`))
           const content = fragments.map((fragment) => ({ type: 'input_text', text: fragment.xml }))
-          const promptEntry = push(timestampMs, 'response_item', {
+          const hookOrder = nextConversationOrder++
+          const hookPromptText = fragments.map((fragment) => fragment.xml).join('\n')
+          const hookRetainedSource = retainedSourceFor(itemId, 'user', currentTurnId, false)
+          const promptEntryPushed = pushResponseItem(timestampMs, {
             type: 'message',
             id: itemId,
             role: 'user',
@@ -2104,7 +2496,11 @@ function buildRolloutEntries(session, options = {}) {
                 provenance: { type: 'harness', hook: true },
               })),
             },
+          }, {
+            retainedSource: hookRetainedSource,
+            userInputOrder: hookOrder,
           })
+          const promptEntry = promptEntryPushed.entry
           pushItemCompleted(currentTurnId, {
             type: 'HookPrompt',
             id: itemId,
@@ -2117,8 +2513,8 @@ function buildRolloutEntries(session, options = {}) {
             seq: currentSeq,
             role: 'user',
             kind: 'hook-prompt',
-            order: nextConversationOrder++,
-            text: fragments.map((fragment) => fragment.xml).join('\n'),
+            order: hookOrder,
+            text: hookPromptText,
             content,
             fragments: fragments.map((fragment) => ({
               text: fragment.text,
@@ -2128,6 +2524,9 @@ function buildRolloutEntries(session, options = {}) {
             turn: currentTurn,
             turnId: currentTurnId,
             timestampMs,
+            historySequence: promptEntryPushed.historySequence,
+            sampledThrough: promptEntryPushed.metadata.sampled_through_sequence,
+            retainedSource: hookRetainedSource,
           })
         }
         continue
@@ -2164,9 +2563,21 @@ function buildRolloutEntries(session, options = {}) {
         deferredTurnContext = null
       }
       const userMessageId = String(message.id ?? `user_${event.seq ?? eventIndex}`)
-      const userEntry = push(timestampMs, 'response_item', {
+      const isRealUser = !syntheticUserSourceKinds.has(sourceKind)
+      const userOrder = isRealUser ? nextConversationOrder++ : undefined
+      const userText = texts.join('\n')
+      const userRetainedSource = isRealUser
+        ? retainedSourceFor(userMessageId, 'user', currentTurnId, retainedCompleteFor(userText))
+        : undefined
+      const userMetadataOptions = {
+        ...(userRetainedSource === undefined ? {} : { retainedSource: userRetainedSource }),
+        ...(userOrder === undefined ? {} : { userInputOrder: userOrder }),
+      }
+      const userPushed = pushResponseItem(timestampMs, {
         type: 'message',
-        id: userMessageId,
+        id: uuidPattern.test(userMessageId) || userMessageId.startsWith('msg_')
+          ? officialMessageId(userMessageId)
+          : userMessageId,
         role: 'user',
         content: userContent,
         internal_chat_message_metadata_passthrough: responseItemMetadata(
@@ -2174,8 +2585,12 @@ function buildRolloutEntries(session, options = {}) {
           userProvenances,
           { turnId: currentTurnId, time: timestampMs / 1000 },
         ),
-      })
-      if (!syntheticUserSourceKinds.has(sourceKind)) realUserEntries.add(userEntry)
+      }, userMetadataOptions)
+      const userPayloadId = userPushed.entry.payload.id
+      const userEntry = userPushed.entry
+      if (isRealUser) {
+        realUserEntries.add(userEntry)
+      }
       if (texts.length > 0) {
         pushItemCompleted(currentTurnId, {
           type: 'UserMessage',
@@ -2186,15 +2601,18 @@ function buildRolloutEntries(session, options = {}) {
       conversationMessages.push({
         seq: currentSeq,
         role: 'user',
-        order: nextConversationOrder++,
-        text: texts.join('\n'),
+        ...(userOrder === undefined ? {} : { order: userOrder }),
+        text: userText,
         content: userContent,
         contentKinds: userKinds,
         contentProvenances: userProvenances,
-        id: userMessageId,
+        id: userRetainedSource === undefined ? userPayloadId : officialMessageId(userMessageId),
         turn: currentTurn,
         turnId: currentTurnId,
         timestampMs,
+        historySequence: userPushed.historySequence,
+        sampledThrough: userPushed.metadata.sampled_through_sequence,
+        retainedSource: userRetainedSource,
       })
       continue
     }
@@ -2208,6 +2626,15 @@ function buildRolloutEntries(session, options = {}) {
       const texts = blocks.filter((block) => block?.type === 'text').map((block) => String(block.text ?? ''))
       const assistantTurnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
       const assistantTurn = Number(event?.data?.turn) || currentTurn
+      currentSampledThrough = historySequenceCounter
+      const replay = replayStateForMessage(message)
+      const usedMessageItems = new Set()
+      const usedReasoningItems = new Set()
+      let assistantItemId
+      let assistantOrder
+      let assistantRetainedSource
+      let assistantHistorySequence
+      let assistantSampledThrough
       let assistantToolBatch = null
       let emittedText = false
       for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
@@ -2216,15 +2643,34 @@ function buildRolloutEntries(session, options = {}) {
           if (emittedText) continue
           emittedText = true
           if (texts.length > 0) {
+            const text = texts.join('\n')
+            let replayMessageId
+            const messageIndex = replay.messageItems.findIndex((item, index) =>
+              !usedMessageItems.has(index) && item.text === text)
+            if (messageIndex !== -1) {
+              usedMessageItems.add(messageIndex)
+              replayMessageId = replay.messageItems[messageIndex].id
+            }
+            const itemId = typeof replayMessageId === 'string' && replayMessageId.length > 0
+              ? officialMessageId(replayMessageId)
+              : assistantFallbackId(baseId)
+            assistantItemId = itemId
+            assistantOrder = nextConversationOrder++
+            assistantRetainedSource = retainedSourceFor(
+              itemId,
+              'assistant',
+              assistantTurnId,
+              retainedCompleteFor(text),
+            )
             pushItemCompleted(assistantTurnId, {
               type: 'AgentMessage',
-              id: baseId,
+              id: itemId,
               content: texts.map((text) => ({ type: 'Text', text })),
             }, timestampMs, timestampMs)
-            push(timestampMs, 'response_item', {
+            const assistantPushed = pushResponseItem(timestampMs, {
               type: 'message',
               status: 'completed',
-              id: baseId,
+              id: itemId,
               role: 'assistant',
               content: texts.map((text) => ({ type: 'output_text', text, annotations: [] })),
               internal_chat_message_metadata_passthrough: responseItemMetadata(
@@ -2232,13 +2678,31 @@ function buildRolloutEntries(session, options = {}) {
                 null,
                 { turnId: assistantTurnId },
               ),
+            }, {
+              retainedSource: assistantRetainedSource,
+              userInputOrder: assistantOrder,
             })
+            assistantHistorySequence = assistantPushed.historySequence
+            assistantSampledThrough = assistantPushed.metadata.sampled_through_sequence
             lastAssistantText = texts.join('')
           }
           continue
         }
         if (block?.type === 'reasoning') {
-          const mapped = mapAssistantBlock(block, baseId, blockIndex)
+          let replayReasoningId
+          const reasoningSummary = String(block.text ?? '')
+          const reasoningIndex = replay.reasoningItems.findIndex((item, index) =>
+            !usedReasoningItems.has(index) && item.type === 'reasoning'
+            && Array.isArray(item.summary)
+            && item.summary.some((part) => String(part?.text ?? '') === reasoningSummary))
+          if (reasoningIndex !== -1) {
+            usedReasoningItems.add(reasoningIndex)
+            replayReasoningId = replay.reasoningItems[reasoningIndex].id
+          }
+          const mapped = mapAssistantBlock(block, baseId, blockIndex, {
+            turnId: assistantTurnId,
+            itemId: replayReasoningId,
+          })
           const summaryText = (Array.isArray(mapped.summary) ? mapped.summary : [])
             .map((part) => String(part?.text ?? ''))
             .filter((text) => text.length > 0)
@@ -2248,11 +2712,18 @@ function buildRolloutEntries(session, options = {}) {
             summary_text: summaryText,
             raw_content: [],
           }, timestampMs, timestampMs)
-          push(timestampMs, 'response_item', mapped)
+          pushResponseItem(timestampMs, mapped)
           continue
         }
         if (block?.type === 'tool-call') {
-          const mapped = emitToolCall(block, timestampMs, baseId, blockIndex)
+          const callId = String(block.id ?? '')
+          const replayTool = replay.toolItems.find((item) =>
+            item !== null && typeof item === 'object' && String(item.call_id ?? '') === callId)
+          const mapped = emitToolCall(block, timestampMs, baseId, blockIndex, {
+            turnId: assistantTurnId,
+            itemId: replayTool?.id,
+            namespace: replayTool?.namespace,
+          })
           if (mapped !== undefined) {
             const callId = String(mapped.call_id ?? '')
             if (callId.length > 0) {
@@ -2282,12 +2753,15 @@ function buildRolloutEntries(session, options = {}) {
       conversationMessages.push({
         seq: currentSeq,
         role: 'assistant',
-        order: nextConversationOrder++,
+        ...(assistantOrder === undefined ? {} : { order: assistantOrder }),
         text: texts.join('\n'),
-        id: baseId,
+        id: assistantItemId ?? baseId,
         turn: Number(event?.data?.turn) || currentTurn,
         turnId: hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn),
         timestampMs,
+        ...(assistantHistorySequence === undefined ? {} : { historySequence: assistantHistorySequence }),
+        ...(assistantSampledThrough === undefined ? {} : { sampledThrough: assistantSampledThrough }),
+        ...(assistantRetainedSource === undefined ? {} : { retainedSource: assistantRetainedSource }),
       })
       const usage = usageObject(event?.data?.usage)
       const blockCallIds = blocks
@@ -2355,7 +2829,12 @@ function buildRolloutEntries(session, options = {}) {
         name,
         arguments: argumentsText,
       }
-      const mapped = emitToolCall(pseudoBlock, timestampMs, `tool_${event.seq ?? eventIndex}`, 0)
+      const knownInfo = toolResponseItemInfo.get(callId)
+      const mapped = emitToolCall(pseudoBlock, timestampMs, `tool_${event.seq ?? eventIndex}`, 0, {
+        turnId: currentTurnId,
+        itemId: knownInfo?.id,
+        namespace: knownInfo?.namespace,
+      })
       if (mapped !== undefined) {
         const mappedCallId = String(mapped.call_id ?? '')
         if (mappedCallId.length > 0) emittedCallsForTurn(currentTurn).add(mappedCallId)
@@ -2369,6 +2848,7 @@ function buildRolloutEntries(session, options = {}) {
       const output = textParts(message.content).join('\n')
       const kind = callKinds.get(callId)
       const resultTurn = Number(event?.data?.turn) || currentTurn
+      const resultTurnId = hookTurnIdForSession(sessionId, resultTurn)
       if (callId.length > 0) emittedResultsForTurn(resultTurn).add(callId)
       if (kind === 'tool_search') {
         const matchedNames = deferredToolNamesFromSearchOutput(output)
@@ -2380,39 +2860,65 @@ function buildRolloutEntries(session, options = {}) {
           }
         }
         const tools = toolSearchOutputPayload(matchedNames, toolDefs, {})
-        push(timestampMs, 'response_item', {
+        pushResponseItem(timestampMs, {
           type: 'tool_search_output',
           id: `tso_${uuidFrom(`${sessionId}:${callId}:${event.seq ?? eventIndex}`)}`,
           call_id: callId,
           status: 'completed',
           execution: 'client',
           tools,
+          internal_chat_message_metadata_passthrough: {
+            turn_id: resultTurnId,
+            create_time: timestampMs / 1000,
+          },
         })
         continue
       }
       const callInfo = callInputs.get(callId)
+      const collabToolNames = new Set(['spawn_agent', 'wait_agent', 'send_input', 'close_agent', 'resume_agent', 'followup_task', 'interrupt_agent'])
       if (callInfo?.name === 'exec_command') {
-        const turnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
-        pushItemCompleted(turnId, {
+        pushItemCompleted(resultTurnId, {
           ...buildCommandExecutionItem(callId, callInfo, output, timestampMs),
         }, callInfo.timestampMs ?? timestampMs, timestampMs)
       }
       if (kind === 'apply_patch') {
-        const turnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
-        pushItemCompleted(turnId, {
+        pushItemCompleted(resultTurnId, {
           ...buildFileChangeItem(callId, callInfo, output, timestampMs),
         }, callInfo?.timestampMs ?? timestampMs, timestampMs)
       }
-      const outputEntry = push(timestampMs, 'response_item', {
+      if (collabToolNames.has(String(callInfo?.name ?? '')) && callId.length > 0) {
+        pushItemCompleted(resultTurnId, {
+          type: 'CollabAgentToolCall',
+          id: callId,
+          status: 'completed',
+        }, callInfo?.timestampMs ?? timestampMs, timestampMs)
+      }
+      const outputPayload = {
         type: kind === 'apply_patch' ? 'custom_tool_call_output' : 'function_call_output',
-        id: `out_${event.seq ?? eventIndex}`,
+        id: fallbackToolOutputId(kind === 'apply_patch' ? 'ctco' : 'fco', callId, event.seq ?? eventIndex),
         call_id: callId,
         output,
-      })
-      if (callId.length > 0) {
-        const targetBatch = findToolCallBatch(callId)
-        if (targetBatch !== undefined) {
-          targetBatch.outputs.push({ callId, entry: outputEntry })
+        internal_chat_message_metadata_passthrough: {
+          turn_id: resultTurnId,
+          create_time: timestampMs / 1000,
+        },
+      }
+      const suppressedByPendingBatch = pendingCallIds.size > 0
+        && eventIndex > pendingBatchStartIndex
+        && pendingBatchCallIds.has(callId)
+      if (!suppressedByPendingBatch) {
+        const targetBatch = activeToolCallBatch !== null && activeToolCallBatch.callIds.includes(callId)
+          ? activeToolCallBatch
+          : findToolCallBatch(callId)
+        if (targetBatch !== undefined && callId.length > 0) {
+          deferredToolOutputs.push({
+            callId,
+            timestampMs,
+            payload: outputPayload,
+            batch: targetBatch,
+          })
+        } else {
+          pushResponseItem(timestampMs, outputPayload)
         }
       }
       continue
@@ -2472,7 +2978,7 @@ function buildRolloutEntries(session, options = {}) {
       const postTurnCompaction = !compactionTurnIds.includes(activeCompaction.turnId)
         && completedAssistantText
       if (summary.length > 0 && !postTurnCompaction) {
-        push(timestampMs, 'response_item', {
+        pushResponseItem(timestampMs, {
           type: 'message',
           status: 'completed',
           id: `msg_${createHash('sha1').update(`shadow-compaction-summary\0${sessionId}\0${summaryIndex}`).digest('hex')}`,
@@ -2483,7 +2989,7 @@ function buildRolloutEntries(session, options = {}) {
             null,
             { turnId: activeCompaction.turnId },
           ),
-        })
+        }, { compactionOutput: true })
         activeCompaction.summaryAssistantEntry = entries[entries.length - 1]
       }
       const usage = usageObject(event?.data?.usage)
@@ -2502,7 +3008,7 @@ function buildRolloutEntries(session, options = {}) {
       const compactionTurnId = compactionTurnIds[compactionStartIndex] ?? compactionTurnIds.at(-1) ?? currentTurnId
       compactionStartIndex += 1
       const syntheticCompactionTurn = event?.data?.turn === null
-      if (syntheticCompactionTurn) pushTaskStarted(compactionTurnId, timestampMs)
+      if (syntheticCompactionTurn) pushTaskStarted(compactionTurnId, timestampMs, activeModel)
       if (compactionTurnIds.length > 0) pushCompactionTurnContext(compactionTurnId, timestampMs)
       if (event?.data?.turn !== undefined && lastTokenUsageRecord !== undefined) {
         push(timestampMs, 'event_msg', tokenCountPayload(lastTokenUsageRecord.usage))
@@ -2552,7 +3058,7 @@ function buildRolloutEntries(session, options = {}) {
             const matchesTurn = entry?.type === 'turn_context' && entry.payload?.turn_id === compactionTurnId
             const matchesSettings = entry?.type === 'event_msg'
               && entry.payload?.type === 'thread_settings_applied'
-              && entry.payload?.thread_id === sessionId
+              && entry.payload?.thread_id === shadowThreadId
             if (matchesTurn || (matchesSettings && (turnStartIndex < 0 || index > turnStartIndex))) {
               entries.splice(index, 1)
             }
@@ -2662,8 +3168,13 @@ function buildRolloutEntries(session, options = {}) {
     }
   }
   finalizePendingSteerContext()
-  const pendingToolResult = options.pendingToolResult
-  if (pendingToolResult !== null && typeof pendingToolResult === 'object') {
+  if (pendingCallIds.size > 0) {
+    deferredToolOutputs.length = 0
+  } else {
+    flushDeferredToolOutputs(now)
+  }
+  const collabPendingNames = new Set(['spawn_agent', 'wait_agent', 'send_input', 'close_agent', 'resume_agent', 'followup_task', 'interrupt_agent'])
+  for (const pendingToolResult of pendingResults) {
     const callId = String(pendingToolResult.callId ?? '')
     const name = String(pendingToolResult.name ?? '')
     const currentTurnResults = emittedResultsForTurn(currentTurn)
@@ -2673,19 +3184,27 @@ function buildRolloutEntries(session, options = {}) {
     const isBrandNewCall = callId.length > 0
       && !persistedToolResultIds.has(callId)
       && !currentTurnResults.has(callId)
-    if ((hasPendingCurrentCall || isBrandNewCall)
-      && (name === 'exec_command' || name === 'apply_patch')) {
+    if (hasPendingCurrentCall || isBrandNewCall) {
       const output = String(pendingToolResult.output ?? '')
       const callInfo = callInputs.get(callId) ?? {
         name,
         arguments: JSON.stringify(pendingToolResult.arguments ?? {}),
         timestampMs: now,
       }
-      const item = name === 'exec_command'
-        ? buildCommandExecutionItem(callId, callInfo, output, now)
-        : buildFileChangeItem(callId, callInfo, output, now)
-      pushItemCompleted(currentTurnId, item, callInfo?.timestampMs ?? now, now)
-      emittedResultsForTurn(currentTurn).add(callId)
+      if (name === 'exec_command' || name === 'apply_patch') {
+        const item = name === 'exec_command'
+          ? buildCommandExecutionItem(callId, callInfo, output, now)
+          : buildFileChangeItem(callId, callInfo, output, now)
+        pushItemCompleted(currentTurnId, item, callInfo?.timestampMs ?? now, now)
+        emittedResultsForTurn(currentTurn).add(callId)
+      } else if (collabPendingNames.has(name) && callId.length > 0) {
+        pushItemCompleted(currentTurnId, {
+          type: 'CollabAgentToolCall',
+          id: callId,
+          status: 'completed',
+        }, callInfo?.timestampMs ?? now, now)
+        emittedResultsForTurn(currentTurn).add(callId)
+      }
     }
   }
   for (const compactionTurnId of compactionTurnIds) {
@@ -2693,19 +3212,86 @@ function buildRolloutEntries(session, options = {}) {
     pushCompactionTurnContext(compactionTurnId, now)
   }
   const pendingItems = Array.isArray(options.pendingResponseItems) ? options.pendingResponseItems : []
+  const pendingSampledThrough = historySequenceCounter
   for (const item of pendingItems) {
     const mapped = mapPendingResponseItem(item)
     if (mapped === undefined) continue
-    if (mapped.type === 'function_call' || mapped.type === 'custom_tool_call') {
+    let userInputOrder
+    let retainedSource
+    let assistantOrder
+    if (mapped.type === 'function_call') {
+      userInputOrder = nextConversationOrder++
+    }
+    if (mapped.type === 'function_call' || mapped.type === 'custom_tool_call' || mapped.type === 'tool_search_call') {
       const callId = String(mapped.call_id ?? '')
       if (callId.length > 0) {
-        if (emittedCallsForTurn(currentTurn).has(callId)) continue
-        emittedCallsForTurn(currentTurn).add(callId)
-        callKinds.set(callId, mapped.name === 'apply_patch' ? 'apply_patch' : String(mapped.name ?? ''))
+        if (mapped.type !== 'tool_search_call' && emittedCallsForTurn(currentTurn).has(callId)) continue
+        if (mapped.type !== 'tool_search_call') {
+          emittedCallsForTurn(currentTurn).add(callId)
+          callKinds.set(callId, mapped.name === 'apply_patch' ? 'apply_patch' : String(mapped.name ?? ''))
+        }
       }
+      if (mapped.internal_chat_message_metadata_passthrough === undefined) {
+        mapped.internal_chat_message_metadata_passthrough = { turn_id: currentTurnId }
+      }
+      if (mapped.id === undefined || typeof mapped.id !== 'string' || mapped.id.length === 0) {
+        const prefix = mapped.type === 'function_call'
+          ? 'fc'
+          : mapped.type === 'custom_tool_call' ? 'ctc' : 'tsc'
+        mapped.id = `${prefix}_${uuidFrom(`shadow-pending-call\0${sessionId}\0${callId}\0${mapped.name ?? ''}`)}`
+      }
+      if (mapped.type === 'function_call' || mapped.type === 'custom_tool_call') {
+        const ordered = mapped.type === 'function_call'
+          ? {
+              type: 'function_call',
+              status: mapped.status ?? 'completed',
+              id: mapped.id,
+              name: mapped.name,
+              ...(mapped.namespace === undefined ? {} : { namespace: mapped.namespace }),
+              arguments: mapped.arguments ?? '',
+              call_id: mapped.call_id,
+              ...(mapped.internal_chat_message_metadata_passthrough === undefined
+                ? {}
+                : { internal_chat_message_metadata_passthrough: mapped.internal_chat_message_metadata_passthrough }),
+            }
+          : {
+              type: 'custom_tool_call',
+              id: mapped.id,
+              status: mapped.status ?? 'completed',
+              call_id: mapped.call_id,
+              name: mapped.name,
+              ...(mapped.namespace === undefined ? {} : { namespace: mapped.namespace }),
+              input: mapped.input ?? '',
+              ...(mapped.internal_chat_message_metadata_passthrough === undefined
+                ? {}
+                : { internal_chat_message_metadata_passthrough: mapped.internal_chat_message_metadata_passthrough }),
+            }
+        Object.keys(mapped).forEach((key) => delete mapped[key])
+        Object.assign(mapped, ordered)
+      }
+    }
+    if (mapped.type === 'function_call' || mapped.type === 'custom_tool_call') {
+      // handled above
     }
     if (mapped.type === 'message' && mapped.internal_chat_message_metadata_passthrough === undefined) {
       const assistant = mapped.role === 'assistant'
+      if (assistant) {
+        const idSource = typeof mapped.id === 'string' && mapped.id.length > 0
+          ? mapped.id
+          : `assistant_${item?.id ?? item?.call_id ?? pendingItems.indexOf(item)}`
+        mapped.id = assistantFallbackId(idSource)
+        assistantOrder = nextConversationOrder++
+        const pendingTexts = (Array.isArray(mapped.content) ? mapped.content : [])
+          .filter((part) => part?.type === 'output_text' || part?.type === 'text')
+          .map((part) => String(part.text ?? ''))
+          .filter((text) => text.length > 0)
+        retainedSource = retainedSourceFor(
+          mapped.id,
+          'assistant',
+          currentTurnId,
+          retainedCompleteFor(pendingTexts.join('\n')),
+        )
+      }
       mapped.internal_chat_message_metadata_passthrough = responseItemMetadata(
         assistant ? ['unknown'] : ['user.text'],
         assistant ? null : [{ type: 'user' }],
@@ -2722,7 +3308,7 @@ function buildRolloutEntries(session, options = {}) {
         if (pendingTexts.length > 0) {
           pushItemCompleted(currentTurnId, {
             type: 'AgentMessage',
-            id: String(mapped.id ?? ''),
+            id: mapped.id,
             content: pendingTexts.map((text) => ({ type: 'Text', text })),
           }, now, now)
         }
@@ -2738,7 +3324,12 @@ function buildRolloutEntries(session, options = {}) {
         raw_content: [],
       }, now, now)
     }
-    push(now, 'response_item', mapped)
+    pushResponseItem(now, mapped, {
+      sampledThrough: pendingSampledThrough,
+      ...(userInputOrder === undefined ? {} : { userInputOrder }),
+      ...(assistantOrder === undefined ? {} : { userInputOrder: assistantOrder }),
+      ...(retainedSource === undefined ? {} : { retainedSource }),
+    })
   }
   // Project each contiguous before-tool-output hook block as a unit before
   // the first primary tool output of the latest assistant tool-call batch it
@@ -2809,6 +3400,15 @@ function buildRolloutEntries(session, options = {}) {
     }
     entries.splice(anchorIndex, 0, ...movable)
   }
+  const sessionRootTurnId = isSubagent ? (parentRootTurnId ?? currentTurnId) : currentTurnId
+  const sessionTurnState = {
+    turnId: currentTurnId,
+    rootTurnId: sessionRootTurnId,
+    parentTurnId: isSubagent ? parentTurnId : undefined,
+  }
+  rememberSessionTurnState(sessionId, sessionTurnState)
+  const bare = bareSessionId(sessionId)
+  if (bare !== sessionId) rememberSessionTurnState(bare, sessionTurnState)
   // Re-number ordinals after inserting synthetic environment context.
   for (let index = 0; index < entries.length; index += 1) entries[index].ordinal = index
   return entries

@@ -893,7 +893,7 @@ export function buildInitialShadowContext(options = {}) {
         ? { model, instructions: shadowFragmentHash('developer', rliteModelInstructions) }
         : model,
       model_catalog: catalog.modelCatalog,
-      model_catalog_change: catalog.modelCatalogChange,
+      ...(isSubagent ? {} : { model_catalog_change: catalog.modelCatalogChange }),
       multi_agent_mode: responsesLite && rliteUsageHintHash !== undefined
         ? { mode: 'explicitRequestOnly', usage_hint_hash: rliteUsageHintHash }
         : {},

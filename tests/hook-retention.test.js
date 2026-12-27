@@ -170,7 +170,9 @@ test('long UTF-8 user messages keep full replacement content while retained meta
     assert.equal(metadata.length, 1)
     assert.equal(metadata[0].retained_source.id.message_id, 'msg_u-long')
     assert.equal(metadata[0].retained_source.complete, false)
-    assert.equal(metadata[0].history_sequence, 2)
+    // Official history sequences count the initial developer (1) and
+    // environment_context (2) records before the first real user input (3).
+    assert.equal(metadata[0].history_sequence, 3)
     assert.equal(metadata[0].user_input_order, retained[0].order)
     assert.ok(replacementSummary(compacted))
   })
