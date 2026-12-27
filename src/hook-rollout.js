@@ -1051,7 +1051,7 @@ function buildRolloutEntries(session, options = {}) {
     const senderThreadId = shadowThreadId
     const subagentByTaskPath = (taskPath) => {
       if (typeof taskPath !== 'string' || taskPath.length === 0) return undefined
-      return listSubagentPaths().find((entry) =>
+      return listSubagentPaths(rootRawSessionId).find((entry) =>
         entry?.taskPath === taskPath || entry?.taskName === taskPath)
     }
     const resolveAgentId = (value) => {
@@ -3464,11 +3464,7 @@ function buildRolloutEntries(session, options = {}) {
     }
   }
   finalizePendingSteerContext()
-  if (pendingCallIds.size > 0) {
-    flushDeferredToolOutputs(now, (output) => !uncommittedPendingCallIds.has(String(output.callId ?? '')))
-  } else {
-    flushDeferredToolOutputs(now)
-  }
+  if (pendingCallIds.size === 0) flushDeferredToolOutputs(now)
   const collabPendingNames = new Set(['spawn_agent', 'wait_agent', 'send_input', 'close_agent', 'resume_agent', 'followup_task', 'interrupt_agent'])
   for (const pendingToolResult of pendingResults) {
     const callId = String(pendingToolResult.callId ?? '')
@@ -3504,6 +3500,9 @@ function buildRolloutEntries(session, options = {}) {
         emittedResultsForTurn(currentTurn).add(callId)
       }
     }
+  }
+  if (pendingCallIds.size > 0) {
+    flushDeferredToolOutputs(now, (output) => !uncommittedPendingCallIds.has(String(output.callId ?? '')))
   }
   for (const compactionTurnId of compactionTurnIds) {
     // PreCompact snapshots happen before DSH appends compaction/start.

@@ -4212,8 +4212,14 @@ export function registerHooks(ctx, options = {}) {
     }
     return id
   }
+  const pendingSessionEndHooks = new Set()
   if (typeof ctx.effect === 'function') {
-    ctx.effect(() => () => {
+    ctx.effect(() => async () => {
+      // DSH's agent/disposed emit is fire-and-forget. Cordis runs effect
+      // disposers in parallel, so wait for an in-flight SessionEnd hook here
+      // before hookRuntime.dispose() kills its child process.
+      const pending = [...pendingSessionEndHooks]
+      if (pending.length > 0) await Promise.allSettled(pending)
       if (!hookRuntime.dispose()) return
       hookRuntimes.delete(hookRuntime)
       // Per-instance shadow transcripts were removed by dispose(); the global
@@ -4536,16 +4542,6 @@ export function registerHooks(ctx, options = {}) {
 
   // Codex SessionEnd runs once for the root session on teardown; the replica
   // maps it to agent/disposed and skips subagent sessions.
-  const pendingSessionEndHooks = new Set()
-  if (typeof ctx.effect === 'function') {
-    // DSH's agent/disposed emit is fire-and-forget, but plugin disposal is
-    // awaited before process exit. Hold shutdown until an in-flight SessionEnd
-    // hook (and its transcript cleanup) has finished.
-    ctx.effect(() => async () => {
-      const pending = [...pendingSessionEndHooks]
-      if (pending.length > 0) await Promise.allSettled(pending)
-    }, 'codex-replica session-end hooks')
-  }
   ctx.on('agent/disposed', ({ agent }) => {
     const sessionEndTask = (async () => {
     const session = agent?.session
