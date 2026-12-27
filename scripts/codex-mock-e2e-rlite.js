@@ -268,14 +268,15 @@ async function run() {
     if (first.input[0]?.type !== 'additional_tools') fail('additional_tools must be the first input item')
     const assetNamespaces = new Set(assets.additionalTools.map((namespace) => namespace.name))
     const assetPart = first.input[0].tools.filter((namespace) => assetNamespaces.has(namespace.name))
-    const skillsExecSection = await readFile(join(root, 'tests', 'fixtures', 'official-gpt-6.3-exec-skills-section.txt'), 'utf8')
     const assetExec = assets.additionalTools.find((namespace) => namespace.name === 'functions')?.tools?.find((tool) => tool.name === 'exec')?.description
     const actualFunctions = assetPart.find((namespace) => namespace.name === 'functions')
     const actualExec = actualFunctions?.tools?.find((tool) => tool.name === 'exec')?.description
     if (assetExec === undefined || actualExec === undefined || !String(actualExec).startsWith(String(assetExec))) {
       fail('functions exec description does not start from the pinned GPT-6 asset')
     }
-    if (!String(actualExec).endsWith(skillsExecSection)) fail('functions exec description missing the official skills section')
+    if (String(actualExec) !== String(assetExec)) {
+      fail('functions exec description must not append the pathless skills section for file-backed skills')
+    }
     const normalizedAssetPart = JSON.parse(JSON.stringify(assetPart))
     const normalizedFunctions = normalizedAssetPart.find((namespace) => namespace.name === 'functions')
     const normalizedExec = normalizedFunctions?.tools?.find((tool) => tool.name === 'exec')

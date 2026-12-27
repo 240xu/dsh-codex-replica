@@ -25,14 +25,13 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
-## 本版更新 · v0.2.2
+## 本版更新 · v0.2.3
 
-- **新安装不再预填第三方 API 网关。** 如果你在旧版使用默认 API 路由，升级前请记下自己的供应商、Base URL 和凭证引用。升级后检查绑定，缺少时按下方步骤添加。订阅用户无需配置 API Key。
-- **推理档位与请求一致。** 只改模型名称或描述时，保留内置能力。没有指定档位、也没有默认值时，请求不再自动填入 `medium`。切换预设不会改变已经准备好的请求所用的模型目录。
-- **切换路由不再沿用旧时区。** 同一会话从订阅切到 API Key 时，主请求和 Hooks 默认都改用宿主时区。父会话和子代理分别按各自选中的代理计算日期。
-- **辅助任务只接收所需内容。** 生成标题、自动审查和进度报告时，过滤可识别的宿主运行时快照，保留用户原文和审查证据。普通对话仍可使用 MCP、Skills 和显式配置的 `extraTools`。
-- **订阅代理错误会在发送前报告。** 如果环境变量为空、账号代理文件损坏，或选中了桥接不支持的 HTTPS 代理，插件会停止请求，不会改为直连。
-
+- **协议与请求进一步对齐官方 Codex v0.179.0。** 请求头、`client_metadata`、缓存键、turn/context-window 元数据及辅助、审查、子代理请求统一为 UUIDv7；影子 transcript 的会话、线程、用量与 turn 归属 ID 与出站请求一致，旧会话可稳定映射。
+- **Hooks 事件顺序与 stdin 对齐。** 子代理 UserPromptSubmit / SubagentStop、`SubagentStart.turn_id`、`wait_agent` 命名、stdin 键序已对齐；压缩与 token-budget 均按 PreCompact → PostCompact → SessionStart(compact) → UserPromptSubmit 执行，SessionEnd 在插件/进程退出前完成。
+- **影子 transcript 结构补齐。** 初始/摘要消息 ID、压缩摘要模型 item ID、`token_usage_record` 与 response_id、CollabAgentToolCall 字段、task_complete 计时、子代理通知与并行工具 PostToolUse 快照顺序均与官方一致。
+- **Code Mode 与并行工具更稳健。** 补齐同步 yield、嵌套参数与畸形/空参数、exec result 字段顺序；并行批次在 pre-execute 拒绝或并发上限时不再空等；V2 多代理路径限定当前根会话，Node 22 可正常加载。
+- **已知残差与验证记录**见 [docs/PARITY.md](docs/PARITY.md)（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀与运行期动态值等）。
 **离线验证：** 1226 项离线测试通过（全部离线隔离运行）。另在 DSH 0.3.0-rc.3 上用模拟订阅响应核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
@@ -106,7 +105,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.2
+   @240xu/dsh-codex-replica@0.2.3
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -118,7 +117,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -127,7 +126,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://r
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -378,7 +377,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

@@ -25,14 +25,13 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
-## What's new · v0.2.2
+## What's new · v0.2.3
 
-- **New installs no longer prefill a third-party API gateway.** If you used the old default API route, note your provider, base URL, and credential reference before upgrading. Check your bindings afterward and add the route if it's missing. Subscription users don't need an API key.
-- **Reasoning settings match the request.** Changing only a model's name or description preserves its built-in capabilities. If neither the caller nor the catalog sets an effort, the request no longer adds `medium`. Switching presets won't change the catalog selected for an already prepared call.
-- **Timezones follow the active route.** Switch from a subscription to an API key in the same session and both the main request and hooks default to the host timezone. Parent sessions and subagents use their own selected proxies to determine the date.
-- **Auxiliary requests filter runtime snapshots.** Titles, automatic reviews, and progress reports exclude identifiable host runtime snapshots while preserving user text and review evidence. Regular turns still support MCP, skills, and explicit `extraTools`.
-- **Proxy errors surface before dispatch.** An empty proxy override, a corrupt account store, or an unsupported HTTPS proxy selected for the bridge stops the request. The bridge never switches to a direct connection.
-
+- **Closer protocol and request parity with official Codex v0.179.0.** Request headers, `client_metadata`, cache keys, turn/context-window metadata, and auxiliary, review, and subagent requests now use UUIDv7 identifiers; shadow-transcript session, thread, usage, and turn attribution IDs match outbound requests, with stable mapping for legacy sessions.
+- **Aligned Hooks event order and stdin.** Subagent UserPromptSubmit / SubagentStop, `SubagentStart.turn_id`, `wait_agent` naming, and stdin key order are aligned. Compaction and token-budget both run PreCompact → PostCompact → SessionStart(compact) → UserPromptSubmit, and SessionEnd completes before plugin/process teardown.
+- **More complete shadow transcripts.** Initial/summary message IDs, compaction-summary model item IDs, `token_usage_record` and response_id handling, CollabAgentToolCall fields, task_complete timing, subagent notifications, and parallel-tool PostToolUse snapshot order now match official Codex.
+- **More robust Code Mode and parallel tools.** Synchronous yield, nested/malformed/empty arguments, and exec result field order are aligned. Parallel batches no longer wait when a pre-execute call is denied or the concurrency limit is reached; V2 multi-agent paths are scoped to the current root session, and Node 22 loads cleanly.
+- **See [docs/PARITY.md](docs/PARITY.md)** for known residuals and verification records (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, runtime dynamic values, etc.).
 **Offline verification:** 1226 offline tests pass in isolated environments. On DSH 0.3.0-rc.3, 90/90 catalog and binding cases across 15 built-in models and the preset-switch regression pass with mocked subscription responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
@@ -106,7 +105,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.2
+   @240xu/dsh-codex-replica@0.2.3
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -118,7 +117,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -127,7 +126,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://r
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -380,7 +379,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.2 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

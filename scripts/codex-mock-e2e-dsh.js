@@ -251,12 +251,13 @@ async function runClassicScenario() {
   try {
     const profile = join(workRoot, 'home', 'profiles', 'codesdk')
     const { home, workspace } = await prepareWorkspace(workRoot, profile)
+    const skillRoot = join(workspace, '.dsh', 'skills', 'mock-skill')
     const fixture = {
       maxRequests: 8,
       responses: [
         { output: [{ id: 'tsc_dsh_1', type: 'tool_search_call', status: 'completed', call_id: 'call_search_dsh', execution: 'client', arguments: { query: 'echo' } }] },
         { output: [{ id: 'fc_dsh_echo', type: 'function_call', status: 'completed', call_id: 'call_mcp_echo', namespace: 'mcp__mock', name: 'echo', arguments: JSON.stringify({ text: 'MOCK-MCP-OK' }) }] },
-        { output: [{ id: 'fc_dsh_skill', type: 'function_call', status: 'completed', call_id: 'call_skill_read', namespace: 'skills', name: 'read', arguments: JSON.stringify({ package: 'official-plugins' }) }] },
+        { output: [{ id: 'fc_dsh_skill', type: 'function_call', status: 'completed', call_id: 'call_skill_exec', name: 'exec_command', arguments: JSON.stringify({ cmd: `cat '${join(skillRoot, 'SKILL.md')}'` }) }] },
         { output: [{ id: 'msg_dsh_ok', type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'MOCK-DSH-OK', annotations: [] }] }] },
       ],
     }
@@ -274,7 +275,7 @@ async function runClassicScenario() {
       onSpawn: (child) => { activeChild = child },
     })
     activeChild = undefined
-    for (const expected of ['[tool_call] tool_search', '[tool_call] mcp__mock__echo', 'ECHO:MOCK-MCP-OK', '[tool_call] skills__read', '[assistant] MOCK-DSH-OK']) {
+    for (const expected of ['[tool_call] tool_search', '[tool_call] mcp__mock__echo', 'ECHO:MOCK-MCP-OK', '[tool_call] exec_command', 'MOCK-SKILL-BODY', '[assistant] MOCK-DSH-OK']) {
       if (!stdout.includes(expected)) fail(`classic DSH sdk-drive output missing ${expected}\n${stdout}`)
     }
     const requests = gateway.requests.map((record) => record.body)
@@ -286,18 +287,17 @@ async function runClassicScenario() {
     }
     if (toolNames.some((name) => name.startsWith('mcp__'))) fail(`classic deferred MCP tool leaked to top-level tools: ${JSON.stringify(toolNames)}`)
     if (first.tools.some((tool) => tool.type === 'namespace' && tool.name === 'mcp__mock')) fail('classic deferred MCP namespace leaked to top-level tools')
-    const skillsNamespace = first.tools.find((tool) => tool.type === 'namespace' && tool.name === 'skills')
-    if (!skillsNamespace || JSON.stringify(skillsNamespace.tools.map((tool) => tool.name)) !== JSON.stringify(['list', 'read'])) {
-      fail(`classic top-level tools missing skills namespace: ${JSON.stringify(first.tools)}`)
+    if (first.tools.some((tool) => tool.type === 'namespace' && tool.name === 'skills')) {
+      fail(`classic file-backed skills unexpectedly exposed top-level skills namespace: ${JSON.stringify(first.tools.map((tool) => tool.name ?? tool.type))}`)
     }
     const toolsText = findToolsText(first)
     if (!String(toolsText).includes('- mcp__mock: Mock MCP server for Codex Replica integration tests.')) fail(`classic deferred context missing MCP namespace: ${JSON.stringify(toolsText)}`)
     const skillsText = findSkillsText(first)
-    const skillRoot = join(workspace, '.dsh', 'skills', 'mock-skill')
-    const alias = skillAlias(skillsText, skillRoot)
+    const skillsMirrorRoot = join(workRoot, 'codex-home', 'skills', '.dsh-skills')
+    const alias = skillAlias(skillsText, skillsMirrorRoot)
     if (!alias) fail(`classic skills roots missing project skill root: ${JSON.stringify(skillsText)}`)
-    if (!String(skillsText).includes(`- mock-skill: (file: ${alias}/SKILL.md)`)) fail(`classic skills catalog missing mock-skill: ${JSON.stringify(skillsText)}`)
-    if (!String(skillsText).includes('- official-plugins: (package: official-plugins)')) fail(`classic skills catalog missing pathless host skill: ${JSON.stringify(skillsText)}`)
+    if (!String(skillsText).includes(`- mock-skill: (file: ${alias}/mock-skill/SKILL.md)`)) fail(`classic skills catalog missing mock-skill: ${JSON.stringify(skillsText)}`)
+    if (!/- official-plugins: \(file: r\d+\/official-plugins\/SKILL\.md\)/.test(String(skillsText))) fail(`classic skills catalog missing mirrored official-plugins: ${JSON.stringify(skillsText)}`)
     if (JSON.stringify(first).includes('codex_skills_catalog')) fail('classic request leaked the internal codex-skills catalog message')
     if (first.input.some((item) => item.role === 'user' && String(item.content?.[0]?.text).includes('codex_skills_catalog'))) fail('classic request leaked codex-skills as user input')
 
@@ -314,13 +314,13 @@ async function runClassicScenario() {
     if (!echoOutput || !JSON.stringify(echoOutput.output).includes('ECHO:MOCK-MCP-OK')) fail(`classic MCP tool result missing: ${JSON.stringify(echoOutput)}`)
 
     const fourth = requests[3]
-    const skillCall = fourth.input.find((item) => item.type === 'function_call' && item.call_id === 'call_skill_read')
-    if (!skillCall || skillCall.namespace !== 'skills' || skillCall.name !== 'read') fail(`classic skills.read history missing namespace/member: ${JSON.stringify(skillCall)}`)
-    const skillOutput = fourth.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_skill_read')
-    if (!skillOutput || !String(skillOutput.output).includes('"resource":"SKILL.md"') || !String(skillOutput.output).includes('"contents"')) {
-      fail(`classic skills.read tool result missing: ${JSON.stringify(skillOutput)}`)
+    const skillCall = fourth.input.find((item) => item.type === 'function_call' && item.call_id === 'call_skill_exec')
+    if (!skillCall || skillCall.name !== 'exec_command') fail(`classic skill file read history missing: ${JSON.stringify(skillCall)}`)
+    const skillOutput = fourth.input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_skill_exec')
+    if (!skillOutput || !String(skillOutput.output).includes('MOCK-SKILL-BODY')) {
+      fail(`classic skill file read tool result missing: ${JSON.stringify(skillOutput)}`)
     }
-    process.stdout.write('codex-mock-e2e-dsh classic: PASS (MCP deferred tool_search/namespace call, skills catalog + pathless read, 4 requests)\n')
+    process.stdout.write('codex-mock-e2e-dsh classic: PASS (MCP deferred tool_search/namespace call, file-backed skills catalog + read, 4 requests)\n')
   } finally {
     try {
       if (activeChild !== undefined && activeChild.exitCode === null) {
@@ -341,7 +341,7 @@ async function runRliteScenario() {
     const profile = join(workRoot, 'home', 'profiles', 'codesdk')
     const { home, workspace } = await prepareWorkspace(workRoot, profile)
     const skillRoot = join(workspace, '.dsh', 'skills', 'mock-skill')
-    const execSource = `const mcp = await tools.mcp__mock__echo({ text: 'MOCK-RLITE-MCP' })\ntext('MCP_RESULT=' + JSON.stringify(mcp))\nconst skill = await tools.exec_command({ cmd: ${JSON.stringify(`cat '${join(skillRoot, 'SKILL.md')}'`)} })\ntext('SKILL_RESULT=' + skill.output)\nconst listed = await tools.skills__list({})\ntext('SKILLS_RESULT=' + JSON.stringify(listed))\n`
+    const execSource = `const mcp = await tools.mcp__mock__echo({ text: 'MOCK-RLITE-MCP' })\ntext('MCP_RESULT=' + JSON.stringify(mcp))\nconst skill = await tools.exec_command({ cmd: ${JSON.stringify(`cat '${join(skillRoot, 'SKILL.md')}'`)} })\ntext('SKILL_RESULT=' + skill.output)\n`
     const fixture = {
       maxRequests: 8,
       responses: [
@@ -363,7 +363,7 @@ async function runRliteScenario() {
       onSpawn: (child) => { activeChild = child },
     })
     activeChild = undefined
-    for (const expected of ['[tool_call] exec', 'ECHO:MOCK-RLITE-MCP', 'MOCK-SKILL-BODY', 'SKILLS_RESULT=', '[assistant] MOCK-RLITE-DSH-OK']) {
+    for (const expected of ['[tool_call] exec', 'ECHO:MOCK-RLITE-MCP', 'MOCK-SKILL-BODY', '[assistant] MOCK-RLITE-DSH-OK']) {
       if (!stdout.includes(expected)) fail(`RLite DSH sdk-drive output missing ${expected}\n${stdout}`)
     }
     const requests = gateway.requests.map((record) => record.body)
@@ -379,16 +379,17 @@ async function runRliteScenario() {
     }
     const rliteExec = additional.tools.find((namespace) => namespace.name === 'functions')?.tools.find((tool) => tool.name === 'exec')
     const rliteExecDescription = String(rliteExec?.description ?? '')
-    for (const expected of ['## skills', '### `skills__list`', '### `skills__read`', 'Tools in the skills namespace.']) {
-      if (!rliteExecDescription.includes(expected)) fail(`RLite exec description missing ${expected}`)
+    if (rliteExecDescription.includes('## skills')) {
+      fail('RLite exec description unexpectedly included the pathless skills section for file-backed skills')
     }
     const toolsText = findToolsText(first)
     if (!String(toolsText).includes('- mcp__mock: Mock MCP server for Codex Replica integration tests.')) fail(`RLite deferred context missing MCP namespace: ${JSON.stringify(toolsText)}`)
     const skillsText = findSkillsText(first)
-    const alias = skillAlias(skillsText, skillRoot)
+    const skillsMirrorRoot = join(workRoot, 'codex-home', 'skills', '.dsh-skills')
+    const alias = skillAlias(skillsText, skillsMirrorRoot)
     if (!alias) fail(`RLite skills roots missing project skill root: ${JSON.stringify(skillsText)}`)
-    if (!String(skillsText).includes(`- mock-skill: (file: ${alias}/SKILL.md)`)) fail(`RLite skills catalog missing mock-skill: ${JSON.stringify(skillsText)}`)
-    if (!String(skillsText).includes('- official-plugins: (package: official-plugins)')) fail(`RLite skills catalog missing pathless host skill: ${JSON.stringify(skillsText)}`)
+    if (!String(skillsText).includes(`- mock-skill: (file: ${alias}/mock-skill/SKILL.md)`)) fail(`RLite skills catalog missing mock-skill: ${JSON.stringify(skillsText)}`)
+    if (!/- official-plugins: \(file: r\d+\/official-plugins\/SKILL\.md\)/.test(String(skillsText))) fail(`RLite skills catalog missing mirrored official-plugins: ${JSON.stringify(skillsText)}`)
     if (first.input.length !== 7) fail(`RLite DSH expected 7 first input items, got ${first.input.length}: ${JSON.stringify(first.input.map((item) => item.role ?? item.type))}`)
 
     const second = requests[1]
@@ -398,8 +399,7 @@ async function runRliteScenario() {
     const execOutputText = outputText(execOutput.output)
     if (!execOutputText.includes('MCP_RESULT=') || !execOutputText.includes('ECHO:MOCK-RLITE-MCP')) fail(`RLite nested MCP tool result missing: ${JSON.stringify(execOutput)}`)
     if (!execOutputText.includes('MOCK-SKILL-BODY')) fail(`RLite nested skill read missing: ${JSON.stringify(execOutput)}`)
-    if (!execOutputText.includes('official-plugins')) fail(`RLite skills.list output missing host skill: ${JSON.stringify(execOutput)}`)
-    process.stdout.write('codex-mock-e2e-dsh rlite: PASS (nested MCP tool, skills catalog/file read, 2 requests)\n')
+    process.stdout.write('codex-mock-e2e-dsh rlite: PASS (nested MCP tool, file-backed skills catalog/read, 2 requests)\n')
   } finally {
     try {
       if (activeChild !== undefined && activeChild.exitCode === null) {
