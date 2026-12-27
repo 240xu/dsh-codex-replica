@@ -496,7 +496,7 @@ test('failed reset keeps committed surface messages and does not revive replaced
   })
 })
 
-test('manual reset clears prior retained content and later compactions do not revive it', async () => {
+test('token-budget reset keeps retained metadata without reviving removed content in later replacements', async () => {
   const b = eventBuilder()
   const events = [
     b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
@@ -541,20 +541,149 @@ test('manual reset clears prior retained content and later compactions do not re
     const reset = compacted[0]
     assert.equal(reset.window_number, 1)
     assert.equal(reset.message, '')
-    assert.deepEqual(reset.retained_context.user_messages, [])
-    assert.deepEqual(reset.retained_context.assistant_messages, [])
-    assert.equal(JSON.stringify(reset.replacement_history).includes('before reset'), false)
-    assert.equal(JSON.stringify(reset.replacement_history).includes('answer old'), false)
-    assert.equal(JSON.stringify(reset.replacement_history).includes('fresh window'), true)
+    assert.deepEqual(reset.retained_context.user_messages.map((entry) => entry.message_id), ['msg_u1'])
+    assert.equal(reset.retained_context.user_messages[0].text, 'before reset')
+    assert.deepEqual(reset.retained_context.assistant_messages.map((entry) => entry.message_id), ['msg_a1'])
+    assert.equal(reset.retained_context.assistant_messages[0].text, 'answer old')
+    assert.equal(reset.retained_context.next_order, 2)
+    const resetReplacement = JSON.stringify(reset.replacement_history)
+    assert.equal(resetReplacement.includes('before reset'), false)
+    assert.equal(resetReplacement.includes('answer old'), false)
+    assert.equal(resetReplacement.includes('fresh window'), true)
 
     const later = compacted[1]
     assert.equal(later.window_number, 2)
     assert.deepEqual(retainedReplacementUsers(later).map((item) => item.content[0].text), ['after reset'])
-    assert.deepEqual(later.retained_context.user_messages.map((entry) => entry.message_id), ['msg_u2'])
-    const serialized = JSON.stringify(later)
-    assert.equal(serialized.includes('before reset'), false)
-    assert.equal(serialized.includes('answer old'), false)
+    assert.deepEqual(userSidecarMetadata(later).map((entry) => entry.retained_source.id.message_id), ['msg_u2'])
+    assert.deepEqual(later.retained_context.user_messages.map((entry) => entry.message_id), ['msg_u1', 'msg_u2'])
+    assert.deepEqual(later.retained_context.assistant_messages.map((entry) => entry.message_id), ['msg_a1', 'msg_a2'])
+    assert.equal(later.retained_context.next_order, 4)
+    const laterReplacement = JSON.stringify(later.replacement_history)
+    assert.equal(laterReplacement.includes('before reset'), false)
+    assert.equal(laterReplacement.includes('answer old'), false)
   })
+})
+
+test('compaction next_order counts accepted pending user inputs until their user messages arrive', async () => {
+  const b = eventBuilder()
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+    b.surface('user/message', { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] }),
+    b.surface('assistant/message', { turn: 1, message: { id: 'a1', content: [{ type: 'text', text: 'answer one' }] } }),
+    b.append('agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      inserted: [
+        { id: 'u-pending', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'pending' }] },
+        { id: 'u-plain', role: 'user', content: [{ type: 'text', text: 'pending plain' }] },
+        { id: 'u-hook', role: 'user', source: { kind: 'codex-hook' }, content: [{ type: 'text', text: 'hook' }] },
+        { id: 42, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'numeric id' }] },
+        { id: '', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'empty id' }] },
+        { id: 'a-pending', role: 'assistant', source: { kind: 'user' }, content: [] },
+      ],
+    }),
+    b.append('compaction/start', { compactionId: 'c1', turn: 1 }),
+    b.append('compaction/summary', {
+      compactionId: 'c1',
+      summary: [{ type: 'text', text: 'SUMMARY-1' }],
+      shadowedSeqs: [2, 3],
+    }),
+    b.surface('user/message', {
+      id: 'cp1',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-1</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 2, endSeq: 3 }, sourceEventSeqs: [5, 6, 2, 3] }),
+    b.append('compaction/end', { compactionId: 'c1', turn: 1 }),
+    b.append('turn/start', { turn: 2 }),
+    b.surface('user/message', { id: 'u-pending', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'pending' }] }),
+    b.surface('user/message', { id: 'u-plain', role: 'user', content: [{ type: 'text', text: 'pending plain' }] }),
+    b.surface('assistant/message', { turn: 2, message: { id: 'a2', content: [{ type: 'text', text: 'answer two' }] } }),
+    b.append('compaction/start', { compactionId: 'c2', turn: 2 }),
+    b.append('compaction/summary', {
+      compactionId: 'c2',
+      summary: [{ type: 'text', text: 'SUMMARY-2' }],
+      shadowedSeqs: [7, 10, 11, 12],
+    }),
+    b.surface('user/message', {
+      id: 'cp2',
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c2' },
+      content: [{ type: 'text', text: '<compacted-summary>SUMMARY-2</compacted-summary>' }],
+    }, { surfaceOp: { op: 'replace', startSeq: 7, endSeq: 12 }, sourceEventSeqs: [14, 15, 7, 10, 11, 12] }),
+    b.append('compaction/end', { compactionId: 'c2', turn: 2 }),
+  ]
+  await withShadow('sess-pending-order', events, async ({ entries }) => {
+    const compacted = entries.filter((entry) => entry.type === 'compacted').map((entry) => entry.payload)
+    assert.equal(compacted.length, 2)
+    const first = compacted[0]
+    assert.deepEqual(first.retained_context.user_messages.map((entry) => entry.message_id), ['msg_u1'])
+    assert.equal(first.retained_context.next_order, 4)
+    const later = compacted[1]
+    assert.deepEqual(later.retained_context.user_messages.map((entry) => entry.message_id), [
+      'msg_u1',
+      'msg_u-pending',
+      'msg_u-plain',
+    ])
+    assert.equal(later.retained_context.next_order, 5)
+  })
+})
+
+test('pending user input order is rebuilt per session and snapshot without accumulating', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hook-pending-replay-'))
+  const outputs = join(dir, 'outputs')
+  const codexHome = join(dir, 'codex-home')
+  try {
+    await mkdir(codexHome, { recursive: true })
+    const b = eventBuilder()
+    const makeEvents = (pending) => [
+      b.append('turn/start', { turn: 1 }),
+      b.surface('user/message', { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'first' }] }),
+      b.surface('assistant/message', { turn: 1, message: { id: 'a1', content: [{ type: 'text', text: 'answer' }] } }),
+      ...(pending ? [b.append('agent/inbox/spliced', {
+        target: 'next-turn',
+        start: 0,
+        inserted: [{ id: 'u-queued', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'queued' }] }],
+      })] : []),
+      b.append('compaction/start', { compactionId: 'c1', turn: 1 }),
+      b.append('compaction/summary', {
+        compactionId: 'c1',
+        summary: [{ type: 'text', text: 'SUMMARY' }],
+        shadowedSeqs: [1, 2],
+      }),
+      b.surface('user/message', {
+        id: 'cp1',
+        role: 'user',
+        source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+        content: [{ type: 'text', text: '<compacted-summary>SUMMARY</compacted-summary>' }],
+      }, { surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 }, sourceEventSeqs: [4, 5, 1, 2] }),
+      b.append('compaction/end', { compactionId: 'c1', turn: 1 }),
+    ]
+    const readerFor = (id, events) => {
+      const session = makeSession(id, dir, events)
+      const options = shadowOptions(dir, codexHome, outputs)
+      return async () => {
+        const path = ensureShadowTranscript(session, options)
+        const compacted = (await readEntries(path)).find((entry) => entry.type === 'compacted')?.payload
+        return compacted.retained_context.next_order
+      }
+    }
+    const runPending = readerFor('sess-pending-replay', makeEvents(true))
+    assert.equal(await runPending(), 3)
+    assert.equal(await runPending(), 3)
+    const runOther = readerFor('sess-pending-replay-other', makeEvents(false))
+    assert.equal(await runOther(), 2)
+    assert.equal(await runPending(), 3)
+    forgetShadowTranscript('sess-pending-replay', { hookOutputDir: outputs })
+    forgetShadowTranscript('sess-pending-replay-other', { hookOutputDir: outputs })
+    clearHookTurnOverrides('sess-pending-replay')
+    clearHookTurnOverrides('sess-pending-replay-other')
+    clearCompactionResponseIds('sess-pending-replay')
+    clearCompactionResponseIds('sess-pending-replay-other')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('failed reset with a committed checkpoint replace clears earlier carryover for the next compaction', async () => {

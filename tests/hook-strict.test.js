@@ -163,3 +163,63 @@ test('shadow token_count is emitted after pending tool results like official rol
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('shadow compaction start emits rate-limit token_count for summary compactions only', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-shadow-compaction-token-count-'))
+  const cases = [
+    { id: 'sess-compaction-mid-turn', startData: { compactionId: 'c1', turn: 1 }, expected: 2 },
+    { id: 'sess-compaction-manual', startData: { compactionId: 'c1', turn: null }, expected: 2 },
+    { id: 'sess-compaction-reset', startData: { compactionId: 'c1' }, expected: 1 },
+  ]
+  try {
+    for (const testCase of cases) {
+      const t0 = Date.now() - 5000
+      const events = [
+        { seq: 0, time: t0, type: 'turn/start', data: { turn: 1 } },
+        {
+          seq: 1,
+          time: t0 + 10,
+          type: 'user/message',
+          data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'compact' }] },
+          surfaceOp: 'append',
+        },
+        {
+          seq: 2,
+          time: t0 + 20,
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            step: 1,
+            message: { id: 'a1', content: [{ type: 'text', text: 'working' }] },
+            usage: { inputTokens: 10, cacheReadTokens: 1, outputTokens: 2, reasoningTokens: 1, totalTokens: 12 },
+          },
+          surfaceOp: 'append',
+        },
+        { seq: 3, time: t0 + 30, type: 'compaction/start', data: testCase.startData },
+      ]
+      const session = {
+        id: testCase.id,
+        header: { id: testCase.id, cwd: dir },
+        requestContext: () => ({ model: 'gpt-5.5', provider: 'mock' }),
+        snapshotEvents: () => events,
+      }
+      const path = ensureShadowTranscript(session, {
+        hookOutputDir: join(dir, 'outputs'),
+        cwd: dir,
+        model: 'gpt-5.5',
+      })
+      const entries = (await readFile(path, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+      const tokenCounts = entries
+        .filter((entry) => entry.type === 'event_msg' && entry.payload?.type === 'token_count')
+      assert.equal(tokenCounts.length, testCase.expected, testCase.id)
+      for (const tokenCount of tokenCounts) {
+        assert.equal(tokenCount.payload.info.last_token_usage.total_tokens, 12)
+      }
+    }
+  } finally {
+    for (const testCase of cases) {
+      forgetShadowTranscript(testCase.id, { hookOutputDir: join(dir, 'outputs') })
+    }
+    await rm(dir, { recursive: true, force: true })
+  }
+})
