@@ -60,6 +60,7 @@ import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from 
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
 import { renderContextWindowGuidance } from './token-budget.js'
+import { newUuidV7, protocolUuid } from './protocol-ids.js'
 import {
   completedWindowCount,
   getTokenBudgetRuntimePolicy,
@@ -814,7 +815,7 @@ function networkAccessEnabled(policy) {
 const MAX_SESSION_STATES = 500
 
 function createSessionState(sessionId) {
-  const initialTurn = randomUUID()
+  const initialTurn = newUuidV7()
   const now = Date.now()
   return {
     windowNumber: 0,
@@ -3526,7 +3527,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     ? sessionHeader.parentSession
     : undefined
   const cacheSessionId = isSubagent ? parentSessionId : options.sessionId
-  if (cacheSessionId !== undefined) requestFields.prompt_cache_key = String(cacheSessionId)
+  if (cacheSessionId !== undefined) requestFields.prompt_cache_key = String(protocolUuid(cacheSessionId))
   if (options.sessionId !== undefined && config.commandSessions !== false) {
     const sessionId = String(options.sessionId)
     const sessionState = ensureSessionState(config, sessionId)
@@ -3616,7 +3617,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         // turn id/root turn, independent of the preceding user turn.
         const compactionMetadata = sessionState.compactionMetadata
         if (compactionMetadata.turnId === undefined) {
-          compactionMetadata.turnId = hookTurnId ?? randomUUID()
+          compactionMetadata.turnId = hookTurnId ?? newUuidV7()
           sessionState.turnStartedAt = Date.now()
           sessionState.parentTurnId = undefined
         }
@@ -3631,7 +3632,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         // and post-turn compactions stay inside the current turn.
         const previousTurnId = sessionState.turnId
         sessionState.previousTurnId = previousTurnId
-        sessionState.turnId = hookTurnId ?? randomUUID()
+        sessionState.turnId = hookTurnId ?? newUuidV7()
         sessionState.rootTurnId = sessionState.turnId
         sessionState.turnStartedAt = Date.now()
         sessionState.turnTrigger = 'exec'
@@ -3664,7 +3665,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           // the turn id of the user message that opened it, like Codex.
           const previousTurnId = sessionState.turnId
           sessionState.previousTurnId = previousTurnId
-          sessionState.turnId = hookTurnId ?? randomUUID()
+          sessionState.turnId = hookTurnId ?? newUuidV7()
           sessionState.turnStartedAt = Date.now()
           if (messageKind === 'goal') {
             // Codex goal continuations open a goal-triggered turn that keeps
@@ -3702,7 +3703,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       } else if (sessionState.reviewParentTurnId === undefined) {
         // The review thread is spawned by the parent turn; Codex records the
         // parent's turn id, distinct from the review thread's own turn id.
-        sessionState.reviewParentTurnId = sessionState.previousTurnId ?? randomUUID()
+        sessionState.reviewParentTurnId = sessionState.previousTurnId ?? newUuidV7()
         parentTurnId = sessionState.reviewParentTurnId
       } else {
         parentTurnId = sessionState.reviewParentTurnId
@@ -3721,17 +3722,31 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       ? lookupSubagentPath(sessionId)?.taskPath
       : undefined
     const forkChild = forkSnapshot !== undefined
+    // Outbound protocol fields use Codex-shaped UUIDv7 identifiers while DSH
+    // session state above keeps its original keys.
+    const protocolSessionId = protocolUuid(sessionId)
+    const protocolReviewThreadId = protocolUuid(reviewThreadId)
+    const protocolParentThreadId = parentThreadId === undefined ? undefined : protocolUuid(parentThreadId)
+    const protocolThreadId = isSubagent ? protocolSessionId : protocolReviewThreadId
+    const protocolMetadataSessionId = isSubagent ? protocolParentThreadId : protocolSessionId
+    const protocolContextWindowId = protocolUuid(forkChild
+      ? (parentState?.contextWindowId ?? sessionState.contextWindowId ?? reviewContextWindowId)
+      : reviewContextWindowId)
+    const protocolTurnId = protocolUuid(turnId)
+    const protocolParentTurn = protocolUuid(parentTurn)
+    const protocolParentRootTurnId = protocolUuid(parentRootTurnId)
+    const protocolReviewParentTurnId = protocolUuid(parentTurnId)
+    const protocolMainParentTurnId = protocolUuid(sessionState.parentTurnId)
+    const protocolMainRootTurnId = protocolUuid(sessionState.rootTurnId)
     const metadata = {
       installation_id: installationId,
-      session_id: parentThreadId ?? sessionId,
-      thread_id: isSubagent ? sessionId : reviewThreadId,
+      session_id: protocolMetadataSessionId,
+      thread_id: protocolThreadId,
       agent_name: subagentTaskPath ?? '/root',
-      turn_id: turnId,
-      window_id: `${isSubagent ? sessionId : reviewThreadId}:${reviewWindowNumber}`,
+      turn_id: protocolTurnId,
+      window_id: `${protocolThreadId}:${reviewWindowNumber}`,
       window_number: reviewWindowNumber,
-      context_window_id: forkChild
-        ? (parentState?.contextWindowId ?? sessionState.contextWindowId ?? reviewContextWindowId)
-        : reviewContextWindowId,
+      context_window_id: protocolContextWindowId,
       request_kind: isCompaction ? 'compaction' : 'turn',
       // Codex's HistoryInitialization describes how the runtime installed
       // history (new/cleared/cold_resume/warm_fork), not the context window.
@@ -3745,23 +3760,23 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           : (sessionState.historyInitialization ?? 'new')),
     }
     if (isReview) {
-      metadata.parent_thread_id = sessionId
-      metadata.parent_turn_id = parentTurnId
-      metadata.root_turn_id = parentTurnId
+      metadata.parent_thread_id = protocolSessionId
+      metadata.parent_turn_id = protocolReviewParentTurnId
+      metadata.root_turn_id = protocolReviewParentTurnId
       metadata.subagent_kind = 'review'
       metadata.thread_source = 'subagent'
     } else if (isSubagent) {
-      metadata.parent_thread_id = parentThreadId
-      metadata.parent_turn_id = parentTurn
-      metadata.root_turn_id = parentRootTurnId
+      metadata.parent_thread_id = protocolParentThreadId
+      metadata.parent_turn_id = protocolParentTurn
+      metadata.root_turn_id = protocolParentRootTurnId
       metadata.subagent_kind = 'thread_spawn'
       metadata.thread_source = 'subagent'
       metadata.turn_trigger = 'exec'
     } else {
       if (sessionState.parentTurnId !== undefined) {
-        metadata.parent_turn_id = sessionState.parentTurnId
+        metadata.parent_turn_id = protocolMainParentTurnId
       }
-      metadata.root_turn_id = sessionState.rootTurnId
+      metadata.root_turn_id = protocolMainRootTurnId
       metadata.thread_source = 'user'
       const compactionPhase = isCompaction ? sessionState.compactionMetadata?.phase : undefined
       if (compactionPhase !== 'standalone_turn') {
@@ -3802,12 +3817,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       metadata.model = effectiveModel
       if (effort !== undefined) metadata.reasoning_effort = effort
     }
-    const metadataSessionId = isSubagent ? parentThreadId : sessionId
-    const metadataThreadId = isSubagent ? sessionId : reviewThreadId
+    const metadataSessionId = protocolMetadataSessionId
+    const metadataThreadId = protocolThreadId
     requestFields.client_metadata = {
       originator: config.originator || 'codex_exec',
       'x-codex-installation-id': installationId,
-      turn_id: turnId,
+      turn_id: protocolTurnId,
       'x-codex-turn-metadata': boundedTurnMetadataJson(metadata),
       session_id: metadataSessionId,
       'x-codex-window-id': `${metadataThreadId}:${reviewWindowNumber}`,
@@ -3815,15 +3830,15 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       root_turn_id: metadata.root_turn_id,
     }
     if (isReview) {
-      requestFields.client_metadata['x-codex-parent-thread-id'] = sessionId
+      requestFields.client_metadata['x-codex-parent-thread-id'] = protocolSessionId
       requestFields.client_metadata['x-openai-subagent'] = 'review'
-      requestFields.client_metadata.parent_turn_id = parentTurnId
+      requestFields.client_metadata.parent_turn_id = protocolReviewParentTurnId
     } else if (isSubagent) {
-      requestFields.client_metadata['x-codex-parent-thread-id'] = parentThreadId
+      requestFields.client_metadata['x-codex-parent-thread-id'] = protocolParentThreadId
       requestFields.client_metadata['x-openai-subagent'] = 'collab_spawn'
-      requestFields.client_metadata.parent_turn_id = parentTurn
+      requestFields.client_metadata.parent_turn_id = protocolParentTurn
     } else if (sessionState.parentTurnId !== undefined) {
-      requestFields.client_metadata.parent_turn_id = sessionState.parentTurnId
+      requestFields.client_metadata.parent_turn_id = protocolMainParentTurnId
     }
   }
   const responseBody = {

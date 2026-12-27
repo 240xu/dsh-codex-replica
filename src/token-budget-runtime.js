@@ -4,10 +4,10 @@
 // process-local one-shot claims shared by the context, tool, and transport
 // plugins.
 
-import { createHash } from 'node:crypto'
 import { evaluateTokenBudgetStatus, hasTokenBudgetConfigSource, resolveTokenBudgetConfigForModel } from './token-budget.js'
 import { normalizeCompactionPolicyConfig, resolveModelCompactionProfile } from './compaction-policy.js'
 import { tokenBudgetDefaultsFor } from './model-profiles.js'
+import { deterministicUuidV7 } from './protocol-ids.js'
 
 export const TOKEN_BUDGET_SOURCE_KINDS = Object.freeze({
   contextWindow: 'codex-token-budget',
@@ -21,8 +21,7 @@ let runtimeCompactionPolicy = normalizeCompactionPolicyConfig({})
 const sessionStates = new Map()
 
 export function uuidFrom(seed) {
-  const hex = createHash('sha256').update(String(seed)).digest('hex')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+  return deterministicUuidV7(seed)
 }
 
 export function contextWindowIdsFor(sessionId, windowNumber) {
