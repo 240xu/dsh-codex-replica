@@ -43,6 +43,7 @@ import {
   noteHookTurnTimes,
 } from './hook-rollout.js'
 import { resolveShadowEnvironmentTimezone } from './shadow-context.js'
+import { toolBatchCoordinatorFor } from './tool-batch-state.js'
 
 const DEFAULT_TIMEOUT_MS = 600_000
 const MAX_CAPTURE_BYTES = 1_000_000
@@ -3378,6 +3379,29 @@ export function shadowRequirementsSnapshot(options = {}, ctx, agent) {
   )
 }
 
+// DSH records hook bookkeeping as session events. They are internal to the
+// harness and carry no Codex rollout equivalent; keeping them in the shadow
+// event stream would break parallel tool-batch output deferral because the
+// shadow rollout flushes deferred outputs on any non-result event.
+function shadowTranscriptSession(session) {
+  if (session === null || typeof session !== 'object' || typeof session.snapshotEvents !== 'function') {
+    return session
+  }
+  return new Proxy(session, {
+    get(target, property, receiver) {
+      if (property === 'snapshotEvents') {
+        return () => {
+          const events = target.snapshotEvents()
+          if (!Array.isArray(events)) return events
+          return events.filter((event) => event?.type !== 'hook/invoked' && event?.type !== 'hook/result')
+        }
+      }
+      const value = Reflect.get(target, property, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
 export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
   if (sessionId === undefined || sessionId === null || String(sessionId).length === 0) return null
   const id = String(sessionId)
@@ -3523,7 +3547,7 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
   else shadowOptions.requirementsPath = effectiveRequirementsPath
   if (session !== undefined && session !== null) {
     try {
-      const transcriptPath = ensureShadowTranscript(session, { ...shadowOptions, sessionId: id })
+      const transcriptPath = ensureShadowTranscript(shadowTranscriptSession(session), { ...shadowOptions, sessionId: id })
       const trackingRuntime = resolvedOptions.hookRuntime ?? options.hookRuntime ?? hookRuntimeForCtx(ctx)
       trackingRuntime?.recordShadowTranscript(id, hookOutputRoot(resolvedOptions), transcriptPath)
       return transcriptPath
@@ -4123,6 +4147,7 @@ export function registerHooks(ctx, options = {}) {
   if (options.enabled === false) return
   const shadowSnapshotCapture = { ...shadowSnapshotOptionsFor(options), requirementsSnapshot: true }
   const model = options.model ?? 'gpt-5.5'
+  const toolBatchCoordinator = toolBatchCoordinatorFor(ctx)
   const hookRuntime = createHookRuntimeState(ctx)
   hookRuntimes.add(hookRuntime)
   if (ctx !== null && (typeof ctx === 'object' || typeof ctx === 'function')) {
@@ -4888,21 +4913,41 @@ export function registerHooks(ctx, options = {}) {
     const payloadCwd = effective.name === 'exec_command'
       ? hookToolCwd(effective.name, effective.arguments, cwd)
       : (typeof effective.cwd === 'string' && effective.cwd.length > 0 ? effective.cwd : cwd)
-    const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
-      ...shadowSnapshotCapture,
-      hookOutputDir: options.hookOutputDir,
-      cwd,
-      model: currentModelFor(exec.agent, model),
-      session: exec.agent?.session,
-      agent: exec.agent,
-      permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
-      pendingToolResult: {
-        callId: effective.callId,
-        name: effective.name,
-        arguments: effective.arguments,
-        output: resultText(result),
-      },
-    })
+    const currentPendingToolResult = {
+      callId: effective.callId,
+      name: effective.name,
+      arguments: effective.arguments,
+      output: resultText(result),
+    }
+    let pendingToolResults
+    let releaseToolBatch
+    if (effective.callId === exec.callId && effective.name === exec.name) {
+      try {
+        const batch = await toolBatchCoordinator.collectPendingResults(exec, currentPendingToolResult, {
+          signal: exec.signal,
+        })
+        if (Array.isArray(batch?.results) && batch.results.length > 1) pendingToolResults = batch.results
+        releaseToolBatch = batch?.release
+      } catch {
+        // Fall back to the single current result when batch collection fails.
+      }
+    }
+    let transcriptPath
+    try {
+      transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
+        ...shadowSnapshotCapture,
+        hookOutputDir: options.hookOutputDir,
+        cwd,
+        model: currentModelFor(exec.agent, model),
+        session: exec.agent?.session,
+        agent: exec.agent,
+        permissionMode: hookPermissionMode(ctx, exec.agent, cwd),
+        pendingToolResult: currentPendingToolResult,
+        ...(pendingToolResults === undefined ? {} : { pendingToolResults }),
+      })
+    } finally {
+      try { releaseToolBatch?.() } catch { /* best effort cleanup */ }
+    }
     const hookPayload = {
       ...hookBase(exec.agent, 'PostToolUse', currentModelFor(exec.agent, model), payloadCwd, currentTurnNumber(exec.agent), {
         permissionMode: hookPermissionMode(ctx, exec.agent, cwd),

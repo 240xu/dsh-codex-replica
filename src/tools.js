@@ -83,6 +83,7 @@ import {
   resolveTokenBudgetForModel,
   resolveTokenBudgetSessionStatus,
 } from './token-budget-runtime.js'
+import { toolBatchCoordinatorFor } from './tool-batch-state.js'
 
 const MAX_IMAGE_BYTES = 79 * 1024 * 1024
 const MAX_AUDIO_BYTES = 50 * 1024 * 1024
@@ -918,6 +919,14 @@ async function waitForLiveAgent(ctx, id, timeoutMs) {
  */
 export function registerTools(ctx, config = {}) {
   const execSessions = new ExecSessionManager()
+  const toolBatchCoordinator = toolBatchCoordinatorFor(ctx)
+  toolBatchCoordinator.setToolResolver?.((agent) => {
+    try {
+      return ctx?.tools?.getAll?.(agent)
+    } catch {
+      return undefined
+    }
+  })
   // Codex 0.179's gpt-5.5 default has update_plan disabled
   // (`tools.update_plan.enabled` defaults to false); keep it opt-in.
   const enableUpdatePlan = config.enableUpdatePlan === true
@@ -963,7 +972,7 @@ export function registerTools(ctx, config = {}) {
       return ctx.tools.register(definition)
     }
     const execute = definition.execute
-    return ctx.tools.register({
+    const wrappedDefinition = {
       ...definition,
       execute(args, exec) {
         const sessionId = exec?.agent?.session?.id ?? exec?.agent?.id
@@ -974,10 +983,35 @@ export function registerTools(ctx, config = {}) {
         }
         if (argumentError !== undefined) throw new Error(argumentError)
         const rewrite = consumeHookInputRewrite(exec?.callId, hookSessionKeyOf(exec))
-        if (rewrite === undefined) return execute(args, exec)
-        return execute(applyHookInputRewrite(definition.name, args, rewrite), exec)
+        const effectiveArgs = rewrite === undefined ? args : applyHookInputRewrite(definition.name, args, rewrite)
+        let batchCall
+        try {
+          batchCall = toolBatchCoordinator.beginExecution(definition, effectiveArgs, exec)
+        } catch {
+          batchCall = undefined
+        }
+        if (batchCall === undefined) return execute(effectiveArgs, exec)
+        let result
+        try {
+          result = Promise.resolve(execute(effectiveArgs, exec))
+        } catch (error) {
+          batchCall.fail(error)
+          throw error
+        }
+        return result.then(
+          (value) => {
+            batchCall.complete(value)
+            return value
+          },
+          (error) => {
+            batchCall.fail(error)
+            throw error
+          },
+        )
       },
-    })
+    }
+    toolBatchCoordinator.registerDefinition(definition, wrappedDefinition)
+    return ctx.tools.register(wrappedDefinition)
   }
 
   const resolveRootInfo = async (caller, manager) => {
