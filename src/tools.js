@@ -1917,17 +1917,22 @@ export function registerTools(ctx, config = {}) {
   if (config.enableExecTool === true) {
     const parseExecResult = (text) => {
       const raw = String(text ?? '')
-      const result = { output: raw, wall_time_seconds: 0 }
       const chunk = /^Chunk ID: (.+)$/m.exec(raw)
-      if (chunk !== null) result.chunk_id = chunk[1]
       const wall = /^Wall time: ([\d.]+) seconds/m.exec(raw)
-      if (wall !== null) result.wall_time_seconds = Number(wall[1])
       const exit = /^Process exited with code (-?\d+)/m.exec(raw)
-      if (exit !== null) result.exit_code = Number(exit[1])
       const running = /^Process running with session ID (\d+)/m.exec(raw)
+      const tokenCount = /^Original token count: (\d+)$/m.exec(raw)
+      // Field order mirrors official UnifiedExecCodeModeResult serialization:
+      // chunk_id, wall_time_seconds, exit_code, session_id,
+      // original_token_count, output (optional fields omitted when absent).
+      const result = {}
+      if (chunk !== null) result.chunk_id = chunk[1]
+      result.wall_time_seconds = wall !== null ? Number(wall[1]) : 0
+      if (exit !== null) result.exit_code = Number(exit[1])
       if (running !== null) result.session_id = Number(running[1])
+      if (tokenCount !== null) result.original_token_count = Number(tokenCount[1])
       const outputMarker = raw.indexOf('Output:\n')
-      if (outputMarker >= 0) result.output = raw.slice(outputMarker + 'Output:\n'.length)
+      result.output = outputMarker >= 0 ? raw.slice(outputMarker + 'Output:\n'.length) : raw
       return result
     }
     const contentText = (content) => {

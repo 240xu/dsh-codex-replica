@@ -169,6 +169,14 @@ text(JSON.stringify(out));
     assert.equal(out.unknownProp.ok, true)
     assert.equal(out.unknownProp.value.exit_code, 0)
     assert.equal(out.unknownProp.value.output, '')
+    assert.deepEqual(Object.keys(out.unknownProp.value), [
+      'chunk_id',
+      'wall_time_seconds',
+      'exit_code',
+      'original_token_count',
+      'output',
+    ])
+    assert.equal(out.unknownProp.value.original_token_count, 0)
     assert.deepEqual(out.badApplyPatch, {
       ok: false,
       isError: false,
