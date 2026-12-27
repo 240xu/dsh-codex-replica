@@ -16,7 +16,7 @@ import {
 
 test('token budget window ids are deterministic and track previous windows', () => {
   const initial = contextWindowIdsFor('session-a', 0)
-  assert.match(initial.firstWindowId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.match(initial.firstWindowId, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
   assert.equal(initial.firstWindowId, initial.currentWindowId)
   assert.equal(initial.previousWindowId, undefined)
   const next = contextWindowIdsFor('session-a', 1)
