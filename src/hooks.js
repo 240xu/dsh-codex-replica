@@ -51,6 +51,7 @@ const CODEX_TO_HOOK_TOOL = new Map([
   ['write_stdin', 'Bash'],
   ['apply_patch', 'apply_patch'],
   ['spawn_agent', 'spawn_agent'],
+  ['wait_agent', 'multi_agent_v1wait_agent'],
 ])
 
 const HOOK_TOOL_ALIASES = new Map([
@@ -3130,6 +3131,21 @@ function contentText(blocks) {
     .join('')
 }
 
+const RESULT_DELIVERY_GUIDANCE =
+  'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.'
+
+function agentMessagePromptText(message) {
+  const parts = (Array.isArray(message?.content) ? message.content : [])
+    .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+    .map((part) => part.text)
+  const first = parts[0] ?? ''
+  const prefix = /^Agent (\S+) sent a message: ?/.exec(first)
+  if (prefix === null) return undefined
+  const rest = [first.slice(prefix[0].length), ...parts.slice(1)]
+  while (rest.length > 0 && rest[rest.length - 1].trim() === RESULT_DELIVERY_GUIDANCE) rest.pop()
+  return rest.join('')
+}
+
 function currentModelFor(agent, fallback, selection) {
   const candidates = []
   if (selection !== null && typeof selection === 'object') candidates.push(selection.model)
@@ -3220,9 +3236,42 @@ function sessionStartSourceFor(agent, source) {
   return 'startup'
 }
 
+function resolveParentHookPolicy(ctx, parentAgent, parentSession, parentSessionId, cwd) {
+  let session = parentAgent?.session ?? parentSession
+  if (session === undefined && parentSessionId !== undefined && parentSessionId !== null) {
+    try {
+      session = ctx?.get?.('sessions')?.get?.(String(parentSessionId))
+    } catch {
+      session = undefined
+    }
+    if (session === undefined) {
+      session = agentForSession(ctx, parentSessionId)?.session
+    }
+  }
+  let policy
+  try {
+    policy = resolvePolicy(ctx, session, cwd)
+  } catch {
+    policy = undefined
+  }
+  return { session, policy, permissionMode: codexPermissionMode(policy?.approval) }
+}
+
+function resolveSubagentParentHookPolicy(ctx, agent, cwd) {
+  const header = agent?.session?.header
+  const parentSessionId = header?.parentSession ?? agent?.session?.parentSession
+  const parentAgent = parentSessionId === undefined || parentSessionId === null
+    ? undefined
+    : agentForSession(ctx, parentSessionId)
+  return resolveParentHookPolicy(ctx, parentAgent, undefined, parentSessionId, cwd)
+}
+
 function hookPermissionMode(ctx, agent, cwd) {
   try {
     const policy = resolvePolicy(ctx, agent?.session, cwd)
+    if (policy?.approval === 'never' && isSubagentSessionHeader(agent?.session?.header)) {
+      return resolveSubagentParentHookPolicy(ctx, agent, cwd).permissionMode
+    }
     return codexPermissionMode(policy?.approval)
   } catch {
     return codexPermissionMode('ask')
@@ -3550,6 +3599,37 @@ function hookBase(agent, event, model, cwd, turnId, options = {}) {
   }
 }
 
+function subagentStopPayload({
+  sessionId,
+  turnId,
+  transcriptPath,
+  agentTranscriptPath,
+  workspaceRoots,
+  cwd,
+  model,
+  permissionMode,
+  stopHookActive,
+  agentId,
+  agentType,
+  lastAssistantMessage,
+}) {
+  return {
+    session_id: sessionId,
+    ...(turnId === undefined ? {} : { turn_id: turnId }),
+    transcript_path: transcriptPath,
+    agent_transcript_path: agentTranscriptPath,
+    ...(workspaceRoots === undefined ? {} : { workspace_roots: workspaceRoots }),
+    cwd,
+    hook_event_name: 'SubagentStop',
+    model,
+    permission_mode: permissionMode,
+    stop_hook_active: stopHookActive,
+    agent_id: agentId,
+    agent_type: agentType,
+    last_assistant_message: lastAssistantMessage,
+  }
+}
+
 function resolveHookTurnId(agent, turnId) {
   if (turnId === undefined || turnId === null) return undefined
   const sessionId = String(agent?.session?.id ?? agent?.id ?? '')
@@ -3680,25 +3760,28 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     if (parent === undefined || parent === null || String(parent).length === 0) break
     rootId = String(parent)
   }
+  const modelName = currentModelFor(parentAgent, model)
+  const transcriptPath = await resolveTranscriptPath(ctx, childId, {
+    ...shadowSnapshotOptionsFor(options),
+    shadowRequirements,
+    hookOutputDir: options.hookOutputDir,
+    hookRuntime: runtime,
+    cwd,
+    model: modelName,
+    policy: resolvePolicy(ctx, parentAgent?.session, cwd),
+    agent: parentAgent,
+    isSubagent: true,
+  })
   const payload = {
-    ...hookBase(parentAgent, 'SubagentStart', currentModelFor(parentAgent, model), cwd, undefined, {
-      permissionMode: hookPermissionMode(ctx, parentAgent, cwd),
-      transcriptPath: await resolveTranscriptPath(ctx, childId, {
-        ...shadowSnapshotOptionsFor(options),
-        shadowRequirements,
-        hookOutputDir: options.hookOutputDir,
-        hookRuntime: runtime,
-        cwd,
-        model: currentModelFor(parentAgent, model),
-        policy: resolvePolicy(ctx, parentAgent?.session, cwd),
-        agent: parentAgent,
-        isSubagent: true,
-      }),
-    }),
     session_id: rootId,
     // Codex's SubagentStart runs in the child turn context, so turn_id is the
     // child's first-turn UUID (matching its transcript turn_context).
     turn_id: hookTurnIdForSession(String(childId), 1),
+    transcript_path: transcriptPath,
+    cwd,
+    hook_event_name: 'SubagentStart',
+    model: modelName,
+    permission_mode: hookPermissionMode(ctx, parentAgent, cwd),
     agent_id: String(childId),
     agent_type: agentType,
   }
@@ -4483,6 +4566,7 @@ export function registerHooks(ctx, options = {}) {
     })
     const parentSession = ctx.get?.('sessions')?.get?.(String(info.parentSessionId))
     const parentAgent = agentForSession(ctx, info.parentSessionId)
+    const parentPolicy = resolveParentHookPolicy(ctx, parentAgent, parentSession, info.parentSessionId, cwd)
     const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId, {
       ...shadowSnapshotCapture,
       hookOutputDir: options.hookOutputDir,
@@ -4491,6 +4575,8 @@ export function registerHooks(ctx, options = {}) {
       session: parentSession,
       ...(parentAgent === undefined ? {} : { agent: parentAgent }),
       isSubagent: isSubagentSessionHeader(parentSession?.header),
+      policy: parentPolicy.policy,
+      permissionMode: parentPolicy.permissionMode,
     })
     const agentTranscript = await resolveTranscriptPath(ctx, info.id, {
       ...shadowSnapshotCapture,
@@ -4500,20 +4586,24 @@ export function registerHooks(ctx, options = {}) {
       session: agent?.session,
       ...(agent === undefined ? {} : { agent }),
       isSubagent: true,
+      policy: parentPolicy.policy,
+      permissionMode: parentPolicy.permissionMode,
     })
-    const payload = {
-      ...hookBase(agent, 'SubagentStop', currentModelFor(agent, model), cwd, currentTurnNumber(agent), {
-        permissionMode: hookPermissionMode(ctx, agent, cwd),
-        transcriptPath: parentTranscript,
-      }),
-      session_id: rootSessionId(info.parentSessionId),
-      agent_id: String(info.id),
-      agent_type: agentType,
-      agent_transcript_path: agentTranscript,
-      stop_hook_active: false,
-      last_assistant_message: contentText(info.lastAssistantMessage) || lastAssistantText(agent),
-      ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', agentType) ? { workspace_roots: [cwd] } : {}),
-    }
+    const rawTurn = currentTurnNumber(agent)
+    const payload = subagentStopPayload({
+      sessionId: rootSessionId(info.parentSessionId),
+      turnId: rawTurn === undefined || rawTurn === null ? undefined : resolveHookTurnId(agent, rawTurn),
+      transcriptPath: parentTranscript,
+      agentTranscriptPath: agentTranscript,
+      workspaceRoots: hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', agentType) ? [cwd] : undefined,
+      cwd,
+      model: currentModelFor(agent, model),
+      permissionMode: parentPolicy.permissionMode,
+      stopHookActive: false,
+      agentId: String(info.id),
+      agentType,
+      lastAssistantMessage: contentText(info.lastAssistantMessage) || lastAssistantText(agent),
+    })
     await runHookEvent(config, 'SubagentStop', payload, {
       cwd,
       matcherInput: agentType,
@@ -4568,39 +4658,86 @@ export function registerHooks(ctx, options = {}) {
     const appendHookContexts = (decision, contexts) => decision.kind === 'enter' && contexts.length > 0
       ? { ...decision, messages: [...decision.messages, ...contexts] }
       : decision
+    // Run the remaining pre-step chain first so automatic compaction hooks
+    // (PreCompact, PostCompact, SessionStart(compact)) execute before
+    // UserPromptSubmit, matching Codex's turn-boundary order.
+    const decision = await next()
+    if (decision.kind !== 'enter') return decision
+    const postNextStart = await consumePendingSessionStartSources(payload.agent, { signal: payload.signal })
+    if (postNextStart.blockedReason !== undefined) {
+      return { kind: 'reject', reason: postNextStart.blockedReason }
+    }
+    const postNextCompactStop = takeCompactSessionStartStop(stateKeyForStart)
+    if (postNextCompactStop !== undefined) {
+      return { kind: 'reject', reason: postNextCompactStop }
+    }
+    const startContexts = [...pendingStartContexts, ...postNextStart.contexts]
     const realUserMessages = (payload.messages ?? []).filter((message) =>
       message?.role === 'user'
       && (message?.source?.kind === undefined || message?.source?.kind === 'user'))
-    const promptText = realUserMessages
+    const realPromptText = realUserMessages
       .flatMap((message) => message.content ?? [])
       .filter((part) => part?.type === 'text')
       .map((part) => part.text)
       .join('\n')
+    const isSubagent = isSubagentSessionHeader(payload.agent?.session?.header)
+    const subagentPromptText = isSubagent
+      ? (payload.messages ?? [])
+        .filter((message) => message?.role === 'user' && message?.source?.kind === 'agent-message')
+        .map((message) => agentMessagePromptText(message))
+        .filter((text) => typeof text === 'string' && text.length > 0)
+        .join('\n')
+      : ''
+    const promptText = realPromptText.trim().length > 0 ? realPromptText : subagentPromptText
     if (promptText.trim().length > 0) {
+      const modelName = currentModelFor(payload.agent, model, payload.modelSelection)
+      const parentPolicy = isSubagent
+        ? resolveSubagentParentHookPolicy(ctx, payload.agent, cwd)
+        : undefined
+      const permissionMode = isSubagent
+        ? parentPolicy.permissionMode
+        : hookPermissionMode(ctx, payload.agent, cwd)
       const transcriptPath = await resolveTranscriptPath(ctx, payload.agent?.session?.id ?? payload.agent?.id, {
         ...shadowSnapshotCapture,
         hookOutputDir: options.hookOutputDir,
         cwd,
-        model: currentModelFor(payload.agent, model, payload.modelSelection),
+        model: modelName,
         modelSelection: payload.modelSelection,
         session: payload.agent?.session,
         agent: payload.agent,
-        permissionMode: hookPermissionMode(ctx, payload.agent, cwd),
+        permissionMode,
+        ...(isSubagent
+          ? { policy: parentPolicy.policy, isSubagent: true }
+          : {}),
       })
-      const hookPayload = {
-        ...hookBase(
-          payload.agent,
-          'UserPromptSubmit',
-          currentModelFor(payload.agent, model, payload.modelSelection),
-          cwd,
-          payload.turn ?? currentTurnNumber(payload.agent),
-          {
-            permissionMode: hookPermissionMode(ctx, payload.agent, cwd),
-            transcriptPath,
-          },
-        ),
-        prompt: promptText,
-      }
+      const agentSessionId = String(payload.agent?.session?.id ?? payload.agent?.id ?? '')
+      const hookPayload = isSubagent
+        ? {
+            session_id: rootSessionId(agentSessionId),
+            turn_id: resolveHookTurnId(payload.agent, payload.turn ?? currentTurnNumber(payload.agent) ?? 1),
+            agent_id: agentSessionId,
+            agent_type: resolvedAgentTypeFor(payload.agent),
+            transcript_path: transcriptPath,
+            cwd,
+            hook_event_name: 'UserPromptSubmit',
+            model: modelName,
+            permission_mode: permissionMode,
+            prompt: promptText,
+          }
+        : {
+            ...hookBase(
+              payload.agent,
+              'UserPromptSubmit',
+              modelName,
+              cwd,
+              payload.turn ?? currentTurnNumber(payload.agent),
+              {
+                permissionMode,
+                transcriptPath,
+              },
+            ),
+            prompt: promptText,
+          }
       const outcome = await runHookEvent(config, 'UserPromptSubmit', hookPayload, {
         cwd,
         signal: payload.signal,
@@ -4615,20 +4752,17 @@ export function registerHooks(ctx, options = {}) {
       if (outcome.decision === 'deny' || outcome.stop) {
         return { kind: 'reject', ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }
       }
-      const decision = await next()
-      if (decision.kind !== 'enter') return decision
-      const hookContexts = [...pendingStartContexts]
+      const hookContexts = [...startContexts]
       const context = hookContextMessage(outcome.additionalContexts)
       if (context !== undefined) hookContexts.push(context)
       const withContext = appendHookContexts(decision, hookContexts)
       return withPendingAsyncHooks(payload, withContext)
     }
-    const decision = await next()
-    return withPendingAsyncHooks(payload, appendHookContexts(decision, pendingStartContexts))
+    return withPendingAsyncHooks(payload, appendHookContexts(decision, startContexts))
   })
 
   ctx.on('tools/pre-execute', async (exec, next) => {
-    if (exec.name === 'write_stdin') return next()
+    if (exec.name === 'write_stdin' || exec.name === 'tool_search') return next()
     const cwd = await ensureCwd(exec.agent, exec.signal)
     const config = configFor(cwd)
     const toolName = hookToolName(exec.name)
@@ -4712,6 +4846,7 @@ export function registerHooks(ctx, options = {}) {
   })
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
+    if (exec.name === 'tool_search') return next()
     if (exec.callId !== undefined) pendingPermissionInputs.delete(permissionInputKey(exec.agent, exec.callId))
     rememberHookSessionOwner(hookRuntime, agentStateKey(exec.agent))
     let effective = exec
@@ -4812,6 +4947,12 @@ export function registerHooks(ctx, options = {}) {
       ? ctx.get?.('sessions')?.get?.(String(parentSessionId))
       : undefined
     const parentAgent = isSubagent ? agentForSession(ctx, parentSessionId) : undefined
+    const parentPolicy = isSubagent
+      ? resolveParentHookPolicy(ctx, parentAgent, parentSession, parentSessionId, cwd)
+      : undefined
+    const permissionMode = isSubagent
+      ? parentPolicy.permissionMode
+      : hookPermissionMode(ctx, agent, cwd)
     const transcriptPath = await resolveTranscriptPath(
       ctx,
       isSubagent ? parentSessionId : agentSessionId,
@@ -4825,7 +4966,8 @@ export function registerHooks(ctx, options = {}) {
           ? (parentAgent === undefined ? {} : { agent: parentAgent })
           : { agent }),
         isSubagent: isSubagent ? isSubagentSessionHeader(parentSession?.header) : false,
-        permissionMode: hookPermissionMode(ctx, agent, cwd),
+        permissionMode,
+        ...(isSubagent ? { policy: parentPolicy.policy } : {}),
       },
     )
     const agentTranscriptPath = isSubagent
@@ -4837,27 +4979,29 @@ export function registerHooks(ctx, options = {}) {
         session: agent?.session,
         agent,
         isSubagent,
-        permissionMode: hookPermissionMode(ctx, agent, cwd),
+        permissionMode,
+        policy: parentPolicy.policy,
       })
       : null
     const subagentAgentType = isSubagent ? resolvedAgentTypeFor(agent) : undefined
     const hookPayload = isSubagent
-      ? {
-          ...hookBase(agent, 'SubagentStop', currentModelFor(agent, model), cwd, turn, {
-            permissionMode: hookPermissionMode(ctx, agent, cwd),
-            transcriptPath,
-          }),
-          session_id: rootSessionId(agent?.session?.id),
-          agent_id: agentSessionId,
-          agent_type: subagentAgentType,
-          agent_transcript_path: agentTranscriptPath,
-          stop_hook_active: stopHookActive.get(stateKey) === true,
-          last_assistant_message: lastAssistantText(agent),
-          ...(hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', subagentAgentType) ? { workspace_roots: [cwd] } : {}),
-        }
+      ? subagentStopPayload({
+          sessionId: rootSessionId(agent?.session?.id),
+          turnId: turn === undefined || turn === null ? undefined : resolveHookTurnId(agent, turn),
+          transcriptPath,
+          agentTranscriptPath,
+          workspaceRoots: hooksOptedIntoWorkspaceRoots(config, 'SubagentStop', subagentAgentType) ? [cwd] : undefined,
+          cwd,
+          model: currentModelFor(agent, model),
+          permissionMode,
+          stopHookActive: stopHookActive.get(stateKey) === true,
+          agentId: agentSessionId,
+          agentType: subagentAgentType,
+          lastAssistantMessage: lastAssistantText(agent),
+        })
       : {
           ...hookBase(agent, 'Stop', currentModelFor(agent, model), cwd, turn, {
-            permissionMode: hookPermissionMode(ctx, agent, cwd),
+            permissionMode,
             transcriptPath,
           }),
           stop_hook_active: stopHookActive.get(stateKey) === true,
