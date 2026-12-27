@@ -1266,7 +1266,10 @@ function buildRolloutEntries(session, options = {}) {
   let activeModel = initialModel
   let turnModel = initialModel
   let lastWorldStateModel = initialModel
-  let activePermissionProfileAvailable = isSubagent
+  // Official rollouts only surface the active profile identity once a
+  // workspace-write sandbox profile is active; read-only runs keep the legacy
+  // thread_settings shape without `active_permission_profile`.
+  let activePermissionProfileAvailable = isSubagent && policy?.mode === 'workspace-write'
   let lastThreadSettingsSignature
   const turnTimingByTurn = new Map()
   if (!Number.isFinite(turnTimingByTurn.get(initialTurn)?.startMs)) {
@@ -1494,7 +1497,7 @@ function buildRolloutEntries(session, options = {}) {
     pushTaskStarted(turnId, timestampMs, initial ? model : turnModel)
     if (initial) pushInitialContext(timestampMs)
     pushTurnContext(turnId, timestampMs)
-    if (initial && !isSubagent) activePermissionProfileAvailable = true
+    if (initial && !isSubagent && policy?.mode === 'workspace-write') activePermissionProfileAvailable = true
   }
   let skippedInitialEnvMessage = false
   let activeCompaction = null

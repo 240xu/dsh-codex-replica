@@ -4518,7 +4518,18 @@ export function registerHooks(ctx, options = {}) {
 
   // Codex SessionEnd runs once for the root session on teardown; the replica
   // maps it to agent/disposed and skips subagent sessions.
-  ctx.on('agent/disposed', async ({ agent }) => {
+  const pendingSessionEndHooks = new Set()
+  if (typeof ctx.effect === 'function') {
+    // DSH's agent/disposed emit is fire-and-forget, but plugin disposal is
+    // awaited before process exit. Hold shutdown until an in-flight SessionEnd
+    // hook (and its transcript cleanup) has finished.
+    ctx.effect(() => async () => {
+      const pending = [...pendingSessionEndHooks]
+      if (pending.length > 0) await Promise.allSettled(pending)
+    }, 'codex-replica session-end hooks')
+  }
+  ctx.on('agent/disposed', ({ agent }) => {
+    const sessionEndTask = (async () => {
     const session = agent?.session
     const sessionId = String(session?.id ?? agent?.id ?? '')
     const stateKey = agentStateKey(agent)
@@ -4586,6 +4597,11 @@ export function registerHooks(ctx, options = {}) {
     } finally {
       cleanupSpill()
     }
+    })()
+    pendingSessionEndHooks.add(sessionEndTask)
+    const settleSessionEnd = () => { pendingSessionEndHooks.delete(sessionEndTask) }
+    sessionEndTask.then(settleSessionEnd, settleSessionEnd)
+    return sessionEndTask
   })
 
   // SubagentStart runs before spawn_agent activation via runSubagentStartHook;
