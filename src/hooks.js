@@ -34,6 +34,7 @@ import {
 } from './preset-config.js'
 import { snapshotModelCatalog } from './model-catalog.js'
 import {
+  bindHookTurnId,
   clearHookTurnOverrides,
   disposeShadowTranscripts,
   ensureShadowTranscript,
@@ -3761,6 +3762,19 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     rootId = String(parent)
   }
   const modelName = currentModelFor(parentAgent, model)
+  const childSessionId = String(childId)
+  try {
+    const childSession = ctx?.get?.('sessions')?.get?.(childSessionId)
+    if (childSession !== undefined) {
+      noteHookTurnTimes(childSessionId, childSession.snapshotEvents?.() ?? [])
+    }
+  } catch {
+    // The child session may not exist until activation starts.
+  }
+  // SubagentStart runs before the child's first turn/start event exists. Bind
+  // the first-turn UUID now so later hooks and shadow transcripts reuse the
+  // same value once the real turn timestamp is recorded.
+  const turnId = bindHookTurnId(childSessionId, 1, hookTurnIdForSession(childSessionId, 1))
   const transcriptPath = await resolveTranscriptPath(ctx, childId, {
     ...shadowSnapshotOptionsFor(options),
     shadowRequirements,
@@ -3776,7 +3790,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     session_id: rootId,
     // Codex's SubagentStart runs in the child turn context, so turn_id is the
     // child's first-turn UUID (matching its transcript turn_context).
-    turn_id: hookTurnIdForSession(String(childId), 1),
+    turn_id: turnId,
     transcript_path: transcriptPath,
     cwd,
     hook_event_name: 'SubagentStart',
@@ -3797,6 +3811,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
   })
   const key = String(childId)
   if (outcome.stop || outcome.decision === 'deny') {
+    clearHookTurnOverrides(childSessionId)
     runtime.subagentStartBlocked.set(key, outcome.reason ?? 'Subagent start stopped by hook')
     return { outcome, context: undefined }
   }

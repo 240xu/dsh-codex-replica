@@ -150,6 +150,21 @@ export function apply(ctx, config = {}) {
     modeOf: (agent) => resolveMode(agent, state),
   })
   ctx.effect(() => disposeTools, 'codex-replica tools')
+  if (hooksEnabled) {
+    registerHooks(ctx, {
+      model: config.hookModel,
+      trustProject: hooksTrustProject,
+      bypassHookTrust: hooksBypassTrust,
+      hookStates: config.hookStates,
+      hookOutputDir: config.hookOutputDir,
+      codexProfile: config.codexProfile,
+      codexHome: config.codexHome,
+      sessionFlagsToml: config.sessionFlagsToml,
+      requirementsLayers: config.requirementsLayers,
+      requirementsPath: config.requirementsPath,
+      hooksEnvMode: config.hooksEnvMode,
+    })
+  }
   registerContext(ctx, state, {
     updatePlanEnabled: config.enableUpdatePlan === true,
     includeDshSkills: config.includeDshSkills !== false,
@@ -190,21 +205,6 @@ export function apply(ctx, config = {}) {
           }
         }
       }
-    })
-  }
-  if (hooksEnabled) {
-    registerHooks(ctx, {
-      model: config.hookModel,
-      trustProject: hooksTrustProject,
-      bypassHookTrust: hooksBypassTrust,
-      hookStates: config.hookStates,
-      hookOutputDir: config.hookOutputDir,
-      codexProfile: config.codexProfile,
-      codexHome: config.codexHome,
-      sessionFlagsToml: config.sessionFlagsToml,
-      requirementsLayers: config.requirementsLayers,
-      requirementsPath: config.requirementsPath,
-      hooksEnvMode: config.hooksEnvMode,
     })
   }
   // `commands` is an optional service; use the dependency-scoped child so the
