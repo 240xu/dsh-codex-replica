@@ -679,7 +679,6 @@ export function apply(ctx, config = {}) {
       if (result !== null && result !== undefined) {
         if (compactSessionId.length > 0) queueSessionStartSource(compactSessionId, 'compact')
         setCompactionCarryover(agentKey(agent), carryover)
-        await persistPostCompactionContext(agent, ctx, { ...hookOptions, signal, postCompactionStep: true })
       } else {
         setCompactionCarryover(agentKey(agent), carryover)
       }
@@ -691,6 +690,9 @@ export function apply(ctx, config = {}) {
       if (postStop !== undefined) {
         if (trigger === 'auto') recordAutoAbort(agent, postStop)
         throw new Error(postStop)
+      }
+      if (result !== null && result !== undefined) {
+        await persistPostCompactionContext(agent, ctx, { ...hookOptions, signal, postCompactionStep: true })
       }
       return result
     }
@@ -921,7 +923,6 @@ export function apply(ctx, config = {}) {
         if (result === null || result === undefined) return result
         queueSessionStartSource(String(manualSessionId), 'compact')
         setCompactionCarryover(agentKey(agent), carryover)
-        await persistPostCompactionContext(agent, ctx, { ...hookOptions, signal, postCompactionStep: true })
         const post = await compactionHook(agent, 'PostCompact', 'manual', hookOptions, {
           cwd,
           signal,
@@ -929,6 +930,7 @@ export function apply(ctx, config = {}) {
         })
         const postStop = stopReason(post)
         if (postStop !== undefined) throw new Error(postStop)
+        await persistPostCompactionContext(agent, ctx, { ...hookOptions, signal, postCompactionStep: true })
         return result
       } finally {
         clearStandaloneCompactionTurnId(manualSessionId)
