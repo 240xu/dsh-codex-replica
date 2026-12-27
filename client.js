@@ -17,14 +17,20 @@ window.__ModuleLoader__.load({
       save: '保存配置',
       saving: '保存中…',
       saved: '配置已保存，桥接插件将重新加载。',
+      statusClean: '配置已是最新',
+      statusDirty: '有未保存的修改',
+      statusSaved: '已保存',
       discard: '放弃修改',
       add: '添加绑定',
       remove: '移除',
+      removeConfirm: '确认移除？',
       enabled: '启用绑定',
+      disabledTag: '已停用',
       noBindings: '尚未配置供应商绑定。',
       readonly: '当前配置层不可写。',
       account: 'ChatGPT 订阅账号',
       signedIn: '已登录',
+      signedOutShort: '未登录',
       signedOut: '仅订阅路由需要登录；请先在「设置 → Codex 订阅」登录。',
       expires: '有效期至',
       source: '来源供应商',
@@ -39,12 +45,18 @@ window.__ModuleLoader__.load({
       baseURL: '上游 Base URL',
       apiKeyEnv: 'API Key 凭证引用',
       shaping: 'Codex 协议整形',
-      applyPatch: 'custom apply_patch',
-      toolSearch: 'native tool_search',
-      webSearch: 'hosted web_search',
+      applyPatch: '自定义 apply_patch',
+      applyPatchDesc: '以 Codex 自定义语法发送 apply_patch 调用；非 Codex 兼容后端可关闭。',
+      toolSearch: '原生 tool_search',
+      toolSearchDesc: '以原生 tool_search 形式透传工具搜索调用与结果。',
+      webSearch: '托管 web_search',
+      webSearchDesc: '向模型声明托管 web_search 工具并转发网页搜索。',
       deferTools: '延迟工具',
+      deferToolsDesc: '按需延迟加载工具定义，减少上下文占用。',
       toolsContext: '开发者工具上下文',
-      skills: 'skills 指令',
+      toolsContextDesc: '在开发者消息中注入工具命名空间上下文。',
+      skills: 'Skills 指令',
+      skillsDesc: '把 Skills 指令注入系统与开发者提示。',
       error: '操作失败',
       errorProviderInvalid: '桥接路由 ID 格式无效：请以字母或数字开头，只能包含字母、数字、点、下划线或连字符（最长 80 个字符）。',
       errorProviderReserved: '不能使用 openai-codex 作为桥接路由 ID，请换一个别名。',
@@ -67,14 +79,20 @@ window.__ModuleLoader__.load({
       save: 'Save',
       saving: 'Saving…',
       saved: 'Saved. The bridge plugin is reloading.',
+      statusClean: 'Configuration is up to date',
+      statusDirty: 'Unsaved changes',
+      statusSaved: 'Saved',
       discard: 'Discard',
       add: 'Add binding',
       remove: 'Remove',
+      removeConfirm: 'Confirm remove?',
       enabled: 'Enable binding',
+      disabledTag: 'Disabled',
       noBindings: 'No provider bindings configured.',
       readonly: 'This configuration layer is read-only.',
       account: 'ChatGPT subscription account',
       signedIn: 'Signed in',
+      signedOutShort: 'Not signed in',
       signedOut: 'Required only for the subscription route. Sign in under Settings → Codex subscription.',
       expires: 'Expires',
       source: 'Source provider',
@@ -90,11 +108,17 @@ window.__ModuleLoader__.load({
       apiKeyEnv: 'API key credential reference',
       shaping: 'Codex protocol shaping',
       applyPatch: 'Custom apply_patch',
+      applyPatchDesc: 'Send apply_patch calls in Codex custom grammar; disable for non-Codex backends.',
       toolSearch: 'Native tool_search',
+      toolSearchDesc: 'Relay native tool_search calls and results to the Codex Responses layer.',
       webSearch: 'Hosted web_search',
+      webSearchDesc: 'Advertise the hosted web_search tool and relay web searches.',
       deferTools: 'Deferred tools',
+      deferToolsDesc: 'Load tool definitions lazily to reduce context usage.',
       toolsContext: 'Developer tools context',
+      toolsContextDesc: 'Inject tool namespace context into developer messages.',
       skills: 'Skills instructions',
+      skillsDesc: 'Inject Skills instructions into system and developer prompts.',
       error: 'Operation failed',
       errorProviderInvalid: 'Bridge route id must start with a letter or digit and contain only letters, digits, dots, underscores, or hyphens (up to 80 characters).',
       errorProviderReserved: 'openai-codex is owned by another provider; choose an alias bridge route id.',
@@ -108,40 +132,108 @@ window.__ModuleLoader__.load({
       errorFields: 'Could not save. Check the highlighted fields.',
     }
     const css = `
-      .crb-page{display:flex;flex-direction:column;gap:24px;max-width:720px}
+      .crb-page{box-sizing:border-box;display:flex;flex-direction:column;gap:20px;max-width:720px;min-width:0;color:var(--dsw-alias-label-primary)}
+      .crb-page *{box-sizing:border-box}
       .crb-head h2{font-size:16px;line-height:24px;font-weight:500;margin:0 0 4px;color:var(--dsw-alias-label-primary)}
       .crb-head p{margin:0;font-size:14px;line-height:22px;color:var(--dsw-alias-label-tertiary)}
-      .crb-head .crb-muted{margin-top:6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
-      .crb-card{border:0;border-radius:var(--dsw-radius-lg);padding:14px 16px;display:flex;flex-direction:column;gap:14px;background:var(--dsw-alias-bg-module-platform)}
-      .crb-cardTitle{font-size:14px;line-height:22px;font-weight:500;margin:0;color:var(--dsw-alias-label-primary)}
-      .crb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;align-items:start}
+      .crb-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+      .crb-list{display:flex;flex-direction:column;gap:16px;min-width:0}
+      .crb-card{display:flex;flex-direction:column;gap:14px;min-width:0;padding:16px;border:.5px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1)}
+      .crb-cardHead{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:10px 12px;min-width:0}
+      .crb-cardIdentity{display:flex;flex-direction:column;gap:6px;min-width:0;flex:1 1 200px}
+      .crb-cardTitle{font-size:15px;line-height:22px;font-weight:500;margin:0;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+      .crb-tags{display:flex;flex-wrap:wrap;gap:5px;min-width:0}
+      .crb-tag{display:inline-block;max-width:100%;padding:1px 7px;border-radius:6px;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:16px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+      .crb-tagMono{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-weight:400}
+      .crb-tagOff{background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-label-primary)}
+      .crb-cardActions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;min-width:0;margin-left:auto}
+      .crb-account{display:flex;flex-direction:column;gap:8px;min-width:0;padding:12px 14px;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}
+      .crb-accountRow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;min-width:0}
+      .crb-accountId{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+      .crb-accountLabel{font-size:12px;line-height:18px;font-weight:500;color:var(--dsw-alias-label-secondary)}
+      .crb-accountDetails{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin-left:auto;min-width:0}
+      .crb-accountEmail{font-size:13px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+      .crb-accountExpiry{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+      .crb-accountNote{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+      .crb-pill{display:inline-flex;align-items:center;gap:5px;flex:none;padding:2px 9px;border-radius:999px;font-size:11px;line-height:16px;font-weight:500;white-space:nowrap}
+      .crb-pillDot{width:6px;height:6px;border-radius:50%;flex:none;background:currentColor}
+      .crb-pillSuccess{background:var(--dsw-alias-state-success-tertiary);color:var(--dsw-alias-label-primary)}
+      .crb-pillSuccess .crb-pillDot{background:var(--dsw-alias-state-success-primary)}
+      .crb-pillIdle{background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}
+      .crb-pillIdle .crb-pillDot{background:var(--dsw-alias-state-idle-primary)}
+      .crb-pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;align-items:start;min-width:0}
       .crb-field{display:flex;flex-direction:column;gap:6px;min-width:0}
       .crb-label{font-size:12px;line-height:18px;font-weight:500;color:var(--dsw-alias-label-secondary)}
-      .crb-input{box-sizing:border-box;width:100%;height:32px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:22px}
+      .crb-input{box-sizing:border-box;width:100%;height:36px;margin:0;padding:0 12px;border:1px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background-color:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:14px;line-height:22px;text-overflow:ellipsis;transition:border-color 140ms ease,box-shadow 140ms ease}
+      .crb-input::placeholder{color:var(--dsw-alias-label-tertiary)}
+      .crb-input:hover:not(:disabled){border-color:var(--dsw-alias-border-l4)}
       .crb-input:focus{outline:none;border-color:var(--dsw-alias-state-business-primary)}
+      .crb-input:focus-visible{outline:none;border-color:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-state-business-primary) 16%,transparent)}
       .crb-input[aria-invalid='true']{border-color:var(--dsw-alias-state-error-primary)}
       .crb-input:disabled{opacity:.6;cursor:default}
+      .crb-select{appearance:none;-webkit-appearance:none;padding-right:34px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2381858C' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:12px 12px;cursor:pointer}
+      .crb-select:disabled{cursor:default}
       .crb-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
-      .crb-checks{display:flex;flex-wrap:wrap;gap:8px}
-      .crb-check{display:flex;align-items:center;gap:8px;padding:5px 8px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary)}
-      .crb-check input{width:16px;height:16px;margin:0;accent-color:var(--dsw-alias-button-primary-fill)}
-      .crb-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-      .crb-footer{position:sticky;bottom:0;z-index:2;gap:8px 12px;margin-top:4px;padding:12px 0 10px;border-top:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-settings-card-fill)}
+      .crb-shapingGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;min-width:0}
+      .crb-option{position:relative;display:flex;align-items:flex-start;gap:10px;min-width:0;padding:10px 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1);cursor:pointer;transition:border-color 140ms ease,background-color 140ms ease}
+      @media (hover:hover){.crb-option:hover{border-color:var(--dsw-alias-border-l4)}}
+      .crb-option:has(.crb-optionInput:checked){border-color:var(--dsw-alias-border-l4)}
+      .crb-option:has(.crb-optionInput:focus-visible){outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
+      .crb-optionInput{position:absolute;width:1px;height:1px;margin:0;opacity:0;pointer-events:none}
+      .crb-optionBody{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 auto}
+      .crb-optionTitle{font-size:13px;line-height:19px;font-weight:500;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+      .crb-optionCode{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+      .crb-optionDesc{font-size:12px;line-height:17px;margin-top:2px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
+      .crb-option .crb-switchSmall{margin-top:2px}
+      .crb-switch{position:relative;display:inline-flex;align-items:center;gap:8px;flex:none;cursor:pointer;-webkit-user-select:none;user-select:none}
+      .crb-switchTrack{box-sizing:border-box;position:relative;display:block;flex:none;width:36px;height:20px;padding:2px;border-radius:999px;background:var(--dsw-alias-border-l3);transition:background-color 140ms ease}
+      .crb-switchThumb{display:block;width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-switch-thumb);transition:transform 140ms ease,background-color 140ms ease}
+      .crb-switchInput{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+      .crb-switchInput:disabled{cursor:default}
+      .crb-switchInput:checked + .crb-switchTrack{background:var(--dsw-alias-brand-primary)}
+      .crb-switchInput:checked + .crb-switchTrack .crb-switchThumb{transform:translateX(16px);background:var(--dsw-alias-label-primary-foreground)}
+      .crb-switchInput:focus-visible + .crb-switchTrack{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
+      .crb-switchInput:disabled + .crb-switchTrack{opacity:.5}
+      .crb-switchLabel{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+      .crb-switchSmall{display:inline-flex;flex:none}
+      .crb-switchSmall .crb-switchTrack{width:32px;height:18px;padding:2px}
+      .crb-switchSmall .crb-switchThumb{width:14px;height:14px}
+      .crb-optionInput:checked ~ .crb-switchSmall .crb-switchTrack{background:var(--dsw-alias-brand-primary)}
+      .crb-optionInput:checked ~ .crb-switchSmall .crb-switchTrack .crb-switchThumb{transform:translateX(14px);background:var(--dsw-alias-label-primary-foreground)}
+      .crb-optionInput:disabled ~ .crb-switchSmall .crb-switchTrack{opacity:.5}
+      .crb-optionInput:disabled ~ .crb-optionBody{opacity:.6}
+      .crb-footer{position:sticky;bottom:0;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-top:4px;padding:12px 0 10px;border-top:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-settings-card-fill)}
       .crb-footer::after{content:'';position:absolute;top:100%;left:0;right:0;height:100vh;background:inherit;pointer-events:none}
       .crb-footer .crb-status{flex:1 1 200px;min-width:0}
+      .crb-footerActions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:auto}
       .crb-page :is(input,select,button){scroll-margin-bottom:84px}
-      .crb-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;cursor:pointer;border:none;border-radius:var(--dsw-radius-md);height:36px;padding:0 14px;font:inherit;font-size:14px;line-height:22px;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground)}
-      @media (hover:hover){.crb-btn:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}}
+      .crb-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:36px;padding:6px 14px;cursor:pointer;border:0;border-radius:var(--dsw-radius-sm);font:inherit;font-size:14px;line-height:22px;transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease}
       .crb-btn:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
       .crb-btn:disabled{opacity:.4;cursor:default}
-      .crb-btnGhost{background:0 0;color:var(--dsw-alias-label-primary);border:.5px solid var(--dsw-alias-border-l3)}
+      .crb-btnPrimary{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);padding-left:16px;padding-right:16px}
+      @media (hover:hover){.crb-btnPrimary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}}
+      .crb-btnSecondary{background:transparent;color:var(--dsw-alias-label-primary);border:.5px solid var(--dsw-alias-border-l3)}
+      @media (hover:hover){.crb-btnSecondary:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-solid);border-color:var(--dsw-alias-border-l4)}}
+      .crb-btnGhost{background:transparent;color:var(--dsw-alias-label-primary)}
       @media (hover:hover){.crb-btnGhost:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}}
-      .crb-btnSmall{height:28px;padding:0 10px;border-radius:var(--dsw-radius-sm);font-size:12px;line-height:18px}
-      .crb-btnDanger{color:var(--dsw-alias-state-error-primary)}
-      @media (hover:hover){.crb-btnDanger:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover-danger)}}
-      .crb-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}
+      .crb-remove{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:5px 10px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;cursor:pointer;white-space:nowrap;transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease}
+      @media (hover:hover){.crb-remove:hover:not(:disabled){color:var(--dsw-alias-state-error-primary);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 40%,transparent);background:var(--dsw-alias-interactive-bg-hover-danger)}}
+      .crb-remove:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
+      .crb-remove:disabled{opacity:.4;cursor:default}
+      .crb-removeArmed,.crb-removeArmed:hover:not(:disabled){color:var(--dsw-alias-label-primary-foreground);background:var(--dsw-alias-state-error-primary);border-color:transparent;font-weight:500}
+      .crb-add{box-sizing:border-box;display:flex;align-items:center;justify-content:center;gap:6px;width:100%;min-height:42px;padding:8px 14px;border:1px dashed var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:14px;line-height:22px;cursor:pointer;transition:border-color 140ms ease,background-color 140ms ease,color 140ms ease}
+      .crb-add::before{content:'+';font-size:16px;line-height:1;font-weight:400}
+      @media (hover:hover){.crb-add:hover:not(:disabled){border-color:var(--dsw-alias-label-tertiary);color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}}
+      .crb-add:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
+      .crb-add:disabled{opacity:.4;cursor:default}
+      .crb-status{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+      .crb-statusDirty{color:color-mix(in srgb,var(--dsw-alias-state-warn-label) 65%,var(--dsw-alias-label-primary))}
+      .crb-statusSaved{color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 55%,var(--dsw-alias-label-primary))}
+      .crb-statusError{color:var(--dsw-alias-state-error-primary)}
       .crb-notice{font-size:12px;line-height:18px;margin:0;color:var(--dsw-alias-state-warn-label)}
-      .crb-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}
+      .crb-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere}
+      @media (pointer:coarse){.crb-input{height:42px;font-size:16px}.crb-btn{min-height:44px}.crb-remove{min-height:40px}.crb-switch{min-height:40px}.crb-add{min-height:46px}.crb-option{padding:12px 14px}}
+      @media (prefers-reduced-motion:reduce){.crb-page *,.crb-page *::before,.crb-page *::after{transition:none!important;animation:none!important}}
     `
     function defaultBinding(existing) {
       const base = 'codex-replica-custom'
@@ -180,6 +272,15 @@ window.__ModuleLoader__.load({
       if (source.name && source.name !== source.id) return `${source.name} (${source.id})`
       return source.id
     }
+    function formatDateTime(value) {
+      const date = value instanceof Date ? value : new Date(value)
+      if (Number.isNaN(date.getTime())) return String(value ?? '')
+      try {
+        return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date)
+      } catch {
+        return date.toLocaleString()
+      }
+    }
     function decodeBridgeError(raw, t, bindings) {
       const message = typeof raw === 'string' ? raw : String(raw ?? '')
       const fieldError = (index, field, key) => ({
@@ -215,11 +316,21 @@ window.__ModuleLoader__.load({
       if (match) return fieldError(Number(match[1]), 'apiKeyEnv', 'errorAPIKeyRequired')
       return { message, field: null }
     }
+    const SHAPING_FIELDS = [
+      { key: 'freeformApplyPatch', label: 'applyPatch', desc: 'applyPatchDesc' },
+      { key: 'toolSearch', label: 'toolSearch', desc: 'toolSearchDesc' },
+      { key: 'hostedWebSearch', label: 'webSearch', desc: 'webSearchDesc' },
+      { key: 'deferTools', label: 'deferTools', desc: 'deferToolsDesc' },
+      { key: 'toolsContext', label: 'toolsContext', desc: 'toolsContextDesc' },
+      { key: 'skillsInstructions', label: 'skills', desc: 'skillsDesc' },
+    ]
+    let removeConfirmToken = 0
+    let saveNoticeToken = 0
     function BridgeSection(props) {
       const t = typeof props.t === 'function' ? props.t : (key) => zh[key] ?? key
       const [state, setState] = React.useState({
         loading: true, error: null, fieldError: null, saving: false, saved: false, dirty: false,
-        writable: false, bindings: [], sources: [], account: null, revision: 0,
+        writable: false, bindings: [], sources: [], account: null, revision: 0, confirmRemove: null,
       })
       const fetchBridge = React.useCallback(() => {
         return fetch('/api/codex-replica/bridge', { credentials: 'same-origin', headers: { accept: 'application/json' } })
@@ -231,7 +342,7 @@ window.__ModuleLoader__.load({
       }, [])
       const load = React.useCallback(() => {
         let cancelled = false
-        setState((previous) => ({ ...previous, loading: true, error: null, fieldError: null, saved: false, dirty: false }))
+        setState((previous) => ({ ...previous, loading: true, error: null, fieldError: null, saved: false, dirty: false, confirmRemove: null }))
         fetchBridge()
           .then((payload) => {
             if (cancelled) return
@@ -246,6 +357,7 @@ window.__ModuleLoader__.load({
               fieldError: null,
               dirty: false,
               saved: false,
+              confirmRemove: null,
               revision: previous.revision + 1,
             }))
           })
@@ -274,7 +386,7 @@ window.__ModuleLoader__.load({
             }
             return next
           })
-          return { ...previous, bindings, dirty: true, saved: false, error: null, fieldError: null, revision: previous.revision + 1 }
+          return { ...previous, bindings, dirty: true, saved: false, error: null, fieldError: null, confirmRemove: null, revision: previous.revision + 1 }
         })
       }
       const updateSource = (index, value) => {
@@ -303,6 +415,7 @@ window.__ModuleLoader__.load({
             saved: false,
             error: null,
             fieldError: null,
+            confirmRemove: null,
             revision: previous.revision + 1,
           }
         })
@@ -317,14 +430,37 @@ window.__ModuleLoader__.load({
             saved: false,
             error: null,
             fieldError: null,
+            confirmRemove: null,
             revision: previous.revision + 1,
           }
         })
+      }
+      const requestRemove = (index) => {
+        if (locked) return
+        if (state.confirmRemove !== null && state.confirmRemove.index === index) {
+          remove(index)
+          return
+        }
+        const token = ++removeConfirmToken
+        setState((previous) => {
+          if (!previous.writable || previous.saving) return previous
+          return { ...previous, confirmRemove: { index, token } }
+        })
+        const timer = globalThis.setTimeout
+        if (typeof timer === 'function') {
+          timer(() => {
+            setState((previous) => {
+              if (previous.confirmRemove === null || previous.confirmRemove.token !== token) return previous
+              return { ...previous, confirmRemove: null }
+            })
+          }, 3000)
+        }
       }
       const save = async () => {
         if (!state.writable || state.saving) return
         const submitted = state.bindings
         const submittedRevision = state.revision
+        const noticeToken = ++saveNoticeToken
         setState((previous) => ({ ...previous, saving: true, error: null, fieldError: null, saved: false }))
         try {
           const response = await fetch('/api/codex-replica/bridge', {
@@ -375,6 +511,15 @@ window.__ModuleLoader__.load({
               revision: previous.revision + 1,
             }
           })
+          const timer = globalThis.setTimeout
+          if (typeof timer === 'function') {
+            timer(() => {
+              setState((previous) => {
+                if (!previous.saved || saveNoticeToken !== noticeToken) return previous
+                return { ...previous, saved: false }
+              })
+            }, 4000)
+          }
         } catch (error) {
           const raw = error.message || String(error)
           const decoded = decodeBridgeError(raw, t, submitted)
@@ -391,67 +536,110 @@ window.__ModuleLoader__.load({
       }
       const reset = () => load()
       const subscriptionEnabled = state.bindings.some((binding) => (binding.auth ?? 'api-key') === 'subscription' && binding.enabled !== false)
-      const accountText = state.account?.signedIn
-        ? `${t('signedIn')}${state.account.email ? `: ${state.account.email}` : ''}${state.account.expiresAt ? ` · ${t('expires')} ${new Date(state.account.expiresAt).toLocaleString()}` : ''}`
-        : t('signedOut')
       const locked = !state.writable || state.saving
+      const account = state.account
+      const signedIn = account?.signedIn === true
+      const accountEmail = typeof account?.email === 'string' ? account.email.trim() : ''
+      const expiresValue = account?.expiresAt
+      const expiresDate = expiresValue ? new Date(expiresValue) : null
+      const expiresValid = expiresDate !== null && !Number.isNaN(expiresDate.getTime())
+      const statusClass = state.error ? 'crb-statusError' : state.dirty ? 'crb-statusDirty' : state.saved ? 'crb-statusSaved' : ''
+      const statusText = state.saved
+        ? t('statusSaved')
+        : state.error
+          ? `${t('error')}: ${state.error}`
+          : state.dirty
+            ? t('statusDirty')
+            : t('statusClean')
       return h('div', { className: 'crb-page', 'aria-busy': state.loading },
         h('style', null, css),
         h('div', { className: 'crb-head' },
           h('h2', null, t('title')),
-          h('p', null, t('intro')),
-          subscriptionEnabled && h('p', { className: 'crb-muted', style: { marginTop: 6 } }, `${t('account')}: ${accountText}`),
-        ),
+          h('p', null, t('intro'))),
         state.loading
           ? h('p', { className: 'crb-status', role: 'status' }, t('loading'))
           : state.error && state.bindings.length === 0
             ? h('div', { className: 'crb-row' },
                 h('p', { className: 'crb-error', role: 'alert' }, `${t('error')}: ${state.error}`),
-                h('button', { className: 'crb-btn crb-btnGhost', type: 'button', onClick: reset }, t('retry')))
+                h('button', { className: 'crb-btn crb-btnSecondary', type: 'button', onClick: reset }, t('retry')))
             : h(React.Fragment, null,
                 !state.writable && h('p', { className: 'crb-notice' }, t('readonly')),
                 state.bindings.length === 0 && h('p', { className: 'crb-status' }, t('noBindings')),
-                state.bindings.map((binding, index) => {
-                  const title = `${binding.displayName || binding.provider || `#${index + 1}`}`
-                  const titleId = `crb-${index}-title`
-                  const shapingId = `crb-${index}-shaping`
-                  const field = (name, label, control, hint) => {
-                    const id = `crb-${index}-${name}`
-                    const hintId = `${id}-hint`
-                    const errorId = `${id}-error`
-                    const fieldError = state.fieldError !== null
-                      && state.fieldError.index === index
-                      && state.fieldError.field === name
-                      ? state.fieldError.message
-                      : undefined
-                    const describedBy = [
-                      hint === undefined ? undefined : hintId,
-                      fieldError === undefined ? undefined : errorId,
-                    ].filter(Boolean).join(' ') || undefined
-                    return h('div', { className: 'crb-field' },
-                      h('label', { className: 'crb-label', htmlFor: id }, t(label)),
-                      control(id, describedBy, fieldError !== undefined),
-                      hint === undefined ? null : h('span', { className: 'crb-hint', id: hintId }, t(hint)),
-                      fieldError === undefined ? null : h('span', { className: 'crb-error', id: errorId }, fieldError))
-                  }
-                  return h('section', { className: 'crb-card', key: index, 'aria-labelledby': titleId },
-                    h('div', { className: 'crb-row', style: { justifyContent: 'space-between' } },
-                      h('h3', { className: 'crb-cardTitle', id: titleId }, title),
-                      h('div', { className: 'crb-row' },
-                        h('label', { className: 'crb-check' },
-                          h('input', {
-                            id: `crb-${index}-enabled`,
-                            type: 'checkbox',
-                            checked: binding.enabled !== false,
+                subscriptionEnabled && h('section', { className: 'crb-account', 'aria-label': t('account') },
+                  h('div', { className: 'crb-accountRow' },
+                    h('span', { className: 'crb-accountId' },
+                      h('span', { className: `crb-pill ${signedIn ? 'crb-pillSuccess' : 'crb-pillIdle'}` },
+                        h('span', { className: 'crb-pillDot', 'aria-hidden': 'true' }),
+                        signedIn ? t('signedIn') : t('signedOutShort')),
+                      h('span', { className: 'crb-accountLabel' }, t('account'))),
+                    signedIn
+                      ? h('span', { className: 'crb-accountDetails' },
+                          accountEmail ? h('span', { className: 'crb-accountEmail' }, accountEmail) : null,
+                          expiresValue
+                            ? h('span', { className: 'crb-accountExpiry' },
+                                `${t('expires')} `,
+                                expiresValid
+                                  ? h('time', { dateTime: expiresDate.toISOString() }, formatDateTime(expiresDate))
+                                  : String(expiresValue))
+                            : null)
+                      : null),
+                  signedIn ? null : h('p', { className: 'crb-accountNote' }, t('signedOut'))),
+                h('div', { className: 'crb-list' },
+                  state.bindings.map((binding, index) => {
+                    const title = `${binding.displayName || binding.provider || `#${index + 1}`}`
+                    const titleId = `crb-${index}-title`
+                    const shapingId = `crb-${index}-shaping`
+                    const auth = binding.auth ?? 'api-key'
+                    const armed = state.confirmRemove !== null && state.confirmRemove.index === index
+                    const field = (name, label, control, hint) => {
+                      const id = `crb-${index}-${name}`
+                      const hintId = `${id}-hint`
+                      const errorId = `${id}-error`
+                      const fieldError = state.fieldError !== null
+                        && state.fieldError.index === index
+                        && state.fieldError.field === name
+                        ? state.fieldError.message
+                        : undefined
+                      const describedBy = [
+                        hint === undefined ? undefined : hintId,
+                        fieldError === undefined ? undefined : errorId,
+                      ].filter(Boolean).join(' ') || undefined
+                      return h('div', { className: 'crb-field' },
+                        h('label', { className: 'crb-label', htmlFor: id }, t(label)),
+                        control(id, describedBy, fieldError !== undefined),
+                        hint === undefined ? null : h('span', { className: 'crb-hint', id: hintId }, t(hint)),
+                        fieldError === undefined ? null : h('span', { className: 'crb-error', id: errorId }, fieldError))
+                    }
+                    return h('section', { className: 'crb-card', key: index, 'aria-labelledby': titleId },
+                      h('div', { className: 'crb-cardHead' },
+                        h('div', { className: 'crb-cardIdentity' },
+                          h('h3', { className: 'crb-cardTitle', id: titleId }, title),
+                          h('div', { className: 'crb-tags' },
+                            h('span', { className: 'crb-tag crb-tagMono', title: t('provider') }, binding.provider || `#${index + 1}`),
+                            h('span', { className: 'crb-tag' }, auth === 'subscription' ? t('authSubscription') : t('authApiKey')),
+                            binding.enabled === false && h('span', { className: 'crb-tag crb-tagOff' }, t('disabledTag')))),
+                        h('div', { className: 'crb-cardActions' },
+                          h('label', { className: 'crb-switch' },
+                            h('input', {
+                              id: `crb-${index}-enabled`,
+                              className: 'crb-switchInput',
+                              type: 'checkbox',
+                              checked: binding.enabled !== false,
+                              disabled: locked,
+                              onChange: (event) => update(index, { enabled: event.target.checked }),
+                            }),
+                            h('span', { className: 'crb-switchTrack', 'aria-hidden': 'true' }, h('span', { className: 'crb-switchThumb' })),
+                            h('span', { className: 'crb-switchLabel' }, t('enabled'))),
+                          h('button', {
+                            className: armed ? 'crb-remove crb-removeArmed' : 'crb-remove',
+                            type: 'button',
                             disabled: locked,
-                            onChange: (event) => update(index, { enabled: event.target.checked }),
-                          }),
-                          t('enabled')),
-                        h('button', { className: 'crb-btn crb-btnGhost crb-btnSmall crb-btnDanger', type: 'button', disabled: locked, 'aria-label': `${t('remove')} ${title}`, onClick: () => remove(index) }, t('remove')))),
-                    h('div', { className: 'crb-grid' },
+                            ...(armed ? { 'aria-label': `${t('removeConfirm')} ${title}` } : { 'aria-label': `${t('remove')} ${title}` }),
+                            onClick: () => requestRemove(index),
+                          }, armed ? t('removeConfirm') : t('remove')))),
                       field('source', 'source', (id, describedBy, invalid) => h('select', {
                         id,
-                        className: 'crb-input',
+                        className: 'crb-input crb-select',
                         value: binding.upstreamProvider ?? '',
                         disabled: locked,
                         'aria-describedby': describedBy,
@@ -460,66 +648,84 @@ window.__ModuleLoader__.load({
                       },
                       h('option', { value: '' }, t('selectSource')),
                       sourceOptions(binding, state.sources).map((source) => h('option', { key: source.id, value: source.id }, sourceLabel(source)))), 'sourceHint'),
-                      field('provider', 'provider', (id, describedBy, invalid) => h('input', {
-                        id,
-                        className: 'crb-input',
-                        value: binding.provider ?? '',
-                        disabled: locked,
-                        'aria-describedby': describedBy,
-                        'aria-invalid': invalid ? 'true' : undefined,
-                        onChange: (event) => update(index, { provider: event.target.value }),
-                      }), 'providerHint'),
-                      field('displayName', 'displayName', (id, _describedBy, invalid) => h('input', {
+                      h('div', { className: 'crb-pair' },
+                        field('provider', 'provider', (id, describedBy, invalid) => h('input', {
+                          id,
+                          className: 'crb-input',
+                          value: binding.provider ?? '',
+                          disabled: locked,
+                          'aria-describedby': describedBy,
+                          'aria-invalid': invalid ? 'true' : undefined,
+                          onChange: (event) => update(index, { provider: event.target.value }),
+                        }), 'providerHint'),
+                        field('auth', 'auth', (id, describedBy, invalid) => h('select', {
+                          id,
+                          className: 'crb-input crb-select',
+                          value: binding.auth ?? 'api-key',
+                          disabled: locked,
+                          'aria-describedby': describedBy,
+                          'aria-invalid': invalid ? 'true' : undefined,
+                          onChange: (event) => updateAuth(index, event.target.value),
+                        },
+                        h('option', { value: 'subscription' }, t('authSubscription')),
+                        h('option', { value: 'api-key' }, t('authApiKey'))))),
+                      field('displayName', 'displayName', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',
                         value: binding.displayName ?? '',
                         disabled: locked,
+                        'aria-describedby': describedBy,
                         'aria-invalid': invalid ? 'true' : undefined,
                         onChange: (event) => update(index, { displayName: event.target.value }),
                       })),
-                      field('auth', 'auth', (id, _describedBy, invalid) => h('select', {
-                        id,
-                        className: 'crb-input',
-                        value: binding.auth ?? 'api-key',
-                        disabled: locked,
-                        'aria-invalid': invalid ? 'true' : undefined,
-                        onChange: (event) => updateAuth(index, event.target.value),
-                      },
-                      h('option', { value: 'subscription' }, t('authSubscription')),
-                      h('option', { value: 'api-key' }, t('authApiKey')))),
-                      field('baseURL', 'baseURL', (id, _describedBy, invalid) => h('input', {
+                      field('baseURL', 'baseURL', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',
                         value: binding.baseURL ?? '',
                         disabled: locked,
+                        'aria-describedby': describedBy,
                         'aria-invalid': invalid ? 'true' : undefined,
                         onChange: (event) => update(index, { baseURL: event.target.value }),
                       })),
-                      (binding.auth ?? 'api-key') === 'api-key' && field('apiKeyEnv', 'apiKeyEnv', (id, _describedBy, invalid) => h('input', {
+                      auth === 'api-key' && field('apiKeyEnv', 'apiKeyEnv', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',
                         value: binding.apiKeyEnv ?? '',
                         disabled: locked,
+                        'aria-describedby': describedBy,
                         'aria-invalid': invalid ? 'true' : undefined,
                         onChange: (event) => update(index, { apiKeyEnv: event.target.value }),
                       })),
-                    ),
-                    h('div', { className: 'crb-field', role: 'group', 'aria-labelledby': shapingId },
-                      h('span', { className: 'crb-label', id: shapingId }, t('shaping')),
-                      h('div', { className: 'crb-checks' },
-                        [['freeformApplyPatch', 'applyPatch'], ['toolSearch', 'toolSearch'], ['hostedWebSearch', 'webSearch'], ['deferTools', 'deferTools'], ['toolsContext', 'toolsContext'], ['skillsInstructions', 'skills']].map(([fieldName, label]) =>
-                          h('label', { className: 'crb-check', key: fieldName },
-                            h('input', { type: 'checkbox', checked: binding[fieldName] !== false, disabled: locked, onChange: (event) => update(index, { [fieldName]: event.target.checked }) }),
-                            t(label))))
+                      h('div', { className: 'crb-field', role: 'group', 'aria-labelledby': shapingId },
+                        h('span', { className: 'crb-label', id: shapingId }, t('shaping')),
+                        h('div', { className: 'crb-shapingGrid' },
+                          SHAPING_FIELDS.map((option) => {
+                            const checked = binding[option.key] !== false
+                            return h('label', { className: 'crb-option', key: option.key },
+                              h('input', {
+                                className: 'crb-optionInput',
+                                type: 'checkbox',
+                                checked,
+                                disabled: locked,
+                                'aria-label': t(option.label),
+                                onChange: (event) => update(index, { [option.key]: event.target.checked }),
+                              }),
+                              h('span', { className: 'crb-optionBody' },
+                                h('span', { className: 'crb-optionTitle' }, t(option.label)),
+                                h('code', { className: 'crb-optionCode' }, option.key),
+                                h('span', { className: 'crb-optionDesc' }, t(option.desc))),
+                              h('span', { className: 'crb-switchSmall', 'aria-hidden': 'true' },
+                                h('span', { className: 'crb-switchTrack' }, h('span', { className: 'crb-switchThumb' }))))
+                          }))
+                      )
                     )
-                  )
-                }),
-                h('div', { className: 'crb-row crb-footer' },
-                  h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: locked, onClick: add }, t('add')),
-                  h('span', { className: 'crb-status', role: state.error ? 'alert' : 'status', 'aria-live': state.error ? 'assertive' : 'polite' },
-                    state.saved ? t('saved') : state.error ? `${t('error')}: ${state.error}` : ''),
-                  h('button', { className: 'crb-btn crb-btnGhost', type: 'button', disabled: !state.writable || state.saving || !state.dirty, onClick: reset }, t('discard')),
-                  h('button', { className: 'crb-btn', type: 'button', disabled: state.saving || !state.dirty || !state.writable, onClick: save }, state.saving ? t('saving') : t('save')))
+                  }),
+                  h('button', { className: 'crb-add', type: 'button', disabled: locked, onClick: add }, t('add'))),
+                h('div', { className: 'crb-footer' },
+                  h('span', { className: `crb-status ${statusClass}`.trim(), role: state.error ? 'alert' : 'status', 'aria-live': state.error ? 'assertive' : 'polite' }, statusText),
+                  h('div', { className: 'crb-footerActions' },
+                    h('button', { className: 'crb-btn crb-btnSecondary', type: 'button', disabled: !state.writable || state.saving || !state.dirty, onClick: reset }, t('discard')),
+                    h('button', { className: 'crb-btn crb-btnPrimary', type: 'button', disabled: state.saving || !state.dirty || !state.writable, onClick: save }, state.saving ? t('saving') : t('save'))))
               )
       )
     }
