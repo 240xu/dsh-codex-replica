@@ -888,6 +888,7 @@ function buildRolloutEntries(session, options = {}) {
     model,
     policy,
     events,
+    subagents: options.subagents ?? '',
     codexHome: options.codexHome,
     environmentTimezone: options.environmentTimezone,
     ...(options.environmentIds === undefined ? {} : { environmentIds: options.environmentIds }),
@@ -910,6 +911,163 @@ function buildRolloutEntries(session, options = {}) {
     ...catalogOptions,
   })
   const entries = []
+  const sessionRecordId = isSubagent ? rootThreadId : shadowThreadId
+  const usageRootTurnId = (turnId) => (isSubagent ? (parentRootTurnId ?? turnId) : turnId)
+  const subagentRosterFromEvents = (upToIndex) => {
+    if (isSubagent) return undefined
+    const multiAgentVersion = shadowMultiAgentVersion(model, catalogOptions)
+    const children = new Map()
+    const limit = Number.isInteger(upToIndex) ? Math.min(upToIndex, events.length - 1) : events.length - 1
+    for (let index = 0; index <= limit; index += 1) {
+      const event = events[index]
+      if (event?.type !== 'subagent/catalog') continue
+      const childId = String(event?.data?.childId ?? '')
+      if (childId.length === 0) continue
+      const info = lookupSubagentPath(childId)
+      const nickname = typeof info?.nickname === 'string' && info.nickname.length > 0
+        ? info.nickname
+        : (typeof event?.data?.nickname === 'string' && event.data.nickname.length > 0 ? event.data.nickname : undefined)
+      const name = typeof event?.data?.name === 'string' && event.data.name.length > 0
+        ? event.data.name
+        : (typeof info?.name === 'string' && info.name.length > 0 ? info.name : undefined)
+      if (multiAgentVersion === 'v2') {
+        const taskPath = info?.taskPath ?? (name === undefined ? undefined : `/root/${name.replace(/^agent-/, '')}`)
+        if (typeof taskPath === 'string' && taskPath.length > 0) children.set(taskPath, { kind: 'v2', path: taskPath })
+      } else {
+        const reference = typeof info?.reference === 'string' && info.reference.length > 0 ? info.reference : childId
+        children.set(reference, { kind: 'v1', reference, nickname, name })
+      }
+    }
+    if (children.size === 0) return undefined
+    if (multiAgentVersion === 'v2') {
+      return [...children.keys()].sort().map((path) => `<agent name="${path}" />`).join('\n')
+    }
+    return [...children.values()]
+      .sort((left, right) => left.reference < right.reference ? -1 : left.reference > right.reference ? 1 : 0)
+      .map(({ reference, nickname, name }) => {
+        const label = nickname ?? name
+        return label === undefined ? `- ${reference}` : `- ${reference}: ${label}`
+      })
+      .join('\n')
+  }
+  let lastEmittedSubagents
+  const syntheticMessageId = (seed) => `msg_${uuidFrom(seed)}`
+  const collabToolName = (name) => {
+    if (name === 'wait_agent') return 'wait'
+    if (name === 'send_input') return 'send_input'
+    if (name === 'resume_agent') return 'resume_agent'
+    if (name === 'close_agent') return 'close_agent'
+    if (name === 'followup_task') return 'followup_task'
+    if (name === 'interrupt_agent') return 'interrupt_agent'
+    if (name === 'send_message') return 'send_message'
+    if (name === 'list_agents') return 'list_agents'
+    return String(name ?? '')
+  }
+  const parseMaybeJson = (value) => {
+    if (value !== null && typeof value === 'object') return value
+    if (typeof value !== 'string' || value.length === 0) return undefined
+    try {
+      const parsed = JSON.parse(value)
+      return parsed !== null && typeof parsed === 'object' ? parsed : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const collabReceiverAgent = (id) => {
+    const info = lookupSubagentPath(id)
+    const nickname = typeof info?.nickname === 'string' && info.nickname.length > 0 ? info.nickname : undefined
+    return {
+      thread_id: id,
+      ...(nickname === undefined ? {} : { agent_nickname: nickname }),
+    }
+  }
+  const buildCollabAgentItem = (callId, name, callInfo, output, timestampMs) => {
+    const tool = collabToolName(name)
+    const args = parseMaybeJson(callInfo?.arguments) ?? {}
+    const result = parseMaybeJson(output)
+    const senderThreadId = shadowThreadId
+    if (name === 'spawn_agent') {
+      const childId = String(result?.agent_id ?? result?.thread_id ?? '')
+      const nickname = typeof result?.nickname === 'string' && result.nickname.length > 0
+        ? result.nickname
+        : lookupSubagentPath(childId)?.nickname
+      const receiverIds = childId.length > 0 ? [childId] : []
+      const receiverAgents = childId.length > 0
+        ? [{
+            thread_id: childId,
+            ...(typeof nickname === 'string' && nickname.length > 0 ? { agent_nickname: nickname } : {}),
+          }]
+        : []
+      const prompt = typeof args.message === 'string'
+        ? args.message
+        : (typeof args.prompt === 'string' ? args.prompt : undefined)
+      return {
+        type: 'CollabAgentToolCall',
+        id: callId,
+        tool,
+        status: 'completed',
+        sender_thread_id: senderThreadId,
+        receiver_thread_ids: receiverIds,
+        receiver_agents: receiverAgents,
+        ...(prompt === undefined ? {} : { prompt }),
+        model: activeModel,
+        reasoning_effort: effort,
+        agents_states: Object.fromEntries(receiverIds.map((id) => [id, 'pending_init'])),
+      }
+    }
+    if (name === 'wait_agent') {
+      const targets = Array.isArray(args.targets)
+        ? args.targets.map((target) => String(target)).filter((target) => target.length > 0)
+        : []
+      const statuses = result?.status !== null && typeof result?.status === 'object' ? result.status : {}
+      const receiverIds = targets.length > 0 ? targets : Object.keys(statuses)
+      return {
+        type: 'CollabAgentToolCall',
+        id: callId,
+        tool,
+        status: 'completed',
+        sender_thread_id: senderThreadId,
+        receiver_thread_ids: receiverIds,
+        receiver_agents: receiverIds.map(collabReceiverAgent),
+        agents_states: statuses,
+      }
+    }
+    const receiverIds = []
+    if (typeof args.target === 'string' && args.target.length > 0) receiverIds.push(args.target)
+    if (Array.isArray(args.targets)) {
+      for (const target of args.targets) {
+        if (typeof target === 'string' && target.length > 0 && !receiverIds.includes(target)) receiverIds.push(target)
+      }
+    }
+    if (typeof args.id === 'string' && args.id.length > 0 && !receiverIds.includes(args.id)) receiverIds.push(args.id)
+    const statuses = result?.status !== null && typeof result?.status === 'object' ? result.status : {}
+    return {
+      type: 'CollabAgentToolCall',
+      id: callId,
+      tool,
+      status: 'completed',
+      sender_thread_id: senderThreadId,
+      receiver_thread_ids: receiverIds,
+      receiver_agents: receiverIds.map(collabReceiverAgent),
+      agents_states: statuses,
+    }
+  }
+  const subagentNotificationText = (message) => {
+    const content = Array.isArray(message?.content) ? message.content : []
+    const closing = content
+      .filter((part) => part?.type === 'text')
+      .map((part) => String(part.text ?? ''))
+    const closingIndex = closing.findIndex((text) => text === 'Its closing message:')
+    const payload = closingIndex === -1 ? '' : closing.slice(closingIndex + 1).join('')
+    const senderSessionId = String(message?.source?.senderSessionId ?? '')
+    const stopReason = String(message?.source?.stopReason ?? 'completed')
+    let status
+    if (stopReason === 'completed') status = { completed: payload }
+    else if (stopReason === 'aborted') status = 'interrupted'
+    else if (stopReason === 'error') status = { errored: payload || 'error' }
+    else status = { errored: payload || stopReason }
+    return `<subagent_notification>\n${JSON.stringify({ agent_path: senderSessionId, status })}\n</subagent_notification>`
+  }
   let ordinal = 0
   const push = (timestampMs, type, payload, metadata = undefined) => {
     const entry = {
@@ -1071,6 +1229,10 @@ function buildRolloutEntries(session, options = {}) {
   let lastWorldStateModel = initialModel
   let activePermissionProfileAvailable = isSubagent
   let lastThreadSettingsSignature
+  const turnTimingByTurn = new Map()
+  if (!Number.isFinite(turnTimingByTurn.get(initialTurn)?.startMs)) {
+    turnTimingByTurn.set(initialTurn, { startMs: initialTurnStartTime, firstTokenMs: undefined })
+  }
   let turnActive = false
   let turnHasAssistant = false
   const syntheticTurnContextIds = new Set()
@@ -1923,7 +2085,7 @@ function buildRolloutEntries(session, options = {}) {
         user_messages_incomplete: false,
         assistant_messages: assistantMessages,
         message_retention: {
-          thread_id: sessionId,
+          thread_id: shadowThreadId,
           assistant_record_bytes: 3600,
           user_record_bytes: 3600,
         },
@@ -1943,10 +2105,10 @@ function buildRolloutEntries(session, options = {}) {
     addUsage(threadUsage, usage)
     turnUsage.set(turnKey, turnTotal)
     return {
-      thread_id: sessionId,
+      thread_id: shadowThreadId,
       turn_id: turnId,
-      session_id: sessionId,
-      root_turn_id: turnId,
+      session_id: sessionRecordId,
+      root_turn_id: usageRootTurnId(turnId),
       response_id: responseId,
       model: modelName,
       usage,
@@ -1961,7 +2123,7 @@ function buildRolloutEntries(session, options = {}) {
     const attributionTurnId = manualStandalone ? currentHookTurnId : compactionTurnId
     return {
       dynamic_tools: {
-        thread_id: sessionId,
+        thread_id: shadowThreadId,
         tools: [],
       },
       multi_agent_version: shadowMultiAgentVersion(model, catalogOptions),
@@ -1969,9 +2131,9 @@ function buildRolloutEntries(session, options = {}) {
       turn_attribution: {
         turn_id: attributionTurnId,
         turn_trigger: 'exec',
-        parent_turn_id: null,
+        parent_turn_id: isSubagent ? (parentTurnId ?? null) : null,
         initiating_agent_path: null,
-        root_turn_id: attributionTurnId,
+        root_turn_id: isSubagent ? (parentRootTurnId ?? attributionTurnId) : attributionTurnId,
       },
       previous_turn_settings: {
         model,
@@ -2103,7 +2265,7 @@ function buildRolloutEntries(session, options = {}) {
       const summaryMessage = shadowSummaryMessage(activeCompaction.summary)
       addNewReplacementItem(withMetadata({
         type: 'message',
-        id: `msg_${createHash('sha1').update(`shadow-summary\0${sessionId}\0${compactionTurnId}\0${windowNumber}`).digest('hex')}`,
+        id: syntheticMessageId(`shadow-summary\0${sessionId}\0${compactionTurnId}\0${windowNumber}`),
         role: 'user',
         content: [{ type: 'input_text', text: summaryMessage }],
       }, {
@@ -2147,10 +2309,13 @@ function buildRolloutEntries(session, options = {}) {
     const toolResultCallId = event?.type === 'tool/result'
       ? String(event?.data?.message?.toolCallId ?? '')
       : ''
-    const isActiveBatchToolResult = event?.type === 'tool/result'
-      && activeToolCallBatch !== null
-      && activeToolCallBatch.callIds.includes(toolResultCallId)
-    if (!isActiveBatchToolResult) flushDeferredToolOutputs(timestampMs)
+    const holdDeferredOutputsForBatch = activeToolCallBatch !== null && (
+      (event?.type === 'tool/result' && activeToolCallBatch.callIds.includes(toolResultCallId))
+      || event?.type === 'tool/call'
+      || event?.type === 'hook/invoked'
+      || event?.type === 'hook/result'
+    )
+    if (!holdDeferredOutputsForBatch) flushDeferredToolOutputs(timestampMs)
     finalizePendingSteerContext()
     if (event?.type !== undefined && SURFACE_EVENT_TYPES.has(event.type)) {
       const surfaceOp = event.surfaceOp
@@ -2244,6 +2409,7 @@ function buildRolloutEntries(session, options = {}) {
       currentTurn = turn
       currentTurnId = hookTurnIdForSession(sessionId, turn)
       turnModel = activeModel
+      turnTimingByTurn.set(turn, { startMs: timestampMs, firstTokenMs: undefined })
       turnActive = true
       turnHasAssistant = false
       sawTurnStart = true
@@ -2551,6 +2717,13 @@ function buildRolloutEntries(session, options = {}) {
         }
       }
       if (userContent.length === 0) continue
+      const isSubagentSettled = sourceKind === 'subagent-settled'
+      if (isSubagentSettled) {
+        const notificationText = subagentNotificationText(message)
+        userContent.splice(0, userContent.length, { type: 'input_text', text: notificationText })
+        userKinds.splice(0, userKinds.length, 'multi_agent.subagent_notification')
+        userProvenances.splice(0, userProvenances.length, { type: 'tool', namespace: 'multi_agent_v1' })
+      }
       if (!syntheticUserSourceKinds.has(sourceKind)) {
         if (latestToolCallBatch !== null && latestToolCallBatch.turn === currentTurn) {
           steerWindowOpen = true
@@ -2563,9 +2736,11 @@ function buildRolloutEntries(session, options = {}) {
         deferredTurnContext = null
       }
       const userMessageId = String(message.id ?? `user_${event.seq ?? eventIndex}`)
-      const isRealUser = !syntheticUserSourceKinds.has(sourceKind)
+      const isRealUser = !isSubagentSettled
+        && (!syntheticUserSourceKinds.has(sourceKind) || (isSubagent && sourceKind === 'agent-message'))
       const userOrder = isRealUser ? nextConversationOrder++ : undefined
-      const userText = texts.join('\n')
+      const effectiveUserTexts = isSubagentSettled ? [userContent[0].text] : texts
+      const userText = effectiveUserTexts.join('\n')
       const userRetainedSource = isRealUser
         ? retainedSourceFor(userMessageId, 'user', currentTurnId, retainedCompleteFor(userText))
         : undefined
@@ -2591,29 +2766,31 @@ function buildRolloutEntries(session, options = {}) {
       if (isRealUser) {
         realUserEntries.add(userEntry)
       }
-      if (texts.length > 0) {
+      if (!isSubagentSettled && texts.length > 0) {
         pushItemCompleted(currentTurnId, {
           type: 'UserMessage',
           id: uuidFrom(`shadow-user-item\0${sessionId}\0${userMessageId}`),
           content: texts.map((text) => ({ type: 'text', text, text_elements: [] })),
         }, timestampMs, timestampMs)
       }
-      conversationMessages.push({
-        seq: currentSeq,
-        role: 'user',
-        ...(userOrder === undefined ? {} : { order: userOrder }),
-        text: userText,
-        content: userContent,
-        contentKinds: userKinds,
-        contentProvenances: userProvenances,
-        id: userRetainedSource === undefined ? userPayloadId : officialMessageId(userMessageId),
-        turn: currentTurn,
-        turnId: currentTurnId,
-        timestampMs,
-        historySequence: userPushed.historySequence,
-        sampledThrough: userPushed.metadata.sampled_through_sequence,
-        retainedSource: userRetainedSource,
-      })
+      if (!isSubagentSettled) {
+        conversationMessages.push({
+          seq: currentSeq,
+          role: 'user',
+          ...(userOrder === undefined ? {} : { order: userOrder }),
+          text: userText,
+          content: userContent,
+          contentKinds: userKinds,
+          contentProvenances: userProvenances,
+          id: userRetainedSource === undefined ? userPayloadId : officialMessageId(userMessageId),
+          turn: currentTurn,
+          turnId: currentTurnId,
+          timestampMs,
+          historySequence: userPushed.historySequence,
+          sampledThrough: userPushed.metadata.sampled_through_sequence,
+          retainedSource: userRetainedSource,
+        })
+      }
       continue
     }
     if (event?.type === 'assistant/message') {
@@ -2626,6 +2803,20 @@ function buildRolloutEntries(session, options = {}) {
       const texts = blocks.filter((block) => block?.type === 'text').map((block) => String(block.text ?? ''))
       const assistantTurnId = hookTurnIdForSession(sessionId, Number(event?.data?.turn) || currentTurn)
       const assistantTurn = Number(event?.data?.turn) || currentTurn
+      const currentSubagents = subagentRosterFromEvents(eventIndex)
+      if (currentSubagents !== undefined && currentSubagents !== lastEmittedSubagents) {
+        push(timestampMs, 'world_state', {
+          full: false,
+          state: { environments: { subagents: currentSubagents } },
+        })
+        lastEmittedSubagents = currentSubagents
+      }
+      const assistantTiming = turnTimingByTurn.get(assistantTurn)
+      if (assistantTiming !== undefined && assistantTiming.firstTokenMs === undefined) {
+        const stream = Array.isArray(event?.data?.stream) ? event.data.stream : []
+        const firstChunk = stream.find((chunk) => Number.isFinite(Number(chunk?.time)))
+        assistantTiming.firstTokenMs = firstChunk === undefined ? timestampMs : Number(firstChunk.time)
+      }
       currentSampledThrough = historySequenceCounter
       const replay = replayStateForMessage(message)
       const usedMessageItems = new Set()
@@ -2764,13 +2955,18 @@ function buildRolloutEntries(session, options = {}) {
         ...(assistantRetainedSource === undefined ? {} : { retainedSource: assistantRetainedSource }),
       })
       const usage = usageObject(event?.data?.usage)
-      const blockCallIds = blocks
+      const pendingToolCallIds = blocks
         .filter((block) => block?.type === 'tool-call')
         .map((block) => String(block.id ?? ''))
         .filter((id) => id.length > 0)
-      const preToolPending = options.preTool === true
-        && blockCallIds.some((id) => !completedToolResultIds.has(id))
-      if (usage !== undefined && !preToolPending) {
+      const hasPendingToolCall = pendingToolCallIds.some((id) => !completedToolResultIds.has(id))
+      const hasReasoningBlock = blocks.some((block) => block?.type === 'reasoning')
+      const hasCustomToolCall = blocks.some((block) =>
+        block?.type === 'tool-call' && isApplyPatch(block.name))
+      const preToolDeferUsage = options.preTool === true
+        && hasPendingToolCall
+        && (hasReasoningBlock || hasCustomToolCall)
+      if (usage !== undefined && !preToolDeferUsage) {
         const turn = Number(event?.data?.turn) || currentTurn
         const turnId = hookTurnIdForSession(sessionId, turn)
         const responseIds = options.responseIdsByTurn?.get(turn)
@@ -2793,10 +2989,10 @@ function buildRolloutEntries(session, options = {}) {
         addUsage(threadUsage, usage)
         turnUsage.set(turn, turnTotal)
         lastTokenUsageRecord = {
-          thread_id: sessionId,
+          thread_id: shadowThreadId,
           turn_id: turnId,
-          session_id: sessionId,
-          root_turn_id: turnId,
+          session_id: sessionRecordId,
+          root_turn_id: usageRootTurnId(turnId),
           response_id: responseId,
           model,
           usage,
@@ -2887,11 +3083,13 @@ function buildRolloutEntries(session, options = {}) {
         }, callInfo?.timestampMs ?? timestampMs, timestampMs)
       }
       if (collabToolNames.has(String(callInfo?.name ?? '')) && callId.length > 0) {
-        pushItemCompleted(resultTurnId, {
-          type: 'CollabAgentToolCall',
-          id: callId,
-          status: 'completed',
-        }, callInfo?.timestampMs ?? timestampMs, timestampMs)
+        pushItemCompleted(resultTurnId, buildCollabAgentItem(
+          callId,
+          String(callInfo?.name ?? ''),
+          callInfo,
+          output,
+          timestampMs,
+        ), callInfo?.timestampMs ?? timestampMs, timestampMs)
       }
       const outputPayload = {
         type: kind === 'apply_patch' ? 'custom_tool_call_output' : 'function_call_output',
@@ -2932,11 +3130,22 @@ function buildRolloutEntries(session, options = {}) {
       const turnId = hookTurnIdForSession(sessionId, turn)
       const reason = event?.data?.reason
       const last = event?.data?.lastAgentMessage ?? lastAssistantText
+      const timing = turnTimingByTurn.get(turn)
+      const startedAt = Math.floor((timing?.startMs ?? timestampMs) / 1000)
+      const completedAt = Math.floor(timestampMs / 1000)
+      const durationMs = Math.max(0, Math.round(timestampMs - (timing?.startMs ?? timestampMs)))
+      const timeToFirstTokenMs = Number.isFinite(timing?.firstTokenMs)
+        ? Math.max(0, Math.round(timing.firstTokenMs - (timing?.startMs ?? timing.firstTokenMs)))
+        : undefined
       push(timestampMs, 'event_msg', {
         type: 'task_complete',
-        root_turn_id: turnId,
+        root_turn_id: isSubagent ? (parentRootTurnId ?? turnId) : turnId,
         turn_id: turnId,
         last_agent_message: last ?? null,
+        started_at: startedAt,
+        completed_at: completedAt,
+        duration_ms: durationMs,
+        ...(timeToFirstTokenMs === undefined ? {} : { time_to_first_token_ms: timeToFirstTokenMs }),
         ...(reason?.kind === 'aborted' ? { abort_reason: reason?.reason?.kind ?? 'user' } : {}),
       })
       continue
@@ -2981,7 +3190,7 @@ function buildRolloutEntries(session, options = {}) {
         pushResponseItem(timestampMs, {
           type: 'message',
           status: 'completed',
-          id: `msg_${createHash('sha1').update(`shadow-compaction-summary\0${sessionId}\0${summaryIndex}`).digest('hex')}`,
+          id: syntheticMessageId(`shadow-compaction-summary\0${sessionId}\0${summaryIndex}`),
           role: 'assistant',
           content: [{ type: 'output_text', text: summary, annotations: [] }],
           internal_chat_message_metadata_passthrough: responseItemMetadata(
@@ -2993,6 +3202,10 @@ function buildRolloutEntries(session, options = {}) {
         activeCompaction.summaryAssistantEntry = entries[entries.length - 1]
       }
       const usage = usageObject(event?.data?.usage)
+      if (event?.data?.llmStreamCall === true || responseId !== null) {
+        const usageTurn = Number(event?.data?.turn) || currentTurn
+        responseUsageIndex.set(usageTurn, (responseUsageIndex.get(usageTurn) ?? 0) + 1)
+      }
       if (usage !== undefined) {
         const record = buildCompactionTokenUsageRecord(usage, activeCompaction.turnId, responseId, summaryModel)
         lastTokenUsageRecord = record
@@ -3198,11 +3411,13 @@ function buildRolloutEntries(session, options = {}) {
         pushItemCompleted(currentTurnId, item, callInfo?.timestampMs ?? now, now)
         emittedResultsForTurn(currentTurn).add(callId)
       } else if (collabPendingNames.has(name) && callId.length > 0) {
-        pushItemCompleted(currentTurnId, {
-          type: 'CollabAgentToolCall',
-          id: callId,
-          status: 'completed',
-        }, callInfo?.timestampMs ?? now, now)
+        pushItemCompleted(currentTurnId, buildCollabAgentItem(
+          callId,
+          name,
+          callInfo,
+          output,
+          now,
+        ), callInfo?.timestampMs ?? now, now)
         emittedResultsForTurn(currentTurn).add(callId)
       }
     }

@@ -773,7 +773,7 @@ export function buildInitialShadowContext(options = {}) {
     developerKinds.push('tools.deferred_namespaces')
     developerProvenances.push({ type: 'tool', namespace: 'tool_search' })
   }
-  const developerId = `msg_${createHash('sha1').update(`shadow-developer\0${sessionId}\0${model}`).digest('hex')}`
+  const developerId = `msg_${uuidFrom(`shadow-developer\0${sessionId}\0${model}`)}`
   const developerMessage = {
     type: 'message',
     id: developerId,
@@ -911,7 +911,7 @@ export function buildInitialShadowContext(options = {}) {
       ...(responsesLite ? { top_level_tools: topLevelTools } : {}),
     },
   }
-  const envUserMessageId = `msg_${createHash('sha1').update(`shadow-env\0${sessionId}\0${model}`).digest('hex')}`
+  const envUserMessageId = `msg_${uuidFrom(`shadow-env\0${sessionId}\0${model}`)}`
   const envContextUserMessage = {
     type: 'message',
     id: envUserMessageId,
@@ -944,7 +944,7 @@ export function buildInitialShadowContext(options = {}) {
     ? undefined
     : {
         type: 'message',
-        id: `msg_${createHash('sha1').update(`shadow-agents-env\0${sessionId}\0${model}`).digest('hex')}`,
+        id: `msg_${uuidFrom(`shadow-agents-env\0${sessionId}\0${model}`)}`,
         role: 'user',
         content: [
           { type: 'input_text', text: agents.userMessageText },
@@ -968,7 +968,7 @@ export function buildInitialShadowContext(options = {}) {
   if (responsesLite) {
     initialResponseItems.push({
       type: 'message',
-      id: `msg_${createHash('sha1').update(`shadow-model-instructions\0${sessionId}\0${model}`).digest('hex')}`,
+      id: `msg_${uuidFrom(`shadow-model-instructions\0${sessionId}\0${model}`)}`,
       role: 'developer',
       content: [{ type: 'input_text', text: rliteModelInstructions }],
       internal_chat_message_metadata_passthrough: shadowMessageMetadata(
@@ -996,7 +996,7 @@ export function buildInitialShadowContext(options = {}) {
     if (roleBase.length > 0) {
       initialResponseItems.push({
         type: 'message',
-        id: `msg_${createHash('sha1').update(`shadow-multi-agent-role\0${sessionId}\0${model}`).digest('hex')}`,
+        id: `msg_${uuidFrom(`shadow-multi-agent-role\0${sessionId}\0${model}`)}`,
         role: 'developer',
         content: [{ type: 'input_text', text: roleText }],
         internal_chat_message_metadata_passthrough: shadowMessageMetadata(
@@ -1009,7 +1009,7 @@ export function buildInitialShadowContext(options = {}) {
     if (modeText.length > 0) {
       initialResponseItems.push({
         type: 'message',
-        id: `msg_${createHash('sha1').update(`shadow-multi-agent-mode\0${sessionId}\0${model}`).digest('hex')}`,
+        id: `msg_${uuidFrom(`shadow-multi-agent-mode\0${sessionId}\0${model}`)}`,
         role: 'developer',
         content: [{ type: 'input_text', text: wrapMultiAgentTag(modeText, 'multi_agent_mode') }],
         internal_chat_message_metadata_passthrough: shadowMessageMetadata(
@@ -1024,7 +1024,7 @@ export function buildInitialShadowContext(options = {}) {
   if (persistentBudgetText !== undefined) {
     persistentBudgetItem = {
       type: 'message',
-      id: `msg_${createHash('sha1').update(`shadow-persistent-budget\0${sessionId}\0${options.turnId ?? ''}`).digest('hex')}`,
+      id: `msg_${uuidFrom(`shadow-persistent-budget\0${sessionId}\0${options.turnId ?? ''}`)}`,
       role: 'developer',
       content: [{ type: 'input_text', text: persistentBudgetText }],
       internal_chat_message_metadata_passthrough: shadowMessageMetadata(
@@ -1097,7 +1097,7 @@ export function shadowTokenBudgetContext({
   })
   return {
     type: 'message',
-    id: `msg_${createHash('sha1').update(`shadow-token-budget\0${sessionId}\0${windowNumber}`).digest('hex')}`,
+    id: `msg_${uuidFrom(`shadow-token-budget\0${sessionId}\0${windowNumber}`)}`,
     role: 'developer',
     content: blocks.map((text) => ({ type: 'input_text', text })),
   }
