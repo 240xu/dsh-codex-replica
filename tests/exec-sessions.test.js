@@ -2,6 +2,7 @@ import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ExecSessionManager, commandSessionsSnapshot } from '../src/exec-sessions.js'
+import { protocolUuid } from '../src/protocol-ids.js'
 import { waitForCondition } from './helpers/async.js'
 
 test('exec_command formats a finished command like Codex', async () => {
@@ -88,6 +89,23 @@ test('exec_command injects Codex unified exec env and per-call metadata', async 
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
+  }
+})
+
+test('exec_command maps legacy codex-<uuidv4> session ids to protocol UUIDv7 in child env', async () => {
+  const raw = 'codex-c83bcae1-419d-4e99-a477-eb4aa7a1823d'
+  const expected = protocolUuid(raw)
+  const manager = new ExecSessionManager()
+  try {
+    const script = 'node -e "console.log(JSON.stringify({thread:process.env.CODEX_THREAD_ID,session:process.env.CODEX_SESSION_ID}))"'
+    const result = await manager.execCommand({ cmd: script, login: false }, '/tmp', undefined, raw, {
+      policy: { mode: 'danger-full-access' },
+      origin: { callId: 'call-env-id', toolName: 'exec_command' },
+    })
+    const output = result.slice(result.indexOf('Output:\n') + 'Output:\n'.length).trim()
+    assert.deepEqual(JSON.parse(output), { thread: expected, session: expected })
+  } finally {
+    manager.dispose()
   }
 })
 

@@ -16,6 +16,7 @@ import { resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { applySnapshotEnv, isSnapshotEnvKeyAllowed, unifiedExecChildEnv } from './env.js'
 import { protectWorkspaceMetadata } from './exec-carveout.js'
+import { protocolUuid } from './protocol-ids.js'
 import { captureLoginShellEnv, shellSnapshotKind } from './shell-snapshot.js'
 
 const DEFAULT_EXEC_YIELD_MS = 10_000
@@ -364,8 +365,8 @@ export class ExecSessionManager {
     const login = options.login !== false
     const selectionCwd = options.selectionCwd ?? cwd
     const baseEnv = unifiedExecChildEnv({
-      sessionId,
-      threadId: options.threadId ?? sessionId,
+      sessionId: protocolUuid(sessionId),
+      threadId: protocolUuid(options.threadId ?? sessionId),
       toolCallId: options.toolCallId ?? options.origin?.callId,
       permissionProfile: options.permissionProfile ?? policy?.activePermissionProfile?.id,
       networkDisabled: networkDisabledForPolicy(policy),

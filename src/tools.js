@@ -44,7 +44,7 @@ import { isImageOriginalPreservable, rememberImageOriginal } from './image-origi
 import { rememberCodeModeGoalObjective, rememberCodeModeNotification } from './code-mode-notify.js'
 import { readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
-import { newUuidV7 } from './protocol-ids.js'
+import { newUuidV7, protocolUuid } from './protocol-ids.js'
 import { fileURLToPath } from 'node:url'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, setGoalTokenBudget } from './goal-state.js'
 import { assertPathAllowed, isProtectedMetadataPath, requestToolEscalation, resolveToolPolicy } from './policy.js'
@@ -4163,7 +4163,7 @@ export function registerTools(ctx, config = {}) {
       }
       return JSON.stringify({ goal, remainingTokens, completionBudgetReport })
     }
-    const goalThreadId = (agent) => String(agent?.session?.id ?? agent?.id ?? '')
+    const goalThreadId = (agent) => String(protocolUuid(agent?.session?.id ?? agent?.id ?? ''))
     const requireGoalAgent = (exec) => {
       const goals = goalsService()
       if (goals === undefined) throw new Error('goal tools require the goals service in this composition')

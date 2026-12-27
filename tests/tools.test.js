@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { registerTools } from '../src/tools.js'
 import { rememberResponseToolItems, resetForkHistoryForTests } from '../src/fork-history.js'
 import { parseV2Deliveries } from '../src/multiagent-v2-messages.js'
+import { protocolUuid } from '../src/protocol-ids.js'
 
 function makeContext({ web = true, subagents = true } = {}) {
   const tools = []
@@ -988,6 +989,11 @@ test('goal tools expose Codex schemas and GoalToolResponse shape when goals serv
   })
   const created = JSON.parse(await tools.get('create_goal').execute({ objective: 'Do it' }, exec))
   assert.equal(created.goal.threadId, 'thread-1')
+  const legacySessionId = 'codex-c83bcae1-419d-4e99-a477-eb4aa7a1823d'
+  const mapped = JSON.parse(await tools.get('get_goal').execute({}, {
+    agent: { id: 'agent-2', session: { id: legacySessionId } },
+  }))
+  assert.equal(mapped.goal.threadId, protocolUuid(legacySessionId))
   assert.equal(created.goal.objective, 'Do it')
   assert.equal(created.goal.status, 'active')
   assert.equal(created.remainingTokens, null)
