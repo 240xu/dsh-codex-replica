@@ -70,6 +70,9 @@ process.env.TEMP = temp
 process.env.XDG_CONFIG_HOME = join(xdg, 'config')
 process.env.XDG_CACHE_HOME = join(xdg, 'cache')
 process.env.XDG_DATA_HOME = join(xdg, 'data')
+// catalog-binding-step uses DUMMY as a placeholder API-key env var; keep
+// `npm test` self-contained in clean environments without real credentials.
+if (process.env.DUMMY === undefined) process.env.DUMMY = 'mock'
 
 process.once('exit', () => {
   try {
