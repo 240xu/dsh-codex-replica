@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { buildCodexResponseHeaders } from '../src/codex-headers.js'
 import {
+  deterministicUuidV4,
   deterministicUuidV7,
   newUuidV7,
   protocolUuid,
@@ -38,6 +39,8 @@ test('protocol ids normalize DSH session identifiers to stable UUIDv7 shapes', (
   assert.equal(uuidFrom('session-a:0'), deterministicUuidV7('session-a:0'))
   assert.match(uuidFrom('session-a:0'), UUID_V7)
   assert.match(newUuidV7(), UUID_V7)
+  assert.match(deterministicUuidV4('installation-id:test'), UUID_V4)
+  assert.equal(deterministicUuidV4('installation-id:test'), deterministicUuidV4('installation-id:test'))
 })
 
 test('main requests emit consistent UUIDv7 protocol identifiers', () => {
@@ -160,4 +163,33 @@ test('review requests keep a distinct UUIDv7 thread while parent ids stay mapped
   assert.match(payload.turn_id, UUID_V7)
   assert.match(payload.parent_turn_id, UUID_V7)
   assert.match(payload.context_window_id, UUID_V7)
+})
+
+test('auxiliary requests emit mapped UUIDv7 session headers and prompt cache keys', () => {
+  const rawSession = `codex-${randomUUID()}`
+  const expected = protocolUuid(rawSession)
+  assert.match(expected, UUID_V7)
+  for (const purpose of ['session-title', 'auto-review', 'timeline-report']) {
+    const body = buildResponsesRequest({
+      model: 'gpt-5.5',
+      purpose,
+      sessionId: rawSession,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }, {})
+    assert.equal(body.prompt_cache_key, expected)
+    const headers = buildCodexResponseHeaders({ body, options: { sessionId: rawSession }, url: 'https://api.openai.com/v1/responses' })
+    assert.equal(headers['session-id'], expected)
+    assert.equal(headers['thread-id'], expected)
+    assert.equal(headers['x-client-request-id'], expected)
+    // Non-UUID fixture ids still pass through unchanged.
+    const fixtureBody = buildResponsesRequest({
+      model: 'gpt-5.5',
+      purpose,
+      sessionId: 'sess-aux',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }, {})
+    assert.equal(fixtureBody.prompt_cache_key, 'sess-aux')
+    const fixtureHeaders = buildCodexResponseHeaders({ body: fixtureBody, options: { sessionId: 'sess-aux' }, url: 'https://api.openai.com/v1/responses' })
+    assert.equal(fixtureHeaders['session-id'], 'sess-aux')
+  }
 })

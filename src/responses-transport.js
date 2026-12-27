@@ -60,7 +60,7 @@ import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from 
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
 import { renderContextWindowGuidance } from './token-budget.js'
-import { newUuidV7, protocolUuid } from './protocol-ids.js'
+import { deterministicUuidV4, newUuidV7, protocolUuid } from './protocol-ids.js'
 import {
   completedWindowCount,
   getTokenBudgetRuntimePolicy,
@@ -801,7 +801,7 @@ function resolveInstallationId(config) {
     try { chmodSync(file, 0o644) } catch { /* best effort */ }
     return created
   } catch {
-    return uuidFrom(`installation-id:${codexHome}`)
+    return deterministicUuidV4(`installation-id:${codexHome}`)
   }
 }
 
@@ -1401,7 +1401,7 @@ function buildAuxiliaryResponsesRequest(options, config) {
     include: ['reasoning.encrypted_content'],
     reasoning: wireEffort == null ? {} : { effort: wireEffort },
     text: { verbosity: 'low' },
-    ...(options.sessionId === undefined ? {} : { prompt_cache_key: String(options.sessionId) }),
+    ...(options.sessionId === undefined ? {} : { prompt_cache_key: String(protocolUuid(String(options.sessionId))) }),
     ...(options.maxTokens === undefined ? {} : { max_output_tokens: options.maxTokens }),
     ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
   }

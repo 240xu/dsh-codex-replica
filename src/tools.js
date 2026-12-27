@@ -3051,15 +3051,18 @@ export function registerTools(ctx, config = {}) {
         const reservedChildId = newUuidV7()
         beginSubagentProxyAssignment(reservedChildId, { rootId: rootInfo.rootId })
         rememberSpawnedAgentSettings(reservedChildId, spawnedSettings)
+        // Register the child path and reserved nickname before SubagentStart so
+        // hooks and the shadow rollout see the parent/root ids and the nickname
+        // that will be returned to the model.
+        rememberSubagentPath(reservedChildId, {
+          taskName,
+          taskPath: rliteSpawn ? canonicalTaskPath : undefined,
+          parentPath: callerTaskPath,
+          rootId: rootInfo.rootId,
+          name: dshAgentName,
+          nickname: agentNickname,
+        })
         if (rliteSpawn) {
-          const prePathInfo = {
-            taskName,
-            taskPath: canonicalTaskPath,
-            parentPath: callerTaskPath,
-            rootId: rootInfo.rootId,
-            name: dshAgentName,
-          }
-          rememberSubagentPath(reservedChildId, prePathInfo)
           if (provider === 'fork') {
             captureChildForkSnapshot({
               childId: reservedChildId,

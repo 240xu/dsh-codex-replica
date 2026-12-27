@@ -5,6 +5,7 @@
 // the derived User-Agent, and the trusted-OpenAI installation-id rule.
 
 import { readFileSync } from 'node:fs'
+import { protocolUuid } from './protocol-ids.js'
 
 export const CODEX_CLIENT_VERSION = '0.179.0'
 export const CODEX_BETA_FEATURES = 'remote_compaction_v2'
@@ -154,7 +155,7 @@ export function buildCodexResponseHeaders({
   headers.originator = originator
 
   const fallbackSessionId = options.sessionId !== undefined && options.sessionId !== null
-    ? String(options.sessionId)
+    ? String(protocolUuid(String(options.sessionId)))
     : undefined
   const sessionId = typeof cm?.session_id === 'string' && cm.session_id.length > 0
     ? cm.session_id

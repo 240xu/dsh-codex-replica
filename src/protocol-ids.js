@@ -25,6 +25,15 @@ export function deterministicUuidV7(seed) {
   return formatUuid(bytes)
 }
 
+/** Deterministic UUIDv4 (used by official-shaped fallbacks such as installation_id). */
+export function deterministicUuidV4(seed) {
+  const digest = createHash('sha256').update(String(seed ?? '')).digest()
+  const bytes = Buffer.from(digest.subarray(0, 16))
+  bytes[6] = 0x40 | (bytes[6] & 0x0f)
+  bytes[8] = 0x80 | (bytes[8] & 0x3f)
+  return formatUuid(bytes)
+}
+
 /** Fresh time-ordered UUIDv7; falls back to deterministic derivation on old Node. */
 export function newUuidV7() {
   if (typeof randomUUIDv7 === 'function') return randomUUIDv7()
