@@ -400,3 +400,35 @@ test('createCodexResponsesAdapter subscription route mirrors subscription models
   assert.equal(info.reasoning.defaultEffort, 'low')
   assert.deepEqual(calls[1], ['resolveModelInfo', 'openai-codex', 'gpt-6.3-astra'])
 })
+
+test('createCodexResponsesAdapter filters its model catalog through the optional binding allowlist', async () => {
+  const { createCodexResponsesAdapter } = await import('../src/responses-transport.js')
+  const ctx = {
+    get() { return undefined },
+    llm: {
+      async listModels() {
+        return [
+          { id: 'gpt-5.5', provider: 'openai-codex', name: 'GPT-5.5' },
+          { id: 'gpt-6.3-astra', provider: 'openai-codex', name: 'GPT-6.3 Astra' },
+        ]
+      },
+    },
+  }
+  const adapter = createCodexResponsesAdapter(ctx, {
+    provider: 'codex-replica-subscription',
+    upstreamProvider: 'openai-codex',
+    auth: 'subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+    models: ['gpt-6.3-astra'],
+  })
+  const models = await adapter.listModels('codex-replica-subscription')
+  assert.deepEqual(models.map((model) => model.id), ['gpt-6.3-astra'])
+  const empty = createCodexResponsesAdapter(ctx, {
+    provider: 'codex-replica-empty',
+    upstreamProvider: 'openai-codex',
+    auth: 'subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+    models: [],
+  })
+  assert.deepEqual(await empty.listModels('codex-replica-empty'), [])
+})

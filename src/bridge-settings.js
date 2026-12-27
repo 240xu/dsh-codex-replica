@@ -7,6 +7,8 @@ import { SUBSCRIPTION_LEGACY_REFS, accountIdFromAccessToken, assertOAuthCredenti
 
 export const BRIDGE_SETTINGS_PATH = '/api/codex-replica/bridge'
 const MAX_BODY_BYTES = 64 * 1024
+const DEFAULT_SUBSCRIPTION_BASE_URL = 'https://chatgpt.com/backend-api'
+const MODEL_LIST_TIMEOUT_MS = 2000
 
 function sendJson(res, status, payload, options = {}) {
   const body = JSON.stringify(payload)
@@ -46,15 +48,123 @@ async function readJsonBody(req) {
   return parsed
 }
 
-function listSources(ctx, excludeIds = new Set()) {
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function collectProviderProfiles(value, out, depth = 0) {
+  if (depth > 4 || !isPlainObject(value)) return
+  if (isPlainObject(value.providers)) {
+    for (const [id, profile] of Object.entries(value.providers)) {
+      if (!isPlainObject(profile)) continue
+      out.set(id, { ...(out.get(id) ?? {}), ...profile })
+    }
+  }
+}
+
+/** Read non-secret provider route settings from the composed DSH profile. */
+function providerProfiles(ctx) {
+  const profiles = new Map()
+  let editor
+  try {
+    editor = ctx.get?.('configEditor')
+  } catch {
+    editor = undefined
+  }
+  if (editor === undefined || editor === null || typeof editor.configuration !== 'function') return profiles
+  let rows
+  try {
+    rows = editor.configuration()
+  } catch {
+    rows = []
+  }
+  for (const row of Array.isArray(rows) ? rows : []) {
+    collectProviderProfiles(row?.inherited, profiles)
+    collectProviderProfiles(row?.override, profiles)
+    collectProviderProfiles(row?.entry?.options?.config, profiles)
+  }
+  return profiles
+}
+
+function normalizeModelEntries(entries) {
+  const models = []
+  const seen = new Set()
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const id = typeof entry?.id === 'string'
+      ? entry.id.trim()
+      : (typeof entry === 'string' ? entry.trim() : '')
+    if (id.length === 0 || seen.has(id)) continue
+    seen.add(id)
+    const name = typeof entry?.name === 'string' && entry.name.trim().length > 0
+      ? entry.name.trim()
+      : id
+    models.push({ id, name })
+  }
+  return models
+}
+
+async function listSourceModels(ctx, id, profile) {
+  let listed = []
+  try {
+    const llm = ctx.get?.('llm')
+    if (typeof llm?.listModels === 'function') {
+      let timer
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve([]), MODEL_LIST_TIMEOUT_MS)
+      })
+      try {
+        listed = await Promise.race([Promise.resolve(llm.listModels(id)).catch(() => []), timeout])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
+  } catch {
+    listed = []
+  }
+  const models = normalizeModelEntries(listed)
+  return models.length > 0 ? models : normalizeModelEntries(profile?.models)
+}
+
+function sourceMetadata(id, provider, profile) {
+  const subscription = id === 'openai-codex' || profile?.auth === 'subscription'
+  const auth = subscription ? 'subscription' : 'api-key'
+  const profileBaseURL = typeof profile?.baseURL === 'string' && profile.baseURL.trim().length > 0
+    ? profile.baseURL.trim().replace(/\/+$/, '')
+    : undefined
+  const baseURL = subscription ? (profileBaseURL ?? DEFAULT_SUBSCRIPTION_BASE_URL) : profileBaseURL
+  const apiKeyEnv = !subscription && typeof profile?.apiKeyEnv === 'string' && profile.apiKeyEnv.trim().length > 0
+    ? profile.apiKeyEnv.trim()
+    : undefined
+  return {
+    id: provider.id,
+    name: typeof provider.name === 'string' && provider.name.length > 0 ? provider.name : provider.id,
+    auth,
+    ...(baseURL === undefined ? {} : { baseURL }),
+    ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }),
+    auto: subscription || (baseURL !== undefined && apiKeyEnv !== undefined),
+  }
+}
+
+async function listSources(ctx, excludeIds = new Set()) {
   try {
     const llm = ctx.get?.('llm')
     const providers = typeof llm?.listProviders === 'function' ? llm.listProviders() : []
     if (!Array.isArray(providers)) return []
-    return providers
+    const profiles = providerProfiles(ctx)
+    const sources = providers
       .filter((provider) => provider && typeof provider.id === 'string' && !excludeIds.has(provider.id))
-      .map((provider) => ({ id: provider.id, name: typeof provider.name === 'string' ? provider.name : provider.id }))
+      .map((provider) => {
+        const profile = profiles.get(provider.id)
+        return {
+          ...sourceMetadata(provider.id, provider, profile),
+          profileModels: profile?.models,
+        }
+      })
       .sort((left, right) => left.id.localeCompare(right.id))
+    return await Promise.all(sources.map(async ({ profileModels, ...source }) => ({
+      ...source,
+      models: await listSourceModels(ctx, source.id, { models: profileModels }),
+    })))
   } catch {
     return []
   }
@@ -132,7 +242,7 @@ async function describe(deps) {
     ok: true,
     writable: writableEditor(deps) !== undefined,
     bindings,
-    sources: listSources(deps.ctx, new Set(bindings.map((binding) => binding.provider))),
+    sources: await listSources(deps.ctx, new Set(bindings.map((binding) => binding.provider))),
     account: await subscriptionAccount(deps.ctx),
   }
 }

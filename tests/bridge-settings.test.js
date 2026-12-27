@@ -33,7 +33,7 @@ async function invoke(handler, method, body, headers = {}) {
   return await done
 }
 
-function harness({ config = {}, editor = undefined, entry = { id: 'codex-replica-bridge' }, account = undefined, refs = {} } = {}) {
+function harness({ config = {}, editor = undefined, entry = { id: 'codex-replica-bridge' }, account = undefined, refs = {}, providers = undefined, listModels = undefined } = {}) {
   let routes
   const ws = {
     register(route) {
@@ -55,7 +55,10 @@ function harness({ config = {}, editor = undefined, entry = { id: 'codex-replica
     get(name) {
       if (name === 'configEditor') return editor
       if (name === 'credentials') return credentials
-      if (name === 'llm') return { listProviders: () => [{ id: 'openai-codex', name: 'ChatGPT subscription' }, { id: 'wbcn', name: 'WorkBuddy' }, { id: 'codex-replica-subscription', name: 'Codex Replica (ChatGPT Subscription)' }] }
+      if (name === 'llm') return {
+        listProviders: () => providers ?? [{ id: 'openai-codex', name: 'ChatGPT subscription' }, { id: 'wbcn', name: 'WorkBuddy' }, { id: 'codex-replica-subscription', name: 'Codex Replica (ChatGPT Subscription)' }],
+        ...(typeof listModels === 'function' ? { listModels } : {}),
+      }
       return undefined
     },
   }
@@ -91,6 +94,77 @@ test('bridge settings GET returns normalized bindings, sources, and sanitized ac
   assert.deepEqual(payload.account, { signedIn: true, email: 'user@example.com', expiresAt: 123456789, accountId: 'account-1' })
   assert.equal(response.body.includes('secret-access'), false)
   assert.equal(response.body.includes('secret-refresh'), false)
+})
+
+test('bridge settings derive non-secret source routing, auth, and model metadata from the composed profile', async () => {
+  const editor = {
+    configuration() {
+      return [
+        {
+          entry: { options: { config: {} } },
+          inherited: {},
+          override: {
+            providers: {
+              wbcn: {
+                displayName: 'WorkBuddy (Mock)',
+                baseURL: 'http://127.0.0.1:3298/v1/',
+                apiKeyEnv: 'WBCN_API_KEY',
+                models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }],
+              },
+              legacy: {
+                baseURL: 'https://legacy.example/v1',
+                apiKeyEnv: 'LEGACY_KEY',
+              },
+            },
+          },
+        },
+      ]
+    },
+  }
+  const { handler } = harness({
+    config: { bindings: [] },
+    editor,
+    providers: [
+      { id: 'openai-codex', name: 'ChatGPT subscription' },
+      { id: 'wbcn', name: 'WorkBuddy (Mock)' },
+      { id: 'unconfigured', name: 'Unconfigured' },
+    ],
+    listModels: async (source) => {
+      if (source === 'openai-codex') return [{ id: 'gpt-5.5', name: 'GPT-5.5' }, { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra' }]
+      if (source === 'wbcn') return [{ id: 'gpt-5.5', name: 'GPT-5.5' }, { id: 'kimi', name: 'Kimi' }]
+      if (source === 'unconfigured') return [{ id: 'custom-model', name: 'Custom' }]
+      return []
+    },
+  })
+  const response = await invoke(handler, 'GET')
+  assert.equal(response.status, 200)
+  const payload = JSON.parse(response.body)
+  const byId = Object.fromEntries(payload.sources.map((source) => [source.id, source]))
+  assert.deepEqual(byId['openai-codex'], {
+    id: 'openai-codex',
+    name: 'ChatGPT subscription',
+    auth: 'subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+    auto: true,
+    models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }, { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra' }],
+  })
+  assert.deepEqual(byId.wbcn, {
+    id: 'wbcn',
+    name: 'WorkBuddy (Mock)',
+    auth: 'api-key',
+    baseURL: 'http://127.0.0.1:3298/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    auto: true,
+    models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }, { id: 'kimi', name: 'Kimi' }],
+  })
+  assert.deepEqual(byId.unconfigured, {
+    id: 'unconfigured',
+    name: 'Unconfigured',
+    auth: 'api-key',
+    auto: false,
+    models: [{ id: 'custom-model', name: 'Custom' }],
+  })
+  assert.equal(response.body.includes('secret'), false)
 })
 
 test('bridge settings POST validates bindings and saves through configEditor', async () => {

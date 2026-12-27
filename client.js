@@ -35,7 +35,24 @@ window.__ModuleLoader__.load({
       expires: '有效期至',
       source: '来源供应商',
       selectSource: '选择来源供应商…',
-      sourceHint: '来源供应商提供模型目录与认证；从已注册的 DSH 供应商选择',
+      sourceHint: '来源供应商提供模型目录与认证；选择后自动带入路由、认证和端点，按需勾选要接入的模型',
+      advanced: '高级设置',
+      advancedHint: '通常无需修改；仅在自动带入不完整或需要手动覆盖时展开。',
+      advancedShow: '展开高级设置',
+      advancedHide: '收起高级设置',
+      models: '模型',
+      modelsAll: '全部模型',
+      modelsAllUnavailable: '全部模型（列表暂不可用）',
+      modelsNone: '未选择模型（勾选后接入）',
+      modelsSummary: '已选 {selected}/{total}',
+      modelsSelectedCount: '已选 {count} 个模型',
+      modelsUnavailable: '模型列表暂不可用',
+      modelsEmpty: '该供应商未返回模型',
+      modelsHint: '只把勾选的模型接入 Codex Replica；勾选模型后自动启用绑定。',
+      selectModels: '选择模型',
+      hideModels: '收起模型',
+      selectAll: '全选',
+      clearAll: '清空',
       provider: '桥接路由 ID',
       providerHint: '唯一的桥接路由 ID，不能是 openai-codex',
       displayName: '显示名称',
@@ -97,7 +114,24 @@ window.__ModuleLoader__.load({
       expires: 'Expires',
       source: 'Source provider',
       selectSource: 'Select a source provider…',
-      sourceHint: 'Source provider supplies the model catalog and auth from registered DSH providers',
+      sourceHint: 'Source provider supplies the model catalog and auth; choosing one fills the route, auth, and endpoint automatically, and lets you pick the models to expose.',
+      advanced: 'Advanced settings',
+      advancedHint: 'Usually no changes needed. Open only when auto-detection is incomplete or you need to override values.',
+      advancedShow: 'Show advanced settings',
+      advancedHide: 'Hide advanced settings',
+      models: 'Models',
+      modelsAll: 'All models',
+      modelsAllUnavailable: 'All models (list unavailable)',
+      modelsNone: 'No models selected (select to connect)',
+      modelsSummary: '{selected}/{total} selected',
+      modelsSelectedCount: '{count} models selected',
+      modelsUnavailable: 'Model list unavailable',
+      modelsEmpty: 'This provider returned no models',
+      modelsHint: 'Only checked models are exposed under Codex Replica; checking a model enables the binding.',
+      selectModels: 'Select models',
+      hideModels: 'Hide models',
+      selectAll: 'Select all',
+      clearAll: 'Clear',
       provider: 'Bridge route ID',
       providerHint: 'Unique bridge route id; must not be openai-codex',
       displayName: 'Display name',
@@ -174,6 +208,28 @@ window.__ModuleLoader__.load({
       .crb-select{appearance:none;-webkit-appearance:none;padding-right:34px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2381858C' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:12px 12px;cursor:pointer}
       .crb-select:disabled{cursor:default}
       .crb-hint{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+      .crb-modelSection{display:flex;flex-direction:column;gap:8px;min-width:0}
+      .crb-modelHead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+      .crb-modelSummary{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+      .crb-modelGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;min-width:0}
+      .crb-modelOption{display:flex;align-items:center;gap:8px;min-width:0;padding:8px 10px;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1);cursor:pointer}
+      @media (hover:hover){.crb-modelOption:hover{border-color:var(--dsw-alias-border-l4)}}
+      .crb-modelOptionInput{flex:none;width:16px;height:16px;margin:0;accent-color:var(--dsw-alias-brand-primary);cursor:pointer}
+      .crb-modelOptionInput:disabled{cursor:default}
+      .crb-modelOptionBody{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}
+      .crb-modelName{font-size:13px;line-height:19px;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+      .crb-modelId{font-family:var(--ds-font-family-code,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+      .crb-modelActions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0}
+      .crb-miniBtn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:28px;padding:3px 9px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;cursor:pointer;white-space:nowrap;transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease}
+      @media (hover:hover){.crb-miniBtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l4)}}
+      .crb-miniBtn:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary))}
+      .crb-miniBtn:disabled{opacity:.4;cursor:default}
+      .crb-advanced{display:flex;flex-direction:column;gap:10px;min-width:0;padding-top:2px;border-top:.5px solid var(--dsw-alias-border-l2)}
+      .crb-advancedToggle{box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:36px;padding:6px 0;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;line-height:20px;cursor:pointer;text-align:left}
+      .crb-advancedToggle:hover{color:var(--dsw-alias-label-primary)}
+      .crb-advancedToggle:focus-visible{outline:none;box-shadow:0 0 0 2px var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));border-radius:var(--dsw-radius-sm)}
+      .crb-advancedChevron{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
+      .crb-advancedBody{display:flex;flex-direction:column;gap:12px;min-width:0}
       .crb-shapingGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;min-width:0}
       .crb-option{position:relative;display:flex;align-items:flex-start;gap:10px;min-width:0;padding:10px 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:10px;background:var(--dsw-alias-bg-layer-1);cursor:pointer;transition:border-color 140ms ease,background-color 140ms ease}
       @media (hover:hover){.crb-option:hover{border-color:var(--dsw-alias-border-l4)}}
@@ -232,14 +288,11 @@ window.__ModuleLoader__.load({
       .crb-statusError{color:var(--dsw-alias-state-error-primary)}
       .crb-notice{font-size:12px;line-height:18px;margin:0;color:var(--dsw-alias-state-warn-label)}
       .crb-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere}
-      @media (pointer:coarse){.crb-input{height:42px;font-size:16px}.crb-btn{min-height:44px}.crb-remove{min-height:40px}.crb-switch{min-height:40px}.crb-add{min-height:46px}.crb-option{padding:12px 14px}}
+      @media (pointer:coarse){.crb-input{height:42px;font-size:16px}.crb-btn{min-height:44px}.crb-miniBtn{min-height:36px}.crb-remove{min-height:40px}.crb-switch{min-height:40px}.crb-add{min-height:46px}.crb-option{padding:12px 14px}.crb-modelOption{padding:10px 12px}}
       @media (prefers-reduced-motion:reduce){.crb-page *,.crb-page *::before,.crb-page *::after{transition:none!important;animation:none!important}}
     `
     function defaultBinding(existing) {
-      const base = 'codex-replica-custom'
-      let provider = base
-      let suffix = 2
-      while ((existing || []).some((binding) => binding.provider === provider)) provider = `${base}-${suffix++}`
+      const provider = uniqueProviderRoute('codex-replica-custom', existing)
       return {
         provider,
         upstreamProvider: '',
@@ -258,8 +311,104 @@ window.__ModuleLoader__.load({
         toolsContext: true,
         skillsInstructions: true,
         deferTools: true,
-        enabled: true,
+        enabled: false,
+        models: [],
       }
+    }
+    function sanitizeRoutePart(value) {
+      const cleaned = String(value ?? '')
+        .trim()
+        .replace(/[^A-Za-z0-9._-]+/g, '-')
+        .replace(/^[^A-Za-z0-9]+/, '')
+        .replace(/-+$/g, '')
+      return cleaned.length > 0 ? cleaned.slice(0, 60) : 'custom'
+    }
+    function uniqueProviderRoute(base, bindings, skipIndex) {
+      const stem = String(base ?? 'codex-replica-custom').slice(0, 80)
+      let candidate = stem
+      let suffix = 2
+      while ((bindings || []).some((binding, position) => position !== skipIndex && binding.provider === candidate)) {
+        const tail = `-${suffix++}`
+        candidate = `${stem.slice(0, 80 - tail.length)}${tail}`
+      }
+      return candidate
+    }
+    function isSubscriptionSource(source, sourceId) {
+      return sourceId === 'openai-codex' || source?.auth === 'subscription'
+    }
+    function derivedBindingPatch(source, sourceId, bindings, index) {
+      const subscription = isSubscriptionSource(source, sourceId)
+      const auth = subscription ? 'subscription' : 'api-key'
+      const baseURL = typeof source?.baseURL === 'string' && source.baseURL.length > 0
+        ? source.baseURL
+        : (subscription ? 'https://chatgpt.com/backend-api' : '')
+      const apiKeyEnv = auth === 'api-key' && typeof source?.apiKeyEnv === 'string'
+        ? source.apiKeyEnv
+        : undefined
+      const sourceName = typeof source?.name === 'string' && source.name.length > 0 ? source.name : sourceId
+      const displayName = subscription
+        ? 'Codex Replica (ChatGPT Subscription)'
+        : `Codex Replica · ${sourceName}`
+      const routeBase = subscription
+        ? 'codex-replica-subscription'
+        : `codex-replica-${sanitizeRoutePart(sourceId)}`
+      return {
+        upstreamProvider: sourceId,
+        provider: uniqueProviderRoute(routeBase, bindings, index),
+        displayName,
+        transport: 'responses',
+        auth,
+        baseURL,
+        apiKeyEnv,
+        freeformApplyPatch: true,
+        namespaces: true,
+        toolSearch: true,
+        toolSearchCall: true,
+        toolSearchOutput: true,
+        goalObjectiveContext: true,
+        hostedWebSearch: true,
+        toolsContext: true,
+        skillsInstructions: true,
+        deferTools: true,
+        enabled: subscription,
+        models: subscription ? undefined : [],
+      }
+    }
+    function modelSummary(t, binding, models) {
+      const all = !Array.isArray(binding.models)
+      if (models.length === 0) {
+        if (all) return t('modelsAllUnavailable')
+        if (binding.models.length === 0) return t('modelsNone')
+        return t('modelsSelectedCount').replace('{count}', String(binding.models.length))
+      }
+      if (all) return `${t('modelsAll')} · ${models.length}`
+      const known = new Set(models.map((model) => model.id))
+      const knownSelected = binding.models.filter((id) => known.has(id)).length
+      const selected = knownSelected + Math.max(0, binding.models.length - knownSelected)
+      if (selected === 0) return t('modelsNone')
+      if (selected === models.length) return `${t('modelsAll')} · ${models.length}`
+      return t('modelsSummary')
+        .replace('{selected}', String(selected))
+        .replace('{total}', String(models.length))
+    }
+    function selectedModelsFor(binding, models) {
+      if (!Array.isArray(binding.models)) return new Set(models.map((model) => model.id))
+      return new Set(binding.models)
+    }
+    function modelsPatchFor(binding, models, nextSelected, subscription) {
+      const knownIds = models.map((model) => model.id)
+      const allKnownSelected = knownIds.length > 0 && knownIds.every((id) => nextSelected.has(id))
+      if (allKnownSelected && subscription) return undefined
+      const ordered = knownIds.filter((id) => nextSelected.has(id))
+      const unknown = [...nextSelected].filter((id) => !knownIds.includes(id))
+      return [...ordered, ...unknown]
+    }
+    function applyBindingPatch(binding, patch) {
+      const next = { ...binding, ...patch }
+      for (const key of Object.keys(patch)) {
+        if (patch[key] === undefined) delete next[key]
+      }
+      return next
     }
     function sourceOptions(binding, sources) {
       const options = Array.isArray(sources) ? sources.slice() : []
@@ -331,6 +480,7 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState({
         loading: true, error: null, fieldError: null, saving: false, saved: false, dirty: false,
         writable: false, bindings: [], sources: [], account: null, revision: 0, confirmRemove: null,
+        advancedOpen: {}, modelsOpen: {},
       })
       const fetchBridge = React.useCallback(() => {
         return fetch('/api/codex-replica/bridge', { credentials: 'same-origin', headers: { accept: 'application/json' } })
@@ -342,7 +492,10 @@ window.__ModuleLoader__.load({
       }, [])
       const load = React.useCallback(() => {
         let cancelled = false
-        setState((previous) => ({ ...previous, loading: true, error: null, fieldError: null, saved: false, dirty: false, confirmRemove: null }))
+        setState((previous) => ({
+          ...previous, loading: true, error: null, fieldError: null, saved: false, dirty: false,
+          confirmRemove: null, advancedOpen: {}, modelsOpen: {},
+        }))
         fetchBridge()
           .then((payload) => {
             if (cancelled) return
@@ -380,23 +533,107 @@ window.__ModuleLoader__.load({
           if (!previous.writable || previous.saving) return previous
           const bindings = previous.bindings.map((binding, position) => {
             if (position !== index) return binding
-            const next = { ...binding, ...patch }
-            for (const key of Object.keys(patch)) {
-              if (patch[key] === undefined) delete next[key]
-            }
-            return next
+            return applyBindingPatch(binding, patch)
           })
           return { ...previous, bindings, dirty: true, saved: false, error: null, fieldError: null, confirmRemove: null, revision: previous.revision + 1 }
         })
       }
       const updateSource = (index, value) => {
-        const patch = { upstreamProvider: value }
-        if (value === 'openai-codex') {
-          patch.auth = 'subscription'
-          patch.baseURL = 'https://chatgpt.com/backend-api'
-          patch.apiKeyEnv = undefined
-        }
-        update(index, patch)
+        setState((previous) => {
+          if (!previous.writable || previous.saving) return previous
+          const source = value ? previous.sources.find((candidate) => candidate.id === value) : undefined
+          const bindings = previous.bindings.map((binding, position) => {
+            if (position !== index) return binding
+            if (!value) {
+              return applyBindingPatch(binding, {
+                upstreamProvider: '',
+                displayName: binding.provider,
+                transport: 'responses',
+                auth: 'api-key',
+                baseURL: '',
+                apiKeyEnv: undefined,
+                enabled: false,
+                models: [],
+              })
+            }
+            return applyBindingPatch(binding, derivedBindingPatch(source, value, previous.bindings, index))
+          })
+          const subscription = isSubscriptionSource(source, value)
+          const missingAuto = Boolean(value) && !subscription && (!source?.baseURL || !source?.apiKeyEnv)
+          return {
+            ...previous,
+            bindings,
+            dirty: true,
+            saved: false,
+            error: null,
+            fieldError: null,
+            confirmRemove: null,
+            advancedOpen: { ...previous.advancedOpen, [index]: Boolean(value) && missingAuto },
+            modelsOpen: { ...previous.modelsOpen, [index]: Boolean(value) && !subscription },
+            revision: previous.revision + 1,
+          }
+        })
+      }
+      const toggleModels = (index) => {
+        setState((previous) => ({
+          ...previous,
+          modelsOpen: { ...previous.modelsOpen, [index]: !previous.modelsOpen[index] },
+        }))
+      }
+      const toggleAdvanced = (index) => {
+        setState((previous) => {
+          const binding = previous.bindings[index]
+          const source = previous.sources.find((candidate) => candidate.id === binding?.upstreamProvider)
+          const hasFieldError = previous.fieldError !== null && previous.fieldError.index === index
+          const missingAuto = Boolean(binding?.upstreamProvider)
+            && !isSubscriptionSource(source, binding?.upstreamProvider)
+            && (!source?.baseURL || !source?.apiKeyEnv)
+          const currentlyOpen = previous.advancedOpen[index] ?? (hasFieldError || missingAuto)
+          return { ...previous, advancedOpen: { ...previous.advancedOpen, [index]: !currentlyOpen } }
+        })
+      }
+      const updateModelSelection = (index, mutate) => {
+        setState((previous) => {
+          if (!previous.writable || previous.saving) return previous
+          const binding = previous.bindings[index]
+          if (binding === undefined) return previous
+          const source = previous.sources.find((candidate) => candidate.id === binding.upstreamProvider)
+          const models = Array.isArray(source?.models) ? source.models : []
+          if (models.length === 0) return previous
+          const subscription = isSubscriptionSource(source, binding.upstreamProvider)
+          const selected = selectedModelsFor(binding, models)
+          const result = mutate(selected, models)
+          if (result === null) return previous
+          const modelsPatch = result === 'all'
+            ? (subscription ? undefined : models.map((model) => model.id))
+            : result === 'none'
+              ? []
+              : modelsPatchFor(binding, models, new Set(result), subscription)
+          const previousCount = result === 'all' || result === 'none'
+            ? (Array.isArray(binding.models) ? binding.models.length : models.length)
+            : selectedModelsFor(binding, models).size
+          const nextCount = Array.isArray(modelsPatch)
+            ? modelsPatch.length
+            : models.length
+          const patch = { models: modelsPatch }
+          if (result === 'all') patch.enabled = models.length > 0
+          else if (result === 'none') patch.enabled = false
+          else if (previousCount === 0 && nextCount > 0) patch.enabled = true
+          else if (previousCount > 0 && nextCount === 0) patch.enabled = false
+          const bindings = previous.bindings.map((item, position) => (
+            position === index ? applyBindingPatch(item, patch) : item
+          ))
+          return {
+            ...previous,
+            bindings,
+            dirty: true,
+            saved: false,
+            error: null,
+            fieldError: null,
+            confirmRemove: null,
+            revision: previous.revision + 1,
+          }
+        })
       }
       const updateAuth = (index, value) => {
         if (value === 'subscription') {
@@ -610,6 +847,16 @@ window.__ModuleLoader__.load({
                         hint === undefined ? null : h('span', { className: 'crb-hint', id: hintId }, t(hint)),
                         fieldError === undefined ? null : h('span', { className: 'crb-error', id: errorId }, fieldError))
                     }
+                    const source = state.sources.find((candidate) => candidate.id === binding.upstreamProvider)
+                    const models = Array.isArray(source?.models) ? source.models : []
+                    const subscriptionSource = isSubscriptionSource(source, binding.upstreamProvider)
+                    const modelSelected = selectedModelsFor(binding, models)
+                    const modelOpen = state.modelsOpen[index] === true
+                    const hasCardError = state.fieldError !== null && state.fieldError.index === index
+                    const missingAuto = Boolean(binding.upstreamProvider)
+                      && !subscriptionSource
+                      && (!source?.baseURL || !source?.apiKeyEnv)
+                    const advancedOpen = state.advancedOpen[index] ?? (hasCardError || missingAuto)
                     return h('section', { className: 'crb-card', key: index, 'aria-labelledby': titleId },
                       h('div', { className: 'crb-cardHead' },
                         h('div', { className: 'crb-cardIdentity' },
@@ -648,7 +895,76 @@ window.__ModuleLoader__.load({
                       },
                       h('option', { value: '' }, t('selectSource')),
                       sourceOptions(binding, state.sources).map((source) => h('option', { key: source.id, value: source.id }, sourceLabel(source)))), 'sourceHint'),
-                      h('div', { className: 'crb-pair' },
+                      binding.upstreamProvider !== '' && h('div', {
+                        className: 'crb-modelSection',
+                        role: 'group',
+                        'aria-labelledby': `crb-${index}-models`,
+                      },
+                      h('div', { className: 'crb-modelHead' },
+                        h('span', { className: 'crb-label', id: `crb-${index}-models` }, t('models')),
+                        h('div', { className: 'crb-modelActions' },
+                          h('span', { className: 'crb-modelSummary', id: `crb-${index}-models-summary` }, modelSummary(t, binding, models)),
+                          models.length > 0 && h('button', {
+                            className: 'crb-miniBtn',
+                            type: 'button',
+                            'aria-expanded': modelOpen,
+                            'aria-controls': `crb-${index}-models-panel`,
+                            onClick: () => toggleModels(index),
+                          }, modelOpen ? t('hideModels') : t('selectModels')))),
+                      modelOpen && h('div', { className: 'crb-modelSection', id: `crb-${index}-models-panel` },
+                        models.length === 0
+                          ? h('span', { className: 'crb-hint' }, source === undefined ? t('modelsUnavailable') : t('modelsEmpty'))
+                          : h(React.Fragment, null,
+                              h('div', { className: 'crb-modelActions' },
+                                h('button', {
+                                  className: 'crb-miniBtn',
+                                  type: 'button',
+                                  disabled: locked,
+                                  onClick: () => updateModelSelection(index, () => 'all'),
+                                }, t('selectAll')),
+                                h('button', {
+                                  className: 'crb-miniBtn',
+                                  type: 'button',
+                                  disabled: locked,
+                                  onClick: () => updateModelSelection(index, () => 'none'),
+                                }, t('clearAll'))),
+                              h('div', { className: 'crb-modelGrid' },
+                                models.map((model) => {
+                                  const modelLabel = model.name && model.name !== model.id ? `${model.name} (${model.id})` : model.id
+                                  return h('label', { className: 'crb-modelOption', key: model.id },
+                                    h('input', {
+                                      className: 'crb-modelOptionInput',
+                                      type: 'checkbox',
+                                      checked: modelSelected.has(model.id),
+                                      disabled: locked,
+                                      'aria-label': modelLabel,
+                                      onChange: (event) => updateModelSelection(index, (selected) => {
+                                        if (event.target.checked) selected.add(model.id)
+                                        else selected.delete(model.id)
+                                        return [...selected]
+                                      }),
+                                    }),
+                                    h('span', { className: 'crb-modelOptionBody' },
+                                      h('span', { className: 'crb-modelName' }, model.name || model.id),
+                                      model.name && model.name !== model.id ? h('code', { className: 'crb-modelId' }, model.id) : null
+                                    )
+                                  )
+                                })
+                              ),
+                              h('span', { className: 'crb-hint' }, t('modelsHint'))))),
+                      h('div', { className: 'crb-advanced' },
+                        h('button', {
+                          className: 'crb-advancedToggle',
+                          type: 'button',
+                          'aria-expanded': advancedOpen,
+                          'aria-controls': `crb-${index}-advanced`,
+                          onClick: () => toggleAdvanced(index),
+                        },
+                        h('span', null, t('advanced')),
+                        h('span', { className: 'crb-advancedChevron', 'aria-hidden': 'true' }, advancedOpen ? '▴' : '▾')),
+                        advancedOpen && h('div', { className: 'crb-advancedBody', id: `crb-${index}-advanced` },
+                          h('span', { className: 'crb-hint' }, t('advancedHint')),
+                          h('div', { className: 'crb-pair' },
                         field('provider', 'provider', (id, describedBy, invalid) => h('input', {
                           id,
                           className: 'crb-input',
@@ -717,9 +1033,11 @@ window.__ModuleLoader__.load({
                               h('span', { className: 'crb-switchSmall', 'aria-hidden': 'true' },
                                 h('span', { className: 'crb-switchTrack' }, h('span', { className: 'crb-switchThumb' }))))
                           }))
+                        )
                       )
                     )
-                  }),
+                  )
+                }),
                   h('button', { className: 'crb-add', type: 'button', disabled: locked, onClick: add }, t('add'))),
                 h('div', { className: 'crb-footer' },
                   h('span', { className: `crb-status ${statusClass}`.trim(), role: state.error ? 'alert' : 'status', 'aria-live': state.error ? 'assertive' : 'polite' }, statusText),

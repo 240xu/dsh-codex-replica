@@ -59,6 +59,7 @@ import { MODEL_SWITCH_SOURCE_KIND } from './model-switch.js'
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
+import { bindingModelAllowed } from './bridge-config.js'
 import { renderContextWindowGuidance } from './token-budget.js'
 import { deterministicUuidV4, newUuidV7, protocolUuid } from './protocol-ids.js'
 import {
@@ -5601,6 +5602,7 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       for (const model of models ?? []) {
         const id = model?.id
         if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
+        if (!bindingModelAllowed(config, id)) continue
         seen.add(id)
         const modelProfile = profileFor(id, catalogOptions)
         const normalized = modelProfile?.synthetic === true

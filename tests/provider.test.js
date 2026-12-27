@@ -55,6 +55,32 @@ test('forwarding adapter refuses recursion', () => {
   )
 })
 
+test('forwarding adapter filters its model catalog through the optional binding allowlist', async () => {
+  const ctx = {
+    llm: {
+      async listModels(provider) {
+        return [
+          { id: 'gpt-5.5', provider, name: 'GPT-5.5' },
+          { id: 'other-model', provider, name: 'Other' },
+        ]
+      },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    models: ['gpt-5.5'],
+  })
+  const models = await adapter.listModels('codex-replica')
+  assert.deepEqual(models.map((model) => model.id), ['gpt-5.5'])
+  const empty = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica-empty',
+    upstreamProvider: 'wbcn',
+    models: [],
+  })
+  assert.deepEqual(await empty.listModels('codex-replica-empty'), [])
+})
+
 test('forwarding adapter requires an explicit upstream provider', () => {
   const ctx = { llm: { registerAdapter() { return () => {} } } }
   assert.throws(() => createCodexForwardingAdapter(ctx, { provider: 'codex-replica' }), /upstreamProvider is required/)

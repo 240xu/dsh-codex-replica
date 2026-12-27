@@ -51,6 +51,27 @@ function requireBaseURL(value, label, index, { httpsOnly = false } = {}) {
   return url.replace(/\/+$/, '')
 }
 
+function optionalModels(value, index) {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new Error(`bindings[${index}].models must be an array`)
+  const models = []
+  const seen = new Set()
+  for (const raw of value) {
+    const id = text(raw)
+    if (id.length === 0) throw new Error(`bindings[${index}].models entries must be non-empty strings`)
+    if (seen.has(id)) continue
+    seen.add(id)
+    models.push(id)
+  }
+  return models
+}
+
+/** Whether a binding exposes the given model. An omitted allowlist means all models. */
+export function bindingModelAllowed(binding, model) {
+  if (!Array.isArray(binding?.models)) return true
+  return binding.models.includes(String(model ?? ''))
+}
+
 /**
  * Preserve public transport extensions such as captureFile. Double-underscore
  * fields belong to the live transport, never to a persisted binding.
@@ -65,6 +86,7 @@ export function normalizeBinding(input, index = 0) {
     source: _legacySource,
     apiKeyEnv: rawApiKeyEnv,
     endpoint: rawEndpoint,
+    models: rawModels,
     ...rest
   } = input
   for (const key of Object.keys(rest)) {
@@ -119,6 +141,7 @@ export function normalizeBinding(input, index = 0) {
   }
   const endpoint = text(rawEndpoint)
   if (endpoint.length > 0) requireBaseURL(endpoint, 'endpoint', index, { httpsOnly: auth === 'subscription' })
+  const models = optionalModels(rawModels, index)
   return {
     ...rest,
     provider,
@@ -130,6 +153,7 @@ export function normalizeBinding(input, index = 0) {
     ...(auth === 'api-key' ? { apiKeyEnv } : {}),
     ...shaping,
     enabled,
+    ...(models === undefined ? {} : { models }),
     ...(endpoint.length > 0 ? { endpoint } : {}),
   }
 }

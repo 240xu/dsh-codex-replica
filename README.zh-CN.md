@@ -25,14 +25,12 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
-## 本版更新 · v0.2.3
+## 本版更新 · v0.2.4
 
-- **协议与请求进一步对齐官方 Codex v0.179.0。** 请求头、`client_metadata`、缓存键、turn/context-window 元数据及辅助、审查、子代理请求统一为 UUIDv7；影子 transcript 的会话、线程、用量与 turn 归属 ID 与出站请求一致，旧会话可稳定映射。
-- **Hooks 事件顺序与 stdin 对齐。** 子代理 UserPromptSubmit / SubagentStop、`SubagentStart.turn_id`、`wait_agent` 命名、stdin 键序已对齐；压缩与 token-budget 均按 PreCompact → PostCompact → SessionStart(compact) → UserPromptSubmit 执行，SessionEnd 在插件/进程退出前完成。
-- **影子 transcript 结构补齐。** 初始/摘要消息 ID、压缩摘要模型 item ID、`token_usage_record` 与 response_id、CollabAgentToolCall 字段、task_complete 计时、子代理通知与并行工具 PostToolUse 快照顺序均与官方一致。
-- **Code Mode 与并行工具更稳健。** 补齐同步 yield、嵌套参数与畸形/空参数、exec result 字段顺序；并行批次在 pre-execute 拒绝或并发上限时不再空等；V2 多代理路径限定当前根会话，Node 22 可正常加载。
-- **已知残差与验证记录**见 [docs/PARITY.md](docs/PARITY.md)（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀与运行期动态值等）。
-**离线验证：** 1227 项离线测试通过（全部离线隔离运行）。另在 DSH 0.3.0-rc.3 上用模拟订阅响应核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
+- **设置页简化。** 现在只需选择来源供应商并勾选要接入的模型；桥接路由 ID、显示名称、认证方式、上游 Base URL、API Key 凭证引用和协议整形开关会自动推导，并收进可折叠的「高级设置」，正常使用无需展开。
+- **只有 ChatGPT Subscription 默认全选和接入。** 该路由默认启用并接入全部模型；其他来源供应商默认不选模型、不启用，勾选模型后自动启用，清空模型自动停用。
+- **保留 0.2.3 的协议与 Hooks 严格对齐。** 包括协议 UUIDv7、Hooks 事件顺序与 stdin、影子 transcript、Code Mode 与并行工具修复等；已知残差与验证记录见 [docs/PARITY.md](docs/PARITY.md)。
+**离线验证：** 1232 项离线测试通过（全部离线隔离运行）。另在 DSH 0.3.0-rc.3 上用模拟订阅响应核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
@@ -61,7 +59,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 | --- | --- |
 | **像官方 Codex 一样对话和改代码** | 选择 **Codex Replica** 预设，使用官方 v0.179.0 的模型指令、工具面、权限文案、`AGENTS.md`、上下文差异与压缩行为；支持经典 `gpt-5.5` 和官方 Responses Lite（`gpt-6.x` / `gpt-5.6`）模型。 |
 | **直接用 ChatGPT 订阅额度** | 复用已安装的 `dsh-codex-subscription` 的账号登录 / 额度 / 模型目录 / 账号代理；模型请求由本插件重新整形为 Codex Responses 请求，并在模型选择器中选择 **Codex Replica (ChatGPT Subscription)**。 |
-| **接自己的 API Key 或兼容网关** | 在 **设置 → Codex Replica** 添加绑定：指定来源供应商、桥接路由 ID、上游 Base URL、API Key 引用和 Codex 整形开关。 |
+| **接自己的 API Key 或兼容网关** | 在 **设置 → Codex Replica** 添加绑定：选择来源供应商并勾选要接入的模型，路由、认证、Base URL 与凭证引用会自动带入（高级设置可覆盖）。 |
 | **生成和编辑图片** | 订阅且模型支持图片输入时，模型可直接调用官方 `image_gen__imagegen` 出图或编辑参考图；结果自动保存到 `$CODEX_HOME/generated_images`。 |
 | **使用 MCP、Skills 和 Code Mode** | DSH MCP 工具以 Codex namespace / deferred 工具暴露；DSH skills 进入 Codex skills 目录；Responses Lite 模型使用 Code Mode 的 `exec` / `wait` 单元格。 |
 | **运行 Codex Hooks** | 从 `$CODEX_HOME/hooks.json` 和可信项目 `.codex/hooks.json` 读取 hooks，覆盖工具调用、会话、压缩、Stop、子代理和模型请求观察事件。 |
@@ -105,7 +103,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.3
+   @240xu/dsh-codex-replica@0.2.4
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -117,7 +115,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.4 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -126,7 +124,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://r
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.4 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -145,7 +143,7 @@ dsh plugin --profile web add dsh-codex-subscription@3.6.2 --registry=https://reg
 2. 新建或切换会话，选择 **Codex Replica** 预设（预设 ID：`codex`）。
 3. 选择模型路线：
    - **ChatGPT 订阅**：在 **设置 → Codex 订阅** 登录 ChatGPT；然后在模型选择器中选择 **Codex Replica (ChatGPT Subscription)** 路由。
-   - **API Key / 兼容网关**：在 **设置 → Codex Replica** 添加绑定。选择 DSH 中已能列出目标模型的来源供应商，填写一个新的桥接路由 ID（例如 `codex-personal`），选择 API Key 认证。填入你信任的上游 Base URL（例如 `https://gateway.example/v1`，不要再加 `/responses`）和 API Key 凭证引用（例如 `MY_API_KEY`，不是密钥本身）。保存后，在模型选择器里选新路由，而不是来源供应商。
+   - **API Key / 兼容网关**：在 **设置 → Codex Replica** 添加绑定。选择 DSH 中已配置的来源供应商，路由 ID、显示名称、认证方式、上游 Base URL 和 API Key 凭证引用会自动带入；再勾选要接入的模型（其他来源供应商默认不选模型、不启用），保存后在模型选择器里选新路由，而不是来源供应商。需要覆盖自动推导值时再展开「高级设置」。
 4. 选择模型：
    - `gpt-5.5` 使用经典 Responses 档；
    - `gpt-6.x`、`gpt-5.6-*`、`gpt-daybreak-*`、`codex-auto-review` 等官方 `use_responses_lite` 模型自动使用 Responses Lite 请求形状与对应模型指令；
@@ -155,7 +153,7 @@ dsh plugin --profile web add dsh-codex-subscription@3.6.2 --registry=https://reg
 
 | 设置页 | 在这里做什么 |
 | --- | --- |
-| **设置 → Codex Replica** | 管理供应商桥接绑定：新增 / 移除绑定、选择来源供应商、设置桥接路由 ID、显示名称、认证方式（API Key / ChatGPT 订阅）、上游 Base URL、API Key 凭证引用，以及 custom `apply_patch`、`tool_search`、`web_search`、延迟工具、工具上下文、skills 指令等整形开关。保存会触发桥接插件重新加载。 |
+| **设置 → Codex Replica** | 管理供应商桥接绑定：新增 / 移除绑定、选择来源供应商、按需勾选要接入的模型。ChatGPT Subscription 默认全选并启用；其他来源默认不选模型、不启用。路由 ID、显示名称、认证方式、Base URL、API Key 凭证引用及 custom `apply_patch`、`tool_search`、`web_search`、延迟工具、工具上下文、skills 指令等整形开关会自动推导，并收在可折叠的「高级设置」中。保存会触发桥接插件重新加载。 |
 | **设置 → Codex 订阅** | 订阅账号登录 / 切换、查看额度和重置时间、配置账号级主 / 备代理。本插件只复用账号 vault、模型目录和代理选择，不复制这里的功能页面。 |
 
 订阅桥接只有在 `dsh-codex-subscription` 已登录、且当前路由是 **Codex Replica (ChatGPT Subscription)** 时才会拿到账号与代理。订阅插件自带的连接器、语音、草图、远程控制、Skydive 等原生工具**不会**被暴露到严格 Codex 工具面；本插件只使用它的账号、额度、模型目录和代理。
@@ -377,7 +375,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.4 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

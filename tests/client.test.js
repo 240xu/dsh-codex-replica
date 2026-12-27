@@ -48,7 +48,7 @@ test('client locks edit controls while read-only or saving and refreshes state a
   assert.ok(source.includes('if (!previous.writable || previous.saving) return previous'))
   assert.match(source, /refreshed = await fetchBridge\(\)/)
   assert.match(source, /if \(previous\.revision !== submittedRevision\)/)
-  assert.match(source, /patch\.apiKeyEnv = undefined/)
+  assert.match(source, /apiKeyEnv: undefined/)
   assert.ok(source.includes("fetch('/api/codex-replica/bridge', { credentials: 'same-origin'"))
 })
 
@@ -217,43 +217,151 @@ async function mountClient({ payload, fetchImpl, locale = 'zh' }) {
     clickButton: async (label) => clickNode(button(label)),
     change: async (id, value) => changeNode(findById(id), value),
     toggle: async (id, checked) => toggleNode(findById(id), checked),
+    clickNode,
+    toggleNode,
     runTimer,
   }
 }
 
-test('new bindings start as blank API routes and source choices never fill a third-party gateway or key name', async () => {
+test('new bindings auto-fill from the source provider and only ChatGPT Subscription defaults to all models connected', async () => {
   const payload = {
     ok: true,
     writable: true,
     bindings: [],
     sources: [
-      { id: 'openai-codex', name: 'ChatGPT subscription' },
-      { id: 'wbcn', name: 'WorkBuddy' },
-      { id: 'custom', name: 'Custom gateway' },
+      {
+        id: 'openai-codex',
+        name: 'ChatGPT subscription',
+        auth: 'subscription',
+        baseURL: 'https://chatgpt.com/backend-api',
+        auto: true,
+        models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }, { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra' }],
+      },
+      {
+        id: 'wbcn',
+        name: 'WorkBuddy',
+        auth: 'api-key',
+        baseURL: 'https://workbuddy.sepic.space/v1',
+        apiKeyEnv: 'WBCN_API_KEY',
+        auto: true,
+        models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }, { id: 'kimi-k3.2-flash', name: 'Kimi' }],
+      },
+      { id: 'custom', name: 'Custom gateway', auth: 'api-key', auto: false, models: [{ id: 'm1', name: 'Model 1' }] },
     ],
     account: { signedIn: false },
   }
-  const ui = await mountClient({
-    payload,
-    fetchImpl: async () => jsonResponse(payload),
-  })
+  const ui = await mountClient({ payload, fetchImpl: async () => jsonResponse(payload) })
+  const modelInputs = () => ui.findAll((node) => node.type === 'input' && node.props?.className === 'crb-modelOptionInput')
+  const advancedToggle = () => ui.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-advanced')[0]
+  const modelsToggle = () => ui.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-models-panel')[0]
+
   await ui.clickButton('添加绑定')
   assert.equal(ui.findById('crb-0-source').props.value, '')
   assert.ok(ui.findAll((node) => node.type === 'option' && node.props.value === '')
     .some((node) => textOf(node).trim() === '选择来源供应商…'))
-  assert.equal(ui.findById('crb-0-auth').props.value, 'api-key')
-  assert.equal(ui.findById('crb-0-baseURL').props.value, '')
-  assert.equal(ui.findById('crb-0-apiKeyEnv').props.value, '')
-  assert.equal(ui.findById('crb-0-enabled').props.checked, true)
-  assert.match(ui.text(), /启用绑定/)
+  assert.equal(ui.findById('crb-0-enabled').props.checked, false)
+  assert.equal(ui.findById('crb-0-provider'), undefined, 'advanced fields stay collapsed')
+  assert.equal(ui.findById('crb-0-baseURL'), undefined)
+
   await ui.change('crb-0-source', 'wbcn')
-  assert.equal(ui.findById('crb-0-baseURL').props.value, '')
-  assert.equal(ui.findById('crb-0-apiKeyEnv').props.value, '')
-  assert.doesNotMatch(ui.text(), /workbuddy\.sepic\.space|WBCN_API_KEY/)
+  assert.equal(ui.findById('crb-0-enabled').props.checked, false)
+  assert.equal(modelInputs().length, 2)
+  assert.ok(modelInputs().every((input) => input.props.checked === false))
+  assert.match(ui.text(), /未选择模型/)
+  assert.equal(ui.findById('crb-0-provider'), undefined, 'auto-detected provider needs no advanced fields')
+  await ui.toggleNode(modelInputs()[0], true)
+  assert.equal(ui.findById('crb-0-enabled').props.checked, true)
+  assert.match(ui.text(), /已选 1\/2/)
+  await ui.clickNode(advancedToggle())
+  assert.equal(ui.findById('crb-0-provider').props.value, 'codex-replica-wbcn')
+  assert.equal(ui.findById('crb-0-displayName').props.value, 'Codex Replica · WorkBuddy')
+  assert.equal(ui.findById('crb-0-auth').props.value, 'api-key')
+  assert.equal(ui.findById('crb-0-baseURL').props.value, 'https://workbuddy.sepic.space/v1')
+  assert.equal(ui.findById('crb-0-apiKeyEnv').props.value, 'WBCN_API_KEY')
+
   await ui.change('crb-0-source', 'openai-codex')
+  assert.equal(ui.findById('crb-0-enabled').props.checked, true)
+  assert.equal(ui.findById('crb-0-provider'), undefined)
+  assert.match(ui.text(), /全部模型 · 2/)
+  await ui.clickNode(modelsToggle())
+  assert.equal(modelInputs().length, 2)
+  assert.ok(modelInputs().every((input) => input.props.checked === true))
+  await ui.clickNode(advancedToggle())
+  assert.equal(ui.findById('crb-0-provider').props.value, 'codex-replica-subscription')
   assert.equal(ui.findById('crb-0-auth').props.value, 'subscription')
   assert.equal(ui.findById('crb-0-baseURL').props.value, 'https://chatgpt.com/backend-api')
   assert.equal(ui.findById('crb-0-apiKeyEnv'), undefined)
+
+  await ui.change('crb-0-source', 'custom')
+  assert.equal(ui.findById('crb-0-enabled').props.checked, false)
+  assert.equal(ui.findById('crb-0-provider').props.value, 'codex-replica-custom')
+  assert.equal(ui.findById('crb-0-baseURL').props.value, '')
+  assert.equal(ui.findById('crb-0-apiKeyEnv').props.value, '')
+  assert.equal(modelInputs().length, 1)
+  assert.equal(modelInputs()[0].props.checked, false)
+})
+
+test('ChatGPT Subscription models default to all selected and model toggles persist allowlists', async () => {
+  const subscription = {
+    provider: 'codex-replica-subscription',
+    upstreamProvider: 'openai-codex',
+    displayName: 'Codex Replica (ChatGPT Subscription)',
+    auth: 'subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+    enabled: true,
+  }
+  let current = {
+    ok: true,
+    writable: true,
+    bindings: [subscription],
+    sources: [{
+      id: 'openai-codex',
+      name: 'ChatGPT subscription',
+      auth: 'subscription',
+      baseURL: 'https://chatgpt.com/backend-api',
+      auto: true,
+      models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }, { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra' }],
+    }],
+    account: { signedIn: false },
+  }
+  const posted = []
+  const fetchImpl = async (_url, init = {}) => {
+    if (init.method === 'POST') {
+      const body = JSON.parse(init.body)
+      posted.push(body)
+      current = { ...current, bindings: body.bindings }
+      return jsonResponse({ ok: true, saved: true, bindings: body.bindings })
+    }
+    return jsonResponse(current)
+  }
+  const ui = await mountClient({ payload: current, fetchImpl })
+  const modelInputs = () => ui.findAll((node) => node.type === 'input' && node.props?.className === 'crb-modelOptionInput')
+  const modelsToggle = () => ui.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-models-panel')[0]
+  assert.equal(ui.findById('crb-0-enabled').props.checked, true)
+  assert.match(ui.text(), /全部模型 · 2/)
+  await ui.clickNode(modelsToggle())
+  assert.equal(modelInputs().length, 2)
+  assert.ok(modelInputs().every((input) => input.props.checked === true))
+
+  await ui.toggleNode(modelInputs()[1], false)
+  assert.match(ui.text(), /已选 1\/2/)
+  assert.equal(ui.findById('crb-0-enabled').props.checked, true)
+  await ui.clickButton('保存配置')
+  assert.deepEqual(posted[0].bindings[0].models, ['gpt-5.5'])
+
+  await ui.toggleNode(modelInputs()[1], true)
+  assert.match(ui.text(), /全部模型 · 2/)
+  await ui.clickButton('保存配置')
+  assert.equal(Object.hasOwn(posted[1].bindings[0], 'models'), false)
+
+  const clear = () => ui.findAll((node) => node.type === 'button' && textOf(node).trim() === '清空')[0]
+  const selectAll = () => ui.findAll((node) => node.type === 'button' && textOf(node).trim() === '全选')[0]
+  await ui.clickNode(clear())
+  assert.equal(ui.findById('crb-0-enabled').props.checked, false)
+  assert.match(ui.text(), /未选择模型/)
+  await ui.clickNode(selectAll())
+  assert.equal(ui.findById('crb-0-enabled').props.checked, true)
+  assert.match(ui.text(), /全部模型 · 2/)
 })
 
 test('subscription login status is limited to enabled subscription bindings', async () => {
@@ -397,6 +505,10 @@ test('shaping options, account card, and footer expose the refreshed settings UI
     account: { signedIn: true, email: 'codex@example.com', expiresAt },
   }
   const ui = await mountClient({ payload, fetchImpl: async () => jsonResponse(payload) })
+  const advancedToggle = ui.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-advanced')[0]
+  assert.ok(advancedToggle, 'advanced settings toggle exists')
+  assert.equal(advancedToggle.props['aria-expanded'], false)
+  await ui.clickNode(advancedToggle)
   const text = ui.text()
   for (const label of ['自定义 apply_patch', '原生 tool_search', '托管 web_search', '延迟工具', '开发者工具上下文', 'Skills 指令']) {
     assert.ok(text.includes(label), `option label ${label}`)

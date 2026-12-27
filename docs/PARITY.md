@@ -2098,10 +2098,11 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 
 ### 验证记录
 
-- 离线全量测试：**1227/1227 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+- 离线全量测试：**1232/1232 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
   **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
 - `npm run test:mock` 三个确定性 mock E2E（classic / RLite / DSH MCP+skills）通过；
   `node scripts/pack-npm.mjs` staging 校验通过且不包含 `docs/superpowers`。
+- 设置页简化验收（0.2.4，Chrome DevTools 移动端 390×844 视口）：ChatGPT Subscription 默认启用并显示「全部模型」、模型列表默认全选；其他来源供应商默认不选模型、不启用，勾选模型自动启用；路由 ID、认证、Base URL、凭证引用与整形开关仅在「高级设置」中展开，保存后回写正确且无水平溢出。
 - 浏览器端到端验收（Chrome DevTools，隔离 DSH Web 0.3.0-rc.3 + 本地 mock 网关）：
   Codex Replica 预设创建会话并发送请求，`exec_command` 工具调用与结果回传完成，
   会话标题与最终回复 `WEB-E2E-COMPLETE` 正常渲染；插件详情显示 **v0.2.3**，
@@ -2200,4 +2201,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1227 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1232 passing)

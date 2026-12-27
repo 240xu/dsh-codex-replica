@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { MAX_BRIDGE_BINDINGS, normalizeBinding, normalizeBindings } from '../src/bridge-config.js'
+import { MAX_BRIDGE_BINDINGS, bindingModelAllowed, normalizeBinding, normalizeBindings } from '../src/bridge-config.js'
 import { apply } from '../src/provider-entry.js'
 
 test('normalizeBindings accepts the settings binding table with defaults', () => {
@@ -110,6 +110,51 @@ test('normalizeBindings rejects non-array bindings instead of treating them as e
     assert.throws(() => normalizeBindings({ bindings }), /bindings must be an array/)
   }
   assert.deepEqual(normalizeBindings({}), [])
+})
+
+test('binding models are an optional allowlist with validation and compatibility defaults', () => {
+  const [wildcard] = normalizeBindings({
+    bindings: [{ provider: 'p', upstreamProvider: 'openai-codex', auth: 'subscription' }],
+  })
+  assert.equal(Object.hasOwn(wildcard, 'models'), false)
+  assert.equal(bindingModelAllowed(wildcard, 'gpt-5.5'), true)
+  assert.equal(bindingModelAllowed(wildcard, 'anything'), true)
+
+  const [selected] = normalizeBindings({
+    bindings: [{
+      provider: 'p',
+      upstreamProvider: 'wbcn',
+      baseURL: 'https://gateway.example/v1',
+      apiKeyEnv: 'KEY',
+      models: ['gpt-5.5', ' gpt-5.5 ', 'gpt-6.3-astra'],
+    }],
+  })
+  assert.deepEqual(selected.models, ['gpt-5.5', 'gpt-6.3-astra'])
+  assert.equal(bindingModelAllowed(selected, 'gpt-5.5'), true)
+  assert.equal(bindingModelAllowed(selected, 'kimi'), false)
+
+  const [none] = normalizeBindings({
+    bindings: [{
+      provider: 'p',
+      upstreamProvider: 'wbcn',
+      baseURL: 'https://gateway.example/v1',
+      apiKeyEnv: 'KEY',
+      models: [],
+      enabled: false,
+    }],
+  })
+  assert.deepEqual(none.models, [])
+  assert.equal(bindingModelAllowed(none, 'gpt-5.5'), false)
+  assert.equal(none.enabled, false)
+
+  assert.throws(
+    () => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'wbcn', baseURL: 'https://gateway.example/v1', apiKeyEnv: 'KEY', models: 'gpt-5.5' }] }),
+    /models must be an array/,
+  )
+  assert.throws(
+    () => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'wbcn', baseURL: 'https://gateway.example/v1', apiKeyEnv: 'KEY', models: [''] }] }),
+    /models entries must be non-empty strings/,
+  )
 })
 
 test('normalizeBinding drops legacy aliases and hidden subscription apiKeyEnv, and validates booleans consistently', () => {

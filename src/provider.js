@@ -11,6 +11,7 @@ import { homedir } from 'node:os'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsInstructions, dshSkillsFromMessages, isAuxiliaryRequestPurpose, resolveWorkspaceCwd } from './responses-transport.js'
 import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
+import { bindingModelAllowed } from './bridge-config.js'
 import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
 import { resolveReviewModelProfile } from './model-profiles.js'
 import { convertTimelineReportMessages } from './report-evidence.js'
@@ -291,6 +292,7 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
       for (const model of models ?? []) {
         const id = model?.id
         if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue
+        if (!bindingModelAllowed(config, id)) continue
         seen.add(id)
         out.push({
           ...model,

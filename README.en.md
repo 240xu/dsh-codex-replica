@@ -25,14 +25,12 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
-## What's new · v0.2.3
+## What's new · v0.2.4
 
-- **Closer protocol and request parity with official Codex v0.179.0.** Request headers, `client_metadata`, cache keys, turn/context-window metadata, and auxiliary, review, and subagent requests now use UUIDv7 identifiers; shadow-transcript session, thread, usage, and turn attribution IDs match outbound requests, with stable mapping for legacy sessions.
-- **Aligned Hooks event order and stdin.** Subagent UserPromptSubmit / SubagentStop, `SubagentStart.turn_id`, `wait_agent` naming, and stdin key order are aligned. Compaction and token-budget both run PreCompact → PostCompact → SessionStart(compact) → UserPromptSubmit, and SessionEnd completes before plugin/process teardown.
-- **More complete shadow transcripts.** Initial/summary message IDs, compaction-summary model item IDs, `token_usage_record` and response_id handling, CollabAgentToolCall fields, task_complete timing, subagent notifications, and parallel-tool PostToolUse snapshot order now match official Codex.
-- **More robust Code Mode and parallel tools.** Synchronous yield, nested/malformed/empty arguments, and exec result field order are aligned. Parallel batches no longer wait when a pre-execute call is denied or the concurrency limit is reached; V2 multi-agent paths are scoped to the current root session, and Node 22 loads cleanly.
-- **See [docs/PARITY.md](docs/PARITY.md)** for known residuals and verification records (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, runtime dynamic values, etc.).
-**Offline verification:** 1227 offline tests pass in isolated environments. On DSH 0.3.0-rc.3, 90/90 catalog and binding cases across 15 built-in models and the preset-switch regression pass with mocked subscription responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
+- **Simplified settings.** Choose a source provider and check the models to expose; the bridge route ID, display name, auth mode, upstream base URL, API-key reference, and protocol shaping are derived automatically and tucked into collapsible **Advanced settings** that normal use never needs to open.
+- **Only ChatGPT Subscription defaults to all models connected.** That route is enabled with every model selected by default. Other source providers start with no models selected and disabled; checking a model enables the binding, and clearing all models disables it.
+- **The strict protocol and Hooks alignment from 0.2.3 is included.** Protocol UUIDv7, Hooks event order and stdin, shadow transcripts, Code Mode, and parallel-tool fixes remain; see [docs/PARITY.md](docs/PARITY.md) for known residuals and verification records.
+**Offline verification:** 1232 offline tests pass in isolated environments. On DSH 0.3.0-rc.3, 90/90 catalog and binding cases across 15 built-in models and the preset-switch regression pass with mocked subscription responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
@@ -61,7 +59,7 @@ If a future `dsh-codex-subscription` upgrade changes its account-vault or proxy-
 | --- | --- |
 | **Work like official Codex** | Choose the **Codex Replica** preset for official v0.179.0 model instructions, tool surface, permission wording, `AGENTS.md` handling, context diffs, and compaction; supports classic `gpt-5.5` and the official Responses Lite (`gpt-6.x` / `gpt-5.6`) models. |
 | **Use ChatGPT subscription quota** | Reuses the installed `dsh-codex-subscription` account login / quota / model catalog / account proxies; requests are reshaped into Codex Responses requests by this plugin and selected through **Codex Replica (ChatGPT Subscription)**. |
-| **Bring your own API key or gateway** | Add a binding in **Settings → Codex Replica** with a source provider, bridge route ID, upstream base URL, API-key reference, and Codex shaping switches. |
+| **Bring your own API key or gateway** | Add a binding in **Settings → Codex Replica**, choose the source provider, and check the models to expose. The route, auth, base URL, and credential reference are filled automatically (override in Advanced settings if needed). |
 | **Generate and edit images** | On subscription routes with image-capable models, the model can call official `image_gen__imagegen` for generation or reference-image edits; results are saved under `$CODEX_HOME/generated_images`. |
 | **Use MCP, skills, and Code Mode** | DSH MCP tools appear as Codex namespaces / deferred tools; DSH skills enter the Codex skills catalog; Responses Lite models use Code Mode `exec` / `wait` cells. |
 | **Run Codex hooks** | Loads hooks from `$CODEX_HOME/hooks.json` and trusted project `.codex/hooks.json`, covering tool calls, sessions, compaction, Stop, subagents, and model-request observer events. |
@@ -105,7 +103,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.3
+   @240xu/dsh-codex-replica@0.2.4
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -117,7 +115,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.4 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -126,7 +124,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://r
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.4 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -145,7 +143,7 @@ The plugin page and terminal both hand installation to DSH.
 2. Create or switch to a session using the **Codex Replica** preset (preset ID: `codex`).
 3. Pick a model route:
    - **ChatGPT subscription**: sign in under **Settings → Codex subscription**, then choose the **Codex Replica (ChatGPT Subscription)** route in the model picker.
-   - **API key / compatible gateway**: add a binding under **Settings → Codex Replica**. Choose a DSH source provider that already lists your model. Give the bridge a new route ID such as `codex-personal` and select API key authentication. Enter a trusted base URL (for example, `https://gateway.example/v1`, without `/responses`) and a credential reference such as `MY_API_KEY`, not the key itself. Save, then select the new route in the model picker rather than the source provider.
+   - **API key / compatible gateway**: add a binding under **Settings → Codex Replica**. Choose a configured DSH source provider; the route ID, display name, auth mode, upstream base URL, and API-key reference are filled automatically. Check the models to expose (other source providers start with none selected and disabled), save, then select the new route in the model picker rather than the source provider. Open **Advanced settings** only if you need to override a derived value.
 4. Pick a model:
    - `gpt-5.5` uses the classic Responses profile;
    - official `use_responses_lite` models (`gpt-6.x`, `gpt-5.6-*`, `gpt-daybreak-*`, `codex-auto-review`) automatically use the Responses Lite envelope and their own prompt/role assets;
@@ -155,7 +153,7 @@ The plugin page and terminal both hand installation to DSH.
 
 | Settings page | What it does here |
 | --- | --- |
-| **Settings → Codex Replica** | Manage provider bridge bindings: add/remove bindings, pick the source provider, set the bridge route ID, display name, auth mode (API key / ChatGPT subscription), upstream base URL, API-key reference, and shaping switches for custom `apply_patch`, `tool_search`, `web_search`, deferred tools, tools context, and skills instructions. Saving reloads the bridge plugin. |
+| **Settings → Codex Replica** | Manage provider bridge bindings: add/remove bindings, pick the source provider, and check the models to expose. ChatGPT Subscription defaults to all models selected and enabled; other sources start with no models selected and disabled. The route ID, display name, auth mode, base URL, API-key reference, and shaping switches for custom `apply_patch`, `tool_search`, `web_search`, deferred tools, tools context, and skills instructions are derived automatically and collapsed under **Advanced settings**. Saving reloads the bridge plugin. |
 | **Settings → Codex subscription** | Subscription account sign-in/switching, quota and reset times, and per-account primary/backup proxies. Codex Replica only reuses the account vault, model catalog, and proxy selection; it does not duplicate this page. |
 
 The subscription bridge requires a signed-in `dsh-codex-subscription` account and the **Codex Replica (ChatGPT Subscription)** route. Native tools from the subscription plugin (connectors, voice, sketch, remote control, Skydive, etc.) are **not** exposed on the strict Codex tool surface; Codex Replica uses only its account, quota, model catalog, and proxies.
@@ -379,7 +377,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.3 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.4 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:
