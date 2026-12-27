@@ -6,12 +6,18 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply as applyCompaction } from '../src/compaction-entry.js'
+import { apply as applyHostPlugin } from '../index.js'
 import {
   hookToolName,
   registerHooks,
   runSubagentStartHook,
 } from '../src/hooks.js'
 import { hookTurnUuid } from '../src/hook-rollout.js'
+import { normalizeTokenBudgetConfig } from '../src/token-budget.js'
+import {
+  requestNewContextWindow,
+  resetTokenBudgetRuntime,
+} from '../src/token-budget-runtime.js'
 
 const RESULT_DELIVERY_GUIDANCE =
   'Your final answer is delivered automatically if your parent is still online. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning. If your last action is a message to your parent, the completion notice omits your final answer; include the result and relevant evidence in that message.'
@@ -509,6 +515,269 @@ test('auto compaction hooks run PreCompact, PostCompact, SessionStart(compact), 
     assert.ok(compactHookMessage)
     assert.match(compactHookMessage.data.content.map((part) => part.text).join(''), /COMPACT-CTX/)
   } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('SubagentStart turn_id binds to the child first turn id used by later hooks and transcript', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-subagent-turn-id-'))
+  const previous = process.env.CODEX_HOME
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home, { recursive: true })
+    const startLog = join(dir, 'start.jsonl')
+    const promptLog = join(dir, 'prompt.jsonl')
+    const stopLog = join(dir, 'stop.jsonl')
+    const writeCommand = (log) => `cat >> ${JSON.stringify(log)}; printf '\\n' >> ${JSON.stringify(log)}; printf '{}'`
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        SubagentStart: [{ hooks: [{ type: 'command', command: writeCommand(startLog) }] }],
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: writeCommand(promptLog) }] }],
+        SubagentStop: [{ hooks: [{ type: 'command', command: writeCommand(stopLog) }] }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const rootSession = makeSession('root-turn-id', { cwd: dir }, [
+      { type: 'turn/start', seq: 1, time: Date.now(), data: { turn: 1 } },
+    ])
+    const childEvents = []
+    const childSession = makeSession('child-turn-id', {
+      cwd: dir,
+      parentSession: 'root-turn-id',
+      origin: 'subagent',
+    }, childEvents)
+    const rootAgent = makeAgent('root-turn-id', rootSession)
+    const childAgent = makeAgent('child-turn-id', childSession)
+    const sessions = new Map([['root-turn-id', rootSession], ['child-turn-id', childSession]])
+    const agents = new Map([['root-turn-id', rootAgent], ['child-turn-id', childAgent]])
+    const listeners = new Map()
+    const ctx = {
+      on(event, handler) { listeners.set(event, handler) },
+      effect() {},
+      workingDirectory: { async ensure() { return dir } },
+      get(name) {
+        if (name === 'sessions') return { get: (id) => sessions.get(String(id)) }
+        if (name === 'agents') return { get: (id) => agents.get(String(id)), list: () => [...agents.values()] }
+        if (name === 'approval') return { effectivePolicy: (session) => (session?.id === 'child-turn-id' ? 'never' : 'ask') }
+        return undefined
+      },
+    }
+    registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: join(dir, 'outputs') })
+    await runSubagentStartHook(ctx, rootAgent, 'child-turn-id', dir, undefined, {
+      model: 'gpt-5.5',
+      bypassHookTrust: true,
+      hookOutputDir: join(dir, 'outputs'),
+    })
+    const startPayload = JSON.parse((await readFile(startLog, 'utf8')).trim().split('\n')[0])
+
+    // The child's real turn/start timestamp appears only after SubagentStart.
+    const turnTime = Date.now() + 2500
+    childEvents.push({ type: 'turn/start', seq: 1, time: turnTime, data: { turn: 1 } })
+    const childTask = 'Reply with exactly CHILD-OK.'
+    const childMessage = {
+      id: 'u-child',
+      role: 'user',
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: 'root-turn-id' },
+      content: [
+        { type: 'text', text: 'Agent lead sent a message: ' },
+        { type: 'text', text: childTask },
+        { type: 'text', text: RESULT_DELIVERY_GUIDANCE },
+      ],
+    }
+    await listeners.get('agent/pre-step')(
+      { agent: childAgent, messages: [childMessage], signal: undefined },
+      async () => ({ kind: 'enter', messages: [childMessage] }),
+    )
+    const promptPayload = JSON.parse((await readFile(promptLog, 'utf8')).trim().split('\n').at(-1))
+    await listeners.get('agent/turn-stopping')({ agent: childAgent, turn: 1, signal: undefined })
+    const stopPayload = JSON.parse((await readFile(stopLog, 'utf8')).trim().split('\n').at(-1))
+    const transcriptEntries = (await readFile(stopPayload.agent_transcript_path, 'utf8'))
+      .trim().split('\n').map((line) => JSON.parse(line))
+    const firstTurnContext = transcriptEntries.find((entry) =>
+      entry.type === 'turn_context' && entry.payload?.turn_id === startPayload.turn_id)
+      ?? transcriptEntries.find((entry) => entry.type === 'turn_context')
+    assert.equal(startPayload.turn_id, promptPayload.turn_id)
+    assert.equal(startPayload.turn_id, stopPayload.turn_id)
+    assert.equal(startPayload.turn_id, firstTurnContext?.payload?.turn_id)
+    assert.equal(promptPayload.agent_id, 'child-turn-id')
+    assert.equal(stopPayload.agent_id, 'child-turn-id')
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('token-budget reset runs PreCompact, PostCompact, SessionStart(compact), then UserPromptSubmit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-token-budget-order-'))
+  const previous = process.env.CODEX_HOME
+  resetTokenBudgetRuntime()
+  try {
+    const home = join(dir, 'home')
+    await mkdir(home, { recursive: true })
+    const log = join(dir, 'tb-order.jsonl')
+    const appendName = (name) => `printf '${name}\\n' >> ${JSON.stringify(log)}; printf '{}'`
+    const sessionStartCommand = `cat >> ${JSON.stringify(log)}; printf '\\n' >> ${JSON.stringify(log)}; printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"TB-COMPACT-CTX"}}'`
+    const userPromptCommand = `cat >> ${JSON.stringify(log)}; printf '\\n' >> ${JSON.stringify(log)}; printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"TB-USER-CTX"}}'`
+    await writeFile(join(home, 'hooks.json'), JSON.stringify({
+      hooks: {
+        PreCompact: [{ hooks: [{ type: 'command', command: appendName('PreCompact') }] }],
+        PostCompact: [{ hooks: [{ type: 'command', command: appendName('PostCompact') }] }],
+        SessionStart: [{ matcher: 'compact', hooks: [{ type: 'command', command: sessionStartCommand }] }],
+        UserPromptSubmit: [{ hooks: [{ type: 'command', command: userPromptCommand }] }],
+      },
+    }), 'utf8')
+    process.env.CODEX_HOME = home
+    const events = []
+    const eventBySeq = new Map()
+    const nodes = []
+    let nextSeq = 0
+    const append = (type, data, options = {}) => {
+      const event = {
+        seq: nextSeq++,
+        type,
+        data,
+        ...(options.surfaceOp === undefined ? {} : { surfaceOp: options.surfaceOp }),
+        ...(options.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: options.sourceEventSeqs }),
+      }
+      events.push(event)
+      eventBySeq.set(event.seq, event)
+      if (options.surfaceOp === 'append') nodes.push(event.seq)
+      else if (options.surfaceOp?.op === 'replace') {
+        const start = nodes.indexOf(options.surfaceOp.startSeq)
+        const end = nodes.indexOf(options.surfaceOp.endSeq)
+        if (start !== -1 && end !== -1 && end >= start) nodes.splice(start, end - start + 1, event.seq)
+      }
+      return event
+    }
+    const session = {
+      id: 'sess-tb-order',
+      header: { id: 'sess-tb-order', cwd: dir, origin: 'user' },
+      surface: { nodes },
+      append,
+      eventAt: (seq) => eventBySeq.get(seq),
+      snapshotEvents: () => events,
+      deriveEventMessage: (event) => {
+        if (event === undefined) return undefined
+        if (event.type === 'system/message') return event.data?.message
+        if (event.type === 'assistant/message') return event.data?.message
+        if (event.type === 'user/message') {
+          return {
+            id: event.data?.id,
+            role: event.data?.role ?? 'user',
+            source: event.data?.source,
+            content: event.data?.content ?? [],
+          }
+        }
+        return undefined
+      },
+      deriveMessages: () => nodes
+        .map((seq) => session.deriveEventMessage(eventBySeq.get(seq)))
+        .filter((message) => message !== undefined),
+      requestHeader: () => ({
+        config: { provider: 'codex-replica', model: 'gpt-5.5', reasoningEffort: 'high' },
+        tools: [],
+      }),
+    }
+    const agent = {
+      id: 'sess-tb-order',
+      options: { model: 'gpt-5.5' },
+      model: { current: () => ({ provider: 'codex-replica', model: 'gpt-5.5', reasoningEffort: 'high' }) },
+      session,
+      async runMaintenance(task) { return task(new AbortController().signal) },
+      inject() {},
+      steer() {},
+    }
+    const handlers = new Map()
+    const ctx = {
+      tools: {
+        register() { return () => {} },
+        getAll() { return [] },
+        get() { return undefined },
+      },
+      effect(callback) { return callback() },
+      on(event, handler) {
+        if (!handlers.has(event)) handlers.set(event, [])
+        handlers.get(event).push(handler)
+        return () => {}
+      },
+      get(name) {
+        if (name === 'sessions') return { get: (id) => (String(id) === session.id ? session : undefined) }
+        if (name === 'agents') return { get: () => undefined, list: () => [agent] }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir } },
+    }
+    await applyHostPlugin(ctx, {
+      codexHome: home,
+      hooksEnabled: true,
+      hooksBypassTrust: true,
+      hookOutputDir: join(dir, 'outputs'),
+      includeDshSkills: false,
+      environmentTimezone: 'UTC',
+      tokenBudget: normalizeTokenBudgetConfig({ enabled: true }),
+    })
+    session.append('system/message', {
+      message: { role: 'system', content: [{ type: 'text', text: 'SYS' }] },
+    }, { surfaceOp: 'append' })
+    const runPreStep = async (text) => {
+      const user = {
+        id: `u-${text}`,
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text }],
+      }
+      const payload = {
+        agent,
+        messages: [user],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'codex-replica', model: 'gpt-5.5', reasoningEffort: 'high' },
+      }
+      const preStepHandlers = handlers.get('agent/pre-step') ?? []
+      let cursor = 0
+      const next = () => {
+        const handler = preStepHandlers[cursor++]
+        if (handler === undefined) return Promise.resolve({ kind: 'enter', messages: payload.messages })
+        return handler(payload, next)
+      }
+      const result = await next()
+      if (result.kind === 'enter') {
+        for (const message of result.messages) {
+          session.append('user/message', message, { surfaceOp: 'append' })
+        }
+      }
+      return result
+    }
+    const first = await runPreStep('FIRST-PROMPT')
+    assert.equal(first.kind, 'enter')
+    await writeFile(log, '', 'utf8')
+    requestNewContextWindow('sess-tb-order')
+    const second = await runPreStep('AFTER-AUTO-RESET')
+    assert.equal(second.kind, 'enter')
+    const entries = (await readFile(log, 'utf8')).trim().split('\n').map((line) => {
+      try {
+        return JSON.parse(line)
+      } catch {
+        return line
+      }
+    })
+    const names = entries.map((entry) => (typeof entry === 'string' ? entry : entry.hook_event_name))
+    assert.deepEqual(names, ['PreCompact', 'PostCompact', 'SessionStart', 'UserPromptSubmit'])
+    const sessionStartPayload = entries[2]
+    assert.equal(sessionStartPayload.source, 'compact')
+    const promptPayload = entries[3]
+    assert.equal(promptPayload.prompt, 'AFTER-AUTO-RESET')
+    const contexts = (second.messages ?? [])
+      .filter((message) => message?.source?.kind === 'codex-hook')
+      .flatMap((message) => message.content.map((part) => part.text))
+      .join('\n')
+    assert.match(contexts, /TB-USER-CTX/)
+  } finally {
+    resetTokenBudgetRuntime()
     if (previous === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = previous
     await rm(dir, { recursive: true, force: true })
