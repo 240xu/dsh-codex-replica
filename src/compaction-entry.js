@@ -13,6 +13,7 @@
 // after compaction-basic's listener in this preset.
 
 import { randomUUID } from 'node:crypto'
+import { newUuidV7 } from './protocol-ids.js'
 import {
   performTokenBudgetReset,
   persistPostCompactionContext,
@@ -761,7 +762,7 @@ export function apply(ctx, config = {}) {
         return await task
       }
       const manualSessionId = String(agent?.session?.id ?? agent?.id ?? '')
-      const manualCompactionTurnId = randomUUID()
+      const manualCompactionTurnId = newUuidV7()
       bindStandaloneCompactionTurnId(manualSessionId, manualCompactionTurnId)
       try {
         const pre = await compactionHook(agent, 'PreCompact', 'manual', hookOptions, {

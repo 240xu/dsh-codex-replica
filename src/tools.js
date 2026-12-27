@@ -44,6 +44,7 @@ import { isImageOriginalPreservable, rememberImageOriginal } from './image-origi
 import { rememberCodeModeGoalObjective, rememberCodeModeNotification } from './code-mode-notify.js'
 import { readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
+import { newUuidV7 } from './protocol-ids.js'
 import { fileURLToPath } from 'node:url'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, setGoalTokenBudget } from './goal-state.js'
 import { assertPathAllowed, isProtectedMetadataPath, requestToolEscalation, resolveToolPolicy } from './policy.js'
@@ -3044,7 +3045,10 @@ export function registerTools(ctx, config = {}) {
           ? role.nickname_candidates
           : defaultAgentNicknameCandidates()
         const agentNickname = reserveAgentNickname(nicknamePool, nicknameCandidates)
-        const reservedChildId = randomUUID()
+        // Child agent/session ids are protocol-visible (spawn_agent results,
+        // thread-id headers, hooks, and shadow rollouts); use Codex's UUIDv7
+        // shape so every surface reports the same identifier.
+        const reservedChildId = newUuidV7()
         beginSubagentProxyAssignment(reservedChildId, { rootId: rootInfo.rootId })
         rememberSpawnedAgentSettings(reservedChildId, spawnedSettings)
         if (rliteSpawn) {
