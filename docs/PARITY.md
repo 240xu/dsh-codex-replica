@@ -2074,7 +2074,9 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   确定性 UUIDv7；`installation_id` 为确定性 UUIDv4；子代理 `agent_id` 与 manual compaction
   turn id 使用 UUIDv7，保持跨字段一致；shadow transcript 的 session/thread/usage/turn
   attribution id 经 `protocolUuid` 与 wire 请求一致（旧 `codex-<uuidv4>` 可稳定映射），
-  内部 DSH session key 保持 raw。
+  内部 DSH session key 保持 raw；goal 工具返回的 `threadId` 与 unified exec 子进程环境变量
+  `CODEX_THREAD_ID`/`CODEX_SESSION_ID` 也输出协议 UUIDv7，不在模型可见面泄漏 DSH 内部
+  `codex-` session key。
 - **Hooks**：子代理 `UserPromptSubmit`、`SubagentStop` parent `permission_mode`、父策略传子
   transcript、`wait_agent` → `multi_agent_v1wait_agent`、`tool_search` 跳过、stdin key 顺序、
   `SubagentStart.turn_id` 全链路一致；压缩与 token-budget reset 路径均为
@@ -2096,8 +2098,22 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 
 ### 验证记录
 
-- 离线全量测试：**1226/1226 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+- 离线全量测试：**1227/1227 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
   **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
+- `npm run test:mock` 三个确定性 mock E2E（classic / RLite / DSH MCP+skills）通过；
+  `node scripts/pack-npm.mjs` staging 校验通过且不包含 `docs/superpowers`。
+- 浏览器端到端验收（Chrome DevTools，隔离 DSH Web 0.3.0-rc.3 + 本地 mock 网关）：
+  Codex Replica 预设创建会话并发送请求，`exec_command` 工具调用与结果回传完成，
+  会话标题与最终回复 `WEB-E2E-COMPLETE` 正常渲染；插件详情显示 **v0.2.3**，
+  `preset-codex` / `codex-replica-bridge` / `codex-replica-ui` 三个组件均 Running；
+  Settings → Codex Replica 绑定表单正常加载，无控制台错误。
+- 官方差分矩阵：`test:parity*` 全部 184 条去重命令中 183 条在最终版本上稳定通过
+  （含 `review` 全部 21 个变体与 47 条 MCP 场景）；`goal-budget-limit-steering`、
+  `tty-env`、`tty-shell-env` 发现的协议 ID 输出问题已修复并复跑 PASS。唯一顺序运行
+  偶发失败的是 `hooks` 组合中的 `hooks-transcript`：官方异步 rollout 写盘导致
+  PreToolUse 快照里的 `token_usage_record` 时有时无，同场景单独重试可通过；35 个
+  hooks 子场景在 `ab0d74d` 并行复跑中 35/35 PASS（最终提交仅修改 goal/exec 环境变量协议
+  ID 与发布测试）。
 - Hooks 官方差分：最终提交 `ab0d74d` 上 **35/35 PASS**（3 路并行）；候选 `c115f64`
   同样 35/35 PASS。`hooks-transcript` 在 `c115f64` 的额外 5 次稳定性运行中 4 PASS /
   1 FAIL，唯一失败来自官方异步写盘造成的 PreToolUse `token_usage_record` 快照竞态
@@ -2184,4 +2200,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1226 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1227 passing)

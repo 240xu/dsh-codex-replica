@@ -32,7 +32,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 - **影子 transcript 结构补齐。** 初始/摘要消息 ID、压缩摘要模型 item ID、`token_usage_record` 与 response_id、CollabAgentToolCall 字段、task_complete 计时、子代理通知与并行工具 PostToolUse 快照顺序均与官方一致。
 - **Code Mode 与并行工具更稳健。** 补齐同步 yield、嵌套参数与畸形/空参数、exec result 字段顺序；并行批次在 pre-execute 拒绝或并发上限时不再空等；V2 多代理路径限定当前根会话，Node 22 可正常加载。
 - **已知残差与验证记录**见 [docs/PARITY.md](docs/PARITY.md)（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀与运行期动态值等）。
-**离线验证：** 1226 项离线测试通过（全部离线隔离运行）。另在 DSH 0.3.0-rc.3 上用模拟订阅响应核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
+**离线验证：** 1227 项离线测试通过（全部离线隔离运行）。另在 DSH 0.3.0-rc.3 上用模拟订阅响应核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
