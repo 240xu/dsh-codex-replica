@@ -192,6 +192,52 @@ test('batch coordinator waits for sibling resolution, orders results, and degrad
   assert.equal(coordinator.beginExecution(toolA, {}, makeExec({ callId: 'call_i', name: 'tool_a' }, unknownSession)), undefined)
 })
 
+test('batch coordinator does not wait for siblings that were denied or never started', async () => {
+  const coordinator = new ToolBatchCoordinator({ waitTimeoutMs: 500 })
+  const toolA = { name: 'tool_a', isConcurrencySafe: () => true, output: { render: (_args, value) => [{ type: 'text', text: String(value) }] } }
+  const toolB = { name: 'tool_b', isConcurrencySafe: () => true, output: { render: (_args, value) => [{ type: 'text', text: String(value) }] } }
+  coordinator.registerDefinition(toolA)
+  coordinator.registerDefinition(toolB)
+  const session = makeSession('sess-denied', '/tmp', parallelEvents([
+    { callId: 'call_denied', name: 'tool_a' },
+    { callId: 'call_ok', name: 'tool_b' },
+  ]))
+  const execOk = makeExec({ callId: 'call_ok', name: 'tool_b' }, session)
+  const handleOk = coordinator.beginExecution(toolB, {}, execOk)
+  handleOk.complete('OK-OUT')
+  const startedAt = Date.now()
+  const batch = await coordinator.collectPendingResults(execOk, {
+    callId: 'call_ok', name: 'tool_b', arguments: {}, output: 'OK-OUT',
+  })
+  assert.ok(Date.now() - startedAt < 200)
+  assert.deepEqual(batch.results.map((entry) => [entry.callId, entry.output]), [['call_ok', 'OK-OUT']])
+  batch.release()
+
+  // A queued sibling that starts only after the first tool completes does not
+  // keep the first tool waiting, and gets its own single-result batch state.
+  const sequentialSession = makeSession('sess-sequential', '/tmp', parallelEvents([
+    { callId: 'call_first', name: 'tool_a' },
+    { callId: 'call_second', name: 'tool_b' },
+  ]))
+  const execFirst = makeExec({ callId: 'call_first', name: 'tool_a' }, sequentialSession)
+  const handleFirst = coordinator.beginExecution(toolA, {}, execFirst)
+  handleFirst.complete('FIRST')
+  const firstBatch = await coordinator.collectPendingResults(execFirst, {
+    callId: 'call_first', name: 'tool_a', arguments: {}, output: 'FIRST',
+  })
+  assert.deepEqual(firstBatch.results.map((entry) => entry.output), ['FIRST'])
+  firstBatch.release()
+  const execSecond = makeExec({ callId: 'call_second', name: 'tool_b' }, sequentialSession)
+  const handleSecond = coordinator.beginExecution(toolB, {}, execSecond)
+  handleSecond.complete('SECOND')
+  const secondBatch = await coordinator.collectPendingResults(execSecond, {
+    callId: 'call_second', name: 'tool_b', arguments: {}, output: 'SECOND',
+  })
+  assert.deepEqual(secondBatch.results.map((entry) => entry.output), ['SECOND'])
+  secondBatch.release()
+  coordinator.dispose()
+})
+
 test('wrapped parallel tools collect sibling exec_command results before hooks resume', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-tool-batch-'))
   const { ctx, tools } = makeToolsContext(dir)
@@ -305,8 +351,9 @@ test('PostToolUse waits for parallel siblings and passes pendingToolResults to t
       entry.type === 'event_msg' && entry.payload?.type === 'item_completed'
       && entry.payload?.item?.type === 'CommandExecution')
     assert.deepEqual(secondCompleted.map((entry) => entry.payload.item.id), ['call_echo_1', 'call_err_1'])
-    assert.equal(secondEntries.some((entry) =>
-      entry.type === 'response_item' && entry.payload?.type === 'function_call_output'), false)
+    assert.deepEqual(secondEntries
+      .filter((entry) => entry.type === 'response_item' && entry.payload?.type === 'function_call_output')
+      .map((entry) => entry.payload.call_id), ['call_echo_1'])
 
     // After both durable results exist, Stop keeps the batch ordering:
     // item(echo), item(err), output(echo), output(err).

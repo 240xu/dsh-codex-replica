@@ -27,6 +27,7 @@ import {
 import { getTokenBudgetRuntimeConfig, getTokenBudgetRuntimeRawConfig, resolveTokenBudgetForModel, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
 import {
   clearCompactionHooksHandledForSession,
+  discardQueuedSessionStartSource,
   markCompactionHooksHandled,
   markCompactionHooksHandledForSession,
   queueSessionStartSource,
@@ -683,12 +684,19 @@ export function apply(ctx, config = {}) {
       } else {
         setCompactionCarryover(agentKey(agent), carryover)
       }
-      const post = await compactionHook(agent, 'PostCompact', trigger, hookOptions, {
-        cwd,
-        signal,
-      })
+      let post
+      try {
+        post = await compactionHook(agent, 'PostCompact', trigger, hookOptions, {
+          cwd,
+          signal,
+        })
+      } catch (error) {
+        if (result !== null && result !== undefined) discardQueuedSessionStartSource(compactSessionId, 'compact')
+        throw error
+      }
       const postStop = stopReason(post)
       if (postStop !== undefined) {
+        if (result !== null && result !== undefined) discardQueuedSessionStartSource(compactSessionId, 'compact')
         if (trigger === 'auto') recordAutoAbort(agent, postStop)
         throw new Error(postStop)
       }
@@ -924,13 +932,22 @@ export function apply(ctx, config = {}) {
         if (result === null || result === undefined) return result
         queueSessionStartSource(String(manualSessionId), 'compact')
         setCompactionCarryover(agentKey(agent), carryover)
-        const post = await compactionHook(agent, 'PostCompact', 'manual', hookOptions, {
-          cwd,
-          signal,
-          turnId: manualCompactionTurnId,
-        })
+        let post
+        try {
+          post = await compactionHook(agent, 'PostCompact', 'manual', hookOptions, {
+            cwd,
+            signal,
+            turnId: manualCompactionTurnId,
+          })
+        } catch (error) {
+          discardQueuedSessionStartSource(String(manualSessionId), 'compact')
+          throw error
+        }
         const postStop = stopReason(post)
-        if (postStop !== undefined) throw new Error(postStop)
+        if (postStop !== undefined) {
+          discardQueuedSessionStartSource(String(manualSessionId), 'compact')
+          throw new Error(postStop)
+        }
         await persistPostCompactionContext(agent, ctx, { ...hookOptions, signal, postCompactionStep: true })
         return result
       } finally {

@@ -58,6 +58,7 @@ import { snapshotModelCatalog } from './model-catalog.js'
 import { parentModelFromAgent } from './agent-models.js'
 import { lookupSubagentPath, subagentRosterLines } from './subagent-paths.js'
 import {
+  discardQueuedSessionStartSource,
   markCompactionHooksHandled,
   queueSessionStartSource,
   runCompactSessionStartHook,
@@ -1671,12 +1672,21 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
     // SessionStart(source=compact). Run PostCompact before persisting the
     // post-compaction context (which triggers SessionStart(compact)).
     if (tokenBudgetHooksEnabled(hookOptions)) {
-      const post = await runCompactionHook(agent, 'PostCompact', trigger, {
-        ...compactionHookOptions,
-        signal: options.signal,
-      })
+      let post
+      try {
+        post = await runCompactionHook(agent, 'PostCompact', trigger, {
+          ...compactionHookOptions,
+          signal: options.signal,
+        })
+      } catch (error) {
+        discardQueuedSessionStartSource(sessionId, 'compact')
+        throw error
+      }
       const postStop = hookStopReason(post)
-      if (postStop !== undefined) throw new Error(postStop)
+      if (postStop !== undefined) {
+        discardQueuedSessionStartSource(sessionId, 'compact')
+        throw new Error(postStop)
+      }
     }
     await persistPostCompactionContext(agent, ctx, {
       ...options,

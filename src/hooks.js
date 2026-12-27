@@ -652,6 +652,22 @@ export function takePendingSessionStartSources(sessionId) {
   return runtimeForSessionOrPrimary(sessionId).takePendingSessionStartSources(sessionId)
 }
 
+/** Remove one queued SessionStart source after a failed/stopped compaction path. */
+export function discardQueuedSessionStartSource(sessionId, source = 'compact') {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return false
+  const runtime = runtimeForSessionOrPrimary(id)
+  if (runtime === undefined || runtime === null) return false
+  const list = runtime.pendingSessionStartSources.get(id)
+  if (!Array.isArray(list)) return false
+  const resolved = SESSION_START_SOURCES.has(source) ? source : 'compact'
+  const index = list.lastIndexOf(resolved)
+  if (index < 0) return false
+  list.splice(index, 1)
+  if (list.length === 0) runtime.pendingSessionStartSources.delete(id)
+  return true
+}
+
 const compactSessionStartStops = new Map()
 const MAX_COMPACT_SESSION_START_STOPS = 1024
 const COMPACT_SESSION_START_STOP_TTL_MS = 15_000
@@ -3809,6 +3825,8 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     policy: resolvePolicy(ctx, parentAgent?.session, cwd),
     agent: parentAgent,
     isSubagent: true,
+    parentSessionId: String(parentAgent?.session?.id ?? parentAgent?.id ?? '') || undefined,
+    rootSessionId: String(rootId ?? '') || undefined,
   })
   const payload = {
     session_id: rootId,

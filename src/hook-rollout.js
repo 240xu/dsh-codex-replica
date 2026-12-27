@@ -35,7 +35,8 @@ import { parseApplyPatchOperations } from './apply-patch.js'
 import { presetConfigOverrides } from './preset-config.js'
 import { snapshotModelCatalog } from './model-catalog.js'
 import { PROTECTED_METADATA_PATHS, normalizedWorkspaceRoots } from './policy.js'
-import { lookupSubagentPath } from './subagent-paths.js'
+import { listSubagentPaths, lookupSubagentPath } from './subagent-paths.js'
+import { protocolUuid } from './protocol-ids.js'
 import {
   bindHookTurnId,
   clearHookTurnOverrides as clearHookTurnIds,
@@ -87,7 +88,7 @@ function bareSessionId(value) {
 }
 
 function officialSessionId(value) {
-  return bareSessionId(value)
+  return protocolUuid(value)
 }
 
 function shadowPolicyFor(options, cwd) {
@@ -850,11 +851,18 @@ function buildRolloutEntries(session, options = {}) {
   const rawParentSession = session?.header?.parentSession ?? session?.parentSession
   let parentRawSessionId
   if (isSubagent) {
-    parentRawSessionId = options.parentSessionId ?? rawParentSession ?? pathInfo?.rootId
+    const directAgentSessionId = options.agent?.session?.id ?? options.agent?.id
+    parentRawSessionId = options.parentSessionId
+      ?? rawParentSession
+      ?? (typeof directAgentSessionId === 'string'
+        && directAgentSessionId.length > 0
+        && directAgentSessionId !== sessionId
+        ? directAgentSessionId
+        : undefined)
+      ?? pathInfo?.rootId
     if (parentRawSessionId === undefined) {
-      const agentSessionId = options.agent?.session?.id ?? options.agent?.id
-      if (typeof agentSessionId === 'string' && agentSessionId.length > 0 && agentSessionId !== sessionId) {
-        parentRawSessionId = agentSessionId
+      if (typeof directAgentSessionId === 'string' && directAgentSessionId.length > 0 && directAgentSessionId !== sessionId) {
+        parentRawSessionId = directAgentSessionId
       }
     }
   }
@@ -879,6 +887,22 @@ function buildRolloutEntries(session, options = {}) {
     ? (isSubagent ? officialSessionId(rootRawSessionId) : undefined)
     : officialSessionId(parentRawSessionId)
   const rootThreadId = officialSessionId(rootRawSessionId)
+  const shadowSubagentDepth = (() => {
+    if (Number.isFinite(Number(session?.header?.delegationDepth))) {
+      return Math.max(1, Math.trunc(Number(session.header.delegationDepth)))
+    }
+    const taskPath = typeof pathInfo?.taskPath === 'string' ? pathInfo.taskPath : ''
+    if (taskPath === '/root') return 1
+    if (taskPath.startsWith('/root/')) {
+      return Math.max(1, taskPath.split('/').filter(Boolean).length - 1)
+    }
+    const parentPath = typeof pathInfo?.parentPath === 'string' ? pathInfo.parentPath : ''
+    if (parentPath === '/root') return 1
+    if (parentPath.startsWith('/root/')) {
+      return Math.max(1, parentPath.split('/').filter(Boolean).length)
+    }
+    return 1
+  })()
   let requestTools = []
   try {
     const headerTools = session?.requestHeader?.()?.tools
@@ -1025,11 +1049,26 @@ function buildRolloutEntries(session, options = {}) {
     const args = parseMaybeJson(callInfo?.arguments) ?? {}
     const result = parseMaybeJson(output)
     const senderThreadId = shadowThreadId
+    const subagentByTaskPath = (taskPath) => {
+      if (typeof taskPath !== 'string' || taskPath.length === 0) return undefined
+      return listSubagentPaths().find((entry) =>
+        entry?.taskPath === taskPath || entry?.taskName === taskPath)
+    }
+    const resolveAgentId = (value) => {
+      const id = String(value ?? '')
+      if (id.length === 0) return ''
+      return String(subagentByTaskPath(id)?.id ?? id)
+    }
     if (name === 'spawn_agent') {
-      const childId = String(result?.agent_id ?? result?.thread_id ?? '')
+      let childId = String(result?.agent_id ?? result?.thread_id ?? '')
+      let childPathInfo = childId.length > 0 ? lookupSubagentPath(childId) : undefined
+      if (childId.length === 0 && typeof result?.task_name === 'string') {
+        childPathInfo = subagentByTaskPath(result.task_name)
+        if (childPathInfo !== undefined) childId = String(childPathInfo.id ?? '')
+      }
       const nickname = typeof result?.nickname === 'string' && result.nickname.length > 0
         ? result.nickname
-        : lookupSubagentPath(childId)?.nickname
+        : (childPathInfo?.nickname ?? lookupSubagentPath(childId)?.nickname)
       const receiverIds = childId.length > 0 ? [childId] : []
       const receiverAgents = childId.length > 0
         ? [{
@@ -1056,9 +1095,10 @@ function buildRolloutEntries(session, options = {}) {
     }
     if (name === 'wait_agent') {
       const targets = Array.isArray(args.targets)
-        ? args.targets.map((target) => String(target)).filter((target) => target.length > 0)
+        ? args.targets.map(resolveAgentId).filter((target) => target.length > 0)
         : []
-      const statuses = result?.status !== null && typeof result?.status === 'object' ? result.status : {}
+      const rawStatuses = result?.status !== null && typeof result?.status === 'object' ? result.status : {}
+      const statuses = Object.fromEntries(Object.entries(rawStatuses).map(([key, value]) => [resolveAgentId(key), value]))
       const receiverIds = targets.length > 0 ? targets : Object.keys(statuses)
       return {
         type: 'CollabAgentToolCall',
@@ -1241,9 +1281,7 @@ function buildRolloutEntries(session, options = {}) {
           subagent: {
             thread_spawn: {
               parent_thread_id: parentThreadId ?? rootThreadId,
-              depth: Number.isFinite(Number(session?.header?.delegationDepth))
-                ? Math.max(1, Math.trunc(Number(session.header.delegationDepth)))
-                : 1,
+              depth: shadowSubagentDepth,
               agent_path: null,
               agent_nickname: agentNickname ?? null,
               agent_role: null,
@@ -1583,6 +1621,7 @@ function buildRolloutEntries(session, options = {}) {
   const pendingCallIds = new Set(pendingResults
     .map((entry) => String(entry?.callId ?? ''))
     .filter((id) => id.length > 0))
+  const uncommittedPendingCallIds = new Set([...pendingCallIds].filter((id) => !persistedToolResultIds.has(id)))
   let pendingBatchStartIndex = -1
   let pendingBatchCallIds = new Set()
   if (pendingCallIds.size > 0) {
@@ -1596,16 +1635,17 @@ function buildRolloutEntries(session, options = {}) {
         .filter((id) => id.length > 0)
       if (callIds.some((id) => pendingCallIds.has(id))) {
         pendingBatchStartIndex = index
-        pendingBatchCallIds = new Set(callIds)
+        pendingBatchCallIds = new Set(callIds.filter((id) => uncommittedPendingCallIds.has(id)))
       }
     }
-    if (pendingBatchStartIndex < 0) pendingBatchCallIds = new Set(pendingCallIds)
+    if (pendingBatchStartIndex < 0) pendingBatchCallIds = new Set(uncommittedPendingCallIds)
   }
   const deferredToolOutputs = []
-  const flushDeferredToolOutputs = (timestampMs) => {
+  const flushDeferredToolOutputs = (timestampMs, include = undefined) => {
     if (deferredToolOutputs.length === 0) return
     const queued = deferredToolOutputs.splice(0, deferredToolOutputs.length)
     for (const output of queued) {
+      if (include !== undefined && !include(output)) continue
       const pushed = pushResponseItem(output.timestampMs ?? timestampMs, output.payload)
       if (output.batch !== undefined && output.batch !== null) {
         output.batch.outputs.push({ callId: output.callId, entry: pushed.entry })
@@ -3425,7 +3465,7 @@ function buildRolloutEntries(session, options = {}) {
   }
   finalizePendingSteerContext()
   if (pendingCallIds.size > 0) {
-    deferredToolOutputs.length = 0
+    flushDeferredToolOutputs(now, (output) => !uncommittedPendingCallIds.has(String(output.callId ?? '')))
   } else {
     flushDeferredToolOutputs(now)
   }

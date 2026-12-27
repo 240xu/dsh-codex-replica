@@ -11,11 +11,12 @@ import {
 } from '../src/hook-rollout.js'
 import { contextWindowIdsFor } from '../src/token-budget-runtime.js'
 import { hookTurnIdForSession } from '../src/hook-turn.js'
+import { protocolUuid } from '../src/protocol-ids.js'
 import { clearSubagentPathsForRoot, forgetSubagentPath, rememberSubagentPath } from '../src/subagent-paths.js'
 
 const ROOT_RAW = 'codex-11111111-2222-7333-8444-555555555555'
 const ROOT_BARE = '11111111-2222-7333-8444-555555555555'
-const CHILD_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+const CHILD_ID = 'aaaaaaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee'
 
 async function readEntries(path) {
   return (await readFile(path, 'utf8'))
@@ -631,7 +632,9 @@ test('parallel PostToolUse snapshot defers outputs and collects item_completed r
     const second = await readEntries(path2)
     const completed2 = second.filter((entry) => entry.type === 'event_msg' && entry.payload?.type === 'item_completed' && entry.payload?.item?.type === 'CommandExecution')
     assert.deepEqual(completed2.map((entry) => entry.payload.item.id).sort(), ['call_echo_1', 'call_err_1'])
-    assert.equal(second.some((entry) => entry.type === 'response_item' && entry.payload?.type === 'function_call_output'), false)
+    assert.deepEqual(second
+      .filter((entry) => entry.type === 'response_item' && entry.payload?.type === 'function_call_output')
+      .map((entry) => entry.payload.call_id), ['call_echo_1'])
 
     const errEvent = b.append('tool/result', {
       turn: 1,
@@ -679,5 +682,61 @@ test('subagent world_state omits model_catalog_change while root keeps it (B9)',
   } finally {
     clearSubagentPathsForRoot(ROOT_RAW)
     forgetSubagentPath(CHILD_ID)
+  }
+})
+
+test('shadow transcript maps legacy UUIDv4 session ids to protocol UUIDv7', async () => {
+  const legacyRoot = 'codex-c83bcae1-419d-4e99-a477-eb4aa7a1823d'
+  const mapped = protocolUuid(legacyRoot)
+  assert.match(mapped, /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  const b = eventBuilder()
+  const events = [
+    b.surface('system/message', { message: { content: [{ type: 'text', text: 'SYS' }] } }),
+    b.append('turn/start', { turn: 1 }),
+  ]
+  await withShadow(legacyRoot, events, async ({ entries }) => {
+    const meta = entries.find((entry) => entry.type === 'session_meta').payload
+    assert.equal(meta.id, mapped)
+    assert.equal(meta.session_id, mapped)
+    const turnContext = entries.find((entry) => entry.type === 'turn_context').payload
+    assert.equal(turnContext.turn_id, hookTurnIdForSession(legacyRoot, 1))
+  })
+})
+
+test('nested subagent shadow uses the direct parent agent as parent_thread_id', async () => {
+  const parentRaw = 'codex-22222222-3333-7444-8555-666666666666'
+  const nestedChild = '33333333-4444-7555-8666-777777777777'
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hook-fields-nested-'))
+  const outputs = join(dir, 'outputs')
+  try {
+    rememberSubagentPath(nestedChild, {
+      taskName: 'Nested',
+      taskPath: '/root/agent-1/nested',
+      parentPath: '/root/agent-1',
+      rootId: ROOT_RAW,
+      name: 'agent-nested',
+      nickname: 'Gauss',
+      reference: nestedChild,
+    })
+    const parentSession = makeSession(parentRaw, dir, [])
+    const syntheticChild = makeSession(nestedChild, dir, [], { origin: 'subagent' })
+    const path = ensureShadowTranscript(syntheticChild, shadowOptions(dir, outputs, {
+      isSubagent: true,
+      agentId: nestedChild,
+      agent: parentSession,
+    }))
+    const entries = await readEntries(path)
+    const meta = entries.find((entry) => entry.type === 'session_meta').payload
+    assert.equal(meta.session_id, ROOT_BARE)
+    assert.equal(meta.id, nestedChild)
+    assert.equal(meta.parent_thread_id, protocolUuid(parentRaw))
+    assert.equal(meta.source.subagent.thread_spawn.parent_thread_id, protocolUuid(parentRaw))
+    assert.equal(meta.source.subagent.thread_spawn.depth, 2)
+  } finally {
+    forgetShadowTranscript(nestedChild, { hookOutputDir: outputs })
+    clearHookTurnOverrides(nestedChild)
+    clearSubagentPathsForRoot(ROOT_RAW)
+    forgetSubagentPath(nestedChild)
+    await rm(dir, { recursive: true, force: true })
   }
 })

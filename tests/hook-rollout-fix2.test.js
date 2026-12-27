@@ -19,7 +19,7 @@ import {
 
 const ROOT_RAW = 'codex-11111111-2222-7333-8444-555555555555'
 const ROOT_BARE = '11111111-2222-7333-8444-555555555555'
-const CHILD_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+const CHILD_ID = 'aaaaaaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee'
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
 async function readEntries(path) {

@@ -234,6 +234,7 @@ export class ToolBatchCoordinator {
       state = {
         key: group.key,
         callIds: [...group.callIds],
+        started: new Set(),
         entries: new Map(),
         failed: new Set(),
         waiters: new Set(),
@@ -247,7 +248,7 @@ export class ToolBatchCoordinator {
 
   notify(state) {
     state.lastUsed = Date.now()
-    const completed = state.callIds.every((id) => state.entries.has(id))
+    const completed = state.callIds.every((id) => !state.started.has(id) || state.entries.has(id))
     if (!completed && state.failed.size === 0) return
     for (const wake of [...state.waiters]) {
       try { wake() } catch { /* waiter cleanup is best effort */ }
@@ -265,6 +266,7 @@ export class ToolBatchCoordinator {
     const state = this.ensureBatch(group)
     const callId = String(exec?.callId ?? '')
     if (callId.length === 0) return undefined
+    state.started.add(callId)
     let settled = false
     const complete = (value) => {
       if (settled) return
@@ -299,6 +301,7 @@ export class ToolBatchCoordinator {
   orderedResults(state) {
     const results = []
     for (const callId of state.callIds) {
+      if (!state.started.has(callId)) continue
       const entry = state.entries.get(callId)
       if (entry === undefined) return null
       results.push(entry)
@@ -319,6 +322,7 @@ export class ToolBatchCoordinator {
     state.lastUsed = Date.now()
     const currentCallId = String(currentEntry?.callId ?? exec?.callId ?? '')
     if (currentCallId.length > 0 && state.callIds.includes(currentCallId)) {
+      state.started.add(currentCallId)
       state.entries.set(currentCallId, {
         callId: currentCallId,
         name: String(currentEntry?.name ?? ''),
@@ -331,8 +335,9 @@ export class ToolBatchCoordinator {
       try {
         const currentState = this.batches.get(group.key)
         if (currentState === undefined) return
-        const allComplete = currentState.callIds.every((id) => currentState.entries.has(id))
-        const isLast = currentState.callIds[currentState.callIds.length - 1] === currentCallId
+        const startedCallIds = currentState.callIds.filter((id) => currentState.started.has(id))
+        const allComplete = startedCallIds.every((id) => currentState.entries.has(id))
+        const isLast = startedCallIds[startedCallIds.length - 1] === currentCallId
         if (currentState.failed.size > 0 || (allComplete && isLast)) {
           this.batches.delete(group.key)
         }
@@ -340,7 +345,7 @@ export class ToolBatchCoordinator {
         // Best effort cleanup.
       }
     }
-    const completed = () => state.callIds.every((id) => state.entries.has(id))
+    const completed = () => state.callIds.every((id) => !state.started.has(id) || state.entries.has(id))
     if (state.failed.size > 0 || !completed()) {
       const signal = options.signal ?? exec?.signal
       if (state.failed.size === 0 && signal?.aborted !== true) {

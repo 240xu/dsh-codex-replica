@@ -6,7 +6,12 @@
 // context-window ids. Internal DSH session keys must stay unchanged, so only
 // the protocol-facing copies are normalized here.
 
-import { createHash, randomUUID, randomUUIDv7 } from 'node:crypto'
+import * as nodeCrypto from 'node:crypto'
+
+const { createHash, randomUUID } = nodeCrypto
+const randomUUIDv7 = typeof nodeCrypto.randomUUIDv7 === 'function'
+  ? nodeCrypto.randomUUIDv7.bind(nodeCrypto)
+  : undefined
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const UUID_V7_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
