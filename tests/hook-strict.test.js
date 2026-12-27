@@ -150,7 +150,7 @@ test('shadow token_count is emitted after pending tool results like official rol
     const firstOutputIndex = entries.findIndex((entry) => entry.type === 'response_item'
       && entry.payload?.type === 'function_call_output' && entry.payload?.call_id === 'call_1')
     const secondAssistantIndex = entries.findIndex((entry) => entry.type === 'response_item'
-      && entry.payload?.type === 'message' && entry.payload?.role === 'assistant' && entry.payload?.id === 'a2')
+      && entry.payload?.type === 'message' && entry.payload?.role === 'assistant' && entry.payload?.id === 'msg_a2')
     const taskCompleteIndex = entries.findIndex((entry) => entry.type === 'event_msg' && entry.payload?.type === 'task_complete')
     assert.ok(tokenUsageRecords[0].index < firstOutputIndex)
     assert.ok(firstOutputIndex < tokenCounts[0].index)
