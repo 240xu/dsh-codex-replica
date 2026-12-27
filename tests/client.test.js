@@ -90,11 +90,16 @@ function jsonResponse(payload, status = 200) {
 async function mountClient({ payload, fetchImpl, locale = 'zh' }) {
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
   let registration
+  const timers = []
   const sandbox = {
     window: { __ModuleLoader__: { load(value) { registration = value } } },
     Symbol,
     Object,
     fetch: fetchImpl,
+    setTimeout(fn, ms) {
+      timers.push({ fn, ms })
+      return timers.length
+    },
   }
   vm.runInNewContext(source, sandbox, { filename: 'client.js' })
   const stateSlots = []
@@ -197,6 +202,13 @@ async function mountClient({ payload, fetchImpl, locale = 'zh' }) {
     await node.props.onChange?.({ target: { checked } })
     await renderAndSettle()
   }
+  const runTimer = async (delay) => {
+    const index = timers.findIndex((timer) => timer.ms === delay)
+    assert.ok(index >= 0, `timer ${delay}`)
+    const [timer] = timers.splice(index, 1)
+    timer.fn()
+    await renderAndSettle()
+  }
   return {
     get tree() { return tree },
     text: () => textOf(tree),
@@ -205,6 +217,7 @@ async function mountClient({ payload, fetchImpl, locale = 'zh' }) {
     clickButton: async (label) => clickNode(button(label)),
     change: async (id, value) => changeNode(findById(id), value),
     toggle: async (id, checked) => toggleNode(findById(id), checked),
+    runTimer,
   }
 }
 
@@ -307,4 +320,147 @@ test('disabling the subscription binding in settings persists enabled:false', as
   await ui.clickButton('保存配置')
   assert.equal(posted.length, 1)
   assert.equal(posted[0].bindings[0].enabled, false)
+})
+
+test('removing a binding requires an inline confirmation that resets after 3 seconds', async () => {
+  const subscription = {
+    provider: 'codex-replica-subscription',
+    upstreamProvider: 'openai-codex',
+    displayName: 'Codex Replica (ChatGPT Subscription)',
+    auth: 'subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+    enabled: true,
+  }
+  const apiBinding = {
+    provider: 'api-route',
+    upstreamProvider: 'custom',
+    displayName: 'API route',
+    auth: 'api-key',
+    baseURL: 'https://gateway.example/v1',
+    apiKeyEnv: 'GATEWAY_KEY',
+    enabled: true,
+  }
+  const payload = {
+    ok: true,
+    writable: true,
+    bindings: [subscription, apiBinding],
+    sources: [],
+    account: { signedIn: false },
+  }
+  const ui = await mountClient({ payload, fetchImpl: async () => jsonResponse(payload) })
+  const removeButtons = () => ui.findAll((node) => node.type === 'button'
+    && typeof node.props.className === 'string'
+    && node.props.className.includes('crb-remove'))
+  const cards = () => ui.findAll((node) => node.type === 'section'
+    && typeof node.props.className === 'string'
+    && node.props.className.includes('crb-card'))
+
+  assert.equal(cards().length, 2)
+  assert.equal(removeButtons()[0].props['aria-label'], '移除 Codex Replica (ChatGPT Subscription)')
+
+  await ui.clickButton('移除')
+  assert.equal(cards().length, 2, 'first click only arms the confirmation')
+  assert.equal(removeButtons()[0].props['aria-label'], '确认移除？ Codex Replica (ChatGPT Subscription)')
+  assert.ok(removeButtons().some((node) => textOf(node).trim() === '确认移除？'))
+
+  await ui.runTimer(3000)
+  assert.equal(cards().length, 2)
+  assert.ok(removeButtons().every((node) => textOf(node).trim() === '移除'))
+
+  await ui.clickButton('移除')
+  await ui.clickButton('确认移除？')
+  assert.equal(cards().length, 1, 'second click removes the binding')
+  assert.match(ui.text(), /有未保存的修改/)
+})
+
+test('shaping options, account card, and footer expose the refreshed settings UI', async () => {
+  const binding = {
+    provider: 'codex-replica-subscription',
+    upstreamProvider: 'openai-codex',
+    displayName: 'Codex Replica (ChatGPT Subscription)',
+    auth: 'subscription',
+    baseURL: 'https://chatgpt.com/backend-api',
+    freeformApplyPatch: true,
+    toolSearch: false,
+    hostedWebSearch: true,
+    deferTools: true,
+    toolsContext: false,
+    skillsInstructions: true,
+    enabled: true,
+  }
+  const expiresAt = '2026-12-27T02:30:00.000Z'
+  const payload = {
+    ok: true,
+    writable: true,
+    bindings: [binding],
+    sources: [],
+    account: { signedIn: true, email: 'codex@example.com', expiresAt },
+  }
+  const ui = await mountClient({ payload, fetchImpl: async () => jsonResponse(payload) })
+  const text = ui.text()
+  for (const label of ['自定义 apply_patch', '原生 tool_search', '托管 web_search', '延迟工具', '开发者工具上下文', 'Skills 指令']) {
+    assert.ok(text.includes(label), `option label ${label}`)
+  }
+  for (const key of ['freeformApplyPatch', 'toolSearch', 'hostedWebSearch', 'deferTools', 'toolsContext', 'skillsInstructions']) {
+    assert.ok(text.includes(key), `option key ${key}`)
+  }
+  const optionInputs = ui.findAll((node) => node.type === 'input' && node.props.className === 'crb-optionInput')
+  assert.equal(optionInputs.length, 6)
+  assert.deepEqual(Object.fromEntries(optionInputs.map((node) => [node.props['aria-label'], node.props.checked])), {
+    '自定义 apply_patch': true,
+    '原生 tool_search': false,
+    '托管 web_search': true,
+    '延迟工具': true,
+    '开发者工具上下文': false,
+    'Skills 指令': true,
+  })
+  assert.equal(ui.findById('crb-0-enabled').props.type, 'checkbox')
+  assert.match(text, /启用绑定/)
+
+  const time = ui.findAll((node) => node.type === 'time')[0]
+  assert.ok(time, 'expiry uses a time element')
+  assert.equal(time.props.dateTime, expiresAt)
+  assert.match(text, /codex@example\.com/)
+  assert.match(text, /ChatGPT 订阅账号/)
+  assert.match(text, /已登录/)
+
+  const list = ui.findAll((node) => node.props?.className === 'crb-list')[0]
+  const footer = ui.findAll((node) => node.props?.className === 'crb-footer')[0]
+  assert.ok(list && footer)
+  assert.match(textOf(list), /添加绑定/)
+  assert.doesNotMatch(textOf(footer), /添加绑定/)
+  assert.match(textOf(footer), /配置已是最新/)
+  assert.match(textOf(footer), /放弃修改/)
+  assert.match(textOf(footer), /保存配置/)
+  assert.equal(ui.findById('crb-0-source').props['aria-describedby'], 'crb-0-source-hint')
+  assert.equal(ui.findById('crb-0-provider').props['aria-describedby'], 'crb-0-provider-hint')
+})
+
+test('saving shows a short-lived saved status before settling back to clean', async () => {
+  const binding = {
+    provider: 'api-route',
+    upstreamProvider: 'custom',
+    displayName: 'API route',
+    auth: 'api-key',
+    baseURL: 'https://gateway.example/v1',
+    apiKeyEnv: 'GATEWAY_KEY',
+    enabled: true,
+  }
+  let current = { ok: true, writable: true, bindings: [binding], sources: [], account: { signedIn: false } }
+  const fetchImpl = async (_url, init = {}) => {
+    if (init.method === 'POST') {
+      const body = JSON.parse(init.body)
+      current = { ...current, bindings: body.bindings }
+      return jsonResponse({ ok: true, saved: true, bindings: body.bindings })
+    }
+    return jsonResponse(current)
+  }
+  const ui = await mountClient({ payload: current, fetchImpl })
+  await ui.change('crb-0-displayName', 'Renamed route')
+  assert.match(ui.text(), /有未保存的修改/)
+  await ui.clickButton('保存配置')
+  assert.match(ui.text(), /已保存/)
+  await ui.runTimer(4000)
+  assert.doesNotMatch(ui.text(), /已保存/)
+  assert.match(ui.text(), /配置已是最新/)
 })
