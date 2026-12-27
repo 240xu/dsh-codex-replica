@@ -1667,6 +1667,17 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
     const endEvent = session.append('compaction/end', lifecycle)
     closed = true
     queueSessionStartSource(sessionId, 'compact')
+    // Codex's compaction order is PreCompact -> PostCompact ->
+    // SessionStart(source=compact). Run PostCompact before persisting the
+    // post-compaction context (which triggers SessionStart(compact)).
+    if (tokenBudgetHooksEnabled(hookOptions)) {
+      const post = await runCompactionHook(agent, 'PostCompact', trigger, {
+        ...compactionHookOptions,
+        signal: options.signal,
+      })
+      const postStop = hookStopReason(post)
+      if (postStop !== undefined) throw new Error(postStop)
+    }
     await persistPostCompactionContext(agent, ctx, {
       ...options,
       bundle,
@@ -1681,14 +1692,6 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
       } catch {
         // Persistence checkpoint is best effort in the bundle.
       }
-    }
-    if (tokenBudgetHooksEnabled(hookOptions)) {
-      const post = await runCompactionHook(agent, 'PostCompact', trigger, {
-        ...compactionHookOptions,
-        signal: options.signal,
-      })
-      const postStop = hookStopReason(post)
-      if (postStop !== undefined) throw new Error(postStop)
     }
     resetTokenBudgetWindowClaims(sessionId, windowNumber)
     return {
