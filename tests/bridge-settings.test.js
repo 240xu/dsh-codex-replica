@@ -107,6 +107,7 @@ test('bridge settings derive non-secret source routing, auth, and model metadata
             providers: {
               wbcn: {
                 displayName: 'WorkBuddy (Mock)',
+                api: 'openai-responses',
                 baseURL: 'http://127.0.0.1:3298/v1/',
                 apiKeyEnv: 'WBCN_API_KEY',
                 models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }],
@@ -153,6 +154,7 @@ test('bridge settings derive non-secret source routing, auth, and model metadata
     id: 'wbcn',
     name: 'WorkBuddy (Mock)',
     auth: 'api-key',
+    api: 'openai-responses',
     transport: 'responses',
     baseURL: 'http://127.0.0.1:3298/v1',
     apiKeyEnv: 'WBCN_API_KEY',
@@ -163,8 +165,8 @@ test('bridge settings derive non-secret source routing, auth, and model metadata
     id: 'unconfigured',
     name: 'Unconfigured',
     auth: 'api-key',
-    transport: 'responses',
-    auto: false,
+    transport: 'chat-completions',
+    auto: true,
     models: [{ id: 'custom-model', name: 'Custom' }],
   })
   assert.equal(response.body.includes('secret'), false)
@@ -519,7 +521,7 @@ test('bridge settings report source header names without echoing header values a
   assert.equal(response.status, 200)
   const byId = Object.fromEntries(JSON.parse(response.body).sources.map((source) => [source.id, source]))
   assert.equal(byId.gw.hasHeaders, true)
-  assert.deepEqual(byId.gw.headerNames, ['Authorization', 'X-Client-Title'])
+  assert.deepEqual(byId.gw.headerNames, ['X-Client-Title'])
   assert.equal(byId.flatheaders.hasHeaders, true)
   assert.deepEqual(byId.flatheaders.headerNames, ['X-Flat'])
   assert.equal(response.body.includes('Secret Header Value'), false)
@@ -550,4 +552,126 @@ test('bridge settings derive keyless credential modes for sources without an api
   assert.equal(byId.localheaders.auto, true)
   assert.equal(byId.localkeyless.credentialMode, 'none')
   assert.equal(byId.localkeyless.auto, true)
+})
+
+test('source metadata uses last declaration, skips disabled rows, and defaults omitted api to forwarding', async () => {
+  const editor = {
+    configuration() {
+      return [
+        {
+          override: {
+            providers: {
+              gw: { api: 'openai-responses', baseURL: 'https://old.example/v1', apiKeyEnv: 'OLD_KEY', headers: { 'X-Old': 'old' } },
+            },
+          },
+        },
+        {
+          override: {
+            providers: {
+              gw: { baseURL: 'https://new.example/v1', apiKeyEnv: 'NEW_KEY' },
+            },
+          },
+        },
+        {
+          entry: { disabled: true },
+          override: {
+            providers: {
+              ghost: { api: 'openai-responses', baseURL: 'https://disabled.example/v1', apiKeyEnv: 'GHOST_KEY', headers: { 'X-Ghost': 'ghost' } },
+            },
+          },
+        },
+        {
+          override: {
+            providers: {
+              catalog: { baseURL: 'https://api.anthropic.com', apiKeyEnv: 'ANTHROPIC_KEY' },
+            },
+          },
+        },
+      ]
+    },
+  }
+  const { handler } = harness({
+    editor,
+    providers: [{ id: 'gw', name: 'Gateway' }, { id: 'ghost', name: 'Ghost' }, { id: 'catalog', name: 'Catalog' }],
+  })
+  const response = await invoke(handler, 'GET')
+  const byId = Object.fromEntries(JSON.parse(response.body).sources.map((source) => [source.id, source]))
+  assert.equal(byId.gw.baseURL, 'https://new.example/v1')
+  assert.equal(byId.gw.apiKeyEnv, 'NEW_KEY')
+  assert.equal(byId.gw.transport, 'chat-completions')
+  assert.equal(byId.gw.hasHeaders, undefined)
+  assert.equal(byId.ghost.hasHeaders, undefined)
+  assert.equal(byId.ghost.baseURL, undefined)
+  assert.equal(byId.ghost.transport, 'chat-completions')
+  assert.equal(byId.catalog.transport, 'chat-completions')
+  assert.equal(byId.catalog.auto, true)
+})
+
+test('source header metadata filters controlled and hidden credential names while preserving keyless source headers', async () => {
+  const editor = {
+    configuration() {
+      return [{
+        override: {
+          providers: {
+            bearer: {
+              api: 'openai-responses',
+              baseURL: 'https://bearer.example/v1',
+              apiKeyEnv: 'BEARER_KEY',
+              headers: {
+                Authorization: 'Bearer src',
+                'X-API-Key': 'x-key',
+                Host: 'evil.example',
+                'Content-Type': 'text/plain',
+                'X-Good': 'ok',
+                'X-Codex-Beta-Features': 'evil',
+                Originator: 'evil',
+              },
+            },
+            controlledOnly: {
+              api: 'openai-responses',
+              baseURL: 'http://127.0.0.1:9000/v1',
+              headers: { Host: 'evil.example' },
+            },
+            authHeaderOnly: {
+              api: 'openai-responses',
+              baseURL: 'http://127.0.0.1:9000/v1',
+              headers: { Authorization: 'Bearer src' },
+            },
+          },
+        },
+      }]
+    },
+  }
+  const { handler } = harness({
+    editor,
+    providers: [{ id: 'bearer', name: 'Bearer' }, { id: 'controlledOnly', name: 'Controlled' }, { id: 'authHeaderOnly', name: 'Auth Header' }],
+  })
+  const response = await invoke(handler, 'GET')
+  const byId = Object.fromEntries(JSON.parse(response.body).sources.map((source) => [source.id, source]))
+  assert.equal(byId.bearer.hasHeaders, true)
+  assert.deepEqual(byId.bearer.headerNames, ['X-Good'])
+  assert.equal(byId.controlledOnly.hasHeaders, undefined)
+  assert.equal(byId.controlledOnly.credentialMode, 'none')
+  assert.equal(byId.authHeaderOnly.hasHeaders, true)
+  assert.deepEqual(byId.authHeaderOnly.headerNames, ['Authorization'])
+  assert.equal(byId.authHeaderOnly.credentialMode, 'source-headers')
+})
+
+test('bridge settings account status validates the subscription vault strictly', async () => {
+  const validCredential = { type: 'oauth', access: 'a', refresh: 'r', expires: 123456789, email: 'user@example.com' }
+  for (const account of [
+    { kind: 'grant', payload: { version: 99, activeId: 'account-1', accounts: [{ id: 'account-1', label: 'A', credential: validCredential }] } },
+    { kind: 'grant', payload: { version: 1, activeId: 'account-1', accounts: [{ id: 'account-1', credential: validCredential }] } },
+    { kind: 'grant', payload: { version: 1, activeId: 'account-1', accounts: [{ id: 'account-1', label: 'A', credential: { type: 'oauth', expires: 1 } }] } },
+    { kind: 'grant', payload: { version: 1, activeId: 'account-1', accounts: [{ id: 'account-1', label: 'A', credential: validCredential }, { id: 'account-2', label: 'B', credential: { type: 'oauth' } }] } },
+  ]) {
+    const { handler } = harness({ config: { bindings: [] }, account })
+    const payload = JSON.parse((await invoke(handler, 'GET')).body)
+    assert.equal(payload.account.signedIn, false)
+  }
+  const { handler } = harness({
+    config: { bindings: [] },
+    account: { kind: 'grant', payload: { version: 1, activeId: 'account-1', accounts: [{ id: 'account-1', label: 'A', credential: validCredential }] } },
+  })
+  assert.equal(JSON.parse((await invoke(handler, 'GET')).body).account.signedIn, true)
 })

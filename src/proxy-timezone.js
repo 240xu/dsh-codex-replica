@@ -12,6 +12,8 @@ import { resolveSubscriptionProxyPlan } from './subscription-proxy.js'
 
 const PROXY_TIMEZONE_TTL_MS = 6 * 60 * 60 * 1000
 const LOOKUP_TIMEOUT_MS = 4000
+const MAX_CACHE_ENTRIES = 512
+const MAX_CACHE_AGE_MS = 30 * 24 * 60 * 60 * 1000
 const cache = new Map()
 const sessionTimezones = new Map()
 let diskLoaded = false
@@ -31,9 +33,12 @@ function loadDiskCache(env = process.env) {
     const parsed = JSON.parse(readFileSync(diskCachePath(env), 'utf8'))
     if (parsed && typeof parsed === 'object') {
       for (const [key, value] of Object.entries(parsed)) {
-        if (value && typeof value.timezone === 'string' && typeof value.checkedAt === 'number') {
+        const timezone = value && typeof value.timezone === 'string'
+          ? normalizeEnvironmentTimezone(value.timezone)
+          : undefined
+        if (timezone !== undefined && typeof value.checkedAt === 'number' && Number.isFinite(value.checkedAt)) {
           cache.set(key, {
-            timezone: value.timezone,
+            timezone,
             checkedAt: value.checkedAt,
             ...readEntryMetadata(value),
           })
@@ -45,10 +50,15 @@ function loadDiskCache(env = process.env) {
   }
 }
 
-function saveDiskCache(env = process.env) {
+function saveDiskCache(env = process.env, now = Date.now()) {
   try {
     const file = diskCachePath(env)
-    mkdirSync(dirname(file), { recursive: true })
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    const cutoff = now - MAX_CACHE_AGE_MS
+    for (const [key, entry] of cache) {
+      if (!Number.isFinite(entry.checkedAt) || entry.checkedAt < cutoff) cache.delete(key)
+    }
+    while (cache.size > MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value)
     const temp = `${file}.${process.pid}.${Date.now()}.tmp`
     writeFileSync(temp, JSON.stringify(Object.fromEntries(cache)), { encoding: 'utf8', mode: 0o600 })
     renameSync(temp, file)
@@ -128,7 +138,7 @@ export async function lookupProxyTimezone(proxy, {
           checkedAt: now,
           ...extractMetadata(endpoint, payload),
         })
-        saveDiskCache(env)
+        saveDiskCache(env, now)
         return timezone
       }
     } catch {
@@ -150,10 +160,13 @@ export function rememberSessionEnvironmentTimezone(sessionIds, timezone, options
   const proxy = normalizeSubscriptionProxyUrl(options?.proxy)
   for (const id of Array.isArray(sessionIds) ? sessionIds : [sessionIds]) {
     if (id === undefined || id === null) continue
-    sessionTimezones.set(String(id), {
+    const key = String(id)
+    sessionTimezones.delete(key)
+    sessionTimezones.set(key, {
       timezone,
       ...(proxy === undefined ? {} : { proxy }),
     })
+    while (sessionTimezones.size > MAX_CACHE_ENTRIES) sessionTimezones.delete(sessionTimezones.keys().next().value)
   }
 }
 

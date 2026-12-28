@@ -58,7 +58,6 @@ export function proxyAttemptOrder(plan) {
 
 export function isSubagentHeader(header) {
   return header?.origin === 'subagent'
-    || typeof header?.parentSession === 'string'
     || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
 }
 

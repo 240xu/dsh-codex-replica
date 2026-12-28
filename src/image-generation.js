@@ -14,6 +14,7 @@ import { basename, extname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { codexUserAgent } from './codex-headers.js'
 import { attributionUserAgentFor, mergeUserAgentAttribution } from './host-attribution.js'
+import { redactSecrets } from './redaction.js'
 import { rememberImageOriginal, isImageOriginalPreservable } from './image-originals.js'
 import { parentModelFromAgent } from './agent-models.js'
 import { profileFor } from './model-profiles.js'
@@ -22,6 +23,8 @@ import {
   subscriptionProviderConfig,
 } from './preset-config.js'
 import {
+  isSubscriptionTokenRevokedBody,
+  noteSubscriptionTokenRevoked,
   proxyFetch,
   proxyFetchWithCandidates,
   resolveSubscriptionAuth,
@@ -372,7 +375,7 @@ function imageGenerationErrorMessage(status, bodyText, requestId) {
     detail = bodyText.trim().slice(0, 300) || `HTTP ${status}`
   }
   const suffix = typeof requestId === 'string' && requestId.length > 0 ? ` (request id: ${requestId})` : ''
-  return `image generation failed: ${detail.trim()}${suffix}`
+  return `image generation failed: ${redactSecrets(detail.trim())}${suffix}`
 }
 
 function buildImageRequestBody(args, prepared) {
@@ -456,7 +459,7 @@ export async function runImageGeneration(rawArgs, deps = {}) {
       })
     } catch (error) {
       if (signal?.aborted) throw signal.reason ?? error
-      throw new Error(`image generation failed: ${error?.message ?? String(error)}`)
+      throw new Error(`image generation failed: ${redactSecrets(error?.message ?? String(error))}`)
     }
     const requestId = response.headers?.get?.('x-codex-imagegen-request-id') ?? undefined
     if (!response.ok) {
@@ -467,6 +470,13 @@ export async function runImageGeneration(rawArgs, deps = {}) {
         // Ignore unreadable error bodies.
       }
       if (signal?.aborted) throw signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' })
+      if (isSubscriptionTokenRevokedBody(response.status, text)) {
+        try {
+          deps.noteTokenRevoked?.(auth.access)
+        } catch {
+          // Revocation tracking must not mask the image error.
+        }
+      }
       throw new Error(imageGenerationErrorMessage(response.status, text, requestId))
     }
     let responseJson
@@ -661,6 +671,13 @@ export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
         ...(typeof config.__attributionUserAgent === 'string'
           ? { __attributionUserAgent: config.__attributionUserAgent }
           : {}),
+        noteTokenRevoked: (access) => {
+          try {
+            noteSubscriptionTokenRevoked(ctx?.get?.('credentials'), access)
+          } catch {
+            // Best-effort tracking; the image request already failed.
+          }
+        },
         fetchImpl: (url, init) => (proxyCandidates.length > 0
           ? proxyFetchWithCandidates(url, init, proxyCandidates, proxyFetchImpl === undefined ? undefined : { fetchProxy: proxyFetchImpl })
           : proxyFetch(url, init, proxy)),

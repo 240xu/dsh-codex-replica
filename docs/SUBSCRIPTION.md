@@ -75,13 +75,27 @@ that omits proxy URLs and tokens. An explicitly chosen account does not fall
 back to another active account's proxy entries, and invalid persisted subagent
 proxy indices are ignored rather than used.
 
+Bridge proxy plumbing enforces a 15 s CONNECT/TLS handshake deadline and a
+60 s response-header deadline so a stalled proxy produces a transport error and
+the primary→backup failover can proceed. A stalled proxy never hangs an OAuth
+refresh, image request, or model stream indefinitely.
+
 For bridge model/auth/image requests, the selected proxy (or rotated subagent
 proxy) is attempted first and the remaining HTTP candidates are attempted only
 when a transport/CONNECT/TLS error occurs before any HTTP response. An HTTP
 4xx/5xx response, an abort, or a malformed plan never fails over or falls back
-to direct egress. A `401` response whose JSON body reports `token_revoked`
-records a hash of that access token and forces an OAuth refresh on the next
-credential resolution even when the token has not reached its expiry skew.
+to direct egress. A `401` response whose body reports `error.code ?? code === "token_revoked"`
+records a global token hash (Cordis service proxies do not share object
+identity) and forces an OAuth refresh on the next credential resolution even
+when the token has not reached its expiry skew; known account-restriction
+messages and `error.type`-only bodies are not treated as revocations. Image
+generation applies the same revocation tracking.
+
+Subscription 429 handling matches official Codex 0.179 for the two ChatGPT plan
+limits: `usage_limit_reached` and `usage_not_included` return fixed official
+copy as a non-retryable failure without Retry-After; other 429 responses keep
+the official retry-limit copy and retry metadata. Third-party API-key routes
+keep upstream usage-limit wording.
 
 When the current session has an entry in `inference-accounts/` (matched by
 `sha256(JSON.stringify([sessionId, header.createdAt]))`), or a subagent has no

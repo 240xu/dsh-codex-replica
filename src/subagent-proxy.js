@@ -20,13 +20,13 @@ function loadFromDisk() {
   loadedFromDisk = true
   try {
     const parsed = JSON.parse(readFileSync(subagentProxyStatePath(), 'utf8'))
-    if (parsed && typeof parsed === 'object') {
-      if (parsed.assignments && typeof parsed.assignments === 'object') {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.version === 1) {
+      if (parsed.assignments && typeof parsed.assignments === 'object' && !Array.isArray(parsed.assignments)) {
         for (const [id, index] of Object.entries(parsed.assignments)) {
           if (Number.isInteger(index) && index >= 0) assignments.set(id, index)
         }
       }
-      if (parsed.nextByRoot && typeof parsed.nextByRoot === 'object') {
+      if (parsed.nextByRoot && typeof parsed.nextByRoot === 'object' && !Array.isArray(parsed.nextByRoot)) {
         for (const [root, next] of Object.entries(parsed.nextByRoot)) {
           if (Number.isInteger(next) && next >= 1) nextByRoot.set(root, next)
         }
@@ -40,7 +40,7 @@ function loadFromDisk() {
 function saveToDisk() {
   try {
     const file = subagentProxyStatePath()
-    mkdirSync(dirname(file), { recursive: true })
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     const temp = `${file}.${process.pid}.${Date.now()}.tmp`
     writeFileSync(temp, JSON.stringify({
       version: 1,

@@ -733,3 +733,27 @@ test('bridge adapter retry policy follows upstream registration updates', async 
   dispose()
   assert.equal(listeners.has('llm/adapters-updated'), false)
 })
+
+test('forwarding adapter rejects a reviewModel outside the binding allowlist', async () => {
+  let streamed = 0
+  const ctx = {
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream(options) { streamed += 1; yield { type: 'finish', reason: { kind: 'stop' } } },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    models: ['allowed'],
+    reviewModel: 'blocked-review-model',
+  })
+  await assert.rejects(async () => {
+    for await (const _chunk of adapter.stream({
+      provider: 'codex-replica',
+      model: 'allowed',
+      messages: [{ role: 'user', source: { kind: 'codex-review' }, content: [{ type: 'text', text: 'review' }] }],
+    })) { /* drain */ }
+  }, /not allowed|allowlist|review/i)
+  assert.equal(streamed, 0)
+})

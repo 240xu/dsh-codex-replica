@@ -3,7 +3,7 @@
 // BrowserAuth); this module deliberately adds no Host/Origin fence.
 
 import { MAX_BRIDGE_BINDINGS, normalizeBindings } from './bridge-config.js'
-import { SUBSCRIPTION_LEGACY_REFS, accountIdFromAccessToken, assertOAuthCredential } from './subscription-auth.js'
+import { SUBSCRIPTION_LEGACY_REFS, accountIdFromAccessToken, assertOAuthCredential, validateSubscriptionVaultRecord } from './subscription-auth.js'
 import {
   isPlainObject,
   isResponsesProtocol,
@@ -96,9 +96,22 @@ async function listSourceModels(ctx, id, profile) {
 function sourceMetadata(id, provider, profile) {
   const subscription = id === 'openai-codex' || profile?.auth === 'subscription'
   const auth = subscription ? 'subscription' : 'api-key'
-  const profileBaseURL = typeof profile?.baseURL === 'string' && profile.baseURL.trim().length > 0
+  let profileBaseURL = typeof profile?.baseURL === 'string' && profile.baseURL.trim().length > 0
     ? profile.baseURL.trim().replace(/\/+$/, '')
     : undefined
+  if (profileBaseURL !== undefined) {
+    try {
+      const parsed = new URL(profileBaseURL)
+      if (parsed.username.length > 0 || parsed.password.length > 0) {
+        parsed.username = ''
+        parsed.password = ''
+        profileBaseURL = parsed.toString().replace(/\/+$/, '')
+      }
+    } catch {
+      // Leave malformed profile URLs to runtime validation; never echo credentials.
+      if (/@/.test(profileBaseURL)) profileBaseURL = undefined
+    }
+  }
   const baseURL = subscription ? (profileBaseURL ?? DEFAULT_SUBSCRIPTION_BASE_URL) : profileBaseURL
   const apiKeyEnv = !subscription && typeof profile?.apiKeyEnv === 'string' && profile.apiKeyEnv.trim().length > 0
     ? profile.apiKeyEnv.trim()
@@ -106,14 +119,14 @@ function sourceMetadata(id, provider, profile) {
   const api = typeof profile?.api === 'string' && profile.api.trim().length > 0
     ? profile.api.trim()
     : undefined
-  const headerNames = sourceHeaderNames(profile)
+  const headerNames = sourceHeaderNames(profile, { includeAuth: apiKeyEnv === undefined })
   // OpenAI Responses gateways keep Codex-shaped shaping; every other wire
   // protocol (openai-completions, anthropic-messages, google-generative-ai)
   // must forward through the registered upstream DSH adapter instead of
   // posting a Responses body to an endpoint that does not speak it.
   const transport = subscription
     ? 'responses'
-    : api !== undefined && !isResponsesProtocol(api)
+    : api === undefined || !isResponsesProtocol(api)
       ? 'chat-completions'
       : 'responses'
   const keylessMode = !subscription && baseURL !== undefined && apiKeyEnv === undefined
@@ -129,7 +142,9 @@ function sourceMetadata(id, provider, profile) {
     ...(keylessMode === undefined ? {} : { credentialMode: keylessMode }),
     ...(baseURL === undefined ? {} : { baseURL }),
     ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }),
-    auto: subscription || (baseURL !== undefined && (apiKeyEnv !== undefined || keylessMode !== undefined)),
+    auto: subscription || transport === 'chat-completions'
+      ? true
+      : baseURL !== undefined && (apiKeyEnv !== undefined || keylessMode !== undefined),
   }
 }
 
@@ -165,10 +180,14 @@ async function subscriptionAccount(ctx) {
     if (typeof credentials.readRecord === 'function') {
       const record = await credentials.readRecord('codex-subscription/accounts')
       if (record !== undefined && record !== null) {
-        const payload = record?.payload
-        if (record.kind !== 'grant' || !payload || !Array.isArray(payload.accounts)) return { signedIn: false }
+        let payload
+        try {
+          payload = validateSubscriptionVaultRecord(record)
+        } catch {
+          return { signedIn: false }
+        }
         const account = payload.accounts.find((candidate) => candidate?.id === payload.activeId)
-        if (!account?.credential || typeof account.credential.expires !== 'number') return { signedIn: false }
+        if (!account?.credential) return { signedIn: false }
         return {
           signedIn: true,
           email: typeof account.credential.email === 'string' ? account.credential.email : undefined,

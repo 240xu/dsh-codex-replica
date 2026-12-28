@@ -8595,6 +8595,12 @@ function canonicalizeHeaderValues(headers, placeholders, options = {}) {
         value = canonicalizeTurnMetadata(meta, placeholders, options)
       }
     }
+    // DSH requires adapter requests to append its attribution product token;
+    // compare the Codex protocol portion while leaving host attribution intact.
+    if (name === 'user-agent') {
+      const attributionAt = value.indexOf(' deepseek-harness/')
+      if (attributionAt >= 0) value = value.slice(0, attributionAt)
+    }
     out[name] = value
   }
   return out

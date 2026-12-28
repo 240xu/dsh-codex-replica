@@ -25,6 +25,17 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.9
+
+Fixes from multiple independent red-team cross-validation passes:
+
+- **Network and proxy robustness.** Adds CONNECT/TLS handshake (15s) and response-header (60s) timeouts so a stalled proxy fails over instead of hanging; raises the response text limit to 64 MiB with proper stream cancellation/cleanup (fixing truncated >4 MiB images/JSON and socket leaks); fixes abort-listener leaks on TLS handshake failure; strictly validates `Content-Length` truncation, chunked framing, 1xx interim responses, and the 128 KiB header limit; supports stacked `Content-Encoding`, zero-length/204 bodies, IPv6 proxy hosts, ArrayBuffer/URLSearchParams bodies, and rejects duplicate case-variant request headers; SSE parsing accepts CR-only line endings and stops after the first terminal event in a chunk; fixes swallowed non-200 body timeouts and empty `Retry-After` treated as zero.
+- **Secret redaction.** Centralizes `redactSecrets` for Authorization/Bearer/Basic, `x-api-key`, `api_key`, access/refresh tokens, cookies, URL userinfo, JWTs, and `sk-`/`ghp_`/`npm_` shapes across model/image/OAuth-refresh errors; binding scrubbing now covers deep nesting and common key variants plus URL userinfo; rejects baseURL/endpoint with control characters or embedded userinfo; reserves bridge-controlled source header names; disables API-key fetch redirects; rejects control characters in API keys.
+- **Settings and configuration.** Removes API-key-only fields leaked into subscription bindings; forwarded bindings no longer require or use baseURL/apiKeyEnv/credentialMode and hide those fields; sources without an explicit `api` default to forwarding; source provider rows use last-declaration semantics and skip disabled rows; source metadata exposes only relayable non-sensitive header names; account status shares strict vault validation; UI fixes for keyless advanced state, collapsed field errors, new field error mapping, ghost model allowlist summary, stale endpoint/model overrides on source switch, and stale apiKeyEnv; subscription bindings default upstreamProvider to `openai-codex` and provider cycles are rejected.
+- **Subscription and Codex alignment.** Fixes Cordis Proxy identity breaking `token_revoked` refresh and refresh locks; matches 3.6.5 revocation rules (`error.code ?? code`, no error.type-only, restrictions first); image generation marks 401 revocations; side/rewind/fork sessions are no longer classified as subagents; subagent state version/shape validation; timezone cache validation and pruning; refreshed JWT account metadata wins; vault label validation.
+- **Official Codex 429 behavior.** Subscription `usage_limit_reached` / `usage_not_included` use official fixed copy and are non-retryable without Retry-After; other 429s keep official retry-limit wording/retry; third-party API-key routes retain upstream usage wording.
+- **DSH attribution and 0.4.0-rc.1.** Attribution User-Agent resolves via realpath and `DSH_INSTALL_DIR`, including symlinked launches, and explicit `userAgent` no longer suppresses it; the official parity comparator excludes the DSH attribution suffix; `officialModelProfiles: false` also skips official default effort/clamp/RLite tool shape/verbosity and applies binding reasoningEffort; `reviewModel` respects the `models` allowlist.
+
 ## What's new · v0.2.8
 
 - **DSH 0.4.0-rc.1 strict compatibility fixes.** Treats `translation` as an auxiliary request purpose (no Codex persona, tools, or context injection); bridge adapters listen to `llm/adapters-updated` and resynchronize `retryPolicy` after upstream registration or policy changes, fixing registration-order policy loss.
@@ -48,7 +59,7 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 - **Keeps the simplified settings from 0.2.4.** Choose a source provider and check models; route ID, display name, auth, base URL, credential reference, and protocol shaping are derived automatically under **Advanced settings**. Only ChatGPT Subscription defaults to all models connected; other sources start unselected and disabled, enabling on check and disabling on clear.
 - **Keeps strict protocol and Hooks alignment.** Protocol UUIDv7, Hooks event order and stdin, shadow transcripts, Code Mode, and parallel-tool fixes remain; see [docs/PARITY.md](docs/PARITY.md) for known residuals and verification records.
 
-**Offline verification:** 1283 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
+**Offline verification:** 1323 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
@@ -121,7 +132,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.8
+   @240xu/dsh-codex-replica@0.2.9
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -133,7 +144,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -142,7 +153,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://r
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -395,7 +406,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

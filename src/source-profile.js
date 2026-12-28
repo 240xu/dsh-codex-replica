@@ -10,12 +10,9 @@ const FLAT_PROFILE_FIELDS = [
   'baseURL',
   'apiKeyEnv',
   'displayName',
-  'models',
   'modelOverrides',
   'compat',
   'headers',
-  'reasoningEfforts',
-  'retryPolicy',
 ]
 
 export function isPlainObject(value) {
@@ -52,10 +49,14 @@ function collectProfilesFromValue(value, out, depth = 0, fromProviderRow = false
 export function collectProviderProfiles(rows) {
   const profiles = new Map()
   for (const row of Array.isArray(rows) ? rows : []) {
+    if (row?.entry?.disabled === true) continue
     const fromProviderRow = row?.entry?.options?.name === PI_AI_PROVIDER_ROW
-    collectProfilesFromValue(row?.inherited, profiles, 0, fromProviderRow)
-    collectProfilesFromValue(row?.override, profiles, 0, fromProviderRow)
-    collectProfilesFromValue(row?.entry?.options?.config, profiles, 0, fromProviderRow)
+    const rowProfiles = new Map()
+    collectProfilesFromValue(row?.inherited, rowProfiles, 0, fromProviderRow)
+    collectProfilesFromValue(row?.override, rowProfiles, 0, fromProviderRow)
+    collectProfilesFromValue(row?.entry?.options?.config, rowProfiles, 0, fromProviderRow)
+    // A later declaration of the same route replaces the earlier profile.
+    for (const [id, profile] of rowProfiles) profiles.set(id, profile)
   }
   return profiles
 }
@@ -92,14 +93,38 @@ const BRIDGE_CONTROLLED_HEADERS = new Set([
   'accept',
   'accept-encoding',
   'user-agent',
+  'originator',
+  'session-id',
+  'thread-id',
+  'x-client-request-id',
+  'cookie',
+  'set-cookie',
+  'transfer-encoding',
+  'upgrade',
+  'te',
+  'trailer',
+  'proxy-authorization',
 ])
 const AUTH_HEADERS = new Set(['authorization', 'x-api-key', 'api-key'])
+
+function isReservedSourceHeader(name) {
+  const lower = name.toLowerCase()
+  return BRIDGE_CONTROLLED_HEADERS.has(lower)
+    || lower.startsWith('x-codex-')
+    || lower.startsWith('x-openai-')
+    || lower.startsWith('x-dsh-')
+}
 
 function validateHeader(name, value) {
   if (!HEADER_NAME.test(name)) {
     throw new Error(`codex-replica: source header name "${name.slice(0, 80)}" is invalid`)
   }
-  if (typeof value !== 'string' || /[\r\n\u0000-\u001f\u007f]/.test(value)) {
+  if (typeof value !== 'string') {
+    throw new Error(`codex-replica: source header "${name}" contains an invalid value`)
+  }
+  try {
+    new Headers([[name, value]])
+  } catch {
     throw new Error(`codex-replica: source header "${name}" contains an invalid value`)
   }
   return value
@@ -112,20 +137,28 @@ function validateHeader(name, value) {
  */
 export function sourceRequestHeaderEntries(profile, credentialMode = 'bearer') {
   if (!isPlainObject(profile?.headers)) return []
-  const entries = []
+  const entries = new Map()
   for (const [name, value] of Object.entries(profile.headers)) {
     if (typeof name !== 'string' || name.length === 0) continue
     const lower = name.toLowerCase()
-    if (BRIDGE_CONTROLLED_HEADERS.has(lower)) continue
+    if (isReservedSourceHeader(name)) continue
     if (credentialMode !== 'source-headers' && AUTH_HEADERS.has(lower)) continue
-    entries.push([name, validateHeader(name, value)])
+    entries.set(lower, [name, validateHeader(name, value)])
   }
-  return entries
+  return [...entries.values()]
 }
 
-export function sourceHeaderNames(profile) {
+export function sourceHeaderNames(profile, { includeAuth = true } = {}) {
   if (!isPlainObject(profile?.headers)) return []
-  return Object.keys(profile.headers)
-    .filter((name) => typeof name === 'string' && name.length > 0)
+  return Object.entries(profile.headers)
+    .filter(([name, value]) => {
+      if (typeof name !== 'string' || name.length === 0 || !HEADER_NAME.test(name)) return false
+      if (typeof value !== 'string') return false
+      const lower = name.toLowerCase()
+      if (isReservedSourceHeader(name)) return false
+      if (!includeAuth && AUTH_HEADERS.has(lower)) return false
+      return true
+    })
+    .map(([name]) => name)
     .sort()
 }

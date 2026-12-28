@@ -364,6 +364,9 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
         model: effectiveModel,
       }
       if (reviewModel !== undefined) {
+        if (!bindingModelAllowed(config, reviewModel)) {
+          throw new Error(`codex-replica: reviewModel "${String(reviewModel)}" is not allowed by this provider binding`)
+        }
         if (effectiveEffort === undefined) delete upstreamOptions.reasoningEffort
         else upstreamOptions.reasoningEffort = effectiveEffort
       }

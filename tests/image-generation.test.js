@@ -573,3 +573,30 @@ test('image generation appends DSH attribution to the default user agent', async
   assert.match(calls[0].init.headers['user-agent'], /^codex_exec\/0\.179\.0 \(/)
   assert.ok(calls[0].init.headers['user-agent'].endsWith('deepseek-harness/9.9.9 (+https://example.test)'))
 })
+
+test('image generation redacts upstream secrets and reports revoked tokens', async () => {
+  const revoked = []
+  const deps = {
+    sessionId: 'sess-image-revoked',
+    callId: 'call-image-revoked',
+    baseURL: 'https://chatgpt.com/backend-api',
+    originator: 'codex_exec',
+    auth: { access: 'image-access-token', accountId: 'acct-1', planType: 'plus' },
+    proxy: new URL('http://127.0.0.1:27891'),
+    signal: new AbortController().signal,
+    noteTokenRevoked: (access) => revoked.push(access),
+    fetchImpl: async () => new Response(JSON.stringify({
+      error: { code: 'token_revoked', message: 'bad key sk-image-SECRET123 and device limit' },
+    }), { status: 401, headers: { 'content-type': 'application/json' } }),
+  }
+  let caught
+  try {
+    await runImageGeneration({ prompt: 'paint' }, deps)
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught)
+  assert.doesNotMatch(caught.message, /sk-image-SECRET123/)
+  assert.match(caught.message, /REDACTED/)
+  assert.deepEqual(revoked, ['image-access-token'])
+})

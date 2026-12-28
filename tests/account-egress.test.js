@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   SUBSCRIPTION_LEGACY_REFS,
@@ -626,4 +626,24 @@ test('image generation uses an available agent subagent header when session look
   } finally {
     unregisterSubscriptionProviderConfig(PROVIDER)
   }
+})
+
+test('subagent proxy state rejects wrong versions and array-shaped maps', async () => {
+  const { subagentProxyStatePath, subagentProxyIndexForSession, resetSubagentProxyAssignmentsForTest } = await import('../src/subagent-proxy.js')
+  const file = subagentProxyStatePath()
+  await mkdir(join(process.env.DSH_HOME, 'state', 'codex-replica'), { recursive: true })
+  for (const invalid of [
+    { version: 999, assignments: { 'child-v': 4 }, nextByRoot: { root: 2 } },
+    { version: 1, assignments: [0, 7], nextByRoot: { root: 2 } },
+    { version: 1, assignments: { 'child-a': 5 }, nextByRoot: [0, 2] },
+  ]) {
+    await writeFile(file, JSON.stringify(invalid))
+    resetSubagentProxyAssignmentsForTest()
+    // reset marks the cache loaded; writing a new record requires a fresh process view.
+    const fresh = await import(`../src/subagent-proxy.js?invalid=${Math.random()}`)
+    assert.equal(fresh.subagentProxyIndexForSession('child-v'), undefined)
+    assert.equal(fresh.subagentProxyIndexForSession('0'), undefined)
+  }
+  await rm(file, { force: true })
+  resetSubagentProxyAssignmentsForTest()
 })

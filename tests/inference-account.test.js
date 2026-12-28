@@ -157,3 +157,23 @@ test('pinned account sidecars match native key hashing when createdAt is absent'
     'account-legacy',
   )
 })
+
+test('children.json only applies to real subagent sessions, not side or rewind forks', async () => {
+  const { dir, root } = await profileWithInferenceDir()
+  await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'account-C' }))
+  const ctx = { get() { return undefined } }
+  for (const origin of ['side', 'rewind', 'user']) {
+    assert.equal(resolvePinnedSubscriptionAccount(ctx, {
+      sessionId: `fork-${origin}`,
+      header: { origin, parentSession: 'parent-1', createdAt: 1_700_000_000_000 },
+      profileDir: dir,
+      env: {},
+    }), undefined, origin)
+  }
+  assert.equal(resolvePinnedSubscriptionAccount(ctx, {
+    sessionId: 'child-real',
+    header: { origin: 'subagent', parentSession: 'parent-1', createdAt: 1_700_000_000_000 },
+    profileDir: dir,
+    env: {},
+  }), 'account-C')
+})

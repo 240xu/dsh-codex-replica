@@ -1,7 +1,31 @@
 // Resolve the harness attribution User-Agent required by DSH providers without
 // importing a host-private package from the profile's module graph.
 
+import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { join } from 'node:path'
+
+function hostAnchorCandidates(seed) {
+  const anchors = []
+  const add = (value) => {
+    if (typeof value !== 'string' || value.length === 0) return
+    let resolved = value
+    try {
+      resolved = realpathSync(value)
+    } catch {
+      // Keep the raw path as a last-resort anchor.
+    }
+    if (!anchors.includes(resolved)) anchors.push(resolved)
+  }
+  add(seed)
+  const installDir = process.env.DSH_INSTALL_DIR
+  if (typeof installDir === 'string' && installDir.length > 0) {
+    add(join(installDir, 'lib', 'bin.js'))
+    add(join(installDir, 'package.json'))
+    add(join(installDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
+  }
+  return anchors
+}
 
 /**
  * Read `attributionHeaders()` from the running host's `@deepseek-ai/dsh-llm`
@@ -10,17 +34,24 @@ import { createRequire } from 'node:module'
  * @returns {string|undefined} the host attribution User-Agent, or undefined when unavailable.
  */
 export function hostAttributionUserAgent({ anchor = process.argv[1] } = {}) {
-  if (typeof anchor !== 'string' || anchor.length === 0) return undefined
-  try {
-    const require = createRequire(anchor)
-    const resolved = require.resolve('@deepseek-ai/dsh-llm')
-    const mod = require(resolved)
-    const headers = typeof mod?.attributionHeaders === 'function' ? mod.attributionHeaders() : undefined
+  for (const candidate of hostAnchorCandidates(anchor)) {
+    let mod
+    try {
+      const require = createRequire(candidate)
+      const resolved = require.resolve('@deepseek-ai/dsh-llm')
+      mod = require(resolved)
+    } catch {
+      continue
+    }
+    if (typeof mod?.attributionHeaders !== 'function') continue
+    // Resolution failures mean this anchor cannot host the package; a throw from
+    // the resolved host module is a host configuration error (for example an
+    // invalid DSH_USER_AGENT_SUFFIX) and must not silently drop attribution.
+    const headers = mod.attributionHeaders()
     const userAgent = headers?.['user-agent']
     return typeof userAgent === 'string' && userAgent.length > 0 ? userAgent : undefined
-  } catch {
-    return undefined
   }
+  return undefined
 }
 
 /**

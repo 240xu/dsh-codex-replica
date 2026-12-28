@@ -108,6 +108,7 @@ import {
   resolveMcpToolCallName,
 } from './mcp-tools.js'
 import {
+  isSubscriptionTokenRevokedBody,
   noteSubscriptionTokenRevoked,
   proxyFetch,
   proxyFetchWithCandidates,
@@ -127,6 +128,7 @@ import { serviceTierForSession, spawnedAgentSettings } from './multi-agent-runti
 import * as multiAgentConfigModule from './multi-agent-config.js'
 import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING, CODEX_TURN_STATE_HEADER } from './codex-headers.js'
 import { attributionUserAgentFor, mergeUserAgentAttribution } from './host-attribution.js'
+import { redactSecrets } from './redaction.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
 // loadable (HMR can re-import this file before exec-sessions is evicted).
@@ -1331,8 +1333,15 @@ export function apiKeyResponsesEndpoint(config = {}) {
   if (endpoint.length > 0) return endpoint.replace(/\/+$/, '')
   const base = typeof config.baseURL === 'string' ? config.baseURL.trim().replace(/\/+$/, '') : ''
   if (base.length === 0) return ''
-  if (base.endsWith('/responses')) return base
-  return `${base}/responses`
+  try {
+    const url = new URL(base)
+    const path = url.pathname.replace(/\/+$/, '')
+    if (!path.endsWith('/responses')) url.pathname = `${path}/responses`
+    return url.href
+  } catch {
+    if (base.endsWith('/responses')) return base
+    return `${base}/responses`
+  }
 }
 
 const FORK_INCREMENTAL_TOOLS_UPDATE = 'This is an incremental tools update. Previously declared tools remain available for direct calls unless explicitly marked unavailable. If a tool is redefined here, its latest definition replaces the earlier one.'
@@ -1373,9 +1382,10 @@ function incrementalAdditionalTools(parentInput, childTools) {
 function buildAuxiliaryResponsesRequest(options, config) {
   const catalogOptions = catalogOptionsFor(config)
   const modelProfile = profileFor(options.model, catalogOptions)
-  const rawEffort = options.reasoningEffort ?? modelProfile?.defaultReasoningLevel
-  const effort = normalizeReasoningEffortForModel(options.model, rawEffort, catalogOptions)
-  const wireEffort = resolveReasoningEffortForModel(options.model, effort, catalogOptions)
+  const optOut = config.officialModelProfiles === false
+  const rawEffort = options.reasoningEffort ?? (optOut ? undefined : modelProfile?.defaultReasoningLevel)
+  const effort = optOut ? rawEffort : normalizeReasoningEffortForModel(options.model, rawEffort, catalogOptions)
+  const wireEffort = optOut ? effort : resolveReasoningEffortForModel(options.model, effort, catalogOptions)
   const input = []
   const leading = []
   let index = 0
@@ -1436,7 +1446,7 @@ function buildAuxiliaryResponsesRequest(options, config) {
     store: false,
     include: ['reasoning.encrypted_content'],
     reasoning: wireEffort == null ? {} : { effort: wireEffort },
-    text: { verbosity: 'low' },
+    ...(optOut ? {} : { text: { verbosity: 'low' } }),
     ...(options.sessionId === undefined ? {} : { prompt_cache_key: String(protocolUuid(String(options.sessionId))) }),
     ...(options.maxTokens === undefined ? {} : { max_output_tokens: options.maxTokens }),
     ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
@@ -1471,6 +1481,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const modelProfile = config.__modelProfile !== undefined && reviewModel === undefined
     ? config.__modelProfile
     : (reviewProfile?.profile ?? profileFor(effectiveModel, catalogOptions))
+  const optOut = config.officialModelProfiles === false
   const tokenBudgetConfig = resolveTokenBudgetForModel(effectiveModel, { config })
   const tokenBudgetProfile = tokenBudgetConfig === undefined
     ? undefined
@@ -1478,7 +1489,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const tokenBudgetContextEnabled = tokenBudgetConfig !== undefined
     && tokenBudgetProfile?.contextWindow !== undefined
   const useResponsesLite = config.responsesLite === true
-    || (config.responsesLite !== false && modelProfile?.useResponsesLite === true)
+    || (!optOut && config.responsesLite !== false && modelProfile?.useResponsesLite === true)
   const rlite = useResponsesLite ? loadGpt6Assets(effectiveModel, catalogOptions) : undefined
   const windowBaseModel = typeof config.__windowBaseModel === 'string' && config.__windowBaseModel.length > 0
     ? config.__windowBaseModel
@@ -1723,7 +1734,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     return textMatches[0] ?? pool[0] ?? candidates[0]
   })()
   // Codex omits reasoning.effort when neither the turn nor the catalog sets it.
-  const defaultEffort = modelProfile?.defaultReasoningLevel ?? undefined
+  const defaultEffort = optOut ? undefined : (modelProfile?.defaultReasoningLevel ?? undefined)
   const requestedEffort = config.__reasoningEffortDefaulted === true ? undefined : options.reasoningEffort
   const compactionEffort = isCompaction && typeof config.__compactionEffort === 'string'
     && config.__compactionEffort.length > 0
@@ -1734,6 +1745,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     : []
   const effortSupported = (candidate) => {
     if (typeof candidate !== 'string' || candidate.length === 0) return false
+    if (optOut) return true
     if (modelProfile?.synthetic === true) return true
     return supportedLevels.includes(candidate)
   }
@@ -1754,8 +1766,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     })
   let rawEffort = adjustedEffort ?? defaultEffort
   if (isCompaction && !effortSupported(rawEffort)) rawEffort = undefined
-  const effort = normalizeReasoningEffortForModel(effectiveModel, rawEffort, catalogOptions)
-  const wireEffort = resolveReasoningEffortForModel(effectiveModel, effort, catalogOptions)
+  const effort = optOut ? rawEffort : normalizeReasoningEffortForModel(effectiveModel, rawEffort, catalogOptions)
+  const wireEffort = optOut ? effort : resolveReasoningEffortForModel(effectiveModel, effort, catalogOptions)
   const windowBaseEffort = typeof config.__windowBaseEffort === 'string' && config.__windowBaseEffort.length > 0
     ? config.__windowBaseEffort
     : effort
@@ -3423,10 +3435,10 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     input,
     tool_choice: 'auto',
     parallel_tool_calls: rlite === undefined,
-    reasoning: buildReasoningField(modelProfile, wireEffort, rlite === undefined ? undefined : 'all_turns'),
+    reasoning: buildReasoningField(optOut ? undefined : modelProfile, wireEffort, rlite === undefined ? undefined : 'all_turns'),
     store: false,
     include: ['reasoning.encrypted_content'],
-    ...(modelProfile?.supportVerbosity === false
+    ...(optOut || modelProfile?.supportVerbosity === false
       ? {}
       : { text: { verbosity: rlite === undefined ? 'low' : (modelProfile?.defaultVerbosity ?? 'low') } }),
   }
@@ -3914,12 +3926,8 @@ function mapUsage(usage) {
 }
 
 const CONTEXT_OVERFLOW_PATTERN = /context[_ ]length|context[_ ]window|maximum context|too many tokens|token limit|context_length_exceeded|context window exceeded/i
-
-function redactSecrets(text) {
-  return String(text ?? '')
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(/(authorization\s*[:=]\s*)["']?[^\s"',;]+/gi, '$1[REDACTED]')
-}
+const OFFICIAL_USAGE_LIMIT_MESSAGE = 'You’ve hit your usage limit. Try again later.'
+const OFFICIAL_USAGE_NOT_INCLUDED_MESSAGE = 'To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.'
 
 function failureCodeFor({ code, errorCode, message, status }) {
   const rawCode = typeof errorCode === 'string' ? errorCode.toLowerCase() : ''
@@ -3990,31 +3998,40 @@ function formatRetryAtUtc(headers, retryAfterMs) {
 function retryAfterMsFromHeaders(headers) {
   if (headers === undefined || headers === null) return undefined
   const rawMs = headers.get?.('retry-after-ms')
-  if (rawMs !== null && rawMs !== undefined) {
-    const value = Number(rawMs)
+  if (rawMs !== null && rawMs !== undefined && String(rawMs).trim().length > 0) {
+    const value = Number(String(rawMs).trim())
     if (Number.isFinite(value) && value >= 0) return Math.trunc(value)
   }
   const raw = headers.get?.('retry-after')
   if (raw === null || raw === undefined) return undefined
-  const seconds = Number(raw)
+  const trimmed = String(raw).trim()
+  if (trimmed.length === 0) return undefined
+  const seconds = Number(trimmed)
   if (Number.isFinite(seconds) && seconds >= 0) return Math.trunc(seconds * 1000)
-  const timestamp = Date.parse(raw)
+  const timestamp = Date.parse(trimmed)
   if (Number.isFinite(timestamp)) return Math.max(0, timestamp - Date.now())
   return undefined
 }
 
 async function resolveApiKey(ctx, ref) {
+  const validated = (value) => {
+    const key = value.trim()
+    if (/[\u0000-\u001f\u007f]/.test(key)) {
+      throw new Error(`codex-replica: credential ${ref} contains invalid control characters`)
+    }
+    return key
+  }
   const credentials = ctx.get('credentials')
   if (credentials !== undefined) {
     try {
       const hit = await credentials.resolve(ref)
-      if (hit?.value && hit.value.trim().length > 0) return hit.value.trim()
+      if (hit?.value && hit.value.trim().length > 0) return validated(hit.value)
     } catch {
       // fall through to env
     }
   }
   const env = process.env[ref]
-  if (env && env.trim().length > 0) return env.trim()
+  if (env && env.trim().length > 0) return validated(env)
   throw new Error(`codex-replica: no credential for ${ref}`)
 }
 
@@ -4253,6 +4270,13 @@ export async function* streamResponses(ctx, options, config = {}) {
   if (!bindingModelAllowed(config, options?.model)) {
     yield failureChunk(`codex-replica: model "${String(options?.model)}" is not allowed by this provider binding`, options?.signal)
     return
+  }
+  if (!isAuxiliaryRequestPurpose(options?.purpose) && isReviewTurnMessages(options?.messages)) {
+    const reviewModel = resolveReviewModel(config)
+    if (reviewModel !== undefined && !bindingModelAllowed(config, reviewModel)) {
+      yield failureChunk(`codex-replica: reviewModel "${String(reviewModel)}" is not allowed by this provider binding`, options?.signal)
+      return
+    }
   }
   const baseCatalogOptions = catalogOptionsFor(config)
   const pinnedCatalog = snapshotModelCatalog(baseCatalogOptions)
@@ -4718,9 +4742,10 @@ export async function* streamResponses(ctx, options, config = {}) {
   const modelIsResponsesLite = reviewTurn && reviewModelForHeader !== undefined
     ? resolveReviewModelProfile(reviewModelForHeader, catalogOptions).profile.useResponsesLite === true
     : requiresResponsesLite(body.model, catalogOptions)
+  const optOut = config.officialModelProfiles === false
   const responsesLite = !auxiliary
     && (config.responsesLite === true
-      || (config.responsesLite !== false && modelIsResponsesLite))
+      || (!optOut && config.responsesLite !== false && modelIsResponsesLite))
   if (subscription) {
     let proxy
     try {
@@ -4767,8 +4792,8 @@ export async function* streamResponses(ctx, options, config = {}) {
       ...(credentialMode === 'bearer' ? { Authorization: `Bearer ${apiKey}` } : {}),
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
-      'User-Agent': config.userAgent || mergeUserAgentAttribution(
-        codexUserAgent({ originator }),
+      'User-Agent': mergeUserAgentAttribution(
+        config.userAgent || codexUserAgent({ originator }),
         attributionUserAgentFor(config),
       ),
       'Accept-Encoding': CODEX_ACCEPT_ENCODING,
@@ -4782,6 +4807,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       headers: requestHeaders,
       body: JSON.stringify(body),
       signal: combinedSignal,
+      ...(subscription ? {} : { redirect: 'error' }),
     })
   } catch (error) {
     clearIdle()
@@ -4799,27 +4825,33 @@ export async function* streamResponses(ctx, options, config = {}) {
     try {
       text = await response.text()
     } catch {
-      // ignore
+      // The caller's abort or the idle timer may cancel a stalled error body.
     }
     clearIdle()
+    if (options.signal?.aborted) {
+      yield failChunk('aborted', options.signal)
+      return
+    }
+    if (idleTimedOut) {
+      yield failChunk('Responses request timed out', options.signal, { timeout: true })
+      return
+    }
     const retryAfterMs = retryAfterMsFromHeaders(response.headers)
     const redacted = redactSecrets(text).slice(0, 1200)
     let upstreamCode
     let upstreamType
     let upstreamMessage
-    let revokedToken = false
     try {
       const parsed = JSON.parse(text)
       const error = parsed?.error ?? parsed
       if (typeof error?.code === 'string') upstreamCode = error.code
       if (typeof error?.type === 'string') upstreamType = error.type
       if (typeof error?.message === 'string') upstreamMessage = error.message
-      revokedToken = response.status === 401
-        && (error?.code === 'token_revoked' || error?.type === 'token_revoked' || parsed?.code === 'token_revoked')
     } catch {
       // Non-JSON error body; fall back to the raw truncated text.
     }
-    if (revokedToken && subscription && typeof subscriptionAuth?.access === 'string') {
+    const revokedToken = subscription && isSubscriptionTokenRevokedBody(response.status, text)
+    if (revokedToken && typeof subscriptionAuth?.access === 'string') {
       try {
         noteSubscriptionTokenRevoked(ctx?.get?.('credentials'), subscriptionAuth.access)
       } catch {
@@ -4827,22 +4859,37 @@ export async function* streamResponses(ctx, options, config = {}) {
       }
     }
     const errorTag = `${upstreamCode ?? ''} ${upstreamType ?? ''}`
-    const usageLimitMessage = response.status === 429 && upstreamMessage !== undefined
+    // Official Codex 0.179 handles these two ChatGPT plan limits directly
+    // without retrying, using fixed user-facing copy and ignoring Retry-After.
+    const usageLimitReached = /(?:^|\b)usage_limit_reached(?:\b|$)/i.test(errorTag)
+    const usageNotIncluded = /(?:^|\b)usage_not_included(?:\b|$)/i.test(errorTag)
+    const officialLimitMessage = subscription && response.status === 429
+      ? (usageLimitReached ? OFFICIAL_USAGE_LIMIT_MESSAGE : usageNotIncluded ? OFFICIAL_USAGE_NOT_INCLUDED_MESSAGE : undefined)
+      : undefined
+    // Third-party API-key gateways keep their upstream usage-limit wording.
+    const usageLimitMessage = !subscription && response.status === 429 && upstreamMessage !== undefined
       && /usage.?limit|quota|limit_reached|rate.?limit/i.test(errorTag)
-    const retryLimitMessage = response.status === 429
+    const retryLimitMessage = response.status === 429 && officialLimitMessage === undefined
       ? retryAfterMs !== undefined
         ? `exceeded retry limit, last status: 429 Too Many Requests. Try again at ${formatRetryAtUtc(response.headers, retryAfterMs)} UTC.`
         : 'exceeded retry limit, last status: 429 Too Many Requests. Try again later. If this keeps happening, check your provider\'s rate limits.'
       : undefined
-    const messageOverride = (usageLimitMessage ? upstreamMessage : undefined) ?? retryLimitMessage ?? (upstreamMessage === undefined
+    const messageOverride = officialLimitMessage
+      ?? (usageLimitMessage ? upstreamMessage : undefined)
+      ?? retryLimitMessage
+      ?? (upstreamMessage === undefined
       ? undefined
       : response.status >= 500
         ? `stream disconnected before completion: ${upstreamMessage}`
         : upstreamMessage)
+    const retryAfterForFailure = officialLimitMessage === undefined ? retryAfterMs : undefined
+    const failureCode = officialLimitMessage !== undefined
+      ? 'PI_AI_ERROR'
+      : response.status === 429 && retryAfterMs === undefined ? 'PI_AI_ERROR' : undefined
     yield failChunk(`Responses error ${response.status}: ${redacted}`, options.signal, {
       status: response.status,
-      ...(response.status === 429 && retryAfterMs === undefined ? { code: 'PI_AI_ERROR' } : {}),
-      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      ...(failureCode !== undefined ? { code: failureCode } : {}),
+      ...(retryAfterForFailure !== undefined ? { retryAfterMs: retryAfterForFailure } : {}),
       ...(upstreamCode !== undefined || upstreamType !== undefined
         ? { errorCode: upstreamCode ?? upstreamType }
         : {}),
@@ -5466,30 +5513,60 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
     return false
   }
+  const nextLine = (final = false) => {
+    if (buffer.length === 0) return null
+    let index = -1
+    for (let position = 0; position < buffer.length; position += 1) {
+      if (buffer[position] === '\n' || buffer[position] === '\r') {
+        index = position
+        break
+      }
+    }
+    if (index === -1) return null
+    let next = index + 1
+    if (buffer[index] === '\r') {
+      if (next === buffer.length && !final) return null
+      if (buffer[next] === '\n') next += 1
+    }
+    const line = buffer.slice(0, index)
+    buffer = buffer.slice(next)
+    return line
+  }
   try {
     while (!finished && !stop) {
       const { value, done } = await Promise.race([reader.read(), abortPromise])
       if (done) break
       resetIdle()
       buffer += decoder.decode(value, { stream: true })
-      let newline
-      while ((newline = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, newline)
-        buffer = buffer.slice(newline + 1)
+      let line
+      while (!finished && (line = nextLine(false)) !== null) {
         const ended = consumeLine(line)
         while (chunks.length > 0) yield chunks.shift()
-        if (ended) break
+        if (ended) {
+          stop = true
+          break
+        }
       }
-      if (stop) break
+      if (stop || finished) break
     }
-    if (!stop) {
+    if (!stop && !finished) {
       buffer += decoder.decode()
-      if (buffer.length > 0) {
+      let line
+      while (!finished && (line = nextLine(true)) !== null) {
+        const ended = consumeLine(line)
+        while (chunks.length > 0) yield chunks.shift()
+        if (ended) {
+          stop = true
+          break
+        }
+      }
+      if (!stop && !finished && buffer.length > 0) {
         const ended = consumeLine(buffer)
+        buffer = ''
         while (chunks.length > 0) yield chunks.shift()
         if (ended) stop = true
       }
-      if (!stop && dataLines.length > 0) {
+      if (!stop && !finished && dataLines.length > 0) {
         dispatch(dataLines.join('\n'))
         dataLines = []
         while (chunks.length > 0) yield chunks.shift()
@@ -5497,7 +5574,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     while (chunks.length > 0) yield chunks.shift()
     if (!finished) {
-      yield failChunk('WorkBuddy Responses stream ended before response.completed', options.signal, { streamClosed: true })
+      yield failChunk('Responses stream ended before response.completed', options.signal, { streamClosed: true })
     }
   } catch (error) {
     while (chunks.length > 0) yield chunks.shift()
@@ -5587,6 +5664,16 @@ function normalizeOfficialRouteModelInfo(modelProfile, baseInfo, config = {}) {
   if (reasoning !== undefined) normalized.reasoning = reasoning
   else delete normalized.reasoning
   return normalized
+}
+
+function withBindingReasoning(config, info) {
+  const desired = typeof config?.reasoningEffort === 'string' && config.reasoningEffort.length > 0
+    ? config.reasoningEffort
+    : undefined
+  if (desired === undefined || info === null || typeof info !== 'object') return info
+  const efforts = Array.isArray(info.reasoning?.efforts) ? info.reasoning.efforts : []
+  if (!efforts.some((effort) => effort?.id === desired)) return info
+  return { ...info, reasoning: { ...info.reasoning, defaultEffort: desired } }
 }
 
 export function createCodexResponsesAdapter(ctx, config = {}) {
@@ -5716,7 +5803,7 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       // Synthetic/unknown models do not invent Codex catalog capabilities, but
       // the upstream DSH provider still owns its selectable reasoning levels.
       const normalizedInfo = modelProfile?.synthetic === true || config.officialModelProfiles === false
-        ? info ?? {}
+        ? withBindingReasoning(config, info ?? {})
         : normalizeOfficialRouteModelInfo(modelProfile, info ?? {}, config)
       const { reasoning: _discardedReasoning, ...baseInfo } = normalizedInfo
       return {

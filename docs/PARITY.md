@@ -230,8 +230,9 @@ global `fetch` (Node/undici), which injects `accept-language: *`,
 `connection: keep-alive`, and `sec-fetch-mode: cors`; `host` differs by mock
 port, and `content-length` is derived from the actual serialized body (checked
 for consistency rather than compared across differing opaque ID lengths).
-`user-agent` and `accept-encoding` are bundle-controlled and are compared
-exactly. The subscription route uses the bundle's HTTP/1.1 `proxyFetch`
+`user-agent` (except for the host-required `deepseek-harness/<ver>` attribution
+suffix, which the parity comparator strips from the DSH side) and
+`accept-encoding` are bundle-controlled and compared exactly. The subscription route uses the bundle's HTTP/1.1 `proxyFetch`
 (`Connection: close`) and now sends the same functional headers and
 `Accept-Encoding: zstd,gzip`.
 
@@ -2098,7 +2099,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 
 ### 验证记录
 
-- 离线全量测试：**1283/1283 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+- 离线全量测试：**1323/1323 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
   **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
 - DSH **0.4.0-rc.1** 双宿主兼容验收（`engines.dsh` 为 `^0.3.0-rc.3 || ^0.4.0-rc.1`，
   全部在隔离临时目录与隔离 `DSH_HOME` 运行，未改线上 profile / 服务）：
@@ -2148,6 +2149,22 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.9 多项交叉验证修复验收（2026-12-28/29）：
+  - 网络/代理：CONNECT/TLS/响应头超时、64 MiB 响应文本与流清理、TLS Abort 泄漏、Content-Length/chunked 严格校验、
+    1xx/128 KiB 头限制、多层 Content-Encoding、SSE 终态停止与 CR 换行、空 Retry-After、非 200 错误体超时、
+    IPv6 代理、重复大小写请求头；真实本地代理/TLS/分帧/泄漏测试覆盖。
+  - 安全/配置：集中化脱敏（模型/图片/OAuth 刷新错误）、深度与变体键名密钥剥离、URL userinfo/控制字符拒绝、
+    baseURL/endpoint query 无感拼接、来源 headers 保留控制头与禁止重定向、API Key 控制字符校验、来源行
+    last-wins 与 disabled 跳过、来源 header 元数据过滤、vault 严格校验、转发绑定不要求/不展示无效字段、
+    绑定循环检测、设置页 keyless 高级态/字段错误/错误映射/幽灵摘要/来源切换清理均为回归测试覆盖。
+  - 订阅/对齐：Cordis Proxy 身份下的撤销 token 追踪与全局刷新锁、3.6.5 兼容的 token_revoked 判定（含限制
+    文案优先与 type-only 不误判）、图片 401 撤销、side/rewind 非子代理、vault label 校验、刷新 JWT 元数据
+    覆盖、时区缓存校验/裁剪、subagent 状态版本校验；订阅 429 `usage_limit_reached`/`usage_not_included`
+    使用官方固定文案且不重试，其他 429 保持 retry-limit 行为（第三方 API-key 保留上游用量文案）。
+  - DSH 归因/0.4：realpath + DSH_INSTALL_DIR 解析、符号链接启动与显式 userAgent 仍保留归因；parity 比较
+    排除 DSH 归因附加段；`officialModelProfiles:false` 不再套用官方 effort/RLite/verbosity 并应用绑定
+    reasoningEffort；`reviewModel` 受 allowlist 约束。
+  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1323/1323 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3。
 - 0.2.8 严格兼容与增强验收（2026-12-28/29）：
   - DSH 0.4.0-rc.1：`purpose: 'translation'` 纳入 auxiliary，不再注入 Codex 角色/工具上下文；
     `llm/adapters-updated` 时重新同步上游 `retryPolicy`（覆盖注册顺序晚于上游的情况）；隔离的
@@ -2261,4 +2278,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1283 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1323 passing)

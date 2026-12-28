@@ -310,8 +310,9 @@ test('new bindings auto-fill from the source provider and only ChatGPT Subscript
   await ui.clickNode(advancedToggle())
   assert.equal(ui.findById('crb-0-provider').props.value, 'codex-replica-kimi')
   assert.equal(ui.findById('crb-0-transport').props.value, 'chat-completions')
-  assert.equal(ui.findById('crb-0-baseURL').props.value, 'https://kimi.example/v1')
-  assert.equal(ui.findById('crb-0-apiKeyEnv').props.value, 'KIMI_KEY')
+  assert.equal(ui.findById('crb-0-baseURL'), undefined, 'forwarded bindings hide unused endpoint fields')
+  assert.equal(ui.findById('crb-0-apiKeyEnv'), undefined)
+  assert.equal(ui.findById('crb-0-credentialMode'), undefined)
 
   await ui.change('crb-0-source', 'custom')
   assert.equal(ui.findById('crb-0-enabled').props.checked, false)
@@ -667,4 +668,213 @@ test('saving shows a short-lived saved status before settling back to clean', as
   await ui.runTimer(4000)
   assert.doesNotMatch(ui.text(), /已保存/)
   assert.match(ui.text(), /配置已是最新/)
+})
+
+test('loaded keyless bindings keep Advanced collapsed and toggle on the first click', async () => {
+  const binding = {
+    provider: 'codex-replica-localheaders',
+    upstreamProvider: 'localheaders',
+    displayName: 'Codex Replica · Local Headers',
+    transport: 'responses',
+    auth: 'api-key',
+    credentialMode: 'source-headers',
+    baseURL: 'http://127.0.0.1:9000/v1',
+    enabled: true,
+    models: ['local-model'],
+  }
+  const payload = {
+    ok: true,
+    writable: true,
+    bindings: [binding],
+    sources: [{
+      id: 'localheaders',
+      name: 'Local Headers',
+      auth: 'api-key',
+      api: 'openai-responses',
+      transport: 'responses',
+      credentialMode: 'source-headers',
+      baseURL: 'http://127.0.0.1:9000/v1',
+      hasHeaders: true,
+      headerNames: ['X-Local'],
+      auto: true,
+      models: [{ id: 'local-model', name: 'Local' }],
+    }],
+    account: { signedIn: false },
+  }
+  const ui = await mountClient({ payload, fetchImpl: async () => jsonResponse(payload) })
+  const advancedToggle = () => ui.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-advanced')[0]
+  assert.equal(advancedToggle().props['aria-expanded'], false)
+  assert.equal(ui.findById('crb-0-provider'), undefined)
+  await ui.clickNode(advancedToggle())
+  assert.equal(advancedToggle().props['aria-expanded'], true)
+  assert.equal(ui.findById('crb-0-credentialMode').props.value, 'source-headers')
+  await ui.clickNode(advancedToggle())
+  assert.equal(advancedToggle().props['aria-expanded'], false)
+})
+
+test('mapped field errors reopen an explicitly collapsed Advanced panel and map new fields', async () => {
+  const binding = {
+    provider: 'codex-replica-wbcn',
+    upstreamProvider: 'wbcn',
+    displayName: 'Codex Replica · WorkBuddy',
+    transport: 'responses',
+    auth: 'api-key',
+    baseURL: 'http://127.0.0.1:3298/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    credentialMode: 'bearer',
+    enabled: true,
+    models: ['gpt-5.5'],
+  }
+  const payload = {
+    ok: true,
+    writable: true,
+    bindings: [binding],
+    sources: [{
+      id: 'wbcn', name: 'WorkBuddy', auth: 'api-key', api: 'openai-responses', transport: 'responses',
+      baseURL: 'http://127.0.0.1:3298/v1', apiKeyEnv: 'WBCN_API_KEY', auto: true, models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }],
+    }],
+    account: { signedIn: false },
+  }
+  let serverError = 'bindings[0].credentialMode must be "bearer", "source-headers", or "none"'
+  const ui = await mountClient({
+    payload,
+    fetchImpl: async (_url, init = {}) => {
+      if (init.method === 'POST') return jsonResponse({ ok: false, error: serverError }, 400)
+      return jsonResponse(payload)
+    },
+  })
+  const advancedToggle = () => ui.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-advanced')[0]
+  await ui.clickNode(advancedToggle())
+  await ui.change('crb-0-credentialMode', 'none')
+  await ui.clickNode(advancedToggle())
+  assert.equal(advancedToggle().props['aria-expanded'], false)
+  await ui.clickButton('保存配置')
+  assert.equal(advancedToggle().props['aria-expanded'], true)
+  assert.equal(ui.findById('crb-0-credentialMode').props['aria-invalid'], 'true')
+  assert.doesNotMatch(ui.text(), /bindings\[0\]\.credentialMode/)
+
+  // Transport and subscription-combination errors map to the transport selector.
+  for (const message of [
+    'bindings[0].transport must be "responses", "chat-completions", or "forward"',
+    'bindings[0] with auth "subscription" requires transport "responses"',
+  ]) {
+    serverError = message
+    const other = await mountClient({
+      payload: { ...payload, bindings: [{ ...binding, transport: 'chat-completions' }] },
+      fetchImpl: async (_url, init = {}) => {
+        if (init.method === 'POST') return jsonResponse({ ok: false, error: serverError }, 400)
+        return jsonResponse({ ...payload, bindings: [{ ...binding, transport: 'chat-completions' }] })
+      },
+    })
+    await other.clickNode(other.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-advanced')[0])
+    await other.change('crb-0-displayName', 'changed')
+    await other.clickButton('保存配置')
+    assert.doesNotMatch(other.text(), /bindings\[0\]/, message)
+  }
+})
+
+test('model summary does not report all models when ghost allowlist IDs exist', async () => {
+  const binding = {
+    provider: 'codex-replica-wbcn',
+    upstreamProvider: 'wbcn',
+    displayName: 'Codex Replica · WorkBuddy',
+    transport: 'responses',
+    auth: 'api-key',
+    baseURL: 'https://workbuddy.sepic.space/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    enabled: true,
+    models: ['a', 'old'],
+  }
+  const payload = {
+    ok: true,
+    writable: true,
+    bindings: [binding],
+    sources: [{
+      id: 'wbcn', name: 'WorkBuddy', auth: 'api-key', api: 'openai-responses', transport: 'responses',
+      baseURL: 'https://workbuddy.sepic.space/v1', apiKeyEnv: 'WBCN_API_KEY', auto: true,
+      models: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }],
+    }],
+    account: { signedIn: false },
+  }
+  const ui = await mountClient({ payload, fetchImpl: async () => jsonResponse(payload) })
+  assert.doesNotMatch(ui.text(), /全部模型 · 2/)
+  assert.match(ui.text(), /已选 1\/2/)
+})
+
+test('changing source clears hidden endpoint and model override fields, and non-bearer mode clears stale apiKeyEnv', async () => {
+  const binding = {
+    provider: 'codex-replica-wbcn',
+    upstreamProvider: 'wbcn',
+    displayName: 'old',
+    transport: 'responses',
+    auth: 'api-key',
+    baseURL: 'https://old.example/v1',
+    apiKeyEnv: 'STALE_KEY',
+    credentialMode: 'source-headers',
+    endpoint: 'https://old.example/v1/responses',
+    officialModelProfiles: false,
+    sendMaxOutputTokens: true,
+    enabled: true,
+    models: ['gpt-5.5'],
+  }
+  const payload = {
+    ok: true,
+    writable: true,
+    bindings: [binding],
+    sources: [
+      {
+        id: 'wbcn', name: 'WorkBuddy', auth: 'api-key', api: 'openai-responses', transport: 'responses',
+        baseURL: 'https://workbuddy.sepic.space/v1', apiKeyEnv: 'WBCN_API_KEY', auto: true, models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }],
+      },
+      {
+        id: 'kimi', name: 'Kimi', auth: 'api-key', api: 'openai-completions', transport: 'chat-completions',
+        baseURL: 'https://kimi.example/v1', apiKeyEnv: 'KIMI_KEY', auto: true, models: [{ id: 'kimi', name: 'Kimi' }],
+      },
+    ],
+    account: { signedIn: false },
+  }
+  const posted = []
+  const ui = await mountClient({
+    payload,
+    fetchImpl: async (_url, init = {}) => {
+      if (init.method === 'POST') {
+        const body = JSON.parse(init.body)
+        posted.push(body)
+        return jsonResponse({ ok: true, saved: true, bindings: body.bindings })
+      }
+      return jsonResponse(payload)
+    },
+  })
+  const advancedToggle = () => ui.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-advanced')[0]
+  await ui.clickNode(advancedToggle())
+  // Switching to a forwarded source clears source-specific response overrides.
+  await ui.change('crb-0-source', 'kimi')
+  await ui.clickButton('保存配置')
+  assert.equal(posted.length, 1)
+  const forwarded = posted[0].bindings[0]
+  assert.equal(forwarded.transport, 'chat-completions')
+  assert.equal(Object.hasOwn(forwarded, 'endpoint'), false)
+  assert.equal(Object.hasOwn(forwarded, 'officialModelProfiles'), false)
+  assert.equal(Object.hasOwn(forwarded, 'sendMaxOutputTokens'), false)
+  assert.equal(forwarded.baseURL, undefined)
+  assert.equal(forwarded.apiKeyEnv, undefined)
+
+  // A response binding in source-headers mode must not retain a hidden apiKeyEnv.
+  const stalePayload = { ...payload, bindings: [{ ...binding, upstreamProvider: 'wbcn', transport: 'responses', credentialMode: 'source-headers', apiKeyEnv: 'STALE_KEY' }] }
+  const secondPosted = []
+  const third = await mountClient({
+    payload: stalePayload,
+    fetchImpl: async (_url, init = {}) => {
+      if (init.method === 'POST') {
+        const body = JSON.parse(init.body)
+        secondPosted.push(body)
+        return jsonResponse({ ok: true, saved: true, bindings: body.bindings })
+      }
+      return jsonResponse(stalePayload)
+    },
+  })
+  await third.clickNode(third.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-advanced')[0])
+  assert.equal(third.findById('crb-0-apiKeyEnv'), undefined)
+  await third.change('crb-0-credentialMode', 'bearer')
+  assert.equal(third.findById('crb-0-apiKeyEnv').props.value, '')
 })

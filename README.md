@@ -25,6 +25,17 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.9
+
+多项交叉验证（红队式）修复真实缺陷：
+
+- **网络与代理健壮性。** 新增 CONNECT/TLS 握手（15s）与响应头（60s）超时，代理挂死时能够触发主备 failover 而不再永久等待；响应文本上限提升到 64 MiB 并正确取消/清理流（修复 >4 MiB 图片与 JSON 被截断及 socket 泄漏）；修复 TLS 握手失败时的 Abort 监听器泄漏；严格校验 `Content-Length` 截断、chunked 分帧、1xx 中间响应与 128 KiB 响应头上限；支持 `Content-Encoding` 多层编码、`Content-Length: 0`/204 无体响应、IPv6 代理地址、ArrayBuffer/URLSearchParams 请求体并拒绝大小写重复请求头；SSE 解析支持仅 CR 换行并在首个终态事件后停止处理同块后续事件；修复非 200 错误体超时被吞、空 `Retry-After` 被当作 0 的问题。
+- **安全脱敏。** 集中化 `redactSecrets`：覆盖 Authorization/Bearer/Basic、`x-api-key`、`api_key`、access/refresh token、Cookie、URL userinfo、JWT、`sk-`/`ghp_`/`npm_` 等形态，并接入模型错误、图片错误与 OAuth 刷新错误；绑定递归剥离扩展到深度与常见变体键名（含 URL userinfo 脱敏）；拒绝含控制字符/内嵌 userinfo 的 baseURL 与 endpoint；来源 provider headers 禁止覆盖 `x-codex-*`/`x-openai-*`/`Originator`/`Session-Id` 等桥接控制头，API-key fetch 禁止跟随重定向以免泄露来源认证头；API Key 拒绝控制字符。
+- **配置与设置页。** 修复订阅绑定经 `...rest` 泄漏 API-key 专属字段；转发（chat-completions/forward）绑定不再要求/使用 baseURL、apiKeyEnv、credentialMode，设置页隐藏这些无效字段；未声明 `api` 的来源默认按转发处理；来源 provider 配置按最后声明生效并跳过 disabled 行；来源元数据只暴露实际可转发的非敏感 header 名称；订阅账号状态与运行时使用同一严格 vault 校验；设置页修复 keyless 绑定高级面板误展开、字段错误被折叠隐藏、新字段错误映射、幽灵模型 ID 摘要错误、切换来源残留 endpoint/模型覆盖字段、非 bearer 模式残留 apiKeyEnv 等问题；订阅绑定支持省略 upstreamProvider 时默认 `openai-codex`，并拒绝相互循环的绑定。
+- **订阅与 Codex 官方对齐。** 修复 Cordis `ctx.get()` 每次返回新 Proxy 导致 `token_revoked` 强制续期与刷新锁在真实运行中失效的问题；`token_revoked` 识别严格对齐 3.6.5（`error.code ?? code`、忽略 `error.type` 单独出现、账号限制文案优先）；图片生成 401 同样标记撤销 token；side/rewind/fork 会话不再被误判为子代理（不套用 `children.json` 与代理轮转）；subagent 状态校验版本/数组形状；时区缓存校验非法时区并按容量/时效裁剪；OAuth 刷新成功时以新 JWT 的 accountId/email 为准；固定账号 vault label 校验对齐。
+- **Codex 官方 429 行为。** 订阅路由的 `usage_limit_reached` / `usage_not_included` 使用官方固定文案且不重试（不携带 Retry-After）；其余 429 保持官方 retry-limit 文案与重试；第三方 API-key 路由仍保留上游用量文案。
+- **DSH 归因与 0.4.0-rc.1。** 归因 User-Agent 通过 realpath 与 `DSH_INSTALL_DIR` 解析，符号链接启动也能正确追加，且显式 `userAgent` 覆盖也不能抑制归因；官方 parity 比较忽略 DSH 归因附加段；`officialModelProfiles: false` 不再套用官方 default effort/clamp/RLite 工具形态/verbosity，并应用绑定的 reasoningEffort；`reviewModel` 同样受 `models` 白名单约束。
+
 ## 本版更新 · v0.2.8
 
 - **DSH 0.4.0-rc.1 严格兼容修复。** 将 `translation` 辅助请求纳入 auxiliary（不再注入 Codex 角色、工具与上下文）；桥接适配器监听 `llm/adapters-updated`，在上游注册或策略变化后重新同步 `retryPolicy`，修复注册顺序造成的策略丢失。
@@ -48,7 +59,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 - **保留 0.2.4 的设置页简化。** 只需选择来源供应商并勾选模型；路由 ID、显示名称、认证方式、Base URL、凭证引用与协议整形开关自动推导并收进「高级设置」。只有 ChatGPT Subscription 默认全选并接入，其他来源默认不选模型且不启用，勾选后自动启用、清空后自动停用。
 - **保留严格协议与 Hooks 对齐。** 包括协议 UUIDv7、Hooks 事件顺序与 stdin、影子 transcript、Code Mode 与并行工具修复等；已知残差与验证记录见 [docs/PARITY.md](docs/PARITY.md)。
 
-**离线验证：** 1283 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
+**离线验证：** 1323 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
@@ -121,7 +132,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.8
+   @240xu/dsh-codex-replica@0.2.9
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -133,7 +144,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -142,7 +153,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://r
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -393,7 +404,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

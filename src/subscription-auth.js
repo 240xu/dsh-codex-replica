@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto'
 import tls from 'node:tls'
 import { normalizeSubscriptionProxyUrl } from './account-proxy.js'
 import { requiresResponsesLite } from './model-profiles.js'
+import { redactSecrets } from './redaction.js'
 import {
   buildCodexResponseHeaders,
   buildCodexRoutingHintHeader,
@@ -36,19 +37,12 @@ export const SUBSCRIPTION_EXPIRY_SKEW_MS = 5 * 60 * 1000
 export const SUBSCRIPTION_PROXY_FILE = 'codex-subscription.proxy'
 
 const VAULT_VERSION = 1
-const tails = new WeakMap()
 const REVOKED_TOKEN_LIMIT = 256
-let revokedByCredentials = new WeakMap()
-
-function revokedTokenSet(credentials) {
-  if (credentials === null || typeof credentials !== 'object') return undefined
-  let set = revokedByCredentials.get(credentials)
-  if (set === undefined) {
-    set = new Set()
-    revokedByCredentials.set(credentials, set)
-  }
-  return set
-}
+// Cordis `ctx.get()` returns a fresh traceable Proxy on every call, so the
+// credential service object cannot key process-local state. One process serves
+// one credential vault; key revocations by token hash and serialize refreshes.
+const revokedTokens = new Set()
+let credentialTail = Promise.resolve()
 
 function tokenHash(access) {
   return createHash('sha256').update(String(access)).digest('hex')
@@ -57,19 +51,49 @@ function tokenHash(access) {
 /** Remember an access token the server rejected with `token_revoked`. */
 export function noteSubscriptionTokenRevoked(credentials, access) {
   if (typeof access !== 'string' || access.length === 0) return
-  const set = revokedTokenSet(credentials)
-  if (set === undefined) return
-  set.add(tokenHash(access))
-  while (set.size > REVOKED_TOKEN_LIMIT) set.delete(set.values().next().value)
+  revokedTokens.add(tokenHash(access))
+  while (revokedTokens.size > REVOKED_TOKEN_LIMIT) revokedTokens.delete(revokedTokens.values().next().value)
 }
 
 export function isSubscriptionTokenRevoked(credentials, access) {
-  if (typeof access !== 'string' || access.length === 0 || credentials === null || typeof credentials !== 'object') return false
-  return revokedByCredentials.get(credentials)?.has(tokenHash(access)) === true
+  if (typeof access !== 'string' || access.length === 0) return false
+  return revokedTokens.has(tokenHash(access))
 }
 
 export function resetRevokedSubscriptionTokensForTest() {
-  revokedByCredentials = new WeakMap()
+  revokedTokens.clear()
+}
+
+const RESTRICTION_MESSAGES = new Set([
+  'ChatGPT denied this request (HTTP 403). Check account access or contact OpenAI Support; signing in again may not resolve it.',
+  'ChatGPT does not allow this paid account on this device. Use another permitted account you own or contact OpenAI Support. Signing out or resetting usage does not clear this restriction.',
+  'ChatGPT blocked this purchase because too many subscriptions are associated with this card or device. Contact OpenAI Support if this is unexpected.',
+])
+
+function isRestrictionBody(message) {
+  if (typeof message !== 'string') return false
+  const text = message.trim().replace(/\s+/gu, ' ')
+  if (RESTRICTION_MESSAGES.has(text)) return true
+  if (/^Device limit reached[.!]?$/iu.test(text)) return true
+  return /^Too many subscriptions associated with this card or device\. We can[’']t complete this purchase\.$/u.test(text)
+}
+
+/**
+ * Recognize the native 3.6.5 `token_revoked` shape: `error.code ?? code`
+ * (never `error.type` alone), with known account restrictions taking
+ * precedence over status-based revocation handling.
+ */
+export function isSubscriptionTokenRevokedBody(status, bodyText) {
+  if (status !== 401) return false
+  let parsed
+  try {
+    parsed = JSON.parse(String(bodyText ?? ''))
+  } catch {
+    return false
+  }
+  const message = parsed?.error?.message ?? parsed?.detail?.message ?? parsed?.detail ?? parsed?.message
+  if (isRestrictionBody(message)) return false
+  return (parsed?.error?.code ?? parsed?.code) === 'token_revoked'
 }
 
 function credentialNeedsRefresh(credentials, credential, now) {
@@ -138,6 +162,13 @@ function assertVaultPayload(record) {
       throw new Error('ChatGPT subscription account vault contains duplicate account ids')
     }
     ids.add(account.id)
+    if (typeof account.label !== 'string') {
+      throw new Error('ChatGPT subscription account vault contains a malformed account label')
+    }
+    const label = account.label.trim().replace(/\s+/gu, ' ')
+    if (label.length === 0 || label.length > 48) {
+      throw new Error('ChatGPT subscription account vault contains a malformed account label')
+    }
     assertOAuthCredential(account.credential)
   }
   if (!ids.has(payload.activeId)) {
@@ -147,6 +178,11 @@ function assertVaultPayload(record) {
     throw new Error('ChatGPT subscription account vault legacy account is missing')
   }
   return payload
+}
+
+/** Validate a stored subscription vault record with the same strict rules as runtime auth. */
+export function validateSubscriptionVaultRecord(record) {
+  return assertVaultPayload(record)
 }
 
 function vaultSnapshotForAccount(payload, accountId) {
@@ -218,7 +254,7 @@ function withCredentialMetadata(previous, refreshed) {
   const next = { ...refreshed }
   const email = emailFromAccessToken(next.access) ?? previous.email
   if (email !== undefined) next.email = email
-  const accountId = previous.accountId ?? accountIdFromAccessToken(next.access)
+  const accountId = accountIdFromAccessToken(next.access) ?? previous.accountId
   if (accountId !== undefined) next.accountId = accountId
   return next
 }
@@ -373,6 +409,24 @@ export function resolveSubscriptionProxy(env = process.env) {
 
 const HEADER_NAME_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 const HEADER_VALUE_CONTROL = /[\x00-\x1f\x7f]/
+const MAX_RESPONSE_TEXT_BYTES = 64 * 1024 * 1024
+const MAX_RESPONSE_HEADER_BYTES = 128 * 1024
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
+const DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS = 60_000
+
+function timeoutMsOrDefault(value, fallback) {
+  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback
+}
+
+function bareHostname(hostname) {
+  const value = String(hostname ?? '')
+  return value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value
+}
+
+function connectAuthority(hostname, port) {
+  const host = bareHostname(hostname)
+  return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`
+}
 
 function validateHeader(name, value) {
   if (typeof name !== 'string' || !HEADER_NAME_TOKEN.test(name)) {
@@ -386,36 +440,67 @@ function validateHeader(name, value) {
 }
 
 function validateHeaderEntries(headers) {
-  for (const [name, value] of Object.entries(headers)) validateHeader(name, value)
+  const seen = new Set()
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase()
+    if (seen.has(lower)) throw new Error(`duplicate HTTP header "${name}"`)
+    seen.add(lower)
+    validateHeader(name, value)
+  }
 }
 
-function openTunnel(proxy, target, signal) {
+function openTunnel(proxy, target, signal, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
       return
     }
     const targetPort = target.port || (target.protocol === 'https:' ? 443 : 80)
-    const headers = { Host: `${target.hostname}:${targetPort}` }
+    const targetAuthority = connectAuthority(target.hostname, targetPort)
+    const headers = { Host: targetAuthority }
     if (proxy.username || proxy.password) {
-      const credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`
+      let credentials
+      try {
+        credentials = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`
+      } catch {
+        reject(new Error('invalid proxy credentials'))
+        return
+      }
       headers['Proxy-Authorization'] = `Basic ${Buffer.from(credentials).toString('base64')}`
     }
     validateHeaderEntries(headers)
     const request = http.request({
-      hostname: proxy.hostname,
+      hostname: bareHostname(proxy.hostname),
       port: Number(proxy.port || 80),
       method: 'CONNECT',
-      path: `${target.hostname}:${targetPort}`,
+      path: targetAuthority,
       headers,
     })
-    const onAbort = () => request.destroy(Object.assign(new Error('aborted'), { name: 'AbortError' }))
-    signal?.addEventListener('abort', onAbort, { once: true })
+    let settled = false
+    let timer
+    const onAbort = () => {
+      const error = Object.assign(new Error('aborted'), { name: 'AbortError' })
+      request.destroy(error)
+      finish(error)
+    }
     const finish = (error, socket) => {
+      if (settled) {
+        if (socket !== undefined) socket.destroy()
+        return
+      }
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
       if (error) reject(error)
       else resolve(socket)
     }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    timer = setTimeout(() => {
+      const error = Object.assign(new Error('proxy CONNECT timed out'), { code: 'ETIMEDOUT' })
+      request.destroy(error)
+      finish(error)
+    }, timeoutMsOrDefault(timeoutMs, DEFAULT_CONNECT_TIMEOUT_MS))
+    timer.unref?.()
     request.once('connect', (response, socket) => {
       if (response.statusCode !== 200) {
         socket.destroy()
@@ -468,37 +553,64 @@ function createSocketReader(socket) {
   }
 }
 
-async function readResponseHeaders(reader, signal) {
+export async function readResponseHeaders(reader, signal, timeoutMs = DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS) {
   let buffer = Buffer.alloc(0)
-  while (true) {
-    if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' })
-    const marker = buffer.indexOf('\r\n\r\n')
-    if (marker >= 0) {
-      const head = buffer.subarray(0, marker).toString('latin1')
-      const rest = buffer.subarray(marker + 4)
-      const lines = head.split('\r\n')
-      const statusLine = lines.shift() ?? ''
-      const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine)
-      if (match === null) throw new Error(`invalid HTTP response status line: ${statusLine.slice(0, 80)}`)
-      const headers = {}
-      for (const line of lines) {
-        const colon = line.indexOf(':')
-        if (colon <= 0) continue
-        const name = line.slice(0, colon).trim().toLowerCase()
-        const value = line.slice(colon + 1).trim()
-        headers[name] = headers[name] === undefined ? value : `${headers[name]}, ${value}`
+  const readHeaders = async () => {
+    while (true) {
+      if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+      const marker = buffer.indexOf('\r\n\r\n')
+      if (marker > MAX_RESPONSE_HEADER_BYTES) throw new Error('HTTP response headers exceed 128 KiB')
+      if (marker >= 0) {
+        const head = buffer.subarray(0, marker).toString('latin1')
+        const rest = buffer.subarray(marker + 4)
+        const lines = head.split('\r\n')
+        const statusLine = lines.shift() ?? ''
+        const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine)
+        if (match === null) throw new Error(`invalid HTTP response status line: ${statusLine.slice(0, 80)}`)
+        const status = Number(match[1])
+        if (status >= 100 && status < 200) {
+          // Skip interim responses (100 Continue, 103 Early Hints, ...).
+          buffer = rest
+          continue
+        }
+        const headers = {}
+        for (const line of lines) {
+          const colon = line.indexOf(':')
+          if (colon <= 0) continue
+          const name = line.slice(0, colon).trim().toLowerCase()
+          const value = line.slice(colon + 1).trim()
+          headers[name] = headers[name] === undefined ? value : `${headers[name]}, ${value}`
+        }
+        return { status, statusText: match[2] ?? '', headers, rest }
       }
-      return { status: Number(match[1]), statusText: match[2] ?? '', headers, rest }
+      if (buffer.length > MAX_RESPONSE_HEADER_BYTES) throw new Error('HTTP response headers exceed 128 KiB')
+      const chunk = await reader.read()
+      if (chunk === undefined) throw new Error('connection closed before HTTP response headers')
+      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk])
     }
-    if (buffer.length > 128 * 1024) throw new Error('HTTP response headers exceed 128 KiB')
-    const chunk = await reader.read()
-    if (chunk === undefined) throw new Error('connection closed before HTTP response headers')
-    buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk])
+  }
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error('proxy response headers timed out'), { code: 'ETIMEDOUT' }))
+    }, timeoutMsOrDefault(timeoutMs, DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS))
+    timer.unref?.()
+  })
+  try {
+    return await Promise.race([readHeaders(), deadline])
+  } finally {
+    clearTimeout(timer)
   }
 }
 
-async function* rawBodyGenerator(headers, initial, reader) {
+async function* rawBodyGenerator(headers, initial, reader, status = 200) {
+  if (status === 204 || status === 304 || (status >= 100 && status < 200)) return
   let pending = initial
+  const declaredLength = headers['content-length'] !== undefined
+    && String(headers['content-length']).trim() !== ''
+    ? Number(headers['content-length'])
+    : undefined
+  if (declaredLength === 0) return
   if (/chunked/i.test(headers['transfer-encoding'] ?? '')) {
     let remaining = pending
     while (true) {
@@ -506,19 +618,24 @@ async function* rawBodyGenerator(headers, initial, reader) {
         const lineEnd = remaining.indexOf('\r\n')
         if (lineEnd < 0) break
         const sizeText = remaining.subarray(0, lineEnd).toString('latin1').split(';')[0].trim()
+        if (!/^[0-9A-Fa-f]+$/.test(sizeText)) throw new Error('invalid HTTP chunk size')
         const size = Number.parseInt(sizeText, 16)
         if (!Number.isFinite(size)) throw new Error('invalid HTTP chunk size')
         if (size === 0) return
         if (remaining.length < lineEnd + 2 + size + 2) break
-        yield remaining.subarray(lineEnd + 2, lineEnd + 2 + size)
-        remaining = remaining.subarray(lineEnd + 2 + size + 2)
+        const dataStart = lineEnd + 2
+        const dataEnd = dataStart + size
+        if (remaining[dataEnd] !== 0x0d || remaining[dataEnd + 1] !== 0x0a) {
+          throw new Error('invalid HTTP chunk CRLF terminator')
+        }
+        yield remaining.subarray(dataStart, dataEnd)
+        remaining = remaining.subarray(dataEnd + 2)
       }
       const chunk = await reader.read()
-      if (chunk === undefined) return
+      if (chunk === undefined) throw new Error('truncated HTTP chunked body')
       remaining = remaining.length === 0 ? chunk : Buffer.concat([remaining, chunk])
     }
   }
-  const declaredLength = headers['content-length'] !== undefined ? Number(headers['content-length']) : undefined
   let yielded = 0
   let current = pending
   while (true) {
@@ -534,29 +651,42 @@ async function* rawBodyGenerator(headers, initial, reader) {
         yield current
       }
     }
+    if (declaredLength !== undefined && Number.isFinite(declaredLength) && yielded >= declaredLength) return
     current = await reader.read()
-    if (current === undefined) return
+    if (current === undefined) {
+      if (declaredLength !== undefined && Number.isFinite(declaredLength) && yielded < declaredLength) {
+        throw new Error('truncated HTTP response body: ended before Content-Length')
+      }
+      return
+    }
   }
 }
 
 // Exported for unit tests; proxyFetch uses it to decode compressed bodies.
-export function decodedBodyStream(headers, initial, reader) {
-  const encoding = String(headers['content-encoding'] ?? '').trim().toLowerCase()
-  const raw = Readable.from(rawBodyGenerator(headers, initial, reader))
-  let decoder
-  if (encoding === 'zstd') decoder = createZstdDecompress()
-  else if (encoding === 'gzip' || encoding === 'x-gzip') decoder = createGunzip()
-  else if (encoding === 'deflate') decoder = createInflate()
-  else if (encoding === 'br') decoder = createBrotliDecompress()
-  if (decoder === undefined) return raw
-  // pipeline wires error/close propagation in both directions. A socket reset
-  // or abort that rejects rawBodyGenerator destroys the decoder with the
-  // error instead of leaving the raw stream's 'error' event unhandled.
-  pipeline(raw, decoder, () => {})
-  return decoder
+export function decodedBodyStream(headers, initial, reader, status = 200) {
+  const encodings = String(headers['content-encoding'] ?? '')
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter((value) => value.length > 0 && value !== 'identity')
+    .reverse()
+  let stream = Readable.from(rawBodyGenerator(headers, initial, reader, status))
+  for (const encoding of encodings) {
+    let decoder
+    if (encoding === 'zstd') decoder = createZstdDecompress()
+    else if (encoding === 'gzip' || encoding === 'x-gzip') decoder = createGunzip()
+    else if (encoding === 'deflate') decoder = createInflate()
+    else if (encoding === 'br') decoder = createBrotliDecompress()
+    if (decoder === undefined) continue
+    // pipeline wires error/close propagation in both directions. A socket reset
+    // or abort that rejects rawBodyGenerator destroys the decoder with the
+    // error instead of leaving the raw stream's 'error' event unhandled.
+    pipeline(stream, decoder, () => {})
+    stream = decoder
+  }
+  return stream
 }
 
-function wrapResponse(status, statusText, headers, bodyStream, cleanup) {
+export function wrapResponse(status, statusText, headers, bodyStream, cleanup) {
   const headerMap = new Map(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), String(value ?? '')]))
   let cleaned = false
   const done = () => {
@@ -588,7 +718,11 @@ function wrapResponse(status, statusText, headers, bodyStream, cleanup) {
           const chunk = typeof value === 'string' ? Buffer.from(value) : Buffer.from(value)
           chunks.push(chunk)
           total += chunk.length
-          if (total > 4 * 1024 * 1024) break
+          if (total > MAX_RESPONSE_TEXT_BYTES) {
+            await reader.cancel().catch(() => {})
+            done()
+            throw new Error('response body exceeds 64 MiB text limit')
+          }
         }
       } finally {
         try { reader.releaseLock() } catch { /* ignore */ }
@@ -607,13 +741,15 @@ function wrapResponse(status, statusText, headers, bodyStream, cleanup) {
  * The client speaks HTTP/1.1 directly over the TLS tunnel so no external
  * proxy-agent dependency or global dispatcher is needed.
  */
-export async function proxyFetch(url, init = {}, proxy = undefined) {
+export async function proxyFetch(url, init = {}, proxy = undefined, options = {}) {
   const target = new URL(String(url))
   if (target.protocol !== 'https:') throw new Error('subscription proxyFetch requires an https target URL')
   const proxyUrl = proxy instanceof URL ? proxy : new URL(String(proxy))
   if (proxyUrl.protocol !== 'http:') throw new Error('No proxy available: only http proxies are supported')
   const signal = init.signal
   if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+  const connectTimeoutMs = timeoutMsOrDefault(options?.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS)
+  const headersTimeoutMs = timeoutMsOrDefault(options?.responseHeadersTimeoutMs, DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS)
   const headers = { ...(init.headers ?? {}) }
   validateHeaderEntries(headers)
   const lowerNames = new Set(Object.keys(headers).map((name) => name.toLowerCase()))
@@ -624,6 +760,10 @@ export async function proxyFetch(url, init = {}, proxy = undefined) {
   if (body !== undefined && body !== null) {
     if (typeof body === 'string') body = Buffer.from(body)
     else if (body instanceof Uint8Array) body = Buffer.from(body)
+    else if (body instanceof ArrayBuffer) body = Buffer.from(new Uint8Array(body))
+    else if (ArrayBuffer.isView(body)) body = Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+    else if (body instanceof URLSearchParams) body = Buffer.from(body.toString(), 'utf8')
+    else throw new Error('subscription proxyFetch does not support this request body type')
     if (!lowerNames.has('content-length')) headers['Content-Length'] = String(body.length)
   }
   const method = init.method ?? (body === undefined ? 'GET' : 'POST')
@@ -634,25 +774,50 @@ export async function proxyFetch(url, init = {}, proxy = undefined) {
   const requestText = `${method} ${target.pathname}${target.search} HTTP/1.1\r\n`
     + Object.entries(headers).map(([name, value]) => `${name}: ${validateHeader(name, value)}`).join('\r\n')
     + '\r\n\r\n'
-  const rawSocket = await openTunnel(proxyUrl, target, signal)
+  const connectStartedAt = Date.now()
+  const rawSocket = await openTunnel(proxyUrl, target, signal, connectTimeoutMs)
   const tlsSocket = tls.connect({ socket: rawSocket, servername: target.hostname })
   try {
     await new Promise((resolve, reject) => {
-      const onError = (error) => reject(error)
-      const onAbort = () => {
-        const error = Object.assign(new Error('aborted'), { name: 'AbortError' })
-        tlsSocket.destroy(error)
+      let settled = false
+      let timer
+      const cleanup = () => {
+        if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        tlsSocket.removeListener('secureConnect', onSecure)
+        tlsSocket.removeListener('error', onError)
+      }
+      const fail = (error) => {
+        if (settled) return
+        settled = true
+        cleanup()
         reject(error)
       }
-      signal?.addEventListener('abort', onAbort, { once: true })
-      tlsSocket.once('secureConnect', () => {
-        signal?.removeEventListener('abort', onAbort)
-        tlsSocket.removeListener('error', onError)
+      const onError = (error) => fail(error)
+      const onAbort = () => {
+        const error = Object.assign(new Error('aborted'), { name: 'AbortError' })
+        tlsSocket.destroy()
+        fail(error)
+      }
+      const onSecure = () => {
+        if (settled) return
+        settled = true
+        cleanup()
         resolve()
-      })
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      const remainingConnectMs = Math.max(1, connectTimeoutMs - (Date.now() - connectStartedAt))
+      timer = setTimeout(() => {
+        const error = Object.assign(new Error('proxy TLS handshake timed out'), { code: 'ETIMEDOUT' })
+        tlsSocket.destroy()
+        fail(error)
+      }, remainingConnectMs)
+      timer.unref?.()
+      tlsSocket.once('secureConnect', onSecure)
       tlsSocket.once('error', onError)
     })
   } catch (error) {
+    try { tlsSocket.destroy() } catch { /* ignore */ }
     rawSocket.destroy()
     throw error
   }
@@ -666,8 +831,8 @@ export async function proxyFetch(url, init = {}, proxy = undefined) {
   try {
     tlsSocket.write(requestText)
     if (body !== undefined && body !== null) tlsSocket.write(body)
-    const response = await readResponseHeaders(reader, signal)
-    const stream = decodedBodyStream(response.headers, response.rest, reader)
+    const response = await readResponseHeaders(reader, signal, headersTimeoutMs)
+    const stream = decodedBodyStream(response.headers, response.rest, reader, response.status)
     const wrapped = wrapResponse(response.status, response.statusText, response.headers, stream, () => {
       signal?.removeEventListener('abort', onAbort)
       cleanup()
@@ -685,7 +850,11 @@ export async function proxyFetch(url, init = {}, proxy = undefined) {
  * an HTTP response exists. Once any proxy returns a response (including HTTP
  * 4xx/5xx) the result is final. Aborts never retry.
  */
-export async function proxyFetchWithCandidates(url, init = {}, candidates, { fetchProxy = proxyFetch } = {}) {
+export async function proxyFetchWithCandidates(url, init = {}, candidates, {
+  fetchProxy = proxyFetch,
+  connectTimeoutMs,
+  responseHeadersTimeoutMs,
+} = {}) {
   const list = []
   for (const candidate of Array.isArray(candidates) ? candidates : []) {
     if (typeof candidate !== 'string' || candidate.length === 0) continue
@@ -700,12 +869,16 @@ export async function proxyFetchWithCandidates(url, init = {}, candidates, { fet
   }
   if (list.length === 0) throw new Error('No proxy available: only http proxies are supported')
   let lastError
+  const proxyOptions = {
+    ...(connectTimeoutMs === undefined ? {} : { connectTimeoutMs }),
+    ...(responseHeadersTimeoutMs === undefined ? {} : { responseHeadersTimeoutMs }),
+  }
   for (const proxy of list) {
     if (init?.signal?.aborted) {
       throw Object.assign(new Error('aborted'), { name: 'AbortError' })
     }
     try {
-      return await fetchProxy(url, init, proxy)
+      return await fetchProxy(url, init, proxy, proxyOptions)
     } catch (error) {
       lastError = error
       if (init?.signal?.aborted || error?.name === 'AbortError') throw error
@@ -717,9 +890,18 @@ export async function proxyFetchWithCandidates(url, init = {}, candidates, { fet
 export function subscriptionEndpoint(config = {}) {
   if (typeof config.endpoint === 'string' && config.endpoint.length > 0) return config.endpoint
   const raw = String(config.baseURL || SUBSCRIPTION_DEFAULT_BASE_URL).replace(/\/+$/, '')
-  if (raw.endsWith('/codex/responses')) return raw
-  if (raw.endsWith('/codex')) return `${raw}/responses`
-  return `${raw}/codex/responses`
+  try {
+    const url = new URL(raw)
+    const path = url.pathname.replace(/\/+$/, '')
+    if (!path.endsWith('/codex/responses')) {
+      url.pathname = path.endsWith('/codex') ? `${path}/responses` : `${path}/codex/responses`
+    }
+    return url.href
+  } catch {
+    if (raw.endsWith('/codex/responses')) return raw
+    if (raw.endsWith('/codex')) return `${raw}/responses`
+    return `${raw}/codex/responses`
+  }
 }
 
 export function subscriptionHeaders(auth, options = {}, config = {}, context = {}) {
@@ -733,8 +915,8 @@ export function subscriptionHeaders(auth, options = {}, config = {}, context = {
     'chatgpt-account-id': auth.accountId,
     accept: 'text/event-stream',
     'content-type': 'application/json',
-    'User-Agent': config.userAgent || mergeUserAgentAttribution(
-      codexUserAgent({ originator }),
+    'User-Agent': mergeUserAgentAttribution(
+      config.userAgent || codexUserAgent({ originator }),
       attributionUserAgentFor(config),
     ),
     'Accept-Encoding': CODEX_ACCEPT_ENCODING,
@@ -795,7 +977,7 @@ async function refreshAccessToken(current, options) {
   if (!response.ok) {
     let text = ''
     try { text = await response.text() } catch { /* ignore */ }
-    throw new Error(`OpenAI Codex token refresh failed (${response.status}): ${text.slice(0, 300)}`)
+    throw new Error(`OpenAI Codex token refresh failed (${response.status}): ${redactSecrets(text).slice(0, 300)}`)
   }
   let json
   try {
@@ -822,13 +1004,9 @@ async function refreshAccessToken(current, options) {
 }
 
 function withCredentialLock(credentials, operation) {
-  const previous = tails.get(credentials) ?? Promise.resolve()
+  const previous = credentialTail
   const current = previous.catch(() => undefined).then(operation)
-  const tail = current.catch(() => undefined)
-  tails.set(credentials, tail)
-  tail.finally(() => {
-    if (tails.get(credentials) === tail) tails.delete(credentials)
-  })
+  credentialTail = current.catch(() => undefined)
   return current
 }
 

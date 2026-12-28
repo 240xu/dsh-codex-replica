@@ -235,6 +235,70 @@ test('a revoked access token forces refresh before expiry and persists the new t
   assert.equal(credentials.snapshot().record.payload.accounts[0].credential.refresh, 'refresh-revoked-2')
 })
 
+test('token refresh failures redact upstream secrets', async () => {
+  const expired = makeCredential({ expires: 1_000_000 - 1_000 })
+  const credentials = makeCredentials({ vault: vaultFor(expired) })
+  await assert.rejects(
+    resolveSubscriptionAuthWithCredentials(credentials, {
+      env: ENV,
+      now: 1_000_000,
+      fetchImpl: async () => new Response(JSON.stringify({
+        error: 'invalid refresh_token=REFRESH-SECRET-1 for user@example.com',
+      }), { status: 401, headers: { 'content-type': 'application/json' } }),
+    }),
+    (error) => {
+      assert.doesNotMatch(error.message, /REFRESH-SECRET-1/)
+      assert.match(error.message, /REDACTED/)
+      return true
+    },
+  )
+})
+
+test('revoked token state and auth resolution survive Cordis-style Proxy identities', async () => {
+  const credential = makeCredential()
+  const credentials = makeCredentials({ vault: vaultFor(credential) })
+  const proxied = new Proxy(credentials, {
+    get(target, property) {
+      const value = target[property]
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  noteSubscriptionTokenRevoked(credentials, credential.access)
+  assert.equal(isSubscriptionTokenRevoked(proxied, credential.access), true)
+  const freshAccess = makeCredential({ expires: 5_000_000 }).access
+  let fetched = 0
+  const auth = await resolveSubscriptionAuthWithCredentials(proxied, {
+    env: ENV,
+    now: 1_000_000,
+    fetchImpl: async () => {
+      fetched += 1
+      return new Response(JSON.stringify({ access_token: freshAccess, refresh_token: 'refresh-proxy', expires_in: 3600 }), { status: 200 })
+    },
+  })
+  assert.equal(fetched, 1)
+  assert.equal(auth.access, freshAccess)
+})
+
+test('refreshed JWT account metadata overrides stale stored accountId and email', async () => {
+  const oldAccess = makeCredential({ accountId: 'acct_old', email: 'old@example.com' }).access
+  const oldCredential = makeCredential({ access: oldAccess, accountId: 'acct_old', email: 'old@example.com', expires: 1_000_000 - 1_000 })
+  const newAccess = jwt({
+    'https://api.openai.com/auth': { chatgpt_account_id: 'acct_new' },
+    'https://api.openai.com/profile': { email: 'new@example.com' },
+  })
+  const credentials = makeCredentials({ vault: vaultFor(oldCredential) })
+  const auth = await resolveSubscriptionAuthWithCredentials(credentials, {
+    env: ENV,
+    now: 1_000_000,
+    fetchImpl: async () => new Response(JSON.stringify({ access_token: newAccess, refresh_token: 'refresh-new', expires_in: 3600 }), { status: 200 }),
+  })
+  assert.equal(auth.accountId, 'acct_new')
+  assert.equal(auth.email, 'new@example.com')
+  const stored = credentials.snapshot().record.payload.accounts[0].credential
+  assert.equal(stored.accountId, 'acct_new')
+  assert.equal(stored.email, 'new@example.com')
+})
+
 test('resolveSubscriptionAuth follows active-vault account switches between requests', async () => {
   const firstCredential = makeCredential({
     access: jwt({
@@ -657,7 +721,7 @@ test('subscription headers append DSH attribution when no explicit userAgent ove
   assert.match(headers['User-Agent'], /^codex_exec\/0\.179\.0 \(/)
   assert.ok(headers['User-Agent'].endsWith(attribution))
   const explicit = subscriptionHeaders(auth, { model: 'gpt-5.5' }, { userAgent: 'agent/1.0 (test)', __attributionUserAgent: attribution })
-  assert.equal(explicit['User-Agent'], 'agent/1.0 (test)')
+  assert.equal(explicit['User-Agent'], `agent/1.0 (test) ${attribution}`)
 })
 
 test('subscription endpoint and headers match the Codex ChatGPT backend contract', () => {
@@ -699,9 +763,10 @@ test('subscriptionHeaders rejects CR/LF and control characters in values while a
   const headers = subscriptionHeaders(auth, { sessionId: 'sess-ok' }, {
     originator: 'codex_custom',
     userAgent: 'agent/1.0 (test)',
+    __attributionUserAgent: 'deepseek-harness/9.9.9 (+https://example.test)',
   })
   assert.equal(headers.originator, 'codex_custom')
-  assert.equal(headers['User-Agent'], 'agent/1.0 (test)')
+  assert.equal(headers['User-Agent'], 'agent/1.0 (test) deepseek-harness/9.9.9 (+https://example.test)')
   assert.equal(headers['session-id'], 'sess-ok')
 })
 

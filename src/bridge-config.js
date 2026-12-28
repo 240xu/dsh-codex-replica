@@ -20,11 +20,47 @@ export const PROTECTED_PROVIDER_IDS = new Set(['openai-codex'])
 export const MAX_BRIDGE_BINDINGS = 32
 const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
 const DEFAULT_SUBSCRIPTION_BASE_URL = 'https://chatgpt.com/backend-api'
-const SENSITIVE_BINDING_KEY = /^(api[-_]?key|secret|token|access[-_]?token|refresh[-_]?token|password|authorization|headers)$/i
+const SENSITIVE_KEY_NAMES = new Set([
+  'apikey',
+  'xapikey',
+  'apikeyvalue',
+  'secret',
+  'secretkey',
+  'clientsecret',
+  'token',
+  'authtoken',
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
+  'password',
+  'passwd',
+  'authorization',
+  'proxyauthorization',
+  'cookie',
+  'setcookie',
+])
 const CREDENTIAL_MODES = new Set(['bearer', 'source-headers', 'none'])
 
+function normalizedKey(key) {
+  return String(key).toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+function isSensitiveKey(key) {
+  const normalized = normalizedKey(key)
+  if (normalized.length === 0) return false
+  if (SENSITIVE_KEY_NAMES.has(normalized)) return true
+  return normalized === 'header' || normalized.endsWith('headers')
+}
+
+function sanitizeString(value) {
+  return value.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s@]+(?::[^/\s@]*)?)@/gi, '$1[REDACTED]@')
+}
+
 function sanitizeBindingValue(value, seen = new WeakSet(), depth = 0) {
-  if (depth > 20 || value === null || typeof value !== 'object') return value
+  if (typeof value === 'string') return sanitizeString(value)
+  if (value === null || typeof value !== 'object') return value
+  // Fail closed past a generous nesting limit instead of returning raw values.
+  if (depth > 64) return undefined
   if (seen.has(value)) return undefined
   seen.add(value)
   try {
@@ -35,7 +71,7 @@ function sanitizeBindingValue(value, seen = new WeakSet(), depth = 0) {
     }
     const output = {}
     for (const [key, entry] of Object.entries(value)) {
-      if (key.startsWith('__') || SENSITIVE_BINDING_KEY.test(key)) continue
+      if (key.startsWith('__') || isSensitiveKey(key)) continue
       const clean = sanitizeBindingValue(entry, seen, depth + 1)
       if (clean !== undefined || entry === undefined) output[key] = clean
     }
@@ -60,6 +96,9 @@ function requireProviderId(value, label, index) {
 function requireBaseURL(value, label, index, { httpsOnly = false } = {}) {
   const url = text(value)
   if (url.length === 0) throw new Error(`bindings[${index}].${label} is required`)
+  if (/[\u0000-\u0020\u007f]/.test(url)) {
+    throw new Error(`bindings[${index}].${label} must not contain whitespace or control characters`)
+  }
   let parsed
   try {
     parsed = new URL(url)
@@ -68,6 +107,9 @@ function requireBaseURL(value, label, index, { httpsOnly = false } = {}) {
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error(`bindings[${index}].${label} must be an http(s) URL`)
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new Error(`bindings[${index}].${label} must not contain credentials`)
   }
   if (httpsOnly && parsed.protocol !== 'https:') {
     throw new Error(`bindings[${index}].${label} must be an https URL for subscription auth`)
@@ -111,6 +153,9 @@ export function normalizeBinding(input, index = 0) {
     apiKeyEnv: rawApiKeyEnv,
     endpoint: rawEndpoint,
     models: rawModels,
+    credentialMode: rawCredentialMode,
+    officialModelProfiles: rawOfficialModelProfiles,
+    sendMaxOutputTokens: rawSendMaxOutputTokens,
     ...rest
   } = input
   // Inline secrets must never enter the persisted binding or the settings
@@ -122,13 +167,18 @@ export function normalizeBinding(input, index = 0) {
   if (PROTECTED_PROVIDER_IDS.has(provider)) {
     throw new Error(`bindings[${index}].provider "${provider}" is owned by another provider plugin; choose an alias provider id`)
   }
-  const upstreamProvider = requireProviderId(input.upstreamProvider ?? input.sourceProvider ?? input.source, 'upstreamProvider', index)
-  if (upstreamProvider === provider) {
-    throw new Error(`bindings[${index}].provider must differ from upstreamProvider`)
-  }
   const auth = text(input.auth) || 'api-key'
   if (auth !== 'api-key' && auth !== 'subscription') {
     throw new Error(`bindings[${index}].auth must be "api-key" or "subscription"`)
+  }
+  const rawUpstream = input.upstreamProvider ?? input.sourceProvider ?? input.source
+  const upstreamProvider = requireProviderId(
+    text(rawUpstream).length > 0 ? rawUpstream : (auth === 'subscription' ? 'openai-codex' : rawUpstream),
+    'upstreamProvider',
+    index,
+  )
+  if (upstreamProvider === provider) {
+    throw new Error(`bindings[${index}].provider must differ from upstreamProvider`)
   }
   const transport = text(input.transport) || 'responses'
   if (transport !== 'responses' && transport !== 'chat-completions' && transport !== 'forward') {
@@ -137,18 +187,21 @@ export function normalizeBinding(input, index = 0) {
   if (auth === 'subscription' && transport !== 'responses') {
     throw new Error(`bindings[${index}] with auth "subscription" requires transport "responses"`)
   }
+  const forwarded = transport !== 'responses'
   let baseURL = text(input.baseURL)
-  if (baseURL.length === 0) {
+  if (baseURL.length === 0 && !forwarded) {
     baseURL = auth === 'subscription'
       ? DEFAULT_SUBSCRIPTION_BASE_URL
       : ''
   }
-  if (baseURL.length === 0) throw new Error(`bindings[${index}].baseURL is required`)
-  baseURL = requireBaseURL(baseURL, 'baseURL', index, { httpsOnly: auth === 'subscription' })
+  if (baseURL.length === 0 && !forwarded) throw new Error(`bindings[${index}].baseURL is required`)
+  if (baseURL.length > 0) {
+    baseURL = requireBaseURL(baseURL, 'baseURL', index, { httpsOnly: auth === 'subscription' })
+  }
   let apiKeyEnv = text(rawApiKeyEnv)
   let credentialMode
-  if (auth === 'api-key') {
-    const rawMode = text(input.credentialMode)
+  if (auth === 'api-key' && !forwarded) {
+    const rawMode = text(rawCredentialMode)
     credentialMode = rawMode || 'bearer'
     if (!CREDENTIAL_MODES.has(credentialMode)) {
       throw new Error(`bindings[${index}].credentialMode must be "bearer", "source-headers", or "none"`)
@@ -158,18 +211,18 @@ export function normalizeBinding(input, index = 0) {
     }
   }
   let officialModelProfiles
-  if (input.officialModelProfiles !== undefined) {
-    if (typeof input.officialModelProfiles !== 'boolean') {
+  if (auth === 'api-key' && !forwarded && rawOfficialModelProfiles !== undefined) {
+    if (typeof rawOfficialModelProfiles !== 'boolean') {
       throw new Error(`bindings[${index}].officialModelProfiles must be a boolean`)
     }
-    officialModelProfiles = input.officialModelProfiles
+    officialModelProfiles = rawOfficialModelProfiles
   }
   let sendMaxOutputTokens
-  if (input.sendMaxOutputTokens !== undefined) {
-    if (typeof input.sendMaxOutputTokens !== 'boolean') {
+  if (auth === 'api-key' && !forwarded && rawSendMaxOutputTokens !== undefined) {
+    if (typeof rawSendMaxOutputTokens !== 'boolean') {
       throw new Error(`bindings[${index}].sendMaxOutputTokens must be a boolean`)
     }
-    sendMaxOutputTokens = input.sendMaxOutputTokens
+    sendMaxOutputTokens = rawSendMaxOutputTokens
   }
   const displayName = text(input.displayName) || provider
   const shaping = {}
@@ -191,7 +244,7 @@ export function normalizeBinding(input, index = 0) {
     enabled = input.enabled
   }
   const endpoint = text(rawEndpoint)
-  const normalizedEndpoint = endpoint.length > 0
+  const normalizedEndpoint = endpoint.length > 0 && !forwarded
     ? requireBaseURL(endpoint, 'endpoint', index, { httpsOnly: auth === 'subscription' })
     : ''
   const models = optionalModels(rawModels, index)
@@ -202,8 +255,10 @@ export function normalizeBinding(input, index = 0) {
     displayName,
     transport,
     auth,
-    baseURL,
-    ...(auth === 'api-key' ? { credentialMode, ...(apiKeyEnv.length > 0 ? { apiKeyEnv } : {}) } : {}),
+    ...(baseURL.length > 0 ? { baseURL } : {}),
+    ...(auth === 'api-key' && !forwarded
+      ? { credentialMode, ...(credentialMode === 'bearer' && apiKeyEnv.length > 0 ? { apiKeyEnv } : {}) }
+      : {}),
     ...(officialModelProfiles === undefined ? {} : { officialModelProfiles }),
     ...(sendMaxOutputTokens === undefined ? {} : { sendMaxOutputTokens }),
     ...shaping,
@@ -231,7 +286,7 @@ export function normalizeBindings(config) {
   const raw = Array.isArray(config.bindings) ? config.bindings : legacy ? [config] : []
   if (raw.length > MAX_BRIDGE_BINDINGS) throw new Error(`at most ${MAX_BRIDGE_BINDINGS} bridge bindings are allowed`)
   const seen = new Set()
-  return raw.map((binding, index) => {
+  const normalizedBindings = raw.map((binding, index) => {
     const input = legacy
       && binding !== null && typeof binding === 'object' && !Array.isArray(binding)
       && binding.provider === undefined && binding.id === undefined
@@ -244,4 +299,18 @@ export function normalizeBindings(config) {
     seen.add(normalized.provider)
     return normalized
   })
+  const byProvider = new Map(normalizedBindings.map((binding) => [binding.provider, binding]))
+  for (const binding of normalizedBindings) {
+    const visited = new Set([binding.provider])
+    let current = binding
+    while (byProvider.has(current.upstreamProvider)) {
+      const next = byProvider.get(current.upstreamProvider)
+      if (visited.has(next.provider)) {
+        throw new Error(`bridge bindings form a provider cycle through "${binding.provider}" and "${next.provider}"`)
+      }
+      visited.add(next.provider)
+      current = next
+    }
+  }
+  return normalizedBindings
 }

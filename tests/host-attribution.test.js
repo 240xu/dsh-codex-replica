@@ -2,6 +2,7 @@ import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { hostAttributionUserAgent, mergeUserAgentAttribution } from '../src/host-attribution.js'
@@ -19,11 +20,28 @@ test('host attribution resolves the dsh-llm attribution header from a host ancho
       hostAttributionUserAgent({ anchor }),
       'deepseek-harness/9.9.9 (+https://example.test)',
     )
+    // A symlink launched outside the package directory (e.g. /usr/local/bin/dsh)
+    // must resolve through its real path to the host installation.
+    const linked = join(dir, 'dsh-link')
+    await symlink(anchor, linked)
+    assert.equal(
+      hostAttributionUserAgent({ anchor: linked }),
+      'deepseek-harness/9.9.9 (+https://example.test)',
+    )
     const empty = await mkdtemp(join(tmpdir(), 'host-attribution-empty-'))
+    const previousInstallDir = process.env.DSH_INSTALL_DIR
+    delete process.env.DSH_INSTALL_DIR
     try {
       assert.equal(hostAttributionUserAgent({ anchor: join(empty, 'bin.js') }), undefined)
       assert.equal(hostAttributionUserAgent({ anchor: '' }), undefined)
+      process.env.DSH_INSTALL_DIR = dir
+      assert.equal(
+        hostAttributionUserAgent({ anchor: join(empty, 'bin.js') }),
+        'deepseek-harness/9.9.9 (+https://example.test)',
+      )
     } finally {
+      if (previousInstallDir === undefined) delete process.env.DSH_INSTALL_DIR
+      else process.env.DSH_INSTALL_DIR = previousInstallDir
       await rm(empty, { recursive: true, force: true })
     }
   } finally {

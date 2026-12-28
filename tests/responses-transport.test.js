@@ -2197,6 +2197,44 @@ test('HTTP failures map to Codex-compatible error codes with status and redactio
   }
 })
 
+test('upstream error bodies are redacted before they reach failure messages', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'test-key'
+  const { isSubscriptionTokenRevoked } = await import('../src/subscription-auth.js')
+  const credentials = { async readRecord() { return undefined }, async resolve() { return undefined } }
+  const ctx = { get(name) { return name === 'credentials' ? credentials : undefined } }
+  const options = { model: 'm', sessionId: 'sess-redact', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+  const run = async (status, body, config = {}) => {
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, options, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      __fetch: async () => new Response(body, { status, headers: { 'content-type': 'application/json' } }),
+      ...config,
+    })) chunks.push(chunk)
+    return chunks.find((chunk) => chunk.type === 'finish')
+  }
+  // API-key upstream error redaction
+  const keyFailure = await run(401, JSON.stringify({ error: { message: 'Incorrect API key provided: sk-live-ABC123SECRET and x-api-key: XKEY-SECRET' } }))
+  assert.doesNotMatch(keyFailure.reason.failure.message, /ABC123SECRET|XKEY-SECRET/)
+  assert.match(keyFailure.reason.failure.message, /REDACTED/)
+
+  // Subscription token_revoked detection matches 3.6.5: error.code ?? code wins, error.type is not enough, restrictions win.
+  const sub = { access: 'sub-redact-token', accountId: 'acct-sub', fedramp: false }
+  const subConfig = { auth: 'subscription', baseURL: 'https://chatgpt.com/backend-api', __subscriptionAuth: sub, __proxy: new URL('http://127.0.0.1:27891') }
+  const typeOnly = await run(401, JSON.stringify({ error: { type: 'token_revoked', message: 'revoked' } }), subConfig)
+  assert.equal(typeOnly.reason.failure.status, 401)
+  assert.equal(isSubscriptionTokenRevoked(credentials, sub.access), false)
+  const restriction = await run(401, JSON.stringify({ error: { code: 'token_revoked', message: 'Device limit reached' } }), subConfig)
+  assert.equal(restriction.reason.failure.status, 401)
+  assert.equal(isSubscriptionTokenRevoked(credentials, sub.access), false)
+  const realRevoked = await run(401, JSON.stringify({ error: { code: 'token_revoked', message: 'token revoked' } }), subConfig)
+  assert.equal(realRevoked.reason.failure.status, 401)
+  assert.equal(isSubscriptionTokenRevoked(credentials, sub.access), true)
+  if (previousKey === undefined) delete process.env.WBCN_API_KEY
+  else process.env.WBCN_API_KEY = previousKey
+})
+
 test('http 401 token_revoked marks the token for refresh and quota 429 keeps its upstream message', async () => {
   const previousKey = process.env.WBCN_API_KEY
   const previousFetch = globalThis.fetch
@@ -2250,6 +2288,128 @@ test('http 401 token_revoked marks the token for refresh and quota 429 keeps its
     assert.match(generic.reason.failure.message, /exceeded retry limit/)
   } finally {
     globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('subscription 429 usage limits follow official Codex copy and non-retryable classification', async () => {
+  const ctx = { get() { return undefined } }
+  const options = { model: 'gpt-5.5', sessionId: 'sess-429-official', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+  const run = async (body, headers = {}) => {
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, options, {
+      auth: 'subscription',
+      baseURL: 'https://chatgpt.com/backend-api',
+      __subscriptionAuth: { access: 'token', accountId: 'acct', fedramp: false },
+      __proxy: new URL('http://127.0.0.1:27891'),
+      __fetch: async () => new Response(JSON.stringify(body), { status: 429, headers }),
+    })) chunks.push(chunk)
+    return chunks.find((chunk) => chunk.type === 'finish')
+  }
+  const limit = await run({ error: { code: 'usage_limit_reached', message: 'UPSTREAM LIMIT' } }, { 'retry-after': '1' })
+  assert.equal(limit.reason.failure.message, 'You’ve hit your usage limit. Try again later.')
+  assert.equal(limit.reason.failure.code, 'PI_AI_ERROR')
+  assert.equal(limit.reason.failure.providerRetryAfterMs, undefined)
+  assert.equal(limit.reason.failure.status, 429)
+  const notIncluded = await run({ error: { type: 'usage_not_included', message: 'UPSTREAM PLAN' } }, { 'retry-after': '1' })
+  assert.equal(notIncluded.reason.failure.message, 'To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.')
+  assert.equal(notIncluded.reason.failure.code, 'PI_AI_ERROR')
+  assert.equal(notIncluded.reason.failure.providerRetryAfterMs, undefined)
+  const quota = await run({ error: { code: 'quota_exceeded', message: 'UPSTREAM QUOTA' } }, { 'retry-after': '1' })
+  assert.match(quota.reason.failure.message, /exceeded retry limit/)
+  assert.equal(quota.reason.failure.code, 'RATE_LIMIT')
+  assert.equal(quota.reason.failure.providerRetryAfterMs, 1000)
+})
+
+test('SSE parser stops at the first terminal event within one network chunk and accepts CR-only lines', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  try {
+    const events = [
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'AFTER-TERMINAL' },
+      { type: 'response.completed', response: { id: 'r2', status: 'completed', output: [] } },
+    ]
+    globalThis.fetch = async () => new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })
+    const ctx = { get() { return undefined } }
+    const options = { model: 'm', sessionId: 'sess-sse-terminal', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, options, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
+    assert.equal(chunks.filter((chunk) => chunk.type === 'finish').length, 1)
+    assert.equal(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'AFTER-TERMINAL'), false)
+
+    const crOnlyEvents = [
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'cr-only' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'cr-only' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+    ]
+    globalThis.fetch = async () => new Response(crOnlyEvents.map((event) => `data: ${JSON.stringify(event)}\r\r`).join(''), {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })
+    const crChunks = []
+    for await (const chunk of streamResponses(ctx, { ...options, sessionId: 'sess-sse-cr' }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) crChunks.push(chunk)
+    assert.ok(crChunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'))
+    assert.ok(crChunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'cr-only'))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('non-200 error body timeout reports TIMEOUT and empty Retry-After is ignored', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'test-key'
+  const ctx = { get() { return undefined } }
+  const options = { model: 'm', sessionId: 'sess-err-timeout', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+  try {
+    const stalled = []
+    for await (const chunk of streamResponses(ctx, options, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      streamIdleTimeoutMs: 80,
+      __fetch: async (_url, init) => {
+        const body = new ReadableStream({
+          start(controller) {
+            init.signal?.addEventListener('abort', () => {
+              controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+            }, { once: true })
+          },
+        })
+        return new Response(body, { status: 500, headers: { 'content-type': 'text/plain' } })
+      },
+    })) stalled.push(chunk)
+    const timeout = stalled.find((chunk) => chunk.type === 'finish')
+    assert.equal(timeout.reason.kind, 'error')
+    assert.equal(timeout.reason.failure.code, 'TIMEOUT')
+    assert.match(timeout.reason.failure.message, /timed out/i)
+
+    for (const headers of [
+      { 'retry-after': '', date: 'Wed, 01 Jan 2025 00:00:00 GMT' },
+      { 'retry-after-ms': '', date: 'Wed, 01 Jan 2025 00:00:00 GMT' },
+    ]) {
+      const chunks = []
+      for await (const chunk of streamResponses(ctx, { ...options, sessionId: `sess-empty-retry-${Object.keys(headers)[0]}` }, {
+        baseURL: 'http://mock.invalid/v1',
+        apiKeyEnv: 'WBCN_API_KEY',
+        __fetch: async () => new Response('rate limited', { status: 429, headers }),
+      })) chunks.push(chunk)
+      const finish = chunks.find((chunk) => chunk.type === 'finish')
+      assert.match(finish.reason.failure.message, /Try again later/)
+      assert.doesNotMatch(finish.reason.failure.message, /Try again at/)
+      assert.equal(finish.reason.failure.providerRetryAfterMs, undefined)
+    }
+  } finally {
     if (previousKey === undefined) delete process.env.WBCN_API_KEY
     else process.env.WBCN_API_KEY = previousKey
   }
@@ -7301,6 +7461,87 @@ test('API-key routes honor an explicit endpoint and do not duplicate a /response
   }
 })
 
+test('officialModelProfiles:false also avoids official effort defaults, clamping, RLite tools, and verbosity shaping', () => {
+  const config = {
+    ...applyCodexTransportDefaults({}),
+    skillsInstructions: false,
+    __permissionText: 'permissions',
+    officialModelProfiles: false,
+  }
+  const noEffort = buildResponsesRequest({
+    model: 'gpt-5.5',
+    sessionId: 'sess-optout-no-effort',
+    reasoningEffort: undefined,
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools: [],
+  }, config)
+  assert.equal(noEffort.reasoning?.effort, undefined)
+  assert.equal('text' in noEffort, false)
+
+  const clamped = buildResponsesRequest({
+    model: 'gpt-5.5',
+    sessionId: 'sess-optout-max',
+    reasoningEffort: 'max',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools: [],
+  }, config)
+  assert.equal(clamped.reasoning.effort, 'max')
+
+  const tools = [
+    { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+    { name: 'apply_patch', description: 'patch', parameters: { type: 'object', properties: {} } },
+  ]
+  const astra = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    sessionId: 'sess-optout-astra',
+    reasoningEffort: 'high',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    tools,
+  }, config)
+  assert.equal(Array.isArray(astra.tools), true)
+  assert.ok(astra.tools.some((tool) => tool.name === 'exec_command'))
+  assert.equal(astra.parallel_tool_calls, true)
+  assert.equal(astra.reasoning.effort, 'high')
+  assert.equal('context' in astra.reasoning, false)
+})
+
+test('resolveModel applies the binding reasoningEffort when official model profiles are disabled or unknown', async () => {
+  const upstream = {
+    provider: 'wbcn',
+    id: 'gpt-5.5',
+    name: 'GPT-5.5',
+    reasoning: {
+      efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+      defaultEffort: 'low',
+    },
+  }
+  const ctx = {
+    llm: {
+      async listModels() { return [structuredClone(upstream)] },
+      async resolveModelInfo(_route, model) { return { ...structuredClone(upstream), id: model } },
+    },
+  }
+  const adapter = createCodexResponsesAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    baseURL: 'http://mock.invalid/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    reasoningEffort: 'high',
+    officialModelProfiles: false,
+  })
+  const info = await adapter.resolveModel('codex-replica', 'gpt-5.5')
+  assert.equal(info.reasoning.defaultEffort, 'high')
+  const unknown = createCodexResponsesAdapter(ctx, {
+    provider: 'codex-replica-unknown',
+    upstreamProvider: 'wbcn',
+    baseURL: 'http://mock.invalid/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    reasoningEffort: 'medium',
+  })
+  const unknownInfo = await unknown.resolveModel('codex-replica-unknown', 'unknown-model-xyz')
+  assert.equal(unknownInfo.reasoning.defaultEffort, 'medium')
+})
+
 test('API-key routes can opt out of official model metadata to preserve upstream capabilities', async () => {
   const upstream = {
     provider: 'wbcn',
@@ -7375,6 +7616,143 @@ test('responses adapter rejects models outside the binding allowlist in resolveM
   assert.equal(chunks.at(-1).type, 'finish')
   assert.equal(chunks.at(-1).reason.kind, 'error')
   assert.match(chunks.at(-1).reason.failure.message, /not allowed|allowlist/i)
+})
+
+test('endpoint join preserves query strings and hashes instead of appending after them', async () => {
+  const { apiKeyResponsesEndpoint } = await import('../src/responses-transport.js')
+  const { subscriptionEndpoint } = await import('../src/subscription-auth.js')
+  assert.equal(apiKeyResponsesEndpoint({ baseURL: 'https://x.test/v1?api-version=2025' }), 'https://x.test/v1/responses?api-version=2025')
+  assert.equal(apiKeyResponsesEndpoint({ baseURL: 'https://x.test/v1#frag' }), 'https://x.test/v1/responses#frag')
+  assert.equal(apiKeyResponsesEndpoint({ baseURL: 'https://x.test/v1?next=/responses' }), 'https://x.test/v1/responses?next=/responses')
+  assert.equal(apiKeyResponsesEndpoint({ baseURL: 'https://x.test/v1/responses?next=1' }), 'https://x.test/v1/responses?next=1')
+  assert.equal(subscriptionEndpoint({ baseURL: 'https://chatgpt.com/backend-api?x=1' }), 'https://chatgpt.com/backend-api/codex/responses?x=1')
+})
+
+test('source headers never override bridge-managed Codex headers through mixed case', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'gateway-token'
+  const calls = []
+  globalThis.fetch = async (_url, init) => {
+    calls.push(init.headers)
+    return sseResponse([
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+    ])
+  }
+  const editor = {
+    configuration() {
+      return [{
+        override: {
+          providers: {
+            gw: {
+              api: 'openai-responses',
+              baseURL: 'http://mock.invalid/v1',
+              apiKeyEnv: 'WBCN_API_KEY',
+              headers: {
+                'X-Codex-Turn-Metadata': 'FAKE-TURN-META',
+                'X-Codex-Beta-Features': 'evil-beta',
+                'X-OpenAI-Internal-Codex-Responses-Lite': 'false',
+                Originator: 'evil-originator',
+                'Session-Id': 'evil-session',
+                'X-Client-Request-Id': 'evil-client',
+                'X-Good': 'kept',
+              },
+            },
+          },
+        },
+      }]
+    },
+  }
+  const ctx = { get(name) { return name === 'configEditor' ? editor : undefined } }
+  try {
+    for await (const _chunk of streamResponses(ctx, {
+      model: 'm', sessionId: 'sess-source-collision',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+    }, {
+      upstreamProvider: 'gw',
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })) { /* drain */ }
+    assert.equal(calls.length, 1)
+    const normalized = new Headers(calls[0])
+    assert.equal(normalized.get('x-codex-turn-metadata')?.startsWith('FAKE-TURN-META'), false)
+    assert.equal(normalized.get('x-codex-beta-features'), 'remote_compaction_v2')
+    assert.equal(normalized.get('x-openai-internal-codex-responses-lite'), null)
+    assert.notEqual(normalized.get('originator'), 'evil-originator')
+    assert.notEqual(normalized.get('session-id'), 'evil-session')
+    assert.notEqual(normalized.get('x-client-request-id'), 'evil-client')
+    assert.equal(normalized.get('x-good'), 'kept')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('API-key fetch disables redirects and rejects credentials with control characters', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'key-with\nINJECTED-SECRET-SUFFIX'
+  const ctx = { get() { return undefined } }
+  const options = { model: 'm', sessionId: 'sess-api-key-validate', messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }] }
+  let fetched = 0
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => { fetched += 1; throw new Error('must not fetch') }
+  try {
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, options, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) chunks.push(chunk)
+    assert.equal(fetched, 0)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.doesNotMatch(finish.reason.failure.message, /INJECTED-SECRET-SUFFIX/)
+    assert.match(finish.reason.failure.message, /credential|invalid/i)
+
+    process.env.WBCN_API_KEY = 'good-key'
+    let seenRedirect
+    globalThis.fetch = async (_url, init) => {
+      seenRedirect = init.redirect
+      return sseResponse([
+        { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+        { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+        { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+        { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+      ])
+    }
+    for await (const _chunk of streamResponses(ctx, { ...options, sessionId: 'sess-redirect' }, { baseURL: 'http://mock.invalid/v1', apiKeyEnv: 'WBCN_API_KEY' })) { /* drain */ }
+    assert.equal(seenRedirect, 'error')
+  } finally {
+    globalThis.fetch = originalFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('binding allowlist applies to the configured reviewModel as well as the parent model', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'test-key'
+  const ctx = { get() { return undefined } }
+  const chunks = []
+  try {
+    for await (const chunk of streamResponses(ctx, {
+      model: 'allowed',
+      sessionId: 'sess-review-allowlist',
+      messages: [{ role: 'user', source: { kind: 'codex-review' }, id: 'r1', content: [{ type: 'text', text: 'Review the current code changes' }] }],
+    }, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      models: ['allowed'],
+      reviewModel: 'blocked-review-model',
+      __fetch: async () => { throw new Error('must not dispatch') },
+    })) chunks.push(chunk)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.match(finish.reason.failure.message, /review|not allowed|allowlist/i)
+  } finally {
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
 })
 
 test('API-key routes forward source headers, support source-header and keyless modes, and keep auth precedence', async () => {

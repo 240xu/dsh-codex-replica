@@ -63,6 +63,7 @@ window.__ModuleLoader__.load({
       transportResponses: 'Responses 协议整形',
       transportForward: '转发上游适配器（Chat Completions 等）',
       transportHint: 'Responses 整形适用于支持 Responses API 的端点；其他协议（如 openai-completions）自动转发到上游适配器。',
+      forwardHint: '转发上游适配器时沿用 DSH 中该来源供应商的端点与认证配置，Base URL、API Key 与凭证方式不生效。',
       credentialMode: '凭证方式',
       credentialModeBearer: 'Bearer（凭据引用 API Key）',
       credentialModeSourceHeaders: '使用来源供应商请求头',
@@ -151,6 +152,7 @@ window.__ModuleLoader__.load({
       transportResponses: 'Responses shaping',
       transportForward: 'Forward to upstream adapter (Chat Completions, etc.)',
       transportHint: 'Responses shaping suits endpoints that speak the Responses API; other protocols such as openai-completions forward through the upstream adapter.',
+      forwardHint: 'Forwarded bindings use the source provider endpoint and authentication configured in DSH; Base URL, API key reference, and credential mode are not used.',
       credentialMode: 'Credential mode',
       credentialModeBearer: 'Bearer (API key credential reference)',
       credentialModeSourceHeaders: 'Use source provider headers',
@@ -354,21 +356,34 @@ window.__ModuleLoader__.load({
     function isSubscriptionSource(source, sourceId) {
       return sourceId === 'openai-codex' || source?.auth === 'subscription'
     }
+    function sourceNeedsAdvanced(binding, source) {
+      if (!binding?.upstreamProvider || isSubscriptionSource(source, binding.upstreamProvider)) return false
+      const transport = binding.transport === 'chat-completions' || binding.transport === 'forward'
+        || source?.transport === 'chat-completions' || source?.transport === 'forward'
+      if (transport) return false
+      const sourceMode = source?.credentialMode === 'source-headers' || source?.credentialMode === 'none'
+        ? source.credentialMode
+        : 'bearer'
+      return !source?.baseURL || (sourceMode === 'bearer' && !source?.apiKeyEnv)
+    }
     function derivedBindingPatch(source, sourceId, bindings, index) {
       const subscription = isSubscriptionSource(source, sourceId)
       const auth = subscription ? 'subscription' : 'api-key'
       const transport = subscription
         ? 'responses'
         : (source?.transport === 'chat-completions' || source?.transport === 'forward' ? 'chat-completions' : 'responses')
-      const baseURL = typeof source?.baseURL === 'string' && source.baseURL.length > 0
-        ? source.baseURL
-        : (subscription ? 'https://chatgpt.com/backend-api' : '')
-      const credentialMode = subscription
+      const forwarded = transport === 'chat-completions'
+      const baseURL = forwarded
+        ? undefined
+        : (typeof source?.baseURL === 'string' && source.baseURL.length > 0
+          ? source.baseURL
+          : (subscription ? 'https://chatgpt.com/backend-api' : ''))
+      const credentialMode = subscription || forwarded
         ? undefined
         : (source?.credentialMode === 'source-headers' || source?.credentialMode === 'none'
           ? source.credentialMode
           : 'bearer')
-      const apiKeyEnv = auth === 'api-key' && credentialMode === 'bearer' && typeof source?.apiKeyEnv === 'string'
+      const apiKeyEnv = auth === 'api-key' && !forwarded && credentialMode === 'bearer' && typeof source?.apiKeyEnv === 'string'
         ? source.apiKeyEnv
         : undefined
       const sourceName = typeof source?.name === 'string' && source.name.length > 0 ? source.name : sourceId
@@ -387,6 +402,9 @@ window.__ModuleLoader__.load({
         credentialMode,
         baseURL,
         apiKeyEnv,
+        endpoint: undefined,
+        officialModelProfiles: undefined,
+        sendMaxOutputTokens: undefined,
         freeformApplyPatch: true,
         namespaces: true,
         toolSearch: true,
@@ -411,11 +429,10 @@ window.__ModuleLoader__.load({
       if (all) return `${t('modelsAll')} · ${models.length}`
       const known = new Set(models.map((model) => model.id))
       const knownSelected = binding.models.filter((id) => known.has(id)).length
-      const selected = knownSelected + Math.max(0, binding.models.length - knownSelected)
-      if (selected === 0) return t('modelsNone')
-      if (selected === models.length) return `${t('modelsAll')} · ${models.length}`
+      if (knownSelected === 0) return binding.models.length > 0 ? t('modelsSelectedCount').replace('{count}', String(binding.models.length)) : t('modelsNone')
+      if (knownSelected === models.length) return `${t('modelsAll')} · ${models.length}`
       return t('modelsSummary')
-        .replace('{selected}', String(selected))
+        .replace('{selected}', String(knownSelected))
         .replace('{total}', String(models.length))
     }
     function selectedModelsFor(binding, models) {
@@ -490,6 +507,12 @@ window.__ModuleLoader__.load({
       if (match) return fieldError(Number(match[1]), 'baseURL', 'errorBaseURLHTTPS')
       match = /^bindings\[(\d+)\]\.apiKeyEnv is required for api-key auth$/.exec(message)
       if (match) return fieldError(Number(match[1]), 'apiKeyEnv', 'errorAPIKeyRequired')
+      match = /^bindings\[(\d+)\]\.transport must be /.exec(message)
+      if (match) return fieldError(Number(match[1]), 'transport', 'errorTransportInvalid')
+      match = /^bindings\[(\d+)\] with auth "subscription" requires transport "responses"$/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'transport', 'errorSubscriptionTransport')
+      match = /^bindings\[(\d+)\]\.credentialMode must be /.exec(message)
+      if (match) return fieldError(Number(match[1]), 'credentialMode', 'errorCredentialModeInvalid')
       return { message, field: null }
     }
     const SHAPING_FIELDS = [
@@ -580,6 +603,9 @@ window.__ModuleLoader__.load({
                 credentialMode: undefined,
                 baseURL: '',
                 apiKeyEnv: undefined,
+                endpoint: undefined,
+                officialModelProfiles: undefined,
+                sendMaxOutputTokens: undefined,
                 enabled: false,
                 models: [],
               })
@@ -587,11 +613,7 @@ window.__ModuleLoader__.load({
             return applyBindingPatch(binding, derivedBindingPatch(source, value, previous.bindings, index))
           })
           const subscription = isSubscriptionSource(source, value)
-          const sourceMode = source?.credentialMode === 'source-headers' || source?.credentialMode === 'none'
-            ? source.credentialMode
-            : 'bearer'
-          const missingAuto = Boolean(value) && !subscription
-            && (!source?.baseURL || (sourceMode === 'bearer' && !source?.apiKeyEnv))
+          const missingAuto = Boolean(value) && sourceNeedsAdvanced(bindings[index], source)
           return {
             ...previous,
             bindings,
@@ -617,13 +639,8 @@ window.__ModuleLoader__.load({
           const binding = previous.bindings[index]
           const source = previous.sources.find((candidate) => candidate.id === binding?.upstreamProvider)
           const hasFieldError = previous.fieldError !== null && previous.fieldError.index === index
-          const sourceMode = source?.credentialMode === 'source-headers' || source?.credentialMode === 'none'
-            ? source.credentialMode
-            : 'bearer'
-          const missingAuto = Boolean(binding?.upstreamProvider)
-            && !isSubscriptionSource(source, binding?.upstreamProvider)
-            && (!source?.baseURL || (sourceMode === 'bearer' && !source?.apiKeyEnv))
-          const currentlyOpen = previous.advancedOpen[index] ?? (hasFieldError || missingAuto)
+          const missingAuto = sourceNeedsAdvanced(binding, source)
+          const currentlyOpen = hasFieldError || missingAuto || previous.advancedOpen[index] === true
           return { ...previous, advancedOpen: { ...previous.advancedOpen, [index]: !currentlyOpen } }
         })
       }
@@ -888,10 +905,9 @@ window.__ModuleLoader__.load({
                     const modelSelected = selectedModelsFor(binding, models)
                     const modelOpen = state.modelsOpen[index] === true
                     const hasCardError = state.fieldError !== null && state.fieldError.index === index
-                    const missingAuto = Boolean(binding.upstreamProvider)
-                      && !subscriptionSource
-                      && (!source?.baseURL || !source?.apiKeyEnv)
-                    const advancedOpen = state.advancedOpen[index] ?? (hasCardError || missingAuto)
+                    const missingAuto = sourceNeedsAdvanced(binding, source)
+                    const forwarded = binding.transport === 'chat-completions' || binding.transport === 'forward'
+                    const advancedOpen = hasCardError || missingAuto || state.advancedOpen[index] === true
                     return h('section', { className: 'crb-card', key: index, 'aria-labelledby': titleId },
                       h('div', { className: 'crb-cardHead' },
                         h('div', { className: 'crb-cardIdentity' },
@@ -1031,7 +1047,7 @@ window.__ModuleLoader__.load({
                       },
                       h('option', { value: 'responses' }, t('transportResponses')),
                       h('option', { value: 'chat-completions' }, t('transportForward'))), 'transportHint'),
-                      auth === 'api-key' && field('credentialMode', 'credentialMode', (id, describedBy, invalid) => h('select', {
+                      !forwarded && auth === 'api-key' && field('credentialMode', 'credentialMode', (id, describedBy, invalid) => h('select', {
                         id,
                         className: 'crb-input crb-select',
                         value: binding.credentialMode === 'source-headers' || binding.credentialMode === 'none'
@@ -1040,11 +1056,15 @@ window.__ModuleLoader__.load({
                         disabled: locked,
                         'aria-describedby': describedBy,
                         'aria-invalid': invalid ? 'true' : undefined,
-                        onChange: (event) => update(index, { credentialMode: event.target.value }),
+                        onChange: (event) => update(index, {
+                          credentialMode: event.target.value,
+                          apiKeyEnv: undefined,
+                        }),
                       },
                       h('option', { value: 'bearer' }, t('credentialModeBearer')),
                       h('option', { value: 'source-headers' }, t('credentialModeSourceHeaders')),
                       h('option', { value: 'none' }, t('credentialModeNone'))), 'credentialModeHint'),
+                      forwarded && h('span', { className: 'crb-hint' }, t('forwardHint')),
                       field('displayName', 'displayName', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',
@@ -1054,7 +1074,7 @@ window.__ModuleLoader__.load({
                         'aria-invalid': invalid ? 'true' : undefined,
                         onChange: (event) => update(index, { displayName: event.target.value }),
                       })),
-                      field('baseURL', 'baseURL', (id, describedBy, invalid) => h('input', {
+                      !forwarded && field('baseURL', 'baseURL', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',
                         value: binding.baseURL ?? '',
@@ -1063,7 +1083,7 @@ window.__ModuleLoader__.load({
                         'aria-invalid': invalid ? 'true' : undefined,
                         onChange: (event) => update(index, { baseURL: event.target.value }),
                       })),
-                      auth === 'api-key' && (binding.credentialMode ?? 'bearer') === 'bearer'
+                      !forwarded && auth === 'api-key' && (binding.credentialMode ?? 'bearer') === 'bearer'
                         && field('apiKeyEnv', 'apiKeyEnv', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',

@@ -346,3 +346,104 @@ test('bridge configuration validates credentialMode, officialModelProfiles and s
   assert.throws(() => normalizeBindings({ bindings: [{ ...base, apiKeyEnv: 'KEY', officialModelProfiles: 'no' }] }), /officialModelProfiles/)
   assert.throws(() => normalizeBindings({ bindings: [{ ...base, apiKeyEnv: 'KEY', sendMaxOutputTokens: 'yes' }] }), /sendMaxOutputTokens/)
 })
+
+test('subscription bindings do not inherit api-key-only fields through normalized rest', () => {
+  const [binding] = normalizeBindings({
+    bindings: [{
+      provider: 'codex-replica-subscription',
+      upstreamProvider: 'openai-codex',
+      auth: 'subscription',
+      credentialMode: 'none',
+      officialModelProfiles: false,
+      sendMaxOutputTokens: true,
+    }],
+  })
+  assert.equal(binding.credentialMode, undefined)
+  assert.equal(binding.officialModelProfiles, undefined)
+  assert.equal(binding.sendMaxOutputTokens, undefined)
+  assert.equal(binding.transport, 'responses')
+})
+
+test('bridge configuration strips deep/variant secret fields and rejects URL credentials or control characters', () => {
+  let deep = { apiKey: 'deep-secret', keep: 'yes' }
+  for (let index = 0; index < 23; index += 1) deep = { nested: deep }
+  const [binding] = normalizeBindings({
+    bindings: [{
+      provider: 'custom-route',
+      upstreamProvider: 'wbcn',
+      baseURL: 'https://gateway.example/v1',
+      apiKeyEnv: 'GATEWAY_KEY',
+      extra: {
+        'x-api-key': 'XKEY-SECRET',
+        XApiKey: 'XKEY-SECRET-2',
+        clientSecret: 'CLIENT-SECRET',
+        authToken: 'AUTH-TOKEN',
+        apiKeyValue: 'KEY-VALUE',
+        secretKey: 'SECRET-KEY',
+        cookie: 'session=COOKIE-SECRET',
+        sourceHeaders: { Authorization: 'Bearer HEADER-SECRET' },
+        deep,
+      },
+    }],
+  })
+  const serialized = JSON.stringify(binding)
+  for (const secret of ['deep-secret', 'XKEY-SECRET', 'XKEY-SECRET-2', 'CLIENT-SECRET', 'AUTH-TOKEN', 'KEY-VALUE', 'SECRET-KEY', 'COOKIE-SECRET', 'HEADER-SECRET']) {
+    assert.equal(serialized.includes(secret), false, `leaked ${secret}`)
+  }
+  assert.equal(binding.extra.deep.nested.nested.keep, undefined)
+  for (const baseURL of [
+    'https://good.test\r\n@evil.test/v1',
+    'https://good.test/v1\r\nX-Injected: yes',
+    'https://user:pass@gateway.example/v1',
+    'https://user@gateway.example/v1',
+  ]) {
+    assert.throws(() => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'wbcn', baseURL, apiKeyEnv: 'KEY' }] }), /baseURL/)
+  }
+  assert.throws(() => normalizeBindings({ bindings: [{ provider: 'p', upstreamProvider: 'wbcn', baseURL: 'https://gateway.example/v1', endpoint: 'https://user:pass@gateway.example/v1/responses', apiKeyEnv: 'KEY' }] }), /endpoint/)
+})
+
+test('forwarded bindings do not require baseURL, apiKeyEnv, or credentialMode', () => {
+  const [binding] = normalizeBindings({
+    bindings: [{
+      provider: 'forwarded',
+      upstreamProvider: 'opencode-go',
+      transport: 'chat-completions',
+      apiKeyEnv: 'STALE_KEY',
+      credentialMode: 'none',
+    }],
+  })
+  assert.equal(binding.transport, 'chat-completions')
+  assert.equal(binding.baseURL, undefined)
+  assert.equal(binding.credentialMode, undefined)
+  const [legacy] = normalizeBindings({
+    provider: 'forwarded-legacy',
+    upstreamProvider: 'opencode-go',
+    transport: 'forward',
+  })
+  assert.equal(legacy.auth, 'api-key')
+  assert.equal(legacy.transport, 'forward')
+})
+
+test('bridge configuration rejects provider cycles across multiple aliases', () => {
+  for (const bindings of [
+    [
+      { provider: 'cyc-a', upstreamProvider: 'cyc-b', baseURL: 'https://a.example/v1', apiKeyEnv: 'A' },
+      { provider: 'cyc-b', upstreamProvider: 'cyc-a', baseURL: 'https://b.example/v1', apiKeyEnv: 'B' },
+    ],
+    [
+      { provider: 'cyc-a', upstreamProvider: 'cyc-b', baseURL: 'https://a.example/v1', apiKeyEnv: 'A' },
+      { provider: 'cyc-b', upstreamProvider: 'cyc-c', baseURL: 'https://b.example/v1', apiKeyEnv: 'B' },
+      { provider: 'cyc-c', upstreamProvider: 'cyc-a', baseURL: 'https://c.example/v1', apiKeyEnv: 'C' },
+    ],
+  ]) {
+    assert.throws(() => normalizeBindings({ bindings }), /cycle|circular|loop/i)
+  }
+  // Acyclic chains pointing at registered bridge routes remain allowed.
+  const chain = normalizeBindings({
+    bindings: [
+      { provider: 'chain-a', upstreamProvider: 'wbcn', baseURL: 'https://a.example/v1', apiKeyEnv: 'A' },
+      { provider: 'chain-b', upstreamProvider: 'chain-a', baseURL: 'https://b.example/v1', apiKeyEnv: 'B' },
+    ],
+  })
+  assert.equal(chain.length, 2)
+})

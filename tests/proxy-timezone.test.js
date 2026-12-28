@@ -341,7 +341,9 @@ test('subagent detection treats delegationDepth headers consistently', async () 
   const { isSubagentHeader, sessionLooksLikeSubagent } = await import('../src/subscription-proxy.js')
   assert.equal(isSubagentHeader({ origin: 'user' }), false)
   assert.equal(isSubagentHeader({ origin: 'subagent' }), true)
-  assert.equal(isSubagentHeader({ parentSession: 'parent' }), true)
+  assert.equal(isSubagentHeader({ parentSession: 'parent' }), false)
+  assert.equal(isSubagentHeader({ origin: 'side', parentSession: 'parent' }), false)
+  assert.equal(isSubagentHeader({ origin: 'rewind', parentSession: 'parent' }), false)
   assert.equal(isSubagentHeader({ delegationDepth: 1 }), true)
   const emptyCtx = { get() { return undefined } }
   assert.equal(sessionLooksLikeSubagent(emptyCtx, 'unknown-session'), false)
@@ -394,5 +396,30 @@ test('native timezone resolution replaces a prior bridge session proxy binding',
   assert.equal(zone, 'America/New_York')
   assert.equal(sessionEnvironmentTimezone('native-key-session'), 'America/New_York')
   assert.equal(sessionEnvironmentProxy('native-key-session'), undefined)
+  resetProxyTimezoneCacheForTest()
+})
+
+test('malformed timezone cache entries are ignored on load', async () => {
+  const { lookupProxyTimezone, resetProxyTimezoneCacheForTest } = await import('../src/proxy-timezone.js')
+  const { mkdtemp, mkdir } = await import('node:fs/promises')
+  const home = await mkdtemp(join(process.env.DSH_HOME, 'tz-cache-invalid-'))
+  const stateDir = join(home, 'state', 'codex-replica')
+  await mkdir(stateDir, { recursive: true })
+  const hash = createHash('sha256').update('http://127.0.0.1:27891/').digest('hex').slice(0, 32)
+  await writeFile(join(stateDir, 'proxy-timezones.json'), JSON.stringify({
+    [hash]: { timezone: 'Mars/Olympus_Mons', checkedAt: Date.now() },
+  }))
+  resetProxyTimezoneCacheForTest({ reloadDisk: true })
+  let fetched = 0
+  const env = { DSH_HOME: home }
+  // Force load with the temp home; cache key should not be trusted.
+  const stale = await lookupProxyTimezone('http://127.0.0.1:27891', {
+    env,
+    now: Date.now(),
+    allowStale: false,
+    fetchImpl: async () => { fetched += 1; throw new Error('offline') },
+  })
+  assert.equal(stale, undefined)
+  assert.ok(fetched >= 1)
   resetProxyTimezoneCacheForTest()
 })
