@@ -25,6 +25,11 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.6
+
+- **全新的 Codex 云朵图标与组件图标。** 主插件图标改为 Q 版鲸鱼娘怀抱 Codex 渐变云朵 `>_` 徽标的纯白底构图；`preset-codex` 与 `codex-replica-bridge` 组件新增独立图标和本地化标题/描述（新增 `./preset/icon`、`./provider/icon` 导出），插件详情页「包含的组件」全部显示专属图标。
+- **保留 0.2.5 的双宿主兼容与设置页简化。** 同时兼容 DSH 0.3.0 与 0.4.0（`^0.3.0-rc.3 || ^0.4.0-rc.1`）；保留简化设置页（只选来源供应商和勾选模型，其余自动推导收进高级设置）以及严格协议与 Hooks 对齐。
+
 ## 本版更新 · v0.2.5
 
 - **同时兼容 DSH 0.3.0 与 0.4.0。** `engines.dsh` 更新为 `^0.3.0-rc.3 || ^0.4.0-rc.1`；修复 DSH 0.4 下手动 `/compact` 因 `inputTokens` 缺失导致 `maxTokens: NaN` 崩溃、自动/轮后/回合中压缩后检查点前导混入后续请求、远端执行主机 Skill 根混用这三处兼容问题。
@@ -104,7 +109,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.5
+   @240xu/dsh-codex-replica@0.2.6
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -116,7 +121,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.5 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -125,7 +130,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.5 --registry=https://r
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.5 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -376,7 +381,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.5 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

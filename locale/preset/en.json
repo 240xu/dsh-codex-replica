@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Agent preset definition",
+    "description": "Declares an Agent preset and the plugin composition it uses."
+  }
+}

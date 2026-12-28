@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Codex Replica 桥接",
+    "description": "通过 Codex 形状的 Responses 传输桥接来源供应商模型与 ChatGPT 订阅路由。"
+  }
+}

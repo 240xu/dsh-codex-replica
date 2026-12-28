@@ -25,6 +25,11 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.6
+
+- **New Codex-cloud icons and per-component icons.** The package icon now shows the chibi whale girl hugging the Codex gradient cloud `>_` badge on a pure white background. The `preset-codex` and `codex-replica-bridge` components gain their own icons plus localized titles and descriptions (new `./preset/icon` and `./provider/icon` exports), so every component row in Plugin Manager shows dedicated artwork.
+- **Keeps 0.2.5 dual-host compatibility and simplified settings.** Works on DSH 0.3.0 and 0.4.0 (`^0.3.0-rc.3 || ^0.4.0-rc.1`), with the simplified settings page (pick a source provider, check models; everything else is derived under Advanced settings) and strict protocol/Hooks alignment.
+
 ## What's new · v0.2.5
 
 - **Works on both DSH 0.3.0 and 0.4.0.** `engines.dsh` is now `^0.3.0-rc.3 || ^0.4.0-rc.1`. On DSH 0.4 this fixes manual `/compact` failing from `maxTokens: NaN` (missing `inputTokens`), checkpoint preamble text leaking into post-compaction context after auto/post-turn/mid-turn compaction, and cross-host skill root mixing on remote execution hosts.
@@ -104,7 +109,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.5
+   @240xu/dsh-codex-replica@0.2.6
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -116,7 +121,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.5 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -125,7 +130,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.5 --registry=https://r
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.5 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -378,7 +383,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.5 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

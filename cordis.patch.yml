@@ -2,7 +2,7 @@
 # Codex Replica preset derived from openai/codex rust-v0.179.0 (gpt-5.5 profile).
 - insert:
     - id: preset-codex
-      name: '@deepseek-ai/dsh-agent-preset'
+      name: '@local/dsh-codex-replica/preset'
       config:
         id: codex
         name: Codex Replica

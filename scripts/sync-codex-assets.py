@@ -119,7 +119,7 @@ def render_cordis_patch() -> str:
 # Codex Replica preset derived from openai/codex {TAG} ({PROFILE} profile).
 - insert:
     - id: preset-codex
-      name: '@deepseek-ai/dsh-agent-preset'
+      name: '@local/dsh-codex-replica/preset'
       config:
         id: codex
         name: Codex Replica

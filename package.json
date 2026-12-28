@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-codex-replica",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": true,
   "description": "Codex Replica for DeepSeek Harness: Codex agent preset, model-visible context and tools, and Codex-shaped Responses provider bridge for official Codex v0.179.0 profiles.",
   "type": "module",
@@ -29,6 +29,11 @@
   "exports": {
     ".": "./index.js",
     "./provider": "./src/provider-entry.js",
+    "./provider/icon": "./icon-provider.png",
+    "./provider/locale/*.json": "./locale/provider/*.json",
+    "./preset": "./src/preset-entry.js",
+    "./preset/icon": "./icon-preset.png",
+    "./preset/locale/*.json": "./locale/preset/*.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.png",
     "./package.json": "./package.json",
@@ -49,6 +54,8 @@
     "README.en.md",
     "LICENSE",
     "icon.png",
+    "icon-provider.png",
+    "icon-preset.png",
     "icon.svg",
     "scripts",
     "captures",
