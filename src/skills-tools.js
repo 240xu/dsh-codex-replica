@@ -11,6 +11,7 @@ import { discoverHostSkills } from './skills-discovery.js'
 import { parentModelFromAgent } from './agent-models.js'
 import { isCodeModeNestedCall } from './code-mode-call-context.js'
 import { profileFor } from './model-profiles.js'
+import { skillUsableOnLookupHost, withSkillHostLookup } from './skill-host-lookup.js'
 import {
   hostListCursorFingerprint,
   hostReadCursorFingerprint,
@@ -598,17 +599,12 @@ export function registerSkillsTools(ctx, options = {}) {
   const lookupFor = async (agent, signal) => {
     if (agent === undefined || ctx.workingDirectory === undefined) return { signal }
     const host = typeof ctx.workingDirectory?.host === 'function' ? ctx.workingDirectory.host(agent.session) : undefined
-    if (host !== undefined) return { cwd: host.cwd, host: host.id, signal, scope: agent }
-    return { cwd: await ctx.workingDirectory.ensure(agent, signal), signal, scope: agent }
+    const baseLookup = host !== undefined
+      ? { cwd: host.cwd, host: host.id, signal, scope: agent }
+      : { cwd: await ctx.workingDirectory.ensure(agent, signal), signal, scope: agent }
+    return withSkillHostLookup(ctx, agent?.session, baseLookup)
   }
-  const usable = (lookup, skill) => {
-    if (lookup.host === undefined) return true
-    let allowHostSwitch
-    try { allowHostSwitch = ctx.get?.('toolExecHosts')?.allowHostSwitch } catch { allowHostSwitch = undefined }
-    if (allowHostSwitch !== false) return true
-    const base = skill?.resourceBase
-    return base === undefined || base.kind === 'url' || (base.kind === 'directory' && base.host === lookup.host)
-  }
+  const usable = (lookup, skill) => skillUsableOnLookupHost(ctx, lookup?.scope?.session, lookup, skill)
   const modelInvocable = (skill) => skill?.invocation?.modelInvocable !== false
 
   ctx.tools.register({

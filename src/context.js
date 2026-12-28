@@ -44,6 +44,7 @@ import { isSubagentHeader } from './subscription-proxy.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { mirrorDshSkills } from './skills-mirror.js'
+import { skillUsableOnLookupHost, withSkillHostLookup } from './skill-host-lookup.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
 import { buildModelSwitchBlocks, buildMultiAgentModeBlock, makeModelSwitchMessage } from './model-switch.js'
 import {
@@ -877,15 +878,6 @@ function codexSkillFilePath(skill, lookup) {
   return undefined
 }
 
-function codexSkillUsable(ctx, lookup, skill) {
-  if (lookup.host === undefined) return true
-  let allowHostSwitch
-  try { allowHostSwitch = ctx.get?.('toolExecHosts')?.allowHostSwitch } catch { allowHostSwitch = undefined }
-  if (allowHostSwitch !== false) return true
-  const base = skill.resourceBase
-  return base === undefined || base.kind === 'url' || (base.kind === 'directory' && base.host === lookup.host)
-}
-
 function makeCodexSkillCatalogMessage(entries, incomplete, update) {
   const lines = entries.length > 0
     ? entries.map((entry) => entry.filePath !== undefined
@@ -1027,9 +1019,10 @@ async function currentCodexSkillsSnapshot(ctx, agent, options = {}) {
   try {
     const workingDirectory = workingDirectoryServiceFor(ctx)
     const host = typeof workingDirectory?.host === 'function' ? workingDirectory.host(agent.session) : undefined
-    lookup = host === undefined
+    const baseLookup = host === undefined
       ? { cwd: await workingDirectory.ensure(agent, signal), signal, scope: agent }
       : { cwd: host.cwd, host: host.id, signal, scope: agent }
+    lookup = withSkillHostLookup(ctx, agent?.session, baseLookup)
   } catch {
     return undefined
   }
@@ -1043,7 +1036,7 @@ async function currentCodexSkillsSnapshot(ctx, agent, options = {}) {
   const incomplete = snapshot.complete === false
   const basicEntries = snapshot.skills
     .filter((skill) => skill?.invocation?.modelInvocable !== false)
-    .filter((skill) => codexSkillUsable(ctx, lookup, skill))
+    .filter((skill) => skillUsableOnLookupHost(ctx, agent?.session, lookup, skill))
     .map((skill) => {
       const filePath = codexSkillFilePath(skill, lookup)
       return {
