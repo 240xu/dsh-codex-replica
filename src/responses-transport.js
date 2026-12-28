@@ -1224,16 +1224,19 @@ function codexCompactionText(message, purpose) {
   if (message.source?.kind === 'compact-checkpoint') {
     const openTag = '<compacted-summary>'
     const closeTag = '</compacted-summary>'
+    // <recent-messages> is surrounding context (either before or after the tags),
+    // and quoted text can itself mention <compacted-summary>; strip it first.
+    const summarySource = text.replace(/(?:^|\n)<recent-messages>[\s\S]*?<\/recent-messages>/g, '')
     // DSH 0.4 CHECKPOINT_PREAMBLE mentions "<compacted-summary>" in prose; only
     // a tag at the start of a line (or string) is the structural delimiter.
-    const lineOpen = /(?:^|\n)<compacted-summary>/.exec(text)
+    const lineOpen = /(?:^|\n)<compacted-summary>/.exec(summarySource)
     const openIndex = lineOpen !== null
       ? lineOpen.index + (lineOpen[0].startsWith('\n') ? 1 : 0)
-      : text.lastIndexOf(openTag)
+      : summarySource.lastIndexOf(openTag)
     const start = openIndex === -1 ? -1 : openIndex + openTag.length
-    const end = start === -1 ? -1 : text.indexOf(closeTag, start)
+    const end = start === -1 ? -1 : summarySource.indexOf(closeTag, start)
     if (start !== -1 && end !== -1 && end > start) {
-      const summary = text.slice(start, end).trim()
+      const summary = summarySource.slice(start, end).trim()
       return `${CODEX_SUMMARY_PREFIX}\n${summary}`
     }
   }

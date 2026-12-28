@@ -735,6 +735,87 @@ test('manual compactNow omits non-finite maxTokens and estimates inputTokens wit
   }
 })
 
+test('manual compactNow estimates inputTokens with route-calibrated node tokens and inputScale', async () => {
+  const fixture = await setupWorkspace()
+  await writeEmptyHooks(fixture)
+  presetFor(fixture, { hooks: true })
+  const sessionId = 'sess-manual-routescale'
+  const sessionCore = createSession({ id: sessionId, cwd: fixture.workspace })
+  sessionCore.session.append('system/message', {
+    message: { role: 'system', content: [{ type: 'text', text: 'SYS' }] },
+  }, { surfaceOp: 'append' })
+  const agent = createAgent(sessionCore.session, { id: sessionId })
+  const manual = manualCompactionEngine(fixture)
+  // Route usage calibration makes totalTokens (50000) far exceed heuristic surface (10000),
+  // while per-message heuristic estimates stay tiny.
+  const routeMeter = {
+    measure: (session) => ({
+      surfaceTokens: 10000,
+      totalTokens: 50000,
+      nodes: session.surface.nodes.map((seq) => ({
+        seq,
+        tokens: seq === session.surface.nodes[0] ? 1000 : 8000,
+        heuristicTokens: 100,
+      })),
+    }),
+    estimateMessage: () => 1,
+  }
+  manual.engine.summarize = async (input) => {
+    manual.captured.push(input)
+    return {
+      summary: [{ type: 'text', text: 'SUMMARY-ROUTE' }],
+      rawOutput: [{ type: 'text', text: 'SUMMARY-ROUTE' }],
+      llmStreamCall: true,
+      provider: 'codex-replica',
+      model: 'gpt-5.5',
+      maxTokens: 4096,
+    }
+  }
+  const { ctx, listeners } = createContextHarness({
+    cwd: fixture.workspace,
+    skills: fixture.skills,
+    meter: routeMeter,
+    engine: manual.engine,
+  })
+  const state = {
+    startInjected: new Set(),
+    modes: new Map(),
+    lastModes: new Map(),
+    fingerprints: new Map(),
+    snapshots: new Map(),
+    goalObjectives: new Map(),
+  }
+  registerContext(ctx, state, {
+    updatePlanEnabled: false,
+    includeDshSkills: true,
+    rawConfig: {},
+    codexHome: fixture.codexHome,
+    hookOptions: {
+      enabled: true,
+      bypassHookTrust: true,
+      hookOutputDir: fixture.hookOutputDir,
+      codexHome: fixture.codexHome,
+      rawConfig: {},
+    },
+  })
+  applyCompaction(ctx, {})
+  try {
+    await setupInitialTurn({ fixture, session: sessionCore.session, agent, state, ctx, listeners })
+    const result = await manual.engine.compactNow(agent, new AbortController().signal, 'cmd-scale')
+    assert.ok(result !== null)
+    const inputTokens = manual.captured[0].inputTokens
+    // DSH prepareCompaction formula: inputScale * (fixedTokens + selectedRouteTokens)
+    // with tools=[] -> toolsTokens=0, system head 1000, non-system selected nodes 8000 each,
+    // inputScale = 50000 / (0 + 10000) = 5.
+    const nodes = sessionCore.session.surface.nodes
+    const nonSystemCount = nodes.filter((seq) => sessionCore.session.eventAt(seq)?.type !== 'system/message').length
+    const expected = Math.ceil(5 * (1000 + 8000 * nonSystemCount))
+    assert.equal(inputTokens, expected)
+  } finally {
+    await teardown(fixture, sessionCore.session)
+  }
+})
+
 test('no SessionStart hook still consumes the compact source once and keeps the initial context', async () => {
   const fixture = await setupWorkspace()
   await writeEmptyHooks(fixture)

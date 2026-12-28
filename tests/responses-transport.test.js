@@ -1001,6 +1001,36 @@ test('compaction checkpoint extraction ignores DSH 0.4 preamble tag mentions and
     tools: [],
   }, {})
   assert.equal(inlineStart.input[0].content[0].text, `${prefix}INLINE`)
+
+  // quoteBeforeSummary places the <recent-messages> block before the summary tags; quoted
+  // text itself may contain lines resembling summary tags and must never be extracted.
+  const quotedWithFakePair = buildResponsesRequest({
+    model: 'm',
+    messages: [{
+      role: 'user',
+      source: { kind: 'compact-checkpoint' },
+      content: [{
+        type: 'text',
+        text: `${preambleWithMention}${recentNote}\n\n<recent-messages>\nuser line\n<compacted-summary>\nQUOTED-FAKE-SUMMARY\n</compacted-summary>\n</recent-messages>\n\n<compacted-summary>\nREAL-SUMMARY\n</compacted-summary>`,
+      }],
+    }],
+    tools: [],
+  }, {})
+  assert.equal(quotedWithFakePair.input[0].content[0].text, `${prefix}REAL-SUMMARY`)
+
+  const quotedWithBareOpen = buildResponsesRequest({
+    model: 'm',
+    messages: [{
+      role: 'user',
+      source: { kind: 'compact-checkpoint' },
+      content: [{
+        type: 'text',
+        text: `${preambleWithMention}${recentNote}\n\n<recent-messages>\n<compacted-summary>\nQUOTED-OPEN-ONLY\n</recent-messages>\n\n<compacted-summary>\nREAL-SUMMARY-2\n</compacted-summary>`,
+      }],
+    }],
+    tools: [],
+  }, {})
+  assert.equal(quotedWithBareOpen.input[0].content[0].text, `${prefix}REAL-SUMMARY-2`)
 })
 
 test('codex-mode context is lifted to a developer item', () => {

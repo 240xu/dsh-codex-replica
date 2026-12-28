@@ -182,6 +182,10 @@ function compactionEntryState(session) {
   }
 }
 
+function toolsOrEmpty(value) {
+  return Array.isArray(value) ? value : []
+}
+
 function estimateTokensFallback(value) {
   try {
     return Math.ceil(Buffer.byteLength(JSON.stringify(value ?? ''), 'utf8') / 4) + 4
@@ -190,7 +194,7 @@ function estimateTokensFallback(value) {
   }
 }
 
-function buildSummarizationInput(session, shadowedSeqs, meter) {
+function buildSummarizationInput(session, shadowedSeqs, meter, measurement) {
   const header = session.requestHeader?.()
   const nodes = session.surface?.nodes ?? []
   const head = nodes.length > 0 ? session.eventAt?.(nodes[0]) : undefined
@@ -199,7 +203,9 @@ function buildSummarizationInput(session, shadowedSeqs, meter) {
     .map((seq) => session.deriveEventMessage?.(session.eventAt?.(seq)))
     .filter((message) => message !== undefined && message !== null)
   const messages = system === null || system === undefined ? regionMessages : [system, ...regionMessages]
-  const tools = header?.tools === undefined ? undefined : header.tools
+  const tools = header?.tools === undefined || (Array.isArray(toolsOrEmpty(header.tools)) && toolsOrEmpty(header.tools).length === 0)
+    ? undefined
+    : header.tools
   // DSH >=0.3.0-rc.4 fits summary maxTokens from input.inputTokens; omitting it
   // makes fittedOutputCap produce NaN and rejects compaction/summary appends.
   const estimateMessage = (message) => {
@@ -213,8 +219,35 @@ function buildSummarizationInput(session, shadowedSeqs, meter) {
     }
     return estimateTokensFallback(message?.content ?? message)
   }
-  const rawInputTokens = messages.reduce((total, message) => total + estimateMessage(message), 0)
-    + (tools === undefined ? 0 : estimateTokensFallback(tools))
+  const toolsTokens = tools === undefined ? 0 : estimateTokensFallback(tools)
+  const measuredNodes = Array.isArray(measurement?.nodes) ? measurement.nodes : []
+  const selectedSet = new Set(shadowedSeqs)
+  const selectedMeasured = measuredNodes.filter((node) => selectedSet.has(node?.seq))
+  let rawInputTokens
+  if (selectedMeasured.length > 0) {
+    // Match DSH prepareCompaction: route-calibrated selected node tokens plus
+    // fixed system/tools cost, scaled by totalTokens / (toolsTokens + surfaceTokens).
+    const selectedRouteTokens = selectedMeasured.reduce((total, node) => {
+      const tokens = node?.tokens ?? node?.heuristicTokens
+      return total + (Number.isFinite(tokens) ? Math.max(0, tokens) : 0)
+    }, 0)
+    let systemTokens = 0
+    if (system !== null && system !== undefined) {
+      const headMeasured = measuredNodes.find((node) => node?.seq === nodes[0])
+      const measuredHead = headMeasured?.tokens ?? headMeasured?.heuristicTokens
+      systemTokens = Number.isFinite(measuredHead) ? Math.max(0, measuredHead) : estimateMessage(system)
+    }
+    const fixedTokens = toolsTokens + systemTokens
+    const surfaceTokens = measurement?.surfaceTokens
+    const totalTokens = measurement?.totalTokens
+    const inputScale = Number.isFinite(surfaceTokens) && surfaceTokens > 0
+      && Number.isFinite(totalTokens) && totalTokens > 0
+      ? Math.max(1, totalTokens / (toolsTokens + surfaceTokens))
+      : 1
+    rawInputTokens = inputScale * (fixedTokens + selectedRouteTokens)
+  } else {
+    rawInputTokens = messages.reduce((total, message) => total + estimateMessage(message), 0) + toolsTokens
+  }
   const inputTokens = Number.isFinite(rawInputTokens) ? Math.max(0, Math.ceil(rawInputTokens)) : estimateTokensFallback(messages)
   return {
     ...(tools === undefined ? {} : { tools }),
@@ -859,7 +892,7 @@ export function apply(ctx, config = {}) {
                 let flushFailure
                 let committed
                 try {
-                  const summaryResult = await engine.summarize(buildSummarizationInput(session, selection.shadowedSeqs, meter), agent, operationSignal)
+                  const summaryResult = await engine.summarize(buildSummarizationInput(session, selection.shadowedSeqs, meter, measurement), agent, operationSignal)
                   operationSignal.throwIfAborted()
                   const checkpointMessage = {
                     id: randomUUID(),

@@ -2098,7 +2098,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 
 ### 验证记录
 
-- 离线全量测试：**1240/1240 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+- 离线全量测试：**1241/1241 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
   **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
 - DSH **0.4.0-rc.1** 双宿主兼容验收（`engines.dsh` 为 `^0.3.0-rc.3 || ^0.4.0-rc.1`，
   全部在隔离临时目录与隔离 `DSH_HOME` 运行，未改线上 profile / 服务）：
@@ -2112,8 +2112,8 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
        导致后续请求混入标签残骸与 `<recent-messages>`（现改为行首开标签定位）；
     3) Skill 查找改由 `execHostPolicy.canSwitchHosts` / 旧 `toolExecHosts.allowHostSwitch`
        推导单机锁定，并传 `hostIsOnlyMachine`（`src/skill-host-lookup.js`）。
-  - 双宿主结果（DSH `0.3.0-rc.3` 与 DSH `0.4.0-rc.1` 各自独立跑）：`npm test` 均 **1240/1240 PASS**
-    （Node 24.22.3）；`npm run test:mock` 均 **3/3 PASS**；离线宿主矩阵均 **90/90 + 1/1 PASS**。
+  - 双宿主结果（DSH `0.3.0-rc.3` 与 DSH `0.4.0-rc.1` 各自独立跑）：`npm test` 均全 PASS
+    （评审修复后最终计数 **1241/1241 PASS**，Node 24.22.3）；`npm run test:mock` 均 **3/3 PASS**；离线宿主矩阵均 **90/90 + 1/1 PASS**。
   - 官方差分 parity（0.4.0-rc.1）：`npm run test:parity:compaction` **13/13 PASS**（exit 0），
     另 `tools`、`skills`、`token-budget-classic`、`classic-multiagent`、`rlite-multiagent-fork-none`
     亦在放宽版本后验证通过；0.3.0-rc.3 上 `compaction-manual`、`compaction-auto` 复跑 PASS。
@@ -2225,4 +2225,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1240 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1241 passing)
