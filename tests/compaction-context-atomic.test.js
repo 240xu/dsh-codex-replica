@@ -577,6 +577,164 @@ test('manual compactNow writes context and skills after compaction, syncs baseli
   }
 })
 
+test('manual compactNow supplies finite inputTokens for DSH 0.4 summarize output-cap fitting', async () => {
+  const fixture = await setupWorkspace()
+  await writeEmptyHooks(fixture)
+  presetFor(fixture, { hooks: true })
+  const sessionId = 'sess-manual-dsh04'
+  const sessionCore = createSession({ id: sessionId, cwd: fixture.workspace })
+  sessionCore.session.append('system/message', {
+    message: { role: 'system', content: [{ type: 'text', text: 'SYS' }] },
+  }, { surfaceOp: 'append' })
+  const agent = createAgent(sessionCore.session, { id: sessionId })
+  const manual = manualCompactionEngine(fixture)
+  manual.engine.summarize = async (input) => {
+    manual.captured.push(input)
+    // DSH >=0.3.0-rc.4 summarizeWithLlm fits maxTokens from input.inputTokens.
+    const contextWindow = 272000
+    const room = contextWindow - (input.inputTokens + 2048)
+    const maxTokens = Math.min(4096, Math.floor(room - Math.min(32768, room / 4)))
+    return {
+      summary: [{ type: 'text', text: 'SUMMARY-040' }],
+      rawOutput: [{ type: 'text', text: 'SUMMARY-040' }],
+      llmStreamCall: true,
+      provider: 'codex-replica',
+      model: 'gpt-5.5',
+      maxTokens,
+    }
+  }
+  const summaryRecords = []
+  const originalAppend = sessionCore.session.append
+  sessionCore.session.append = (type, data, opts) => {
+    if (type === 'compaction/summary') {
+      if (!Number.isFinite(data.maxTokens)) {
+        throw new Error('session event "compaction/summary" carries non-JSON-serializable data')
+      }
+      summaryRecords.push(data)
+    }
+    return originalAppend(type, data, opts)
+  }
+  const { ctx, listeners } = createContextHarness({
+    cwd: fixture.workspace,
+    skills: fixture.skills,
+    meter: manual.meter,
+    engine: manual.engine,
+  })
+  const state = {
+    startInjected: new Set(),
+    modes: new Map(),
+    lastModes: new Map(),
+    fingerprints: new Map(),
+    snapshots: new Map(),
+    goalObjectives: new Map(),
+  }
+  registerContext(ctx, state, {
+    updatePlanEnabled: false,
+    includeDshSkills: true,
+    rawConfig: {},
+    codexHome: fixture.codexHome,
+    hookOptions: {
+      enabled: true,
+      bypassHookTrust: true,
+      hookOutputDir: fixture.hookOutputDir,
+      codexHome: fixture.codexHome,
+      rawConfig: {},
+    },
+  })
+  applyCompaction(ctx, {})
+  try {
+    await setupInitialTurn({ fixture, session: sessionCore.session, agent, state, ctx, listeners })
+    const result = await manual.engine.compactNow(agent, new AbortController().signal, 'cmd-dsh04')
+    assert.ok(result !== null)
+    assert.equal(manual.captured.length, 1)
+    const inputTokens = manual.captured[0].inputTokens
+    assert.ok(Number.isInteger(inputTokens) && inputTokens > 0, `expected positive integer inputTokens, got ${inputTokens}`)
+    assert.equal(summaryRecords.length, 1)
+    assert.ok(Number.isFinite(summaryRecords[0].maxTokens) && summaryRecords[0].maxTokens > 0)
+  } finally {
+    await teardown(fixture, sessionCore.session)
+  }
+})
+
+test('manual compactNow omits non-finite maxTokens and estimates inputTokens with minimal meter', async () => {
+  const fixture = await setupWorkspace()
+  await writeEmptyHooks(fixture)
+  presetFor(fixture, { hooks: true })
+  const sessionId = 'sess-manual-nan'
+  const sessionCore = createSession({ id: sessionId, cwd: fixture.workspace })
+  sessionCore.session.append('system/message', {
+    message: { role: 'system', content: [{ type: 'text', text: 'SYS' }] },
+  }, { surfaceOp: 'append' })
+  const agent = createAgent(sessionCore.session, { id: sessionId })
+  const manual = manualCompactionEngine(fixture)
+  const minimalMeter = {
+    measure: (session) => ({
+      surfaceTokens: 200,
+      totalTokens: 200,
+      nodes: session.surface.nodes.map((seq) => ({ seq, tokens: 100, heuristicTokens: 100 })),
+    }),
+  }
+  manual.engine.summarize = async (input) => {
+    manual.captured.push(input)
+    return {
+      summary: [{ type: 'text', text: 'SUMMARY-NAN' }],
+      provider: 'codex-replica',
+      model: 'gpt-5.5',
+      maxTokens: Number.NaN,
+    }
+  }
+  const summaryRecords = []
+  const originalAppend = sessionCore.session.append
+  sessionCore.session.append = (type, data, opts) => {
+    if (type === 'compaction/summary') {
+      if ('maxTokens' in data && !Number.isFinite(data.maxTokens)) {
+        throw new Error('session event "compaction/summary" carries non-JSON-serializable data')
+      }
+      summaryRecords.push(data)
+    }
+    return originalAppend(type, data, opts)
+  }
+  const { ctx, listeners } = createContextHarness({
+    cwd: fixture.workspace,
+    skills: fixture.skills,
+    meter: minimalMeter,
+    engine: manual.engine,
+  })
+  const state = {
+    startInjected: new Set(),
+    modes: new Map(),
+    lastModes: new Map(),
+    fingerprints: new Map(),
+    snapshots: new Map(),
+    goalObjectives: new Map(),
+  }
+  registerContext(ctx, state, {
+    updatePlanEnabled: false,
+    includeDshSkills: true,
+    rawConfig: {},
+    codexHome: fixture.codexHome,
+    hookOptions: {
+      enabled: true,
+      bypassHookTrust: true,
+      hookOutputDir: fixture.hookOutputDir,
+      codexHome: fixture.codexHome,
+      rawConfig: {},
+    },
+  })
+  applyCompaction(ctx, {})
+  try {
+    await setupInitialTurn({ fixture, session: sessionCore.session, agent, state, ctx, listeners })
+    const result = await manual.engine.compactNow(agent, new AbortController().signal, 'cmd-nan')
+    assert.ok(result !== null)
+    const inputTokens = manual.captured[0].inputTokens
+    assert.ok(Number.isInteger(inputTokens) && inputTokens > 0, `expected positive fallback inputTokens, got ${inputTokens}`)
+    assert.equal(summaryRecords.length, 1)
+    assert.equal('maxTokens' in summaryRecords[0], false)
+  } finally {
+    await teardown(fixture, sessionCore.session)
+  }
+})
+
 test('no SessionStart hook still consumes the compact source once and keeps the initial context', async () => {
   const fixture = await setupWorkspace()
   await writeEmptyHooks(fixture)

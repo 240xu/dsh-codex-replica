@@ -182,7 +182,15 @@ function compactionEntryState(session) {
   }
 }
 
-function buildSummarizationInput(session, shadowedSeqs) {
+function estimateTokensFallback(value) {
+  try {
+    return Math.ceil(Buffer.byteLength(JSON.stringify(value ?? ''), 'utf8') / 4) + 4
+  } catch {
+    return 4
+  }
+}
+
+function buildSummarizationInput(session, shadowedSeqs, meter) {
   const header = session.requestHeader?.()
   const nodes = session.surface?.nodes ?? []
   const head = nodes.length > 0 ? session.eventAt?.(nodes[0]) : undefined
@@ -190,9 +198,28 @@ function buildSummarizationInput(session, shadowedSeqs) {
   const regionMessages = shadowedSeqs
     .map((seq) => session.deriveEventMessage?.(session.eventAt?.(seq)))
     .filter((message) => message !== undefined && message !== null)
+  const messages = system === null || system === undefined ? regionMessages : [system, ...regionMessages]
+  const tools = header?.tools === undefined ? undefined : header.tools
+  // DSH >=0.3.0-rc.4 fits summary maxTokens from input.inputTokens; omitting it
+  // makes fittedOutputCap produce NaN and rejects compaction/summary appends.
+  const estimateMessage = (message) => {
+    if (typeof meter?.estimateMessage === 'function') {
+      try {
+        const estimated = meter.estimateMessage(message)
+        if (Number.isFinite(estimated)) return Math.max(0, estimated)
+      } catch {
+        // Fall through to the byte-based estimate below.
+      }
+    }
+    return estimateTokensFallback(message?.content ?? message)
+  }
+  const rawInputTokens = messages.reduce((total, message) => total + estimateMessage(message), 0)
+    + (tools === undefined ? 0 : estimateTokensFallback(tools))
+  const inputTokens = Number.isFinite(rawInputTokens) ? Math.max(0, Math.ceil(rawInputTokens)) : estimateTokensFallback(messages)
   return {
-    ...(header?.tools === undefined ? {} : { tools: header.tools }),
-    messages: system === null || system === undefined ? regionMessages : [system, ...regionMessages],
+    ...(tools === undefined ? {} : { tools }),
+    messages,
+    inputTokens,
   }
 }
 
@@ -832,7 +859,7 @@ export function apply(ctx, config = {}) {
                 let flushFailure
                 let committed
                 try {
-                  const summaryResult = await engine.summarize(buildSummarizationInput(session, selection.shadowedSeqs), agent, operationSignal)
+                  const summaryResult = await engine.summarize(buildSummarizationInput(session, selection.shadowedSeqs, meter), agent, operationSignal)
                   operationSignal.throwIfAborted()
                   const checkpointMessage = {
                     id: randomUUID(),
@@ -858,7 +885,7 @@ export function apply(ctx, config = {}) {
                     shadowedTokenCount,
                     provider: summaryResult?.provider,
                     model: summaryResult?.model,
-                    ...(summaryResult?.maxTokens === undefined ? {} : { maxTokens: summaryResult.maxTokens }),
+                    ...(Number.isFinite(summaryResult?.maxTokens) ? { maxTokens: summaryResult.maxTokens } : {}),
                     ...(summaryResult?.usage === undefined ? {} : { usage: summaryResult.usage }),
                   })
                   closing = true
