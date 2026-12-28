@@ -2126,6 +2126,14 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
     打包清单 `engines.dsh` 为 `^0.3.0-rc.3 || ^0.4.0-rc.1`。
 - `npm run test:mock` 三个确定性 mock E2E（classic / RLite / DSH MCP+skills）通过；
   `node scripts/pack-npm.mjs` staging 校验通过且不包含 `docs/superpowers`。
+- 0.2.6 图标与组件图标验收：主图标换为 Q 版鲸鱼娘怀抱 Codex 渐变云朵 `>_` 徽标的纯白底构图
+  （`icon.png`），并为 `preset-codex` / `codex-replica-bridge` 增加独立图标、本地化标题与描述
+  （`./preset/icon`、`./provider/icon`、`./preset/locale/*.json`、`./provider/locale/*.json`）。
+  `preset-codex` 行改由本包 `./preset` 子路径转发宿主 `@deepseek-ai/dsh-agent-preset` 类，保持原有
+  预设注册与 `skills` 目录行为；双宿主（0.3.0-rc.3 / 0.4.0-rc.1）`npm test` 均 **1241/1241 PASS**，
+  `npm run test:mock` 均 **3/3 PASS**。打包暂存目录经 DSH `readPluginMeta` 实际解析，三组图标
+  data URL 解码字节数（75113 / 89983 / 70945）与文件完全一致；线上 0.2.6 插件详情页确认
+  `preset-codex`、`codex-replica-bridge`、`codex-replica-ui` 三行均显示专属图标与正确本地化标题/描述。
 - 设置页简化验收（0.2.4，Chrome DevTools 移动端 390×844 视口）：ChatGPT Subscription 默认启用并显示「全部模型」、模型列表默认全选；其他来源供应商默认不选模型、不启用，勾选模型自动启用；路由 ID、认证、Base URL、凭证引用与整形开关仅在「高级设置」中展开，保存后回写正确且无水平溢出。
 - 浏览器端到端验收（Chrome DevTools，隔离 DSH Web 0.3.0-rc.3 + 本地 mock 网关）：
   Codex Replica 预设创建会话并发送请求，`exec_command` 工具调用与结果回传完成，
