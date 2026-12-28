@@ -2098,8 +2098,32 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 
 ### 验证记录
 
-- 离线全量测试：**1232/1232 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+- 离线全量测试：**1240/1240 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
   **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
+- DSH **0.4.0-rc.1** 双宿主兼容验收（`engines.dsh` 为 `^0.3.0-rc.3 || ^0.4.0-rc.1`，
+  全部在隔离临时目录与隔离 `DSH_HOME` 运行，未改线上 profile / 服务）：
+  - 预检（0.2.4 原代码）在 0.4.0-rc.1 上因 `engines.dsh: ^0.3.0-rc.3` 被加载器跳过
+    （`skipping profile bundle` / `no adapter registered`）。按 0.4.0-rc.1 包内
+    `docs/upgrade-guide`（`v0.3.0-rc.3` 至 `v0.4.0-alpha.3` 各节）逐项核对后定位并修复三处真实断点：
+    1) 手动压缩 `buildSummarizationInput` 缺 `inputTokens`，触发 0.4.0 `summarizeWithLlm`
+       的 `fittedOutputCap` 产出 `maxTokens: NaN`，导致 `session.append('compaction/summary')`
+       报 `carries non-JSON-serializable data`（现已补齐有限估算并在写入时过滤非有限 `maxTokens`）；
+    2) 0.4.0 `CHECKPOINT_PREAMBLE` 正文提及 `<compacted-summary>`，`indexOf` 误配前导散文，
+       导致后续请求混入标签残骸与 `<recent-messages>`（现改为行首开标签定位）；
+    3) Skill 查找改由 `execHostPolicy.canSwitchHosts` / 旧 `toolExecHosts.allowHostSwitch`
+       推导单机锁定，并传 `hostIsOnlyMachine`（`src/skill-host-lookup.js`）。
+  - 双宿主结果（DSH `0.3.0-rc.3` 与 DSH `0.4.0-rc.1` 各自独立跑）：`npm test` 均 **1240/1240 PASS**
+    （Node 24.22.3）；`npm run test:mock` 均 **3/3 PASS**；离线宿主矩阵均 **90/90 + 1/1 PASS**。
+  - 官方差分 parity（0.4.0-rc.1）：`npm run test:parity:compaction` **13/13 PASS**（exit 0），
+    另 `tools`、`skills`、`token-budget-classic`、`classic-multiagent`、`rlite-multiagent-fork-none`
+    亦在放宽版本后验证通过；0.3.0-rc.3 上 `compaction-manual`、`compaction-auto` 复跑 PASS。
+  - 0.4.0-rc.1 真实 Web 浏览器验收（隔离 `DSH_HOME` + 本地 Responses mock，Chrome DevTools）：
+    bundle 无跳过加载、启动日志零报错；默认预设为 **Codex Replica** 且可选；以 Codex Replica 预设
+    在 Web 会话发消息，经桥接 provider 成功请求 mock 上游并渲染 `WEB-040-BRIDGE-OK`
+    （状态 `Completed`，捕获 2 个 `/v1/responses` 请求，主请求带 7 个工具），控制台无 error/warn；
+    Settings → Codex Replica 正常渲染、`/api/codex-replica/bridge` 返回 200。
+  - `scripts/pack-npm.mjs` staging 校验通过：包含 `src/skill-host-lookup.js`，不含 `docs/superpowers`，
+    打包清单 `engines.dsh` 为 `^0.3.0-rc.3 || ^0.4.0-rc.1`。
 - `npm run test:mock` 三个确定性 mock E2E（classic / RLite / DSH MCP+skills）通过；
   `node scripts/pack-npm.mjs` staging 校验通过且不包含 `docs/superpowers`。
 - 设置页简化验收（0.2.4，Chrome DevTools 移动端 390×844 视口）：ChatGPT Subscription 默认启用并显示「全部模型」、模型列表默认全选；其他来源供应商默认不选模型、不启用，勾选模型自动启用；路由 ID、认证、Base URL、凭证引用与整形开关仅在「高级设置」中展开，保存后回写正确且无水平溢出。
@@ -2201,4 +2225,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1232 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1240 passing)
