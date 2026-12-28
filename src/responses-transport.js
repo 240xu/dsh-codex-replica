@@ -1222,10 +1222,18 @@ function codexCompactionText(message, purpose) {
     return CODEX_COMPACT_PROMPT
   }
   if (message.source?.kind === 'compact-checkpoint') {
-    const start = text.indexOf('<compacted-summary>')
-    const end = text.indexOf('</compacted-summary>')
+    const openTag = '<compacted-summary>'
+    const closeTag = '</compacted-summary>'
+    // DSH 0.4 CHECKPOINT_PREAMBLE mentions "<compacted-summary>" in prose; only
+    // a tag at the start of a line (or string) is the structural delimiter.
+    const lineOpen = /(?:^|\n)<compacted-summary>/.exec(text)
+    const openIndex = lineOpen !== null
+      ? lineOpen.index + (lineOpen[0].startsWith('\n') ? 1 : 0)
+      : text.lastIndexOf(openTag)
+    const start = openIndex === -1 ? -1 : openIndex + openTag.length
+    const end = start === -1 ? -1 : text.indexOf(closeTag, start)
     if (start !== -1 && end !== -1 && end > start) {
-      const summary = text.slice(start + '<compacted-summary>'.length, end).trim()
+      const summary = text.slice(start, end).trim()
       return `${CODEX_SUMMARY_PREFIX}\n${summary}`
     }
   }

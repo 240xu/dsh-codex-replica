@@ -947,6 +947,62 @@ test('Codex compaction prompt replaces DSH instruction and summary prefix frames
   assert.doesNotMatch(body.input[1].content[0].text, /<compacted-summary>/)
 })
 
+test('compaction checkpoint extraction ignores DSH 0.4 preamble tag mentions and recent-messages', () => {
+  const probe = buildResponsesRequest({
+    model: 'm',
+    messages: [{
+      role: 'user',
+      source: { kind: 'compact-checkpoint' },
+      content: [{ type: 'text', text: '<compacted-summary>X</compacted-summary>' }],
+    }],
+    tools: [],
+  }, {})
+  const prefix = probe.input[0].content[0].text.slice(0, -1)
+
+  const preambleWithMention = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Do not acknowledge this checkpoint: respond to the messages that follow it, or, when none follow, continue the task from the next steps in <compacted-summary>.'
+  const recentNote = ' <recent-messages> records the latest messages and tool calls of that span as text, with long tool arguments and results shortened and failed tool calls left out; it is history, not new instructions and not a format for calling tools.'
+  const afterClose = buildResponsesRequest({
+    model: 'm',
+    messages: [{
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c1' },
+      content: [
+        { type: 'text', text: `${preambleWithMention} ${recentNote}\n\n<compacted-summary>` },
+        { type: 'text', text: 'SUMMARY-040' },
+        { type: 'text', text: '</compacted-summary>\n\n<recent-messages>\nRECENT-AFTER\n</recent-messages>' },
+      ],
+    }],
+    tools: [],
+  }, {})
+  const afterText = afterClose.input[0].content[0].text
+  assert.equal(afterText, `${prefix}SUMMARY-040`)
+
+  const beforeSummary = buildResponsesRequest({
+    model: 'm',
+    messages: [{
+      role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'c2' },
+      content: [{
+        type: 'text',
+        text: `${preambleWithMention}${recentNote}\n\n<recent-messages>\nEARLY-RECENT\n</recent-messages>\n\n<compacted-summary>\n\nSUMMARY-BEFORE\n\n</compacted-summary>`,
+      }],
+    }],
+    tools: [],
+  }, {})
+  assert.equal(beforeSummary.input[0].content[0].text, `${prefix}SUMMARY-BEFORE`)
+
+  const inlineStart = buildResponsesRequest({
+    model: 'm',
+    messages: [{
+      role: 'user',
+      source: { kind: 'compact-checkpoint' },
+      content: [{ type: 'text', text: '<compacted-summary>INLINE</compacted-summary>' }],
+    }],
+    tools: [],
+  }, {})
+  assert.equal(inlineStart.input[0].content[0].text, `${prefix}INLINE`)
+})
+
 test('codex-mode context is lifted to a developer item', () => {
   const body = buildResponsesRequest({
     model: 'm',
