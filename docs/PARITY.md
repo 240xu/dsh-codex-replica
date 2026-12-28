@@ -2098,7 +2098,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 
 ### 验证记录
 
-- 离线全量测试：**1241/1241 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+- 离线全量测试：**1253/1253 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
   **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
 - DSH **0.4.0-rc.1** 双宿主兼容验收（`engines.dsh` 为 `^0.3.0-rc.3 || ^0.4.0-rc.1`，
   全部在隔离临时目录与隔离 `DSH_HOME` 运行，未改线上 profile / 服务）：
@@ -2247,4 +2247,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1241 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1253 passing)

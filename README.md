@@ -42,7 +42,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 - **保留 0.2.4 的设置页简化。** 只需选择来源供应商并勾选模型；路由 ID、显示名称、认证方式、Base URL、凭证引用与协议整形开关自动推导并收进「高级设置」。只有 ChatGPT Subscription 默认全选并接入，其他来源默认不选模型且不启用，勾选后自动启用、清空后自动停用。
 - **保留严格协议与 Hooks 对齐。** 包括协议 UUIDv7、Hooks 事件顺序与 stdin、影子 transcript、Code Mode 与并行工具修复等；已知残差与验证记录见 [docs/PARITY.md](docs/PARITY.md)。
 
-**离线验证：** 1241 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
+**离线验证：** 1253 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
