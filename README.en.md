@@ -25,6 +25,12 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.7
+
+- **Deeper `dsh-codex-subscription` 3.6.5 compatibility.** Honors conversation-pinned inference accounts and the subagent default account (`state/codex-subscription/inference-accounts/` and `children.json`); refreshing a fixed account updates only that account without changing the global active account. Vault validation now matches 3.6.5 (rejecting duplicate account ids and a dangling `legacyAccountId`).
+- **Third-party API bridge enhancements.** Settings derive the transport from each source provider's `api` (openai-completions and other protocols forward through the upstream adapter; openai-responses keeps Responses shaping) with a manual selector in Advanced settings; flat `pi-ai` provider rows now derive source metadata; bridge adapters inherit the upstream provider `retryPolicy`.
+- **Inline secret scrubbing.** Bridge bindings strip inline `apiKey` and other secret fields; settings reads and saves never echo plaintext keys.
+
 ## What's new · v0.2.6
 
 - **New Codex-cloud icons and per-component icons.** The package icon now shows the chibi whale girl hugging the Codex gradient cloud `>_` badge on a pure white background. The `preset-codex` and `codex-replica-bridge` components gain their own icons plus localized titles and descriptions (new `./preset/icon` and `./provider/icon` exports), so every component row in Plugin Manager shows dedicated artwork.
@@ -48,7 +54,7 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 
 > The division of labor in one sentence: **the subscription plugin (or an API-key gateway) owns accounts, quota, the model catalog, and proxies; Codex Replica is the protocol and context bridge in the middle**, shaping what the model sees in DSH to match official Codex tools, instructions, compaction, and hooks. Reuse existing capabilities instead of rebuilding login and proxy stacks.
 
-This plugin integrates with `dsh-codex-subscription`. The account-proxy format was checked against **3.6.2** source and offline fixtures:
+This plugin integrates with `dsh-codex-subscription`. The account-proxy and inference-account formats were checked against **3.6.5** source and offline fixtures:
 
 - **Accounts and login** — reuses the `codex-subscription/accounts` vault written by the subscription plugin into DSH credentials (active account, access / refresh token, and refreshed credentials). Sign-in, device-code login, account switching, and quota UI remain owned by `dsh-codex-subscription`.
 - **Model catalog** — upstream supplies availability, names and host update policies. Known models use Codex capabilities and reasoning options, subject to explicit catalog overrides and supported binding defaults. Unknown models retain upstream reasoning options.
@@ -109,7 +115,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.6
+   @240xu/dsh-codex-replica@0.2.7
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -121,7 +127,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -130,13 +136,13 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://r
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
 
 ```sh
-dsh plugin --profile web add dsh-codex-subscription@3.6.2 --registry=https://registry.npmjs.org
+dsh plugin --profile web add dsh-codex-subscription@3.6.5 --registry=https://registry.npmjs.org
 ```
 
 The plugin page and terminal both hand installation to DSH.
@@ -383,7 +389,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

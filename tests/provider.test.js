@@ -125,6 +125,29 @@ test('provider entry resolves omitted transport to responses and rejects unknown
   assert.throws(() => resolveTransport({ transport: 'bogus' }), /unsupported transport "bogus"/)
 })
 
+test('bridge adapters delegate the upstream provider retry policy', async () => {
+  const policy = Object.freeze({ mode: 'always', maxRetries: 10 })
+  const ctx = {
+    llm: {
+      providerRetryPolicy(provider) {
+        assert.equal(provider, 'wbcn')
+        return policy
+      },
+    },
+  }
+  const forward = createCodexForwardingAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+  assert.equal(forward.providerRetryPolicy('codex-replica'), policy)
+  const { createCodexResponsesAdapter } = await import('../src/responses-transport.js')
+  const responses = createCodexResponsesAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+  assert.equal(responses.providerRetryPolicy('codex-replica'), policy)
+  const missing = createCodexForwardingAdapter({ llm: {} }, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+  assert.equal(missing.providerRetryPolicy('codex-replica'), undefined)
+  const throwing = createCodexForwardingAdapter({
+    llm: { providerRetryPolicy() { throw new Error('not registered') } },
+  }, { provider: 'codex-replica', upstreamProvider: 'wbcn' })
+  assert.equal(throwing.providerRetryPolicy('codex-replica'), undefined)
+})
+
 test('explicit legacy forwarding prepends permissions/skills/tools developer context when session is available', async () => {
   const seen = []
   const ctx = {

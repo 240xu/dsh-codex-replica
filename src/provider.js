@@ -267,7 +267,7 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
     },
 
     providerRetryPolicy() {
-      return undefined
+      return upstreamRetryPolicy(ctx, upstream)
     },
 
     imageRequestPricing() {
@@ -422,6 +422,17 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
     },
   }
   return adapter
+}
+
+function upstreamRetryPolicy(ctx, upstream) {
+  try {
+    return typeof ctx?.llm?.providerRetryPolicy === 'function'
+      ? ctx.llm.providerRetryPolicy(upstream)
+      : undefined
+  } catch {
+    // Upstream registration may not be present during early composition.
+    return undefined
+  }
 }
 
 export function registerCodexProvider(ctx, config = {}) {

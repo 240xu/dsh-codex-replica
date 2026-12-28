@@ -20,6 +20,7 @@ export const PROTECTED_PROVIDER_IDS = new Set(['openai-codex'])
 export const MAX_BRIDGE_BINDINGS = 32
 const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
 const DEFAULT_SUBSCRIPTION_BASE_URL = 'https://chatgpt.com/backend-api'
+const SENSITIVE_BINDING_KEY = /^(api[-_]?key|secret|token|access[-_]?token|refresh[-_]?token|password|authorization|headers)$/i
 
 function text(value) {
   return typeof value === 'string' ? value.trim() : ''
@@ -90,7 +91,9 @@ export function normalizeBinding(input, index = 0) {
     ...rest
   } = input
   for (const key of Object.keys(rest)) {
-    if (key.startsWith('__')) delete rest[key]
+    // Inline secrets must never enter the persisted binding or the settings
+    // response; credentials are referenced by name through apiKeyEnv instead.
+    if (key.startsWith('__') || SENSITIVE_BINDING_KEY.test(key)) delete rest[key]
   }
   const provider = requireProviderId(input.provider ?? input.id, 'provider', index)
   if (PROTECTED_PROVIDER_IDS.has(provider)) {

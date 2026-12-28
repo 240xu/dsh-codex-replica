@@ -592,6 +592,7 @@ export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
       const proxyPlan = dependencies.resolveProxyPlan === undefined
         ? await resolveSubscriptionProxyPlan(ctx, {
           sessionId,
+          header: agent?.session?.header,
           isSubagent: sessionLooksLikeSubagent(ctx, sessionId)
             || isSubagentHeader(agent?.session?.header),
           env: config.env ?? process.env,
@@ -604,13 +605,16 @@ export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
         ? await resolveSubscriptionAuth(ctx, {
           ...config,
           __proxy: proxy,
-          __expectedVaultAccountId: proxyPlan.accountId,
+          ...(proxyPlan.pinnedAccountId === undefined
+            ? { __expectedVaultAccountId: proxyPlan.accountId }
+            : { __vaultAccountId: proxyPlan.pinnedAccountId }),
           __signal: signal,
         })
         : await dependencies.resolveAuth({
           config,
           proxy,
           expectedVaultAccountId: proxyPlan.accountId,
+          ...(proxyPlan.pinnedAccountId === undefined ? {} : { vaultAccountId: proxyPlan.pinnedAccountId }),
           signal,
         })
       const planType = accountPlanFromAccessToken(auth.access)

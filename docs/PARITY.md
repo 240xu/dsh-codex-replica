@@ -2134,6 +2134,20 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   `npm run test:mock` 均 **3/3 PASS**。打包暂存目录经 DSH `readPluginMeta` 实际解析，三组图标
   data URL 解码字节数（75113 / 89983 / 70945）与文件完全一致；线上 0.2.6 插件详情页确认
   `preset-codex`、`codex-replica-bridge`、`codex-replica-ui` 三行均显示专属图标与正确本地化标题/描述。
+- 0.2.7 订阅兼容与第三方桥接增强验收：
+  - 订阅侧对齐 `dsh-codex-subscription@3.6.5`：新增会话固定推理账号与子任务默认账号解析
+    （`src/inference-account.js`，读取 `state/codex-subscription/inference-accounts/` 与
+    `children.json`），并接入代理计划、订阅鉴权/刷新、模型传输、图片生成与时区解析；固定账号
+    刷新仅更新该账号并保留 vault 全局 `activeId`，凭证读取不再把它误判为 active account 切换。
+    账号 vault 校验补充重复账号 id 与悬空 `legacyAccountId` 拒绝规则。
+  - 第三方 API 桥接：设置页来源元数据新增 `api` 与推导 `transport`（非 Responses 协议如
+    `openai-completions` / `anthropic-messages` 映射为 `chat-completions` 转发上游适配器），
+    客户端高级设置新增传输方式选择；`bridge-settings` 支持平铺 `pi-ai` provider 行来源推导；
+    两个桥接适配器委托上游 `providerRetryPolicy`；`normalizeBinding` 剥离 `apiKey` 等内联
+    敏感字段，设置 GET/POST 不回显明文密钥。
+  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
+    固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
+    `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
 - 设置页简化验收（0.2.4，Chrome DevTools 移动端 390×844 视口）：ChatGPT Subscription 默认启用并显示「全部模型」、模型列表默认全选；其他来源供应商默认不选模型、不启用，勾选模型自动启用；路由 ID、认证、Base URL、凭证引用与整形开关仅在「高级设置」中展开，保存后回写正确且无水平溢出。
 - 浏览器端到端验收（Chrome DevTools，隔离 DSH Web 0.3.0-rc.3 + 本地 mock 网关）：
   Codex Replica 预设创建会话并发送请求，`exec_command` 工具调用与结果回传完成，

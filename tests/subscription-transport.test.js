@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { streamResponses } from '../src/responses-transport.js'
+import { inferenceAccountKey } from '../src/inference-account.js'
 
 function sseResponse(events, headers = {}) {
   const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('')
@@ -366,6 +367,88 @@ test('streamResponses subscription auxiliary session-title requests skip RLite h
   assert.equal(JSON.stringify(body).includes('permissions instructions'), false)
   assert.equal(JSON.stringify(body).includes('You are Codex'), false)
   assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'))
+})
+
+test('streamResponses subscription honors a pinned session account and its proxy over the vault activeId', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-transport-pinned-account-'))
+  try {
+    const stateDir = join(dir, 'state', 'codex-subscription')
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(join(stateDir, 'account-proxies.json'), JSON.stringify({
+      version: 1,
+      accounts: {
+        'account-1': { primary: 'http://127.0.0.1:31111' },
+        'account-2': { primary: 'http://127.0.0.1:32222' },
+      },
+    }))
+    const createdAt = 1_700_000_000_000
+    const inferenceDir = join(stateDir, 'inference-accounts')
+    await mkdir(inferenceDir, { recursive: true })
+    await writeFile(
+      join(inferenceDir, `${inferenceAccountKey('session-pinned', createdAt)}.json`),
+      JSON.stringify({ version: 1, account: 'account-2' }),
+    )
+    const makeToken = (accountId, email) => {
+      const payload = {
+        'https://api.openai.com/auth': { chatgpt_account_id: accountId },
+        'https://api.openai.com/profile': { email },
+      }
+      return ['e30', Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url'), 'sig'].join('.')
+    }
+    const freshExpiry = Date.now() + 10_000_000
+    const first = { type: 'oauth', access: makeToken('acct-one', 'one@example.com'), refresh: 'r1', expires: freshExpiry, accountId: 'acct-one', email: 'one@example.com' }
+    const second = { type: 'oauth', access: makeToken('acct-two', 'two@example.com'), refresh: 'r2', expires: freshExpiry, accountId: 'acct-two', email: 'two@example.com' }
+    const record = {
+      kind: 'grant',
+      payload: {
+        version: 1,
+        activeId: 'account-1',
+        legacyAccountId: 'account-1',
+        accounts: [
+          { id: 'account-1', label: 'One', credential: first },
+          { id: 'account-2', label: 'Two', credential: second },
+        ],
+      },
+    }
+    const ctx = {
+      get(name) {
+        if (name === 'credentials') {
+          return {
+            async readRecord() { return structuredClone(record) },
+            async modifyRecord(_key, mutate) { return mutate(structuredClone(record)) },
+            async resolve() { return undefined },
+            async set() {},
+          }
+        }
+        if (name === 'profileContext') return { dir }
+        return undefined
+      },
+    }
+    const calls = []
+    const config = {
+      auth: 'subscription',
+      provider: 'codex-replica-subscription',
+      baseURL: 'https://chatgpt.com/backend-api',
+      env: { DSH_HOME: dir },
+      __sessionHeader: { origin: 'user', createdAt },
+      __fetch: async (url, init) => {
+        calls.push({ url, init })
+        return sseResponse([
+          { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+          { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+          { type: 'response.output_item.done', output_index: 0, item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }], status: 'completed' } },
+          { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+        ])
+      },
+    }
+    for await (const _chunk of streamResponses(ctx, { ...baseOptions, sessionId: 'session-pinned' }, config)) { /* drain */ }
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].init.headers.Authorization, `Bearer ${second.access}`)
+    assert.equal(calls[0].init.headers['chatgpt-account-id'], 'acct-two')
+    assert.equal(record.payload.activeId, 'account-1')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 test('createCodexResponsesAdapter subscription route mirrors subscription models under its own provider id', async () => {

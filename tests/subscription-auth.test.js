@@ -133,6 +133,46 @@ test('resolveSubscriptionAuth returns the active vault account without refreshin
   assert.equal(auth.source, 'vault')
 })
 
+test('vault parser rejects duplicate account ids and a dangling legacyAccountId like 3.6.5', async () => {
+  const credential = makeCredential()
+  const duplicateVault = {
+    kind: 'grant',
+    payload: {
+      version: 1,
+      activeId: 'account-1',
+      accounts: [
+        { id: 'account-1', label: 'First', credential },
+        { id: 'account-1', label: 'Duplicate', credential },
+      ],
+    },
+  }
+  await assert.rejects(
+    resolveSubscriptionAuthWithCredentials(makeCredentials({ vault: duplicateVault }), {
+      env: ENV,
+      now: 1_000_000,
+      fetchImpl: async () => { throw new Error('must not refresh') },
+    }),
+    /duplicate account ids/,
+  )
+  const danglingVault = {
+    kind: 'grant',
+    payload: {
+      version: 1,
+      activeId: 'account-1',
+      legacyAccountId: 'account-missing',
+      accounts: [{ id: 'account-1', label: 'First', credential }],
+    },
+  }
+  await assert.rejects(
+    resolveSubscriptionAuthWithCredentials(makeCredentials({ vault: danglingVault }), {
+      env: ENV,
+      now: 1_000_000,
+      fetchImpl: async () => { throw new Error('must not refresh') },
+    }),
+    /legacy account is missing/,
+  )
+})
+
 test('resolveSubscriptionAuth follows active-vault account switches between requests', async () => {
   const firstCredential = makeCredential({
     access: jwt({

@@ -1,0 +1,107 @@
+import './helpers/isolated-env.js'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { inferenceAccountKey, resolvePinnedSubscriptionAccount } from '../src/inference-account.js'
+
+async function profileWithInferenceDir() {
+  const dir = await mkdtemp(join(process.env.DSH_HOME, 'inference-account-'))
+  const root = join(dir, 'state', 'codex-subscription', 'inference-accounts')
+  await mkdir(root, { recursive: true })
+  return { dir, root }
+}
+
+test('pinned session account sidecar resolves by session id and header createdAt', async () => {
+  const { dir, root } = await profileWithInferenceDir()
+  const createdAt = 1_700_000_000_000
+  const key = inferenceAccountKey('sess-pinned', createdAt)
+  await writeFile(join(root, `${key}.json`), JSON.stringify({ version: 1, account: 'account-B' }))
+  const ctx = { get() { return undefined } }
+  assert.equal(
+    resolvePinnedSubscriptionAccount(ctx, {
+      sessionId: 'sess-pinned',
+      header: { origin: 'user', createdAt },
+      profileDir: dir,
+      env: {},
+    }),
+    'account-B',
+  )
+  // An explicit empty pin means "follow the global active account".
+  await writeFile(join(root, `${key}.json`), JSON.stringify({ version: 1, account: '' }))
+  assert.equal(
+    resolvePinnedSubscriptionAccount(ctx, {
+      sessionId: 'sess-pinned',
+      header: { origin: 'user', createdAt },
+      profileDir: dir,
+      env: {},
+    }),
+    undefined,
+  )
+  // Malformed sidecars fail loudly like the native subscription plugin.
+  await writeFile(join(root, `${key}.json`), JSON.stringify({ version: 2, account: 'account-B' }))
+  assert.throws(
+    () => resolvePinnedSubscriptionAccount(ctx, {
+      sessionId: 'sess-pinned',
+      header: { origin: 'user', createdAt },
+      profileDir: dir,
+      env: {},
+    }),
+    /Invalid Codex inference account preference/,
+  )
+})
+
+test('subagent default account supports direct, global, and inherited children.json modes', async () => {
+  const { dir, root } = await profileWithInferenceDir()
+  const createdAt = 1_700_000_000_000
+  const makeCtx = (sessions) => ({ get(name) { return name === 'sessions' ? { get: (id) => sessions[id] } : undefined } })
+  const childHeader = { origin: 'subagent', parentSession: 'parent-1', createdAt: createdAt + 1000 }
+  await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'account-C' }))
+  assert.equal(
+    resolvePinnedSubscriptionAccount(makeCtx({}), {
+      sessionId: 'child-1', header: childHeader, profileDir: dir, env: {},
+    }),
+    'account-C',
+  )
+  await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'global' }))
+  assert.equal(
+    resolvePinnedSubscriptionAccount(makeCtx({}), {
+      sessionId: 'child-1', header: childHeader, profileDir: dir, env: {},
+    }),
+    undefined,
+  )
+  const parentHeader = { origin: 'user', createdAt }
+  const parentKey = inferenceAccountKey('parent-1', createdAt)
+  await writeFile(join(root, `${parentKey}.json`), JSON.stringify({ version: 1, account: 'account-B' }))
+  await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'inherit' }))
+  assert.equal(
+    resolvePinnedSubscriptionAccount(makeCtx({ 'parent-1': { header: parentHeader } }), {
+      sessionId: 'child-1', header: childHeader, profileDir: dir, env: {},
+    }),
+    'account-B',
+  )
+})
+
+test('non-subagent sessions ignore children.json and sessions without createdAt ignore pins', async () => {
+  const { dir, root } = await profileWithInferenceDir()
+  await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'account-C' }))
+  const ctx = { get() { return undefined } }
+  assert.equal(
+    resolvePinnedSubscriptionAccount(ctx, {
+      sessionId: 'root-1',
+      header: { origin: 'user', createdAt: 1_700_000_000_000 },
+      profileDir: dir,
+      env: {},
+    }),
+    undefined,
+  )
+  assert.equal(
+    resolvePinnedSubscriptionAccount(ctx, {
+      sessionId: 'root-1',
+      header: { origin: 'user' },
+      profileDir: dir,
+      env: {},
+    }),
+    undefined,
+  )
+})

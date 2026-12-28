@@ -8,6 +8,7 @@ import {
   resolveSubscriptionAuthWithCredentials,
 } from '../src/subscription-auth.js'
 import { normalizeSubscriptionProxyUrl } from '../src/account-proxy.js'
+import { inferenceAccountKey } from '../src/inference-account.js'
 import {
   resetSessionSubscriptionAccountsForTest,
   resolveSubscriptionProxyPlan,
@@ -57,7 +58,7 @@ function vaultRecord(activeId, entries) {
     payload: {
       version: 1,
       activeId,
-      legacyAccountId: 'account-A',
+      ...(entries.some(([id]) => id === 'account-A') ? { legacyAccountId: 'account-A' } : {}),
       accounts: entries.map(([id, credential]) => ({ id, label: id, credential })),
     },
   }
@@ -303,6 +304,101 @@ test('same-account expected vault account still refreshes and persists normally'
   assert.equal(auth.vaultAccountId, 'account-A')
   assert.equal(auth.accountId, 'acct-A')
   assert.equal(store.snapshot().payload.accounts[0].credential.refresh, 'refresh-A2')
+})
+
+test('resolveSubscriptionProxyPlan honors a conversation-pinned inference account over the vault activeId', async () => {
+  const profileDir = await makeProfile()
+  const proxyA = 'http://127.0.0.1:27892/'
+  const proxyB = 'http://127.0.0.1:27893/'
+  const proxyBBackup = 'http://127.0.0.1:27894/'
+  const defaultProxy = 'http://127.0.0.1:27891/'
+  await writeAccountProxies(profileDir, {
+    'account-A': { primary: proxyA },
+    'account-B': { primary: proxyB, backup: proxyBBackup },
+  }, defaultProxy)
+  const inferenceDir = join(profileDir, 'state', 'codex-subscription', 'inference-accounts')
+  await mkdir(inferenceDir, { recursive: true })
+  const createdAt = 1_700_000_000_000
+  await writeFile(
+    join(inferenceDir, `${inferenceAccountKey('sess-pinned', createdAt)}.json`),
+    JSON.stringify({ version: 1, account: 'account-B' }),
+  )
+  const credA = makeCredential('A')
+  const credB = makeCredential('B')
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') return { dir: profileDir }
+      if (name === 'credentials') {
+        return { async readRecord() { return vaultRecord('account-A', [['account-A', credA], ['account-B', credB]]) } }
+      }
+      return undefined
+    },
+  }
+  try {
+    const plan = await resolveSubscriptionProxyPlan(ctx, {
+      sessionId: 'sess-pinned',
+      header: { origin: 'user', createdAt },
+      env: {},
+    })
+    assert.equal(plan.accountId, 'account-B')
+    assert.equal(plan.pinnedAccountId, 'account-B')
+    assert.equal(plan.source, 'account-proxy')
+    assert.equal(plan.proxy, proxyB)
+    assert.deepEqual(plan.candidates, [proxyB, proxyBBackup])
+    // No pin for other sessions still follows the global active account A.
+    const unpinned = await resolveSubscriptionProxyPlan(ctx, {
+      sessionId: 'sess-other',
+      header: { origin: 'user', createdAt: createdAt + 1 },
+      env: {},
+    })
+    assert.equal(unpinned.accountId, 'account-A')
+    assert.equal(unpinned.pinnedAccountId, undefined)
+    assert.equal(unpinned.proxy, proxyA)
+  } finally {
+    resetSessionSubscriptionAccountsForTest()
+  }
+})
+
+test('fixed vault account returns that account without changing the activeId and refreshes it in place', async () => {
+  const credA = makeCredential('A', { expires: 1_000_000 + 10_000_000 })
+  const expiredB = makeCredential('B', { expires: 1_000_000 + 60_000 })
+  const store = vaultService(vaultRecord('account-A', [['account-A', credA], ['account-B', expiredB]]))
+  const freshAccess = makeCredential('B', { expires: 1_000_000 + 3_600_000 }).access
+  let fetched = 0
+  const auth = await resolveSubscriptionAuthWithCredentials(store.service, {
+    env: ENV,
+    now: 1_000_000,
+    vaultAccountId: 'account-B',
+    fetchImpl: async () => {
+      fetched += 1
+      return new Response(JSON.stringify({
+        access_token: freshAccess,
+        refresh_token: 'refresh-B2',
+        expires_in: 3600,
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+  })
+  assert.equal(fetched, 1)
+  assert.equal(auth.accountId, 'acct-B')
+  assert.equal(auth.vaultAccountId, 'account-B')
+  assert.equal(auth.email, 'B@example.com')
+  const snapshot = store.snapshot()
+  assert.equal(snapshot.payload.activeId, 'account-A')
+  assert.equal(snapshot.payload.accounts[0].credential.access, credA.access)
+  assert.equal(snapshot.payload.accounts[1].credential.refresh, 'refresh-B2')
+  // account-B is not the legacy account; the legacy ref must not be written.
+  assert.equal(await store.service.resolve(SUBSCRIPTION_LEGACY_REFS[0]), undefined)
+
+  store.service.readRecord = async () => structuredClone(snapshot)
+  await assert.rejects(
+    resolveSubscriptionAuthWithCredentials(store.service, {
+      env: ENV,
+      now: 1_000_000,
+      vaultAccountId: 'account-missing',
+      fetchImpl: async () => { throw new Error('must not refresh') },
+    }),
+    assertSafeChangeError,
+  )
 })
 
 test('proxy plans keep explicit accounts without falling back and use null for absent accounts', async () => {

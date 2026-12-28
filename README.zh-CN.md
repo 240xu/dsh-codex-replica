@@ -25,6 +25,12 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.7
+
+- **深化 `dsh-codex-subscription` 3.6.5 兼容。** 支持会话级固定推理账号与子任务默认账号（读取 `state/codex-subscription/inference-accounts/` 与 `children.json`），固定账号刷新只更新该账号且不改变全局 active 账号；账号 vault 校验与 3.6.5 对齐（拒绝重复账号 id 与悬空 `legacyAccountId`）。
+- **第三方 API 桥接增强。** 设置页按来源供应商 `api` 自动推导传输方式（`openai-completions` 等自动转发上游适配器，`openai-responses` 保持 Responses 整形），高级设置里可手动切换；支持平铺 `pi-ai` provider 行配置推导；桥接适配器继承上游 provider 的 `retryPolicy`。
+- **内联密钥脱敏。** 桥接绑定会剥离 `apiKey` 等内联敏感字段，设置接口读取与保存均不再回显明文密钥。
+
 ## 本版更新 · v0.2.6
 
 - **全新的 Codex 云朵图标与组件图标。** 主插件图标改为 Q 版鲸鱼娘怀抱 Codex 渐变云朵 `>_` 徽标的纯白底构图；`preset-codex` 与 `codex-replica-bridge` 组件新增独立图标和本地化标题/描述（新增 `./preset/icon`、`./provider/icon` 导出），插件详情页「包含的组件」全部显示专属图标。
@@ -48,11 +54,11 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 
 > 一句话理解分工：**订阅插件（或 API Key 网关）提供账号、额度、模型目录和代理；Codex Replica 是中间的“协议与上下文转换层”，让模型在 DSH 里拿到官方 Codex 的工具、指令、上下文压缩与 Hooks 行为。** 复用已有能力，不重复造登录与代理轮子。
 
-本插件专门对接 `dsh-codex-subscription`，账号代理格式已对照 **3.6.2** 源码和离线样例核验：
+本插件专门对接 `dsh-codex-subscription`，账号代理格式已对照 **3.6.5** 源码和离线样例核验：
 
-- **账号与登录**：直接复用订阅插件写入 DSH credentials 的 `codex-subscription/accounts` 账号 vault（当前 active 账号、access / refresh token 与续期结果）；登录、设备码、账号切换与额度页面仍由订阅插件提供。
+- **账号与登录**：直接复用订阅插件写入 DSH credentials 的 `codex-subscription/accounts` 账号 vault（当前 active 账号、会话固定账号、access / refresh token 与续期结果）；登录、设备码、账号切换与额度页面仍由订阅插件提供。
 - **模型目录**：上游提供可用性、名称和宿主更新策略。已知模型按 Codex 目录提供档位和能力，支持明确的目录覆盖和合法的绑定默认档位；未知模型保留上游推理选项。
-- **专用账号代理**：环境变量 `DSH_CODEX_SUBSCRIPTION_PROXY` 优先，其后依次为 `account-proxies.json` 的账号主备、默认代理和旧版 `codex-subscription.proxy`。桥接使用 HTTP 代理，子代理按候选轮转，时区按所选代理缓存。配置非法或选中不支持的协议时明确报错，不直连。
+- **专用账号代理**：环境变量 `DSH_CODEX_SUBSCRIPTION_PROXY` 优先，其后依次为 `account-proxies.json` 的账号主备、默认代理和旧版 `codex-subscription.proxy`。桥接使用 HTTP 代理，子代理按候选轮转，时区按所选代理缓存。会话级固定推理账号（`inference-accounts/`）及子任务默认账号（`children.json`）会覆盖 vault 的全局 active 账号。配置非法或选中不支持的协议时明确报错，不直连。
 - **请求协议层**：订阅账号的模型请求复用本插件自己的 Codex Responses 传输整形，而不是走订阅插件的原生聊天请求路径；官方 Codex 提示词、工具、压缩和 hook 行为因此同样作用于订阅额度。
 - **图片生成**：`image_gen__imagegen` 使用同一订阅账号与代理调用 Images API，不额外要求 API Key。
 - **严格模型可见面隔离**：只复用订阅插件的账号、额度、模型目录和代理；连接器、语音、草图、手机远控、Skydive 等原生工具，以及订阅插件的 persistent / ultra 提示词 context 等原生请求侧内容，都不会进入 Codex Replica 的模型请求。
@@ -109,7 +115,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.6
+   @240xu/dsh-codex-replica@0.2.7
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -121,7 +127,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -130,13 +136,13 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://r
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
 
 ```sh
-dsh plugin --profile web add dsh-codex-subscription@3.6.2 --registry=https://registry.npmjs.org
+dsh plugin --profile web add dsh-codex-subscription@3.6.5 --registry=https://registry.npmjs.org
 ```
 
 插件页面和终端均由 DSH 管理安装。
@@ -381,7 +387,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.6 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

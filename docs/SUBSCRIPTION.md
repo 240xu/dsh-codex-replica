@@ -8,12 +8,17 @@ serialization.
 
 ## Reused from the installed subscription plugin — non-protocol parts
 
-The reference for the account-proxy format is `dsh-codex-subscription@3.6.2`.
+The reference for the account-proxy and inference-account formats is
+`dsh-codex-subscription@3.6.5`.
 This is a source and offline fixture comparison, not a live sign-in test. The
 bridge neither modifies nor imports that plugin. It reuses:
 
 - DSH credential vault record `codex-subscription/accounts` (active account
   selection, access/refresh tokens and refresh rotation);
+- conversation-pinned inference accounts (`state/codex-subscription/inference-accounts/<sha256([sessionId, header.createdAt])>.json`)
+  and the subagent default `children.json` choice; a pinned account overrides
+  the vault's global `activeId`, and refreshing that fixed account updates its
+  own grant while preserving `activeId` and the other accounts;
 - sign-in, quota/status, settings, and model-catalog UI owned by the
   subscription plugin;
 - subscription model catalog availability and display names through the
@@ -35,10 +40,13 @@ Candidate order:
    `$DSH_HOME/codex-subscription.proxy` (only when the native state file is
    absent, or valid but configures no account/default proxy).
 
-These are Replica's rules, not a claim about native egress. An environment
+These are Replica's rules, not a claim about native egress; `dsh-codex-subscription@3.6.5`
+reads its account-proxy state and host fallback directly, while Replica keeps
+the environment override and legacy file fallback for bridge compatibility.
+An environment
 override takes precedence over the store; an empty or invalid override fails.
 Double-underscore transport fields are internal and are stripped from persisted
-bridge bindings. The store follows the 3.6.2 parser contract: a JSON
+bridge bindings. The store follows the 3.6.5 parser contract: a JSON
 object with `version: 1`, valid `defaultProxy` when present, and valid
 primary/backup URLs for every account entry. If the native state file exists
 but is unreadable, invalid JSON, has a wrong root shape/version, contains an
@@ -66,6 +74,15 @@ fails before any refresh request or dispatch with an `account changed` error
 that omits proxy URLs and tokens. An explicitly chosen account does not fall
 back to another active account's proxy entries, and invalid persisted subagent
 proxy indices are ignored rather than used.
+
+When the current session has an entry in `inference-accounts/` (matched by
+`sha256(JSON.stringify([sessionId, header.createdAt]))`), or a subagent has no
+per-session entry and `children.json` names a direct account or `inherit`, that
+account is selected before the vault `activeId`. Its credential, proxy plan,
+timezone lookup and image-generation call all use the same fixed account id; a
+missing or removed fixed account fails as `account changed` instead of silently
+falling back to another account. A malformed inference-account sidecar fails
+closed rather than using the wrong account.
 
 `src/subscription-auth.js` adapts the vault read, OAuth refresh persistence, and
 proxy file handling from WSL043 (attribution retained in the source header). It

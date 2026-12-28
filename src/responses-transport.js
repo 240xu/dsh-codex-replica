@@ -4265,6 +4265,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           }
           const plan = await resolveSubscriptionProxyPlan(ctx, {
             sessionId: options.sessionId,
+            header: authSessionHeader,
             isSubagent: sessionLooksLikeSubagent(ctx, options.sessionId)
               || isSubagentHeader(authSessionHeader),
             env: config.env ?? process.env,
@@ -4280,7 +4281,9 @@ export async function* streamResponses(ctx, options, config = {}) {
       subscriptionAuth = config.__subscriptionAuth ?? await resolveSubscriptionAuth(ctx, {
         ...config,
         ...(authProxy === undefined ? {} : { __proxy: authProxy }),
-        ...(authPlan === undefined ? {} : { __expectedVaultAccountId: authPlan.accountId ?? null }),
+        ...(authPlan === undefined ? {} : (authPlan.pinnedAccountId === undefined
+          ? { __expectedVaultAccountId: authPlan.accountId ?? null }
+          : { __vaultAccountId: authPlan.pinnedAccountId })),
         __signal: options.signal,
       })
       if (typeof subscriptionAuth?.vaultAccountId === 'string' && subscriptionAuth.vaultAccountId.length > 0) {
@@ -4685,6 +4688,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         const plan = await resolveSubscriptionProxyPlan(ctx, {
           sessionId: options.sessionId,
           accountId: subscriptionAuth?.vaultAccountId ?? null,
+          header: config.__sessionHeader ?? sessionHeader,
           isSubagent: sessionLooksLikeSubagent(ctx, options.sessionId)
             || isSubagentHeader(config.__sessionHeader ?? sessionHeader),
           env: config.env ?? process.env,
@@ -5590,7 +5594,13 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       return { id: route, name: config.displayName || 'Codex Replica' }
     },
     providerRetryPolicy() {
-      return undefined
+      try {
+        return typeof ctx?.llm?.providerRetryPolicy === 'function'
+          ? ctx.llm.providerRetryPolicy(upstream)
+          : undefined
+      } catch {
+        return undefined
+      }
     },
     imageRequestPricing() {
       return undefined

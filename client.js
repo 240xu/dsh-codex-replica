@@ -59,6 +59,10 @@ window.__ModuleLoader__.load({
       auth: '认证方式',
       authApiKey: 'API Key',
       authSubscription: 'ChatGPT 订阅',
+      transport: '传输方式',
+      transportResponses: 'Responses 协议整形',
+      transportForward: '转发上游适配器（Chat Completions 等）',
+      transportHint: 'Responses 整形适用于支持 Responses API 的端点；其他协议（如 openai-completions）自动转发到上游适配器。',
       baseURL: '上游 Base URL',
       apiKeyEnv: 'API Key 凭证引用',
       shaping: 'Codex 协议整形',
@@ -138,6 +142,10 @@ window.__ModuleLoader__.load({
       auth: 'Authentication',
       authApiKey: 'API key',
       authSubscription: 'ChatGPT subscription',
+      transport: 'Transport',
+      transportResponses: 'Responses shaping',
+      transportForward: 'Forward to upstream adapter (Chat Completions, etc.)',
+      transportHint: 'Responses shaping suits endpoints that speak the Responses API; other protocols such as openai-completions forward through the upstream adapter.',
       baseURL: 'Upstream base URL',
       apiKeyEnv: 'API key credential reference',
       shaping: 'Codex protocol shaping',
@@ -339,6 +347,9 @@ window.__ModuleLoader__.load({
     function derivedBindingPatch(source, sourceId, bindings, index) {
       const subscription = isSubscriptionSource(source, sourceId)
       const auth = subscription ? 'subscription' : 'api-key'
+      const transport = subscription
+        ? 'responses'
+        : (source?.transport === 'chat-completions' || source?.transport === 'forward' ? 'chat-completions' : 'responses')
       const baseURL = typeof source?.baseURL === 'string' && source.baseURL.length > 0
         ? source.baseURL
         : (subscription ? 'https://chatgpt.com/backend-api' : '')
@@ -356,7 +367,7 @@ window.__ModuleLoader__.load({
         upstreamProvider: sourceId,
         provider: uniqueProviderRoute(routeBase, bindings, index),
         displayName,
-        transport: 'responses',
+        transport,
         auth,
         baseURL,
         apiKeyEnv,
@@ -985,6 +996,17 @@ window.__ModuleLoader__.load({
                         },
                         h('option', { value: 'subscription' }, t('authSubscription')),
                         h('option', { value: 'api-key' }, t('authApiKey'))))),
+                      field('transport', 'transport', (id, describedBy, invalid) => h('select', {
+                        id,
+                        className: 'crb-input crb-select',
+                        value: binding.transport === 'chat-completions' || binding.transport === 'forward' ? 'chat-completions' : 'responses',
+                        disabled: locked,
+                        'aria-describedby': describedBy,
+                        'aria-invalid': invalid ? 'true' : undefined,
+                        onChange: (event) => update(index, { transport: event.target.value }),
+                      },
+                      h('option', { value: 'responses' }, t('transportResponses')),
+                      h('option', { value: 'chat-completions' }, t('transportForward'))), 'transportHint'),
                       field('displayName', 'displayName', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',

@@ -69,6 +69,30 @@ test('bridge configuration excludes private transport overrides but preserves pu
   }
 })
 
+test('bridge configuration strips inline secret fields while preserving public extensions', () => {
+  const [binding] = normalizeBindings({
+    bindings: [{
+      provider: 'custom-route',
+      upstreamProvider: 'wbcn',
+      baseURL: 'https://gateway.example/v1',
+      apiKeyEnv: 'GATEWAY_KEY',
+      apiKey: 'sk-inline-secret',
+      api_key: 'sk-snake-secret',
+      accessToken: 'access-secret',
+      refreshToken: 'refresh-secret',
+      password: 'password-secret',
+      headers: { Authorization: 'Bearer hidden' },
+      captureFile: 'capture.jsonl',
+    }],
+  })
+  for (const key of ['apiKey', 'api_key', 'accessToken', 'refreshToken', 'password', 'headers']) {
+    assert.equal(Object.hasOwn(binding, key), false, `${key} must be stripped`)
+  }
+  assert.equal(binding.apiKeyEnv, 'GATEWAY_KEY')
+  assert.equal(binding.captureFile, 'capture.jsonl')
+  assert.equal(JSON.stringify(binding).includes('secret'), false)
+})
+
 test('normalizeBindings recognizes legacy single-provider aliases and defaults a missing provider', () => {
   const byId = normalizeBindings({
     id: 'legacy-id-route',

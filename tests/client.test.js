@@ -246,6 +246,17 @@ test('new bindings auto-fill from the source provider and only ChatGPT Subscript
         auto: true,
         models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }, { id: 'kimi-k3.2-flash', name: 'Kimi' }],
       },
+      {
+        id: 'kimi',
+        name: 'Kimi Gateway',
+        auth: 'api-key',
+        api: 'openai-completions',
+        transport: 'chat-completions',
+        baseURL: 'https://kimi.example/v1',
+        apiKeyEnv: 'KIMI_KEY',
+        auto: true,
+        models: [{ id: 'kimi-k3.2-flash', name: 'Kimi' }],
+      },
       { id: 'custom', name: 'Custom gateway', auth: 'api-key', auto: false, models: [{ id: 'm1', name: 'Model 1' }] },
     ],
     account: { signedIn: false },
@@ -276,6 +287,7 @@ test('new bindings auto-fill from the source provider and only ChatGPT Subscript
   assert.equal(ui.findById('crb-0-provider').props.value, 'codex-replica-wbcn')
   assert.equal(ui.findById('crb-0-displayName').props.value, 'Codex Replica · WorkBuddy')
   assert.equal(ui.findById('crb-0-auth').props.value, 'api-key')
+  assert.equal(ui.findById('crb-0-transport').props.value, 'responses')
   assert.equal(ui.findById('crb-0-baseURL').props.value, 'https://workbuddy.sepic.space/v1')
   assert.equal(ui.findById('crb-0-apiKeyEnv').props.value, 'WBCN_API_KEY')
 
@@ -289,12 +301,22 @@ test('new bindings auto-fill from the source provider and only ChatGPT Subscript
   await ui.clickNode(advancedToggle())
   assert.equal(ui.findById('crb-0-provider').props.value, 'codex-replica-subscription')
   assert.equal(ui.findById('crb-0-auth').props.value, 'subscription')
+  assert.equal(ui.findById('crb-0-transport').props.value, 'responses')
   assert.equal(ui.findById('crb-0-baseURL').props.value, 'https://chatgpt.com/backend-api')
   assert.equal(ui.findById('crb-0-apiKeyEnv'), undefined)
+
+  await ui.change('crb-0-source', 'kimi')
+  assert.equal(ui.findById('crb-0-provider'), undefined)
+  await ui.clickNode(advancedToggle())
+  assert.equal(ui.findById('crb-0-provider').props.value, 'codex-replica-kimi')
+  assert.equal(ui.findById('crb-0-transport').props.value, 'chat-completions')
+  assert.equal(ui.findById('crb-0-baseURL').props.value, 'https://kimi.example/v1')
+  assert.equal(ui.findById('crb-0-apiKeyEnv').props.value, 'KIMI_KEY')
 
   await ui.change('crb-0-source', 'custom')
   assert.equal(ui.findById('crb-0-enabled').props.checked, false)
   assert.equal(ui.findById('crb-0-provider').props.value, 'codex-replica-custom')
+  assert.equal(ui.findById('crb-0-transport').props.value, 'responses')
   assert.equal(ui.findById('crb-0-baseURL').props.value, '')
   assert.equal(ui.findById('crb-0-apiKeyEnv').props.value, '')
   assert.equal(modelInputs().length, 1)

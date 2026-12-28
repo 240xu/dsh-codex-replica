@@ -5,7 +5,7 @@
 
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 export function normalizeSubscriptionProxyUrl(raw) {
   if (typeof raw !== 'string') return undefined
@@ -37,21 +37,34 @@ function profileDirFromContext(ctx) {
     const dir = ctx?.get?.('profileContext')?.dir
     if (typeof dir === 'string' && dir.length > 0) return dir
   } catch {
+    // Fall through to the settings document location and DSH_HOME state roots.
+  }
+  try {
+    const documentPath = ctx?.get?.('settings')?.documentPath ?? ctx?.settings?.documentPath
+    if (typeof documentPath === 'string' && documentPath.length > 0) {
+      const dir = dirname(documentPath)
+      if (dir.length > 0) return dir
+    }
+  } catch {
     // Fall through to the DSH_HOME state locations below.
   }
   return undefined
 }
 
-export function accountProxyStatePaths({ env = process.env, profileDir, ctx } = {}) {
+export function subscriptionStateRoots({ env = process.env, profileDir, ctx } = {}) {
   const resolvedProfileDir = profileDir ?? profileDirFromContext(ctx)
   if (typeof resolvedProfileDir === 'string' && resolvedProfileDir.length > 0) {
-    return [join(resolvedProfileDir, 'state', 'codex-subscription', 'account-proxies.json')]
+    return [join(resolvedProfileDir, 'state', 'codex-subscription')]
   }
   const home = dshHomeDir(env)
   return [
-    join(home, 'profiles', 'web', 'state', 'codex-subscription', 'account-proxies.json'),
-    join(home, 'state', 'codex-subscription', 'account-proxies.json'),
+    join(home, 'profiles', 'web', 'state', 'codex-subscription'),
+    join(home, 'state', 'codex-subscription'),
   ]
+}
+
+export function accountProxyStatePaths(options = {}) {
+  return subscriptionStateRoots(options).map((root) => join(root, 'account-proxies.json'))
 }
 
 function readAccountProxyState(paths) {

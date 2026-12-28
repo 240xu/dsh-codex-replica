@@ -5,6 +5,7 @@ import {
   resolveAccountProxyCandidates,
   resolveActiveSubscriptionAccountId,
 } from './account-proxy.js'
+import { resolvePinnedSubscriptionAccount } from './inference-account.js'
 import {
   inferredSubagentProxyIndex,
   subagentProxyIndexForSession,
@@ -57,30 +58,49 @@ export async function resolveSubscriptionProxyPlan(ctx, {
   accountId,
   env = process.env,
   profileDir,
+  header,
 } = {}) {
-  const activeAccount = await resolveActiveSubscriptionAccountId(ctx)
-  const resolvedAccount = accountId !== undefined
-    ? (typeof accountId === 'string' && accountId.length > 0 ? accountId : null)
-    : (activeAccount ?? sessionSubscriptionAccountId(sessionId) ?? null)
+  let sessionHeader
+  try {
+    const session = ctx?.get?.('sessions')?.get?.(sessionId)
+    sessionHeader = header ?? session?.header ?? session?.meta
+  } catch {
+    sessionHeader = header
+  }
+  let resolvedAccount
+  let pinnedAccountId
+  if (accountId !== undefined) {
+    resolvedAccount = typeof accountId === 'string' && accountId.length > 0 ? accountId : null
+  } else {
+    const pinned = resolvePinnedSubscriptionAccount(ctx, { sessionId, header: sessionHeader, env, profileDir })
+    if (typeof pinned === 'string' && pinned.length > 0) {
+      resolvedAccount = pinned
+      pinnedAccountId = pinned
+    } else {
+      const activeAccount = await resolveActiveSubscriptionAccountId(ctx)
+      resolvedAccount = activeAccount ?? sessionSubscriptionAccountId(sessionId) ?? null
+    }
+  }
   const plan = resolveAccountProxyCandidates({
     env,
     profileDir,
     ctx,
     accountId: resolvedAccount ?? undefined,
   })
-  const subagent = isSubagent ?? sessionLooksLikeSubagent(ctx, sessionId)
+  const subagent = isSubagent ?? (sessionLooksLikeSubagent(ctx, sessionId) || isSubagentHeader(sessionHeader))
   const proxy = selectProxyForSession(plan.candidates, { sessionId, isSubagent: subagent })
   // Native state can contain HTTPS proxies. Only the bridge's selected route
   // has to be usable by our HTTP CONNECT client; never silently change exits.
   if (!native && proxy !== undefined && !proxy.startsWith('http://')) {
     return {
-      ...plan, accountId: resolvedAccount, isSubagent: subagent, candidates: [],
+      ...plan, accountId: resolvedAccount, ...(pinnedAccountId === undefined ? {} : { pinnedAccountId }), isSubagent: subagent, candidates: [],
       error: new Error('No proxy available: only http proxies are supported'),
     }
   }
   return {
     ...plan,
     accountId: resolvedAccount,
+    ...(pinnedAccountId === undefined ? {} : { pinnedAccountId }),
     isSubagent: subagent,
     proxy,
   }

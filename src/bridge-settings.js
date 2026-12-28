@@ -60,6 +60,12 @@ function collectProviderProfiles(value, out, depth = 0) {
       out.set(id, { ...(out.get(id) ?? {}), ...profile })
     }
   }
+  // A pi-ai provider row writes its route key and profile fields flat.
+  if (typeof value.provider === 'string' && value.provider.trim().length > 0
+    && ['api', 'baseURL', 'apiKeyEnv', 'displayName', 'models', 'modelOverrides', 'compat'].some((key) => Object.hasOwn(value, key))) {
+    const { provider, ...profile } = value
+    out.set(provider.trim(), { ...(out.get(provider.trim()) ?? {}), ...profile })
+  }
 }
 
 /** Read non-secret provider route settings from the composed DSH profile. */
@@ -135,10 +141,24 @@ function sourceMetadata(id, provider, profile) {
   const apiKeyEnv = !subscription && typeof profile?.apiKeyEnv === 'string' && profile.apiKeyEnv.trim().length > 0
     ? profile.apiKeyEnv.trim()
     : undefined
+  const api = typeof profile?.api === 'string' && profile.api.trim().length > 0
+    ? profile.api.trim()
+    : undefined
+  // OpenAI Responses gateways keep Codex-shaped shaping; every other wire
+  // protocol (openai-completions, anthropic-messages, google-generative-ai)
+  // must forward through the registered upstream DSH adapter instead of
+  // posting a Responses body to an endpoint that does not speak it.
+  const transport = subscription
+    ? 'responses'
+    : api !== undefined && api !== 'openai-responses'
+      ? 'chat-completions'
+      : 'responses'
   return {
     id: provider.id,
     name: typeof provider.name === 'string' && provider.name.length > 0 ? provider.name : provider.id,
     auth,
+    ...(api === undefined ? {} : { api }),
+    transport,
     ...(baseURL === undefined ? {} : { baseURL }),
     ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }),
     auto: subscription || (baseURL !== undefined && apiKeyEnv !== undefined),

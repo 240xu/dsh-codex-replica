@@ -144,6 +144,7 @@ test('bridge settings derive non-secret source routing, auth, and model metadata
     id: 'openai-codex',
     name: 'ChatGPT subscription',
     auth: 'subscription',
+    transport: 'responses',
     baseURL: 'https://chatgpt.com/backend-api',
     auto: true,
     models: [{ id: 'gpt-5.5', name: 'GPT-5.5' }, { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra' }],
@@ -152,6 +153,7 @@ test('bridge settings derive non-secret source routing, auth, and model metadata
     id: 'wbcn',
     name: 'WorkBuddy (Mock)',
     auth: 'api-key',
+    transport: 'responses',
     baseURL: 'http://127.0.0.1:3298/v1',
     apiKeyEnv: 'WBCN_API_KEY',
     auto: true,
@@ -161,10 +163,137 @@ test('bridge settings derive non-secret source routing, auth, and model metadata
     id: 'unconfigured',
     name: 'Unconfigured',
     auth: 'api-key',
+    transport: 'responses',
     auto: false,
     models: [{ id: 'custom-model', name: 'Custom' }],
   })
   assert.equal(response.body.includes('secret'), false)
+})
+
+test('bridge settings derive forwarded transport for non-Responses source protocols', async () => {
+  const editor = {
+    configuration() {
+      return [{
+        entry: { options: { config: {} } },
+        override: {
+          providers: {
+            completions: {
+              api: 'openai-completions',
+              baseURL: 'https://completions.example/v1',
+              apiKeyEnv: 'COMPLETIONS_KEY',
+            },
+            responses: {
+              api: 'openai-responses',
+              baseURL: 'https://responses.example/v1',
+              apiKeyEnv: 'RESPONSES_KEY',
+            },
+            anthropic: {
+              api: 'anthropic-messages',
+              baseURL: 'https://anthropic.example/v1',
+              apiKeyEnv: 'ANTHROPIC_KEY',
+            },
+          },
+        },
+      }]
+    },
+  }
+  const { handler } = harness({
+    editor,
+    providers: [
+      { id: 'completions', name: 'Completions' },
+      { id: 'responses', name: 'Responses' },
+      { id: 'anthropic', name: 'Anthropic' },
+    ],
+  })
+  const response = await invoke(handler, 'GET')
+  assert.equal(response.status, 200)
+  const byId = Object.fromEntries(JSON.parse(response.body).sources.map((source) => [source.id, source]))
+  assert.equal(byId.completions.api, 'openai-completions')
+  assert.equal(byId.completions.transport, 'chat-completions')
+  assert.equal(byId.responses.api, 'openai-responses')
+  assert.equal(byId.responses.transport, 'responses')
+  assert.equal(byId.anthropic.api, 'anthropic-messages')
+  assert.equal(byId.anthropic.transport, 'chat-completions')
+})
+
+test('bridge settings derive source metadata from flat pi-ai provider rows', async () => {
+  const editor = {
+    configuration() {
+      return [
+        {
+          entry: { options: { config: {} } },
+          inherited: {},
+          override: {},
+        },
+        {
+          entry: { options: { config: {} } },
+          inherited: {},
+          override: {
+            provider: 'flatgw',
+            api: 'openai-completions',
+            displayName: 'Flat Gateway',
+            baseURL: 'https://flat.example/v1/',
+            apiKeyEnv: 'FLAT_KEY',
+            models: [{ id: 'flat-model', name: 'Flat Model' }],
+          },
+        },
+      ]
+    },
+  }
+  const { handler } = harness({
+    editor,
+    providers: [{ id: 'flatgw', name: 'Flat Gateway' }],
+  })
+  const response = await invoke(handler, 'GET')
+  assert.equal(response.status, 200)
+  const [source] = JSON.parse(response.body).sources
+  assert.equal(source.id, 'flatgw')
+  assert.equal(source.name, 'Flat Gateway')
+  assert.equal(source.auth, 'api-key')
+  assert.equal(source.api, 'openai-completions')
+  assert.equal(source.transport, 'chat-completions')
+  assert.equal(source.baseURL, 'https://flat.example/v1')
+  assert.equal(source.apiKeyEnv, 'FLAT_KEY')
+  assert.equal(source.auto, true)
+  assert.deepEqual(source.models, [{ id: 'flat-model', name: 'Flat Model' }])
+})
+
+test('bridge settings GET never echoes an inline apiKey and POST persists a sanitized binding', async () => {
+  const edits = []
+  const editor = {
+    async edit(entry, mutate) {
+      const next = mutate({ bindings: [] })
+      edits.push(next)
+      return next
+    },
+  }
+  const { handler } = harness({
+    config: {
+      bindings: [{
+        provider: 'codex-replica',
+        upstreamProvider: 'wbcn',
+        baseURL: 'https://gateway.example/v1',
+        apiKeyEnv: 'WBCN_API_KEY',
+        apiKey: 'sk-inline-secret',
+      }],
+    },
+    editor,
+  })
+  const get = await invoke(handler, 'GET')
+  assert.equal(get.status, 200)
+  assert.equal(get.body.includes('sk-inline-secret'), false)
+  const posted = {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    baseURL: 'https://gateway.example/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    apiKey: 'sk-post-secret',
+  }
+  const save = await invoke(handler, 'POST', { bindings: [posted] })
+  assert.equal(save.status, 200)
+  assert.equal(save.body.includes('sk-post-secret'), false)
+  assert.equal(Object.hasOwn(edits[0].bindings[0], 'apiKey'), false)
+  assert.equal(edits[0].bindings[0].apiKeyEnv, 'WBCN_API_KEY')
 })
 
 test('bridge settings POST validates bindings and saves through configEditor', async () => {

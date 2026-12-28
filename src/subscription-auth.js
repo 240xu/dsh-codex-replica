@@ -88,20 +88,29 @@ function assertVaultPayload(record) {
     || typeof payload.activeId !== 'string' || !Array.isArray(payload.accounts) || payload.accounts.length === 0) {
     throw new Error('ChatGPT subscription account vault is malformed')
   }
+  const ids = new Set()
   for (const account of payload.accounts) {
     if (account === null || typeof account !== 'object' || typeof account.id !== 'string' || account.id.length === 0) {
       throw new Error('ChatGPT subscription account vault contains a malformed account')
     }
+    if (ids.has(account.id)) {
+      throw new Error('ChatGPT subscription account vault contains duplicate account ids')
+    }
+    ids.add(account.id)
     assertOAuthCredential(account.credential)
   }
-  if (!payload.accounts.some((account) => account.id === payload.activeId)) {
+  if (!ids.has(payload.activeId)) {
     throw new Error('ChatGPT subscription account vault active account is missing')
+  }
+  if (payload.legacyAccountId !== undefined && !ids.has(payload.legacyAccountId)) {
+    throw new Error('ChatGPT subscription account vault legacy account is missing')
   }
   return payload
 }
 
-function vaultSnapshot(payload) {
-  const account = payload.accounts.find((candidate) => candidate.id === payload.activeId)
+function vaultSnapshotForAccount(payload, accountId) {
+  const account = payload.accounts.find((candidate) => candidate.id === accountId)
+  if (account === undefined) return undefined
   return {
     accountId: account.id,
     label: account.label,
@@ -109,6 +118,10 @@ function vaultSnapshot(payload) {
     source: 'vault',
     legacyAccount: payload.legacyAccountId === account.id,
   }
+}
+
+function vaultSnapshot(payload) {
+  return vaultSnapshotForAccount(payload, payload.activeId)
 }
 
 async function readActiveFromVault(credentials) {
@@ -211,6 +224,58 @@ async function resolveVaultCredential(credentials, options, refresh) {
     try {
       // WSL043 keeps the legacy single-account ref as a rollback copy in sync
       // when the imported account rotates its refresh token.
+      await credentials.set(SUBSCRIPTION_LEGACY_REFS[0], JSON.stringify(legacySync))
+    } catch {
+      // Best-effort sync: never fail a live request because the legacy ref is unwritable.
+    }
+  }
+  return result
+}
+
+async function resolveVaultCredentialForAccount(credentials, accountId, options, refresh) {
+  const record = await credentials.readRecord(SUBSCRIPTION_VAULT_KEY)
+  if (record === undefined) return undefined
+  const payload = assertVaultPayload(record)
+  const snapshot = vaultSnapshotForAccount(payload, accountId)
+  if (snapshot === undefined) return undefined
+  if (snapshot.credential.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) return snapshot
+
+  let outcome
+  await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, async (current) => {
+    if (current === undefined) {
+      outcome = undefined
+      return undefined
+    }
+    const lockedPayload = assertVaultPayload(current)
+    const account = lockedPayload.accounts.find((candidate) => candidate.id === accountId)
+    if (account === undefined) {
+      outcome = undefined
+      return undefined
+    }
+    const previous = clone(account.credential)
+    if (previous.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) {
+      outcome = { ...vaultSnapshotForAccount(lockedPayload, accountId), legacySync: undefined }
+      return undefined
+    }
+    const refreshed = await refresh(previous)
+    const nextCredential = withCredentialMetadata(previous, refreshed)
+    const accounts = lockedPayload.accounts.map((candidate) => candidate.id === accountId
+      ? { ...candidate, credential: nextCredential }
+      : candidate)
+    const legacyAccount = lockedPayload.legacyAccountId === accountId
+    outcome = {
+      ...vaultSnapshotForAccount(lockedPayload, accountId),
+      credential: clone(nextCredential),
+      legacySync: legacyAccount ? clone(nextCredential) : undefined,
+    }
+    // Preserve the vault's global activeId: a fixed/pinned account refreshes
+    // its own grant without changing the default account of other sessions.
+    return { kind: 'grant', payload: { ...lockedPayload, accounts } }
+  })
+  if (outcome === undefined) throw new Error('ChatGPT subscription account changed during request')
+  const { legacySync, ...result } = outcome
+  if (legacySync !== undefined) {
+    try {
       await credentials.set(SUBSCRIPTION_LEGACY_REFS[0], JSON.stringify(legacySync))
     } catch {
       // Best-effort sync: never fail a live request because the legacy ref is unwritable.
@@ -703,10 +768,19 @@ export async function resolveSubscriptionAuthWithCredentials(credentials, option
   return withCredentialLock(credentials, async () => {
     const refresh = (credential) => refreshAccessToken(credential, { fetchImpl, signal, now, proxy })
     const expectedVaultAccountId = options.expectedVaultAccountId
-    let resolved = await resolveVaultCredential(credentials, { now, expectedVaultAccountId }, refresh)
-    if (resolved === undefined) {
-      assertExpectedVaultAccount(expectedVaultAccountId, undefined)
-      resolved = await resolveLegacyCredential(credentials, { now }, refresh)
+    const fixedVaultAccountId = typeof options.vaultAccountId === 'string' && options.vaultAccountId.length > 0
+      ? options.vaultAccountId
+      : undefined
+    let resolved
+    if (fixedVaultAccountId !== undefined) {
+      resolved = await resolveVaultCredentialForAccount(credentials, fixedVaultAccountId, { now }, refresh)
+      if (resolved === undefined) throw new Error('ChatGPT subscription account changed during request')
+    } else {
+      resolved = await resolveVaultCredential(credentials, { now, expectedVaultAccountId }, refresh)
+      if (resolved === undefined) {
+        assertExpectedVaultAccount(expectedVaultAccountId, undefined)
+        resolved = await resolveLegacyCredential(credentials, { now }, refresh)
+      }
     }
     const credential = resolved.credential
     const accountId = credential.accountId ?? accountIdFromAccessToken(credential.access)
@@ -741,5 +815,8 @@ export async function resolveSubscriptionAuth(ctx, config = {}) {
     proxy,
     signal: config.__signal,
     expectedVaultAccountId: config.__expectedVaultAccountId,
+    ...(typeof config.__vaultAccountId === 'string' && config.__vaultAccountId.length > 0
+      ? { vaultAccountId: config.__vaultAccountId }
+      : {}),
   })
 }
