@@ -63,6 +63,11 @@ window.__ModuleLoader__.load({
       transportResponses: 'Responses 协议整形',
       transportForward: '转发上游适配器（Chat Completions 等）',
       transportHint: 'Responses 整形适用于支持 Responses API 的端点；其他协议（如 openai-completions）自动转发到上游适配器。',
+      credentialMode: '凭证方式',
+      credentialModeBearer: 'Bearer（凭据引用 API Key）',
+      credentialModeSourceHeaders: '使用来源供应商请求头',
+      credentialModeNone: '无认证（本机/免密钥端点）',
+      credentialModeHint: 'Bearer 由凭证引用生成 Authorization；来源请求头沿用来源供应商配置的 headers；无认证适用于本地免密钥网关。',
       baseURL: '上游 Base URL',
       apiKeyEnv: 'API Key 凭证引用',
       shaping: 'Codex 协议整形',
@@ -146,6 +151,11 @@ window.__ModuleLoader__.load({
       transportResponses: 'Responses shaping',
       transportForward: 'Forward to upstream adapter (Chat Completions, etc.)',
       transportHint: 'Responses shaping suits endpoints that speak the Responses API; other protocols such as openai-completions forward through the upstream adapter.',
+      credentialMode: 'Credential mode',
+      credentialModeBearer: 'Bearer (API key credential reference)',
+      credentialModeSourceHeaders: 'Use source provider headers',
+      credentialModeNone: 'No auth (local/keyless endpoint)',
+      credentialModeHint: 'Bearer generates Authorization from the credential reference; source headers relay the source provider headers; no auth suits local keyless gateways.',
       baseURL: 'Upstream base URL',
       apiKeyEnv: 'API key credential reference',
       shaping: 'Codex protocol shaping',
@@ -353,7 +363,12 @@ window.__ModuleLoader__.load({
       const baseURL = typeof source?.baseURL === 'string' && source.baseURL.length > 0
         ? source.baseURL
         : (subscription ? 'https://chatgpt.com/backend-api' : '')
-      const apiKeyEnv = auth === 'api-key' && typeof source?.apiKeyEnv === 'string'
+      const credentialMode = subscription
+        ? undefined
+        : (source?.credentialMode === 'source-headers' || source?.credentialMode === 'none'
+          ? source.credentialMode
+          : 'bearer')
+      const apiKeyEnv = auth === 'api-key' && credentialMode === 'bearer' && typeof source?.apiKeyEnv === 'string'
         ? source.apiKeyEnv
         : undefined
       const sourceName = typeof source?.name === 'string' && source.name.length > 0 ? source.name : sourceId
@@ -369,6 +384,7 @@ window.__ModuleLoader__.load({
         displayName,
         transport,
         auth,
+        credentialMode,
         baseURL,
         apiKeyEnv,
         freeformApplyPatch: true,
@@ -561,6 +577,7 @@ window.__ModuleLoader__.load({
                 displayName: binding.provider,
                 transport: 'responses',
                 auth: 'api-key',
+                credentialMode: undefined,
                 baseURL: '',
                 apiKeyEnv: undefined,
                 enabled: false,
@@ -570,7 +587,11 @@ window.__ModuleLoader__.load({
             return applyBindingPatch(binding, derivedBindingPatch(source, value, previous.bindings, index))
           })
           const subscription = isSubscriptionSource(source, value)
-          const missingAuto = Boolean(value) && !subscription && (!source?.baseURL || !source?.apiKeyEnv)
+          const sourceMode = source?.credentialMode === 'source-headers' || source?.credentialMode === 'none'
+            ? source.credentialMode
+            : 'bearer'
+          const missingAuto = Boolean(value) && !subscription
+            && (!source?.baseURL || (sourceMode === 'bearer' && !source?.apiKeyEnv))
           return {
             ...previous,
             bindings,
@@ -596,9 +617,12 @@ window.__ModuleLoader__.load({
           const binding = previous.bindings[index]
           const source = previous.sources.find((candidate) => candidate.id === binding?.upstreamProvider)
           const hasFieldError = previous.fieldError !== null && previous.fieldError.index === index
+          const sourceMode = source?.credentialMode === 'source-headers' || source?.credentialMode === 'none'
+            ? source.credentialMode
+            : 'bearer'
           const missingAuto = Boolean(binding?.upstreamProvider)
             && !isSubscriptionSource(source, binding?.upstreamProvider)
-            && (!source?.baseURL || !source?.apiKeyEnv)
+            && (!source?.baseURL || (sourceMode === 'bearer' && !source?.apiKeyEnv))
           const currentlyOpen = previous.advancedOpen[index] ?? (hasFieldError || missingAuto)
           return { ...previous, advancedOpen: { ...previous.advancedOpen, [index]: !currentlyOpen } }
         })
@@ -648,7 +672,7 @@ window.__ModuleLoader__.load({
       }
       const updateAuth = (index, value) => {
         if (value === 'subscription') {
-          update(index, { auth: value, apiKeyEnv: undefined })
+          update(index, { auth: value, transport: 'responses', apiKeyEnv: undefined, credentialMode: undefined })
           return
         }
         update(index, { auth: value })
@@ -1000,13 +1024,27 @@ window.__ModuleLoader__.load({
                         id,
                         className: 'crb-input crb-select',
                         value: binding.transport === 'chat-completions' || binding.transport === 'forward' ? 'chat-completions' : 'responses',
-                        disabled: locked,
+                        disabled: locked || binding.auth === 'subscription',
                         'aria-describedby': describedBy,
                         'aria-invalid': invalid ? 'true' : undefined,
                         onChange: (event) => update(index, { transport: event.target.value }),
                       },
                       h('option', { value: 'responses' }, t('transportResponses')),
                       h('option', { value: 'chat-completions' }, t('transportForward'))), 'transportHint'),
+                      auth === 'api-key' && field('credentialMode', 'credentialMode', (id, describedBy, invalid) => h('select', {
+                        id,
+                        className: 'crb-input crb-select',
+                        value: binding.credentialMode === 'source-headers' || binding.credentialMode === 'none'
+                          ? binding.credentialMode
+                          : 'bearer',
+                        disabled: locked,
+                        'aria-describedby': describedBy,
+                        'aria-invalid': invalid ? 'true' : undefined,
+                        onChange: (event) => update(index, { credentialMode: event.target.value }),
+                      },
+                      h('option', { value: 'bearer' }, t('credentialModeBearer')),
+                      h('option', { value: 'source-headers' }, t('credentialModeSourceHeaders')),
+                      h('option', { value: 'none' }, t('credentialModeNone'))), 'credentialModeHint'),
                       field('displayName', 'displayName', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',
@@ -1025,7 +1063,8 @@ window.__ModuleLoader__.load({
                         'aria-invalid': invalid ? 'true' : undefined,
                         onChange: (event) => update(index, { baseURL: event.target.value }),
                       })),
-                      auth === 'api-key' && field('apiKeyEnv', 'apiKeyEnv', (id, describedBy, invalid) => h('input', {
+                      auth === 'api-key' && (binding.credentialMode ?? 'bearer') === 'bearer'
+                        && field('apiKeyEnv', 'apiKeyEnv', (id, describedBy, invalid) => h('input', {
                         id,
                         className: 'crb-input',
                         value: binding.apiKeyEnv ?? '',

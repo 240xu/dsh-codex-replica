@@ -294,3 +294,55 @@ test('provider-entry apply rolls back earlier adapters when a later binding fail
   }), /registration failed/)
   assert.deepEqual(disposed, ['codex-replica'])
 })
+
+test('bridge configuration rejects subscription bindings with a non-Responses transport', () => {
+  for (const transport of ['chat-completions', 'forward']) {
+    assert.throws(
+      () => normalizeBindings({ bindings: [{ provider: 'codex-replica-subscription', upstreamProvider: 'openai-codex', auth: 'subscription', transport }] }),
+      /subscription.*responses/i,
+    )
+  }
+  const normalized = normalizeBindings({ bindings: [{ provider: 'codex-replica-subscription', upstreamProvider: 'openai-codex', auth: 'subscription' }] })
+  assert.equal(normalized[0].transport, 'responses')
+})
+
+test('bridge configuration recursively strips nested secret fields from bindings', () => {
+  const [binding] = normalizeBindings({
+    bindings: [{
+      provider: 'custom-route',
+      upstreamProvider: 'wbcn',
+      baseURL: 'https://gateway.example/v1',
+      apiKeyEnv: 'GATEWAY_KEY',
+      extra: {
+        apiKey: 'nested-secret',
+        nested: { refreshToken: 'nested-refresh', keep: 'yes' },
+        list: [{ headers: { Authorization: 'Bearer nested' }, ok: 1 }],
+      },
+    }],
+  })
+  assert.equal(binding.extra.keep, undefined)
+  assert.equal(binding.extra.apiKey, undefined)
+  assert.equal(binding.extra.nested.refreshToken, undefined)
+  assert.equal(binding.extra.nested.keep, 'yes')
+  assert.equal(binding.extra.list[0].headers, undefined)
+  assert.equal(binding.extra.list[0].ok, 1)
+  assert.equal(JSON.stringify(binding).includes('nested-secret'), false)
+  assert.equal(JSON.stringify(binding).includes('nested-refresh'), false)
+})
+
+test('bridge configuration validates credentialMode, officialModelProfiles and sendMaxOutputTokens', () => {
+  const base = { provider: 'custom-route', upstreamProvider: 'wbcn', baseURL: 'https://gateway.example/v1' }
+  for (const credentialMode of ['source-headers', 'none']) {
+    const [binding] = normalizeBindings({ bindings: [{ ...base, credentialMode }] })
+    assert.equal(binding.credentialMode, credentialMode)
+    assert.equal(binding.apiKeyEnv, undefined)
+  }
+  const [bearer] = normalizeBindings({ bindings: [{ ...base, apiKeyEnv: 'KEY', credentialMode: 'bearer' }] })
+  assert.equal(bearer.credentialMode, 'bearer')
+  assert.throws(() => normalizeBindings({ bindings: [{ ...base, apiKeyEnv: 'KEY', credentialMode: 'magic' }] }), /credentialMode/)
+  const [optOut] = normalizeBindings({ bindings: [{ ...base, apiKeyEnv: 'KEY', officialModelProfiles: false, sendMaxOutputTokens: true }] })
+  assert.equal(optOut.officialModelProfiles, false)
+  assert.equal(optOut.sendMaxOutputTokens, true)
+  assert.throws(() => normalizeBindings({ bindings: [{ ...base, apiKeyEnv: 'KEY', officialModelProfiles: 'no' }] }), /officialModelProfiles/)
+  assert.throws(() => normalizeBindings({ bindings: [{ ...base, apiKeyEnv: 'KEY', sendMaxOutputTokens: 'yes' }] }), /sendMaxOutputTokens/)
+})

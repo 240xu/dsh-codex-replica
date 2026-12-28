@@ -6,7 +6,7 @@
 
 import { normalizeBindings } from './bridge-config.js'
 import { registerBridgeSettingsRoutes } from './bridge-settings.js'
-import { registerCodexProvider } from './provider.js'
+import { createCodexForwardingAdapter } from './provider.js'
 import { createCodexResponsesAdapter } from './responses-transport.js'
 import {
   registerBridgeCatalogOptions,
@@ -253,6 +253,39 @@ export function resolveTransport(config = {}) {
   throw new Error(`codex-replica: unsupported transport "${String(transport)}" (expected responses, chat-completions, or forward)`)
 }
 
+/**
+ * Keep a bridge adapter's delegated retry policy in sync with its upstream
+ * provider route. DSH snapshots `providerRetryPolicy()` during adapter
+ * registration; when this bridge registers before the upstream route exists
+ * (or the upstream policy changes), re-register the route on adapter updates.
+ */
+export function watchUpstreamRetryPolicy(ctx, handle, routes, adapter) {
+  if (typeof ctx?.on !== 'function' || typeof handle?.replace !== 'function'
+    || typeof adapter?.providerRetryPolicy !== 'function' || !Array.isArray(routes) || routes.length === 0) {
+    return () => {}
+  }
+  const snapshot = () => {
+    try {
+      return JSON.stringify(adapter.providerRetryPolicy(routes[0]) ?? null)
+    } catch {
+      return 'null'
+    }
+  }
+  let last = snapshot()
+  const dispose = ctx.on('llm/adapters-updated', () => {
+    const next = snapshot()
+    if (next === last) return
+    const previous = last
+    last = next
+    try {
+      handle.replace(routes)
+    } catch {
+      last = previous
+    }
+  })
+  return typeof dispose === 'function' ? dispose : () => {}
+}
+
 export function apply(ctx, config = {}) {
   const bindings = normalizeBindings(config)
   // Match official Codex startup before any provider request can render the
@@ -317,12 +350,12 @@ export function apply(ctx, config = {}) {
         binding.auth,
       ))
       const transport = resolveTransport(binding)
-      if (transport === 'responses') {
-        const adapter = createCodexResponsesAdapter(ctx, { ...binding, provider: binding.provider })
-        disposers.push(ctx.llm.registerAdapter([binding.provider], adapter))
-      } else {
-        disposers.push(registerCodexProvider(ctx, { ...binding, provider: binding.provider }))
-      }
+      const adapter = transport === 'responses'
+        ? createCodexResponsesAdapter(ctx, { ...binding, provider: binding.provider })
+        : createCodexForwardingAdapter(ctx, { ...binding, provider: binding.provider })
+      const handle = ctx.llm.registerAdapter([binding.provider], adapter)
+      disposers.push(handle)
+      disposers.push(watchUpstreamRetryPolicy(ctx, handle, [binding.provider], adapter))
     }
   } catch (error) {
     disposeAll()

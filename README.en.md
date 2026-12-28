@@ -25,6 +25,12 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.8
+
+- **DSH 0.4.0-rc.1 strict compatibility fixes.** Treats `translation` as an auxiliary request purpose (no Codex persona, tools, or context injection); bridge adapters listen to `llm/adapters-updated` and resynchronize `retryPolicy` after upstream registration or policy changes, fixing registration-order policy loss.
+- **Third-party API bridge enhancements.** API-key Responses routes relay source provider `headers` and support `credentialMode` (`bearer` / `source-headers` / `none`, including keyless local gateways); explicit `endpoint` is honored without duplicating `/responses`; `officialModelProfiles: false` preserves upstream model capabilities; the `models` allowlist is enforced in `resolveModel` / `stream`; outbound requests append the DSH attribution User-Agent; Responses-family (`*-responses`) detection and headers-only flat provider rows are fixed; settings exposes a credential-mode selector and forces Responses transport for subscription auth.
+- **Subscription bridge enhancements and hardening.** Primary/backup proxy failover on transport errors (never after an HTTP response or abort; subagent rotation and fail-closed behavior preserved); 401 `token_revoked` is recorded and forces refresh before the next request; 429 usage/quota errors keep upstream wording; `children.json = inherit` falls back to the parent's last-used account; nested inline secrets are recursively stripped and subscription + non-Responses transport is rejected.
+
 ## What's new · v0.2.7
 
 - **Deeper `dsh-codex-subscription` 3.6.5 compatibility.** Honors conversation-pinned inference accounts and the subagent default account (`state/codex-subscription/inference-accounts/` and `children.json`); refreshing a fixed account updates only that account without changing the global active account. Vault validation now matches 3.6.5 (rejecting duplicate account ids and a dangling `legacyAccountId`).
@@ -42,7 +48,7 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 - **Keeps the simplified settings from 0.2.4.** Choose a source provider and check models; route ID, display name, auth, base URL, credential reference, and protocol shaping are derived automatically under **Advanced settings**. Only ChatGPT Subscription defaults to all models connected; other sources start unselected and disabled, enabling on check and disabling on clear.
 - **Keeps strict protocol and Hooks alignment.** Protocol UUIDv7, Hooks event order and stdin, shadow transcripts, Code Mode, and parallel-tool fixes remain; see [docs/PARITY.md](docs/PARITY.md) for known residuals and verification records.
 
-**Offline verification:** 1253 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
+**Offline verification:** 1283 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
@@ -58,7 +64,7 @@ This plugin integrates with `dsh-codex-subscription`. The account-proxy and infe
 
 - **Accounts and login** — reuses the `codex-subscription/accounts` vault written by the subscription plugin into DSH credentials (active account, access / refresh token, and refreshed credentials). Sign-in, device-code login, account switching, and quota UI remain owned by `dsh-codex-subscription`.
 - **Model catalog** — upstream supplies availability, names and host update policies. Known models use Codex capabilities and reasoning options, subject to explicit catalog overrides and supported binding defaults. Unknown models retain upstream reasoning options.
-- **Dedicated account proxies** — `DSH_CODEX_SUBSCRIPTION_PROXY` takes precedence over account primary/backup entries in `account-proxies.json`, then the default proxy, then the legacy `codex-subscription.proxy` file. The bridge uses HTTP proxies, rotates subagents across candidates and caches timezones by selected proxy. Invalid configuration or an unsupported selected scheme fails without direct fallback.
+- **Dedicated account proxies** — `DSH_CODEX_SUBSCRIPTION_PROXY` takes precedence over account primary/backup entries in `account-proxies.json`, then the default proxy, then the legacy `codex-subscription.proxy` file. The bridge uses HTTP proxies, rotates subagents across candidates, fails over from primary to backup on transport errors, and caches timezones by selected proxy; a 401 `token_revoked` forces refresh before the next request. Invalid configuration or an unsupported selected scheme fails without direct fallback.
 - **Request protocol layer** — model requests on the subscription route are shaped by this plugin's own Codex Responses transport instead of the subscription plugin's native chat path, so official Codex prompts, tools, compaction, and hooks apply to subscription quota too.
 - **Image generation** — `image_gen__imagegen` uses the same subscription account and proxy for the Images API without requiring an API key.
 - **Strict tool-surface isolation** — only accounts, quota, model catalog, and proxies are reused from the subscription plugin; connectors, voice, sketch, phone remote control, Skydive, and other native tools never enter the Codex Replica tool surface.
@@ -115,7 +121,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.7
+   @240xu/dsh-codex-replica@0.2.8
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -127,7 +133,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -136,7 +142,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://r
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -389,7 +395,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

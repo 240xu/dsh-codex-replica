@@ -515,3 +515,82 @@ test('createCodexResponsesAdapter filters its model catalog through the optional
   })
   assert.deepEqual(await empty.listModels('codex-replica-empty'), [])
 })
+
+test('streamResponses subscription fails over from a failed primary proxy to its backup and stops after an HTTP response', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-transport-proxy-failover-'))
+  try {
+    const stateDir = join(dir, 'state', 'codex-subscription')
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(join(stateDir, 'account-proxies.json'), JSON.stringify({
+      version: 1,
+      accounts: {
+        'account-failover': {
+          primary: 'http://127.0.0.1:34111/',
+          backup: 'http://127.0.0.1:34222/',
+        },
+      },
+    }))
+    const payload = {
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-failover' },
+      'https://api.openai.com/profile': { email: 'failover@example.com' },
+    }
+    const access = ['e30', Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url'), 'sig'].join('.')
+    const record = {
+      kind: 'grant',
+      payload: {
+        version: 1,
+        activeId: 'account-failover',
+        accounts: [{
+          id: 'account-failover',
+          label: 'Failover',
+          credential: { type: 'oauth', access, refresh: 'r', expires: Date.now() + 10_000_000, accountId: 'acct-failover', email: 'failover@example.com' },
+        }],
+      },
+    }
+    const ctx = {
+      get(name) {
+        if (name === 'credentials') return { async readRecord() { return structuredClone(record) } }
+        if (name === 'profileContext') return { dir }
+        return undefined
+      },
+    }
+    const okEvents = [
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }], status: 'completed' } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+    ]
+    const calls = []
+    const config = {
+      auth: 'subscription',
+      provider: 'codex-replica-subscription',
+      baseURL: 'https://chatgpt.com/backend-api',
+      env: { DSH_HOME: dir },
+      __proxyFetch: async (_url, _init, proxy) => {
+        calls.push(proxy)
+        if (proxy === 'http://127.0.0.1:34111/') throw new Error('primary connect failed')
+        return sseResponse(okEvents)
+      },
+    }
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, { ...baseOptions, sessionId: 'session-proxy-failover' }, config)) chunks.push(chunk)
+    assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'stop'))
+    assert.deepEqual(calls, ['http://127.0.0.1:34111/', 'http://127.0.0.1:34222/'])
+
+    // An HTTP error response is final: the backup proxy is not attempted.
+    const httpCalls = []
+    const failureChunks = []
+    for await (const chunk of streamResponses(ctx, { ...baseOptions, sessionId: 'session-proxy-failover' }, {
+      ...config,
+      __proxyFetch: async (_url, _init, proxy) => {
+        httpCalls.push(proxy)
+        return new Response('upstream failed', { status: 500 })
+      },
+    })) failureChunks.push(chunk)
+    assert.deepEqual(httpCalls, ['http://127.0.0.1:34111/'])
+    assert.equal(failureChunks.at(-1).reason.kind, 'error')
+    assert.equal(failureChunks.at(-1).reason.failure.status, 500)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

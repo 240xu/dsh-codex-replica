@@ -13,6 +13,7 @@ import { homedir } from 'node:os'
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { codexUserAgent } from './codex-headers.js'
+import { attributionUserAgentFor, mergeUserAgentAttribution } from './host-attribution.js'
 import { rememberImageOriginal, isImageOriginalPreservable } from './image-originals.js'
 import { parentModelFromAgent } from './agent-models.js'
 import { profileFor } from './model-profiles.js'
@@ -22,12 +23,14 @@ import {
 } from './preset-config.js'
 import {
   proxyFetch,
+  proxyFetchWithCandidates,
   resolveSubscriptionAuth,
   resolveSubscriptionProxy,
   accountPlanFromAccessToken,
 } from './subscription-auth.js'
 import {
   isSubagentHeader,
+  proxyAttemptOrder,
   resolveSubscriptionProxyPlan,
   sessionLooksLikeSubagent,
 } from './subscription-proxy.js'
@@ -432,7 +435,10 @@ export async function runImageGeneration(rawArgs, deps = {}) {
       'content-type': 'application/json',
       originator,
       'x-codex-image-turn-id': String(deps.turnId ?? deps.callId ?? ''),
-      'user-agent': codexUserAgent({ originator }),
+      'user-agent': mergeUserAgentAttribution(
+        codexUserAgent({ originator }),
+        attributionUserAgentFor(deps),
+      ),
     }
     if (typeof deps.turnMetadata === 'string' && deps.turnMetadata.length > 0) {
       headers['x-codex-turn-metadata'] = deps.turnMetadata
@@ -601,10 +607,14 @@ export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
       if (proxyPlan.error !== undefined) throw proxyPlan.error
       const proxy = proxyPlan.proxy ?? proxyPlan.candidates?.[0]
         ?? (dependencies.resolveProxy ?? resolveSubscriptionProxy)(config.env ?? process.env)
+      const proxyCandidates = proxyAttemptOrder(proxyPlan)
+      const proxyFetchImpl = typeof config.__proxyFetch === 'function' ? config.__proxyFetch : undefined
       const auth = dependencies.resolveAuth === undefined
         ? await resolveSubscriptionAuth(ctx, {
           ...config,
           __proxy: proxy,
+          ...(proxyCandidates.length > 0 ? { __proxyCandidates: proxyCandidates } : {}),
+          ...(proxyFetchImpl === undefined ? {} : { __proxyFetch: proxyFetchImpl }),
           ...(proxyPlan.pinnedAccountId === undefined
             ? { __expectedVaultAccountId: proxyPlan.accountId }
             : { __vaultAccountId: proxyPlan.pinnedAccountId }),
@@ -615,6 +625,7 @@ export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
           proxy,
           expectedVaultAccountId: proxyPlan.accountId,
           ...(proxyPlan.pinnedAccountId === undefined ? {} : { vaultAccountId: proxyPlan.pinnedAccountId }),
+          ...(proxyCandidates.length > 0 ? { proxyCandidates } : {}),
           signal,
         })
       const planType = accountPlanFromAccessToken(auth.access)
@@ -647,7 +658,12 @@ export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
         signal,
         cwd,
         gifEnabled: gif,
-        fetchImpl: (url, init) => proxyFetch(url, init, proxy),
+        ...(typeof config.__attributionUserAgent === 'string'
+          ? { __attributionUserAgent: config.__attributionUserAgent }
+          : {}),
+        fetchImpl: (url, init) => (proxyCandidates.length > 0
+          ? proxyFetchWithCandidates(url, init, proxyCandidates, proxyFetchImpl === undefined ? undefined : { fetchProxy: proxyFetchImpl })
+          : proxyFetch(url, init, proxy)),
         historyImages: () => sessionHistoryImages(ctx, agent, signal),
         saveAttachment: dependencies.saveAttachment ?? (typeof attachments?.saveImage === 'function'
           ? async ({ data, mediaType, name }) => attachments.saveImage({ data, mediaType, name })

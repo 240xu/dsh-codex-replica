@@ -13,6 +13,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Readable, pipeline } from 'node:stream'
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib'
+import { createHash } from 'node:crypto'
 import tls from 'node:tls'
 import { normalizeSubscriptionProxyUrl } from './account-proxy.js'
 import { requiresResponsesLite } from './model-profiles.js'
@@ -23,6 +24,7 @@ import {
   CODEX_ACCEPT_ENCODING,
   CODEX_ROUTING_HINT_HEADER,
 } from './codex-headers.js'
+import { attributionUserAgentFor, mergeUserAgentAttribution } from './host-attribution.js'
 
 export const SUBSCRIPTION_PROVIDER = 'openai-codex'
 export const SUBSCRIPTION_VAULT_KEY = 'codex-subscription/accounts'
@@ -35,6 +37,45 @@ export const SUBSCRIPTION_PROXY_FILE = 'codex-subscription.proxy'
 
 const VAULT_VERSION = 1
 const tails = new WeakMap()
+const REVOKED_TOKEN_LIMIT = 256
+let revokedByCredentials = new WeakMap()
+
+function revokedTokenSet(credentials) {
+  if (credentials === null || typeof credentials !== 'object') return undefined
+  let set = revokedByCredentials.get(credentials)
+  if (set === undefined) {
+    set = new Set()
+    revokedByCredentials.set(credentials, set)
+  }
+  return set
+}
+
+function tokenHash(access) {
+  return createHash('sha256').update(String(access)).digest('hex')
+}
+
+/** Remember an access token the server rejected with `token_revoked`. */
+export function noteSubscriptionTokenRevoked(credentials, access) {
+  if (typeof access !== 'string' || access.length === 0) return
+  const set = revokedTokenSet(credentials)
+  if (set === undefined) return
+  set.add(tokenHash(access))
+  while (set.size > REVOKED_TOKEN_LIMIT) set.delete(set.values().next().value)
+}
+
+export function isSubscriptionTokenRevoked(credentials, access) {
+  if (typeof access !== 'string' || access.length === 0 || credentials === null || typeof credentials !== 'object') return false
+  return revokedByCredentials.get(credentials)?.has(tokenHash(access)) === true
+}
+
+export function resetRevokedSubscriptionTokensForTest() {
+  revokedByCredentials = new WeakMap()
+}
+
+function credentialNeedsRefresh(credentials, credential, now) {
+  return isSubscriptionTokenRevoked(credentials, credential.access)
+    || credential.expires <= now + SUBSCRIPTION_EXPIRY_SKEW_MS
+}
 
 const clone = (value) => value === undefined ? undefined : structuredClone(value)
 
@@ -186,7 +227,7 @@ async function resolveVaultCredential(credentials, options, refresh) {
   const snapshot = await readActiveFromVault(credentials)
   if (snapshot === undefined) return undefined
   assertExpectedVaultAccount(options.expectedVaultAccountId, snapshot.accountId)
-  if (snapshot.credential.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) return snapshot
+  if (!credentialNeedsRefresh(credentials, snapshot.credential, options.now)) return snapshot
 
   let outcome
   await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, async (record) => {
@@ -200,7 +241,7 @@ async function resolveVaultCredential(credentials, options, refresh) {
     const account = payload.accounts.find((candidate) => candidate.id === payload.activeId)
     assertExpectedVaultAccount(options.expectedVaultAccountId, account.id)
     const previous = clone(account.credential)
-    if (previous.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) {
+    if (!credentialNeedsRefresh(credentials, previous, options.now)) {
       outcome = { ...vaultSnapshot(payload), legacySync: undefined }
       return undefined
     }
@@ -238,7 +279,7 @@ async function resolveVaultCredentialForAccount(credentials, accountId, options,
   const payload = assertVaultPayload(record)
   const snapshot = vaultSnapshotForAccount(payload, accountId)
   if (snapshot === undefined) return undefined
-  if (snapshot.credential.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) return snapshot
+  if (!credentialNeedsRefresh(credentials, snapshot.credential, options.now)) return snapshot
 
   let outcome
   await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, async (current) => {
@@ -253,7 +294,7 @@ async function resolveVaultCredentialForAccount(credentials, accountId, options,
       return undefined
     }
     const previous = clone(account.credential)
-    if (previous.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) {
+    if (!credentialNeedsRefresh(credentials, previous, options.now)) {
       outcome = { ...vaultSnapshotForAccount(lockedPayload, accountId), legacySync: undefined }
       return undefined
     }
@@ -287,7 +328,7 @@ async function resolveVaultCredentialForAccount(credentials, accountId, options,
 async function resolveLegacyCredential(credentials, options, refresh) {
   const current = await readLegacyCredential(credentials)
   if (current === undefined) throw new Error('ChatGPT subscription is not signed in')
-  if (current.credential.expires > options.now + SUBSCRIPTION_EXPIRY_SKEW_MS) return current
+  if (!credentialNeedsRefresh(credentials, current.credential, options.now)) return current
   const refreshed = await refresh(current.credential)
   const nextCredential = withCredentialMetadata(current.credential, refreshed)
   // Compare-and-set: another writer may have rotated the legacy ref while the
@@ -639,6 +680,40 @@ export async function proxyFetch(url, init = {}, proxy = undefined) {
   }
 }
 
+/**
+ * Try HTTP proxy candidates in order only when a transport error occurs before
+ * an HTTP response exists. Once any proxy returns a response (including HTTP
+ * 4xx/5xx) the result is final. Aborts never retry.
+ */
+export async function proxyFetchWithCandidates(url, init = {}, candidates, { fetchProxy = proxyFetch } = {}) {
+  const list = []
+  for (const candidate of Array.isArray(candidates) ? candidates : []) {
+    if (typeof candidate !== 'string' || candidate.length === 0) continue
+    let protocol
+    try {
+      protocol = new URL(candidate).protocol
+    } catch {
+      continue
+    }
+    if (protocol !== 'http:') continue
+    if (!list.includes(candidate)) list.push(candidate)
+  }
+  if (list.length === 0) throw new Error('No proxy available: only http proxies are supported')
+  let lastError
+  for (const proxy of list) {
+    if (init?.signal?.aborted) {
+      throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+    }
+    try {
+      return await fetchProxy(url, init, proxy)
+    } catch (error) {
+      lastError = error
+      if (init?.signal?.aborted || error?.name === 'AbortError') throw error
+    }
+  }
+  throw lastError ?? new Error('No proxy available')
+}
+
 export function subscriptionEndpoint(config = {}) {
   if (typeof config.endpoint === 'string' && config.endpoint.length > 0) return config.endpoint
   const raw = String(config.baseURL || SUBSCRIPTION_DEFAULT_BASE_URL).replace(/\/+$/, '')
@@ -658,12 +733,16 @@ export function subscriptionHeaders(auth, options = {}, config = {}, context = {
     'chatgpt-account-id': auth.accountId,
     accept: 'text/event-stream',
     'content-type': 'application/json',
-    'User-Agent': config.userAgent || codexUserAgent({ originator }),
+    'User-Agent': config.userAgent || mergeUserAgentAttribution(
+      codexUserAgent({ originator }),
+      attributionUserAgentFor(config),
+    ),
     'Accept-Encoding': CODEX_ACCEPT_ENCODING,
   }
   const auxiliary = options.purpose === 'session-title'
     || options.purpose === 'auto-review'
     || options.purpose === 'timeline-report'
+    || options.purpose === 'translation'
   const responsesLite = typeof context?.responsesLite === 'boolean'
     ? context.responsesLite
     : !auxiliary
@@ -763,8 +842,16 @@ export async function resolveSubscriptionAuthWithCredentials(credentials, option
   const env = options.env ?? process.env
   const now = typeof options.now === 'function' ? options.now() : (typeof options.now === 'number' ? options.now : Date.now())
   const signal = options.signal
-  const proxy = options.proxy ?? resolveSubscriptionProxy(env)
-  const fetchImpl = options.fetchImpl ?? ((url, init) => proxyFetch(url, init, proxy))
+  const proxyCandidates = Array.isArray(options.proxyCandidates) && options.proxyCandidates.length > 0
+    ? options.proxyCandidates
+    : undefined
+  const proxy = options.proxy ?? (proxyCandidates !== undefined ? proxyCandidates[0] : resolveSubscriptionProxy(env))
+  const fetchProxy = options.proxyFetch
+  const fetchImpl = options.fetchImpl ?? ((url, init) => (
+    proxyCandidates !== undefined
+      ? proxyFetchWithCandidates(url, init, proxyCandidates, fetchProxy === undefined ? undefined : { fetchProxy })
+      : proxyFetch(url, init, proxy)
+  ))
   return withCredentialLock(credentials, async () => {
     const refresh = (credential) => refreshAccessToken(credential, { fetchImpl, signal, now, proxy })
     const expectedVaultAccountId = options.expectedVaultAccountId
@@ -806,13 +893,23 @@ export async function resolveSubscriptionAuth(ctx, config = {}) {
   const credentials = ctx.get('credentials')
   if (credentials === undefined || credentials === null) throw new Error('ChatGPT subscription requires the DSH credentials service')
   const env = config.env ?? process.env
-  const proxy = config.__proxy ?? resolveSubscriptionProxy(env)
-  const fetchImpl = config.__fetch ?? ((url, init) => proxyFetch(url, init, proxy))
+  const proxyCandidates = Array.isArray(config.__proxyCandidates) && config.__proxyCandidates.length > 0
+    ? config.__proxyCandidates
+    : undefined
+  const proxy = config.__proxy ?? (proxyCandidates !== undefined ? proxyCandidates[0] : resolveSubscriptionProxy(env))
+  const fetchProxy = typeof config.__proxyFetch === 'function' ? config.__proxyFetch : undefined
+  const fetchImpl = config.__fetch ?? ((url, init) => (
+    proxyCandidates !== undefined
+      ? proxyFetchWithCandidates(url, init, proxyCandidates, fetchProxy === undefined ? undefined : { fetchProxy })
+      : proxyFetch(url, init, proxy)
+  ))
   return resolveSubscriptionAuthWithCredentials(credentials, {
     env,
     now: config.__now,
     fetchImpl,
     proxy,
+    ...(proxyCandidates === undefined ? {} : { proxyCandidates }),
+    ...(fetchProxy === undefined ? {} : { proxyFetch }),
     signal: config.__signal,
     expectedVaultAccountId: config.__expectedVaultAccountId,
     ...(typeof config.__vaultAccountId === 'string' && config.__vaultAccountId.length > 0

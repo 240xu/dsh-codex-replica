@@ -11,7 +11,11 @@ import {
   SUBSCRIPTION_VAULT_KEY,
   assertOAuthCredential,
   decodedBodyStream,
+  isSubscriptionTokenRevoked,
+  noteSubscriptionTokenRevoked,
   proxyFetch,
+  proxyFetchWithCandidates,
+  resolveSubscriptionAuth,
   resolveSubscriptionAuthWithCredentials,
   resolveSubscriptionProxy,
   subscriptionEndpoint,
@@ -133,6 +137,37 @@ test('resolveSubscriptionAuth returns the active vault account without refreshin
   assert.equal(auth.source, 'vault')
 })
 
+test('resolveSubscriptionAuth fails over proxy candidates during an OAuth refresh', async () => {
+  const expired = makeCredential({ expires: 1_000_000 - 1_000 })
+  const credentials = makeCredentials({ vault: vaultFor(expired) })
+  const freshAccess = makeCredential({ expires: 5_000_000 }).access
+  const calls = []
+  const ctx = {
+    get(name) {
+      if (name === 'credentials') return credentials
+      return undefined
+    },
+  }
+  const auth = await resolveSubscriptionAuth(ctx, {
+    env: ENV,
+    __now: 1_000_000,
+    __proxyCandidates: ['http://127.0.0.1:27892/', 'http://127.0.0.1:27891/'],
+    __proxyFetch: async (_url, _init, proxy) => {
+      calls.push(proxy)
+      if (proxy === 'http://127.0.0.1:27892/') throw new Error('primary connect failed')
+      return new Response(JSON.stringify({
+        access_token: freshAccess,
+        refresh_token: 'refresh-2',
+        expires_in: 3600,
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+  })
+  assert.deepEqual(calls, ['http://127.0.0.1:27892/', 'http://127.0.0.1:27891/'])
+  assert.equal(auth.access, freshAccess)
+  assert.equal(auth.vaultAccountId, 'account-1')
+  assert.equal(credentials.snapshot().record.payload.accounts[0].credential.refresh, 'refresh-2')
+})
+
 test('vault parser rejects duplicate account ids and a dangling legacyAccountId like 3.6.5', async () => {
   const credential = makeCredential()
   const duplicateVault = {
@@ -171,6 +206,33 @@ test('vault parser rejects duplicate account ids and a dangling legacyAccountId 
     }),
     /legacy account is missing/,
   )
+})
+
+test('a revoked access token forces refresh before expiry and persists the new token', async () => {
+  const credential = makeCredential()
+  const credentials = makeCredentials({ vault: vaultFor(credential) })
+  noteSubscriptionTokenRevoked(credentials, credential.access)
+  assert.equal(isSubscriptionTokenRevoked(credentials, credential.access), true)
+  assert.equal(isSubscriptionTokenRevoked(credentials, 'other-token'), false)
+  const freshAccess = makeCredential({ expires: 5_000_000 }).access
+  let fetched = 0
+  const auth = await resolveSubscriptionAuthWithCredentials(credentials, {
+    env: ENV,
+    now: 1_000_000,
+    fetchImpl: async () => {
+      fetched += 1
+      return new Response(JSON.stringify({
+        access_token: freshAccess,
+        refresh_token: 'refresh-revoked-2',
+        expires_in: 3600,
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+  })
+  assert.equal(fetched, 1)
+  assert.equal(auth.access, freshAccess)
+  assert.equal(auth.vaultAccountId, 'account-1')
+  assert.equal(credentials.snapshot().record.payload.accounts[0].credential.access, freshAccess)
+  assert.equal(credentials.snapshot().record.payload.accounts[0].credential.refresh, 'refresh-revoked-2')
 })
 
 test('resolveSubscriptionAuth follows active-vault account switches between requests', async () => {
@@ -586,6 +648,16 @@ test('proxyFetch rejects http-only proxy violations and invalid headers before n
     proxyFetch('https://example.test/v1', { headers: { 'bad name': 'ok' } }, new URL('http://127.0.0.1:1')),
     /invalid HTTP header name/,
   )
+})
+
+test('subscription headers append DSH attribution when no explicit userAgent override is configured', () => {
+  const auth = { access: 'sub-token', accountId: 'acct-sub', fedramp: false }
+  const attribution = 'deepseek-harness/9.9.9 (+https://example.test)'
+  const headers = subscriptionHeaders(auth, { model: 'gpt-5.5' }, { __attributionUserAgent: attribution })
+  assert.match(headers['User-Agent'], /^codex_exec\/0\.179\.0 \(/)
+  assert.ok(headers['User-Agent'].endsWith(attribution))
+  const explicit = subscriptionHeaders(auth, { model: 'gpt-5.5' }, { userAgent: 'agent/1.0 (test)', __attributionUserAgent: attribution })
+  assert.equal(explicit['User-Agent'], 'agent/1.0 (test)')
 })
 
 test('subscription endpoint and headers match the Codex ChatGPT backend contract', () => {

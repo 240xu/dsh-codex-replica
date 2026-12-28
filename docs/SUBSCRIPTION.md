@@ -75,6 +75,14 @@ that omits proxy URLs and tokens. An explicitly chosen account does not fall
 back to another active account's proxy entries, and invalid persisted subagent
 proxy indices are ignored rather than used.
 
+For bridge model/auth/image requests, the selected proxy (or rotated subagent
+proxy) is attempted first and the remaining HTTP candidates are attempted only
+when a transport/CONNECT/TLS error occurs before any HTTP response. An HTTP
+4xx/5xx response, an abort, or a malformed plan never fails over or falls back
+to direct egress. A `401` response whose JSON body reports `token_revoked`
+records a hash of that access token and forces an OAuth refresh on the next
+credential resolution even when the token has not reached its expiry skew.
+
 When the current session has an entry in `inference-accounts/` (matched by
 `sha256(JSON.stringify([sessionId, header.createdAt]))`), or a subagent has no
 per-session entry and `children.json` names a direct account or `inherit`, that
@@ -82,7 +90,11 @@ account is selected before the vault `activeId`. Its credential, proxy plan,
 timezone lookup and image-generation call all use the same fixed account id; a
 missing or removed fixed account fails as `account changed` instead of silently
 falling back to another account. A malformed inference-account sidecar fails
-closed rather than using the wrong account.
+closed rather than using the wrong account. `children.json: "inherit"` prefers
+the parent session's pinned account, then the parent's last resolved account in
+this process, before the vault's global active account. Sidecar hashing uses
+the same `JSON.stringify([sessionId, header.createdAt])` key even when
+`createdAt` is absent.
 
 `src/subscription-auth.js` adapts the vault read, OAuth refresh persistence, and
 proxy file handling from WSL043 (attribution retained in the source header). It

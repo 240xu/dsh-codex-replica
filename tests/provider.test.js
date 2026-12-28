@@ -629,3 +629,107 @@ test('legacy forwarding merges DSH skills from the codex-skills catalog without 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('forwarded translation requests are auxiliary and skip Codex context injection', async () => {
+  const seen = []
+  let sessionReads = 0
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') {
+        sessionReads += 1
+        return { get: (id) => ({ id, header: { cwd: '/tmp' } }) }
+      }
+      return undefined
+    },
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream(options) {
+        seen.push(options)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    skillsInstructions: '<skills_instructions>must not be injected</skills_instructions>',
+    toolsContext: true,
+  })
+  const messages = [
+    { role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: 'Translate to Chinese.' }] },
+    { role: 'user', source: { kind: 'dsh-translation-llm' }, content: [{ type: 'text', text: 'Hello' }] },
+  ]
+  for await (const _chunk of adapter.stream({
+    provider: 'codex-replica',
+    model: 'deepseek-v4.1-flash',
+    sessionId: 'session-translation-1',
+    purpose: 'translation',
+    messages,
+    tools: [{ name: 'exec', description: 'exec', parameters: { type: 'object', properties: {} } }],
+  })) { /* drain */ }
+  assert.equal(seen.length, 1)
+  assert.equal(sessionReads, 0)
+  assert.deepEqual(seen[0].messages, messages)
+  assert.equal('tools' in seen[0], false)
+})
+
+test('forwarding adapter enforces the binding allowlist in resolveModel and stream', async () => {
+  const ctx = {
+    llm: {
+      async listModels() { return [{ id: 'allowed' }, { id: 'blocked' }] },
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    models: ['allowed'],
+  })
+  assert.deepEqual((await adapter.listModels('codex-replica')).map((model) => model.id), ['allowed'])
+  await assert.rejects(adapter.resolveModel('codex-replica', 'blocked'), /not allowed|allowlist/i)
+  await assert.rejects(async () => {
+    for await (const _chunk of adapter.stream({
+      provider: 'codex-replica',
+      model: 'blocked',
+      messages: [],
+    })) { /* drain */ }
+  }, /not allowed|allowlist/i)
+})
+
+test('bridge adapter retry policy follows upstream registration updates', async () => {
+  const { watchUpstreamRetryPolicy } = await import('../src/provider-entry.js')
+  const listeners = new Map()
+  const replaced = []
+  const handle = Object.assign(() => {}, { replace(routes) { replaced.push(routes) } })
+  let policy
+  const adapter = {
+    providerRetryPolicy(route) {
+      assert.equal(route, 'codex-replica')
+      return policy
+    },
+  }
+  const ctx = {
+    on(event, handler) {
+      listeners.set(event, handler)
+      return () => listeners.delete(event)
+    },
+  }
+  const dispose = watchUpstreamRetryPolicy(ctx, handle, ['codex-replica'], adapter)
+  assert.equal(replaced.length, 0)
+  // Upstream is not registered yet; an unrelated adapter update changes nothing.
+  listeners.get('llm/adapters-updated')()
+  assert.equal(replaced.length, 0)
+  policy = Object.freeze({ mode: 'always', maxRetries: 10 })
+  listeners.get('llm/adapters-updated')()
+  assert.deepEqual(replaced, [['codex-replica']])
+  // The replace emits another update; a stable policy must not re-register.
+  listeners.get('llm/adapters-updated')()
+  assert.equal(replaced.length, 1)
+  // Later policy changes propagate.
+  policy = Object.freeze({ mode: 'normal', maxRetries: 2 })
+  listeners.get('llm/adapters-updated')()
+  assert.equal(replaced.length, 2)
+  dispose()
+  assert.equal(listeners.has('llm/adapters-updated'), false)
+})

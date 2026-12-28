@@ -2098,7 +2098,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 
 ### 验证记录
 
-- 离线全量测试：**1253/1253 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+- 离线全量测试：**1283/1283 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
   **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
 - DSH **0.4.0-rc.1** 双宿主兼容验收（`engines.dsh` 为 `^0.3.0-rc.3 || ^0.4.0-rc.1`，
   全部在隔离临时目录与隔离 `DSH_HOME` 运行，未改线上 profile / 服务）：
@@ -2148,6 +2148,20 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.8 严格兼容与增强验收（2026-12-28/29）：
+  - DSH 0.4.0-rc.1：`purpose: 'translation'` 纳入 auxiliary，不再注入 Codex 角色/工具上下文；
+    `llm/adapters-updated` 时重新同步上游 `retryPolicy`（覆盖注册顺序晚于上游的情况）；隔离的
+    0.4.0-rc.1 profile 可正常 `--dump-config` 并启动 Web，stderr 无错误；双宿主全量单测均
+    **1283/1283 PASS**，宿主矩阵均 **90/90 + 1/1 PASS**。
+  - 第三方 API 桥接：`credentialMode`（bearer/source-headers/none）、来源 `headers` 透传（不
+    回显/不落盘）、显式 `endpoint` 与 `/responses` 去重、`officialModelProfiles: false` 保留上游
+    能力、`models` 白名单在 `resolveModel`/`stream` 强制执行、DSH 归因 UA、`*-responses` 协议族与
+    平铺 provider 行识别、订阅认证强制 Responses 传输。
+  - 订阅桥接：主备代理 transport 错误 failover（HTTP 响应/中止不重试，保留 rotation 与
+    fail-closed）；401 `token_revoked` 强制续期；429 用量限制上游文案；`children.json = inherit`
+    回退父会话最近使用账号；嵌套内联密钥递归剥离；订阅 vault/代理 fail-closed 与固定账号测试
+    全部保持通过。时区 fallback 仍按选中代理缓存，不因主备 failover 污染其他会话。
+  - 双宿主 mock E2E 均 **3/3 PASS**；0.4.0-rc.1 隔离启动、宿主矩阵与包打包校验通过。
 - 设置页简化验收（0.2.4，Chrome DevTools 移动端 390×844 视口）：ChatGPT Subscription 默认启用并显示「全部模型」、模型列表默认全选；其他来源供应商默认不选模型、不启用，勾选模型自动启用；路由 ID、认证、Base URL、凭证引用与整形开关仅在「高级设置」中展开，保存后回写正确且无水平溢出。
 - 浏览器端到端验收（Chrome DevTools，隔离 DSH Web 0.3.0-rc.3 + 本地 mock 网关）：
   Codex Replica 预设创建会话并发送请求，`exec_command` 工具调用与结果回传完成，
@@ -2247,4 +2261,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1253 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1283 passing)

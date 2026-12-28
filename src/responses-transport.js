@@ -60,6 +60,7 @@ import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from 
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
 import { bindingModelAllowed } from './bridge-config.js'
+import { resolveSourceProfile, sourceRequestHeaderEntries } from './source-profile.js'
 import { renderContextWindowGuidance } from './token-budget.js'
 import { deterministicUuidV4, newUuidV7, protocolUuid } from './protocol-ids.js'
 import {
@@ -106,8 +107,17 @@ import {
   resolveMcpFlatToolName,
   resolveMcpToolCallName,
 } from './mcp-tools.js'
-import { proxyFetch, resolveSubscriptionAuth, resolveSubscriptionProxy, subscriptionEndpoint, subscriptionHeaders } from './subscription-auth.js'
 import {
+  noteSubscriptionTokenRevoked,
+  proxyFetch,
+  proxyFetchWithCandidates,
+  resolveSubscriptionAuth,
+  resolveSubscriptionProxy,
+  subscriptionEndpoint,
+  subscriptionHeaders,
+} from './subscription-auth.js'
+import {
+  proxyAttemptOrder,
   rememberSessionSubscriptionAccount,
   resolveSubscriptionProxyPlan,
   sessionLooksLikeSubagent,
@@ -116,6 +126,7 @@ import {
 import { serviceTierForSession, spawnedAgentSettings } from './multi-agent-runtime.js'
 import * as multiAgentConfigModule from './multi-agent-config.js'
 import { buildCodexResponseHeaders, codexUserAgent, CODEX_ACCEPT_ENCODING, CODEX_TURN_STATE_HEADER } from './codex-headers.js'
+import { attributionUserAgentFor, mergeUserAgentAttribution } from './host-attribution.js'
 import * as execSessionsModule from './exec-sessions.js'
 // Namespace import keeps a long-lived host's older cached exec-sessions module
 // loadable (HMR can re-import this file before exec-sessions is evicted).
@@ -1305,10 +1316,23 @@ function convertToolSchema(tool, config, modelProfile) {
  * Build a Codex-shaped Responses request body from DSH GenerateOptions.
  * Exported for unit tests.
  */
-const AUXILIARY_REQUEST_PURPOSES = new Set(['session-title', 'auto-review', 'timeline-report'])
+const AUXILIARY_REQUEST_PURPOSES = new Set(['session-title', 'auto-review', 'timeline-report', 'translation'])
 
 export function isAuxiliaryRequestPurpose(purpose) {
   return AUXILIARY_REQUEST_PURPOSES.has(purpose)
+}
+
+/**
+ * Resolve the API-key Responses endpoint without doubling a configured
+ * `/responses` suffix. An explicit binding endpoint always wins.
+ */
+export function apiKeyResponsesEndpoint(config = {}) {
+  const endpoint = typeof config.endpoint === 'string' ? config.endpoint.trim() : ''
+  if (endpoint.length > 0) return endpoint.replace(/\/+$/, '')
+  const base = typeof config.baseURL === 'string' ? config.baseURL.trim().replace(/\/+$/, '') : ''
+  if (base.length === 0) return ''
+  if (base.endsWith('/responses')) return base
+  return `${base}/responses`
 }
 
 const FORK_INCREMENTAL_TOOLS_UPDATE = 'This is an incremental tools update. Previously declared tools remain available for direct calls unless explicitly marked unavailable. If a tool is redefined here, its latest definition replaces the earlier one.'
@@ -1342,7 +1366,7 @@ function incrementalAdditionalTools(parentInput, childTools) {
   return changedNamespaces
 }
 
-// DSH auxiliary LLM calls (session-title, auto-review, timeline-report) are not
+// DSH auxiliary LLM calls (session-title, auto-review, timeline-report, translation) are not
 // Codex agent turns: keep their own system/user messages and do not inject the
 // Codex base prompt, permissions/skills/tools developer context, environment
 // context, turn state, or tools.
@@ -4226,6 +4250,10 @@ function appendContentFilterRetryHistory(ctx, options, config, partialMessages, 
  * StreamChunks.
  */
 export async function* streamResponses(ctx, options, config = {}) {
+  if (!bindingModelAllowed(config, options?.model)) {
+    yield failureChunk(`codex-replica: model "${String(options?.model)}" is not allowed by this provider binding`, options?.signal)
+    return
+  }
   const baseCatalogOptions = catalogOptionsFor(config)
   const pinnedCatalog = snapshotModelCatalog(baseCatalogOptions)
   const catalogOptions = { ...baseCatalogOptions, modelCatalogJson: pinnedCatalog }
@@ -4248,8 +4276,15 @@ export async function* streamResponses(ctx, options, config = {}) {
   const apiKeyEnv = subscription
     ? ''
     : (typeof config.apiKeyEnv === 'string' ? config.apiKeyEnv.trim() : '')
+  const credentialMode = subscription
+    ? 'bearer'
+    : (config.credentialMode === 'source-headers' || config.credentialMode === 'none'
+      ? config.credentialMode
+      : 'bearer')
   let apiKey
   let subscriptionAuth
+  let sourceHeaders = []
+  let subscriptionProxyCandidates = []
   if (subscription) {
     try {
       let authProxy
@@ -4273,6 +4308,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           if (plan.error !== undefined) throw plan.error
           authPlan = plan
           authProxy = plan.proxy ?? plan.candidates[0]
+          subscriptionProxyCandidates = proxyAttemptOrder(plan)
         } catch (error) {
           yield failureChunk(error?.message ?? String(error), options.signal)
           return
@@ -4284,6 +4320,8 @@ export async function* streamResponses(ctx, options, config = {}) {
         ...(authPlan === undefined ? {} : (authPlan.pinnedAccountId === undefined
           ? { __expectedVaultAccountId: authPlan.accountId ?? null }
           : { __vaultAccountId: authPlan.pinnedAccountId })),
+        ...(subscriptionProxyCandidates.length > 0 ? { __proxyCandidates: subscriptionProxyCandidates } : {}),
+        ...(typeof config.__proxyFetch === 'function' ? { __proxyFetch: config.__proxyFetch } : {}),
         __signal: options.signal,
       })
       if (typeof subscriptionAuth?.vaultAccountId === 'string' && subscriptionAuth.vaultAccountId.length > 0) {
@@ -4296,13 +4334,15 @@ export async function* streamResponses(ctx, options, config = {}) {
   } else {
     const missing = []
     if (baseURL.length === 0) missing.push('baseURL')
-    if (apiKeyEnv.length === 0) missing.push('apiKeyEnv')
+    if (credentialMode === 'bearer' && apiKeyEnv.length === 0) missing.push('apiKeyEnv')
     if (missing.length > 0) {
       yield failureChunk(`codex-replica: api-key routes require explicit ${missing.join(' and ')}`, options.signal)
       return
     }
     try {
-      apiKey = await resolveApiKey(ctx, apiKeyEnv)
+      if (credentialMode === 'bearer') apiKey = await resolveApiKey(ctx, apiKeyEnv)
+      const sourceProfile = resolveSourceProfile(ctx, config.upstreamProvider)
+      sourceHeaders = sourceRequestHeaderEntries(sourceProfile, credentialMode)
     } catch (error) {
       yield failureChunk(error?.message ?? String(error), options.signal)
       return
@@ -4671,6 +4711,7 @@ export async function* streamResponses(ctx, options, config = {}) {
   let requestUrl
   let requestHeaders
   let fetchImpl = config.__fetch ?? fetch
+  let requestProxyCandidates = subscriptionProxyCandidates
   const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
   const reviewTurn = !auxiliary && isReviewTurnMessages(options.messages)
   const reviewModelForHeader = reviewTurn ? resolveReviewModel(config) : undefined
@@ -4684,7 +4725,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     let proxy
     try {
       proxy = config.__proxy
-      if (proxy === undefined) {
+      if (proxy === undefined && requestProxyCandidates.length === 0) {
         const plan = await resolveSubscriptionProxyPlan(ctx, {
           sessionId: options.sessionId,
           accountId: subscriptionAuth?.vaultAccountId ?? null,
@@ -4695,8 +4736,10 @@ export async function* streamResponses(ctx, options, config = {}) {
         })
         if (plan.error !== undefined) throw plan.error
         proxy = plan.proxy ?? plan.candidates[0]
+        requestProxyCandidates = proxyAttemptOrder(plan)
         if (proxy === undefined) proxy = resolveSubscriptionProxy(config.env ?? process.env)
       }
+      if (proxy === undefined && requestProxyCandidates.length > 0) proxy = requestProxyCandidates[0]
     } catch (error) {
       clearIdle()
       yield failChunk(error?.message ?? String(error), options.signal)
@@ -4709,16 +4752,25 @@ export async function* streamResponses(ctx, options, config = {}) {
       responsesLite,
       turnState: requestTurnState,
     })
-    fetchImpl = config.__fetch ?? ((url, init) => proxyFetch(url, init, proxy))
+    const proxyFetchImpl = typeof config.__proxyFetch === 'function' ? config.__proxyFetch : undefined
+    fetchImpl = config.__fetch ?? ((url, init) => (
+      requestProxyCandidates.length > 0
+        ? proxyFetchWithCandidates(url, init, requestProxyCandidates, proxyFetchImpl === undefined ? undefined : { fetchProxy: proxyFetchImpl })
+        : proxyFetch(url, init, proxy)
+    ))
   } else {
-    requestUrl = `${baseURL}/responses`
+    requestUrl = apiKeyResponsesEndpoint(config)
     const originator = body.client_metadata?.originator
       || (typeof config.originator === 'string' && config.originator.length > 0 ? config.originator : 'codex_exec')
     requestHeaders = {
-      Authorization: `Bearer ${apiKey}`,
+      ...Object.fromEntries(sourceHeaders),
+      ...(credentialMode === 'bearer' ? { Authorization: `Bearer ${apiKey}` } : {}),
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
-      'User-Agent': config.userAgent || codexUserAgent({ originator }),
+      'User-Agent': config.userAgent || mergeUserAgentAttribution(
+        codexUserAgent({ originator }),
+        attributionUserAgentFor(config),
+      ),
       'Accept-Encoding': CODEX_ACCEPT_ENCODING,
       ...buildCodexResponseHeaders({ body, options, config, url: requestUrl, responsesLite, turnState: requestTurnState }),
     }
@@ -4753,21 +4805,36 @@ export async function* streamResponses(ctx, options, config = {}) {
     const retryAfterMs = retryAfterMsFromHeaders(response.headers)
     const redacted = redactSecrets(text).slice(0, 1200)
     let upstreamCode
+    let upstreamType
     let upstreamMessage
+    let revokedToken = false
     try {
       const parsed = JSON.parse(text)
       const error = parsed?.error ?? parsed
       if (typeof error?.code === 'string') upstreamCode = error.code
+      if (typeof error?.type === 'string') upstreamType = error.type
       if (typeof error?.message === 'string') upstreamMessage = error.message
+      revokedToken = response.status === 401
+        && (error?.code === 'token_revoked' || error?.type === 'token_revoked' || parsed?.code === 'token_revoked')
     } catch {
       // Non-JSON error body; fall back to the raw truncated text.
     }
+    if (revokedToken && subscription && typeof subscriptionAuth?.access === 'string') {
+      try {
+        noteSubscriptionTokenRevoked(ctx?.get?.('credentials'), subscriptionAuth.access)
+      } catch {
+        // Credential service lookup must not mask the upstream 401 failure.
+      }
+    }
+    const errorTag = `${upstreamCode ?? ''} ${upstreamType ?? ''}`
+    const usageLimitMessage = response.status === 429 && upstreamMessage !== undefined
+      && /usage.?limit|quota|limit_reached|rate.?limit/i.test(errorTag)
     const retryLimitMessage = response.status === 429
       ? retryAfterMs !== undefined
         ? `exceeded retry limit, last status: 429 Too Many Requests. Try again at ${formatRetryAtUtc(response.headers, retryAfterMs)} UTC.`
         : 'exceeded retry limit, last status: 429 Too Many Requests. Try again later. If this keeps happening, check your provider\'s rate limits.'
       : undefined
-    const messageOverride = retryLimitMessage ?? (upstreamMessage === undefined
+    const messageOverride = (usageLimitMessage ? upstreamMessage : undefined) ?? retryLimitMessage ?? (upstreamMessage === undefined
       ? undefined
       : response.status >= 500
         ? `stream disconnected before completion: ${upstreamMessage}`
@@ -4776,7 +4843,9 @@ export async function* streamResponses(ctx, options, config = {}) {
       status: response.status,
       ...(response.status === 429 && retryAfterMs === undefined ? { code: 'PI_AI_ERROR' } : {}),
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-      ...(upstreamCode !== undefined ? { errorCode: upstreamCode } : {}),
+      ...(upstreamCode !== undefined || upstreamType !== undefined
+        ? { errorCode: upstreamCode ?? upstreamType }
+        : {}),
       ...(upstreamMessage !== undefined ? { errorMessage: upstreamMessage } : {}),
       ...(messageOverride !== undefined ? { messageOverride } : {}),
     })
@@ -5626,7 +5695,7 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
         if (!bindingModelAllowed(config, id)) continue
         seen.add(id)
         const modelProfile = profileFor(id, catalogOptions)
-        const normalized = modelProfile?.synthetic === true
+        const normalized = modelProfile?.synthetic === true || config.officialModelProfiles === false
           ? { ...model }
           : normalizeOfficialRouteModelInfo(modelProfile, model, config)
         out.push({
@@ -5639,11 +5708,14 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       return out
     },
     async resolveModel(route, model, signal, catalogOptions = snapshotCatalog()) {
+      if (!bindingModelAllowed(config, model)) {
+        throw new Error(`codex-replica: model "${String(model)}" is not allowed by this provider binding`)
+      }
       const info = await ctx.llm.resolveModelInfo(upstream, model, signal)
       const modelProfile = profileFor(model, catalogOptions)
       // Synthetic/unknown models do not invent Codex catalog capabilities, but
       // the upstream DSH provider still owns its selectable reasoning levels.
-      const normalizedInfo = modelProfile?.synthetic === true
+      const normalizedInfo = modelProfile?.synthetic === true || config.officialModelProfiles === false
         ? info ?? {}
         : normalizeOfficialRouteModelInfo(modelProfile, info ?? {}, config)
       const { reasoning: _discardedReasoning, ...baseInfo } = normalizedInfo

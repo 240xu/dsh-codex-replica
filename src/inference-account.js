@@ -65,7 +65,7 @@ function preferenceRoots({ env, profileDir, ctx }) {
 }
 
 function readSessionSidecar({ sessionId, createdAt, env, profileDir, ctx }) {
-  if (typeof sessionId !== 'string' || sessionId.length === 0 || !Number.isFinite(createdAt)) {
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
     return { found: false }
   }
   const key = inferenceAccountKey(sessionId, createdAt)
@@ -96,6 +96,7 @@ export function resolvePinnedSubscriptionAccount(ctx, {
   env = process.env,
   profileDir,
   depth = 0,
+  sessionAccountOf,
 } = {}) {
   const sessionHeader = header ?? sessionHeaderOf(ctx, sessionId)
   const createdAt = sessionHeader?.createdAt
@@ -112,13 +113,16 @@ export function resolvePinnedSubscriptionAccount(ctx, {
     const parentSession = sessionHeader?.parentSession
     if (typeof parentSession !== 'string' || parentSession.length === 0) return undefined
     const parentHeader = sessionHeaderOf(ctx, parentSession)
-    return resolvePinnedSubscriptionAccount(ctx, {
+    const inherited = resolvePinnedSubscriptionAccount(ctx, {
       sessionId: parentSession,
       header: parentHeader,
       env,
       profileDir,
       depth: depth + 1,
+      sessionAccountOf,
     })
+    if (inherited !== undefined) return inherited
+    return typeof sessionAccountOf === 'function' ? sessionAccountOf(parentSession) : undefined
   }
   return children.account
 }

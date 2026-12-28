@@ -305,6 +305,9 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
     },
 
     async resolveModel(route, model, signal) {
+      if (!bindingModelAllowed(config, model)) {
+        throw new Error(`codex-replica: model "${String(model)}" is not allowed by this provider binding`)
+      }
       const info = await ctx.llm.resolveModelInfo(upstream, model, signal)
       const desiredEffort = config.reasoningEffort || 'medium'
       const supportsEffort = info?.reasoning?.efforts?.some((effort) => effort.id === desiredEffort) === true
@@ -331,6 +334,9 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
     },
 
     async *stream(options) {
+      if (!bindingModelAllowed(config, options?.model)) {
+        throw new Error(`codex-replica: model "${String(options?.model)}" is not allowed by this provider binding`)
+      }
       const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
       const activeConfig = presetConfigOverrides(config)
       const reviewTurn = !auxiliary && isReviewTurnMessages(options.messages)

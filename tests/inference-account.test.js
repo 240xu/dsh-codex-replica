@@ -105,3 +105,55 @@ test('non-subagent sessions ignore children.json and sessions without createdAt 
     undefined,
   )
 })
+
+test('children inherit falls back to the parent last-used account before the global active account', async () => {
+  const { dir, root } = await profileWithInferenceDir()
+  const createdAt = 1_700_000_000_000
+  await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'inherit' }))
+  const childHeader = { origin: 'subagent', parentSession: 'parent-last', createdAt: createdAt + 1000 }
+  const ctx = {
+    get(name) {
+      if (name !== 'sessions') return undefined
+      return { get: (id) => (id === 'parent-last' ? { header: { origin: 'user', createdAt } } : undefined) }
+    },
+  }
+  assert.equal(
+    resolvePinnedSubscriptionAccount(ctx, {
+      sessionId: 'child-last',
+      header: childHeader,
+      profileDir: dir,
+      env: {},
+      sessionAccountOf: (id) => (id === 'parent-last' ? 'account-last' : undefined),
+    }),
+    'account-last',
+  )
+  // An explicit parent pin still wins over the last-used account.
+  const parentKey = inferenceAccountKey('parent-last', createdAt)
+  await writeFile(join(root, `${parentKey}.json`), JSON.stringify({ version: 1, account: 'account-pinned' }))
+  assert.equal(
+    resolvePinnedSubscriptionAccount(ctx, {
+      sessionId: 'child-last',
+      header: childHeader,
+      profileDir: dir,
+      env: {},
+      sessionAccountOf: () => 'account-last',
+    }),
+    'account-pinned',
+  )
+})
+
+test('pinned account sidecars match native key hashing when createdAt is absent', async () => {
+  const { dir, root } = await profileWithInferenceDir()
+  const key = inferenceAccountKey('legacy-session', undefined)
+  await writeFile(join(root, `${key}.json`), JSON.stringify({ version: 1, account: 'account-legacy' }))
+  const ctx = { get() { return undefined } }
+  assert.equal(
+    resolvePinnedSubscriptionAccount(ctx, {
+      sessionId: 'legacy-session',
+      header: { origin: 'user' },
+      profileDir: dir,
+      env: {},
+    }),
+    'account-legacy',
+  )
+})

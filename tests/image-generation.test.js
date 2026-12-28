@@ -543,3 +543,33 @@ test('imagegen artifact save never overwrites an existing destination or reports
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('image generation appends DSH attribution to the default user agent', async () => {
+  const calls = []
+  const deps = {
+    sessionId: 'sess-image-attribution',
+    callId: 'call-image-attribution',
+    turnId: '22222222-2222-4222-8222-222222222222',
+    turnMetadata: '{"model":"gpt-5.5"}',
+    baseURL: 'https://chatgpt.com/backend-api',
+    originator: 'codex_exec',
+    auth: { access: 'access-token', accountId: 'acct-1', planType: 'plus' },
+    proxy: new URL('http://127.0.0.1:27891'),
+    gifEnabled: false,
+    signal: new AbortController().signal,
+    __attributionUserAgent: 'deepseek-harness/9.9.9 (+https://example.test)',
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      return new Response(JSON.stringify({
+        created: 1,
+        background: 'opaque',
+        data: [{ b64_json: TINY_PNG, generation_id: 'gen-attr' }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+    saveAttachment: async ({ data, mediaType, name }) => ({ attachmentId: 'sha256:attr', mediaType, name }),
+  }
+  await runImageGeneration({ prompt: 'paint' }, deps)
+  assert.equal(calls.length, 1)
+  assert.match(calls[0].init.headers['user-agent'], /^codex_exec\/0\.179\.0 \(/)
+  assert.ok(calls[0].init.headers['user-agent'].endsWith('deepseek-harness/9.9.9 (+https://example.test)'))
+})

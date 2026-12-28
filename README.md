@@ -25,6 +25,12 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.8
+
+- **DSH 0.4.0-rc.1 严格兼容修复。** 将 `translation` 辅助请求纳入 auxiliary（不再注入 Codex 角色、工具与上下文）；桥接适配器监听 `llm/adapters-updated`，在上游注册或策略变化后重新同步 `retryPolicy`，修复注册顺序造成的策略丢失。
+- **第三方 API 桥接增强。** API-key Responses 路由支持来源供应商 `headers` 透传与 `credentialMode`（`bearer` / `source-headers` / `none`，支持本机免密钥网关）；支持显式 `endpoint` 并避免 `/responses` 重复拼接；新增 `officialModelProfiles: false` 保留上游模型能力与档位；`models` 白名单在 `resolveModel` / `stream` 强制执行；出站请求追加 DSH 归因 User-Agent；修正 Responses 协议族（`*-responses`）推导与仅含 `headers` 的平铺 provider 行识别；设置页新增凭证方式选择，订阅认证强制 Responses 传输。
+- **订阅桥接增强与安全加固。** 主备代理在传输错误时按候选顺序故障转移（已收到 HTTP 响应或中止时不重试，保留子代理轮转与 fail-closed）；401 `token_revoked` 标记并在下次请求前强制续期；429 用量/额度错误保留上游文案；`children.json = inherit` 回退父会话最近使用账号；绑定配置递归剥离嵌套内联密钥，并拒绝订阅 + 非 Responses 传输组合。
+
 ## 本版更新 · v0.2.7
 
 - **深化 `dsh-codex-subscription` 3.6.5 兼容。** 支持会话级固定推理账号与子任务默认账号（读取 `state/codex-subscription/inference-accounts/` 与 `children.json`），固定账号刷新只更新该账号且不改变全局 active 账号；账号 vault 校验与 3.6.5 对齐（拒绝重复账号 id 与悬空 `legacyAccountId`）。
@@ -42,7 +48,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 - **保留 0.2.4 的设置页简化。** 只需选择来源供应商并勾选模型；路由 ID、显示名称、认证方式、Base URL、凭证引用与协议整形开关自动推导并收进「高级设置」。只有 ChatGPT Subscription 默认全选并接入，其他来源默认不选模型且不启用，勾选后自动启用、清空后自动停用。
 - **保留严格协议与 Hooks 对齐。** 包括协议 UUIDv7、Hooks 事件顺序与 stdin、影子 transcript、Code Mode 与并行工具修复等；已知残差与验证记录见 [docs/PARITY.md](docs/PARITY.md)。
 
-**离线验证：** 1253 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
+**离线验证：** 1283 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
@@ -58,7 +64,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 
 - **账号与登录**：直接复用订阅插件写入 DSH credentials 的 `codex-subscription/accounts` 账号 vault（当前 active 账号、会话固定账号、access / refresh token 与续期结果）；登录、设备码、账号切换与额度页面仍由订阅插件提供。
 - **模型目录**：上游提供可用性、名称和宿主更新策略。已知模型按 Codex 目录提供档位和能力，支持明确的目录覆盖和合法的绑定默认档位；未知模型保留上游推理选项。
-- **专用账号代理**：环境变量 `DSH_CODEX_SUBSCRIPTION_PROXY` 优先，其后依次为 `account-proxies.json` 的账号主备、默认代理和旧版 `codex-subscription.proxy`。桥接使用 HTTP 代理，子代理按候选轮转，时区按所选代理缓存。会话级固定推理账号（`inference-accounts/`）及子任务默认账号（`children.json`）会覆盖 vault 的全局 active 账号。配置非法或选中不支持的协议时明确报错，不直连。
+- **专用账号代理**：环境变量 `DSH_CODEX_SUBSCRIPTION_PROXY` 优先，其后依次为 `account-proxies.json` 的账号主备、默认代理和旧版 `codex-subscription.proxy`。桥接使用 HTTP 代理，子代理按候选轮转，主备代理在传输错误时按候选顺序故障转移，时区按所选代理缓存；401 `token_revoked` 会在下次请求前强制续期。会话级固定推理账号（`inference-accounts/`）及子任务默认账号（`children.json`）会覆盖 vault 的全局 active 账号。配置非法或选中不支持的协议时明确报错，不直连。
 - **请求协议层**：订阅账号的模型请求复用本插件自己的 Codex Responses 传输整形，而不是走订阅插件的原生聊天请求路径；官方 Codex 提示词、工具、压缩和 hook 行为因此同样作用于订阅额度。
 - **图片生成**：`image_gen__imagegen` 使用同一订阅账号与代理调用 Images API，不额外要求 API Key。
 - **严格模型可见面隔离**：只复用订阅插件的账号、额度、模型目录和代理；连接器、语音、草图、手机远控、Skydive 等原生工具，以及订阅插件的 persistent / ultra 提示词 context 等原生请求侧内容，都不会进入 Codex Replica 的模型请求。
@@ -71,7 +77,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 | --- | --- |
 | **像官方 Codex 一样对话和改代码** | 选择 **Codex Replica** 预设，使用官方 v0.179.0 的模型指令、工具面、权限文案、`AGENTS.md`、上下文差异与压缩行为；支持经典 `gpt-5.5` 和官方 Responses Lite（`gpt-6.x` / `gpt-5.6`）模型。 |
 | **直接用 ChatGPT 订阅额度** | 复用已安装的 `dsh-codex-subscription` 的账号登录 / 额度 / 模型目录 / 账号代理；模型请求由本插件重新整形为 Codex Responses 请求，并在模型选择器中选择 **Codex Replica (ChatGPT Subscription)**。 |
-| **接自己的 API Key 或兼容网关** | 在 **设置 → Codex Replica** 添加绑定：选择来源供应商并勾选要接入的模型，路由、认证、Base URL 与凭证引用会自动带入（高级设置可覆盖）。 |
+| **接自己的 API Key 或兼容网关** | 在 **设置 → Codex Replica** 添加绑定：选择来源供应商并勾选要接入的模型，路由、认证、Base URL 与凭证引用会自动带入（高级设置可覆盖传输方式、凭证方式、来源请求头透传、显式 endpoint、官方向模型目录是否覆盖上游能力等）。 |
 | **生成和编辑图片** | 订阅且模型支持图片输入时，模型可直接调用官方 `image_gen__imagegen` 出图或编辑参考图；结果自动保存到 `$CODEX_HOME/generated_images`。 |
 | **使用 MCP、Skills 和 Code Mode** | DSH MCP 工具以 Codex namespace / deferred 工具暴露；DSH skills 进入 Codex skills 目录；Responses Lite 模型使用 Code Mode 的 `exec` / `wait` 单元格。 |
 | **运行 Codex Hooks** | 从 `$CODEX_HOME/hooks.json` 和可信项目 `.codex/hooks.json` 读取 hooks，覆盖工具调用、会话、压缩、Stop、子代理和模型请求观察事件。 |
@@ -115,7 +121,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.7
+   @240xu/dsh-codex-replica@0.2.8
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -127,7 +133,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -136,7 +142,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://r
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -387,7 +393,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.7 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.8 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

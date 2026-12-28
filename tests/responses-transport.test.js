@@ -2197,6 +2197,64 @@ test('HTTP failures map to Codex-compatible error codes with status and redactio
   }
 })
 
+test('http 401 token_revoked marks the token for refresh and quota 429 keeps its upstream message', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const { isSubscriptionTokenRevoked } = await import('../src/subscription-auth.js')
+  const credentials = {
+    async readRecord() { return undefined },
+    async resolve() { return undefined },
+    async set() {},
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'credentials') return credentials
+      return undefined
+    },
+  }
+  const options = { model: 'm', sessionId: 'sess-errors', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+  const run = async (status, body, headers = {}, config = {}) => {
+    globalThis.fetch = async () => new Response(body, { status, headers })
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, options, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      __fetch: async () => new Response(body, { status, headers }),
+      ...config,
+    })) chunks.push(chunk)
+    return chunks.find((chunk) => chunk.type === 'finish')
+  }
+  try {
+    // Ordinary 401 does not mark a token revoked.
+    await run(401, '{"error":{"code":"invalid_api_key","message":"bad key"}}')
+    assert.equal(isSubscriptionTokenRevoked(credentials, 'test-key'), false)
+
+    const subscription = { access: 'sub-access-token', accountId: 'acct-sub', fedramp: false }
+    const revoked = await run(401, '{"error":{"code":"token_revoked","message":"token revoked"}}', {}, {
+      auth: 'subscription',
+      baseURL: 'https://chatgpt.com/backend-api',
+      __subscriptionAuth: subscription,
+      __proxy: new URL('http://127.0.0.1:27891'),
+    })
+    assert.equal(revoked.reason.failure.status, 401)
+    assert.equal(isSubscriptionTokenRevoked(credentials, subscription.access), true)
+
+    const usage = await run(429, '{"error":{"type":"usage_limit_reached","message":"You have reached your usage limit"}}', { 'retry-after': '60' })
+    assert.equal(usage.reason.failure.status, 429)
+    assert.equal(usage.reason.failure.message, 'You have reached your usage limit')
+    assert.equal(usage.reason.failure.providerRetryAfterMs, 60000)
+
+    const generic = await run(429, '{"error":{"code":"fixture_limit","message":"fixture max requests exceeded"}}')
+    assert.equal(generic.reason.failure.code, 'PI_AI_ERROR')
+    assert.match(generic.reason.failure.message, /exceeded retry limit/)
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
 test('aborted, idle-timeout, early-close and [DONE] streams produce the right terminal chunks', async () => {
   const previousKey = process.env.WBCN_API_KEY
   const previousFetch = globalThis.fetch
@@ -7167,4 +7225,237 @@ test('hook reorder without turn events keeps context before a following user pro
     'USER:next-turn',
     'FINAL',
   ])
+})
+
+test('translation purpose is auxiliary and keeps translator messages without Codex shaping', () => {
+  const state = { sessions: new Map() }
+  const body = buildResponsesRequest({
+    model: 'gpt-6.3-astra',
+    purpose: 'translation',
+    sessionId: 'sess-translation',
+    reasoningEffort: 'low',
+    maxTokens: 256,
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: 'Translate the following text to Chinese.' }] },
+      { role: 'user', source: { kind: 'dsh-translation-llm' }, content: [{ type: 'text', text: 'Hello world' }] },
+    ],
+    tools: [{ name: 'exec', description: 'exec', parameters: { type: 'object', properties: {} } }],
+  }, {
+    __state: state,
+    skillsInstructions: '<skills_instructions>translation must not see codex skills</skills_instructions>',
+    toolsContext: true,
+    commandSessions: true,
+  })
+  assert.equal('tools' in body, false)
+  assert.equal('tool_choice' in body, false)
+  assert.equal('parallel_tool_calls' in body, false)
+  assert.equal('client_metadata' in body, false)
+  assert.deepEqual(body.input.map((item) => item.role), ['developer', 'user'])
+  assert.equal(body.input[0].content[0].text, 'Translate the following text to Chinese.')
+  assert.equal(body.input[1].content[0].text, 'Hello world')
+  const serialized = JSON.stringify(body)
+  assert.equal(serialized.includes('You are Codex'), false)
+  assert.equal(serialized.includes('multi_agent_role'), false)
+  assert.equal(serialized.includes('codex skills'), false)
+  assert.equal(state.sessions.size, 0)
+})
+
+test('API-key routes honor an explicit endpoint and do not duplicate a /responses baseURL', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'test-key'
+  const calls = []
+  globalThis.fetch = async (url) => {
+    calls.push(String(url))
+    return sseResponse([
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+    ])
+  }
+  const ctx = { get() { return undefined } }
+  const options = {
+    model: 'm',
+    sessionId: 'sess-endpoint',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+  }
+  try {
+    for await (const _chunk of streamResponses(ctx, options, {
+      baseURL: 'http://mock.invalid/v1/responses',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })) { /* drain */ }
+    for await (const _chunk of streamResponses(ctx, options, {
+      baseURL: 'http://mock.invalid/v1',
+      endpoint: 'http://mock.invalid/custom/responses',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })) { /* drain */ }
+    assert.deepEqual(calls, [
+      'http://mock.invalid/v1/responses',
+      'http://mock.invalid/custom/responses',
+    ])
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('API-key routes can opt out of official model metadata to preserve upstream capabilities', async () => {
+  const upstream = {
+    provider: 'wbcn',
+    id: 'gpt-6.3-astra',
+    name: 'Astra Custom',
+    context: { contextWindow: 32000 },
+    inputModalities: ['text'],
+    reasoning: {
+      efforts: [{ id: 'low', name: 'Low' }, { id: 'turbo', name: 'Turbo' }],
+      defaultEffort: 'turbo',
+    },
+  }
+  const ctx = {
+    llm: {
+      async listModels() { return [structuredClone(upstream)] },
+      async resolveModelInfo(_route, model) { return { ...structuredClone(upstream), id: model } },
+    },
+  }
+  const adapter = createCodexResponsesAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    baseURL: 'http://mock.invalid/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    officialModelProfiles: false,
+  })
+  const listed = await adapter.listModels('codex-replica')
+  assert.equal(listed[0].context.contextWindow, 32000)
+  assert.deepEqual(listed[0].inputModalities, ['text'])
+  assert.deepEqual(listed[0].reasoning.efforts.map((effort) => effort.id), ['low', 'turbo'])
+  assert.equal(listed[0].reasoning.defaultEffort, 'turbo')
+  const resolved = await adapter.resolveModel('codex-replica', 'gpt-6.3-astra')
+  assert.equal(resolved.context.contextWindow, 32000)
+  assert.deepEqual(resolved.inputModalities, ['text'])
+  assert.deepEqual(resolved.reasoning.efforts.map((effort) => effort.id), ['low', 'turbo'])
+  assert.equal(resolved.reasoning.defaultEffort, 'turbo')
+  // The default remains official Codex metadata for backward compatibility.
+  const officialAdapter = createCodexResponsesAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    baseURL: 'http://mock.invalid/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+  })
+  const official = await officialAdapter.resolveModel('codex-replica', 'gpt-6.3-astra')
+  assert.notEqual(official.context.contextWindow, 32000)
+  assert.ok(official.reasoning.efforts.some((effort) => effort.id === 'ultra'))
+})
+
+test('responses adapter rejects models outside the binding allowlist in resolveModel and stream', async () => {
+  const ctx = {
+    get() { return undefined },
+    llm: {
+      async listModels() { return [{ provider: 'wbcn', id: 'allowed', name: 'Allowed' }, { provider: 'wbcn', id: 'blocked', name: 'Blocked' }] },
+      async resolveModelInfo(_route, model) { return { provider: 'wbcn', id: model, name: model } },
+    },
+  }
+  const adapter = createCodexResponsesAdapter(ctx, {
+    provider: 'codex-replica',
+    upstreamProvider: 'wbcn',
+    baseURL: 'http://mock.invalid/v1',
+    apiKeyEnv: 'WBCN_API_KEY',
+    models: ['allowed'],
+  })
+  assert.deepEqual((await adapter.listModels('codex-replica')).map((model) => model.id), ['allowed'])
+  await assert.rejects(adapter.resolveModel('codex-replica', 'blocked'), /not allowed|allowlist/i)
+  const chunks = []
+  for await (const chunk of adapter.stream({
+    provider: 'codex-replica',
+    model: 'blocked',
+    sessionId: 'sess-blocked',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+  })) chunks.push(chunk)
+  assert.equal(chunks.at(-1).type, 'finish')
+  assert.equal(chunks.at(-1).reason.kind, 'error')
+  assert.match(chunks.at(-1).reason.failure.message, /not allowed|allowlist/i)
+})
+
+test('API-key routes forward source headers, support source-header and keyless modes, and keep auth precedence', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  const previousFetch = globalThis.fetch
+  process.env.WBCN_API_KEY = 'gateway-token'
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), headers: init.headers })
+    return sseResponse([
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', output_index: 0, delta: 'ok' },
+      { type: 'response.output_item.done', output_index: 0, item: { type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] } },
+      { type: 'response.completed', response: { id: 'r', status: 'completed', output: [] } },
+    ])
+  }
+  const editor = {
+    configuration() {
+      return [{
+        override: {
+          providers: {
+            gw: {
+              api: 'openai-responses',
+              baseURL: 'http://mock.invalid/v1',
+              apiKeyEnv: 'WBCN_API_KEY',
+              headers: {
+                'X-Client-Title': 'Replica Third Party',
+                Authorization: 'Bearer source-auth-token',
+                'X-API-Key': 'source-api-key',
+              },
+            },
+          },
+        },
+      }]
+    },
+  }
+  const headerValue = (headers, name) => Object.entries(headers ?? {})
+    .find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
+  const ctx = {
+    get(name) {
+      if (name === 'configEditor') return editor
+      return undefined
+    },
+  }
+  const options = {
+    model: 'm',
+    sessionId: 'sess-source-headers',
+    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+  }
+  try {
+    for await (const _chunk of streamResponses(ctx, options, {
+      upstreamProvider: 'gw',
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+    })) { /* drain */ }
+    for await (const _chunk of streamResponses(ctx, options, {
+      upstreamProvider: 'gw',
+      baseURL: 'http://mock.invalid/v1',
+      credentialMode: 'source-headers',
+    })) { /* drain */ }
+    for await (const _chunk of streamResponses(ctx, options, {
+      upstreamProvider: 'gw',
+      baseURL: 'http://mock.invalid/v1',
+      credentialMode: 'none',
+    })) { /* drain */ }
+    assert.equal(calls.length, 3)
+    // bearer mode: generated Authorization wins, source auth headers are suppressed, other source headers relay.
+    assert.equal(headerValue(calls[0].headers, 'authorization'), 'Bearer gateway-token')
+    assert.equal(headerValue(calls[0].headers, 'x-api-key'), undefined)
+    assert.equal(headerValue(calls[0].headers, 'x-client-title'), 'Replica Third Party')
+    // source-headers mode: no generated bearer, source auth headers relay, no apiKeyEnv needed.
+    assert.equal(headerValue(calls[1].headers, 'authorization'), 'Bearer source-auth-token')
+    assert.equal(headerValue(calls[1].headers, 'x-api-key'), 'source-api-key')
+    assert.equal(headerValue(calls[1].headers, 'x-client-title'), 'Replica Third Party')
+    // none mode: no auth headers but non-auth source headers still relay.
+    assert.equal(headerValue(calls[2].headers, 'authorization'), undefined)
+    assert.equal(headerValue(calls[2].headers, 'x-api-key'), undefined)
+    assert.equal(headerValue(calls[2].headers, 'x-client-title'), 'Replica Third Party')
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
 })

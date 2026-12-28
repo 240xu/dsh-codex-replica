@@ -4,6 +4,12 @@
 
 import { MAX_BRIDGE_BINDINGS, normalizeBindings } from './bridge-config.js'
 import { SUBSCRIPTION_LEGACY_REFS, accountIdFromAccessToken, assertOAuthCredential } from './subscription-auth.js'
+import {
+  isPlainObject,
+  isResponsesProtocol,
+  providerProfiles,
+  sourceHeaderNames,
+} from './source-profile.js'
 
 export const BRIDGE_SETTINGS_PATH = '/api/codex-replica/bridge'
 const MAX_BODY_BYTES = 64 * 1024
@@ -46,50 +52,6 @@ async function readJsonBody(req) {
     throw Object.assign(new Error('request body must be a JSON object'), { status: 400 })
   }
   return parsed
-}
-
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-function collectProviderProfiles(value, out, depth = 0) {
-  if (depth > 4 || !isPlainObject(value)) return
-  if (isPlainObject(value.providers)) {
-    for (const [id, profile] of Object.entries(value.providers)) {
-      if (!isPlainObject(profile)) continue
-      out.set(id, { ...(out.get(id) ?? {}), ...profile })
-    }
-  }
-  // A pi-ai provider row writes its route key and profile fields flat.
-  if (typeof value.provider === 'string' && value.provider.trim().length > 0
-    && ['api', 'baseURL', 'apiKeyEnv', 'displayName', 'models', 'modelOverrides', 'compat'].some((key) => Object.hasOwn(value, key))) {
-    const { provider, ...profile } = value
-    out.set(provider.trim(), { ...(out.get(provider.trim()) ?? {}), ...profile })
-  }
-}
-
-/** Read non-secret provider route settings from the composed DSH profile. */
-function providerProfiles(ctx) {
-  const profiles = new Map()
-  let editor
-  try {
-    editor = ctx.get?.('configEditor')
-  } catch {
-    editor = undefined
-  }
-  if (editor === undefined || editor === null || typeof editor.configuration !== 'function') return profiles
-  let rows
-  try {
-    rows = editor.configuration()
-  } catch {
-    rows = []
-  }
-  for (const row of Array.isArray(rows) ? rows : []) {
-    collectProviderProfiles(row?.inherited, profiles)
-    collectProviderProfiles(row?.override, profiles)
-    collectProviderProfiles(row?.entry?.options?.config, profiles)
-  }
-  return profiles
 }
 
 function normalizeModelEntries(entries) {
@@ -144,24 +106,30 @@ function sourceMetadata(id, provider, profile) {
   const api = typeof profile?.api === 'string' && profile.api.trim().length > 0
     ? profile.api.trim()
     : undefined
+  const headerNames = sourceHeaderNames(profile)
   // OpenAI Responses gateways keep Codex-shaped shaping; every other wire
   // protocol (openai-completions, anthropic-messages, google-generative-ai)
   // must forward through the registered upstream DSH adapter instead of
   // posting a Responses body to an endpoint that does not speak it.
   const transport = subscription
     ? 'responses'
-    : api !== undefined && api !== 'openai-responses'
+    : api !== undefined && !isResponsesProtocol(api)
       ? 'chat-completions'
       : 'responses'
+  const keylessMode = !subscription && baseURL !== undefined && apiKeyEnv === undefined
+    ? (headerNames.length > 0 ? 'source-headers' : 'none')
+    : undefined
   return {
     id: provider.id,
     name: typeof provider.name === 'string' && provider.name.length > 0 ? provider.name : provider.id,
     auth,
     ...(api === undefined ? {} : { api }),
     transport,
+    ...(headerNames.length > 0 ? { hasHeaders: true, headerNames } : {}),
+    ...(keylessMode === undefined ? {} : { credentialMode: keylessMode }),
     ...(baseURL === undefined ? {} : { baseURL }),
     ...(apiKeyEnv === undefined ? {} : { apiKeyEnv }),
-    auto: subscription || (baseURL !== undefined && apiKeyEnv !== undefined),
+    auto: subscription || (baseURL !== undefined && (apiKeyEnv !== undefined || keylessMode !== undefined)),
   }
 }
 

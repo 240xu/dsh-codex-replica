@@ -460,3 +460,94 @@ test('bridge settings subscription status falls back to legacy credential refs w
   })
   assert.equal(JSON.parse((await invoke(malformed.handler, 'GET')).body).account.signedIn, false)
 })
+
+test('bridge settings classify all Responses protocol variants as responses transport', async () => {
+  const editor = {
+    configuration() {
+      return [{
+        override: {
+          providers: {
+            azure: { api: 'azure-openai-responses', baseURL: 'https://azure.example/v1', apiKeyEnv: 'AZURE_KEY' },
+            codex: { api: 'openai-codex-responses', baseURL: 'https://codex.example/v1', apiKeyEnv: 'CODEX_KEY' },
+            plain: { api: 'openai-responses', baseURL: 'https://plain.example/v1', apiKeyEnv: 'PLAIN_KEY' },
+          },
+        },
+      }]
+    },
+  }
+  const { handler } = harness({
+    editor,
+    providers: [{ id: 'azure', name: 'Azure' }, { id: 'codex', name: 'Codex Gateway' }, { id: 'plain', name: 'Plain' }],
+  })
+  const response = await invoke(handler, 'GET')
+  const byId = Object.fromEntries(JSON.parse(response.body).sources.map((source) => [source.id, source]))
+  assert.equal(byId.azure.transport, 'responses')
+  assert.equal(byId.codex.transport, 'responses')
+  assert.equal(byId.plain.transport, 'responses')
+})
+
+test('bridge settings report source header names without echoing header values and recognize headers-only flat rows', async () => {
+  const editor = {
+    configuration() {
+      return [
+        {
+          override: {
+            providers: {
+              gw: {
+                api: 'openai-responses',
+                baseURL: 'https://gw.example/v1',
+                apiKeyEnv: 'GW_KEY',
+                headers: { 'X-Client-Title': 'Secret Header Value', Authorization: 'Bearer header-secret' },
+              },
+            },
+          },
+        },
+        {
+          override: {
+            provider: 'flatheaders',
+            headers: { 'X-Flat': 'flat-secret-value' },
+          },
+        },
+      ]
+    },
+  }
+  const { handler } = harness({
+    editor,
+    providers: [{ id: 'gw', name: 'Gateway' }, { id: 'flatheaders', name: 'Flat Headers' }],
+  })
+  const response = await invoke(handler, 'GET')
+  assert.equal(response.status, 200)
+  const byId = Object.fromEntries(JSON.parse(response.body).sources.map((source) => [source.id, source]))
+  assert.equal(byId.gw.hasHeaders, true)
+  assert.deepEqual(byId.gw.headerNames, ['Authorization', 'X-Client-Title'])
+  assert.equal(byId.flatheaders.hasHeaders, true)
+  assert.deepEqual(byId.flatheaders.headerNames, ['X-Flat'])
+  assert.equal(response.body.includes('Secret Header Value'), false)
+  assert.equal(response.body.includes('header-secret'), false)
+  assert.equal(response.body.includes('flat-secret-value'), false)
+})
+
+test('bridge settings derive keyless credential modes for sources without an apiKeyEnv', async () => {
+  const editor = {
+    configuration() {
+      return [{
+        override: {
+          providers: {
+            localheaders: { api: 'openai-responses', baseURL: 'http://127.0.0.1:9000/v1', headers: { 'X-Local': 'yes' } },
+            localkeyless: { api: 'openai-responses', baseURL: 'http://127.0.0.1:9001/v1' },
+          },
+        },
+      }]
+    },
+  }
+  const { handler } = harness({
+    editor,
+    providers: [{ id: 'localheaders', name: 'Local Headers' }, { id: 'localkeyless', name: 'Local Keyless' }],
+  })
+  const response = await invoke(handler, 'GET')
+  const byId = Object.fromEntries(JSON.parse(response.body).sources.map((source) => [source.id, source]))
+  assert.equal(byId.localheaders.credentialMode, 'source-headers')
+  assert.equal(byId.localheaders.auto, true)
+  assert.equal(byId.localkeyless.credentialMode, 'none')
+  assert.equal(byId.localkeyless.auto, true)
+})

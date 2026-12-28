@@ -35,6 +35,27 @@ export function selectProxyForSession(candidates, { sessionId, isSubagent = fals
   return candidates[index % candidates.length]
 }
 
+/**
+ * Ordered HTTP proxies to attempt for one planned request: the selected proxy
+ * first (preserving subagent rotation), then the remaining account backups.
+ */
+export function proxyAttemptOrder(plan) {
+  const ordered = []
+  const raw = [plan?.proxy, ...(Array.isArray(plan?.candidates) ? plan.candidates : [])]
+  for (const candidate of raw) {
+    if (typeof candidate !== 'string' || candidate.length === 0) continue
+    let protocol
+    try {
+      protocol = new URL(candidate).protocol
+    } catch {
+      continue
+    }
+    if (protocol !== 'http:') continue
+    if (!ordered.includes(candidate)) ordered.push(candidate)
+  }
+  return ordered
+}
+
 export function isSubagentHeader(header) {
   return header?.origin === 'subagent'
     || typeof header?.parentSession === 'string'
@@ -72,7 +93,13 @@ export async function resolveSubscriptionProxyPlan(ctx, {
   if (accountId !== undefined) {
     resolvedAccount = typeof accountId === 'string' && accountId.length > 0 ? accountId : null
   } else {
-    const pinned = resolvePinnedSubscriptionAccount(ctx, { sessionId, header: sessionHeader, env, profileDir })
+    const pinned = resolvePinnedSubscriptionAccount(ctx, {
+      sessionId,
+      header: sessionHeader,
+      env,
+      profileDir,
+      sessionAccountOf: (id) => sessionSubscriptionAccountId(id),
+    })
     if (typeof pinned === 'string' && pinned.length > 0) {
       resolvedAccount = pinned
       pinnedAccountId = pinned

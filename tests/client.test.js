@@ -386,6 +386,76 @@ test('ChatGPT Subscription models default to all selected and model toggles pers
   assert.match(ui.text(), /全部模型 · 2/)
 })
 
+test('subscription auth forces Responses transport and keyless sources derive credential modes', async () => {
+  const payload = {
+    ok: true,
+    writable: true,
+    bindings: [],
+    sources: [
+      {
+        id: 'kimi',
+        name: 'Kimi Gateway',
+        auth: 'api-key',
+        api: 'openai-completions',
+        transport: 'chat-completions',
+        baseURL: 'https://kimi.example/v1',
+        apiKeyEnv: 'KIMI_KEY',
+        auto: true,
+        models: [{ id: 'kimi-k3.2-flash', name: 'Kimi' }],
+      },
+      {
+        id: 'localheaders',
+        name: 'Local Headers',
+        auth: 'api-key',
+        api: 'openai-responses',
+        transport: 'responses',
+        credentialMode: 'source-headers',
+        baseURL: 'http://127.0.0.1:9000/v1',
+        hasHeaders: true,
+        headerNames: ['X-Local'],
+        auto: true,
+        models: [{ id: 'local-model', name: 'Local' }],
+      },
+      {
+        id: 'localkeyless',
+        name: 'Local Keyless',
+        auth: 'api-key',
+        api: 'openai-responses',
+        transport: 'responses',
+        credentialMode: 'none',
+        baseURL: 'http://127.0.0.1:9001/v1',
+        auto: true,
+        models: [{ id: 'keyless-model', name: 'Keyless' }],
+      },
+    ],
+    account: { signedIn: false },
+  }
+  const ui = await mountClient({ payload, fetchImpl: async () => jsonResponse(payload) })
+  const advancedToggle = () => ui.findAll((node) => node.type === 'button' && node.props?.['aria-controls'] === 'crb-0-advanced')[0]
+  await ui.clickButton('添加绑定')
+  await ui.change('crb-0-source', 'kimi')
+  await ui.clickNode(advancedToggle())
+  assert.equal(ui.findById('crb-0-transport').props.value, 'chat-completions')
+  await ui.change('crb-0-auth', 'subscription')
+  assert.equal(ui.findById('crb-0-transport').props.value, 'responses')
+  assert.equal(ui.findById('crb-0-transport').props.disabled, true)
+  assert.equal(ui.findById('crb-0-apiKeyEnv'), undefined)
+
+  await ui.change('crb-0-source', 'localheaders')
+  await ui.clickNode(advancedToggle())
+  assert.equal(ui.findById('crb-0-auth').props.value, 'api-key')
+  assert.equal(ui.findById('crb-0-transport').props.value, 'responses')
+  assert.equal(ui.findById('crb-0-credentialMode').props.value, 'source-headers')
+  assert.equal(ui.findById('crb-0-apiKeyEnv'), undefined)
+
+  await ui.change('crb-0-source', 'localkeyless')
+  await ui.clickNode(advancedToggle())
+  assert.equal(ui.findById('crb-0-credentialMode').props.value, 'none')
+  assert.equal(ui.findById('crb-0-apiKeyEnv'), undefined)
+  await ui.change('crb-0-credentialMode', 'bearer')
+  assert.equal(ui.findById('crb-0-apiKeyEnv').props.value, '')
+})
+
 test('subscription login status is limited to enabled subscription bindings', async () => {
   const subscription = {
     provider: 'codex-replica-subscription',
