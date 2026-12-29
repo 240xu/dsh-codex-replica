@@ -6,6 +6,7 @@
 // readable); package skills without a path are exported as a SKILL.md file.
 // Only `$CODEX_HOME/skills/.dsh-skills` is owned and cleaned by this module.
 
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   lstatSync,
@@ -19,7 +20,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 
 export const DSH_SKILLS_MIRROR_DIR = '.dsh-skills'
 
@@ -31,6 +32,19 @@ export function safeSkillMirrorName(name) {
   const sanitized = String(name ?? '').replace(/[^A-Za-z0-9_.-]/g, '_')
   if (sanitized.length === 0 || sanitized === '.' || sanitized === '..') return '_'
   return sanitized
+}
+
+// File-backed skills are namespaced by their real source directory so two
+// sessions sharing CODEX_HOME with the same skill name but different projects
+// never overwrite each other's mirror link.
+export function mirroredSkillDirName(entry) {
+  const safeName = safeSkillMirrorName(entry?.name)
+  if (typeof entry?.filePath === 'string' && entry.filePath.length > 0) {
+    const realDir = resolve(dirname(entry.filePath))
+    const shortHash = createHash('sha256').update(realDir).digest('hex').slice(0, 8)
+    return `${safeName}-${shortHash}`
+  }
+  return safeName
 }
 
 function removeEntry(path) {
@@ -121,7 +135,12 @@ export function mirrorDshSkills(codexHome, entries = []) {
       mapped.push(entry)
       continue
     }
-    const safeName = safeSkillMirrorName(entry.name)
+    const sourceDir = typeof entry.filePath === 'string' && entry.filePath.length > 0
+      ? resolve(dirname(entry.filePath))
+      : undefined
+    const sourceInsideRoot = sourceDir !== undefined
+      && (sourceDir === rootResolved || sourceDir.startsWith(`${rootResolved}${sep}`))
+    const safeName = sourceInsideRoot ? basename(sourceDir) : mirroredSkillDirName(entry)
     const targetDir = join(root, safeName)
     const mappedEntry = { ...entry }
     try {
@@ -170,7 +189,7 @@ export function mirrorDshSkills(codexHome, entries = []) {
           // prune entries that are clearly broken (dangling links or mirror
           // directories without a SKILL.md).
           if (info.isSymbolicLink()) {
-            if (!existsSync(target)) removeEntry(target)
+            if (!existsSync(target) || !existsSync(join(target, 'SKILL.md'))) removeEntry(target)
           } else if (info.isDirectory() && !existsSync(join(target, 'SKILL.md'))) {
             removeEntry(target)
           }

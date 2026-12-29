@@ -11,6 +11,7 @@ import {
   streamResponses,
 } from '../src/responses-transport.js'
 import { registerContext } from '../src/context.js'
+import { mirroredSkillDirName, safeSkillMirrorName } from '../src/skills-mirror.js'
 import { registerCodexCommands } from '../src/commands.js'
 import { parseMcpToolName, sanitizeMcpToolNameComponent } from '../src/mcp-tools.js'
 import { filterCodexMessages } from '../src/provider.js'
@@ -311,13 +312,14 @@ test('DSH skills are mirrored under codexHome/skills/.dsh-skills and paths stay 
     const mirrorRoot = join(codexHome, 'skills', '.dsh-skills')
     const demoEntry = catalog.source.entries.find((entry) => entry.name === 'demo')
     const runtimeEntry = catalog.source.entries.find((entry) => entry.name === 'runtime')
-    assert.equal(demoEntry.filePath, join(mirrorRoot, 'demo', 'SKILL.md'))
+    const demoDirName = mirroredSkillDirName({ name: 'demo', filePath: join(skillDir, 'SKILL.md') })
+    assert.equal(demoEntry.filePath, join(mirrorRoot, demoDirName, 'SKILL.md'))
     assert.equal(runtimeEntry.filePath, join(mirrorRoot, 'runtime', 'SKILL.md'))
     assert.equal(catalog.source.entries.some((entry) => String(entry.filePath ?? '').includes('/opt/')), false)
-    assert.equal(lstatSync(join(mirrorRoot, 'demo')).isSymbolicLink(), true)
-    assert.equal(readlinkSync(join(mirrorRoot, 'demo')), skillDir)
-    assert.equal(await readFile(join(mirrorRoot, 'demo', 'SKILL.md'), 'utf8'), await readFile(join(skillDir, 'SKILL.md'), 'utf8'))
-    assert.equal(await readFile(join(mirrorRoot, 'demo', 'references', 'guide.md'), 'utf8'), 'GUIDE BODY\n')
+    assert.equal(lstatSync(join(mirrorRoot, demoDirName)).isSymbolicLink(), true)
+    assert.equal(readlinkSync(join(mirrorRoot, demoDirName)), skillDir)
+    assert.equal(await readFile(join(mirrorRoot, demoDirName, 'SKILL.md'), 'utf8'), await readFile(join(skillDir, 'SKILL.md'), 'utf8'))
+    assert.equal(await readFile(join(mirrorRoot, demoDirName, 'references', 'guide.md'), 'utf8'), 'GUIDE BODY\n')
     assert.equal(await readFile(join(mirrorRoot, 'runtime', 'SKILL.md'), 'utf8'), runtimeContent)
 
     const kept = join(codexHome, 'skills', 'keep-me')
@@ -331,7 +333,7 @@ test('DSH skills are mirrored under codexHome/skills/.dsh-skills and paths stay 
     assert.equal(existsSync(join(mirrorRoot, 'broken-entry')), false)
     assert.equal(existsSync(join(mirrorRoot, 'other-session-skill', 'SKILL.md')), true)
     assert.equal(existsSync(join(kept, 'SKILL.md')), true)
-    assert.equal(lstatSync(join(mirrorRoot, 'demo')).isSymbolicLink(), true)
+    assert.equal(lstatSync(join(mirrorRoot, demoDirName)).isSymbolicLink(), true)
 
     const body = buildResponsesRequest({
       model: 'gpt-5.5',
@@ -361,7 +363,7 @@ test('DSH skills are mirrored under codexHome/skills/.dsh-skills and paths stay 
     assert.match(skillsText, new RegExp(`- \`r\\d+\` = \`${mirrorRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\``))
     assert.equal(skillsText.includes(skillDir), false)
     assert.equal(skillsText.includes('/opt/'), false)
-    assert.match(skillsText, /- demo: \(file: r\d+\/demo\/SKILL\.md\)/)
+    assert.match(skillsText, /- demo: \(file: r\d+\/demo-[0-9a-f]{8}\/SKILL\.md\)/)
     assert.match(skillsText, /- runtime: \(file: r\d+\/runtime\/SKILL\.md\)/)
     assert.equal(skillsText.includes('(package:'), false)
     assert.equal(body.tools.some((tool) => tool.name === 'skills__list' || tool.name === 'skills__read'), false)

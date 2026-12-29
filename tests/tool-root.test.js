@@ -2,6 +2,7 @@ import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createFilteredToolRoot, CODEX_STATIC_TOOLS } from '../src/tool-root.js'
+import { presetConfigOverrides, registerBridgeExtraTools, resetPresetTransportConfig, setPresetTransportConfig } from '../src/preset-config.js'
 
 function tool(name) {
   return { name, description: name, parameters: { type: 'object', properties: {} } }
@@ -98,4 +99,37 @@ test('filtered tool root admits configured DSH plugin tools while keeping DSH-na
   const optedIn = createFilteredToolRoot({ extraTools: ['web_fetch'] })
   optedIn.include({ get: (name) => included.find((item) => item.name === name), getAll: () => included })
   assert.equal(optedIn.getAll({ id: 'agent' }).some((item) => item.name === 'web_fetch'), true)
+})
+
+test('binding-level extraTools are admitted by the filtered root and merged with preset extras', () => {
+  resetPresetTransportConfig()
+  setPresetTransportConfig({ extraTools: [] })
+  try {
+    const bindingConfig = presetConfigOverrides({ extraTools: ['web_fetch'] })
+    assert.deepEqual(bindingConfig.extraTools, ['web_fetch'])
+    const registry = {
+      get(name) { return this.getAll().find((item) => item.name === name) },
+      getAll() {
+        return ['web_fetch', 'codex_image_generate', 'image_gen__imagegen', 'timeline_pull', 'exec_command'].map(tool)
+      },
+    }
+    const before = createFilteredToolRoot({})
+    before.include(registry)
+    assert.equal(before.isAdmitted('web_fetch'), false)
+    const dispose = registerBridgeExtraTools('custom-bridge', ['web_fetch', 'codex_image_generate'])
+    try {
+      const after = createFilteredToolRoot({})
+      after.include(registry)
+      assert.equal(after.isAdmitted('web_fetch'), true)
+      // Explicit extraTools wins over the default codex_image_generate dedupe.
+      assert.equal(after.isAdmitted('codex_image_generate'), true)
+    } finally {
+      dispose()
+    }
+    const disposed = createFilteredToolRoot({})
+    disposed.include(registry)
+    assert.equal(disposed.isAdmitted('web_fetch'), false)
+  } finally {
+    resetPresetTransportConfig()
+  }
 })

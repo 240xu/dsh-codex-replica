@@ -20,7 +20,6 @@ test('Codex preset tool root admits configured DSH plugin tools while hiding DSH
       return [
         { name: 'codex_image_generate', description: 'subscription native image tool' },
         { name: 'codex_subscription_preferences', description: 'subscription preferences' },
-        { name: 'chatgpt_connector__github', description: 'connector tool' },
         { name: 'timeline_pull', description: 'timeline tool' },
         { name: 'sidebar_open', description: 'sidebar tool' },
         { name: 'exec_command', description: 'official exec' },
@@ -34,24 +33,34 @@ test('Codex preset tool root admits configured DSH plugin tools while hiding DSH
     },
   }
   root.include(registry)
+  // Replica's official image tool takes precedence over the subscription
+  // plugin's overlapping codex_image_generate; exact plugin tools (including
+  // chatgpt_connector__github, which is not in the exact allowlist) are
+  // otherwise admitted only when explicitly listed.
   assert.deepEqual(root.getAll().map((tool) => tool.name), [
-    'codex_image_generate',
     'codex_subscription_preferences',
-    'chatgpt_connector__github',
     'timeline_pull',
     'sidebar_open',
     'exec_command',
     'image_gen__imagegen',
     'mcp__server__tool',
   ])
-  assert.equal(root.isAdmitted('codex_image_generate'), true)
+  assert.equal(root.isAdmitted('codex_image_generate'), false)
   assert.equal(root.isAdmitted('codex_subscription_preferences'), true)
-  assert.equal(root.isAdmitted('chatgpt_connector__github'), true)
+  assert.equal(root.isAdmitted('chatgpt_connector__github'), false)
   assert.equal(root.isAdmitted('image_gen__imagegen'), true)
   assert.equal(root.isAdmitted('subagent'), false)
   assert.equal(root.isAdmitted('plugin_manager'), false)
   assert.equal(root.isAdmitted('team_task_list'), false)
   assert.equal(root.isAdmitted('bash'), false)
+  const terms = ['timeline_pull', 'sidebar_open', 'codex_subscription_preferences', 'exec_command', 'mcp__server__tool']
+  const withoutImage = createFilteredToolRoot({ mcpTools: 'auto' })
+  withoutImage.include({
+    get(name) { return this.getAll().find((tool) => tool.name === name) },
+    getAll() { return terms.map((name) => ({ name, description: name })) },
+  })
+  assert.equal(withoutImage.isAdmitted('codex_image_generate'), true)
+  assert.equal(withoutImage.isAdmitted('chatgpt_connector__github'), false)
 })
 
 test('DSH and subscription plugin prompt contexts are dropped from the Codex transcript', () => {

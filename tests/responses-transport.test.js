@@ -7907,3 +7907,32 @@ test('API-key routes forward source headers, support source-header and keyless m
     else process.env.WBCN_API_KEY = previousKey
   }
 })
+
+test('officialModelProfiles:false keeps apply_patch and tool_search for unknown third-party model slugs', () => {
+  const tools = [
+    { name: 'exec_command', description: 'exec', parameters: { type: 'object', properties: {} } },
+    { name: 'apply_patch', description: 'patch', parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'] } },
+    { name: 'tool_search', description: 'search', parameters: { type: 'object', properties: {} } },
+    { name: 'web_fetch', description: 'fetch', parameters: { type: 'object', properties: {} } },
+    { name: 'timeline_tree', description: 'timeline', parameters: { type: 'object', properties: {} } },
+  ]
+  const body = buildResponsesRequest({
+    model: 'deepseek/deepseek-v4.1-flash-1214-free',
+    system: 'BASE PROMPT\n\nFilesystem sandboxing defines which files can be read or written.',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    tools,
+  }, {
+    officialModelProfiles: false,
+    namespaces: true,
+    toolSearch: true,
+    freeformApplyPatch: true,
+  })
+  const names = body.tools.flatMap((tool) => tool.type === 'namespace'
+    ? tool.tools.map((member) => member.name)
+    : tool.type === 'tool_search' ? ['tool_search'] : [tool.name])
+  assert.ok(names.includes('exec_command'))
+  assert.ok(names.includes('apply_patch'))
+  assert.ok(names.includes('tool_search'))
+  assert.ok(names.includes('web_fetch'))
+  assert.ok(names.includes('timeline_tree'))
+})

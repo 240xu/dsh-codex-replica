@@ -11,7 +11,7 @@ import { registerHooks } from './src/hooks.js'
 import { installFilteredToolRoot } from './src/tool-root.js'
 import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
 import { getHostMcpBridge } from './src/mcp-host-bridge.js'
-import { clearMcpServerInstructions, setMcpServerInstructions } from './src/mcp-state.js'
+import { replaceMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
 import { ensureCodexSystemSkills } from './src/system-skills.js'
@@ -128,19 +128,18 @@ export function apply(ctx, config = {}) {
     // description. Capture them before the complete Codex persona replaces the
     // presentation sections.
     ctx.on('system-prompt/assemble', async (assembly, _context, next) => {
+      const current = {}
       for (const section of assembly?.sections ?? []) {
         const name = section?.name
         if (typeof name !== 'string' || !name.startsWith('mcp:')) continue
+        if (section?.retire === true) continue
         const server = name.slice('mcp:'.length)
-        if (section?.retire === true) {
-          clearMcpServerInstructions(server)
-          continue
-        }
         let text = String(section.text ?? '')
         const prefix = `### MCP server: ${server}\n\n`
         if (text.startsWith(prefix)) text = text.slice(prefix.length)
-        setMcpServerInstructions(server, text)
+        current[server] = text
       }
+      replaceMcpServerInstructions(current)
       return next()
     })
   }

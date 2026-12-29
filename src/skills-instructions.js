@@ -48,14 +48,23 @@ export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkill
     disableBundledSkills: options.disableBundledSkills,
   })
   const skillRoots = rootLines.join('\n')
+  const readTool = typeof options.skillReadTool === 'string' && options.skillReadTool.length > 0
+    ? options.skillReadTool
+    : 'skills.read'
+  const listTool = typeof options.skillListTool === 'string' && options.skillListTool.length > 0
+    ? options.skillListTool
+    : 'skills.list'
+  const packageGuidance = PACKAGE_GUIDANCE
+    .replaceAll('skills.read', readTool)
+    .replaceAll('skills.list', listTool)
   const packageUsage = hasPackages
-    ? `\n${PACKAGE_GUIDANCE}`
+    ? `\n${packageGuidance}`
     : ''
   const packageNote = hasPackages && !includeUsage
-    ? `${PACKAGE_GUIDANCE.replace(/^- /u, '')}\n`
+    ? `${packageGuidance.replace(/^- /u, '')}\n`
     : ''
   const intro = pathlessHostSkills
-    ? 'A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name. Pass the listed name as `package` to `skills.read`.'
+    ? `A skill is a set of local instructions to follow that is stored in a \`SKILL.md\` file. Below is the list of skills that can be used. Each entry includes a name. Pass the listed name as \`package\` to \`${readTool}\`.`
     : 'A skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name and a short path that can be expanded into an absolute path using the skill roots table.'
   const rootsSection = rootLines.length > 0
     ? `### Skill roots\n${skillRoots}\n`
@@ -66,7 +75,7 @@ export function buildSkillsInstructions(skillRoot, includeUsage = true, dshSkill
 - Trigger rules: If the user names a skill (with \`$SkillName\` or plain text) OR the task clearly matches a skill's name shown above, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.
 - Missing/blocked: If a named skill isn't in the list or its \`SKILL.md\` can't be read, say so briefly and continue with the best fallback.${packageUsage}
 - How to use a skill (progressive disclosure):
-  1) After deciding to use a skill, the main agent must pass the listed name as \`package\` to \`skills.read\` and read its \`SKILL.md\` completely before taking task actions. If a read is truncated or paginated, continue until EOF.
+  1) After deciding to use a skill, the main agent must pass the listed name as \`package\` to \`${readTool}\` and read its \`SKILL.md\` completely before taking task actions. If a read is truncated or paginated, continue until EOF.
   2) When \`SKILL.md\` references relative paths (e.g., \`scripts/foo.py\`), resolve them relative to the directory containing that \`SKILL.md\` first, and only consider other paths if needed.
   3) If \`SKILL.md\` points to extra folders such as \`references/\`, use its routing instructions to identify the files required for the task. The main agent must read each required instruction or reference file itself before acting on it. Do not delegate reading, summarizing, or interpreting skill instructions to a subagent. Subagents may still perform task work when the selected skill allows it.
   4) If \`scripts/\` exist, prefer running or patching them instead of retyping large code blocks.

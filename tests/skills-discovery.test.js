@@ -403,6 +403,15 @@ A skill is a set of local instructions to follow that is stored in a \`SKILL.md\
     assert.match(withUsage, /- Discovery: The list above is the skills available in this session \(name\)\. Skill bodies live on disk\./)
     assert.match(withUsage, /pass the listed name as `package` to `skills\.read`/)
     assert.equal(withUsage.includes('### Skill roots'), false)
+    const flatTools = buildSkillsInstructions(root, true, [{ name: 'pkg', description: 'Pkg' }], {
+      pathlessHostSkills: true,
+      skillReadTool: 'skills__read',
+      skillListTool: 'skills__list',
+    })
+    assert.match(flatTools, /to `skills__read`/)
+    assert.match(flatTools, /Use `skills__list`/)
+    assert.equal(flatTools.includes('`skills.read`'), false)
+    assert.equal(flatTools.includes('`skills.list`'), false)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

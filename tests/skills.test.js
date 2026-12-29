@@ -1,8 +1,9 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mirrorDshSkills, mirroredSkillDirName } from '../src/skills-mirror.js'
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -372,9 +373,10 @@ test('agent/pre-step publishes durable codex-skills catalog and updates it only 
     assert.ok(catalog)
     assert.equal(catalog.source.entries.length, 3)
     assert.deepEqual(catalog.source.entries.map((entry) => entry.name), ['demo', 'opaque', 'runtime'])
-    assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').filePath, join(mirrorRoot, 'demo', 'SKILL.md'))
+    const demoDirName = mirroredSkillDirName({ name: 'demo', filePath: join(cwd, '.dsh', 'skills', 'demo', 'SKILL.md') })
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').filePath, join(mirrorRoot, demoDirName, 'SKILL.md'))
     assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').source, 'project-dsh')
-    assert.equal(catalog.source.entries.find((entry) => entry.name === 'runtime').filePath, join(mirrorRoot, 'runtime', 'SKILL.md'))
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'runtime').filePath, join(mirrorRoot, mirroredSkillDirName({ name: 'runtime', filePath: join(skillDir, 'SKILL.md') }), 'SKILL.md'))
     assert.equal(catalog.source.entries.find((entry) => entry.name === 'opaque').filePath, join(mirrorRoot, 'opaque', 'SKILL.md'))
     assert.equal(readFileSync(join(mirrorRoot, 'opaque', 'SKILL.md'), 'utf8'), 'OPAQUE BODY\n')
     assert.equal(catalog.source.entries.some((entry) => entry.name === 'hidden'), false)
@@ -1304,4 +1306,33 @@ test('skills tools direct response budgets follow model truncation policy with s
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('mirror keeps same-named file-backed skills from different sources isolated and prunes symlinks without SKILL.md', async () => {
+  await withCodexHome(async (root) => {
+    const dir = await mkdtemp(join(tmpdir(), 'codex-mirror-isolation-'))
+    try {
+      const dirA = join(dir, 'project-a', 'shared')
+      const dirB = join(dir, 'project-b', 'shared')
+      await mkdir(dirA, { recursive: true })
+      await mkdir(dirB, { recursive: true })
+      await writeFile(join(dirA, 'SKILL.md'), 'A-BODY\n', 'utf8')
+      await writeFile(join(dirB, 'SKILL.md'), 'B-BODY\n', 'utf8')
+      const a = mirrorDshSkills(root, [{ name: 'shared', description: 'A', filePath: join(dirA, 'SKILL.md') }])[0]
+      const b = mirrorDshSkills(root, [{ name: 'shared', description: 'B', filePath: join(dirB, 'SKILL.md') }])[0]
+      assert.notEqual(a.filePath, b.filePath)
+      assert.equal(readFileSync(a.filePath, 'utf8'), 'A-BODY\n')
+      assert.equal(readFileSync(b.filePath, 'utf8'), 'B-BODY\n')
+      const emptyDir = join(dir, 'empty-target')
+      await mkdir(emptyDir, { recursive: true })
+      const mirrorRoot = join(root, 'skills', '.dsh-skills')
+      await symlink(emptyDir, join(mirrorRoot, 'dangling-skill'))
+      mirrorDshSkills(root, [])
+      assert.equal(existsSync(join(mirrorRoot, 'dangling-skill')), false)
+      assert.equal(readFileSync(a.filePath, 'utf8'), 'A-BODY\n')
+      assert.equal(readFileSync(b.filePath, 'utf8'), 'B-BODY\n')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

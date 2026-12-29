@@ -1834,6 +1834,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               disabledSkillNames: isSubagent ? spawnedSettings?.skills?.disabledNames : undefined,
               disabledSkillPaths: isSubagent ? spawnedSettings?.skills?.disabledPaths : undefined,
               disableBundledSkills: isSubagent && spawnedSettings?.skills?.bundledEnabled === false ? true : undefined,
+              ...(config.namespaces === true ? {} : { skillReadTool: 'skills__read', skillListTool: 'skills__list' }),
             },
           )
           : ''
@@ -2307,6 +2308,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             disabledSkillNames: roleSkills.disabledNames,
             disabledSkillPaths: roleSkills.disabledPaths,
             disableBundledSkills: roleSkills.bundledEnabled === false ? true : undefined,
+            ...(config.namespaces === true ? {} : { skillReadTool: 'skills__read', skillListTool: 'skills__list' }),
           },
         )
         if (roleSkillsText.trim().length > 0) forkSkillsParts.push(roleSkillsText)
@@ -3476,10 +3478,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         return !REVIEW_BLOCKED_TOOLS.has(tool.name)
       })
     }
-    if (modelProfile?.applyPatchToolType === null) {
+    const officialToolProfileEnabled = config.officialModelProfiles !== false
+    if (officialToolProfileEnabled && modelProfile?.applyPatchToolType === null) {
       ordered = ordered.filter((tool) => tool.name !== 'apply_patch')
     }
-    if (modelProfile?.supportsSearchTool === false) {
+    if (officialToolProfileEnabled && modelProfile?.supportsSearchTool === false) {
       ordered = ordered.filter((tool) => tool.name !== 'tool_search')
     }
     if (isSubagent) {
@@ -3502,7 +3505,8 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       ], modelProfile?.synthetic === true ? SYNTHETIC_TOOL_ORDER : undefined)
     }
     const deferredMcp = mcpToolsDeferred(config)
-    if ((config.deferTools === true || deferredMcp) && modelProfile?.supportsSearchTool !== false) {
+    if ((config.deferTools === true || deferredMcp)
+      && (config.officialModelProfiles === false || modelProfile?.supportsSearchTool !== false)) {
       const nativeDeferred = config.deferTools === true
       const activated = nativeDeferred && config.toolSearchOutput !== true
         ? activatedDeferredTools(options.messages, ordered)

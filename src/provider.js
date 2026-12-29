@@ -415,6 +415,8 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
                     trustProject: config.hooksTrustProject === true || activeConfig.hooksTrustProject === true,
                     requirementsLayers: activeConfig.requirementsLayers ?? config.requirementsLayers,
                     requirementsPath: activeConfig.requirementsPath ?? config.requirementsPath,
+                    skillReadTool: 'skills__read',
+                    skillListTool: 'skills__list',
                   })
                   : ''
               if (skills.trim().length > 0) blocks.push(skills)

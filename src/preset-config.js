@@ -360,6 +360,37 @@ export function getPresetTransportConfig() {
 
 export function resetPresetTransportConfig() {
   presetTransportConfig = {}
+  resetBridgeExtraToolsForTests()
+}
+
+const bridgeExtraTools = new Map()
+
+export function registerBridgeExtraTools(provider, extraTools) {
+  if (typeof provider !== 'string' || provider.length === 0) return () => {}
+  const names = Array.isArray(extraTools)
+    ? [...new Set(extraTools.filter((name) => typeof name === 'string' && name.length > 0))]
+    : []
+  if (names.length === 0) {
+    bridgeExtraTools.delete(provider)
+    return () => {}
+  }
+  bridgeExtraTools.set(provider, new Set(names))
+  return () => {
+    const current = bridgeExtraTools.get(provider)
+    if (current !== undefined && current.size === names.length && names.every((name) => current.has(name))) {
+      bridgeExtraTools.delete(provider)
+    }
+  }
+}
+
+export function hasBridgeExtraTools(name) {
+  if (typeof name !== 'string' || name.length === 0) return false
+  for (const tools of bridgeExtraTools.values()) if (tools.has(name)) return true
+  return false
+}
+
+function resetBridgeExtraToolsForTests() {
+  bridgeExtraTools.clear()
 }
 
 export function effectiveModelCatalog(config = {}) {
@@ -394,8 +425,14 @@ export function presetConfigOverrides(config = {}) {
   const overrides = {}
   const catalog = effectiveModelCatalog(config)
   if (catalog !== undefined) overrides.modelCatalogJson = catalog
+  if (preset.extraTools !== undefined || config.extraTools !== undefined) {
+    overrides.extraTools = [...new Set([
+      ...(Array.isArray(preset.extraTools) ? preset.extraTools : []),
+      ...(Array.isArray(config.extraTools) ? config.extraTools : []),
+    ])]
+  }
   for (const key of [
-    'mcpTools', 'extraTools', 'includeDshSkills', 'hostSkillsRead', 'pathlessHostSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel', 'indirectDescriptionPrefixes', 'functionsNamespaceFunctionPrefixes', 'namespaceDescriptions',
+    'mcpTools', 'includeDshSkills', 'hostSkillsRead', 'pathlessHostSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel', 'indirectDescriptionPrefixes', 'functionsNamespaceFunctionPrefixes', 'namespaceDescriptions',
     'environmentTimezone',
     'hooksEnabled', 'hookModel', 'hooksTrustProject', 'hooksBypassTrust', 'hookStates', 'hookOutputDir',
     'codexProfile', 'sessionFlagsToml', 'requirementsLayers', 'requirementsPath',

@@ -11,6 +11,7 @@ import { createCodexResponsesAdapter } from './responses-transport.js'
 import {
   registerBridgeCatalogOptions,
   registerBridgeEnvironmentTimezone,
+  registerBridgeExtraTools,
   registerBridgeRequirements,
   registerBridgeReviewModel,
   registerSubscriptionProviderConfig,
@@ -333,6 +334,7 @@ export function apply(ctx, config = {}) {
         codexProfile: binding.codexProfile,
         env: binding.env,
       }))
+      disposers.push(registerBridgeExtraTools(binding.provider, binding.extraTools))
       if (binding.auth === 'subscription') {
         disposers.push(registerSubscriptionProviderConfig(binding.provider, {
           auth: binding.auth,

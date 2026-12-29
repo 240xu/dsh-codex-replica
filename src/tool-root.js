@@ -9,6 +9,7 @@
 
 import { isMcpToolName, isMcpLoaderName } from './mcp-tools.js'
 import { wrapMcpToolDefinition } from './mcp-runtime.js'
+import { hasBridgeExtraTools } from './preset-config.js'
 
 export const CODEX_STATIC_TOOLS = Object.freeze([
   'exec_command',
@@ -45,9 +46,12 @@ export const CODEX_STATIC_TOOLS = Object.freeze([
   'read_mcp_resource',
   'skills__list',
   'skills__read',
-  // Model-facing tools contributed by DSH bundles/plugins configured in the
-  // profile (timeline, sidebar, codex subscription, message ops, worktrees).
-  // They remain optional: absent plugins simply never register them.
+])
+
+// Exact model-facing tool names contributed by user-configured DSH plugins.
+// Keeping this an explicit set (never a prefix match) prevents unrelated or
+// DSH-native tools from bypassing the preset's isolation.
+export const CONFIGURED_DSH_PLUGIN_TOOLS = Object.freeze([
   'timeline_tree',
   'timeline_tasks',
   'timeline_pull',
@@ -61,25 +65,12 @@ export const CODEX_STATIC_TOOLS = Object.freeze([
   'chatgpt_connectors_describe',
   'chatgpt_connectors_call',
   'message_ops',
-  'enter_worktree',
-  'exit_worktree',
 ])
 
-// Model-facing tools contributed by user-configured DSH plugins (timeline,
-// sidebar, codex subscription/connectors, message ops, worktrees). They are
-// admitted when registered; DSH-native orchestration tools remain isolated.
+const configuredDshPluginTools = new Set(CONFIGURED_DSH_PLUGIN_TOOLS)
+
 export function isConfiguredDshPluginTool(name) {
-  if (typeof name !== 'string' || name.length === 0) return false
-  return name.startsWith('timeline_')
-    || name.startsWith('codex_subscription')
-    || name.startsWith('codex_connector_')
-    || name.startsWith('chatgpt_connector')
-    || name === 'sidebar_open'
-    || name === 'codex_sketch'
-    || name === 'codex_image_generate'
-    || name === 'message_ops'
-    || name === 'enter_worktree'
-    || name === 'exit_worktree'
+  return typeof name === 'string' && configuredDshPluginTools.has(name)
 }
 
 export function createFilteredToolRoot(options = {}) {
@@ -103,11 +94,26 @@ export function createFilteredToolRoot(options = {}) {
     if (mcpEnabled && isMcpToolName(definition.name)) return wrapMcpToolDefinition(definition, [], options.hostContext)
     return definition
   }
+  const officialImageToolPresent = (scope) => {
+    if (own.has('image_gen__imagegen')) return true
+    try {
+      return typeof included?.get === 'function' && included.get('image_gen__imagegen', scope) !== undefined
+    } catch {
+      return false
+    }
+  }
   const admits = (name, scope) => {
     if (typeof name !== 'string' || name.length === 0) return false
     if (mcpResourceTools.has(name)) return mcpEnabled
-    if (allowed.has(name)) return admitTool === undefined || admitTool(name, scope) !== false
-    if (isConfiguredDshPluginTool(name)) return admitTool === undefined || admitTool(name, scope) !== false
+    if (allowed.has(name) || hasBridgeExtraTools(name)) return admitTool === undefined || admitTool(name, scope) !== false
+    if (isConfiguredDshPluginTool(name)) {
+      // Avoid exposing two overlapping image-generation tools at once: when
+      // Replica's official image_gen__imagegen is available, keep the
+      // subscription plugin's codex_image_generate hidden (unless explicitly
+      // listed in extraTools).
+      if (name === 'codex_image_generate' && officialImageToolPresent(scope)) return false
+      return admitTool === undefined || admitTool(name, scope) !== false
+    }
     return mcpEnabled && isMcpToolName(name)
   }
   return {

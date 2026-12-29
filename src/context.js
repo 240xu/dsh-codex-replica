@@ -853,13 +853,14 @@ function readCodexSkillEntries(source) {
   return entries
 }
 
-function codexSkillCatalogDigest(entries, incomplete = false, mcpDigest = undefined) {
+function codexSkillCatalogDigest(entries, incomplete = false, extraDigest = undefined, format = undefined) {
   const canonical = entries
     .map((entry) => JSON.stringify([entry.name, entry.description, entry.filePath ?? null, entry.source ?? null, entry.unmirrored === true]))
     .join('\n')
   const hash = createHash('sha256')
     .update(incomplete ? 'incomplete\n' : '')
-  if (typeof mcpDigest === 'string' && mcpDigest.length > 0) hash.update(`mcp:${mcpDigest}\n`)
+  if (typeof format === 'string' && format.length > 0) hash.update(`format:${format}\n`)
+  if (typeof extraDigest === 'string' && extraDigest.length > 0) hash.update(`extra:${extraDigest}\n`)
   return hash.update(canonical).digest('hex')
 }
 
@@ -932,7 +933,13 @@ function codexSkillFilePath(skill, lookup) {
   return undefined
 }
 
-function makeCodexSkillCatalogMessage(entries, incomplete, update, instructionsText = undefined, mcpInstructionsDigest = undefined) {
+function makeCodexSkillCatalogMessage(entries, incomplete, update, options = {}) {
+  const {
+    instructionsText = undefined,
+    mcpInstructionsDigest = undefined,
+    instructionsDigest = undefined,
+    format = undefined,
+  } = options
   const lines = entries.length > 0
     ? entries.map((entry) => entry.filePath !== undefined
       ? `- ${entry.name}: (file: ${entry.filePath})`
@@ -947,6 +954,8 @@ function makeCodexSkillCatalogMessage(entries, incomplete, update, instructionsT
       entries,
       ...(incomplete ? { incomplete: true } : {}),
       ...(update ? { update: true } : {}),
+      ...(typeof format === 'string' && format.length > 0 ? { format } : {}),
+      ...(typeof instructionsDigest === 'string' && instructionsDigest.length > 0 ? { instructionsDigest } : {}),
       ...(typeof mcpInstructionsDigest === 'string' && mcpInstructionsDigest.length > 0
         ? { mcpInstructionsDigest }
         : {}),
@@ -982,7 +991,7 @@ function stockMcpInstructionsBlock(options = {}) {
   return { text, digest }
 }
 
-function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries) {
+function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries, { includeSkills = true } = {}) {
   try {
     const preset = getPresetTransportConfig() ?? {}
     const raw = options.rawConfig ?? {}
@@ -991,27 +1000,34 @@ function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries)
       ?? payload?.agent?.session?.header?.cwd
       ?? raw.cwd
       ?? process.cwd()
-    const includeUsage = true
-    const instructions = buildSkillsInstructions(codexHome, includeUsage, entries, {
-      cwd,
-      pathlessHostSkills: options.pathlessHostSkills === true
-        || raw.pathlessHostSkills === true
-        || raw.features?.pathless_host_skills === true
-        || preset.pathlessHostSkills === true,
-      trustProject: options.hookOptions?.trustProject === true
-        || raw.hooksTrustProject === true,
-      ...(options.requirementsLayers !== undefined ? { requirementsLayers: options.requirementsLayers } : {}),
-      ...(options.requirementsPath !== undefined ? { requirementsPath: options.requirementsPath } : {}),
-    })
+    let base = ''
+    if (includeSkills) {
+      const includeUsage = true
+      const instructions = buildSkillsInstructions(codexHome, includeUsage, entries, {
+        cwd,
+        pathlessHostSkills: options.pathlessHostSkills === true
+          || raw.pathlessHostSkills === true
+          || raw.features?.pathless_host_skills === true
+          || preset.pathlessHostSkills === true,
+        trustProject: options.hookOptions?.trustProject === true
+          || raw.hooksTrustProject === true,
+        ...(options.requirementsLayers !== undefined ? { requirementsLayers: options.requirementsLayers } : {}),
+        ...(options.requirementsPath !== undefined ? { requirementsPath: options.requirementsPath } : {}),
+        skillReadTool: 'skills__read',
+        skillListTool: 'skills__list',
+      })
+      if (typeof instructions === 'string' && instructions.trim().length > 0) base = instructions
+    }
     const mcp = stockMcpInstructionsBlock(options)
-    const base = typeof instructions === 'string' && instructions.trim().length > 0 ? instructions : ''
     const combined = [base, mcp?.text].filter((part) => typeof part === 'string' && part.length > 0).join('\n\n')
+    const text = combined.length > 0 ? combined : undefined
     return {
-      text: combined.length > 0 ? combined : undefined,
+      text,
       mcpDigest: mcp?.digest,
+      instructionsDigest: text === undefined ? undefined : createHash('sha256').update(text).digest('hex'),
     }
   } catch {
-    return { text: undefined, mcpDigest: undefined }
+    return { text: undefined, mcpDigest: undefined, instructionsDigest: undefined }
   }
 }
 
@@ -1030,7 +1046,12 @@ function codexSkillCatalogHistory(agent) {
       const entries = readCodexSkillEntries(event.data.source)
       if (entries === undefined) continue
       published = true
-      const digest = codexSkillCatalogDigest(entries, event.data.source.incomplete === true, event.data.source.mcpInstructionsDigest)
+      const digest = codexSkillCatalogDigest(
+        entries,
+        event.data.source.incomplete === true,
+        event.data.source.instructionsDigest ?? event.data.source.mcpInstructionsDigest,
+        event.data.source.format,
+      )
       const visible = visibleNodes === undefined || event.seq === undefined || visibleNodes.has(event.seq)
       if (visible) return { visibleDigest: digest, published }
     }
@@ -1217,41 +1238,69 @@ async function currentCodexSkillsSnapshot(ctx, agent, options = {}) {
 
 async function injectCodexSkills(ctx, payload, messages, options = {}) {
   const provider = skillsCatalogProviderFor(payload, options)
-  if (!isBridgeSkillsProvider(provider, ctx) && !isCodexPresetSession(payload.agent)) {
-    // Native/stock presets keep DSH's own skills mechanism; the internal
+  const codexPreset = isCodexPresetSession(payload.agent)
+  const bridgeProvider = isBridgeSkillsProvider(provider, ctx)
+  if (!bridgeProvider && !codexPreset) {
+    // Non-Codex presets keep DSH's own skills mechanism; the internal
     // codex-skills catalog is only for Codex preset sessions (whatever model
     // provider they select) and bridge providers.
     return messages.filter((message) => message?.source?.kind !== 'codex-skills')
   }
-  const snapshot = await currentCodexSkillsSnapshot(ctx, payload.agent, { ...options, signal: payload.signal })
-  if (snapshot === undefined) return messages
-  const { entries, incomplete, digest } = snapshot
-  const history = codexSkillCatalogHistory(payload.agent)
+  const stockProvider = !bridgeProvider && codexPreset
+  const preset = getPresetTransportConfig() ?? {}
+  const includeSkills = options.includeDshSkills !== false
+    && !(options.includeDshSkills === undefined && preset.includeDshSkills === false)
+  if (!includeSkills && !stockProvider) return messages
+  let entries = []
+  let incomplete = false
+  if (includeSkills) {
+    const snapshot = await currentCodexSkillsSnapshot(ctx, payload.agent, { ...options, signal: payload.signal })
+    if (snapshot === undefined) {
+      if (!stockProvider) return messages
+    } else {
+      entries = snapshot.entries
+      incomplete = snapshot.incomplete
+    }
+  }
   const existing = existingCodexSkillCatalog(messages)
-  const stockProvider = !isBridgeSkillsProvider(provider, ctx) && isCodexPresetSession(payload.agent)
   const stockInstructions = stockProvider
-    ? codexSkillsInstructionsForStockProvider(ctx, payload, options, entries)
+    ? codexSkillsInstructionsForStockProvider(ctx, payload, options, entries, { includeSkills })
     : undefined
-  const effectiveDigest = codexSkillCatalogDigest(entries, incomplete, stockInstructions?.mcpDigest)
+  const hasStockText = typeof stockInstructions?.text === 'string' && stockInstructions.text.length > 0
+  if (stockProvider && !hasStockText && entries.length === 0 && !incomplete) {
+    return existing === undefined ? messages : messages.filter((message) => message.id !== existing.message.id)
+  }
+  const format = stockProvider ? 'instructions' : undefined
+  const effectiveDigest = codexSkillCatalogDigest(
+    entries,
+    incomplete,
+    stockInstructions?.instructionsDigest,
+    format,
+  )
+  const history = codexSkillCatalogHistory(payload.agent)
   if (history.visibleDigest === effectiveDigest) {
     if (existing === undefined) return messages
     return messages.filter((message) => message.id !== existing.message.id)
   }
   if (existing !== undefined
-    && codexSkillCatalogDigest(existing.entries, existing.incomplete, existing.message?.source?.mcpInstructionsDigest) === effectiveDigest) {
+    && codexSkillCatalogDigest(
+      existing.entries,
+      existing.incomplete,
+      existing.message?.source?.instructionsDigest ?? existing.message?.source?.mcpInstructionsDigest,
+      existing.message?.source?.format,
+    ) === effectiveDigest) {
     return messages
   }
-  if (!history.published && entries.length === 0 && !incomplete && stockInstructions?.mcpDigest === undefined) {
+  if (!history.published && entries.length === 0 && !incomplete && !hasStockText) {
     if (existing === undefined) return messages
     return messages.filter((message) => message.id !== existing.message.id)
   }
-  const catalog = makeCodexSkillCatalogMessage(
-    entries,
-    incomplete,
-    history.published === true,
-    stockInstructions?.text,
-    stockInstructions?.mcpDigest,
-  )
+  const catalog = makeCodexSkillCatalogMessage(entries, incomplete, history.published === true, {
+    instructionsText: stockInstructions?.text,
+    mcpInstructionsDigest: stockInstructions?.mcpDigest,
+    instructionsDigest: stockInstructions?.instructionsDigest,
+    format,
+  })
   return existing === undefined
     ? [...messages, catalog]
     : messages.map((message) => (message.id === existing.message.id ? catalog : message))
@@ -1357,27 +1406,42 @@ export async function buildPostCompactionInitialContext(agent, ctx, options = {}
  * no catalog has ever been published and no skills exist.
  */
 export async function buildCompactedCodexSkillsCatalog(agent, ctx, options = {}, settings = {}) {
-  if (options.includeDshSkills === false) return undefined
-  if (options.includeDshSkills === undefined && getPresetTransportConfig()?.includeDshSkills === false) return undefined
   const provider = skillsCatalogProviderFor({ agent }, options)
-  if (!isBridgeSkillsProvider(provider, ctx) && !isCodexPresetSession(agent)) return undefined
-  const snapshot = await currentCodexSkillsSnapshot(ctx, agent, options)
-  if (snapshot === undefined) return undefined
-  const stockProvider = !isBridgeSkillsProvider(provider, ctx) && isCodexPresetSession(agent)
+  const bridgeProvider = isBridgeSkillsProvider(provider, ctx)
+  const codexPreset = isCodexPresetSession(agent)
+  if (!bridgeProvider && !codexPreset) return undefined
+  const stockProvider = !bridgeProvider && codexPreset
+  const preset = getPresetTransportConfig() ?? {}
+  const includeSkills = options.includeDshSkills !== false
+    && !(options.includeDshSkills === undefined && preset.includeDshSkills === false)
+  if (!includeSkills && !stockProvider) return undefined
+  let entries = []
+  let incomplete = false
+  if (includeSkills) {
+    const snapshot = await currentCodexSkillsSnapshot(ctx, agent, options)
+    if (snapshot === undefined) {
+      if (!stockProvider) return undefined
+    } else {
+      entries = snapshot.entries
+      incomplete = snapshot.incomplete
+    }
+  }
   const stockInstructions = stockProvider
-    ? codexSkillsInstructionsForStockProvider(ctx, { agent }, options, snapshot.entries)
+    ? codexSkillsInstructionsForStockProvider(ctx, { agent }, options, entries, { includeSkills })
     : undefined
-  const effectiveDigest = codexSkillCatalogDigest(snapshot.entries, snapshot.incomplete, stockInstructions?.mcpDigest)
+  const hasStockText = typeof stockInstructions?.text === 'string' && stockInstructions.text.length > 0
+  if (stockProvider && !hasStockText && entries.length === 0 && !incomplete) return undefined
+  const format = stockProvider ? 'instructions' : undefined
+  const effectiveDigest = codexSkillCatalogDigest(entries, incomplete, stockInstructions?.instructionsDigest, format)
   const history = codexSkillCatalogHistory(agent)
   if (settings.ignoreVisible !== true && history.visibleDigest === effectiveDigest) return undefined
-  if (!history.published && snapshot.entries.length === 0 && !snapshot.incomplete && stockInstructions?.mcpDigest === undefined) return undefined
-  return makeCodexSkillCatalogMessage(
-    snapshot.entries,
-    snapshot.incomplete,
-    history.published === true,
-    stockInstructions?.text,
-    stockInstructions?.mcpDigest,
-  )
+  if (!history.published && entries.length === 0 && !incomplete && !hasStockText) return undefined
+  return makeCodexSkillCatalogMessage(entries, incomplete, history.published === true, {
+    instructionsText: stockInstructions?.text,
+    mcpInstructionsDigest: stockInstructions?.mcpDigest,
+    instructionsDigest: stockInstructions?.instructionsDigest,
+    format,
+  })
 }
 
 /**
@@ -2293,12 +2357,10 @@ export function registerContext(ctx, state = {
       }
       state.lastModes?.set(agentKey, desiredMode)
     }
-    if (options.includeDshSkills !== false) {
-      try {
-        messages = await injectCodexSkills(ctx, payload, messages, options)
-      } catch (error) {
-        // Skill discovery is best-effort; do not fail the user turn.
-      }
+    try {
+      messages = await injectCodexSkills(ctx, payload, messages, options)
+    } catch (error) {
+      // Skill discovery is best-effort; do not fail the user turn.
     }
     // Codex accounts goal progress when a tool finishes and, if that crosses
     // the token budget, injects the budget_limit context into the active turn

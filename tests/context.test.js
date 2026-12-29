@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildAgentsInstructions, buildEnvironmentContext } from '../src/context.js'
+import { mirroredSkillDirName } from '../src/skills-mirror.js'
 
 test('AGENTS.md is collected from project root to cwd with override precedence', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-agents-'))
@@ -1215,7 +1216,8 @@ test('stale host package skill paths are remapped to the current host installati
     const catalog = result.messages.find((message) => message.source?.kind === 'codex-skills')
     assert.ok(catalog)
     const entry = catalog.source.entries.find((item) => item.name === 'demo-skill')
-    assert.equal(entry.filePath, join(codexHome, 'skills', '.dsh-skills', 'demo-skill', 'SKILL.md'))
+    const remappedSource = join(hostHome, 'node_modules', '@deepseek-ai', 'demo-skills', 'skills', 'demo-skill', 'SKILL.md')
+    assert.equal(entry.filePath, join(codexHome, 'skills', '.dsh-skills', mirroredSkillDirName({ name: 'demo-skill', filePath: remappedSource }), 'SKILL.md'))
     assert.equal(catalog.content[0].text.includes('/opt/dsh-0300rc'), false)
   } finally {
     if (previousInstallDir === undefined) delete process.env.DSH_INSTALL_DIR
@@ -1685,5 +1687,242 @@ test('stock-provider Codex sessions include MCP server instructions while bridge
     }
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stock-provider Codex sessions inject host skills instructions even when the DSH skill snapshot is empty', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const { resetPresetTransportConfig } = await import('../src/preset-config.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-host-skills-empty-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    await mkdir(join(dir, 'skills', 'host-skill'), { recursive: true })
+    await writeFile(join(dir, 'skills', 'host-skill', 'SKILL.md'), '---\nname: host-skill\ndescription: Host-side skill\n---\n\nBODY\n')
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      get(name) {
+        if (name === 'skills') return { async snapshot() { return { complete: true, skills: [] } } }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir }, host() { return undefined } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    resetPresetTransportConfig()
+    registerContext(ctx, state, { codexHome: dir })
+    const agent = {
+      id: 'agent-host-empty',
+      model: { current: () => ({ provider: 'zhengnb', model: 'gpt-6.3-astra' }) },
+      session: {
+        id: 'sess-host-empty',
+        header: { cwd: dir, origin: 'user', agentPreset: 'codex' },
+        snapshotEvents: () => [],
+        requestHeader: () => ({ config: { provider: 'zhengnb', model: 'gpt-6.3-astra' } }),
+      },
+    }
+    const user = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
+    const result = await listeners[0](
+      { agent, modelSelection: { provider: 'zhengnb', model: 'gpt-6.3-astra' }, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [user] }),
+    )
+    const catalog = result.messages.find((message) => message.source?.kind === 'codex-skills')
+    assert.ok(catalog, 'host-only skills must still publish Codex skills instructions')
+    assert.match(catalog.content[0].text, /<skills_instructions>/)
+    assert.match(catalog.content[0].text, /host-skill/)
+    assert.equal(catalog.source.format, 'instructions')
+  } finally {
+    resetPresetTransportConfig()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stock-provider MCP instructions survive includeDshSkills:false and a missing skills service', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const { resetPresetTransportConfig } = await import('../src/preset-config.js')
+  const { resetMcpServerInstructions, setMcpServerInstructions } = await import('../src/mcp-state.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-mcp-decouple-'))
+  const makeAgent = (id) => ({
+    id,
+    model: { current: () => ({ provider: 'zhengnb', model: 'gpt-6.3-astra' }) },
+    session: {
+      id,
+      header: { cwd: dir, origin: 'user', agentPreset: 'codex' },
+      snapshotEvents: () => [],
+      requestHeader: () => ({ config: { provider: 'zhengnb', model: 'gpt-6.3-astra' } }),
+    },
+  })
+  const run = async (ctx, options) => {
+    const listeners = []
+    ctx.on = (event, handler) => { if (event === 'agent/pre-step') listeners.push(handler) }
+    ctx.workingDirectory = { async ensure() { return dir }, host() { return undefined } }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    registerContext(ctx, state, { codexHome: dir, ...options })
+    const user = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
+    return listeners[0](
+      { agent: makeAgent(`agent-${Math.random()}`), modelSelection: { provider: 'zhengnb', model: 'gpt-6.3-astra' }, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [user] }),
+    )
+  }
+  try {
+    await mkdir(join(dir, '.git'))
+    resetPresetTransportConfig()
+    resetMcpServerInstructions()
+    setMcpServerInstructions('keep', 'Keep these server instructions.')
+    const skillsCtx = { get(name) { return name === 'skills' ? { async snapshot() { return { complete: true, skills: [] } } } : undefined } }
+    const disabled = await run(skillsCtx, { includeDshSkills: false })
+    const disabledCatalog = disabled.messages.find((message) => message.source?.kind === 'codex-skills')
+    assert.ok(disabledCatalog)
+    assert.match(disabledCatalog.content[0].text, /<mcp_server_instructions>/)
+    assert.match(disabledCatalog.content[0].text, /Keep these server instructions\./)
+    assert.equal(disabledCatalog.content[0].text.includes('<skills_instructions>'), false)
+    const noSkillsService = await run({ get() { return undefined } }, {})
+    const noSkillsCatalog = noSkillsService.messages.find((message) => message.source?.kind === 'codex-skills')
+    assert.ok(noSkillsCatalog)
+    assert.match(noSkillsCatalog.content[0].text, /<mcp_server_instructions>/)
+    assert.match(noSkillsCatalog.content[0].text, /Keep these server instructions\./)
+  } finally {
+    resetMcpServerInstructions()
+    resetPresetTransportConfig()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('switching a session from the bridge provider to a stock provider upgrades the old catalog to full instructions', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const { resetPresetTransportConfig } = await import('../src/preset-config.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-format-upgrade-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      get(name) {
+        if (name === 'skills') {
+          return {
+            async snapshot() {
+              return {
+                complete: true,
+                skills: [{
+                  name: 'demo',
+                  description: 'Demo skill',
+                  invocation: { modelInvocable: true, userInvocable: true },
+                  source: 'runtime',
+                  resourceBase: { kind: 'opaque', description: 'remote' },
+                }],
+              }
+            },
+          }
+        }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir }, host() { return undefined } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    resetPresetTransportConfig()
+    registerContext(ctx, state, { codexHome: dir })
+    const makeAgent = (id, provider, events = []) => ({
+      id,
+      model: { current: () => ({ provider, model: 'gpt-6.3-astra' }) },
+      session: {
+        id,
+        header: { cwd: dir, origin: 'user', agentPreset: 'codex' },
+        snapshotEvents: () => events,
+        surface: { nodes: events.map((event) => event.seq) },
+        requestHeader: () => ({ config: { provider, model: 'gpt-6.3-astra' } }),
+      },
+    })
+    const user = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
+    const bridgeAgent = makeAgent('bridge-agent', 'codex-replica-subscription')
+    const bridgeResult = await listeners[0](
+      { agent: bridgeAgent, modelSelection: { provider: 'codex-replica-subscription', model: 'gpt-6.3-astra' }, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [user] }),
+    )
+    const bridgeCatalog = bridgeResult.messages.find((message) => message.source?.kind === 'codex-skills')
+    assert.ok(bridgeCatalog)
+    assert.match(bridgeCatalog.content[0].text, /<codex_skills_catalog>/)
+    const oldEvent = { type: 'user/message', seq: 1, data: { source: bridgeCatalog.source, content: bridgeCatalog.content } }
+    const stockAgent = makeAgent('stock-agent', 'zhengnb', [oldEvent])
+    const stockResult = await listeners[0](
+      { agent: stockAgent, modelSelection: { provider: 'zhengnb', model: 'gpt-6.3-astra' }, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [user] }),
+    )
+    const upgraded = stockResult.messages.find((message) => message.source?.kind === 'codex-skills')
+    assert.ok(upgraded, 'switching bridge -> stock must publish full skills instructions')
+    assert.match(upgraded.content[0].text, /<skills_instructions>/)
+    assert.equal(upgraded.source.format, 'instructions')
+  } finally {
+    resetPresetTransportConfig()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stock-provider catalog refreshes when host skills appear after the first publication', async () => {
+  const { registerContext } = await import('../src/context.js')
+  const { resetPresetTransportConfig } = await import('../src/preset-config.js')
+  const dir = await mkdtemp(join(tmpdir(), 'codex-ctx-host-change-'))
+  try {
+    await mkdir(join(dir, '.git'))
+    await mkdir(join(dir, 'skills', 'alpha'), { recursive: true })
+    await writeFile(join(dir, 'skills', 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: Alpha\n---\n\nA\n')
+    const listeners = []
+    const ctx = {
+      on(event, handler) { if (event === 'agent/pre-step') listeners.push(handler) },
+      get(name) {
+        if (name === 'skills') return { async snapshot() { return { complete: true, skills: [] } } }
+        return undefined
+      },
+      workingDirectory: { async ensure() { return dir }, host() { return undefined } },
+    }
+    const state = { startInjected: new Set(), modes: new Map(), lastModes: new Map(), fingerprints: new Map(), snapshots: new Map() }
+    resetPresetTransportConfig()
+    registerContext(ctx, state, { codexHome: dir })
+    const makeAgent = (events) => ({
+      id: `agent-${events.length}`,
+      model: { current: () => ({ provider: 'zhengnb', model: 'gpt-6.3-astra' }) },
+      session: {
+        id: `sess-${events.length}`,
+        header: { cwd: dir, origin: 'user', agentPreset: 'codex' },
+        snapshotEvents: () => events,
+        surface: { nodes: events.map((event) => event.seq) },
+        requestHeader: () => ({ config: { provider: 'zhengnb', model: 'gpt-6.3-astra' } }),
+      },
+    })
+    const user = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }
+    const first = await listeners[0](
+      { agent: makeAgent([]), modelSelection: { provider: 'zhengnb', model: 'gpt-6.3-astra' }, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [user] }),
+    )
+    const firstCatalog = first.messages.find((message) => message.source?.kind === 'codex-skills')
+    assert.ok(firstCatalog)
+    assert.match(firstCatalog.content[0].text, /alpha/)
+    await mkdir(join(dir, 'skills', 'beta'), { recursive: true })
+    await writeFile(join(dir, 'skills', 'beta', 'SKILL.md'), '---\nname: beta\ndescription: Beta\n---\n\nB\n')
+    const historyEvent = { type: 'user/message', seq: 1, data: { source: firstCatalog.source, content: firstCatalog.content } }
+    const second = await listeners[0](
+      { agent: makeAgent([historyEvent]), modelSelection: { provider: 'zhengnb', model: 'gpt-6.3-astra' }, messages: [], signal: undefined },
+      async () => ({ kind: 'enter', messages: [user] }),
+    )
+    const secondCatalog = second.messages.find((message) => message.source?.kind === 'codex-skills')
+    assert.ok(secondCatalog, 'host skill additions must refresh the stock instructions')
+    assert.match(secondCatalog.content[0].text, /beta/)
+  } finally {
+    resetPresetTransportConfig()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('replaceMcpServerInstructions drops servers absent from the current assembly', async () => {
+  const { getMcpServerInstructions, replaceMcpServerInstructions, resetMcpServerInstructions, setMcpServerInstructions, snapshotMcpServerInstructions } = await import('../src/mcp-state.js')
+  resetMcpServerInstructions()
+  try {
+    setMcpServerInstructions('old-server', 'OLD')
+    assert.equal(getMcpServerInstructions('old-server'), 'OLD')
+    replaceMcpServerInstructions({})
+    assert.deepEqual(snapshotMcpServerInstructions(), {})
+    assert.equal(getMcpServerInstructions('old-server'), undefined)
+    replaceMcpServerInstructions({ 'new-server': 'NEW' })
+    assert.deepEqual(snapshotMcpServerInstructions(), { 'new-server': 'NEW' })
+  } finally {
+    resetMcpServerInstructions()
   }
 })

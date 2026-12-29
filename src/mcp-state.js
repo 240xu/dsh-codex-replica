@@ -25,6 +25,16 @@ export function snapshotMcpServerInstructions() {
   return Object.fromEntries(instructionsByServer)
 }
 
+export function replaceMcpServerInstructions(instructions = {}) {
+  instructionsByServer.clear()
+  if (instructions === null || typeof instructions !== 'object' || Array.isArray(instructions)) return
+  for (const [server, text] of Object.entries(instructions)) {
+    if (typeof server === 'string' && server.length > 0 && typeof text === 'string') {
+      instructionsByServer.set(server, text)
+    }
+  }
+}
+
 export function resetMcpServerInstructions() {
   instructionsByServer.clear()
 }
