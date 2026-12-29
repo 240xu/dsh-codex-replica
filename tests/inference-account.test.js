@@ -53,7 +53,7 @@ test('pinned session account sidecar resolves by session id and header createdAt
 
 test('subagent default account supports direct, global, and inherited children.json modes', async () => {
   const { dir, root } = await profileWithInferenceDir()
-  const createdAt = 1_700_000_000_000
+  const createdAt = Date.now() + 60_000
   const makeCtx = (sessions) => ({ get(name) { return name === 'sessions' ? { get: (id) => sessions[id] } : undefined } })
   const childHeader = { origin: 'subagent', parentSession: 'parent-1', createdAt: createdAt + 1000 }
   await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'account-C' }))
@@ -108,7 +108,7 @@ test('non-subagent sessions ignore children.json and sessions without createdAt 
 
 test('children inherit falls back to the parent last-used account before the global active account', async () => {
   const { dir, root } = await profileWithInferenceDir()
-  const createdAt = 1_700_000_000_000
+  const createdAt = Date.now() + 60_000
   await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'inherit' }))
   const childHeader = { origin: 'subagent', parentSession: 'parent-last', createdAt: createdAt + 1000 }
   const ctx = {
@@ -162,17 +162,36 @@ test('children.json only applies to real subagent sessions, not side or rewind f
   const { dir, root } = await profileWithInferenceDir()
   await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'account-C' }))
   const ctx = { get() { return undefined } }
+  const recent = Date.now() + 60_000
   for (const origin of ['side', 'rewind', 'user']) {
     assert.equal(resolvePinnedSubscriptionAccount(ctx, {
       sessionId: `fork-${origin}`,
-      header: { origin, parentSession: 'parent-1', createdAt: 1_700_000_000_000 },
+      header: { origin, parentSession: 'parent-1', createdAt: recent },
       profileDir: dir,
       env: {},
     }), undefined, origin)
   }
   assert.equal(resolvePinnedSubscriptionAccount(ctx, {
     sessionId: 'child-real',
+    header: { origin: 'subagent', parentSession: 'parent-1', createdAt: recent },
+    profileDir: dir,
+    env: {},
+  }), 'account-C')
+})
+
+test('historical subagent sessions do not retroactively inherit children.json', async () => {
+  const { dir, root } = await profileWithInferenceDir()
+  await writeFile(join(root, 'children.json'), JSON.stringify({ version: 1, account: 'account-C' }))
+  const ctx = { get() { return undefined } }
+  assert.equal(resolvePinnedSubscriptionAccount(ctx, {
+    sessionId: 'historical-child',
     header: { origin: 'subagent', parentSession: 'parent-1', createdAt: 1_700_000_000_000 },
+    profileDir: dir,
+    env: {},
+  }), undefined)
+  assert.equal(resolvePinnedSubscriptionAccount(ctx, {
+    sessionId: 'new-child',
+    header: { origin: 'subagent', parentSession: 'parent-1', createdAt: Date.now() + 60_000 },
     profileDir: dir,
     env: {},
   }), 'account-C')

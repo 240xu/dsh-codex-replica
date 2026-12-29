@@ -3,13 +3,18 @@
 // index (rotating over the account's configured proxy candidates).
 
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { dshHomeDir } from './account-proxy.js'
 
 const assignments = new Map()
 const nextByRoot = new Map()
 let loadedFromDisk = false
+const LOCK_WAIT_MS = 2000
+const LOCK_STALE_MS = 5000
+const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
+const MAX_ASSIGNMENTS = 4096
+const MAX_ROOTS = 1024
 
 export function subagentProxyStatePath(env = process.env) {
   return join(dshHomeDir(env), 'state', 'codex-replica', 'subagent-proxies.json')
@@ -31,9 +36,51 @@ function loadFromDisk() {
           if (Number.isInteger(next) && next >= 1) nextByRoot.set(root, next)
         }
       }
+      while (assignments.size > MAX_ASSIGNMENTS) assignments.delete(assignments.keys().next().value)
+      while (nextByRoot.size > MAX_ROOTS) nextByRoot.delete(nextByRoot.keys().next().value)
     }
   } catch {
     // No persisted assignments yet.
+  }
+}
+
+function reloadFromDisk() {
+  assignments.clear()
+  nextByRoot.clear()
+  loadedFromDisk = false
+  loadFromDisk()
+}
+
+function acquireStateLock() {
+  const file = subagentProxyStatePath()
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  } catch {
+    return () => {}
+  }
+  const lock = `${file}.lock`
+  const deadline = Date.now() + LOCK_WAIT_MS
+  while (true) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600)
+      return () => {
+        try { closeSync(fd) } catch { /* ignore */ }
+        try { unlinkSync(lock) } catch { /* ignore */ }
+      }
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return () => {}
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
+          unlinkSync(lock)
+          continue
+        }
+      } catch {
+        // Lock disappeared between open and stat; retry.
+        continue
+      }
+      if (Date.now() >= deadline) return () => {}
+      Atomics.wait(LOCK_SLEEP, 0, 0, 10)
+    }
   }
 }
 
@@ -54,31 +101,51 @@ function saveToDisk() {
 }
 
 export function beginSubagentProxyAssignment(sessionId, { rootId } = {}) {
-  loadFromDisk()
-  const key = String(sessionId)
-  const existing = assignments.get(key)
-  if (existing !== undefined) return existing
-  const root = String(rootId ?? 'root')
-  const next = nextByRoot.get(root) ?? 1
-  assignments.set(key, next)
-  nextByRoot.set(root, next + 1)
-  saveToDisk()
-  return next
+  const release = acquireStateLock()
+  try {
+    reloadFromDisk()
+    const key = String(sessionId)
+    const existing = assignments.get(key)
+    if (existing !== undefined) return existing
+    const root = String(rootId ?? 'root')
+    const next = nextByRoot.get(root) ?? 1
+    assignments.set(key, next)
+    nextByRoot.set(root, next + 1)
+    while (assignments.size > MAX_ASSIGNMENTS) {
+      const oldest = assignments.keys().next().value
+      if (oldest === key) break
+      assignments.delete(oldest)
+    }
+    while (nextByRoot.size > MAX_ROOTS) {
+      const oldest = nextByRoot.keys().next().value
+      if (oldest === root) break
+      nextByRoot.delete(oldest)
+    }
+    saveToDisk()
+    return next
+  } finally {
+    release()
+  }
 }
 
 export function aliasSubagentProxyAssignment(aliases, primaryId) {
-  loadFromDisk()
-  const index = assignments.get(String(primaryId))
-  if (index === undefined) return
-  let changed = false
-  for (const alias of aliases) {
-    if (alias === undefined || alias === null) continue
-    const key = String(alias)
-    if (assignments.get(key) === index) continue
-    assignments.set(key, index)
-    changed = true
+  const release = acquireStateLock()
+  try {
+    reloadFromDisk()
+    const index = assignments.get(String(primaryId))
+    if (index === undefined) return
+    let changed = false
+    for (const alias of aliases) {
+      if (alias === undefined || alias === null) continue
+      const key = String(alias)
+      if (assignments.get(key) === index) continue
+      assignments.set(key, index)
+      changed = true
+    }
+    if (changed) saveToDisk()
+  } finally {
+    release()
   }
-  if (changed) saveToDisk()
 }
 
 export function subagentProxyIndexForSession(sessionId) {

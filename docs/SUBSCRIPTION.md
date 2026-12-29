@@ -89,7 +89,12 @@ records a global token hash (Cordis service proxies do not share object
 identity) and forces an OAuth refresh on the next credential resolution even
 when the token has not reached its expiry skew; known account-restriction
 messages and `error.type`-only bodies are not treated as revocations. Image
-generation applies the same revocation tracking.
+generation applies the same revocation tracking, including direct
+`runImageGeneration` calls. Legacy credential `resolve` errors propagate
+instead of falling through, and a failed active-account vault read fails proxy
+planning closed rather than selecting the default exit. Schemeless proxy URLs
+are normalized with `http://` consistently across the subscription helper and
+proxy planning, matching native 3.6.5.
 
 Subscription 429 handling matches official Codex 0.179 for the two ChatGPT plan
 limits: `usage_limit_reached` and `usage_not_included` return fixed official

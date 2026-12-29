@@ -102,14 +102,17 @@ function sourceMetadata(id, provider, profile) {
   if (profileBaseURL !== undefined) {
     try {
       const parsed = new URL(profileBaseURL)
-      if (parsed.username.length > 0 || parsed.password.length > 0) {
-        parsed.username = ''
-        parsed.password = ''
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        profileBaseURL = undefined
+      } else {
+        if (parsed.username.length > 0 || parsed.password.length > 0) {
+          parsed.username = ''
+          parsed.password = ''
+        }
         profileBaseURL = parsed.toString().replace(/\/+$/, '')
       }
     } catch {
-      // Leave malformed profile URLs to runtime validation; never echo credentials.
-      if (/@/.test(profileBaseURL)) profileBaseURL = undefined
+      profileBaseURL = undefined
     }
   }
   const baseURL = subscription ? (profileBaseURL ?? DEFAULT_SUBSCRIPTION_BASE_URL) : profileBaseURL
@@ -119,7 +122,6 @@ function sourceMetadata(id, provider, profile) {
   const api = typeof profile?.api === 'string' && profile.api.trim().length > 0
     ? profile.api.trim()
     : undefined
-  const headerNames = sourceHeaderNames(profile, { includeAuth: apiKeyEnv === undefined })
   // OpenAI Responses gateways keep Codex-shaped shaping; every other wire
   // protocol (openai-completions, anthropic-messages, google-generative-ai)
   // must forward through the registered upstream DSH adapter instead of
@@ -129,7 +131,12 @@ function sourceMetadata(id, provider, profile) {
     : api === undefined || !isResponsesProtocol(api)
       ? 'chat-completions'
       : 'responses'
-  const keylessMode = !subscription && baseURL !== undefined && apiKeyEnv === undefined
+  // Forwarded routes never relay source headers or credentialMode, so do not
+  // advertise header names that the binding UI would hide anyway.
+  const headerNames = transport === 'responses'
+    ? sourceHeaderNames(profile, { includeAuth: apiKeyEnv === undefined })
+    : []
+  const keylessMode = !subscription && transport === 'responses' && baseURL !== undefined && apiKeyEnv === undefined
     ? (headerNames.length > 0 ? 'source-headers' : 'none')
     : undefined
   return {
@@ -283,7 +290,13 @@ async function write(req, res, deps) {
     return
   }
   try {
-    await target.editor.edit(target.entry, (current) => ({ ...current, bindings }))
+    await target.editor.edit(target.entry, (current) => {
+      const next = { ...current, bindings }
+      // Drop legacy single-provider fields (and any stale inline secrets) once
+      // the normalized bindings table owns the configuration.
+      for (const key of LEGACY_TOP_LEVEL_BINDING_FIELDS) delete next[key]
+      return next
+    })
   } catch (error) {
     const message = String(error?.message ?? error)
     const status = /override|overridden|higher layer|active|configuration|row/i.test(message) ? 409 : 500
@@ -292,6 +305,49 @@ async function write(req, res, deps) {
   }
   sendJson(res, 200, { ok: true, saved: true, bindings })
 }
+
+const LEGACY_TOP_LEVEL_BINDING_FIELDS = new Set([
+  'id',
+  'provider',
+  'upstreamProvider',
+  'sourceProvider',
+  'source',
+  'auth',
+  'transport',
+  'baseURL',
+  'apiKeyEnv',
+  'endpoint',
+  'models',
+  'displayName',
+  'credentialMode',
+  'officialModelProfiles',
+  'sendMaxOutputTokens',
+  'enabled',
+  'freeformApplyPatch',
+  'namespaces',
+  'toolSearch',
+  'toolSearchCall',
+  'toolSearchOutput',
+  'goalObjectiveContext',
+  'hostedWebSearch',
+  'toolsContext',
+  'skillsInstructions',
+  'deferTools',
+  'captureFile',
+  'apiKey',
+  'api_key',
+  'apiKeyValue',
+  'clientSecret',
+  'authToken',
+  'accessToken',
+  'refreshToken',
+  'password',
+  'authorization',
+  'headers',
+  'cookie',
+  'secret',
+  'token',
+])
 
 /**
  * @param {{ register?: Function }} ws late-mounted webServer

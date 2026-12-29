@@ -26,3 +26,15 @@ test('redactSecrets keeps ordinary diagnostic text intact', () => {
   assert.equal(redactSecrets('model gpt-5.5 not allowed'), 'model gpt-5.5 not allowed')
   assert.equal(redactSecrets('upstream exploded'), 'upstream exploded')
 })
+
+test('redactSecrets does not rewrite ordinary prose that starts with auth scheme words', () => {
+  for (const text of [
+    'Basic plan limit reached; retry later',
+    'Token bucket exhausted',
+    'Digest algorithm mismatch',
+    'Bearer rotation failed',
+    'ApiKey quota exceeded',
+  ]) {
+    assert.equal(redactSecrets(text), text)
+  }
+})

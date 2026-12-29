@@ -647,3 +647,20 @@ test('subagent proxy state rejects wrong versions and array-shaped maps', async 
   await rm(file, { force: true })
   resetSubagentProxyAssignmentsForTest()
 })
+
+test('subscription proxy planning fails closed when the account vault read fails', async () => {
+  const ctx = {
+    get(name) {
+      if (name === 'credentials') {
+        return {
+          async readRecord() { throw new Error('vault read failed') },
+        }
+      }
+      return undefined
+    },
+  }
+  await assert.rejects(
+    resolveSubscriptionProxyPlan(ctx, { sessionId: 'sess-broken-vault', env: {}, header: { origin: 'user', createdAt: Date.now() } }),
+    /vault read failed/,
+  )
+})

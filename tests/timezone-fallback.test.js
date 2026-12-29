@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 process.env.TZ = 'Asia/Shanghai'
@@ -31,6 +31,8 @@ async function resetTimezoneState() {
   resetResolvedEnvironmentTimezonesForTest()
   resetProxyTimezoneCacheForTest()
   resetSubagentProxyAssignmentsForTest()
+  await rm(join(process.env.DSH_HOME, 'state', 'codex-replica', 'proxy-timezones.json'), { force: true })
+  await rm(join(process.env.DSH_HOME, 'state', 'codex-replica', 'proxy-timezones.json.lock'), { force: true })
 }
 
 async function setupBridge() {

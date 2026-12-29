@@ -25,6 +25,16 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.10
+
+二轮回归与残留缺陷修复：
+
+- **网络与协议边界。** 修复非法 `Content-Length`（非数字/负数/重复值）被当作 close-delimited 放行的校验漏洞；`HEAD` 响应不再期待/等待 body；IP 字面量目标（IPv4/IPv6）不再发送非法 TLS SNI；多层 `Content-Encoding` 含未知编码时完整透传原始字节；`URLSearchParams` 请求体自动补全表单 `Content-Type`；保留 CONNECT 响应后的 `head` 预读字节；状态行仅接受 HTTP/1.0/1.1。
+- **SSE 与诊断。** 修复仅 CR 换行的 SSE 事件在 chunk 边界等待下一字节导致终端事件延迟到 idle timeout 的问题（CRLF 跨 chunk 仍正确合并）；新增单事件 32 MiB 上限，防止恶意上游无限增长内存；收紧凭据脱敏正则，不再误改 `Basic plan`、`Token bucket`、`Digest algorithm` 等普通诊断文案。
+- **配置、来源与设置页。** 补齐新增字段错误的 zh/en 文案（`errorTransportInvalid`、`errorSubscriptionTransport`、`errorCredentialModeInvalid`）；来源扁平配置只接受 pi-ai provider 行，避免无关行的 `provider`/headers 覆盖真实来源；跳过 `disabled` 表达式求值异常的行；来源元数据只接受 http(s) baseURL；转发来源不再暴露不会被转发的 header 名称/credentialMode；保存设置时清理旧版单 provider 顶层字段与残留内联密钥。
+- **并发、状态与安全。** `subagent-proxies.json` 与 `proxy-timezones.json` 增加跨进程文件锁 + 锁内重载/合并，修复并发分配丢记录与缓存互相覆盖；时区缓存加载时裁剪到上限并实行 LRU 刷新；`sessionAccounts` 与 subagent 分配表有界；`children.json` 只对新创建的 subagent 会话生效（历史会话不再追溯）；legacy 凭据读取错误传播而非静默回退；账号 vault 读取失败时代理规划 fail-closed；无 scheme 代理地址与原生一致自动补 `http://`；直接调用 `runImageGeneration` 的 401 `token_revoked` 也会标记撤销；白名单拒绝附带 `UNKNOWN_MODEL` 结构化 failure；`captureFile` 拒绝符号链接并使用 `O_NOFOLLOW`；`listModels` 与 `resolveModel` 同样应用绑定 `reasoningEffort`；宿主归因模块加载期异常不再被静默吞掉。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1339/1339 PASS**，mock E2E 3/3，宿主矩阵 90/90+1/1，官方 parity 场景 PASS。
+
 ## 本版更新 · v0.2.9
 
 多项交叉验证（红队式）修复真实缺陷：
@@ -59,7 +69,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 - **保留 0.2.4 的设置页简化。** 只需选择来源供应商并勾选模型；路由 ID、显示名称、认证方式、Base URL、凭证引用与协议整形开关自动推导并收进「高级设置」。只有 ChatGPT Subscription 默认全选并接入，其他来源默认不选模型且不启用，勾选后自动启用、清空后自动停用。
 - **保留严格协议与 Hooks 对齐。** 包括协议 UUIDv7、Hooks 事件顺序与 stdin、影子 transcript、Code Mode 与并行工具修复等；已知残差与验证记录见 [docs/PARITY.md](docs/PARITY.md)。
 
-**离线验证：** 1323 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
+**离线验证：** 1339 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
@@ -132,7 +142,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.9
+   @240xu/dsh-codex-replica@0.2.10
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -144,7 +154,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.10 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -153,7 +163,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://r
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.10 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -404,7 +414,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.9 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.10 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

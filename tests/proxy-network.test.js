@@ -192,3 +192,35 @@ test('proxyFetch rejects duplicate case-variant request headers before network I
     /duplicate HTTP header/i,
   )
 })
+
+test('invalid Content-Length headers are rejected and HEAD responses expect no body', async () => {
+  for (const value of ['abc', '-1', '10, 10', '']) {
+    const stream = decodedBodyStream({ 'content-length': value }, Buffer.alloc(0), readerFromChunks([]))
+    await assert.rejects(async () => {
+      for await (const _chunk of stream) { /* drain */ }
+    }, /Content-Length/i)
+  }
+  const hanging = { read() { return new Promise(() => {}) } }
+  const head = decodedBodyStream({ 'content-length': '5' }, Buffer.alloc(0), hanging, 200, 'HEAD')
+  const chunks = []
+  await withTimeout((async () => {
+    for await (const chunk of head) chunks.push(chunk)
+  })(), 500, 'HEAD response')
+  assert.equal(chunks.length, 0)
+})
+
+test('TLS SNI is only sent for DNS hostnames, never for IPv4 or IPv6 literals', async () => {
+  const { tlsServernameFor } = await import('../src/subscription-auth.js')
+  assert.equal(tlsServernameFor('example.test'), 'example.test')
+  assert.equal(tlsServernameFor('127.0.0.1'), undefined)
+  assert.equal(tlsServernameFor('[::1]'), undefined)
+  assert.equal(tlsServernameFor('::1'), undefined)
+})
+
+test('unknown stacked Content-Encoding is passed through undecoded', async () => {
+  const raw = Buffer.from('hello')
+  const stream = decodedBodyStream({ 'content-encoding': 'gzip, x-unknown' }, raw, readerFromChunks([]))
+  const chunks = []
+  for await (const chunk of stream) chunks.push(chunk)
+  assert.equal(Buffer.concat(chunks).toString('utf8'), 'hello')
+})

@@ -599,4 +599,6 @@ test('image generation redacts upstream secrets and reports revoked tokens', asy
   assert.doesNotMatch(caught.message, /sk-image-SECRET123/)
   assert.match(caught.message, /REDACTED/)
   assert.deepEqual(revoked, ['image-access-token'])
+  const { isSubscriptionTokenRevoked } = await import('../src/subscription-auth.js')
+  assert.equal(isSubscriptionTokenRevoked(undefined, 'image-access-token'), true)
 })

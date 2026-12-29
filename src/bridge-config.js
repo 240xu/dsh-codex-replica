@@ -138,6 +138,16 @@ export function bindingModelAllowed(binding, model) {
   return binding.models.includes(String(model ?? ''))
 }
 
+/** Build the structured rejection for a model outside the binding allowlist. */
+export function modelNotAllowedError(model, kind = 'model') {
+  const label = kind === 'reviewModel' ? 'reviewModel' : 'model'
+  const message = `codex-replica: ${label} "${String(model)}" is not allowed by this provider binding`
+  const error = new Error(message)
+  error.code = 'UNKNOWN_MODEL'
+  error.failure = { message, code: 'UNKNOWN_MODEL' }
+  return error
+}
+
 /**
  * Preserve public transport extensions such as captureFile. Double-underscore
  * fields belong to the live transport, never to a persisted binding.

@@ -12,7 +12,9 @@ const SENSITIVE_KEY_VALUE = new RegExp(
   `(["']?${SENSITIVE_KEY}["']?\\s*[:=]\\s*)(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;&}\\]]+)`,
   'gi',
 )
-const AUTH_SCHEME_TOKEN = /\b(Bearer|Basic|Digest|ApiKey|Token)\s+[A-Za-z0-9._~+/=-]+/gi
+// Require credential-length tokens for bare scheme mentions so ordinary prose
+// such as "Basic plan" or "Token bucket" is not rewritten.
+const AUTH_SCHEME_TOKEN = /\b(Bearer|Basic|Digest|ApiKey|Token)\s+[A-Za-z0-9._~+/=-]{12,}/gi
 const URL_USERINFO = /(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s@]+(?::[^/\s@]*)?)@/gi
 const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g
 const PROVIDER_TOKEN = /\b(?:(?:sk|rk|pk)[-_][A-Za-z0-9._-]{8,}|(?:gh[pousr]|npm)_[A-Za-z0-9_]{8,})\b/gi

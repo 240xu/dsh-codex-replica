@@ -12,10 +12,14 @@ import {
 } from './subagent-proxy.js'
 
 const sessionAccounts = new Map()
+const MAX_SESSION_ACCOUNTS = 4096
 
 export function rememberSessionSubscriptionAccount(sessionId, accountId) {
   if (sessionId === undefined || sessionId === null || typeof accountId !== 'string' || accountId.length === 0) return
-  sessionAccounts.set(String(sessionId), accountId)
+  const key = String(sessionId)
+  sessionAccounts.delete(key)
+  sessionAccounts.set(key, accountId)
+  while (sessionAccounts.size > MAX_SESSION_ACCOUNTS) sessionAccounts.delete(sessionAccounts.keys().next().value)
 }
 
 export function sessionSubscriptionAccountId(sessionId) {

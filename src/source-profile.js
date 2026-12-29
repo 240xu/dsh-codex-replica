@@ -5,15 +5,6 @@
 // gateway routing or client-identification headers) at request time.
 
 const PI_AI_PROVIDER_ROW = '@deepseek-ai/dsh-llm-pi-ai/provider'
-const FLAT_PROFILE_FIELDS = [
-  'api',
-  'baseURL',
-  'apiKeyEnv',
-  'displayName',
-  'modelOverrides',
-  'compat',
-  'headers',
-]
 
 export function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -36,11 +27,10 @@ function collectProfilesFromValue(value, out, depth = 0, fromProviderRow = false
       out.set(id, { ...(out.get(id) ?? {}), ...profile })
     }
   }
-  // A pi-ai provider row writes its route key and profile fields flat. Match
-  // both identified provider rows (even headers-only ones) and generic flat
-  // configs that carry any known profile field.
-  if (typeof value.provider === 'string' && value.provider.trim().length > 0
-    && (fromProviderRow || FLAT_PROFILE_FIELDS.some((key) => Object.hasOwn(value, key)))) {
+  // A pi-ai provider row writes its route key and profile fields flat. Only
+  // rows whose plugin entry is the pi-ai provider row may contribute this
+  // shape; unrelated rows carrying "provider" fields must not shadow routes.
+  if (typeof value.provider === 'string' && value.provider.trim().length > 0 && fromProviderRow) {
     const { provider, ...profile } = value
     out.set(provider.trim(), { ...(out.get(provider.trim()) ?? {}), ...profile })
   }
@@ -49,7 +39,12 @@ function collectProfilesFromValue(value, out, depth = 0, fromProviderRow = false
 export function collectProviderProfiles(rows) {
   const profiles = new Map()
   for (const row of Array.isArray(rows) ? rows : []) {
-    if (row?.entry?.disabled === true) continue
+    try {
+      if (row?.entry?.disabled === true) continue
+    } catch {
+      // A broken disabled expression on an unrelated row must not break settings.
+      continue
+    }
     const fromProviderRow = row?.entry?.options?.name === PI_AI_PROVIDER_ROW
     const rowProfiles = new Map()
     collectProfilesFromValue(row?.inherited, rowProfiles, 0, fromProviderRow)

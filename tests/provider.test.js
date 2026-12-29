@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createCodexForwardingAdapter, filterCodexMessages, registerCodexProvider, CODEX_TOOL_ORDER } from '../src/provider.js'
@@ -325,6 +325,33 @@ test('forward capture chmods an existing capture file to 0600', async () => {
     const records = (await readFile(captureFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
     assert.equal(records.length, 1)
     assert.equal(records[0].transport, 'chat-completions-forwarded')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('forward capture refuses to follow a symlinked captureFile', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-forward-capture-link-'))
+  try {
+    const victim = join(dir, 'victim.txt')
+    await writeFile(victim, 'untouched', 'utf8')
+    const captureFile = join(dir, 'capture.jsonl')
+    await symlink(victim, captureFile)
+    const ctx = {
+      llm: {
+        async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+        async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } },
+      },
+    }
+    const adapter = createCodexForwardingAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn', captureFile })
+    for await (const _chunk of adapter.stream({
+      provider: 'codex-replica',
+      model: 'gpt-5.5',
+      system: 'sys',
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      tools: [],
+    })) { /* drain */ }
+    assert.equal(await readFile(victim, 'utf8'), 'untouched')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -756,4 +783,19 @@ test('forwarding adapter rejects a reviewModel outside the binding allowlist', a
     })) { /* drain */ }
   }, /not allowed|allowlist|review/i)
   assert.equal(streamed, 0)
+})
+
+test('allowlist rejections carry UNKNOWN_MODEL failure metadata', async () => {
+  const ctx = {
+    llm: {
+      async resolveModelInfo(provider, model) { return { provider, id: model, name: model } },
+      async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } },
+    },
+  }
+  const adapter = createCodexForwardingAdapter(ctx, { provider: 'codex-replica', upstreamProvider: 'wbcn', models: ['allowed'] })
+  await assert.rejects(adapter.resolveModel('codex-replica', 'blocked'), (error) => {
+    assert.equal(error.code, 'UNKNOWN_MODEL')
+    assert.equal(error.failure?.code, 'UNKNOWN_MODEL')
+    return true
+  })
 })

@@ -7531,6 +7531,8 @@ test('resolveModel applies the binding reasoningEffort when official model profi
   })
   const info = await adapter.resolveModel('codex-replica', 'gpt-5.5')
   assert.equal(info.reasoning.defaultEffort, 'high')
+  const listed = await adapter.listModels('codex-replica')
+  assert.equal(listed[0].reasoning.defaultEffort, 'high')
   const unknown = createCodexResponsesAdapter(ctx, {
     provider: 'codex-replica-unknown',
     upstreamProvider: 'wbcn',
@@ -7615,7 +7617,73 @@ test('responses adapter rejects models outside the binding allowlist in resolveM
   })) chunks.push(chunk)
   assert.equal(chunks.at(-1).type, 'finish')
   assert.equal(chunks.at(-1).reason.kind, 'error')
+  assert.equal(chunks.at(-1).reason.failure.code, 'UNKNOWN_MODEL')
   assert.match(chunks.at(-1).reason.failure.message, /not allowed|allowlist/i)
+  await assert.rejects(adapter.resolveModel('codex-replica', 'blocked'), (error) => {
+    assert.equal(error.code, 'UNKNOWN_MODEL')
+    assert.equal(error.failure?.code, 'UNKNOWN_MODEL')
+    return true
+  })
+})
+
+test('oversized SSE events fail the stream instead of growing memory without bound', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'test-key'
+  try {
+    const ctx = { get() { return undefined } }
+    const options = { model: 'm', sessionId: 'sess-sse-oversize', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+    const chunks = []
+    for await (const chunk of streamResponses(ctx, options, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      __sseMaxEventBytes: 64,
+      __fetch: async () => new Response(`data: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, delta: 'x'.repeat(1024) })}\n\n`, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    })) chunks.push(chunk)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.match(finish.reason.failure.message, /exceeds.*size|too large|limit/i)
+  } finally {
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
+})
+
+test('CR-only SSE terminal events dispatch without waiting for the connection to close', async () => {
+  const previousKey = process.env.WBCN_API_KEY
+  process.env.WBCN_API_KEY = 'test-key'
+  try {
+    const encoder = new TextEncoder()
+    const body = new ReadableStream({
+      start(controller) {
+        const events = [
+          { type: 'response.created', response: { id: 'r', status: 'in_progress' } },
+          { type: 'response.output_text.delta', output_index: 0, delta: 'hi' },
+          { type: 'response.completed', response: { id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+        ]
+        controller.enqueue(encoder.encode(events.map((event) => `data: ${JSON.stringify(event)}\r\r`).join('')))
+        // Keep the stream open like a real SSE server that does not close after completion.
+      },
+    })
+    const chunks = []
+    for await (const chunk of streamResponses({ get() { return undefined } }, {
+      model: 'm',
+      sessionId: 'sess-sse-cr-open',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }, {
+      baseURL: 'http://mock.invalid/v1',
+      apiKeyEnv: 'WBCN_API_KEY',
+      streamIdleTimeoutMs: 150,
+      __fetch: async () => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    })) chunks.push(chunk)
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish?.reason?.kind, 'stop')
+  } finally {
+    if (previousKey === undefined) delete process.env.WBCN_API_KEY
+    else process.env.WBCN_API_KEY = previousKey
+  }
 })
 
 test('endpoint join preserves query strings and hashes instead of appending after them', async () => {

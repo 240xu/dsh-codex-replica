@@ -471,6 +471,7 @@ export async function runImageGeneration(rawArgs, deps = {}) {
       }
       if (signal?.aborted) throw signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' })
       if (isSubscriptionTokenRevokedBody(response.status, text)) {
+        noteSubscriptionTokenRevoked(undefined, auth?.access)
         try {
           deps.noteTokenRevoked?.(auth.access)
         } catch {

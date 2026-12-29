@@ -450,6 +450,24 @@ test('resolveSubscriptionAuth falls back to the legacy credential reference and 
   assert.equal(saved.refresh, 'refresh-legacy-2')
 })
 
+test('legacy credential resolution propagates a read error instead of falling through to another ref', async () => {
+  const secondCredential = makeCredential({ expires: 10_000_000 })
+  const service = {
+    async readRecord() { return undefined },
+    async modifyRecord() { throw new Error('vault must not be written') },
+    async resolve(ref) {
+      if (ref === SUBSCRIPTION_LEGACY_REFS[0]) throw new Error('credential store unavailable')
+      if (ref === SUBSCRIPTION_LEGACY_REFS[1]) return { value: JSON.stringify(secondCredential) }
+      return undefined
+    },
+    async set() {},
+  }
+  await assert.rejects(
+    resolveSubscriptionAuthWithCredentials(service, { env: ENV, now: 1_000_000 }),
+    /credential store unavailable/,
+  )
+})
+
 test('resolveSubscriptionAuth reports a missing sign-in and malformed vault clearly', async () => {
   await assert.rejects(
     resolveSubscriptionAuthWithCredentials(makeCredentials(), { env: ENV, now: 1_000_000 }),
@@ -673,7 +691,7 @@ test('bridge rejects empty overrides and unsupported selected proxy schemes befo
 test('resolveSubscriptionProxy is fail-closed for missing, empty, invalid, and unsupported proxies', async () => {
   assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: '' }), /No proxy available/)
   assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: '   ' }), /No proxy available/)
-  assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: 'not-a-url' }), /No proxy available/)
+  assert.equal(resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: '127.0.0.1:27891' }).href, 'http://127.0.0.1:27891/')
   assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: 'socks5://127.0.0.1:1080' }), /No proxy available/)
   assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY: 'https://127.0.0.1:8443' }), /only http proxies are supported/)
   assert.throws(() => resolveSubscriptionProxy({ DSH_CODEX_SUBSCRIPTION_PROXY_FILE: '/nonexistent/codex.proxy' }), /No proxy available/)

@@ -3,7 +3,7 @@
 // not repeatedly query geolocation services.
 
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { normalizeSubscriptionProxyUrl, dshHomeDir } from './account-proxy.js'
 import { proxyFetch } from './subscription-auth.js'
@@ -17,6 +17,9 @@ const MAX_CACHE_AGE_MS = 30 * 24 * 60 * 60 * 1000
 const cache = new Map()
 const sessionTimezones = new Map()
 let diskLoaded = false
+const LOCK_WAIT_MS = 2000
+const LOCK_STALE_MS = 5000
+const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
 
 function cacheKey(proxy) {
   return createHash('sha256').update(String(proxy)).digest('hex').slice(0, 32)
@@ -32,38 +35,97 @@ function loadDiskCache(env = process.env) {
   try {
     const parsed = JSON.parse(readFileSync(diskCachePath(env), 'utf8'))
     if (parsed && typeof parsed === 'object') {
+      const loaded = []
       for (const [key, value] of Object.entries(parsed)) {
         const timezone = value && typeof value.timezone === 'string'
           ? normalizeEnvironmentTimezone(value.timezone)
           : undefined
         if (timezone !== undefined && typeof value.checkedAt === 'number' && Number.isFinite(value.checkedAt)) {
-          cache.set(key, {
+          loaded.push([key, {
             timezone,
             checkedAt: value.checkedAt,
             ...readEntryMetadata(value),
-          })
+          }])
         }
       }
+      loaded.sort((a, b) => b[1].checkedAt - a[1].checkedAt)
+      for (const [key, entry] of loaded.slice(0, MAX_CACHE_ENTRIES)) cache.set(key, entry)
     }
   } catch {
     // No disk cache yet.
   }
 }
 
-function saveDiskCache(env = process.env, now = Date.now()) {
-  try {
-    const file = diskCachePath(env)
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    const cutoff = now - MAX_CACHE_AGE_MS
-    for (const [key, entry] of cache) {
-      if (!Number.isFinite(entry.checkedAt) || entry.checkedAt < cutoff) cache.delete(key)
+function acquireCacheLock(file) {
+  const lock = `${file}.lock`
+  const deadline = Date.now() + LOCK_WAIT_MS
+  while (true) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600)
+      return () => {
+        try { closeSync(fd) } catch { /* ignore */ }
+        try { unlinkSync(lock) } catch { /* ignore */ }
+      }
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return () => {}
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
+          unlinkSync(lock)
+          continue
+        }
+      } catch {
+        continue
+      }
+      if (Date.now() >= deadline) return () => {}
+      Atomics.wait(LOCK_SLEEP, 0, 0, 10)
     }
-    while (cache.size > MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value)
+  }
+}
+
+function saveDiskCache(env = process.env, now = Date.now()) {
+  const file = diskCachePath(env)
+  let release = () => {}
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    release = acquireCacheLock(file)
+    const merged = new Map()
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'))
+      if (parsed && typeof parsed === 'object') {
+        for (const [key, value] of Object.entries(parsed)) {
+          const timezone = value && typeof value.timezone === 'string'
+            ? normalizeEnvironmentTimezone(value.timezone)
+            : undefined
+          if (timezone !== undefined && typeof value.checkedAt === 'number' && Number.isFinite(value.checkedAt)) {
+            merged.set(key, { timezone, checkedAt: value.checkedAt, ...readEntryMetadata(value) })
+          }
+        }
+      }
+    } catch {
+      // No existing cache file.
+    }
+    for (const [key, entry] of cache) {
+      const existing = merged.get(key)
+      if (existing === undefined || entry.checkedAt >= existing.checkedAt) merged.set(key, entry)
+    }
+    const cutoff = now - MAX_CACHE_AGE_MS
+    for (const [key, entry] of merged) {
+      if (!Number.isFinite(entry.checkedAt) || entry.checkedAt < cutoff) merged.delete(key)
+    }
+    if (merged.size > MAX_CACHE_ENTRIES) {
+      const newest = [...merged.entries()].sort((a, b) => b[1].checkedAt - a[1].checkedAt).slice(0, MAX_CACHE_ENTRIES)
+      merged.clear()
+      for (const [key, entry] of newest) merged.set(key, entry)
+    }
+    cache.clear()
+    for (const [key, entry] of merged) cache.set(key, entry)
     const temp = `${file}.${process.pid}.${Date.now()}.tmp`
-    writeFileSync(temp, JSON.stringify(Object.fromEntries(cache)), { encoding: 'utf8', mode: 0o600 })
+    writeFileSync(temp, JSON.stringify(Object.fromEntries(merged)), { encoding: 'utf8', mode: 0o600 })
     renameSync(temp, file)
   } catch {
     // Disk caching is best effort; memory cache remains authoritative.
+  } finally {
+    release()
   }
 }
 
@@ -121,7 +183,11 @@ export async function lookupProxyTimezone(proxy, {
   loadDiskCache(env)
   const key = cacheKey(normalized)
   const cached = cache.get(key)
-  if (cached !== undefined && !force && now - cached.checkedAt < PROXY_TIMEZONE_TTL_MS) return cached.timezone
+  if (cached !== undefined && !force && now - cached.checkedAt < PROXY_TIMEZONE_TTL_MS) {
+    cache.delete(key)
+    cache.set(key, cached)
+    return cached.timezone
+  }
   for (const endpoint of LOOKUP_ENDPOINTS) {
     try {
       const signal = AbortSignal.timeout(LOOKUP_TIMEOUT_MS)

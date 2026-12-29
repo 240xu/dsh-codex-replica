@@ -35,14 +35,14 @@ function hostAnchorCandidates(seed) {
  */
 export function hostAttributionUserAgent({ anchor = process.argv[1] } = {}) {
   for (const candidate of hostAnchorCandidates(anchor)) {
-    let mod
+    let resolved
     try {
       const require = createRequire(candidate)
-      const resolved = require.resolve('@deepseek-ai/dsh-llm')
-      mod = require(resolved)
+      resolved = require.resolve('@deepseek-ai/dsh-llm')
     } catch {
       continue
     }
+    const mod = createRequire(candidate)(resolved)
     if (typeof mod?.attributionHeaders !== 'function') continue
     // Resolution failures mean this anchor cannot host the package; a throw from
     // the resolved host module is a host configuration error (for example an

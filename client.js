@@ -94,6 +94,9 @@ window.__ModuleLoader__.load({
       errorBaseURLInvalid: '上游 Base URL 必须是有效的 http(s) 地址。',
       errorBaseURLHTTPS: 'ChatGPT 订阅认证必须使用 https 地址。',
       errorAPIKeyRequired: 'API Key 认证需要填写凭证引用。',
+      errorTransportInvalid: '传输方式无效，请选择 Responses 整形或转发上游适配器。',
+      errorSubscriptionTransport: '订阅认证只能使用 Responses 协议整形。',
+      errorCredentialModeInvalid: '凭证方式无效，请选择 Bearer、来源请求头或无认证。',
       errorFields: '无法保存配置，请检查标出的字段。',
     }
     const en = {
@@ -183,6 +186,9 @@ window.__ModuleLoader__.load({
       errorBaseURLInvalid: 'Upstream base URL must be a valid http(s) URL.',
       errorBaseURLHTTPS: 'ChatGPT subscription auth requires an https URL.',
       errorAPIKeyRequired: 'API key auth requires a credential reference.',
+      errorTransportInvalid: 'Invalid transport; choose Responses shaping or upstream forwarding.',
+      errorSubscriptionTransport: 'Subscription auth requires the Responses shaping transport.',
+      errorCredentialModeInvalid: 'Invalid credential mode; choose Bearer, source headers, or no auth.',
       errorFields: 'Could not save. Check the highlighted fields.',
     }
     const css = `

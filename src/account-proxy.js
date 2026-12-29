@@ -231,14 +231,18 @@ export function resolveAccountProxyCandidates({ env = process.env, profileDir, c
 }
 
 export async function resolveActiveSubscriptionAccountId(ctx) {
+  let credentials
   try {
-    const credentials = ctx?.get?.('credentials')
-    if (credentials === undefined || credentials === null || typeof credentials.readRecord !== 'function') return undefined
-    const record = await credentials.readRecord('codex-subscription/accounts')
-    const payload = record?.payload
-    if (typeof payload?.activeId === 'string' && payload.activeId.length > 0) return payload.activeId
+    credentials = ctx?.get?.('credentials')
   } catch {
-    // Missing credentials must not break host-timezone fallback.
+    // Missing credentials service must not break host-timezone fallback.
+    return undefined
   }
+  if (credentials === undefined || credentials === null || typeof credentials.readRecord !== 'function') return undefined
+  // Read errors must surface (fail closed) rather than silently selecting the
+  // default proxy while the active account is unknown.
+  const record = await credentials.readRecord('codex-subscription/accounts')
+  const payload = record?.payload
+  if (typeof payload?.activeId === 'string' && payload.activeId.length > 0) return payload.activeId
   return undefined
 }

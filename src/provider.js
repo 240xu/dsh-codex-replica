@@ -5,13 +5,13 @@
 // that upstream route after applying Codex's model-facing tool ordering and,
 // when configured, recording the exact request options for parity checks.
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs'
+import { chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, openSync, renameSync, statSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsInstructions, dshSkillsFromMessages, isAuxiliaryRequestPurpose, resolveWorkspaceCwd } from './responses-transport.js'
 import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
-import { bindingModelAllowed } from './bridge-config.js'
+import { bindingModelAllowed, modelNotAllowedError } from './bridge-config.js'
 import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
 import { resolveReviewModelProfile } from './model-profiles.js'
 import { convertTimelineReportMessages } from './report-evidence.js'
@@ -199,9 +199,28 @@ export function reorderTools(tools, order = CODEX_TOOL_ORDER) {
     .map((entry) => entry.tool)
 }
 
+function assertCaptureNotSymlink(captureFile) {
+  try {
+    if (lstatSync(captureFile).isSymbolicLink()) throw new Error('captureFile must not be a symbolic link')
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+}
+
+function appendCaptureText(captureFile, text) {
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0)
+  const fd = openSync(captureFile, flags, 0o600)
+  try {
+    writeSync(fd, text)
+  } finally {
+    closeSync(fd)
+  }
+}
+
 function recordCapture(captureFile, options, upstream) {
   if (!captureFile) return
   try {
+    assertCaptureNotSymlink(captureFile)
     const directory = dirname(captureFile)
     const existed = existsSync(directory)
     mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -228,7 +247,7 @@ function recordCapture(captureFile, options, upstream) {
       system: options.system,
       messages: options.messages,
     }
-    appendFileSync(captureFile, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 })
+    appendCaptureText(captureFile, `${JSON.stringify(record)}\n`)
   } catch (error) {
     // Capture is diagnostic only; never fail a model call because of it.
     process.stderr.write(`codex-replica capture failed: ${error?.message ?? error}\n`)
@@ -306,7 +325,7 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
 
     async resolveModel(route, model, signal) {
       if (!bindingModelAllowed(config, model)) {
-        throw new Error(`codex-replica: model "${String(model)}" is not allowed by this provider binding`)
+        throw modelNotAllowedError(model)
       }
       const info = await ctx.llm.resolveModelInfo(upstream, model, signal)
       const desiredEffort = config.reasoningEffort || 'medium'
@@ -335,7 +354,7 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
 
     async *stream(options) {
       if (!bindingModelAllowed(config, options?.model)) {
-        throw new Error(`codex-replica: model "${String(options?.model)}" is not allowed by this provider binding`)
+        throw modelNotAllowedError(options?.model)
       }
       const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
       const activeConfig = presetConfigOverrides(config)
@@ -365,7 +384,7 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
       }
       if (reviewModel !== undefined) {
         if (!bindingModelAllowed(config, reviewModel)) {
-          throw new Error(`codex-replica: reviewModel "${String(reviewModel)}" is not allowed by this provider binding`)
+          throw modelNotAllowedError(reviewModel, 'reviewModel')
         }
         if (effectiveEffort === undefined) delete upstreamOptions.reasoningEffort
         else upstreamOptions.reasoningEffort = effectiveEffort

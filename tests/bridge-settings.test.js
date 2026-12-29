@@ -228,7 +228,7 @@ test('bridge settings derive source metadata from flat pi-ai provider rows', asy
           override: {},
         },
         {
-          entry: { options: { config: {} } },
+          entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai/provider', config: {} } },
           inherited: {},
           override: {
             provider: 'flatgw',
@@ -505,6 +505,7 @@ test('bridge settings report source header names without echoing header values a
           },
         },
         {
+          entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai/provider', config: {} } },
           override: {
             provider: 'flatheaders',
             headers: { 'X-Flat': 'flat-secret-value' },
@@ -522,8 +523,10 @@ test('bridge settings report source header names without echoing header values a
   const byId = Object.fromEntries(JSON.parse(response.body).sources.map((source) => [source.id, source]))
   assert.equal(byId.gw.hasHeaders, true)
   assert.deepEqual(byId.gw.headerNames, ['X-Client-Title'])
-  assert.equal(byId.flatheaders.hasHeaders, true)
-  assert.deepEqual(byId.flatheaders.headerNames, ['X-Flat'])
+  // Headers-only flat rows without an explicit Responses api forward upstream
+  // and therefore must not advertise unreplayed source header names.
+  assert.equal(byId.flatheaders.hasHeaders, undefined)
+  assert.equal(byId.flatheaders.headerNames, undefined)
   assert.equal(response.body.includes('Secret Header Value'), false)
   assert.equal(response.body.includes('header-secret'), false)
   assert.equal(response.body.includes('flat-secret-value'), false)
@@ -674,4 +677,113 @@ test('bridge settings account status validates the subscription vault strictly',
     account: { kind: 'grant', payload: { version: 1, activeId: 'account-1', accounts: [{ id: 'account-1', label: 'A', credential: validCredential }] } },
   })
   assert.equal(JSON.parse((await invoke(handler, 'GET')).body).account.signedIn, true)
+})
+
+test('bridge settings save migrates legacy top-level binding fields and drops stale secrets', async () => {
+  const edits = []
+  const editor = {
+    async edit(entry, mutate) {
+      const current = {
+        keep: true,
+        provider: 'legacy-route',
+        upstreamProvider: 'wbcn',
+        apiKey: 'LEGACY-SECRET',
+        baseURL: 'https://legacy.example/v1',
+        apiKeyEnv: 'LEGACY_KEY',
+        bindings: [],
+      }
+      const next = mutate(current)
+      edits.push(next)
+      return next
+    },
+  }
+  const { handler } = harness({ config: { bindings: [] }, editor })
+  const response = await invoke(handler, 'POST', {
+    bindings: [{ provider: 'custom-route', upstreamProvider: 'wbcn', baseURL: 'https://gateway.example/v1', apiKeyEnv: 'GATEWAY_KEY' }],
+  })
+  assert.equal(response.status, 200)
+  assert.equal(edits[0].keep, true)
+  assert.equal(Object.hasOwn(edits[0], 'apiKey'), false)
+  assert.equal(Object.hasOwn(edits[0], 'provider'), false)
+  assert.equal(Object.hasOwn(edits[0], 'upstreamProvider'), false)
+  assert.equal(Object.hasOwn(edits[0], 'baseURL'), false)
+  assert.equal(Object.hasOwn(edits[0], 'apiKeyEnv'), false)
+  assert.equal(JSON.stringify(edits[0]).includes('LEGACY-SECRET'), false)
+  assert.equal(edits[0].bindings[0].provider, 'custom-route')
+})
+
+test('source metadata ignores non-provider rows and drops non-http baseURL values', async () => {
+  const editor = {
+    configuration() {
+      return [
+        {
+          override: {
+            providers: {
+              wbcn: {
+                api: 'openai-completions',
+                baseURL: 'https://real.example/v1',
+                apiKeyEnv: 'WBCN_API_KEY',
+                headers: { 'X-Real': '1' },
+              },
+            },
+          },
+        },
+        {
+          entry: { options: { name: '@deepseek-ai/other-plugin', config: {} } },
+          override: {
+            provider: 'wbcn',
+            displayName: 'Bogus',
+            baseURL: 'ftp://bad-host',
+            headers: { 'X-Injected': '1' },
+          },
+        },
+        {
+          override: {
+            providers: {
+              badurl: { api: 'openai-responses', baseURL: 'ftp://bad.example/v1', apiKeyEnv: 'BAD_KEY' },
+            },
+          },
+        },
+      ]
+    },
+  }
+  const { handler } = harness({
+    editor,
+    providers: [{ id: 'wbcn', name: 'WBCN' }, { id: 'badurl', name: 'Bad URL' }],
+  })
+  const response = await invoke(handler, 'GET')
+  assert.equal(response.status, 200)
+  const byId = Object.fromEntries(JSON.parse(response.body).sources.map((source) => [source.id, source]))
+  assert.equal(byId.wbcn.baseURL, 'https://real.example/v1')
+  assert.equal(byId.wbcn.name, 'WBCN')
+  assert.equal(byId.wbcn.headerNames, undefined)
+  assert.equal(JSON.stringify(byId.wbcn).includes('X-Injected'), false)
+  assert.equal(byId.badurl.baseURL, undefined)
+})
+
+test('forwarded source metadata does not advertise source headers or keyless credential mode', async () => {
+  const editor = {
+    configuration() {
+      return [{
+        override: {
+          providers: {
+            forwardwithheaders: {
+              api: 'openai-completions',
+              baseURL: 'https://forward.example/v1',
+              headers: { Authorization: 'Bearer src', 'X-Custom': '1' },
+            },
+          },
+        },
+      }]
+    },
+  }
+  const { handler } = harness({ editor, providers: [{ id: 'forwardwithheaders', name: 'Forward' }] })
+  const response = await invoke(handler, 'GET')
+  assert.equal(response.status, 200)
+  const source = JSON.parse(response.body).sources[0]
+  assert.equal(source.transport, 'chat-completions')
+  assert.equal(source.auto, true)
+  assert.equal(source.hasHeaders, undefined)
+  assert.equal(source.credentialMode, undefined)
+  assert.equal(JSON.stringify(source).includes('Authorization'), false)
 })

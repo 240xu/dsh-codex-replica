@@ -13,6 +13,9 @@ import { join } from 'node:path'
 import { subscriptionStateRoots } from './account-proxy.js'
 
 const MAX_INHERIT_DEPTH = 4
+// Native 3.6.5 only applies the subagent default to sessions created after the
+// owning plugin started; historical children keep their previous account.
+const STARTED_AT = Date.now()
 
 function sessionHeaderOf(ctx, sessionId) {
   if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
@@ -105,6 +108,7 @@ export function resolvePinnedSubscriptionAccount(ctx, {
     return sidecar.account
   }
   if (depth >= MAX_INHERIT_DEPTH || !looksLikeSubagent(sessionHeader)) return undefined
+  if (typeof sessionHeader?.createdAt === 'number' && sessionHeader.createdAt < STARTED_AT) return undefined
   const children = readChildrenDefault({ env, profileDir, ctx })
   if (!children.found) return undefined
   if (children.account === '' || children.account === 'global') return undefined

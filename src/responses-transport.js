@@ -6,7 +6,7 @@
 // DSH's canonical request into that shape and parses the SSE stream back into
 // DSH StreamChunks. It stays dependency-free (global fetch + Node builtins).
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { basename, dirname } from 'node:path'
@@ -59,7 +59,7 @@ import { MODEL_SWITCH_SOURCE_KIND } from './model-switch.js'
 import { findSubagentPathByName, isExplicitlyResumed, lookupSubagentPath } from './subagent-paths.js'
 import { parseV2Deliveries } from './multiagent-v2-messages.js'
 import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
-import { bindingModelAllowed } from './bridge-config.js'
+import { bindingModelAllowed, modelNotAllowedError } from './bridge-config.js'
 import { resolveSourceProfile, sourceRequestHeaderEntries } from './source-profile.js'
 import { renderContextWindowGuidance } from './token-budget.js'
 import { deterministicUuidV4, newUuidV7, protocolUuid } from './protocol-ids.js'
@@ -4037,9 +4037,28 @@ async function resolveApiKey(ctx, ref) {
 
 const MAX_CAPTURE_BYTES = 64 * 1024 * 1024
 
+function assertCaptureNotSymlink(captureFile) {
+  try {
+    if (lstatSync(captureFile).isSymbolicLink()) throw new Error('captureFile must not be a symbolic link')
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+}
+
+function appendCaptureText(captureFile, text) {
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0)
+  const fd = openSync(captureFile, flags, 0o600)
+  try {
+    writeSync(fd, text)
+  } finally {
+    closeSync(fd)
+  }
+}
+
 function appendCapture(captureFile, record) {
   if (!captureFile) return
   try {
+    assertCaptureNotSymlink(captureFile)
     const directory = dirname(captureFile)
     const directoryExisted = existsSync(directory)
     mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -4075,7 +4094,7 @@ function appendCapture(captureFile, record) {
         // Best effort: tighten a pre-existing capture file before appending.
       }
     }
-    appendFileSync(captureFile, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 })
+    appendCaptureText(captureFile, `${JSON.stringify(record)}\n`)
     try {
       chmodSync(captureFile, 0o600)
     } catch {
@@ -4268,13 +4287,13 @@ function appendContentFilterRetryHistory(ctx, options, config, partialMessages, 
  */
 export async function* streamResponses(ctx, options, config = {}) {
   if (!bindingModelAllowed(config, options?.model)) {
-    yield failureChunk(`codex-replica: model "${String(options?.model)}" is not allowed by this provider binding`, options?.signal)
+    yield failureChunk(modelNotAllowedError(options?.model).message, options?.signal, { code: 'UNKNOWN_MODEL' })
     return
   }
   if (!isAuxiliaryRequestPurpose(options?.purpose) && isReviewTurnMessages(options?.messages)) {
     const reviewModel = resolveReviewModel(config)
     if (reviewModel !== undefined && !bindingModelAllowed(config, reviewModel)) {
-      yield failureChunk(`codex-replica: reviewModel "${String(reviewModel)}" is not allowed by this provider binding`, options?.signal)
+      yield failureChunk(modelNotAllowedError(reviewModel, 'reviewModel').message, options?.signal, { code: 'UNKNOWN_MODEL' })
       return
     }
   }
@@ -4707,6 +4726,9 @@ export async function* streamResponses(ctx, options, config = {}) {
   const idleTimeoutMs = Number.isFinite(config.streamIdleTimeoutMs) && config.streamIdleTimeoutMs > 0
     ? Math.trunc(config.streamIdleTimeoutMs)
     : 120_000
+  const sseMaxEventBytes = Number.isFinite(config.__sseMaxEventBytes) && config.__sseMaxEventBytes > 0
+    ? Math.trunc(config.__sseMaxEventBytes)
+    : 32 * 1024 * 1024
   let idleTimedOut = false
   let idleTimer
   const idleController = new AbortController()
@@ -5462,6 +5484,8 @@ export async function* streamResponses(ctx, options, config = {}) {
   const decoder = new TextDecoder()
   let buffer = ''
   let dataLines = []
+  let dataLineBytes = 0
+  let pendingCrLf = false
   const dispatch = (data) => {
     if (data.trim() === '[DONE]') {
       if (!finished) {
@@ -5508,9 +5532,15 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (dataLines.length === 0) return false
       const data = dataLines.join('\n')
       dataLines = []
+      dataLineBytes = 0
       return dispatch(data)
     }
-    if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+    if (line.startsWith('data:')) {
+      const data = line.slice(5).trimStart()
+      dataLineBytes += Buffer.byteLength(data, 'utf8') + 1
+      if (dataLineBytes > sseMaxEventBytes) throw new Error('Responses SSE event exceeds the maximum allowed size')
+      dataLines.push(data)
+    }
     return false
   }
   const nextLine = (final = false) => {
@@ -5525,8 +5555,14 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (index === -1) return null
     let next = index + 1
     if (buffer[index] === '\r') {
-      if (next === buffer.length && !final) return null
-      if (buffer[next] === '\n') next += 1
+      if (next === buffer.length && !final) {
+        // Treat a trailing CR as a line break immediately so CR-only streams do
+        // not stall waiting for a byte; a leading LF in the next chunk is
+        // consumed as the second half of CRLF.
+        pendingCrLf = true
+      } else if (buffer[next] === '\n') {
+        next += 1
+      }
     }
     const line = buffer.slice(0, index)
     buffer = buffer.slice(next)
@@ -5538,6 +5574,13 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (done) break
       resetIdle()
       buffer += decoder.decode(value, { stream: true })
+      if (pendingCrLf) {
+        if (buffer.startsWith('\n')) buffer = buffer.slice(1)
+        pendingCrLf = false
+      }
+      if (Buffer.byteLength(buffer, 'utf8') > sseMaxEventBytes) {
+        throw new Error('Responses SSE event exceeds the maximum allowed size')
+      }
       let line
       while (!finished && (line = nextLine(false)) !== null) {
         const ended = consumeLine(line)
@@ -5783,7 +5826,7 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
         seen.add(id)
         const modelProfile = profileFor(id, catalogOptions)
         const normalized = modelProfile?.synthetic === true || config.officialModelProfiles === false
-          ? { ...model }
+          ? withBindingReasoning(config, { ...model })
           : normalizeOfficialRouteModelInfo(modelProfile, model, config)
         out.push({
           ...normalized,
@@ -5796,7 +5839,7 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
     },
     async resolveModel(route, model, signal, catalogOptions = snapshotCatalog()) {
       if (!bindingModelAllowed(config, model)) {
-        throw new Error(`codex-replica: model "${String(model)}" is not allowed by this provider binding`)
+        throw modelNotAllowedError(model)
       }
       const info = await ctx.llm.resolveModelInfo(upstream, model, signal)
       const modelProfile = profileFor(model, catalogOptions)

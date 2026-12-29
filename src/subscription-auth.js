@@ -9,6 +9,7 @@
 
 import { readFileSync } from 'node:fs'
 import http from 'node:http'
+import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Readable, pipeline } from 'node:stream'
@@ -212,8 +213,8 @@ async function readLegacyCredential(credentials) {
     let hit
     try {
       hit = await credentials.resolve(ref)
-    } catch {
-      continue
+    } catch (error) {
+      throw new Error(`ChatGPT subscription legacy credential ${ref} could not be read: ${redactSecrets(error?.message ?? error)}`)
     }
     if (hit?.value === undefined || hit.value === '') continue
     let parsed
@@ -401,7 +402,7 @@ export function resolveSubscriptionProxy(env = process.env) {
     if (value.length === 0) throw new Error(`No proxy available: ${configured} is empty`)
   }
   const normalized = normalizeSubscriptionProxyUrl(value)
-  if (normalized === undefined || !value.includes('://')) throw new Error('No proxy available: invalid proxy URL')
+  if (normalized === undefined) throw new Error('No proxy available: invalid proxy URL')
   const parsed = new URL(normalized)
   if (parsed.protocol !== 'http:') throw new Error('No proxy available: only http proxies are supported')
   return parsed
@@ -421,6 +422,11 @@ function timeoutMsOrDefault(value, fallback) {
 function bareHostname(hostname) {
   const value = String(hostname ?? '')
   return value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value
+}
+
+export function tlsServernameFor(hostname) {
+  const host = bareHostname(hostname)
+  return isIP(host) === 0 && host.length > 0 ? host : undefined
 }
 
 function connectAuthority(hostname, port) {
@@ -501,11 +507,14 @@ function openTunnel(proxy, target, signal, timeoutMs = DEFAULT_CONNECT_TIMEOUT_M
       finish(error)
     }, timeoutMsOrDefault(timeoutMs, DEFAULT_CONNECT_TIMEOUT_MS))
     timer.unref?.()
-    request.once('connect', (response, socket) => {
+    request.once('connect', (response, socket, head) => {
       if (response.statusCode !== 200) {
         socket.destroy()
         finish(new Error(`proxy CONNECT failed with status ${response.statusCode}`))
         return
+      }
+      if (head !== undefined && head.length > 0) {
+        try { socket.unshift(head) } catch { /* best effort */ }
       }
       finish(undefined, socket)
     })
@@ -565,7 +574,7 @@ export async function readResponseHeaders(reader, signal, timeoutMs = DEFAULT_RE
         const rest = buffer.subarray(marker + 4)
         const lines = head.split('\r\n')
         const statusLine = lines.shift() ?? ''
-        const match = /^HTTP\/\d(?:\.\d)?\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine)
+        const match = /^HTTP\/1\.[01]\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine)
         if (match === null) throw new Error(`invalid HTTP response status line: ${statusLine.slice(0, 80)}`)
         const status = Number(match[1])
         if (status >= 100 && status < 200) {
@@ -603,15 +612,22 @@ export async function readResponseHeaders(reader, signal, timeoutMs = DEFAULT_RE
   }
 }
 
-async function* rawBodyGenerator(headers, initial, reader, status = 200) {
+async function* rawBodyGenerator(headers, initial, reader, status = 200, method = 'GET') {
+  if (method === 'HEAD') return
   if (status === 204 || status === 304 || (status >= 100 && status < 200)) return
   let pending = initial
   const declaredLength = headers['content-length'] !== undefined
-    && String(headers['content-length']).trim() !== ''
-    ? Number(headers['content-length'])
+    ? (() => {
+        const parts = String(headers['content-length']).split(',').map((value) => value.trim()).filter((value) => value.length > 0)
+        if (parts.length !== 1 || !/^\d+$/.test(parts[0])) throw new Error('invalid HTTP Content-Length header')
+        const value = Number(parts[0])
+        if (!Number.isSafeInteger(value)) throw new Error('invalid HTTP Content-Length header')
+        return value
+      })()
     : undefined
-  if (declaredLength === 0) return
-  if (/chunked/i.test(headers['transfer-encoding'] ?? '')) {
+  const chunked = /chunked/i.test(headers['transfer-encoding'] ?? '')
+  if (!chunked && declaredLength === 0) return
+  if (chunked) {
     let remaining = pending
     while (true) {
       while (true) {
@@ -663,13 +679,15 @@ async function* rawBodyGenerator(headers, initial, reader, status = 200) {
 }
 
 // Exported for unit tests; proxyFetch uses it to decode compressed bodies.
-export function decodedBodyStream(headers, initial, reader, status = 200) {
+export function decodedBodyStream(headers, initial, reader, status = 200, method = 'GET') {
   const encodings = String(headers['content-encoding'] ?? '')
     .split(',')
     .map((value) => value.trim().toLowerCase())
     .filter((value) => value.length > 0 && value !== 'identity')
     .reverse()
-  let stream = Readable.from(rawBodyGenerator(headers, initial, reader, status))
+  let stream = Readable.from(rawBodyGenerator(headers, initial, reader, status, method))
+  const known = new Set(['zstd', 'gzip', 'x-gzip', 'deflate', 'br'])
+  if (encodings.some((encoding) => !known.has(encoding))) return stream
   for (const encoding of encodings) {
     let decoder
     if (encoding === 'zstd') decoder = createZstdDecompress()
@@ -762,7 +780,13 @@ export async function proxyFetch(url, init = {}, proxy = undefined, options = {}
     else if (body instanceof Uint8Array) body = Buffer.from(body)
     else if (body instanceof ArrayBuffer) body = Buffer.from(new Uint8Array(body))
     else if (ArrayBuffer.isView(body)) body = Buffer.from(body.buffer, body.byteOffset, body.byteLength)
-    else if (body instanceof URLSearchParams) body = Buffer.from(body.toString(), 'utf8')
+    else if (body instanceof URLSearchParams) {
+      body = Buffer.from(body.toString(), 'utf8')
+      if (!lowerNames.has('content-type')) {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded;charset=UTF-8'
+        lowerNames.add('content-type')
+      }
+    }
     else throw new Error('subscription proxyFetch does not support this request body type')
     if (!lowerNames.has('content-length')) headers['Content-Length'] = String(body.length)
   }
@@ -776,7 +800,11 @@ export async function proxyFetch(url, init = {}, proxy = undefined, options = {}
     + '\r\n\r\n'
   const connectStartedAt = Date.now()
   const rawSocket = await openTunnel(proxyUrl, target, signal, connectTimeoutMs)
-  const tlsSocket = tls.connect({ socket: rawSocket, servername: target.hostname })
+  const serverName = tlsServernameFor(target.hostname)
+  const tlsSocket = tls.connect({
+    socket: rawSocket,
+    ...(serverName === undefined ? {} : { servername: serverName }),
+  })
   try {
     await new Promise((resolve, reject) => {
       let settled = false
@@ -832,7 +860,7 @@ export async function proxyFetch(url, init = {}, proxy = undefined, options = {}
     tlsSocket.write(requestText)
     if (body !== undefined && body !== null) tlsSocket.write(body)
     const response = await readResponseHeaders(reader, signal, headersTimeoutMs)
-    const stream = decodedBodyStream(response.headers, response.rest, reader, response.status)
+    const stream = decodedBodyStream(response.headers, response.rest, reader, response.status, method)
     const wrapped = wrapResponse(response.status, response.statusText, response.headers, stream, () => {
       signal?.removeEventListener('abort', onAbort)
       cleanup()
