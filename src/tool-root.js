@@ -45,7 +45,42 @@ export const CODEX_STATIC_TOOLS = Object.freeze([
   'read_mcp_resource',
   'skills__list',
   'skills__read',
+  // Model-facing tools contributed by DSH bundles/plugins configured in the
+  // profile (timeline, sidebar, codex subscription, message ops, worktrees).
+  // They remain optional: absent plugins simply never register them.
+  'timeline_tree',
+  'timeline_tasks',
+  'timeline_pull',
+  'timeline_read',
+  'timeline_reply',
+  'sidebar_open',
+  'codex_subscription_preferences',
+  'codex_image_generate',
+  'codex_sketch',
+  'chatgpt_connectors_search',
+  'chatgpt_connectors_describe',
+  'chatgpt_connectors_call',
+  'message_ops',
+  'enter_worktree',
+  'exit_worktree',
 ])
+
+// Model-facing tools contributed by user-configured DSH plugins (timeline,
+// sidebar, codex subscription/connectors, message ops, worktrees). They are
+// admitted when registered; DSH-native orchestration tools remain isolated.
+export function isConfiguredDshPluginTool(name) {
+  if (typeof name !== 'string' || name.length === 0) return false
+  return name.startsWith('timeline_')
+    || name.startsWith('codex_subscription')
+    || name.startsWith('codex_connector_')
+    || name.startsWith('chatgpt_connector')
+    || name === 'sidebar_open'
+    || name === 'codex_sketch'
+    || name === 'codex_image_generate'
+    || name === 'message_ops'
+    || name === 'enter_worktree'
+    || name === 'exit_worktree'
+}
 
 export function createFilteredToolRoot(options = {}) {
   const allowed = new Set([
@@ -72,6 +107,7 @@ export function createFilteredToolRoot(options = {}) {
     if (typeof name !== 'string' || name.length === 0) return false
     if (mcpResourceTools.has(name)) return mcpEnabled
     if (allowed.has(name)) return admitTool === undefined || admitTool(name, scope) !== false
+    if (isConfiguredDshPluginTool(name)) return admitTool === undefined || admitTool(name, scope) !== false
     return mcpEnabled && isMcpToolName(name)
   }
   return {

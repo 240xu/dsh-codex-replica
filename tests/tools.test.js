@@ -4215,3 +4215,37 @@ test('failed spawn_agent activation does not leave a ghost subagent path', async
   assert.equal(listSubagentPaths(parent.session.id).filter((entry) => entry.taskPath === '/root/ghost').length, 0)
   h.dispose()
 })
+
+test('web_fetch registers when the web service exposes fetch and returns decoded text', async () => {
+  const tools = new Map()
+  const calls = []
+  const ctx = {
+    tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+    get(name) {
+      if (name === 'web') {
+        return {
+          async search() { return { sources: [] } },
+          async fetch(request, signal) {
+            calls.push({ request, signal: signal !== undefined })
+            return { url: request.url, statusCode: 200, body: { kind: 'text', content: 'HELLO PAGE' }, truncated: false }
+          },
+        }
+      }
+      if (name === 'workingDirectory') return { async ensure() { return process.cwd() } }
+      return undefined
+    },
+    effect() {},
+  }
+  registerTools(ctx, {})
+  const fetchTool = tools.get('web_fetch')
+  assert.ok(fetchTool)
+  assert.deepEqual(fetchTool.parameters.required, ['url'])
+  const signal = new AbortController().signal
+  const output = await fetchTool.execute({ url: 'https://example.test/page' }, { signal })
+  assert.match(output, /URL: https:\/\/example\.test\/page/)
+  assert.match(output, /Status Code: 200/)
+  assert.match(output, /HELLO PAGE/)
+  assert.equal(calls.length, 1)
+  await assert.rejects(() => fetchTool.execute({ url: 'ftp://example.test/file' }, { signal }), /valid HTTP\(S\) URL/)
+  await assert.rejects(() => fetchTool.execute({}, { signal }), /non-empty string/)
+})

@@ -323,11 +323,13 @@ test('DSH skills are mirrored under codexHome/skills/.dsh-skills and paths stay 
     const kept = join(codexHome, 'skills', 'keep-me')
     await mkdir(kept, { recursive: true })
     await writeFile(join(kept, 'SKILL.md'), 'KEEP\n', 'utf8')
-    await mkdir(join(mirrorRoot, 'stale-entry'), { recursive: true })
-    await writeFile(join(mirrorRoot, 'stale-entry', 'SKILL.md'), 'STALE\n', 'utf8')
+    await mkdir(join(mirrorRoot, 'other-session-skill'), { recursive: true })
+    await writeFile(join(mirrorRoot, 'other-session-skill', 'SKILL.md'), 'OTHER\n', 'utf8')
+    await symlink('/nonexistent/mirror-target', join(mirrorRoot, 'broken-entry'))
     const payloadAgain = { agent: { id: 'agent-mirror-2', session: sessionWith([]) }, messages: [user], signal: new AbortController().signal }
     await preStep(payloadAgain, async () => ({ kind: 'enter', messages: [user] }))
-    assert.equal(existsSync(join(mirrorRoot, 'stale-entry')), false)
+    assert.equal(existsSync(join(mirrorRoot, 'broken-entry')), false)
+    assert.equal(existsSync(join(mirrorRoot, 'other-session-skill', 'SKILL.md')), true)
     assert.equal(existsSync(join(kept, 'SKILL.md')), true)
     assert.equal(lstatSync(join(mirrorRoot, 'demo')).isSymbolicLink(), true)
 

@@ -4402,12 +4402,57 @@ export function registerTools(ctx, config = {}) {
       if (!/already|duplicate|conflict/i.test(String(error?.message ?? error))) throw error
     }
   }
+  const registerWebFetchTool = (webCtx) => {
+    if (typeof webCtx.get?.('web')?.fetch !== 'function') return
+    let existingWebFetch = false
+    try {
+      existingWebFetch = webCtx.tools.getAll().some((tool) => tool.name === 'web_fetch')
+    } catch {
+      try {
+        existingWebFetch = webCtx.tools.get?.('web_fetch') !== undefined
+      } catch {
+        existingWebFetch = false
+      }
+    }
+    if (existingWebFetch) return
+    const definition = {
+      name: 'web_fetch',
+      description: 'Fetch the content of a specific HTTP(S) URL and return it decoded to text.',
+      parameters: objectSchema({
+        url: stringDescription('The HTTP(S) URL to fetch.'),
+      }, ['url']),
+      isConcurrencySafe: () => true,
+      output: textOutput(),
+      async execute(args, exec) {
+        const web = webCtx.get('web')
+        if (web === undefined || typeof web.fetch !== 'function') throw new Error('web_fetch requires the web service')
+        if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new Error('invalid arguments for web_fetch')
+        const url = typeof args.url === 'string' ? args.url.trim() : ''
+        if (!url) throw new Error('url must be a non-empty string')
+        let parsed
+        try { parsed = new URL(url) } catch { throw new Error('url must be a valid HTTP(S) URL') }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('url must be a valid HTTP(S) URL')
+        const result = await web.fetch({ url }, exec.signal)
+        const kind = typeof result?.body?.kind === 'string' ? result.body.kind : 'text'
+        const content = typeof result?.body?.content === 'string' ? result.body.content : ''
+        const suffix = result?.truncated === true ? '\n\n[truncated]' : ''
+        return `URL: ${result?.url ?? url}\nStatus Code: ${result?.statusCode ?? 'unknown'}\nContent-Type: ${kind}\n\n${content}${suffix}`
+      },
+    }
+    try {
+      registerTool(definition)
+    } catch (error) {
+      if (!/already|duplicate|conflict/i.test(String(error?.message ?? error))) throw error
+    }
+  }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['web'], (subCtx) => {
       registerWebSearchTool(subCtx)
+      registerWebFetchTool(subCtx)
     })
   } else if (ctx.get('web') !== undefined) {
     registerWebSearchTool(ctx)
+    registerWebFetchTool(ctx)
   }
 
   return () => {

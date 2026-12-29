@@ -891,9 +891,11 @@ test('namespaced MCP tools keep normalized parameters with direct MCP tools and 
     mcpTools: 'direct',
     deferTools: false,
     namespaces: true,
+    mcpServerInstructions: { server: 'Server instructions for lookup tools.' },
   })
   const namespace = body.tools.find((tool) => tool.type === 'namespace' && tool.name === 'mcp__server')
   assert.ok(namespace)
+  assert.equal(namespace.description, 'Server instructions for lookup tools.')
   const lookup = namespace.tools.find((tool) => tool.name === 'lookup')
   assert.ok(lookup)
   assert.deepEqual(lookup.parameters, {

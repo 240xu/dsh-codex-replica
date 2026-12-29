@@ -25,6 +25,16 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.12
+
+DSH Skills/MCP/plugin accessibility and Codex environment alignment in the Codex preset:
+
+- **Skills for every Codex-preset provider.** Removes the bridge-provider gate that stripped `<codex_skills_catalog>` for native/stock providers (`openai-codex`, `zhengnb`, `tokenrouter`, etc.). Every Codex-preset session now receives full Codex-style `<skills_instructions>` (with `## Skills` / `### Available skills` and trigger rules), re-injected after compaction/reset/provider switch; bridge providers continue to merge it into developer instructions. Preset detection now prefers `agent-preset/selected` events over the initial header.
+- **Skill paths and mirror.** Stale host-install paths (e.g. `/opt/dsh-0300rc/node_modules/...`) are remapped to the current host installation. Shared-`CODEX_HOME` `.dsh-skills` no longer deletes other sessions' mirrored skills when a snapshot is empty or differs; only dangling links or broken directories are pruned. Mirror failures fall back to package skills instead of exposing dead host paths.
+- **MCP instructions and model environment.** Non-bridge Codex-preset providers receive captured MCP server instructions via the skills context (`<mcp_server_instructions>`), while bridge routes keep namespace descriptions; direct-namespace MCP descriptions now include `mcpServerInstructions`; retired MCP servers clear stale instruction state.
+- **DSH plugin tools.** The Codex tool root now admits configured DSH plugin model tools (`timeline_*`, `sidebar_open`, `codex_subscription_preferences`, `codex_image_generate`, `codex_sketch`, `chatgpt_connector*`, `message_ops`, `enter_worktree`/`exit_worktree`), fixing Timeline prompts that referenced filtered tools; DSH-native orchestration tools (`subagent`, `plugin_manager`, `team_task_list`, `bash`, etc.) stay isolated. Adds a `web_fetch` compatibility tool backed by the host web seam; it is opt-in via binding `extraTools: ["web_fetch"]` to preserve the official Codex tool surface by default.
+- **Verification.** **1353/1353** unit tests on both DSH 0.3.0-rc.3 and 0.4.0-rc.1, mock E2E 3/3, host matrix 90/90+1/1, and the official parity scenario PASS.
+
 ## What's new · v0.2.11
 
 Fixes from the third deep subsystem audit:
@@ -80,7 +90,7 @@ Fixes from multiple independent red-team cross-validation passes:
 - **Keeps the simplified settings from 0.2.4.** Choose a source provider and check models; route ID, display name, auth, base URL, credential reference, and protocol shaping are derived automatically under **Advanced settings**. Only ChatGPT Subscription defaults to all models connected; other sources start unselected and disabled, enabling on check and disabling on clear.
 - **Keeps strict protocol and Hooks alignment.** Protocol UUIDv7, Hooks event order and stdin, shadow transcripts, Code Mode, and parallel-tool fixes remain; see [docs/PARITY.md](docs/PARITY.md) for known residuals and verification records.
 
-**Offline verification:** 1345 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
+**Offline verification:** 1353 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
@@ -153,7 +163,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.11
+   @240xu/dsh-codex-replica@0.2.12
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -165,7 +175,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.11 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.12 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -174,7 +184,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.11 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.11 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.12 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -427,7 +437,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.11 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.12 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

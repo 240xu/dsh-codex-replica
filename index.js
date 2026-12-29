@@ -11,7 +11,7 @@ import { registerHooks } from './src/hooks.js'
 import { installFilteredToolRoot } from './src/tool-root.js'
 import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
 import { getHostMcpBridge } from './src/mcp-host-bridge.js'
-import { setMcpServerInstructions } from './src/mcp-state.js'
+import { clearMcpServerInstructions, setMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
 import { ensureCodexSystemSkills } from './src/system-skills.js'
@@ -129,10 +129,13 @@ export function apply(ctx, config = {}) {
     // presentation sections.
     ctx.on('system-prompt/assemble', async (assembly, _context, next) => {
       for (const section of assembly?.sections ?? []) {
-        if (section?.retire === true) continue
         const name = section?.name
         if (typeof name !== 'string' || !name.startsWith('mcp:')) continue
         const server = name.slice('mcp:'.length)
+        if (section?.retire === true) {
+          clearMcpServerInstructions(server)
+          continue
+        }
         let text = String(section.text ?? '')
         const prefix = `### MCP server: ${server}\n\n`
         if (text.startsWith(prefix)) text = text.slice(prefix.length)

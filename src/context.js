@@ -6,10 +6,11 @@
 // timing, so the Codex preset leaves those unmounted and this plugin owns the
 // model-visible context instead.
 
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { collaborationModeMessage, resolveMode } from './modes.js'
 import {
@@ -44,6 +45,8 @@ import { isSubagentHeader } from './subscription-proxy.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { mirrorDshSkills } from './skills-mirror.js'
+import { buildSkillsInstructions } from './skills-instructions.js'
+import { snapshotMcpServerInstructions } from './mcp-state.js'
 import { skillUsableOnLookupHost, withSkillHostLookup } from './skill-host-lookup.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
 import { buildModelSwitchBlocks, buildMultiAgentModeBlock, makeModelSwitchMessage } from './model-switch.js'
@@ -850,14 +853,14 @@ function readCodexSkillEntries(source) {
   return entries
 }
 
-function codexSkillCatalogDigest(entries, incomplete = false) {
+function codexSkillCatalogDigest(entries, incomplete = false, mcpDigest = undefined) {
   const canonical = entries
     .map((entry) => JSON.stringify([entry.name, entry.description, entry.filePath ?? null, entry.source ?? null, entry.unmirrored === true]))
     .join('\n')
-  return createHash('sha256')
+  const hash = createHash('sha256')
     .update(incomplete ? 'incomplete\n' : '')
-    .update(canonical)
-    .digest('hex')
+  if (typeof mcpDigest === 'string' && mcpDigest.length > 0) hash.update(`mcp:${mcpDigest}\n`)
+  return hash.update(canonical).digest('hex')
 }
 
 function normalizeSkillDescription(value) {
@@ -867,18 +870,69 @@ function normalizeSkillDescription(value) {
     : `${normalized.slice(0, SKILL_CATALOG_DESCRIPTION_MAX - 3)}...`
 }
 
-function codexSkillFilePath(skill, lookup) {
-  if (lookup.host !== undefined) return undefined
-  if (typeof skill.path === 'string' && skill.path.length > 0) return skill.path
-  const base = skill.resourceBase
-  if (base?.kind === 'directory' && base.host === undefined && typeof base.path === 'string' && base.path.length > 0) {
-    const candidate = join(base.path, 'SKILL.md')
-    if (existsSync(candidate)) return candidate
+function skillAnchorCandidates(anchor = process.argv[1]) {
+  const anchors = []
+  const add = (value) => {
+    if (typeof value !== 'string' || value.length === 0) return
+    if (!anchors.includes(value)) anchors.push(value)
+  }
+  add(anchor)
+  try {
+    if (typeof anchor === 'string' && existsSync(anchor)) add(realpathSync(anchor))
+  } catch {
+    // Keep the raw anchor path.
+  }
+  const installDir = process.env.DSH_INSTALL_DIR
+  if (typeof installDir === 'string' && installDir.length > 0) {
+    add(join(installDir, 'lib', 'bin.js'))
+    add(join(installDir, 'package.json'))
+    add(join(installDir, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
+  }
+  return anchors
+}
+
+// A running Host may have been upgraded in place after its skill providers
+// captured package roots under the old installation path. Remap such stale
+// `.../node_modules/<package>/...` skill paths to the current host package so
+// Codex sessions do not receive dead file paths.
+export function remapStaleHostSkillPath(filePath, { anchor = process.argv[1], anchors = undefined } = {}) {
+  if (typeof filePath !== 'string' || filePath.length === 0) return undefined
+  const match = /^(.*?)[\\/]node_modules[\\/]((?:@[^\\/]+[\\/])?[^\\/]+)[\\/](.+)$/.exec(filePath)
+  if (match === null) return undefined
+  const packageName = match[2].replaceAll('\\', '/')
+  const rest = match[3].replaceAll('\\', '/')
+  const candidates = anchors ?? skillAnchorCandidates(anchor)
+  for (const candidate of candidates) {
+    try {
+      const resolved = createRequire(candidate).resolve(`${packageName}/package.json`)
+      const mapped = join(dirname(resolved), rest)
+      if (existsSync(mapped)) return mapped
+    } catch {
+      // Try the next host anchor.
+    }
   }
   return undefined
 }
 
-function makeCodexSkillCatalogMessage(entries, incomplete, update) {
+function existingSkillFile(candidate) {
+  if (typeof candidate !== 'string' || candidate.length === 0) return undefined
+  if (existsSync(candidate)) return candidate
+  return remapStaleHostSkillPath(candidate)
+}
+
+function codexSkillFilePath(skill, lookup) {
+  if (lookup.host !== undefined) return undefined
+  const direct = existingSkillFile(skill.path)
+  if (direct !== undefined) return direct
+  const base = skill.resourceBase
+  if (base?.kind === 'directory' && base.host === undefined && typeof base.path === 'string' && base.path.length > 0) {
+    const candidate = existingSkillFile(join(base.path, 'SKILL.md'))
+    if (candidate !== undefined) return candidate
+  }
+  return undefined
+}
+
+function makeCodexSkillCatalogMessage(entries, incomplete, update, instructionsText = undefined, mcpInstructionsDigest = undefined) {
   const lines = entries.length > 0
     ? entries.map((entry) => entry.filePath !== undefined
       ? `- ${entry.name}: (file: ${entry.filePath})`
@@ -893,12 +947,72 @@ function makeCodexSkillCatalogMessage(entries, incomplete, update) {
       entries,
       ...(incomplete ? { incomplete: true } : {}),
       ...(update ? { update: true } : {}),
+      ...(typeof mcpInstructionsDigest === 'string' && mcpInstructionsDigest.length > 0
+        ? { mcpInstructionsDigest }
+        : {}),
     },
     content: [{
       type: 'text',
-      text: `<codex_skills_catalog>\n${lines}\n</codex_skills_catalog>`,
+      text: typeof instructionsText === 'string' && instructionsText.length > 0
+        ? instructionsText
+        : `<codex_skills_catalog>\n${lines}\n</codex_skills_catalog>`,
     }],
   })
+}
+
+function stockMcpInstructionsBlock(options = {}) {
+  const preset = getPresetTransportConfig() ?? {}
+  const raw = options.rawConfig ?? {}
+  const mcpTools = raw.mcpTools ?? preset.mcpTools
+  if (mcpTools === 'off' || mcpTools === false) return undefined
+  let snapshot
+  try {
+    snapshot = snapshotMcpServerInstructions()
+  } catch {
+    return undefined
+  }
+  if (snapshot === null || typeof snapshot !== 'object') return undefined
+  const entries = Object.entries(snapshot)
+    .filter(([server, text]) => typeof server === 'string' && server.length > 0
+      && typeof text === 'string' && text.trim().length > 0)
+    .sort(([left], [right]) => left.localeCompare(right))
+  if (entries.length === 0) return undefined
+  const text = `<mcp_server_instructions>\n${entries.map(([server, instructions]) => `### MCP server: ${server}\n\n${instructions.trim()}`).join('\n\n')}\n</mcp_server_instructions>`
+  const digest = createHash('sha256').update(text).digest('hex')
+  return { text, digest }
+}
+
+function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries) {
+  try {
+    const preset = getPresetTransportConfig() ?? {}
+    const raw = options.rawConfig ?? {}
+    const codexHome = defaultCodexHome(options)
+    const cwd = options.cwd
+      ?? payload?.agent?.session?.header?.cwd
+      ?? raw.cwd
+      ?? process.cwd()
+    const includeUsage = true
+    const instructions = buildSkillsInstructions(codexHome, includeUsage, entries, {
+      cwd,
+      pathlessHostSkills: options.pathlessHostSkills === true
+        || raw.pathlessHostSkills === true
+        || raw.features?.pathless_host_skills === true
+        || preset.pathlessHostSkills === true,
+      trustProject: options.hookOptions?.trustProject === true
+        || raw.hooksTrustProject === true,
+      ...(options.requirementsLayers !== undefined ? { requirementsLayers: options.requirementsLayers } : {}),
+      ...(options.requirementsPath !== undefined ? { requirementsPath: options.requirementsPath } : {}),
+    })
+    const mcp = stockMcpInstructionsBlock(options)
+    const base = typeof instructions === 'string' && instructions.trim().length > 0 ? instructions : ''
+    const combined = [base, mcp?.text].filter((part) => typeof part === 'string' && part.length > 0).join('\n\n')
+    return {
+      text: combined.length > 0 ? combined : undefined,
+      mcpDigest: mcp?.digest,
+    }
+  } catch {
+    return { text: undefined, mcpDigest: undefined }
+  }
 }
 
 function codexSkillCatalogHistory(agent) {
@@ -916,7 +1030,7 @@ function codexSkillCatalogHistory(agent) {
       const entries = readCodexSkillEntries(event.data.source)
       if (entries === undefined) continue
       published = true
-      const digest = codexSkillCatalogDigest(entries, event.data.source.incomplete === true)
+      const digest = codexSkillCatalogDigest(entries, event.data.source.incomplete === true, event.data.source.mcpInstructionsDigest)
       const visible = visibleNodes === undefined || event.seq === undefined || visibleNodes.has(event.seq)
       if (visible) return { visibleDigest: digest, published }
     }
@@ -960,6 +1074,26 @@ function skillsCatalogProviderFor(payload, options = {}) {
   }
   const configured = options?.rawConfig?.provider ?? options?.provider
   return typeof configured === 'string' && configured.length > 0 ? configured : undefined
+}
+
+function isCodexPresetSession(agent) {
+  const session = agent?.session
+  try {
+    const events = session?.snapshotEvents?.() ?? []
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') {
+        return event.data.agentPreset === 'codex'
+      }
+    }
+  } catch {
+    // Preset information is best effort on minimal harnesses.
+  }
+  const header = session?.header
+  if (typeof header?.agentPreset === 'string' && header.agentPreset.length > 0) {
+    return header.agentPreset === 'codex'
+  }
+  return false
 }
 
 function isBridgeSkillsProvider(provider, ctx) {
@@ -1083,10 +1217,10 @@ async function currentCodexSkillsSnapshot(ctx, agent, options = {}) {
 
 async function injectCodexSkills(ctx, payload, messages, options = {}) {
   const provider = skillsCatalogProviderFor(payload, options)
-  if (!isBridgeSkillsProvider(provider, ctx)) {
-    // Native and stock providers keep the host's own skills mechanism; never
-    // forward the internal codex-skills catalog user message (and never forge
-    // a developer-message substitute).
+  if (!isBridgeSkillsProvider(provider, ctx) && !isCodexPresetSession(payload.agent)) {
+    // Native/stock presets keep DSH's own skills mechanism; the internal
+    // codex-skills catalog is only for Codex preset sessions (whatever model
+    // provider they select) and bridge providers.
     return messages.filter((message) => message?.source?.kind !== 'codex-skills')
   }
   const snapshot = await currentCodexSkillsSnapshot(ctx, payload.agent, { ...options, signal: payload.signal })
@@ -1094,18 +1228,30 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
   const { entries, incomplete, digest } = snapshot
   const history = codexSkillCatalogHistory(payload.agent)
   const existing = existingCodexSkillCatalog(messages)
-  if (history.visibleDigest === digest) {
+  const stockProvider = !isBridgeSkillsProvider(provider, ctx) && isCodexPresetSession(payload.agent)
+  const stockInstructions = stockProvider
+    ? codexSkillsInstructionsForStockProvider(ctx, payload, options, entries)
+    : undefined
+  const effectiveDigest = codexSkillCatalogDigest(entries, incomplete, stockInstructions?.mcpDigest)
+  if (history.visibleDigest === effectiveDigest) {
     if (existing === undefined) return messages
     return messages.filter((message) => message.id !== existing.message.id)
   }
-  if (existing !== undefined && codexSkillCatalogDigest(existing.entries, existing.incomplete) === digest) {
+  if (existing !== undefined
+    && codexSkillCatalogDigest(existing.entries, existing.incomplete, existing.message?.source?.mcpInstructionsDigest) === effectiveDigest) {
     return messages
   }
-  if (!history.published && entries.length === 0 && !incomplete) {
+  if (!history.published && entries.length === 0 && !incomplete && stockInstructions?.mcpDigest === undefined) {
     if (existing === undefined) return messages
     return messages.filter((message) => message.id !== existing.message.id)
   }
-  const catalog = makeCodexSkillCatalogMessage(entries, incomplete, history.published === true)
+  const catalog = makeCodexSkillCatalogMessage(
+    entries,
+    incomplete,
+    history.published === true,
+    stockInstructions?.text,
+    stockInstructions?.mcpDigest,
+  )
   return existing === undefined
     ? [...messages, catalog]
     : messages.map((message) => (message.id === existing.message.id ? catalog : message))
@@ -1214,13 +1360,24 @@ export async function buildCompactedCodexSkillsCatalog(agent, ctx, options = {},
   if (options.includeDshSkills === false) return undefined
   if (options.includeDshSkills === undefined && getPresetTransportConfig()?.includeDshSkills === false) return undefined
   const provider = skillsCatalogProviderFor({ agent }, options)
-  if (!isBridgeSkillsProvider(provider, ctx)) return undefined
+  if (!isBridgeSkillsProvider(provider, ctx) && !isCodexPresetSession(agent)) return undefined
   const snapshot = await currentCodexSkillsSnapshot(ctx, agent, options)
   if (snapshot === undefined) return undefined
+  const stockProvider = !isBridgeSkillsProvider(provider, ctx) && isCodexPresetSession(agent)
+  const stockInstructions = stockProvider
+    ? codexSkillsInstructionsForStockProvider(ctx, { agent }, options, snapshot.entries)
+    : undefined
+  const effectiveDigest = codexSkillCatalogDigest(snapshot.entries, snapshot.incomplete, stockInstructions?.mcpDigest)
   const history = codexSkillCatalogHistory(agent)
-  if (settings.ignoreVisible !== true && history.visibleDigest === snapshot.digest) return undefined
-  if (!history.published && snapshot.entries.length === 0 && !snapshot.incomplete) return undefined
-  return makeCodexSkillCatalogMessage(snapshot.entries, snapshot.incomplete, history.published === true)
+  if (settings.ignoreVisible !== true && history.visibleDigest === effectiveDigest) return undefined
+  if (!history.published && snapshot.entries.length === 0 && !snapshot.incomplete && stockInstructions?.mcpDigest === undefined) return undefined
+  return makeCodexSkillCatalogMessage(
+    snapshot.entries,
+    snapshot.incomplete,
+    history.published === true,
+    stockInstructions?.text,
+    stockInstructions?.mcpDigest,
+  )
 }
 
 /**

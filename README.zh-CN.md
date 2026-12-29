@@ -25,6 +25,16 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.12
+
+DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
+
+- **技能对所有 Codex 预设 provider 生效。** 修复 `isBridgeSkillsProvider` 门控导致原生/第三方 provider（`openai-codex`、`zhengnb`、`tokenrouter` 等）在 Codex 预设中丢失 `<codex_skills_catalog>` 的问题；现在所有 Codex 预设会话都会收到完整 Codex 风格 `<skills_instructions>`（含 `## Skills` / `### Available skills` 与触发规则，压缩/重置/切换 provider 后自动重注入），bridge provider 仍由 Responses transport 合并为 developer instructions。预设判断改为 `agent-preset/selected` 事件优先于初始 header。
+- **技能路径与镜像修复。** 过期宿主安装路径（如 `/opt/dsh-0300rc/node_modules/...`）自动映射到当前宿主包位置；共享 `CODEX_HOME` 下 `.dsh-skills` 不再因某会话技能快照为空/不同而删除其它会话的技能，仅清理悬空链接/缺失 `SKILL.md` 的损坏条目；镜像失败的条目回退为 package 技能工具而不是暴露失效宿主路径。
+- **MCP 指令与模型环境。** 非 bridge provider 的 Codex 预设通过技能上下文附带 `<mcp_server_instructions>`（来自 DSH `mcp:*` 系统段），bridge 路径继续使用 MCP namespace 描述；修复 direct namespace 路径丢失 `mcpServerInstructions` 的问题；MCP 服务断开/retire 时清理旧指令缓存。
+- **DSH 插件工具可访问。** Codex 预设工具根默认接纳用户配置的 DSH 插件模型工具（`timeline_*`、`sidebar_open`、`codex_subscription_preferences`、`codex_image_generate`、`codex_sketch`、`chatgpt_connector*`、`message_ops`、`enter_worktree`/`exit_worktree`），解决 Timeline 注入提示要求调用 `timeline_pull` 但工具被过滤的问题；DSH 原生编排工具（`subagent`、`plugin_manager`、`team_task_list`、`bash` 等）仍保持隔离。新增 `web_fetch` 兼容工具（基于宿主 `web.fetch`），默认不在 Codex 工具面暴露以保持官方工具对齐，可通过绑定 `extraTools: ["web_fetch"]` 启用。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1353/1353 PASS**，mock E2E 3/3，宿主矩阵 90/90+1/1，官方 parity 场景 PASS。
+
 ## 本版更新 · v0.2.11
 
 三轮子系统深度审计修复：
@@ -80,7 +90,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 - **保留 0.2.4 的设置页简化。** 只需选择来源供应商并勾选模型；路由 ID、显示名称、认证方式、Base URL、凭证引用与协议整形开关自动推导并收进「高级设置」。只有 ChatGPT Subscription 默认全选并接入，其他来源默认不选模型且不启用，勾选后自动启用、清空后自动停用。
 - **保留严格协议与 Hooks 对齐。** 包括协议 UUIDv7、Hooks 事件顺序与 stdin、影子 transcript、Code Mode 与并行工具修复等；已知残差与验证记录见 [docs/PARITY.md](docs/PARITY.md)。
 
-**离线验证：** 1345 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
+**离线验证：** 1353 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
@@ -153,7 +163,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.11
+   @240xu/dsh-codex-replica@0.2.12
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -165,7 +175,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.11 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.12 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -174,7 +184,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.11 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.11 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.12 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -425,7 +435,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.11 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.12 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

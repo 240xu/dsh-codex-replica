@@ -3524,11 +3524,14 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       for (const tool of ordered) {
         const codexNamespace = CODEX_NAMESPACES.get(tool.name)
         const flatNamespace = codexNamespace === undefined ? namespaceForFlatTool(tool.name) : undefined
+        const mcpServer = flatNamespace?.namespace.startsWith('mcp__')
+          ? parseMcpToolName(tool.name)?.server
+          : undefined
         const namespace = codexNamespace ?? (flatNamespace !== undefined
           ? {
             name: flatNamespace.namespace,
             description: flatNamespace.namespace.startsWith('mcp__')
-              ? mcpNamespaceDescription(flatNamespace.namespace)
+              ? mcpNamespaceDescription(flatNamespace.namespace, mcpServer === undefined ? undefined : config.mcpServerInstructions?.[mcpServer])
               : `Tools in the ${flatNamespace.namespace} namespace.`,
           }
           : undefined)

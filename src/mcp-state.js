@@ -16,6 +16,11 @@ export function getMcpServerInstructions(server) {
   return typeof server === 'string' ? instructionsByServer.get(server) : undefined
 }
 
+export function clearMcpServerInstructions(server) {
+  if (typeof server !== 'string' || server.length === 0) return
+  instructionsByServer.delete(server)
+}
+
 export function snapshotMcpServerInstructions() {
   return Object.fromEntries(instructionsByServer)
 }

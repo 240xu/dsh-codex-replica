@@ -68,3 +68,34 @@ test('filtered tool root preserves duplicate candidates for DSH conflict resolut
   root.include({ get: () => { throw new Error('conflict') }, getAll: () => [tool('mcp__s__t'), tool('mcp__s__t')] })
   assert.equal(root.getAll({}).length, 2)
 })
+
+test('filtered tool root admits configured DSH plugin tools while keeping DSH-native internals hidden', () => {
+  const included = [
+    tool('timeline_tree'),
+    tool('timeline_tasks'),
+    tool('timeline_pull'),
+    tool('timeline_read'),
+    tool('timeline_reply'),
+    tool('sidebar_open'),
+    tool('codex_subscription_preferences'),
+    tool('codex_sketch'),
+    tool('chatgpt_connectors_search'),
+    tool('web_fetch'),
+    tool('subagent'),
+    tool('plugin_manager'),
+    tool('team_task_list'),
+    tool('todo_write'),
+  ]
+  const root = createFilteredToolRoot({})
+  root.include({ get: (name) => included.find((item) => item.name === name), getAll: () => included })
+  const names = root.getAll({ id: 'agent' }).map((item) => item.name)
+  for (const name of ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply', 'sidebar_open', 'codex_subscription_preferences', 'codex_sketch', 'chatgpt_connectors_search']) {
+    assert.ok(names.includes(name), name)
+  }
+  for (const name of ['subagent', 'plugin_manager', 'team_task_list', 'todo_write', 'web_fetch']) {
+    assert.equal(names.includes(name), false, name)
+  }
+  const optedIn = createFilteredToolRoot({ extraTools: ['web_fetch'] })
+  optedIn.include({ get: (name) => included.find((item) => item.name === name), getAll: () => included })
+  assert.equal(optedIn.getAll({ id: 'agent' }).some((item) => item.name === 'web_fetch'), true)
+})

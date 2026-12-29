@@ -10,7 +10,7 @@ import { MODEL_PROFILES, profileFor } from '../src/model-profiles.js'
 
 const OFFICIAL_ASTRA_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 
-test('Codex preset tool root hides native dsh-codex-subscription tools but keeps official tools and MCP', () => {
+test('Codex preset tool root admits configured DSH plugin tools while hiding DSH-native internals', () => {
   const root = createFilteredToolRoot({ mcpTools: 'auto' })
   const registry = {
     get(name, scope) {
@@ -21,22 +21,37 @@ test('Codex preset tool root hides native dsh-codex-subscription tools but keeps
         { name: 'codex_image_generate', description: 'subscription native image tool' },
         { name: 'codex_subscription_preferences', description: 'subscription preferences' },
         { name: 'chatgpt_connector__github', description: 'connector tool' },
+        { name: 'timeline_pull', description: 'timeline tool' },
+        { name: 'sidebar_open', description: 'sidebar tool' },
         { name: 'exec_command', description: 'official exec' },
         { name: 'image_gen__imagegen', description: 'official imagegen' },
         { name: 'mcp__server__tool', description: 'MCP tool' },
+        { name: 'subagent', description: 'DSH native subagent' },
+        { name: 'plugin_manager', description: 'DSH native plugin manager' },
+        { name: 'team_task_list', description: 'DSH native team tasks' },
+        { name: 'bash', description: 'DSH native bash' },
       ]
     },
   }
   root.include(registry)
   assert.deepEqual(root.getAll().map((tool) => tool.name), [
+    'codex_image_generate',
+    'codex_subscription_preferences',
+    'chatgpt_connector__github',
+    'timeline_pull',
+    'sidebar_open',
     'exec_command',
     'image_gen__imagegen',
     'mcp__server__tool',
   ])
-  assert.equal(root.isAdmitted('codex_image_generate'), false)
-  assert.equal(root.isAdmitted('codex_subscription_preferences'), false)
-  assert.equal(root.isAdmitted('chatgpt_connector__github'), false)
+  assert.equal(root.isAdmitted('codex_image_generate'), true)
+  assert.equal(root.isAdmitted('codex_subscription_preferences'), true)
+  assert.equal(root.isAdmitted('chatgpt_connector__github'), true)
   assert.equal(root.isAdmitted('image_gen__imagegen'), true)
+  assert.equal(root.isAdmitted('subagent'), false)
+  assert.equal(root.isAdmitted('plugin_manager'), false)
+  assert.equal(root.isAdmitted('team_task_list'), false)
+  assert.equal(root.isAdmitted('bash'), false)
 })
 
 test('DSH and subscription plugin prompt contexts are dropped from the Codex transcript', () => {

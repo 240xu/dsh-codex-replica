@@ -137,6 +137,9 @@ export function mirrorDshSkills(codexHome, entries = []) {
             mappedEntry.filePath = join(targetDir, basename(entry.filePath) || 'SKILL.md')
             desired.add(safeName)
           }
+        } else {
+          delete mappedEntry.filePath
+          mappedEntry.unmirrored = true
         }
       } else if (typeof entry.content === 'string') {
         ensureMirrorDirectory(targetDir)
@@ -148,9 +151,10 @@ export function mirrorDshSkills(codexHome, entries = []) {
         mappedEntry.unmirrored = true
       }
     } catch {
-      // Fail open: leave unmirrored package entries on the skills-tool
-      // fallback; directory-backed entries retain their original path.
-      if (typeof entry.filePath !== 'string' || entry.filePath.length === 0) mappedEntry.unmirrored = true
+      // Fail open to the skills-tool fallback rather than exposing an
+      // unmirrored host path that may be unreadable.
+      delete mappedEntry.filePath
+      mappedEntry.unmirrored = true
     }
     mapped.push(mappedEntry)
   }
@@ -158,7 +162,21 @@ export function mirrorDshSkills(codexHome, entries = []) {
     if (existsSync(root)) {
       for (const name of readdirSync(root)) {
         if (desired.has(name)) continue
-        removeEntry(join(root, name))
+        const target = join(root, name)
+        try {
+          const info = lstatSync(target)
+          // Sessions sharing one CODEX_HOME may have different skill sets.
+          // Keep valid entries that this snapshot does not know about; only
+          // prune entries that are clearly broken (dangling links or mirror
+          // directories without a SKILL.md).
+          if (info.isSymbolicLink()) {
+            if (!existsSync(target)) removeEntry(target)
+          } else if (info.isDirectory() && !existsSync(join(target, 'SKILL.md'))) {
+            removeEntry(target)
+          }
+        } catch {
+          // Keep entries whose state cannot be inspected safely.
+        }
       }
     }
   } catch {
