@@ -54,7 +54,7 @@ import {
   defaultAgentNicknameCandidates,
   reserveAgentNickname,
 } from './agent-nicknames.js'
-import { lookupSubagentPath, rememberExplicitResume, rememberSubagentPath } from './subagent-paths.js'
+import { forgetSubagentPath, lookupSubagentPath, rememberExplicitResume, rememberSubagentPath } from './subagent-paths.js'
 import {
   aliasSubagentProxyAssignment,
   beginSubagentProxyAssignment,
@@ -316,6 +316,41 @@ function invalidAgentIdMessage(target) {
 
 const EXEC_YIELD_DESCRIPTION =
   'Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms.'
+function validateExecCommandArguments(args) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    throw new Error('failed to parse function arguments: invalid type, expected an object for exec_command')
+  }
+  if (!Object.hasOwn(args, 'cmd') || args.cmd === undefined) {
+    throw new Error('failed to parse function arguments: missing field `cmd`')
+  }
+  if (typeof args.cmd !== 'string') {
+    throw new Error('failed to parse function arguments: invalid type, expected a string for `cmd`')
+  }
+  for (const key of ['workdir', 'shell', 'justification']) {
+    if (args[key] !== undefined && typeof args[key] !== 'string') {
+      throw new Error(`failed to parse function arguments: invalid type, expected a string for \`${key}\``)
+    }
+  }
+  for (const key of ['tty', 'login']) {
+    if (args[key] !== undefined && typeof args[key] !== 'boolean') {
+      throw new Error(`failed to parse function arguments: invalid type, expected a boolean for \`${key}\``)
+    }
+  }
+  for (const key of ['yield_time_ms', 'max_output_tokens']) {
+    if (args[key] !== undefined && (typeof args[key] !== 'number' || !Number.isFinite(args[key]))) {
+      throw new Error(`failed to parse function arguments: invalid type, expected a number for \`${key}\``)
+    }
+  }
+  if (args.prefix_rule !== undefined
+    && (!Array.isArray(args.prefix_rule) || args.prefix_rule.some((item) => typeof item !== 'string'))) {
+    throw new Error('failed to parse function arguments: invalid type, expected an array of strings for `prefix_rule`')
+  }
+  if (args.sandbox_permissions !== undefined
+    && args.sandbox_permissions !== 'use_default' && args.sandbox_permissions !== 'require_escalated') {
+    throw new Error('failed to parse function arguments: unknown variant for `sandbox_permissions`')
+  }
+}
+
 const MAX_OUTPUT_TOKENS_DESCRIPTION =
   'Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.'
 
@@ -1540,6 +1575,7 @@ export function registerTools(ctx, config = {}) {
     async execute(args, exec) {
       const rewrite = consumeHookInputRewrite(exec?.callId, exec?.agent?.session?.id ?? exec?.agent?.id)
       const effective = rewrite !== undefined ? { ...args, ...rewrite } : args
+      validateExecCommandArguments(effective)
       const cwd = await resolveCwd(ctx, exec)
       const workdir = effective.workdir ? resolve(cwd, effective.workdir) : cwd
       try {
@@ -3125,22 +3161,29 @@ export function registerTools(ctx, config = {}) {
         if (effectiveEffort !== undefined) {
           agentOptions.reasoningEffort = effectiveEffort
         }
-        const activation = await manager.startActivation({
-          provider,
-          childId: reservedChildId,
-          label: labelText.slice(0, 80),
-          prompt: content,
-          parent: exec.agent,
-          ...(rliteSpawn && dshAgentName !== undefined ? { name: dshAgentName } : {}),
-          ...(provider === 'spawn' ? { agentPreset: 'codex' } : {}),
-          signal: exec.signal,
-          delivery: 'parent',
-          // Codex MultiAgentV2 children may spawn their own children; DSH
-          // enforces concurrency via its own subagent capacity limits. Classic
-          // V1 keeps agent_max_depth=1 so a child cannot spawn further agents.
-          ...(rliteSpawn ? {} : { maxDepth: 1 }),
-          ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
-        })
+        let activation
+        try {
+          activation = await manager.startActivation({
+            provider,
+            childId: reservedChildId,
+            label: labelText.slice(0, 80),
+            prompt: content,
+            parent: exec.agent,
+            ...(rliteSpawn && dshAgentName !== undefined ? { name: dshAgentName } : {}),
+            ...(provider === 'spawn' ? { agentPreset: 'codex' } : {}),
+            signal: exec.signal,
+            delivery: 'parent',
+            // Codex MultiAgentV2 children may spawn their own children; DSH
+            // enforces concurrency via its own subagent capacity limits. Classic
+            // V1 keeps agent_max_depth=1 so a child cannot spawn further agents.
+            ...(rliteSpawn ? {} : { maxDepth: 1 }),
+            ...(Object.keys(agentOptions).length > 0 ? { agentOptions } : {}),
+          })
+        } catch (error) {
+          rememberSpawnedAgentSettings([reservedChildId], {})
+          forgetSubagentPath(reservedChildId)
+          throw error
+        }
         if (rliteSpawn && provider === 'fork') {
           for (const aliasId of [activation.childId, activation.sessionId, activation.childSessionId]) {
             aliasChildFork(aliasId, reservedChildId)
@@ -3148,6 +3191,7 @@ export function registerTools(ctx, config = {}) {
         }
         const entry = {
           activation,
+          reservedChildId,
           name: activation.name,
           parentId: callerId,
           rootId: rootInfo.rootId,
@@ -3475,6 +3519,7 @@ export function registerTools(ctx, config = {}) {
         if (exec.agent === undefined) throw new Error('close_agent requires a calling agent')
         const { targetId, rootInfo } = await resolveAuthorizedTarget(manager, exec, args.target, {
           toolName: 'close_agent',
+          rootError: 'root is not a spawned agent',
         })
         const candidateEntry = multiAgents.get(String(targetId))
         const entry = candidateEntry?.rootId === rootInfo.rootId ? candidateEntry : undefined
@@ -3499,6 +3544,18 @@ export function registerTools(ctx, config = {}) {
         visit(String(targetId))
         for (const id of targets.reverse()) {
           const owned = multiAgents.get(id)
+          const pathAliases = new Set([
+            id,
+            owned?.reservedChildId,
+            owned?.activation?.childId,
+            owned?.activation?.sessionId,
+            owned?.activation?.childSessionId,
+            owned?.activation?.handle?.agent?.id,
+            owned?.activation?.handle?.agent?.session?.id,
+          ])
+          for (const alias of pathAliases) {
+            if (alias !== undefined && alias !== null) forgetSubagentPath(alias)
+          }
           if (owned === undefined) continue
           try { owned.disposeEvents?.() } catch { /* ignore */ }
           if (owned.handle !== undefined) await owned.handle.dispose()
@@ -4083,9 +4140,24 @@ export function registerTools(ctx, config = {}) {
       if (userQuestions === undefined) {
         throw new Error('request_user_input requires the userQuestions service in this composition')
       }
-      const rawQuestions = Array.isArray(args.questions) ? args.questions : []
+      if (args === null || typeof args !== 'object' || Array.isArray(args)
+        || !Array.isArray(args.questions) || args.questions.length === 0) {
+        throw new Error('questions must not be empty')
+      }
+      const rawQuestions = args.questions
       for (const question of rawQuestions) {
-        if (!Array.isArray(question?.options) || question.options.length === 0) {
+        if (question === null || typeof question !== 'object' || Array.isArray(question)) {
+          throw new Error('request_user_input requires question objects')
+        }
+        for (const key of ['id', 'header', 'question']) {
+          if (typeof question[key] !== 'string' || question[key].trim().length === 0) {
+            throw new Error(`request_user_input requires a non-empty ${key}`)
+          }
+        }
+        if (!Array.isArray(question.options) || question.options.length === 0
+          || question.options.some((option) => option === null || typeof option !== 'object'
+            || typeof option.label !== 'string' || option.label.trim().length === 0
+            || (option.description !== undefined && typeof option.description !== 'string'))) {
           throw new Error('request_user_input requires non-empty options for every question')
         }
       }

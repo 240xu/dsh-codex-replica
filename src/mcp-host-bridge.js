@@ -232,8 +232,6 @@ function needsSdkToolResultSanitization(result) {
   return false
 }
 
-const expandedTransports = new WeakSet()
-
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -352,6 +350,36 @@ export function patchHostMcpModule(module) {
   }
 
   const als = new AsyncLocalStorage()
+  const SCOPED_TRANSPORTS = Symbol('codex-replica.mcp.scoped-transports')
+  const transportState = new WeakMap()
+  const retainScopedTransport = (store, transport) => {
+    if (store === null || typeof store !== 'object' || transport === null || typeof transport !== 'object') return
+    let transports = store[SCOPED_TRANSPORTS]
+    if (transports === undefined) {
+      transports = new Set()
+      store[SCOPED_TRANSPORTS] = transports
+    }
+    if (transports.has(transport)) return
+    const original = transport.onmessage
+    if (typeof original !== 'function') return
+    const wrapper = wrapTransportOnMessage(transport, original)
+    transportState.set(transport, { original, wrapper })
+    transport.onmessage = wrapper
+    transports.add(transport)
+  }
+  const releaseScopedTransports = (store) => {
+    const transports = store !== null && typeof store === 'object' ? store[SCOPED_TRANSPORTS] : undefined
+    if (transports === undefined) return
+    for (const transport of transports) {
+      const state = transportState.get(transport)
+      if (state === undefined) continue
+      transportState.delete(transport)
+      if (typeof transport.onmessage === 'function' && transport.onmessage === state.wrapper) {
+        transport.onmessage = state.original
+      }
+    }
+    transports.clear()
+  }
   const basePrototype = Object.getPrototypeOf(prototype)
   const originalResolveCodec = typeof prototype._resolveOutboundCodec === 'function'
     ? prototype._resolveOutboundCodec
@@ -362,11 +390,7 @@ export function patchHostMcpModule(module) {
     const codec = originalResolveCodec.call(this, method)
     const store = als.getStore()
     if (store !== undefined && this?._transport !== null && typeof this._transport === 'object') {
-      const transport = this._transport
-      if (!expandedTransports.has(transport) && typeof transport.onmessage === 'function') {
-        transport.onmessage = wrapTransportOnMessage(transport, transport.onmessage)
-        expandedTransports.add(transport)
-      }
+      retainScopedTransport(store, this._transport)
     }
     if (store !== undefined && (method === 'resources/list'
       || method === 'resources/templates/list' || method === 'resources/read')) {
@@ -422,7 +446,17 @@ export function patchHostMcpModule(module) {
     }
   }
 
-  const state = { als, rawToolsByName: new Map() }
+  const state = {
+    als,
+    rawToolsByName: new Map(),
+    async runScoped(store, fn) {
+      try {
+        return await als.run(store, fn)
+      } finally {
+        releaseScopedTransports(store)
+      }
+    },
+  }
   latestBridgeState = state
 
   const originalListTools = prototype.listTools

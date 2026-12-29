@@ -399,6 +399,34 @@ test('hook additional context is truncated and spilled past the 2500-token budge
   }
 })
 
+test('hook session events redact credentials from command ids, stderr, and warnings', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-redact-'))
+  const events = []
+  const session = { append(type, data) { events.push({ type, data }) } }
+  try {
+    const failing = parseHooksConfig({
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: "printf 'Authorization: Bearer sk-%s' abcdefghijklmnop >&2; exit 1" }] }],
+      },
+    })
+    await runHookEvent(failing, 'SessionStart', { hook_event_name: 'SessionStart' }, { cwd: dir, session })
+    const warningConfig = parseHooksConfig({
+      hooks: {
+        SessionStart: [{ hooks: [{ type: 'command', command: `printf '{"systemMessage":"Authorization: Bearer sk-abcdefghijklmnop"}'` }] }],
+      },
+    })
+    await runHookEvent(warningConfig, 'SessionStart', { hook_event_name: 'SessionStart' }, { cwd: dir, session })
+    const serialized = JSON.stringify(events)
+    assert.equal(serialized.includes('sk-abcdefghijklmnop'), false)
+    const resultEvent = events.find((event) => event.type === 'hook/result' && typeof event.data?.stderrSummary === 'string')
+    assert.match(resultEvent.data.stderrSummary, /REDACTED/)
+    const warningEvent = events.find((event) => event.type === 'hook/result' && typeof event.data?.warning === 'string')
+    assert.match(warningEvent.data.warning, /REDACTED/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('hook output parsing is fail-closed, parses messages and records session events', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-hooks-'))
   const runScript = (command, event = 'SessionStart', extra = {}) => {

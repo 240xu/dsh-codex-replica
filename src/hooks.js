@@ -16,6 +16,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { hookChildEnv } from './env.js'
+import { redactSecrets } from './redaction.js'
 import {
   discoverPluginHookSources,
   legacyPluginTrustPath,
@@ -2743,7 +2744,19 @@ export async function runHookEvent(config, event, payload, options) {
   const hookTurn = typeof options?.turn === 'number' && Number.isSafeInteger(options.turn) && options.turn >= 0
     ? options.turn
     : 0
-  const handlerIdFor = (hook) => hook.type === 'mcp_tool' ? `${hook.server}/${hook.tool}` : hook.command
+  const redactHookText = (value, hook) => {
+    let text = String(value ?? '')
+    for (const [key, secret] of Object.entries(hook?.env ?? {})) {
+      if (typeof secret !== 'string' || secret.length < 4) continue
+      if (!/(?:TOKEN|KEY|SECRET|PASS|AUTH|CREDENTIAL)/i.test(key)) continue
+      text = text.replaceAll(secret, '[REDACTED]')
+    }
+    return redactSecrets(text)
+  }
+  const handlerIdFor = (hook) => redactHookText(
+    hook.type === 'mcp_tool' ? `${hook.server}/${hook.tool}` : hook.command,
+    hook,
+  )
   const recordInvoked = (hook) => recordHookSessionEvent(options, 'hook/invoked', {
     turn: hookTurn,
     point: event,
@@ -2760,10 +2773,10 @@ export async function runHookEvent(config, event, payload, options) {
       durationMs: Math.max(0, Math.round(durationMs)),
     }
     if (typeof result.exitCode === 'number') data.exitCode = result.exitCode
-    const stderr = String(result.stderr ?? '').trim()
+    const stderr = redactHookText(String(result.stderr ?? '').trim(), hook)
     if (stderr.length > 0) data.stderrSummary = stderr.slice(0, 500)
     if (typeof parsed.systemMessage === 'string' && parsed.systemMessage.length > 0) {
-      data.warning = parsed.systemMessage
+      data.warning = redactHookText(parsed.systemMessage, hook)
     }
     recordHookSessionEvent(options, 'hook/result', data)
   }

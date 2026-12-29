@@ -2099,7 +2099,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 
 ### 验证记录
 
-- 离线全量测试：**1339/1339 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+- 离线全量测试：**1345/1345 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
   **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
 - DSH **0.4.0-rc.1** 双宿主兼容验收（`engines.dsh` 为 `^0.3.0-rc.3 || ^0.4.0-rc.1`，
   全部在隔离临时目录与隔离 `DSH_HOME` 运行，未改线上 profile / 服务）：
@@ -2149,6 +2149,15 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.11 三轮子系统深度审计修复验收（2026-12-29）：
+  - MCP：scoped transport onmessage 生命周期隔离并在调用结束/异常后恢复，宿主原生 MCP 连接不再被永久兜底应答；
+    legacy initialize 全局对齐仍为共享连接架构的已知限制。
+  - Hooks：hook/invoked handlerId、hook/result stderrSummary/warning 脱敏（含秘密 env 值）。
+  - 工具：close_agent 拒绝 root 目标并清理全部路径别名（含 reservedChildId）、spawn 失败回滚、exec_command 严格
+    参数校验、request_user_input 问题/选项校验。
+  - 图片/状态：引用图片先 stat 限流再读、generated_images 父链符号链接拒绝、Token Budget 状态 Map LRU 有界。
+  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1345/1345 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3，parity PASS；
+    0.2.10 在干净 0.3/0.4 profile 从 npm tarball 启动并验证 bridge 路由 200（0.2.11 为纯增量修复）。
 - 0.2.10 二轮回归与残留修复验收（2026-12-29）：
   - 网络/协议：非法 Content-Length 拒绝、HEAD 无体、IP 字面量不发 SNI、未知堆叠编码透传、
     URLSearchParams 自动 Content-Type、CONNECT head 保留、HTTP/1.0/1.1 状态行；真实本地 TLS/代理测试覆盖。
@@ -2160,7 +2169,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
     children.json 历史会话门控、legacy 凭据读取错误传播、vault 读取失败 fail-closed、schemeless proxy 归一、
     图片直调撤销标记、UNKNOWN_MODEL 结构化 failure、captureFile 防符号链接/O_NOFOLLOW、listModels effort 一致、
     宿主归因加载错误传播。
-  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1339/1339 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3，parity PASS。
+  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1345/1345 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3，parity PASS。
 - 0.2.9 多项交叉验证修复验收（2026-12-28/29）：
   - 网络/代理：CONNECT/TLS/响应头超时、64 MiB 响应文本与流清理、TLS Abort 泄漏、Content-Length/chunked 严格校验、
     1xx/128 KiB 头限制、多层 Content-Encoding、SSE 终态停止与 CR 换行、空 Retry-After、非 200 错误体超时、
@@ -2176,7 +2185,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - DSH 归因/0.4：realpath + DSH_INSTALL_DIR 解析、符号链接启动与显式 userAgent 仍保留归因；parity 比较
     排除 DSH 归因附加段；`officialModelProfiles:false` 不再套用官方 effort/RLite/verbosity 并应用绑定
     reasoningEffort；`reviewModel` 受 allowlist 约束。
-  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1339/1339 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3。
+  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1345/1345 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3。
 - 0.2.8 严格兼容与增强验收（2026-12-28/29）：
   - DSH 0.4.0-rc.1：`purpose: 'translation'` 纳入 auxiliary，不再注入 Codex 角色/工具上下文；
     `llm/adapters-updated` 时重新同步上游 `retryPolicy`（覆盖注册顺序晚于上游的情况）；隔离的
@@ -2290,4 +2299,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1339 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1345 passing)

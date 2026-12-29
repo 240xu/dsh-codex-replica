@@ -19,6 +19,7 @@ let runtimeTokenBudgetConfig
 let runtimeTokenBudgetRawConfig
 let runtimeCompactionPolicy = normalizeCompactionPolicyConfig({})
 const sessionStates = new Map()
+const MAX_SESSION_STATES = 4096
 
 export function uuidFrom(seed) {
   return deterministicUuidV7(seed)
@@ -103,6 +104,10 @@ export function tokenBudgetSessionState(sessionId) {
       fallbackClaimed: false,
       newContextRequested: false,
     }
+    while (sessionStates.size >= MAX_SESSION_STATES) sessionStates.delete(sessionStates.keys().next().value)
+    sessionStates.set(key, state)
+  } else {
+    sessionStates.delete(key)
     sessionStates.set(key, state)
   }
   return state

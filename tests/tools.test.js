@@ -4114,3 +4114,104 @@ test('view_image enforces image modality and legacy detail validation without sc
     await rm(codexHome, { recursive: true, force: true })
   }
 })
+
+test('close_agent rejects the root target', async () => {
+  const h = makeMultiAgentHarness()
+  const parent = {
+    id: 'root-agent',
+    status: 'running',
+    session: { id: 'root-session', header: { id: 'root-session' } },
+  }
+  await assert.rejects(
+    () => h.tools.get('close_agent').execute({ target: '/root' }, { agent: parent, signal: undefined }),
+    /root is not a spawned agent/,
+  )
+  await assert.rejects(
+    () => h.tools.get('close_agent').execute({ target: 'root-session' }, { agent: parent, signal: undefined }),
+    /root is not a spawned agent/,
+  )
+  assert.equal(h.managerCalls.some((call) => call[0] === 'dispose' || call[0] === 'interrupt'), false)
+  h.dispose()
+})
+
+test('close_agent forgets subagent path aliases so the roster drops closed children', async () => {
+  const { clearSubagentPathsForRoot, listSubagentPaths, subagentRosterLines } = await import('../src/subagent-paths.js')
+  const h = makeMultiAgentHarness()
+  const parent = {
+    id: 'root-agent',
+    status: 'running',
+    session: { id: 'root-session', header: { id: 'root-session' } },
+  }
+  clearSubagentPathsForRoot(parent.session.id)
+  const spawned = JSON.parse(await h.tools.get('spawn_agent').execute(
+    { task_name: 'worker', message: 'hi' },
+    { agent: parent, signal: undefined },
+  ))
+  assert.equal(spawned.task_name, '/root/worker')
+  const workerEntries = () => listSubagentPaths(parent.session.id).filter((entry) => entry.taskPath === '/root/worker')
+  assert.ok(workerEntries().length >= 1)
+  const rosterBefore = subagentRosterLines([parent.session.id], { multiAgentVersion: 'v2' })
+  assert.match(rosterBefore ?? '', /\/root\/worker/)
+  const activation = [...h.activations.values()][0]
+  const closed = JSON.parse(await h.tools.get('close_agent').execute(
+    { target: activation.activation.childId },
+    { agent: parent, signal: undefined },
+  ))
+  assert.ok(closed.previous_status !== undefined)
+  assert.equal(workerEntries().length, 0)
+  assert.equal(subagentRosterLines([parent.session.id], { multiAgentVersion: 'v2' }), undefined)
+  h.dispose()
+})
+
+test('exec_command and request_user_input validate required argument shapes', async () => {
+  const h = makeExecHarness()
+  const exec = { agent: { id: 'a', session: { id: 's' } }, signal: undefined }
+  for (const bad of [{}, { cmd: 123 }, { cmd: 'echo hi', sandbox_permissions: 'require-elevated' }, { cmd: 'echo hi', workdir: 1 }]) {
+    await assert.rejects(
+      () => h.tools.get('exec_command').execute(bad, exec),
+      /failed to parse function arguments/,
+    )
+  }
+  const tools = new Map()
+  const ctx = {
+    tools: { register(def) { tools.set(def.name, def); return () => {} }, getAll() { return [...tools.values()] } },
+    get(name) {
+      if (name === 'userQuestions') return { async ask() { throw new Error('must not ask') } }
+      return undefined
+    },
+    effect() {},
+  }
+  const { resolveMode } = await import('../src/modes.js')
+  registerTools(ctx, { modeOf: (agent) => resolveMode(agent, { modes: new Map() }) })
+  const agent = { id: 'agent-plan', session: { id: 'plan-session', header: { id: 'plan-session' } } }
+  const planTool = tools.get('request_user_input')
+  // A session in plan mode with an empty questions list still fails validation
+  // before asking the host UI.
+  const modes = ctx
+  await assert.rejects(
+    () => planTool.execute({ questions: [] }, { agent, signal: undefined }),
+    /questions must not be empty|cannot be used|unavailable/,
+  )
+  h.dispose()
+})
+
+test('failed spawn_agent activation does not leave a ghost subagent path', async () => {
+  const { clearSubagentPathsForRoot, listSubagentPaths } = await import('../src/subagent-paths.js')
+  const h = makeMultiAgentHarness({
+    manager: {
+      async startActivation() { throw new Error('capacity exceeded') },
+    },
+  })
+  const parent = {
+    id: 'root-agent',
+    status: 'running',
+    session: { id: 'spawn-fail-root', header: { id: 'spawn-fail-root' } },
+  }
+  clearSubagentPathsForRoot(parent.session.id)
+  await assert.rejects(
+    () => h.tools.get('spawn_agent').execute({ task_name: 'ghost', message: 'hi' }, { agent: parent, signal: undefined }),
+    /capacity exceeded/,
+  )
+  assert.equal(listSubagentPaths(parent.session.id).filter((entry) => entry.taskPath === '/root/ghost').length, 0)
+  h.dispose()
+})

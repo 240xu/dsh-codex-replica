@@ -7,7 +7,7 @@
 // {image_url, output_hint} result object.
 
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, extname, isAbsolute, join } from 'node:path'
@@ -281,6 +281,18 @@ async function resolveReferencedImage(path, cwd, signal) {
   if (!isAbsolute(path)) {
     throw new Error(`unable to deserialize arguments: path \`${path}\` must be absolute`)
   }
+  let info
+  try {
+    info = await stat(path)
+  } catch {
+    throw new Error(`unable to read referenced image at \`${path}\`: check that the file exists and the selected environment has read access`)
+  }
+  if (!info.isFile()) {
+    throw new Error(`unable to process referenced image at \`${path}\`: invalid or unsupported image data`)
+  }
+  if (info.size > MAX_REFERENCE_IMAGE_BYTES) {
+    throw new Error(`unable to process referenced image at \`${path}\`: image is too large`)
+  }
   let bytes
   try {
     bytes = await readFile(path, { signal })
@@ -516,10 +528,18 @@ export async function runImageGeneration(rawArgs, deps = {}) {
     const outputPath = join(outputDir, `${sanitizeArtifactPart(callId)}.${format}`)
     let outputHint
     try {
-      await mkdir(outputDir, { recursive: true })
-      const directoryInfo = await lstat(outputDir)
-      if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) {
-        throw new Error('generated image directory is not a real directory')
+      const artifactRoot = join(codexHome, GENERATED_IMAGE_ARTIFACTS_DIR)
+      for (const directory of [codexHome, artifactRoot, outputDir]) {
+        try {
+          await lstat(directory)
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+          await mkdir(directory)
+        }
+        const directoryInfo = await lstat(directory)
+        if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) {
+          throw new Error('generated image directory is not a real directory')
+        }
       }
       await writeFile(outputPath, bytes, { flag: 'wx' })
       const hint = `Generated images are saved to ${outputDir} as ${outputPath} by default.\nIf you need to use a generated image at another path, copy it and leave the original in place unless the user explicitly asks you to delete it.\nThe generated image is already displayed to the user. There is no need to render it in the final response as a Markdown image or file link.`

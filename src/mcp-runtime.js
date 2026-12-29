@@ -438,7 +438,9 @@ export function wrapMcpToolDefinition(definition, knownServers = [], hostContext
         value = await original.execute(args, exec)
       } else {
         store = {}
-        value = await bridge.als.run(store, () => original.execute(args, exec))
+        value = await (typeof bridge.runScoped === 'function'
+          ? bridge.runScoped(store, () => original.execute(args, exec))
+          : bridge.als.run(store, () => original.execute(args, exec)))
       }
     } catch (error) {
       thrown = error
@@ -640,7 +642,9 @@ async function requestResourceFromProvider(provider, request, exec, extraStore =
   let result
   let thrown
   try {
-    result = await bridge.als.run(store, () => provider.request(request, exec))
+    result = await (typeof bridge.runScoped === 'function'
+      ? bridge.runScoped(store, () => provider.request(request, exec))
+      : bridge.als.run(store, () => provider.request(request, exec)))
   } catch (error) {
     thrown = error
   }

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, open, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -601,4 +601,39 @@ test('image generation redacts upstream secrets and reports revoked tokens', asy
   assert.deepEqual(revoked, ['image-access-token'])
   const { isSubscriptionTokenRevoked } = await import('../src/subscription-auth.js')
   assert.equal(isSubscriptionTokenRevoked(undefined, 'image-access-token'), true)
+})
+
+test('imagegen avoids following a symlinked generated_images parent and rejects oversized references before reading', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-imagegen-parent-link-'))
+  const outside = await mkdtemp(join(tmpdir(), 'codex-imagegen-parent-out-'))
+  const base = {
+    sessionId: 's-parent-link',
+    callId: 'call-parent-link',
+    codexHome: root,
+    baseURL: 'https://chatgpt.com/backend-api',
+    auth: { access: 'access-token', accountId: 'acct-1', planType: 'plus' },
+    proxy: new URL('http://127.0.0.1:27891'),
+    signal: new AbortController().signal,
+    fetchImpl: async () => new Response(JSON.stringify({ created: 1, data: [{ b64_json: TINY_PNG }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  }
+  try {
+    await symlink(outside, join(root, 'generated_images'))
+    const linked = await runImageGeneration({ prompt: 'x' }, base)
+    assert.equal(linked.value.output_hint, undefined)
+    assert.equal(existsSync(join(outside, 'call-parent-link.png')), false)
+
+    const huge = join(root, 'huge.png')
+    const handle = await open(huge, 'w')
+    try { await handle.truncate(33 * 1024 * 1024) } finally { await handle.close() }
+    await assert.rejects(
+      () => runImageGeneration({ prompt: 'x', referenced_image_paths: [huge] }, base),
+      /too large/,
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+    await rm(outside, { recursive: true, force: true })
+  }
 })
