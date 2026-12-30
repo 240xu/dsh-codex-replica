@@ -13,6 +13,7 @@ const OFFICIAL_NON_INHERITABLE_ENV_VARS = new Set([
 
 export function isOfficialNonInheritableEnvVar(name) {
   return OFFICIAL_NON_INHERITABLE_ENV_VARS.has(String(name).toUpperCase())
+    || NON_INHERITABLE_ENV_SET.has(String(name).toUpperCase())
 }
 
 // Codex v0.179.0's NON_INHERITABLE_ENV_VARS: launch-context variables that
@@ -100,7 +101,7 @@ export function hookChildEnv({ snapshot, mode = 'scrubbed', extra = {} } = {}) {
   for (const [key, value] of Object.entries({ ...source, ...extra })) {
     if (value === undefined) continue
     if (isOfficialNonInheritableEnvVar(key)) continue
-    if (!official && (SENSITIVE.test(key) || key.toUpperCase().startsWith('DSH_'))) continue
+    if (!official && isScrubbedEnvKey(key)) continue
     env[key] = value
   }
   return env

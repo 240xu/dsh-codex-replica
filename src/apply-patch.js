@@ -2,7 +2,8 @@
 // parser/matcher (which is itself adapted from Codex's rust implementation).
 // Preflight checks every operation before touching the filesystem.
 
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { mkdir, open, readFile, rm, stat } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { applyHunks, parsePatch } from '../vendor/dsh-fs-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
@@ -134,6 +135,19 @@ function resolvedPath(cwd, path) {
   return resolve(cwd, path)
 }
 
+async function writeFileNoFollow(target, content) {
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0)
+  let handle
+  try {
+    handle = await open(target, flags, 0o666)
+    await handle.writeFile(content, 'utf8')
+  } finally {
+    if (handle !== undefined) {
+      try { await handle.close() } catch { /* ignore */ }
+    }
+  }
+}
+
 function verificationError(message) {
   return new Error(`apply_patch verification failed: ${message}`)
 }
@@ -247,6 +261,9 @@ export async function applyCodexPatch(input, cwd, options = {}) {
   for (const item of planned) {
     const { op, source, destination, content, delete: isDelete } = item
     if (isDelete) {
+      // Re-check immediately before the effect so a path swapped after
+      // preflight (symlink) cannot escape the policy.
+      await checkAllowed(source)
       try {
         await rm(source)
       } catch {
@@ -256,10 +273,13 @@ export async function applyCodexPatch(input, cwd, options = {}) {
       continue
     }
     if (op.kind === 'add') {
+      await checkAllowed(source)
       try {
         await mkdir(dirname(source), { recursive: true })
-        await writeFile(source, content, 'utf8')
-      } catch {
+        await checkAllowed(source)
+        await writeFileNoFollow(source, content)
+      } catch (error) {
+        if (/\[sandbox: file access denied under/.test(error?.message ?? '')) throw error
         throw new Error(`Failed to write file ${source}`)
       }
       completed.push({ kind: 'add', path: op.path, line: op.lineNumber })
@@ -267,12 +287,16 @@ export async function applyCodexPatch(input, cwd, options = {}) {
     }
     if (op.kind === 'update') {
       if (destination !== undefined) {
+        await checkAllowed(destination)
         try {
           await mkdir(dirname(destination), { recursive: true })
-          await writeFile(destination, content, 'utf8')
-        } catch {
+          await checkAllowed(destination)
+          await writeFileNoFollow(destination, content)
+        } catch (error) {
+          if (/\[sandbox: file access denied under/.test(error?.message ?? '')) throw error
           throw new Error(`Failed to write file ${destination}`)
         }
+        await checkAllowed(source)
         try {
           await rm(source)
         } catch {
@@ -280,10 +304,13 @@ export async function applyCodexPatch(input, cwd, options = {}) {
         }
         completed.push({ kind: 'update', path: op.moveTo, line: op.lineNumber })
       } else {
+        await checkAllowed(source)
         try {
           await mkdir(dirname(source), { recursive: true })
-          await writeFile(source, content, 'utf8')
-        } catch {
+          await checkAllowed(source)
+          await writeFileNoFollow(source, content)
+        } catch (error) {
+          if (/\[sandbox: file access denied under/.test(error?.message ?? '')) throw error
           throw new Error(`Failed to write file ${source}`)
         }
         completed.push({ kind: 'update', path: op.path, line: op.lineNumber })

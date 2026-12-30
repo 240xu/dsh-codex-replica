@@ -33,7 +33,7 @@ test('filtered tool root admits Codex tools, MCP tools, resource tools, and opts
   assert.ok(names.includes('list_mcp_resources'))
   assert.ok(names.includes('skills__list'))
   assert.ok(names.includes('skills__read'))
-  assert.equal(names.includes('mcp__open-design__load_tools'), false)
+  assert.equal(names.includes('mcp__open-design__load_tools'), true)
   assert.equal(names.includes('subagent'), false)
   assert.equal(names.includes('plugin_manager'), false)
   assert.equal(names.includes('team_task_list'), false)

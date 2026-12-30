@@ -1006,27 +1006,55 @@ function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries,
     const preset = getPresetTransportConfig() ?? {}
     const raw = options.rawConfig ?? {}
     const codexHome = defaultCodexHome(options)
-    const cwd = options.cwd
-      ?? payload?.agent?.session?.header?.cwd
-      ?? raw.cwd
-      ?? process.cwd()
+    let cwd = options.cwd
+    if (typeof cwd !== 'string' || cwd.length === 0) {
+      try {
+        const workingDirectory = ctx?.get?.('workingDirectory')
+        const session = payload?.agent?.session
+        const hostCwd = workingDirectory?.host?.(session)?.cwd
+        const currentCwd = hostCwd ?? workingDirectory?.get?.(session)
+        if (typeof currentCwd === 'string' && currentCwd.length > 0) cwd = currentCwd
+      } catch {
+        // Fall back to the durable session header below.
+      }
+    }
+    if (typeof cwd !== 'string' || cwd.length === 0) {
+      cwd = payload?.agent?.session?.header?.cwd
+        ?? raw.cwd
+        ?? process.cwd()
+    }
     let base = ''
-    if (includeSkills) {
+    {
+      // includeDshSkills:false excludes DSH-provided entries, but CODEX_HOME
+      // host skills remain part of the official Codex skills surface (matching
+      // the bridge route's behavior).
       const includeUsage = true
-      const instructions = buildSkillsInstructions(codexHome, includeUsage, entries, {
+      const skillEntries = includeSkills ? entries : []
+      const requirementsLayers = options.requirementsLayers
+        ?? raw.requirementsLayers
+        ?? preset.requirementsLayers
+      const requirementsPath = options.requirementsPath
+        ?? raw.requirementsPath
+        ?? preset.requirementsPath
+      const instructions = buildSkillsInstructions(codexHome, includeUsage, skillEntries, {
         cwd,
         pathlessHostSkills: options.pathlessHostSkills === true
           || raw.pathlessHostSkills === true
           || raw.features?.pathless_host_skills === true
           || preset.pathlessHostSkills === true,
         trustProject: options.hookOptions?.trustProject === true
-          || raw.hooksTrustProject === true,
-        ...(options.requirementsLayers !== undefined ? { requirementsLayers: options.requirementsLayers } : {}),
-        ...(options.requirementsPath !== undefined ? { requirementsPath: options.requirementsPath } : {}),
+          || raw.hooksTrustProject === true
+          || preset.hooksTrustProject === true,
+        ...(requirementsLayers !== undefined ? { requirementsLayers } : {}),
+        ...(requirementsPath !== undefined ? { requirementsPath } : {}),
         skillReadTool: 'skills__read',
         skillListTool: 'skills__list',
       })
-      if (typeof instructions === 'string' && instructions.trim().length > 0) base = instructions
+      if (typeof instructions === 'string' && instructions.trim().length > 0) {
+        // includeDshSkills:false excludes DSH entries; emit host-only skills
+        // instructions only when a CODEX_HOME/project host skill was found.
+        if (includeSkills || !instructions.includes('- (no skills installed)')) base = instructions
+      }
     }
     const mcp = stockMcpInstructionsBlock(options, payload)
     const combined = [base, mcp?.text].filter((part) => typeof part === 'string' && part.length > 0).join('\n\n')

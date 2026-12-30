@@ -241,6 +241,7 @@ export function reorderTools(tools, order = CODEX_TOOL_ORDER) {
   if (!Array.isArray(tools) || tools.length === 0) return tools
   const rank = new Map(order.map((name, index) => [name, index]))
   return tools
+    .filter((tool) => tool !== null && typeof tool === 'object' && typeof tool.name === 'string')
     .map((tool, index) => ({ tool, index }))
     .sort((left, right) => {
       const leftRank = rank.get(left.tool.name)

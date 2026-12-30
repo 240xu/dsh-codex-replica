@@ -6,9 +6,9 @@
 // upstream templates and enforces the resolved policy before tool effects.
 
 import { readFileSync, realpathSync } from 'node:fs'
-import { lstat, readlink, realpath } from 'node:fs/promises'
+import { lstat, readdir, readlink, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const TEMPLATE_ROOT = fileURLToPath(new URL('../assets/gpt-5.5/permissions/', import.meta.url))
@@ -201,16 +201,21 @@ export function environmentPermissionParts(policy, cwd) {
 }
 
 function isInside(root, target) {
-  if (target === root) return true
-  const prefix = root.endsWith(sep) ? root : `${root}${sep}`
-  return target.startsWith(prefix)
+  const left = process.platform === 'win32' ? String(root).toLowerCase() : root
+  const right = process.platform === 'win32' ? String(target).toLowerCase() : target
+  if (right === left) return true
+  const prefix = left.endsWith(sep) ? left : `${left}${sep}`
+  return right.startsWith(prefix)
 }
 
 async function canonicalPathForComparison(path, depth = 0) {
   if (depth > 40) throw new Error('too many symbolic links in target path')
   const absolute = resolve(path)
-  const parts = absolute.split(sep).filter((part) => part.length > 0)
-  let current = sep
+  // Resolve from the filesystem root (drive root on Windows); splitting on
+  // `sep` and starting at `sep` would turn `C:\\ws` into `\\C:\\ws`.
+  const root = parse(absolute).root
+  const parts = absolute.slice(root.length).split(/[\\/]+/).filter((part) => part.length > 0)
+  let current = root
   for (let index = 0; index < parts.length; index++) {
     const next = join(current, parts[index])
     let info
@@ -274,6 +279,7 @@ export async function assertPathAllowed(policy, target, options = {}) {
   }
   const roots = normalizedWritableRoots(policy, undefined, { includeTemp: true, existingOnly: true })
   if (!roots.some((root) => isInside(root, canonical))) throw denied()
+  const protectedRoots = []
   for (const root of normalizedWorkspaceRoots(policy, undefined)) {
     for (const name of PROTECTED_METADATA_PATHS) {
       const candidate = join(root, name)
@@ -284,7 +290,48 @@ export async function assertPathAllowed(policy, target, options = {}) {
         protectedPath = candidate
       }
       if (isInsideCaseInsensitive(protectedPath, canonical)) throw denied()
+      protectedRoots.push(protectedPath)
     }
+  }
+  // A hard link inside the writable workspace can alias a protected metadata
+  // file (.git/config etc.). Path-based containment cannot see that alias, so
+  // compare inode identities for multiply-linked targets.
+  try {
+    const targetInfo = await lstat(canonical)
+    if (targetInfo.isFile() && targetInfo.nlink > 1) {
+      const wanted = `${targetInfo.dev}:${targetInfo.ino}`
+      const queue = [...protectedRoots]
+      let visited = 0
+      let matched = false
+      while (queue.length > 0 && visited < 10000) {
+        const current = queue.pop()
+        let info
+        try {
+          info = await lstat(current)
+        } catch {
+          continue
+        }
+        visited += 1
+        if (info.isFile()) {
+          if (`${info.dev}:${info.ino}` === wanted) { matched = true; break }
+        } else if (info.isDirectory()) {
+          let entries
+          try {
+            entries = await readdir(current, { withFileTypes: true })
+          } catch {
+            continue
+          }
+          for (const entry of entries) {
+            if (entry.isSymbolicLink()) continue
+            queue.push(join(current, entry.name))
+          }
+        }
+      }
+      if (matched) throw denied()
+    }
+  } catch (error) {
+    if (error?.code === 'SANDBOX_DENIED') throw error
+    // Inability to stat the target (e.g. it does not exist yet) is fine.
   }
 }
 

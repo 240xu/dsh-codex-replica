@@ -4283,6 +4283,10 @@ export function registerHooks(ctx, options = {}) {
     }
     return cachedConfig
   }
+  const isNonCodexPresetAgent = (agent, session = agent?.session) => {
+    const preset = session?.header?.agentPreset ?? agent?.session?.header?.agentPreset
+    return preset !== undefined && preset !== 'codex'
+  }
   const ensureCwd = async (agent, signal) => {
     try {
       if (ctx.workingDirectory !== undefined && agent !== undefined) {
@@ -4297,6 +4301,7 @@ export function registerHooks(ctx, options = {}) {
   ctx.on('approval/request', async (request, next) => {
     const agent = request?.agent
     if (agent === undefined) return next()
+    if (isNonCodexPresetAgent(agent)) return next()
     rememberHookSessionOwner(hookRuntime, agentStateKey(agent))
     const cwd = await ensureCwd(agent, request.signal)
     const config = configFor(cwd)
@@ -4370,6 +4375,7 @@ export function registerHooks(ctx, options = {}) {
     // Spawned subagents dispatch SubagentStart (from subagent/start), not
     // SessionStart; Codex skips SessionStart for subagent sessions.
     if (isSubagentSessionHeader(agent?.session?.header)) return
+    if (isNonCodexPresetAgent(agent)) return
     rememberHookSessionOwner(hookRuntime, agentStateKey(agent))
     const resolvedSource = sessionStartSourceFor(agent, source)
     hookRuntime.queueSessionStartSource(agentStateKey(agent), resolvedSource)
@@ -4444,6 +4450,7 @@ export function registerHooks(ctx, options = {}) {
   // trigger label matches Codex: a manual command carries sourceCommandId.
   ctx.on('session/event', async (session, event) => {
     const type = event?.type
+    if (isNonCodexPresetAgent(undefined, session)) return
     rememberHookSessionOwner(hookRuntime, session?.id)
     if (type === 'turn/start') {
       const sessionId = String(session?.id ?? '')
@@ -4648,6 +4655,7 @@ export function registerHooks(ctx, options = {}) {
       agentRole: info.agentType,
     })
     const parentSession = ctx.get?.('sessions')?.get?.(String(info.parentSessionId))
+    if (isNonCodexPresetAgent(undefined, parentSession)) return
     const parentAgent = agentForSession(ctx, info.parentSessionId)
     const parentPolicy = resolveParentHookPolicy(ctx, parentAgent, parentSession, info.parentSessionId, cwd)
     const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId, {
@@ -4711,6 +4719,7 @@ export function registerHooks(ctx, options = {}) {
   }
 
   ctx.on('agent/pre-step', async (payload, next) => {
+    if (isNonCodexPresetAgent(payload.agent)) return next()
     const stateKeyForStart = agentStateKey(payload.agent)
     rememberHookSessionOwner(hookRuntime, stateKeyForStart)
     const subagentStartReason = hookRuntime.subagentStartBlocked.get(stateKeyForStart)
@@ -4772,7 +4781,7 @@ export function registerHooks(ctx, options = {}) {
         .join('\n')
       : ''
     const promptText = realPromptText.trim().length > 0 ? realPromptText : subagentPromptText
-    if (promptText.trim().length > 0) {
+    if (promptText.trim().length > 0 && (config?.UserPromptSubmit?.length ?? 0) > 0) {
       const modelName = currentModelFor(payload.agent, model, payload.modelSelection)
       const parentPolicy = isSubagent
         ? resolveSubagentParentHookPolicy(ctx, payload.agent, cwd)
@@ -4845,6 +4854,7 @@ export function registerHooks(ctx, options = {}) {
   })
 
   ctx.on('tools/pre-execute', async (exec, next) => {
+    if (isNonCodexPresetAgent(exec.agent)) return next()
     if (exec.name === 'write_stdin' || exec.name === 'tool_search') return next()
     const cwd = await ensureCwd(exec.agent, exec.signal)
     const config = configFor(cwd)
@@ -4853,6 +4863,15 @@ export function registerHooks(ctx, options = {}) {
     const sessionId = agentStateKey(exec.agent)
     rememberHookSessionOwner(hookRuntime, sessionId)
     const payloadCwd = hookToolCwd(exec.name, exec.arguments, cwd)
+    if ((config?.PreToolUse?.length ?? 0) === 0) {
+      rememberPermissionInput(exec.agent, exec.callId, {
+        name: exec.name,
+        args: exec.arguments ?? {},
+        payloadCwd,
+        cwd,
+      })
+      return next()
+    }
     const transcriptPath = await resolveTranscriptPath(ctx, exec.agent?.session?.id ?? exec.agent?.id, {
       ...shadowSnapshotCapture,
       hookOutputDir: options.hookOutputDir,
@@ -4929,6 +4948,7 @@ export function registerHooks(ctx, options = {}) {
   })
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
+    if (isNonCodexPresetAgent(exec.agent)) return next()
     if (exec.name === 'tool_search') return next()
     if (exec.callId !== undefined) pendingPermissionInputs.delete(permissionInputKey(exec.agent, exec.callId))
     rememberHookSessionOwner(hookRuntime, agentStateKey(exec.agent))
@@ -5038,6 +5058,7 @@ export function registerHooks(ctx, options = {}) {
   })
 
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
+    if (isNonCodexPresetAgent(agent)) return
     const cwd = await ensureCwd(agent, signal)
     const config = configFor(cwd)
     const stateKey = agentStateKey(agent)

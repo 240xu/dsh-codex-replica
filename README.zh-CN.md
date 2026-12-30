@@ -25,6 +25,17 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.16
+
+第二轮残余审计、对抗验证与修复：
+
+- **Responses 流式解析修复。** 处理 `response.completed.output` 时按 item id/call_id/output_index 与已流式块对齐，补齐未关闭或未流出的文本/推理/工具调用；修复缺失 `output_index` 的 delta 重复建块、`content`/`summary` 为字符串时抛错、done-only 项被忽略、纯参数 delta 工具调用 finish 原因错为 `stop`、点号 `image_gen.imagegen` 未归一化、`response.failed.status` 字符串丢失以及 `tools:[null]` 导致请求构造崩溃。
+- **apply_patch 安全加固。** 每个操作在写入/删除前重新执行路径策略检查，写入使用 `O_NOFOLLOW` 防最终路径符号链接替换；workspace-write 下拒绝通过硬链接指向受保护元数据（如 `.git/config`）的 inode。原 TOCTOU 与硬链接复现均被阻断。
+- **Stock provider 兼容修复。** 技能 instructions 优先使用当前 workingDirectory（而非会话初始 header.cwd）；透传配置层 `requirementsLayers`/`requirementsPath`；`includeDshSkills:false` 仅排除 DSH 条目，仍按 bridge 语义保留实际存在的 `$CODEX_HOME`/项目宿主技能。
+- **TOML 与 Hooks 安全。** 两个 TOML 解析器拒绝 `__proto__`/`constructor`/`prototype` 路径键，阻断配置加载期原型污染；hook 子进程环境过滤全部 9 个官方不可继承启动变量（official 与 scrubbed 均生效）；SessionStart/UserPromptSubmit/PreToolUse/PostToolUse/Stop/PermissionRequest 等 hooks 仅在 Codex 预设会话运行，标准预设不再触发。
+- **MCP 与性能/平台。** 过滤后的工具根接纳 `mcp__<server>__load_tools` 按需 MCP loader（`mcpTools:'off'` 仍关闭）；无 UserPromptSubmit/PreToolUse 配置时跳过对应的 shadow transcript 物化（PostToolUse/Stop 仍保持测试要求的 shadow 语义）；修复 Windows 盘符根路径 canonical 化与大小写不敏感包含判断；旧单 provider 清理名单补齐 `client_secret`/`access_token`/`refresh_token`/`sourceHeaders`。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1380/1380 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
 ## 本版更新 · v0.2.15
 
 基于 50 路并行专家审计与对抗验证的 0.2.15 修复版：
@@ -198,7 +209,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.15
+   @240xu/dsh-codex-replica@0.2.16
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -210,7 +221,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -219,7 +230,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -471,7 +482,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

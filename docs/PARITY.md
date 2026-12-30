@@ -2156,6 +2156,10 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.16 第二轮残余审计与修复验收（2026-12-30）：
+  - 独立复现并修复：Responses 流式解析 `response.completed.output` 对齐、delta 缺失 output_index、字符串 content/summary、done-only、delta-only tool finish、点号 image_gen、failed 字符串 status、null tools；`apply_patch` 写入前复检 + `O_NOFOLLOW` + 受保护元数据硬链接 inode 拒绝；stock provider 当前 cwd、requirements 透传、`includeDshSkills:false` 宿主技能行为；TOML `__proto__` 原型污染；hook 子进程 9 个不可继承变量过滤与 Codex 预设作用域门控；MCP loader 准入；无 UserPromptSubmit/PreToolUse hooks 时跳过 shadow transcript 物化；Windows 盘符路径 canonical 化与大小写包含；旧单 provider 密钥字段清理。
+  - 双宿主全量单测均 **1380/1380 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS。
+  - 0.2.16 仍保留的残余：旧 stock 会话历史中遗留 `<codex_skills_catalog>` 不重写（仅新注入为最新目录）；`apply_patch` 父目录符号链接替换的残余竞态（Node 无 openat）；exec bwrap 路径的硬链接绕过未单独收口；MCP 工具名净化碰撞、server 名含 `__` 的解析与 on-demand loader 端到端行为未完全验证；技能服务同名遮蔽与系统技能并发安装；桥接设置未知绑定字段持久化；`web_fetch` readiness/私网 wrapper 策略；hooks shadow transcript/config 全量哈希的高开销优化未完成（仅局部跳过）。以上残余不应被解读为已修复。
 - 0.2.15 大规模深度审计与对抗修复验收（2026-12-30）：
   - 50 路专家子代理完成 30 模块审计 + 20 专项对抗验证，根代理逐条筛选并 TDD 修复高优先级问题；新增 `tests/r6-regressions.test.js` 回归覆盖。
   - 双宿主全量单测均 **1371/1371 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS（修复 parity profile 未禁用 `webFetch` 的偏差）。
@@ -2336,4 +2340,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1371 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1380 passing)

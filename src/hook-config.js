@@ -92,19 +92,28 @@ function splitTopLevel(text, separator = ',') {
   return parts
 }
 
+const UNSAFE_TOML_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isUnsafeTomlKey(key) {
+  return typeof key === 'string' && UNSAFE_TOML_KEYS.has(key)
+}
+
 function parseKey(raw) {
   const text = String(raw ?? '').trim()
   if (text.length === 0) return undefined
   if (text.startsWith('"') && text.endsWith('"')) {
     try {
       const parsed = JSON.parse(text)
-      return typeof parsed === 'string' ? parsed : undefined
+      return typeof parsed === 'string' && !isUnsafeTomlKey(parsed) ? parsed : undefined
     } catch {
       return undefined
     }
   }
-  if (text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1)
-  return text
+  if (text.startsWith("'") && text.endsWith("'")) {
+    const value = text.slice(1, -1)
+    return isUnsafeTomlKey(value) ? undefined : value
+  }
+  return isUnsafeTomlKey(text) ? undefined : text
 }
 
 function parsePath(raw) {
@@ -134,6 +143,7 @@ function parsePath(raw) {
   const key = parseKey(current)
   if (key === undefined) return undefined
   parts.push(key)
+  if (parts.some(isUnsafeTomlKey)) return undefined
   return parts
 }
 
@@ -317,7 +327,7 @@ export function parseHooksTomlDocument(text) {
       } else if (key === 'env' && parsed.value !== null && typeof parsed.value === 'object' && !Array.isArray(parsed.value)) {
         const env = {}
         for (const [envKey, envValue] of Object.entries(parsed.value)) {
-          if (typeof envValue === 'string') env[envKey] = envValue
+          if (!isUnsafeTomlKey(envKey) && typeof envValue === 'string') env[envKey] = envValue
         }
         target.env = { ...(target.env ?? {}), ...env }
       }

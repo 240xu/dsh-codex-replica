@@ -131,7 +131,7 @@ export function createFilteredToolRoot(options = {}) {
       if (name === 'codex_image_generate' && officialImageToolAvailable(scope)) return false
       return admitTool === undefined || admitTool(name, scope, { explicit: false }) !== false
     }
-    return mcpEnabled && isMcpToolName(name)
+    return mcpEnabled && (isMcpToolName(name) || isMcpLoaderName(name))
   }
   return {
     register(definition) {

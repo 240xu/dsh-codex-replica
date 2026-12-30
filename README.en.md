@@ -25,6 +25,17 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.16
+
+Second residual audit, adversarial verification, and fix round:
+
+- **Responses streaming fixes.** `response.completed.output` is now aligned with streamed blocks by item id/call_id/output_index, finalizing unclosed or never-streamed text/reasoning/tool items; missing `output_index` deltas reuse the active item block; string `content`/`summary` no longer throws; done-only items are handled; delta-only tool calls finish with `tool-calls`; dotted `image_gen.imagegen` normalizes; string `response.failed.status` is preserved; `tools:[null]` no longer crashes request construction.
+- **apply_patch hardening.** Each operation re-runs the path policy immediately before its filesystem effect and writes with `O_NOFOLLOW`; workspace-write rejects hard links aliasing protected metadata inodes (e.g. `.git/config`). The recorded TOCTOU and hard-link reproductions are now blocked.
+- **Stock provider compatibility.** Skills instructions use the active working directory instead of the initial `header.cwd`; `requirementsLayers`/`requirementsPath` from layer config are passed through; `includeDshSkills:false` excludes only DSH entries while retaining actual `$CODEX_HOME`/project host skills like the bridge route.
+- **TOML and hooks security.** Both TOML parsers reject `__proto__`/`constructor`/`prototype` keys, closing config-load prototype pollution; hook child environments scrub all 9 official non-inheritable launch variables in both official and scrubbed modes; hooks now run only in Codex-preset sessions, not standard-preset sessions.
+- **MCP, performance and platform.** The filtered tool root admits `mcp__<server>__load_tools` on-demand loaders (still disabled with `mcpTools:'off'`); shadow transcript materialization is skipped for UserPromptSubmit/PreToolUse when no hooks are configured (PostToolUse/Stop keep the shadow semantics asserted by tests); Windows drive-root canonicalization and case-insensitive containment are fixed; legacy single-provider cleanup covers `client_secret`/`access_token`/`refresh_token`/`sourceHeaders`.
+- **Verification.** DSH 0.3.0-rc.3 and 0.4.0-rc.1 unit tests: **1380/1380 PASS** both hosts; mock E2E 3/3 (4 flows); host matrix 90/90+1/1; main official parity (gpt-5.5) PASS; MCP parity (`mcp-baseline`, `classic-mcp-redaction`) PASS.
+
 ## What's new · v0.2.15
 
 A 0.2.15 fix release based on 50 parallel expert audits and adversarial verification:
@@ -198,7 +209,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.15
+   @240xu/dsh-codex-replica@0.2.16
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -210,7 +221,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -219,7 +230,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -473,7 +484,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

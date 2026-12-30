@@ -59,6 +59,12 @@ const ROLE_CONFIG_KEYS = new Set([
   'service_tier',
 ])
 
+const UNSAFE_TOML_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isUnsafeTomlKey(key) {
+  return typeof key === 'string' && UNSAFE_TOML_KEYS.has(key)
+}
+
 function parseKeyPath(raw) {
   const parts = []
   let current = ''
@@ -91,7 +97,9 @@ function parseKeyPath(raw) {
     current += char
   }
   parts.push(current.trim())
-  return parts.filter((part) => part.length > 0)
+  const filtered = parts.filter((part) => part.length > 0)
+  if (filtered.some(isUnsafeTomlKey)) return []
+  return filtered
 }
 
 function splitTopLevel(raw, delimiter = ',') {
@@ -186,6 +194,7 @@ function findAssignmentEquals(line) {
 
 function assignPath(object, path, value) {
   if (!Array.isArray(path) || path.length === 0) return
+  if (path.some(isUnsafeTomlKey)) return
   let current = object
   for (const key of path.slice(0, -1)) {
     if (current[key] === null || typeof current[key] !== 'object' || Array.isArray(current[key])) {
@@ -206,6 +215,7 @@ export function parseTomlDocument(text) {
     const header = /^\[(.+)\]$/.exec(line)
     if (header !== null && !line.startsWith('[[')) {
       const path = parseKeyPath(header[1])
+      if (path.length === 0 || path.some(isUnsafeTomlKey)) continue
       current = root
       for (const key of path) {
         if (current[key] === null || typeof current[key] !== 'object' || Array.isArray(current[key])) {
@@ -218,6 +228,7 @@ export function parseTomlDocument(text) {
     const equals = findAssignmentEquals(line)
     if (equals === -1) continue
     const path = parseKeyPath(line.slice(0, equals))
+    if (path.length === 0 || path.some(isUnsafeTomlKey)) continue
     let rawValue = line.slice(equals + 1).trim()
     let depth = bracketDelta(rawValue)
     while (depth > 0 && index + 1 < lines.length) {
@@ -255,6 +266,7 @@ function mergeConfigObjects(base, overlay) {
   if (overlay === null || typeof overlay !== 'object' || Array.isArray(overlay)) return overlay
   const result = base !== null && typeof base === 'object' && !Array.isArray(base) ? { ...base } : {}
   for (const [key, value] of Object.entries(overlay)) {
+    if (isUnsafeTomlKey(key)) continue
     if (value !== null && typeof value === 'object' && !Array.isArray(value)
       && result[key] !== null && typeof result[key] === 'object' && !Array.isArray(result[key])) {
       result[key] = mergeConfigObjects(result[key], value)

@@ -3463,7 +3463,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     let ordered = reorderTools(
       options.tools ?? [],
       modelProfile?.synthetic === true ? SYNTHETIC_TOOL_ORDER : undefined,
-    ).filter((tool) => !RLITE_ONLY_TOOLS.has(tool.name))
+    ).filter((tool) => tool !== null && typeof tool === 'object' && typeof tool.name === 'string' && !RLITE_ONLY_TOOLS.has(tool.name))
     if (mcpToolMode(config) !== 'off') {
       ordered = ordered.map((tool) => {
         if (!isMcpResourceToolName(tool?.name)) return tool
@@ -5020,6 +5020,9 @@ export async function* streamResponses(ctx, options, config = {}) {
   let compactionResponseRemembered = false
   let sawToolCall = false
   let sawOutputItem = false
+  const activeIndexByItemId = new Map()
+  const activeItemById = new Map()
+  let lastOutputIndex
   const advanceCompactionWindow = () => {
     if (options.purpose !== 'compaction') return
     const sessionState = ensureSessionState(config, options.sessionId)
@@ -5056,6 +5059,7 @@ export async function* streamResponses(ctx, options, config = {}) {
         const [, prefix, member] = dotted
         if (FLAT_NAMESPACE_PREFIXES.has(prefix)) name = member
         else if (prefix === 'skills') name = `skills__${member}`
+        else if (prefix === 'image_gen') name = `image_gen__${member}`
         else if (prefix.startsWith('mcp__')) {
           name = resolveMcpToolCallName(mcpToolDefinitions, prefix, member, { lookup: mcpToolLookup })
             ?? `${prefix}__${member}`
@@ -5082,8 +5086,44 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     return name
   }
+  const normalizeOutputIndex = (value) => {
+    if (Number.isInteger(value) && value >= 0) return value
+    if (typeof value === 'string' && /^\d+$/.test(value)) return Number(value)
+    return undefined
+  }
+  const rememberItemIndex = (item, outputIndex) => {
+    const key = normalizeOutputIndex(outputIndex)
+    if (key === undefined) return
+    lastOutputIndex = key
+    for (const id of [item?.id, item?.call_id]) {
+      if (typeof id === 'string' && id.length > 0) {
+        activeIndexByItemId.set(id, key)
+        activeItemById.set(id, item)
+      }
+    }
+  }
+  const activeItemForEvent = (event, item) => {
+    if (item !== null && typeof item === 'object') return item
+    for (const id of [event?.item_id, event?.item?.id, event?.call_id]) {
+      if (typeof id === 'string' && id.length > 0 && activeItemById.has(id)) return activeItemById.get(id)
+    }
+    return undefined
+  }
+  const resolveEventOutputIndex = (event, item) => {
+    const direct = normalizeOutputIndex(event?.output_index)
+    if (direct !== undefined) {
+      rememberItemIndex(item, direct)
+      return direct
+    }
+    for (const id of [event?.item_id, event?.item?.id, event?.call_id, item?.call_id]) {
+      if (typeof id === 'string' && id.length > 0 && activeIndexByItemId.has(id)) return activeIndexByItemId.get(id)
+    }
+    if (lastOutputIndex !== undefined) return lastOutputIndex
+    return 0
+  }
   const ensureBlock = (outputIndex, kind, item) => {
-    let block = blocks.get(outputIndex)
+    const key = normalizeOutputIndex(outputIndex) ?? 0
+    let block = blocks.get(key)
     if (block !== undefined) return block
     const index = nextIndex++
     block = {
@@ -5093,8 +5133,9 @@ export async function* streamResponses(ctx, options, config = {}) {
       name: normalizeToolName(item, undefined),
       text: '',
       item,
+      closed: false,
     }
-    blocks.set(outputIndex, block)
+    blocks.set(key, block)
     return block
   }
   const yieldBlockStart = (block) => {
@@ -5111,6 +5152,11 @@ export async function* streamResponses(ctx, options, config = {}) {
   const rememberReasoning = (index, item) => {
     if (item?.type !== 'reasoning') return
     const numeric = Number.isInteger(index) ? index : reasoningByIndex.size
+    if (typeof item.id === 'string' && item.id.length > 0) {
+      for (const [key, existing] of [...reasoningByIndex.entries()]) {
+        if (existing?.id === item.id && key !== numeric) reasoningByIndex.delete(key)
+      }
+    }
     reasoningByIndex.set(numeric, item)
   }
   const reasoningReplayState = () => {
@@ -5141,6 +5187,122 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     return Object.keys(response).length > 0 ? { response } : undefined
   }
+  const summaryTextOf = (item) => {
+    const summary = item?.summary
+    if (typeof summary === 'string') return summary
+    return Array.isArray(summary) ? summary.map((part) => part?.text ?? '').join('') : ''
+  }
+  const messageTextOf = (item) => {
+    const content = item?.content
+    if (typeof content === 'string') return content
+    return Array.isArray(content) ? content.map((part) => part?.text ?? '').join('') : ''
+  }
+  const outputKindForItem = (item) => {
+    if (item?.type === 'reasoning') return 'reasoning'
+    if (item?.type === 'message') return 'text'
+    if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') return 'tool-call'
+    if (item?.type === 'web_search_call') return 'text'
+    return undefined
+  }
+  const emitBlockEnd = (block, blockValue) => {
+    block.closed = true
+    push({ type: 'block-end', index: block.index, block: blockValue })
+  }
+  const createBlockForItem = (item, outputIndex) => {
+    if (item === null || typeof item !== 'object') return undefined
+    const kind = outputKindForItem(item)
+    if (kind === undefined) {
+      if (item.type === 'image_generation_call') rememberImageGenerationItem(item)
+      return undefined
+    }
+    if (kind === 'tool-call') {
+      sawToolCall = true
+      rememberToolItem(item)
+    } else if (item.type === 'message') {
+      rememberMessageItem(item)
+    } else if (item.type === 'web_search_call') {
+      rememberWebSearchItem(item)
+    } else if (item.type === 'reasoning') {
+      rememberReasoning(outputIndex, item)
+    }
+    const block = ensureBlock(outputIndex, kind, item)
+    if (item.type === 'web_search_call') block.webSearch = true
+    push(yieldBlockStart(block))
+    return block
+  }
+  const finishBlockWithItem = (block, item, outputIndex) => {
+    if (block === undefined || block.closed || item === null || typeof item !== 'object') return false
+    if (block.kind === 'reasoning') {
+      rememberReasoning(outputIndex, item)
+      const full = summaryTextOf(item) || block.text
+      block.text = full
+      emitBlockEnd(block, { type: 'reasoning', text: full })
+      return true
+    }
+    if (block.kind === 'text' && (block.webSearch === true || item.type === 'web_search_call')) {
+      rememberWebSearchItem(item)
+      const full = webSearchText(item)
+      block.text = full
+      recordStreamEvent(config.captureFile, { item })
+      emitBlockEnd(block, { type: 'text', text: full })
+      return true
+    }
+    if (block.kind === 'text') {
+      rememberMessageItem(item)
+      const full = messageTextOf(item) || block.text
+      block.text = full
+      emitBlockEnd(block, { type: 'text', text: full })
+      return true
+    }
+    if (block.kind === 'tool-call') {
+      sawToolCall = true
+      rememberToolItem(item)
+      if (item.type === 'tool_search_call') {
+        const args = typeof item.arguments === 'string'
+          ? item.arguments
+          : JSON.stringify(item.arguments ?? {})
+        block.text = args
+        emitBlockEnd(block, {
+          type: 'tool-call',
+          id: String(item.call_id ?? item.id ?? block.id),
+          name: String(item.name ?? 'tool_search'),
+          arguments: args,
+        })
+      } else if (item.type === 'custom_tool_call') {
+        const rawInput = String(item.input ?? block.text ?? '')
+        const args = JSON.stringify({ input: rawInput })
+        block.text = args
+        emitBlockEnd(block, {
+          type: 'tool-call',
+          id: String(item.call_id ?? block.id),
+          name: normalizeToolName(item, block.name),
+          arguments: args,
+        })
+      } else {
+        const args = String(item.arguments ?? block.text ?? '{}')
+        rememberModelToolArgumentError(options.sessionId, String(item.call_id ?? block.id), args)
+        block.text = args
+        emitBlockEnd(block, {
+          type: 'tool-call',
+          id: String(item.call_id ?? block.id),
+          name: normalizeToolName(item, block.name),
+          arguments: args,
+        })
+      }
+      return true
+    }
+    return false
+  }
+  const emitOutputItemFallback = (item, outputIndex) => {
+    if (item === null || typeof item !== 'object') return
+    rememberOutputOrder(item, outputIndex)
+    if (item.type === 'image_generation_call') {
+      rememberImageGenerationItem(item)
+      return
+    }
+    const block = createBlockForItem(item, outputIndex)
+    if (block !== undefined) finishBlockWithItem(block, item, outputIndex)
+  }
   // Some compatible endpoints only return the final items in
   // `response.output` without streaming output_item events. Synthesize the
   // same blocks the per-item stream path would have produced.
@@ -5149,91 +5311,27 @@ export async function* streamResponses(ctx, options, config = {}) {
     const block = ensureBlock(0, 'reasoning', { id: 'image-generation-output' })
     push(yieldBlockStart(block))
     block.text = ''
-    push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: '' } })
+    emitBlockEnd(block, { type: 'reasoning', text: '' })
   }
-  const emitResponseOutputFallback = (outputItems) => {
-    for (const [position, item] of outputItems.entries()) {
-      if (item === null || typeof item !== 'object') continue
-      const outputIndex = Number.isInteger(item.output_index) ? item.output_index : position
-      rememberOutputOrder(item, outputIndex)
-      if (item.type === 'reasoning') {
-        const block = ensureBlock(outputIndex, 'reasoning', item)
-        rememberReasoning(outputIndex, item)
-        push(yieldBlockStart(block))
-        const full = (item.summary ?? []).map((part) => part.text ?? '').join('')
-        block.text = full
-        push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: full } })
-      } else if (item.type === 'message') {
-        rememberMessageItem(item)
-        const block = ensureBlock(outputIndex, 'text', item)
-        push(yieldBlockStart(block))
-        const full = typeof item.content === 'string'
-          ? item.content
-          : (item.content ?? []).map((part) => part.text ?? '').join('')
-        block.text = full
-        push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
-      } else if (item.type === 'function_call' || item.type === 'custom_tool_call' || item.type === 'tool_search_call') {
-        sawToolCall = true
-        rememberToolItem(item)
-        const block = ensureBlock(outputIndex, 'tool-call', item)
-        push(yieldBlockStart(block))
-        if (item.type === 'tool_search_call') {
-          const args = typeof item.arguments === 'string'
-            ? item.arguments
-            : JSON.stringify(item.arguments ?? {})
-          block.text = args
-          push({
-            type: 'block-end',
-            index: block.index,
-            block: {
-              type: 'tool-call',
-              id: String(item.call_id ?? item.id ?? block.id),
-              name: String(item.name ?? 'tool_search'),
-              arguments: args,
-            },
-          })
-        } else if (item.type === 'custom_tool_call') {
-          const rawInput = String(item.input ?? '')
-          const args = JSON.stringify({ input: rawInput })
-          block.text = args
-          push({
-            type: 'block-end',
-            index: block.index,
-            block: {
-              type: 'tool-call',
-              id: String(item.call_id ?? block.id),
-              name: normalizeToolName(item, block.name),
-              arguments: args,
-            },
-          })
-        } else {
-          const args = String(item.arguments ?? '{}')
-          rememberModelToolArgumentError(options.sessionId, String(item.call_id ?? block.id), args)
-          block.text = args
-          push({
-            type: 'block-end',
-            index: block.index,
-            block: {
-              type: 'tool-call',
-              id: String(item.call_id ?? block.id),
-              name: normalizeToolName(item, block.name),
-              arguments: args,
-            },
-          })
-        }
-      } else if (item.type === 'web_search_call') {
-        rememberWebSearchItem(item)
-        const block = ensureBlock(outputIndex, 'text', item)
-        block.webSearch = true
-        push(yieldBlockStart(block))
-        const full = webSearchText(item)
-        block.text = full
-        recordStreamEvent(config.captureFile, { item })
-        push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
-      } else if (item.type === 'image_generation_call') {
-        rememberImageGenerationItem(item)
-      }
+  const resolveCompletedTarget = (item, position) => {
+    for (const [key, block] of blocks.entries()) {
+      const matchesId = typeof item.id === 'string' && item.id.length > 0
+        && (block.item?.id === item.id || block.id === item.id)
+      const matchesCall = typeof item.call_id === 'string' && item.call_id.length > 0 && block.id === item.call_id
+      if (matchesId || matchesCall) return { index: key, block }
     }
+    let index = Number.isInteger(item.output_index) ? item.output_index : position
+    const block = blocks.get(index)
+    if (block === undefined) return { index, block: undefined }
+    const itemKind = outputKindForItem(item)
+    if (itemKind === undefined) return { index, block }
+    if (block.closed && block.kind === itemKind) return { index, block, skip: true }
+    if (block.kind !== itemKind) {
+      let next = 0
+      while (blocks.has(next)) next += 1
+      return { index: next, block: undefined }
+    }
+    return { index, block }
   }
   let stop = false
   const handleEvent = (event) => {
@@ -5249,37 +5347,47 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     if (type === 'response.output_item.added') {
       const item = event.item
-      rememberOutputOrder(item, event.output_index)
+      const outputIndex = resolveEventOutputIndex(event, item)
+      rememberOutputOrder(item, outputIndex)
       if (item?.type === 'reasoning') {
-        const block = ensureBlock(event.output_index, 'reasoning', item)
+        const block = ensureBlock(outputIndex, 'reasoning', item)
         push(yieldBlockStart(block))
       } else if (item?.type === 'message') {
-        const block = ensureBlock(event.output_index, 'text', item)
+        const block = ensureBlock(outputIndex, 'text', item)
         push(yieldBlockStart(block))
       } else if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
         sawToolCall = true
         rememberToolItem(item)
-        const block = ensureBlock(event.output_index, 'tool-call', item)
+        const block = ensureBlock(outputIndex, 'tool-call', item)
         push(yieldBlockStart(block))
       } else if (item?.type === 'web_search_call') {
-        const block = ensureBlock(event.output_index, 'text', item)
+        const block = ensureBlock(outputIndex, 'text', item)
         block.webSearch = true
         push(yieldBlockStart(block))
       }
     } else if (type.startsWith('response.web_search_call.')) {
-      const block = ensureBlock(event.output_index, 'text', event.item)
+      const item = activeItemForEvent(event, event.item)
+      const outputIndex = resolveEventOutputIndex(event, item)
+      const block = ensureBlock(outputIndex, 'text', item)
       block.webSearch = true
-      if (event.item !== undefined) block.item = event.item
+      if (item !== undefined) block.item = item
     } else if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') {
-      const block = ensureBlock(event.output_index, 'reasoning', event.item)
+      const item = activeItemForEvent(event, event.item)
+      const outputIndex = resolveEventOutputIndex(event, item)
+      const block = ensureBlock(outputIndex, 'reasoning', item)
       block.text += event.delta ?? ''
       push({ type: 'reasoning-delta', index: block.index, text: event.delta ?? '' })
     } else if (type === 'response.output_text.delta') {
-      const block = ensureBlock(event.output_index, 'text', event.item)
+      const item = activeItemForEvent(event, event.item)
+      const outputIndex = resolveEventOutputIndex(event, item)
+      const block = ensureBlock(outputIndex, 'text', item)
       block.text += event.delta ?? ''
       push({ type: 'text-delta', index: block.index, text: event.delta ?? '' })
     } else if (type === 'response.function_call_arguments.delta') {
-      const block = ensureBlock(event.output_index, 'tool-call', event.item)
+      const item = activeItemForEvent(event, event.item)
+      const outputIndex = resolveEventOutputIndex(event, item)
+      const block = ensureBlock(outputIndex, 'tool-call', item)
+      sawToolCall = true
       block.text += event.delta ?? ''
       push({
         type: 'tool-call-delta',
@@ -5289,7 +5397,10 @@ export async function* streamResponses(ctx, options, config = {}) {
         argumentsDelta: event.delta ?? '',
       })
     } else if (type === 'response.custom_tool_call_input.delta') {
-      const block = ensureBlock(event.output_index, 'tool-call', event.item)
+      const item = activeItemForEvent(event, event.item)
+      const outputIndex = resolveEventOutputIndex(event, item)
+      const block = ensureBlock(outputIndex, 'tool-call', item)
+      sawToolCall = true
       block.text += event.delta ?? ''
       push({
         type: 'tool-call-delta',
@@ -5300,82 +5411,23 @@ export async function* streamResponses(ctx, options, config = {}) {
       })
     } else if (type === 'response.output_item.done') {
       const item = event.item
-      rememberOutputOrder(item, event.output_index)
+      const outputIndex = resolveEventOutputIndex(event, item)
+      rememberOutputOrder(item, outputIndex)
       if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
         rememberToolItem(item)
       } else if (item?.type === 'web_search_call') {
         rememberWebSearchItem(item)
       } else if (item?.type === 'image_generation_call') {
         rememberImageGenerationItem(item)
-      }
-      let block = blocks.get(event.output_index)
-      if (block === undefined && (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call')) {
-        sawToolCall = true
-        block = ensureBlock(event.output_index, 'tool-call', item)
-        push(yieldBlockStart(block))
-      }
-      if (block === undefined) return
-      if (block.kind === 'reasoning') {
-        rememberReasoning(event.output_index, item)
-        const full = (item?.summary ?? []).map((part) => part.text ?? '').join('') || block.text
-        block.text = full
-        push({ type: 'block-end', index: block.index, block: { type: 'reasoning', text: full } })
-      } else if (block.kind === 'text' && (block.webSearch === true || item?.type === 'web_search_call')) {
-        const full = webSearchText(item)
-        block.text = full
-        recordStreamEvent(config.captureFile, { item })
-        push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
-      } else if (block.kind === 'text') {
+      } else if (item?.type === 'message') {
         rememberMessageItem(item)
-        const full = (item?.content ?? []).map((part) => part.text ?? '').join('') || block.text
-        block.text = full
-        push({ type: 'block-end', index: block.index, block: { type: 'text', text: full } })
-      } else if (block.kind === 'tool-call') {
-        if (item?.type === 'tool_search_call') {
-          const args = typeof item.arguments === 'string'
-            ? item.arguments
-            : JSON.stringify(item.arguments ?? {})
-          block.text = args
-          push({
-            type: 'block-end',
-            index: block.index,
-            block: {
-              type: 'tool-call',
-              id: String(item.call_id ?? item.id ?? block.id),
-              name: String(item.name ?? 'tool_search'),
-              arguments: args,
-            },
-          })
-        } else if (item?.type === 'custom_tool_call') {
-          const rawInput = String(item.input ?? block.text ?? '')
-          const args = JSON.stringify({ input: rawInput })
-          block.text = args
-          push({
-            type: 'block-end',
-            index: block.index,
-            block: {
-              type: 'tool-call',
-              id: String(item.call_id ?? block.id),
-              name: normalizeToolName(item, block.name),
-              arguments: args,
-            },
-          })
-        } else {
-          const args = String(item?.arguments ?? block.text ?? '{}')
-          rememberModelToolArgumentError(options.sessionId, String(item?.call_id ?? block.id), args)
-          block.text = args
-          push({
-            type: 'block-end',
-            index: block.index,
-            block: {
-              type: 'tool-call',
-              id: String(item?.call_id ?? block.id),
-              name: normalizeToolName(item, block.name),
-              arguments: args,
-            },
-          })
-        }
+      } else if (item?.type === 'reasoning') {
+        rememberReasoning(outputIndex, item)
       }
+      let block = blocks.get(outputIndex)
+      if (block === undefined) block = createBlockForItem(item, outputIndex)
+      if (block === undefined) return
+      finishBlockWithItem(block, item, outputIndex)
     } else if (type === 'response.completed' || type === 'response.done' || type === 'response.incomplete') {
       const responseInfo = event.response ?? {}
       if (Array.isArray(responseInfo.output)) {
@@ -5388,8 +5440,17 @@ export async function* streamResponses(ctx, options, config = {}) {
           else if (item?.type === 'image_generation_call') rememberImageGenerationItem(item)
         })
       }
-      if (blocks.size === 0 && !sawToolCall && Array.isArray(responseInfo.output) && responseInfo.output.length > 0) {
-        emitResponseOutputFallback(responseInfo.output)
+      if (Array.isArray(responseInfo.output) && responseInfo.output.length > 0) {
+        for (const [position, item] of responseInfo.output.entries()) {
+          if (item === null || typeof item !== 'object') continue
+          const target = resolveCompletedTarget(item, position)
+          if (target.skip === true) continue
+          if (target.block === undefined) {
+            emitOutputItemFallback(item, target.index)
+          } else if (!target.block.closed) {
+            finishBlockWithItem(target.block, item, target.index)
+          }
+        }
       }
       if (imageGenerationItems.length > 0) ensureImageGenerationCarrierBlock()
       const usage = mapUsage(responseInfo.usage)
@@ -5474,7 +5535,10 @@ export async function* streamResponses(ctx, options, config = {}) {
       const errorCode = event.response?.error?.code
         ?? event.error?.code
         ?? event.code
-      const status = typeof event.response?.status === 'number' ? event.response.status : undefined
+      const rawStatus = event.response?.status
+      const status = typeof rawStatus === 'number' || (typeof rawStatus === 'string' && rawStatus.length > 0)
+        ? rawStatus
+        : undefined
       push(failChunk(message, options.signal, {
         ...(typeof errorCode === 'string' ? { errorCode } : {}),
         ...(status !== undefined ? { status } : {}),
