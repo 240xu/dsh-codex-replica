@@ -11,11 +11,13 @@ import { normalizeEnvironmentTimezone, hostTimeZone } from './environment-timezo
 import { resolveSubscriptionProxyPlan } from './subscription-proxy.js'
 
 const PROXY_TIMEZONE_TTL_MS = 6 * 60 * 60 * 1000
+const LOOKUP_FAILURE_TTL_MS = 60 * 1000
 const LOOKUP_TIMEOUT_MS = 4000
 const MAX_CACHE_ENTRIES = 512
 const MAX_CACHE_AGE_MS = 30 * 24 * 60 * 60 * 1000
 const cache = new Map()
 const sessionTimezones = new Map()
+const failureCache = new Map()
 let diskLoaded = false
 const LOCK_WAIT_MS = 2000
 const LOCK_STALE_MS = 5000
@@ -188,6 +190,10 @@ export async function lookupProxyTimezone(proxy, {
     cache.set(key, cached)
     return cached.timezone
   }
+  const failedAt = failureCache.get(key)
+  if (!force && failedAt !== undefined && now - failedAt < LOOKUP_FAILURE_TTL_MS) {
+    return allowStale ? cached?.timezone : undefined
+  }
   for (const endpoint of LOOKUP_ENDPOINTS) {
     try {
       const signal = AbortSignal.timeout(LOOKUP_TIMEOUT_MS)
@@ -204,6 +210,7 @@ export async function lookupProxyTimezone(proxy, {
           checkedAt: now,
           ...extractMetadata(endpoint, payload),
         })
+        failureCache.delete(key)
         saveDiskCache(env, now)
         return timezone
       }
@@ -211,6 +218,8 @@ export async function lookupProxyTimezone(proxy, {
       // Try the next lookup endpoint or fall back to the stale cached zone.
     }
   }
+  failureCache.set(key, now)
+  while (failureCache.size > MAX_CACHE_ENTRIES) failureCache.delete(failureCache.keys().next().value)
   return allowStale ? cached?.timezone : undefined
 }
 
@@ -248,6 +257,7 @@ export function sessionEnvironmentProxy(sessionId) {
 
 export function resetProxyTimezoneCacheForTest({ reloadDisk = false } = {}) {
   cache.clear()
+  failureCache.clear()
   sessionTimezones.clear()
   diskLoaded = !reloadDisk
 }
@@ -274,6 +284,15 @@ export async function resolveProxyTimezoneForSession(ctx, {
   if (plan.error !== undefined) throw plan.error
   if (proxyMode === 'host') return undefined
   if (native) {
+    if (sessionId !== undefined && sessionId !== null) {
+      const key = String(sessionId)
+      const rememberedEntry = sessionTimezones.get(key)
+      const selectedProxy = normalizeSubscriptionProxyUrl(plan.proxy ?? plan.candidates?.[0])
+      if (rememberedEntry !== undefined
+        && (rememberedEntry.proxy === undefined || selectedProxy === undefined || rememberedEntry.proxy === selectedProxy)) {
+        return rememberedEntry.timezone
+      }
+    }
     for (const candidate of plan.candidates) {
       const timezone = await lookupProxyTimezone(candidate, { env, fetchImpl, allowStale: false })
       if (timezone !== undefined) {

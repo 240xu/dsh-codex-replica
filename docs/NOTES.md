@@ -18,7 +18,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 834 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 1371 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
 - `npm run test:parity:token-budget` — 17 deterministic differential scenarios
   covering classic/RLite token-budget context/tools/guidance, model-owned
   defaults, history-ingest metadata, `get_context_remaining` (including Code
@@ -93,7 +93,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   capture and documented differences only).
 - `python3 scripts/parity-check.py codex-6beeedbf-d30f-4868-83a9-d5e9b0ad2a14 --strict` — exit 0.
 - `assets/gpt-5.5/provenance.json` — 20/20 sha256 entries verified.
-- `assets/gpt-6/provenance.json` — 38/38 asset sha256 entries verified (15 official model profiles, per-model GPT-6 instructions/roles, pinned gpt-6.3-astra tools/role/mode).
+- `assets/gpt-6/provenance.json` — 59/59 asset sha256 entries verified (15 official model profiles, per-model GPT-6 instructions/roles, pinned gpt-6.3-astra tools/role/mode).
 
 ## Settled design decisions
 

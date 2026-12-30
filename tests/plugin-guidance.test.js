@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import {
   appendPluginGuidanceToVariables,
   buildPluginGuidance,
+  CODEX_PLUGIN_GUIDANCE_CLOSE,
+  CODEX_PLUGIN_GUIDANCE_OPEN,
   CODEX_PLUGIN_PROMPT_SECTIONS,
 } from '../src/plugin-guidance.js'
 import { apply as applyHostPlugin } from '../index.js'
@@ -60,17 +62,33 @@ test('plugin guidance captures only Codex-relevant plugin sections and adapts ha
 
 test('appendPluginGuidanceToVariables appends to codex_instructions without mutating the transformed assembly', () => {
   const transformed = { variables: { codex_instructions: 'BASE INSTRUCTIONS', other: 'keep' }, contexts: [] }
-  const result = appendPluginGuidanceToVariables({
-    sections: [{ name: 'timeline:planning', text: '## Task planning with Timeline' }],
-  }, transformed)
-  assert.equal(result.variables.codex_instructions, 'BASE INSTRUCTIONS\n\n## Task planning with Timeline')
+  const assembly = {
+    sections: [
+      { name: 'persona-prefix', complete: true, text: '{{codex_instructions}}' },
+      { name: 'timeline:planning', text: '## Task planning with Timeline' },
+    ],
+  }
+  const result = appendPluginGuidanceToVariables(assembly, transformed)
+  assert.equal(result.variables.codex_instructions, `BASE INSTRUCTIONS\n\n${CODEX_PLUGIN_GUIDANCE_OPEN}\n## Task planning with Timeline\n${CODEX_PLUGIN_GUIDANCE_CLOSE}`)
   assert.equal(result.variables.other, 'keep')
   assert.equal(transformed.variables.codex_instructions, 'BASE INSTRUCTIONS')
   assert.deepEqual(result.contexts, [])
   const untouched = { variables: { codex_instructions: 'BASE' } }
   assert.equal(appendPluginGuidanceToVariables({ sections: [] }, untouched), untouched)
   const noBase = { variables: {} }
-  assert.equal(appendPluginGuidanceToVariables({ sections: [{ name: 'timeline:planning', text: 'GUIDE' }] }, noBase), noBase)
+  assert.equal(appendPluginGuidanceToVariables(assembly, noBase), noBase)
+  const nonComplete = { sections: [{ name: 'timeline:planning', text: 'GUIDE' }] }
+  const duplicateCheck = { variables: { codex_instructions: 'BASE' } }
+  assert.equal(appendPluginGuidanceToVariables(nonComplete, duplicateCheck), duplicateCheck)
+  const subagentResult = appendPluginGuidanceToVariables({
+    sections: [
+      { name: 'persona-prefix', complete: true, text: '{{codex_instructions}}' },
+      { name: 'superpowers:bootstrap', text: BOOTSTRAP },
+      { name: 'timeline:planning', text: '## Task planning with Timeline' },
+    ],
+  }, transformed, { subagent: true })
+  assert.equal(subagentResult.variables.codex_instructions.includes('You have superpowers.'), false)
+  assert.match(subagentResult.variables.codex_instructions, /## Task planning with Timeline/)
 })
 
 test('host plugin assembly hook appends adapted plugin guidance to the Codex instructions variable', async () => {

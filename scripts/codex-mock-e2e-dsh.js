@@ -296,8 +296,8 @@ async function runClassicScenario() {
     const skillsMirrorRoot = join(workRoot, 'codex-home', 'skills', '.dsh-skills')
     const alias = skillAlias(skillsText, skillsMirrorRoot)
     if (!alias) fail(`classic skills roots missing project skill root: ${JSON.stringify(skillsText)}`)
-    if (!new RegExp(`- mock-skill: \\(file: ${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/mock-skill-[0-9a-f]{8}/SKILL\\.md\\)`).test(String(skillsText))) fail(`classic skills catalog missing mock-skill: ${JSON.stringify(skillsText)}`)
-    if (!/- official-plugins: \(file: r\d+\/official-plugins\/SKILL\.md\)/.test(String(skillsText))) fail(`classic skills catalog missing mirrored official-plugins: ${JSON.stringify(skillsText)}`)
+    if (!new RegExp(`- mock-skill: \\(file: ${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/file-mock-skill-[0-9a-f]{8}/SKILL\\.md\\)`).test(String(skillsText))) fail(`classic skills catalog missing mock-skill: ${JSON.stringify(skillsText)}`)
+    if (!/- official-plugins: \(file: r\d+\/content-official-plugins-[0-9a-f]{8}\/SKILL\.md\)/.test(String(skillsText))) fail(`classic skills catalog missing mirrored official-plugins: ${JSON.stringify(skillsText)}`)
     if (JSON.stringify(first).includes('codex_skills_catalog')) fail('classic request leaked the internal codex-skills catalog message')
     if (first.input.some((item) => item.role === 'user' && String(item.content?.[0]?.text).includes('codex_skills_catalog'))) fail('classic request leaked codex-skills as user input')
 
@@ -388,8 +388,8 @@ async function runRliteScenario() {
     const skillsMirrorRoot = join(workRoot, 'codex-home', 'skills', '.dsh-skills')
     const alias = skillAlias(skillsText, skillsMirrorRoot)
     if (!alias) fail(`RLite skills roots missing project skill root: ${JSON.stringify(skillsText)}`)
-    if (!new RegExp(`- mock-skill: \\(file: ${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/mock-skill-[0-9a-f]{8}/SKILL\\.md\\)`).test(String(skillsText))) fail(`RLite skills catalog missing mock-skill: ${JSON.stringify(skillsText)}`)
-    if (!/- official-plugins: \(file: r\d+\/official-plugins\/SKILL\.md\)/.test(String(skillsText))) fail(`RLite skills catalog missing mirrored official-plugins: ${JSON.stringify(skillsText)}`)
+    if (!new RegExp(`- mock-skill: \\(file: ${alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/file-mock-skill-[0-9a-f]{8}/SKILL\\.md\\)`).test(String(skillsText))) fail(`RLite skills catalog missing mock-skill: ${JSON.stringify(skillsText)}`)
+    if (!/- official-plugins: \(file: r\d+\/content-official-plugins-[0-9a-f]{8}\/SKILL\.md\)/.test(String(skillsText))) fail(`RLite skills catalog missing mirrored official-plugins: ${JSON.stringify(skillsText)}`)
     if (first.input.length !== 7) fail(`RLite DSH expected 7 first input items, got ${first.input.length}: ${JSON.stringify(first.input.map((item) => item.role ?? item.type))}`)
 
     const second = requests[1]

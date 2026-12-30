@@ -25,6 +25,19 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.15
+
+A 0.2.15 fix release based on 50 parallel expert audits and adversarial verification:
+
+- **Plugin guidance on every model route.** Preserves `superpowers:bootstrap`, `websearch:research`, and `timeline:planning` when Responses Lite, custom `instructions_template`, or token-window base prompts replace the assembled prompt; avoids duplicate appends with `complete:false`; trims superpowers/websearch guidance for subagents; restores required Timeline and codex-subscription runtime contexts in bridge requests.
+- **MCP and context isolation.** MCP server instructions are now keyed per session so concurrent sessions cannot overwrite or clear each other; on-demand `mcp:<server>:tools` catalogs are ignored; closing tags are escaped in MCP instructions, namespace summaries, and skill paths; forwarding now delivers `<mcp_server_instructions>`.
+- **Forwarding fixes.** Skills/permissions/tools context is appended to the leading system message instead of a DSH-stripped `developer` message; review/subagent blocked tools are filtered together with `toolHistory`; auxiliary requests hide internal DSH contexts; forwarding no longer advertises deferred namespaces it cannot provide.
+- **Web tool hardening.** `web_fetch`/`web_search` enforce a 30s timeout, 200k output cap, untrusted-content notice, HTML-to-text cleanup for fetch, credential-URL rejection, concurrent search queries, 10-source/800-char caps, `llmProvider` routing, and `publishedAt` output.
+- **Tool surface and mirror fixes.** `codex_image_generate` dedupe now checks actual image-tool admission (non-subscription routes keep an image tool); binding `extraTools` are provider-scoped and stale disposers cannot remove newer registrations; skill mirrors refuse symlinked roots, isolate entries by kind plus content/real-directory hash, resolve relative/real paths, and clean temp files; skill catalog paths are tag-escaped.
+- **State and compatibility fixes.** Cold compaction carryover only covers events shadowed by the latest checkpoint; native timezone resolution adds session/negative caches invalidated when the proxy changes; custom model catalogs support profile configs, explicit env no longer leaks host `CODEX_HOME`, empty `instructions_template` is honored, and custom catalog skills-guidance defaults match official behavior; RLite nested tools respect subagent restrictions and `shell_tool:false`; bridge settings redact nested env API-key suffixes.
+- **Test and release baseline.** MCP parity profiles now disable `webFetch`; explicit `pack-npm` staging directories are cleaned first; explicit `CODEX_TEST_TMPDIR` is no longer rejected by the `.git`-ancestor heuristic; 0.2.15 regression tests added; docs corrected where they contradicted 0.2.14 behavior.
+- **Verification.** 0.3.0-rc.3 / 0.4.0-rc.1 unit tests: **1371/1371 PASS** both hosts; mock E2E 3/3 (4 flows); host matrix 90/90+1/1; main official parity PASS; MCP parity (`classic-mcp-redaction`, `mcp-baseline`) PASS.
+
 ## What's new · v0.2.14
 
 Plugin prompt guidance and websearch toolchain alignment:
@@ -112,7 +125,7 @@ Fixes from multiple independent red-team cross-validation passes:
 - **Keeps the simplified settings from 0.2.4.** Choose a source provider and check models; route ID, display name, auth, base URL, credential reference, and protocol shaping are derived automatically under **Advanced settings**. Only ChatGPT Subscription defaults to all models connected; other sources start unselected and disabled, enabling on check and disabling on clear.
 - **Keeps strict protocol and Hooks alignment.** Protocol UUIDv7, Hooks event order and stdin, shadow transcripts, Code Mode, and parallel-tool fixes remain; see [docs/PARITY.md](docs/PARITY.md) for known residuals and verification records.
 
-**Offline verification:** 1366 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
+**Offline verification:** 1241 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
@@ -185,7 +198,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.14
+   @240xu/dsh-codex-replica@0.2.15
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -197,7 +210,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -206,7 +219,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -460,7 +473,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:
@@ -505,7 +518,7 @@ env -i PATH="$PATH" HOME="$(mktemp -d)" node tests/verify-host-matrix.mjs /path/
 
 - **Focused on Codex replication and protocol bridging**: no accounts or credentials are bundled, and the plugin does not take over DSH's login, quota, or model-catalog pages; subscription features reuse `dsh-codex-subscription`.
 - **Fail loudly**: subscription proxy/account failures follow the documented fail-closed chain without silently falling back to direct networking or another paid route; upstream API errors are returned as-is.
-- **Official Codex comparisons**: assets are extracted from pinned official Codex inputs, backed by differential tests, unit tests and 4 mock E2E suites. The `test:parity*` scripts together contain 184 distinct commands.
+- **Official Codex comparisons**: assets are extracted from pinned official Codex inputs, backed by differential tests, unit tests and 3 mock scripts (4 flows) suites. The `test:parity*` scripts together contain 184 distinct commands.
 - **Community project**: not affiliated with or endorsed by DeepSeek or OpenAI; ChatGPT backends, DSH, and official Codex behavior may change independently.
 
 For bug reports and focused compatibility fixes, use [GitHub Issues](https://github.com/240xu/dsh-codex-replica/issues).

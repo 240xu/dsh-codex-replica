@@ -12,7 +12,7 @@ import { installFilteredToolRoot } from './src/tool-root.js'
 import { appendPluginGuidanceToVariables } from './src/plugin-guidance.js'
 import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
 import { getHostMcpBridge } from './src/mcp-host-bridge.js'
-import { replaceMcpServerInstructions } from './src/mcp-state.js'
+import { mcpStateKeysForContext, replaceMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
 import { ensureCodexSystemSkills } from './src/system-skills.js'
@@ -143,20 +143,25 @@ export function apply(ctx, config = {}) {
     // description. Capture them before the complete Codex persona replaces the
     // presentation sections.
     ctx.on('system-prompt/assemble', async (assembly, _context, next) => {
-      const current = {}
+      const current = Object.create(null)
       for (const section of assembly?.sections ?? []) {
         const name = section?.name
         if (typeof name !== 'string' || !name.startsWith('mcp:')) continue
         if (section?.retire === true) continue
         const server = name.slice('mcp:'.length)
+        if (server.length === 0 || server.endsWith(':tools')) continue
         let text = String(section.text ?? '')
+        if (text.startsWith('### On-demand tools from MCP server ')) continue
         const prefix = `### MCP server: ${server}\n\n`
         if (text.startsWith(prefix)) text = text.slice(prefix.length)
         current[server] = text
       }
-      replaceMcpServerInstructions(current)
+      replaceMcpServerInstructions(current, mcpStateKeysForContext(_context))
       const transformed = await next()
-      return appendPluginGuidanceToVariables(assembly, transformed)
+      const header = _context?.agent?.session?.header
+      const subagent = header?.origin === 'subagent'
+        || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+      return appendPluginGuidanceToVariables(assembly, transformed, { subagent })
     })
   }
   const hostSkillsRead = config.hostSkillsRead ?? config.features?.host_skills_read

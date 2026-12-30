@@ -2142,10 +2142,14 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   for (const row of [...fileRows, ...packageRows]) {
     visibleNameCounts.set(row.name, (visibleNameCounts.get(row.name) ?? 0) + 1)
   }
+  const escapePromptPath = (value) => String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
   for (const row of fileRows) {
     if (row.kind === 'host' && pathlessHostSkills) {
       const qualified = (visibleNameCounts.get(row.name) ?? 0) > 1 || isReservedHostReadName(row.name)
-      lines.push(`- ${qualified ? hostReadLocator(row) : row.name}`)
+      lines.push(`- ${qualified ? escapePromptPath(hostReadLocator(row)) : row.name}`)
       continue
     }
     let locator
@@ -2164,7 +2168,7 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
       locator = `${root.name}/${file}`
       usedRoots.add(root.name)
     }
-    lines.push(`- ${row.name}: (file: ${locator})`)
+    lines.push(`- ${row.name}: (file: ${escapePromptPath(locator)})`)
   }
   for (const row of packageRows) {
     lines.push(`- ${row.name}: (package: ${row.name})`)
@@ -2172,10 +2176,10 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
 
   let rootLines = rootPlan
     .filter((root) => usedRoots.has(root.name))
-    .map((root) => `- \`${root.name}\` = \`${root.value}\``)
+    .map((root) => `- \`${root.name}\` = \`${escapePromptPath(root.value)}\``)
   if (rootLines.length === 0 && !pathlessHostSkills) {
     const systemRoot = join(codexHome, 'skills', '.system')
-    rootLines = [`- \`r0\` = \`${systemRoot}\``]
+    rootLines = [`- \`r0\` = \`${escapePromptPath(systemRoot)}\``]
   }
   const available = lines.length > 0 ? lines.join('\n') : '- (no skills installed)'
   const hasPackages = packageRows.length > 0

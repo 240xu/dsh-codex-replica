@@ -132,7 +132,28 @@ export function ensureCompactionCarryover(sessionId, events) {
   const key = String(sessionId ?? '')
   if (key.length === 0) return undefined
   if (carryovers.has(key)) return carryovers.get(key)
-  const messages = computeCompactionCarryover(events)
+  const list = Array.isArray(events) ? events : []
+  // Only events shadowed by the latest compaction checkpoint belong to the
+  // carryover. Post-checkpoint user messages are still visible in the surface
+  // and must not be duplicated around the summary; events replaced by a later
+  // surface operation are shadowed and must not be resurrected.
+  let checkpointIndex = -1
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const event = list[index]
+    if (event?.type === 'user/message'
+      && (event?.data?.source?.kind === 'compact-checkpoint' || event?.data?.message?.source?.kind === 'compact-checkpoint')) {
+      checkpointIndex = index
+      break
+    }
+  }
+  const scope = checkpointIndex === -1 ? list : list.slice(0, checkpointIndex)
+  const replaced = new Set()
+  for (const event of list) {
+    if (!Array.isArray(event?.sourceEventSeqs)) continue
+    for (const seq of event.sourceEventSeqs) replaced.add(seq)
+  }
+  const visibleScope = replaced.size === 0 ? scope : scope.filter((event) => !replaced.has(event?.seq))
+  const messages = computeCompactionCarryover(visibleScope)
   if (messages.length > 0) carryovers.set(key, messages)
   return carryovers.get(key)
 }

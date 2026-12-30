@@ -663,8 +663,7 @@ function overlayGpt6Assets(baseAssets, custom) {
     }
   }
   if (supplied?.has('instructionsTemplate')
-    && typeof custom.profile.instructionsTemplate === 'string'
-    && custom.profile.instructionsTemplate.length > 0) {
+    && typeof custom.profile.instructionsTemplate === 'string') {
     instructions = custom.profile.instructionsTemplate
   }
 

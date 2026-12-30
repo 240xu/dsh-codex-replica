@@ -176,12 +176,13 @@ test('explicit legacy forwarding prepends permissions/skills/tools developer con
     messages: [{ role: 'user', source: { kind: 'user' }, content: [] }],
   })) { /* drain */ }
   const first = seen[0].messages[0]
-  assert.equal(first.role, 'developer')
+  assert.equal(first.role, 'system')
   const text = first.content.map((part) => part.text).join('\n')
   assert.match(text, /<skills_instructions>legacy<\/skills_instructions>/)
   assert.match(text, /<permissions instructions>/)
   assert.match(text, /sandbox_mode/ )
-  assert.match(text, /<tools>/)
+  assert.equal(text.includes('<tools>'), false)
+  assert.equal(seen[0].messages.some((message) => message.role === 'developer'), false)
   assert.equal(seen[0].messages[1].role, 'user')
 })
 
@@ -644,7 +645,7 @@ test('legacy forwarding merges DSH skills from the codex-skills catalog without 
     })) { /* drain */ }
     assert.equal(seen.length, 1)
     const messages = seen[0].messages
-    assert.equal(messages[0].role, 'developer')
+    assert.equal(messages[0].role, 'system')
     const text = messages[0].content.map((part) => part.text).join('\n')
     assert.match(text, /- sys: \(file: r0\/sys\/SKILL\.md\)/)
     assert.match(text, /- demo: \(file: r1\/SKILL\.md\)/)

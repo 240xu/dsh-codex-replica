@@ -7,6 +7,9 @@
 // the Codex tool surface, and append the result to the Codex instructions
 // variable during the `system-prompt/assemble` waterfall.
 
+export const CODEX_PLUGIN_GUIDANCE_OPEN = '<codex_plugin_instructions>'
+export const CODEX_PLUGIN_GUIDANCE_CLOSE = '</codex_plugin_instructions>'
+
 export const CODEX_PLUGIN_PROMPT_SECTIONS = Object.freeze([
   'superpowers:bootstrap',
   'websearch:research',
@@ -65,13 +68,15 @@ export function adaptPluginPromptText(sectionName, text) {
   return text
 }
 
-export function buildPluginGuidance(assembly) {
+export function buildPluginGuidance(assembly, options = {}) {
   const sections = Array.isArray(assembly?.sections) ? assembly.sections : []
+  const subagent = options.subagent === true
   const parts = []
   for (const section of sections) {
     if (section?.retire === true) continue
     const name = section?.name
     if (!CODEX_PLUGIN_PROMPT_SECTION_SET.has(name)) continue
+    if (subagent && (name === 'superpowers:bootstrap' || name === 'websearch:research')) continue
     const raw = typeof section?.text === 'string' ? section.text : ''
     const adapted = adaptPluginPromptText(name, raw).trim()
     if (adapted.length > 0) parts.push(adapted)
@@ -79,18 +84,35 @@ export function buildPluginGuidance(assembly) {
   return parts.length > 0 ? parts.join('\n\n') : undefined
 }
 
-export function appendPluginGuidanceToVariables(assembly, transformed) {
-  const guidance = buildPluginGuidance(assembly)
+export function extractPluginGuidanceBlock(text) {
+  if (typeof text !== 'string' || text.length === 0) return undefined
+  const start = text.indexOf(CODEX_PLUGIN_GUIDANCE_OPEN)
+  if (start === -1) return undefined
+  const end = text.indexOf(CODEX_PLUGIN_GUIDANCE_CLOSE, start)
+  if (end === -1) return undefined
+  return text.slice(start, end + CODEX_PLUGIN_GUIDANCE_CLOSE.length)
+}
+
+export function appendPluginGuidanceToVariables(assembly, transformed, options = {}) {
+  const sections = Array.isArray(transformed?.sections)
+    ? transformed.sections
+    : (Array.isArray(assembly?.sections) ? assembly.sections : [])
+  // Only append when a complete persona section replaces all other sections.
+  // With complete:false the plugin sections already render in place; appending
+  // would duplicate them.
+  if (!sections.some((section) => section?.complete === true)) return transformed
+  const guidance = buildPluginGuidance({ sections }, options)
   if (guidance === undefined) return transformed
   const variables = transformed?.variables
   if (variables === null || typeof variables !== 'object') return transformed
   const base = variables.codex_instructions
   if (typeof base !== 'string' || base.length === 0) return transformed
+  if (base.includes(CODEX_PLUGIN_GUIDANCE_OPEN)) return transformed
   return {
     ...transformed,
     variables: {
       ...variables,
-      codex_instructions: `${base}\n\n${guidance}`,
+      codex_instructions: `${base}\n\n${CODEX_PLUGIN_GUIDANCE_OPEN}\n${guidance}\n${CODEX_PLUGIN_GUIDANCE_CLOSE}`,
     },
   }
 }

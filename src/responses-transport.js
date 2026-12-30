@@ -14,6 +14,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { filterAuxiliaryMessages, filterCodexMessages, reorderTools } from './provider.js'
+import { extractPluginGuidanceBlock } from './plugin-guidance.js'
 import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsInstructions, dshSkillsFromMessages } from './skills-instructions.js'
 export { buildSkillsInstructions, dshSkillsFromMessages }
@@ -1789,6 +1790,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       else if (modelProfile?.synthetic === true) base = normalizeSyntheticBasePrompt(parts[0], config.updatePlanEnabled === true)
       else if (baseRlite !== undefined) base = baseRlite.instructions
       else base = normalizeBasePrompt(parts[0], config.updatePlanEnabled === true)
+      if (!isReview) {
+        const guidanceBlock = extractPluginGuidanceBlock(parts[0] ?? systemText)
+        if (guidanceBlock !== undefined && !base.includes(guidanceBlock)) {
+          base = `${base}\n\n${guidanceBlock}`
+        }
+      }
       input.push({
         type: 'message',
         id: stableId('msg', base),
@@ -2012,6 +2019,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const syntheticUserSourceKinds = new Set([
     'codex-context',
     'codex-skills',
+    'runtime-context',
     'codex-hook',
     'codex-hook-prompt',
     'codex-token-budget',
@@ -2032,6 +2040,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const steerTransparentSourceKinds = new Set([
     'codex-skills',
     'codex-context',
+    'runtime-context',
     'codex-token-budget',
     'codex-token-budget-reminder',
     'codex-token-budget-fallback',
@@ -5871,12 +5880,12 @@ export function createCodexResponsesAdapter(ctx, config = {}) {
       const info = await this.resolveModel(route, model, signal, catalog)
       return {
         model: info,
-        stream: (options) => streamResponses(ctx, options, { ...presetConfigOverrides(config), modelCatalogJson: catalog.modelCatalogJson }),
+        stream: (options) => streamResponses(ctx, options, { ...presetConfigOverrides(config, options?.sessionId), modelCatalogJson: catalog.modelCatalogJson }),
       }
     },
     stream(options) {
       const catalog = snapshotCatalog()
-      return streamResponses(ctx, options, { ...presetConfigOverrides(config), modelCatalogJson: catalog.modelCatalogJson })
+      return streamResponses(ctx, options, { ...presetConfigOverrides(config, options?.sessionId), modelCatalogJson: catalog.modelCatalogJson })
     },
   }
 }

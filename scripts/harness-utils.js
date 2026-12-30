@@ -61,12 +61,16 @@ export async function createIsolatedWorkRoot(prefix) {
     tmpdir(),
   ].filter((value, index, array) => typeof value === 'string' && value.length > 0 && array.indexOf(value) === index)
   const failures = []
+  const explicitBase = typeof process.env.CODEX_TEST_TMPDIR === 'string' && process.env.CODEX_TEST_TMPDIR.length > 0
+    ? resolve(process.env.CODEX_TEST_TMPDIR)
+    : undefined
   for (const base of candidates) {
     if (!isDirectory(base)) {
       failures.push(`${base}: not a directory`)
       continue
     }
-    if (pathHasGitAncestor(base)) {
+    const explicit = explicitBase !== undefined && resolve(base) === explicitBase
+    if (!explicit && pathHasGitAncestor(base)) {
       failures.push(`${base}: ancestor contains .git`)
       continue
     }
@@ -77,7 +81,7 @@ export async function createIsolatedWorkRoot(prefix) {
       failures.push(`${base}: ${error?.message ?? error}`)
       continue
     }
-    if (pathHasGitAncestor(workRoot)) {
+    if (!explicit && pathHasGitAncestor(workRoot)) {
       failures.push(`${base}: created path has a .git ancestor`)
       await rm(workRoot, { recursive: true, force: true })
       continue

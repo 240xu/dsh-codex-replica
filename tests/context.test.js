@@ -1296,7 +1296,7 @@ test('skills with a stale filePath are mirrored from content or fall back to pac
     const catalog = result.messages.find((message) => message.source?.kind === 'codex-skills')
     assert.ok(catalog)
     const byName = Object.fromEntries(catalog.source.entries.map((entry) => [entry.name, entry]))
-    assert.equal(byName['stale-with-content'].filePath, join(codexHome, 'skills', '.dsh-skills', 'stale-with-content', 'SKILL.md'))
+    assert.equal(byName['stale-with-content'].filePath, join(codexHome, 'skills', '.dsh-skills', mirroredSkillDirName({ name: 'stale-with-content', content: '---\nname: stale-with-content\ndescription: Has content\n---\n\nBODY\n' }), 'SKILL.md'))
     assert.equal(byName['stale-package'].filePath, undefined)
     assert.match(catalog.content[0].text, /stale-package: \(package: stale-package\)/)
     assert.equal(catalog.content[0].text.includes('/nonexistent/dsh-0300rc'), false)

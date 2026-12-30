@@ -377,8 +377,9 @@ test('agent/pre-step publishes durable codex-skills catalog and updates it only 
     assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').filePath, join(mirrorRoot, demoDirName, 'SKILL.md'))
     assert.equal(catalog.source.entries.find((entry) => entry.name === 'demo').source, 'project-dsh')
     assert.equal(catalog.source.entries.find((entry) => entry.name === 'runtime').filePath, join(mirrorRoot, mirroredSkillDirName({ name: 'runtime', filePath: join(skillDir, 'SKILL.md') }), 'SKILL.md'))
-    assert.equal(catalog.source.entries.find((entry) => entry.name === 'opaque').filePath, join(mirrorRoot, 'opaque', 'SKILL.md'))
-    assert.equal(readFileSync(join(mirrorRoot, 'opaque', 'SKILL.md'), 'utf8'), 'OPAQUE BODY\n')
+    const opaqueDirName = mirroredSkillDirName({ name: 'opaque', content: 'OPAQUE BODY\n' })
+    assert.equal(catalog.source.entries.find((entry) => entry.name === 'opaque').filePath, join(mirrorRoot, opaqueDirName, 'SKILL.md'))
+    assert.equal(readFileSync(join(mirrorRoot, opaqueDirName, 'SKILL.md'), 'utf8'), 'OPAQUE BODY\n')
     assert.equal(catalog.source.entries.some((entry) => entry.name === 'hidden'), false)
     assert.match(catalog.content[0].text, /demo/)
 

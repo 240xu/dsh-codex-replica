@@ -29,9 +29,11 @@ let lastConfigResult
 let lastCatalogKey
 let lastCatalogResult
 
-function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false } = {}) {
+function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false, codexProfile = undefined } = {}) {
   if (typeof codexHome !== 'string' || codexHome.length === 0) return undefined
-  const configPath = join(codexHome, 'config.toml')
+  const configPath = typeof codexProfile === 'string' && codexProfile.length > 0
+    ? join(codexHome, `${codexProfile}.config.toml`)
+    : join(codexHome, 'config.toml')
   let key
   try {
     const stats = statSync(configPath)
@@ -181,8 +183,8 @@ function normalizeCatalogProfile(entry) {
       ? (entry.multi_agent_tools_in_code_mode ?? entry.multiAgentToolsInCodeMode)
       : null,
     experimentalSupportedTools: normalizeStringArray(entry.experimental_supported_tools ?? entry.experimentalSupportedTools),
-    includeSkillsUsageInstructions: entry.include_skills_usage_instructions !== false
-      && entry.includeSkillsUsageInstructions !== false,
+    includeSkillsUsageInstructions: entry.include_skills_usage_instructions === true
+      || entry.includeSkillsUsageInstructions === true,
     includePluginUsageInstructions: entry.include_plugin_usage_instructions === true
       || entry.includePluginUsageInstructions === true,
     includeAppsUsageInstructions: entry.include_apps_usage_instructions !== false
@@ -375,6 +377,9 @@ function codexHomeForCatalog(options = {}) {
   if (typeof options?.codexHome === 'string' && options.codexHome.length > 0) return options.codexHome
   const envHome = options?.env?.CODEX_HOME
   if (typeof envHome === 'string' && envHome.length > 0) return envHome
+  // An explicit env object replaces process.env; do not leak the host's
+  // CODEX_HOME into a binding that deliberately supplied its own env.
+  if (options?.env !== undefined && options?.env !== null) return join(homedir(), '.codex')
   if (typeof process.env.CODEX_HOME === 'string' && process.env.CODEX_HOME.length > 0) return process.env.CODEX_HOME
   return join(homedir(), '.codex')
 }
@@ -391,7 +396,11 @@ function resolveCatalog(options = {}, { fresh = false } = {}) {
   }
   const codexHome = codexHomeForCatalog(options)
   if (!existsSync(codexHome)) return undefined
-  const catalogPath = readModelCatalogJsonPathFromConfig(codexHome, { fresh })
+  let catalogPath
+  if (typeof options.codexProfile === 'string' && options.codexProfile.length > 0) {
+    catalogPath = readModelCatalogJsonPathFromConfig(codexHome, { fresh, codexProfile: options.codexProfile })
+  }
+  if (catalogPath === undefined) catalogPath = readModelCatalogJsonPathFromConfig(codexHome, { fresh })
   if (catalogPath === undefined) return undefined
   return loadCatalogFile(catalogPath, { fresh })
 }
@@ -502,7 +511,7 @@ export function customModelCatalogEntries(options = {}) {
 
 export function customInstructionsTemplate(model, options = {}) {
   const entry = customModelCatalogEntry(model, options)
-  return typeof entry?.profile?.instructionsTemplate === 'string' && entry.profile.instructionsTemplate.length > 0
+  return typeof entry?.profile?.instructionsTemplate === 'string'
     ? entry.profile.instructionsTemplate
     : undefined
 }

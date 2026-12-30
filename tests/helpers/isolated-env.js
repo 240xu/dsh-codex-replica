@@ -22,10 +22,15 @@ function hasGitAncestor(path) {
 }
 
 function selectTempBase() {
-  const candidates = []
   if (typeof process.env.CODEX_TEST_TMPDIR === 'string' && process.env.CODEX_TEST_TMPDIR.length > 0) {
-    candidates.push(process.env.CODEX_TEST_TMPDIR)
+    try {
+      mkdirSync(process.env.CODEX_TEST_TMPDIR, { recursive: true })
+      return realpathSync(process.env.CODEX_TEST_TMPDIR)
+    } catch {
+      // Fall back to the automatic candidates below.
+    }
   }
+  const candidates = []
   const systemTemp = tmpdir()
   if (!hasGitAncestor(systemTemp)) candidates.push(systemTemp)
   if (process.platform !== 'win32') candidates.push('/var/tmp')

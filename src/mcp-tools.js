@@ -224,7 +224,11 @@ export function mcpNamespaceDescription(namespace, instructions) {
 export function mcpNamespaceSummary(namespace, instructions) {
   void namespace
   const raw = typeof instructions === 'string' ? instructions : ''
-  const first = raw.split(/\r?\n/, 1)[0].trim()
+  const first = raw.split(/\r?\n/, 1)[0]
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .trim()
   if (first.length === 0) return ''
   const chars = [...first]
   if (chars.length <= MAX_NAMESPACE_DESCRIPTION_CHARS) return first

@@ -217,9 +217,10 @@ function presetOverrideYaml() {
   for (let i = start + 1; i < lines.length; i += 1) {
     if (/^    - id: /.test(lines[i])) { end = i; break }
   }
-  const block = lines.slice(start, end).map((line) => (line.startsWith('    ') ? line.slice(4) : line)).join('\n')
+  let block = lines.slice(start, end).map((line) => (line.startsWith('    ') ? line.slice(4) : line)).join('\n')
   if (!block.includes('includeDshSkills: true')) fail('preset-codex row has no includeDshSkills: true')
-  return block.replace('includeDshSkills: true', 'includeDshSkills: false')
+  block = block.replace(/^[ \t]*webFetch:[^\n]*(?:\n|$)/m, '')
+  return block.replace('includeDshSkills: true', 'includeDshSkills: false\n          webFetch: false')
 }
 
 

@@ -127,22 +127,27 @@ test('binding-level extraTools are admitted by the filtered root and merged with
       },
     }
     const admitTool = (name, _scope, admission) => name !== 'web_fetch' || admission?.explicit === true
+    const bridgeScope = { id: 'agent-bridge', model: { current: () => ({ provider: 'custom-bridge' }) } }
     const before = createFilteredToolRoot({ admitTool })
     before.include(registry)
-    assert.equal(before.isAdmitted('web_fetch'), false)
+    assert.equal(before.isAdmitted('web_fetch', bridgeScope), false)
     const dispose = registerBridgeExtraTools('custom-bridge', ['web_fetch', 'codex_image_generate'])
     try {
       const after = createFilteredToolRoot({ admitTool })
       after.include(registry)
-      assert.equal(after.isAdmitted('web_fetch'), true)
+      assert.equal(after.isAdmitted('web_fetch', bridgeScope), true)
       // Explicit extraTools wins over the default codex_image_generate dedupe.
-      assert.equal(after.isAdmitted('codex_image_generate'), true)
+      assert.equal(after.isAdmitted('codex_image_generate', bridgeScope), true)
+      // Binding-level extraTools are scoped to their own provider.
+      const otherScope = { id: 'agent-other', model: { current: () => ({ provider: 'other-bridge' }) } }
+      assert.equal(after.isAdmitted('web_fetch', otherScope), false)
+      assert.equal(after.isAdmitted('codex_image_generate', otherScope), false)
     } finally {
       dispose()
     }
     const disposed = createFilteredToolRoot({ admitTool })
     disposed.include(registry)
-    assert.equal(disposed.isAdmitted('web_fetch'), false)
+    assert.equal(disposed.isAdmitted('web_fetch', bridgeScope), false)
   } finally {
     resetPresetTransportConfig()
   }

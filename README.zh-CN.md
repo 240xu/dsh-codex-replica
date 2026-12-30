@@ -25,6 +25,19 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.15
+
+基于 50 路并行专家审计与对抗验证的 0.2.15 修复版：
+
+- **插件指引在所有模型路由生效。** 修正 Responses Lite、自定义 `instructions_template` 与 token-window 基础 prompt 整段替换导致的插件指引丢失：`superpowers:bootstrap`、`websearch:research`、`timeline:planning` 现统一以带标记的块保留在所有基础 prompt 之上；`complete:false` 时不再重复追加；子代理仅保留 Timeline 规划指引；Timeline 的 `state`/`maintenance` 与订阅插件的 `persistent` 必需运行时上下文重新进入桥接请求。
+- **MCP 与上下文隔离。** MCP server instructions 改为按会话 key 隔离，修复并发会话互相覆盖/清空；跳过 `mcp:<server>:tools` 按需工具目录被误当服务器指令；MCP 指令、namespaces 摘要与技能目录路径统一转义闭合标签；forward 路由补充 `<mcp_server_instructions>`。
+- **Forward 路由修复。** skills/permissions/tools 上下文不再以会被 DSH 投影剥离的 `developer` 消息发送，改为追加到领先 system 消息；review/subagent 回合按官方阻断表过滤工具并同步过滤 `toolHistory`；辅助请求不再透出 `time-context`/`tool-jobs` 等内部上下文；forward 不再宣称不存在的 deferred namespace。
+- **Web 工具安全加固。** `web_fetch`/`web_search` 增加 30 秒超时、200k 输出上限、外部内容不可信声明、`web_fetch` HTML 清理与凭据 URL 拒绝；`web_search` 并发执行查询、最多 10 个来源、摘要 800 字、回传 `llmProvider` 与 `publishedAt`。
+- **工具面与镜像修复。** `codex_image_generate` 去重改为检查 `image_gen__imagegen` 是否真正准入（非订阅路由不再两者同时消失）；绑定级 `extraTools` 按 provider 隔离并修复旧 disposer 误删新注册；技能镜像拒绝符号链接根、按类型前缀+内容/真实目录哈希隔离、解析真实路径与相对路径、清理临时文件；技能目录中的路径转义 `<`/`>`。
+- **状态与兼容修复。** 冷恢复 compaction carryover 只取最新 checkpoint 遮蔽范围并排除已被替换消息；原生时区解析增加会话/失败负缓存并按代理变更失效；自定义模型目录支持 profile 配置、显式 env 不再泄漏宿主 `CODEX_HOME`、空 `instructions_template` 生效、自定义目录技能指引默认值与官方一致；RLite 嵌套运行时遵循 subagent 工具限制与 `shell_tool:false`；桥接设置脱敏覆盖嵌套 env API key 后缀。
+- **测试与发布基线。** 修复 MCP parity 未设置 `webFetch:false` 导致的工具面偏差；`pack-npm` 显式 staging 目录先清理防残留；`CODEX_TEST_TMPDIR` 显式设置不再被 `.git` 祖先启发式忽略；新增 0.2.15 回归测试；同步清理文档中与 0.2.14 实现冲突的 MCP/插件工具/技能目录描述与历史计数。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1371/1371 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity PASS，MCP parity（`classic-mcp-redaction`、`mcp-baseline`）PASS。
+
 ## 本版更新 · v0.2.14
 
 插件提示词与 websearch 工具链完全对齐：
@@ -112,7 +125,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 - **保留 0.2.4 的设置页简化。** 只需选择来源供应商并勾选模型；路由 ID、显示名称、认证方式、Base URL、凭证引用与协议整形开关自动推导并收进「高级设置」。只有 ChatGPT Subscription 默认全选并接入，其他来源默认不选模型且不启用，勾选后自动启用、清空后自动停用。
 - **保留严格协议与 Hooks 对齐。** 包括协议 UUIDv7、Hooks 事件顺序与 stdin、影子 transcript、Code Mode 与并行工具修复等；已知残差与验证记录见 [docs/PARITY.md](docs/PARITY.md)。
 
-**离线验证：** 1366 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
+**离线验证：** 1241 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
@@ -185,7 +198,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.14
+   @240xu/dsh-codex-replica@0.2.15
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -197,7 +210,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -206,7 +219,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -458,7 +471,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.15 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：
@@ -503,7 +516,7 @@ env -i PATH="$PATH" HOME="$(mktemp -d)" node tests/verify-host-matrix.mjs /path/
 
 - **只做 Codex 复刻和协议桥接**：不内置任何账号或凭据，不接管 DSH 宿主的登录、额度或模型目录页面；订阅相关功能复用 `dsh-codex-subscription`。
 - **失败明确报错**：订阅代理 / 账号失败按文档链路 fail-closed，不静默直连或切到其他付费路由；上游 API 错误原样返回。
-- **对官方 Codex 的验证**：资产提取自固定版本的官方 Codex 输入，配套差分测试、单元测试和 4 组 mock E2E。全部 `test:parity*` 脚本按命令去重共 184 项。
+- **对官方 Codex 的验证**：资产提取自固定版本的官方 Codex 输入，配套差分测试、单元测试和 3 个 mock 脚本（4 条流程）。全部 `test:parity*` 脚本按命令去重共 184 项。
 - **社区项目**：与 DeepSeek、OpenAI 无隶属或背书关系；ChatGPT 后端、DSH 与官方 Codex 行为都可能独立变化。
 
 本项目为社区项目，问题反馈请使用 [GitHub Issues](https://github.com/240xu/dsh-codex-replica/issues)；欢迎提交聚焦的修复与兼容性改进。

@@ -12,10 +12,13 @@ import { permissionTextFor, resolvePolicy } from './policy.js'
 import { buildSkillsInstructions, dshSkillsFromMessages, isAuxiliaryRequestPurpose, resolveWorkspaceCwd } from './responses-transport.js'
 import { effectiveCatalogOptions, presetConfigOverrides } from './preset-config.js'
 import { bindingModelAllowed, modelNotAllowedError } from './bridge-config.js'
+import { isAllowedPluginRuntimeContext } from './plugin-context.js'
 import { adjustReviewEffort, isReviewTurnMessages, resolveReviewModel } from './review.js'
 import { resolveReviewModelProfile } from './model-profiles.js'
 import { convertTimelineReportMessages } from './report-evidence.js'
 import { CODEX_NAMESPACES } from './tool-search-output.js'
+import { REVIEW_BLOCKED_TOOLS, SUBAGENT_BLOCKED_TOOLS } from './rlite-tools.js'
+import { snapshotMcpServerInstructions } from './mcp-state.js'
 
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
@@ -149,13 +152,64 @@ export function filterCodexMessages(messages, options = {}) {
   return messages.filter((message) => {
     const kind = message?.source?.kind
     if (options.keepCodexSkills === true && kind === 'codex-skills') return true
+    if (kind === 'runtime-context') return isAllowedPluginRuntimeContext(message)
     return CODEX_VISIBLE_SOURCE_KINDS.has(kind)
   })
 }
 
+function escapeForwardTag(value, tag) {
+  return String(value).replace(new RegExp(`</${tag}\\s*>`, 'gi'), `&lt;/${tag}&gt;`)
+}
+
+function forwardMcpInstructions(sessionId) {
+  let snapshot
+  try {
+    snapshot = snapshotMcpServerInstructions(sessionId)
+  } catch {
+    return undefined
+  }
+  const entries = Object.entries(snapshot ?? {})
+    .filter(([server, text]) => typeof server === 'string' && server.length > 0
+      && !server.endsWith(':tools')
+      && typeof text === 'string' && text.trim().length > 0)
+    .sort(([left], [right]) => left.localeCompare(right))
+  if (entries.length === 0) return undefined
+  return `<mcp_server_instructions>\n${entries.map(([server, text]) => `### MCP server: ${escapeForwardTag(server.replace(/[\u0000-\u001f\u007f]/g, ' '), 'mcp_server_instructions')}\n\n${escapeForwardTag(text.trim(), 'mcp_server_instructions')}`).join('\n\n')}\n</mcp_server_instructions>`
+}
+
+function appendForwardContext(messages, contextText) {
+  if (typeof contextText !== 'string' || contextText.length === 0) return messages
+  const list = Array.isArray(messages) ? [...messages] : []
+  const systemIndex = list.findIndex((message) => message?.role === 'system')
+  if (systemIndex !== -1) {
+    const target = list[systemIndex]
+    const content = Array.isArray(target.content)
+      ? [...target.content]
+      : [{ type: 'text', text: String(target.content ?? '') }]
+    content.push({ type: 'text', text: contextText })
+    list[systemIndex] = { ...target, content }
+    return list
+  }
+  return [{
+    role: 'system',
+    source: { kind: 'codex-context' },
+    content: [{ type: 'text', text: contextText }],
+  }, ...list]
+}
+
 // Internal DSH sources that auxiliary tasks must never see, both as
 // source-tagged messages and as auto-review fact envelopes.
-const AUXILIARY_HIDDEN_SOURCE_KINDS = new Set(['runtime-context', 'codex-skills'])
+const AUXILIARY_HIDDEN_SOURCE_KINDS = new Set([
+  'runtime-context',
+  'codex-skills',
+  'time-context',
+  'tool-jobs',
+  'skill-catalog',
+  'agent-instructions',
+  'model-selection',
+  'plan-mode',
+  'ptc-mode',
+])
 
 // Auxiliary tasks have their own sources, so the agent-turn allowlist would
 // discard the task itself. DSH auto-review wraps each history block in a
@@ -357,8 +411,19 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
         throw modelNotAllowedError(options?.model)
       }
       const auxiliary = isAuxiliaryRequestPurpose(options.purpose)
-      const activeConfig = presetConfigOverrides(config)
+      const activeConfig = presetConfigOverrides(config, options?.sessionId)
       const reviewTurn = !auxiliary && isReviewTurnMessages(options.messages)
+      let session
+      if (!auxiliary) {
+        try {
+          session = options?.sessionId === undefined ? undefined : ctx.get?.('sessions')?.get?.(options.sessionId)
+        } catch {
+          session = undefined
+        }
+      }
+      const sessionHeader = session?.header
+      const isSubagent = !auxiliary && (sessionHeader?.origin === 'subagent'
+        || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0))
       const reviewModel = reviewTurn ? resolveReviewModel(activeConfig) : undefined
       let effectiveModel = options.model
       let effectiveEffort = options.reasoningEffort
@@ -403,7 +468,6 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
           messages = forwarded
           if (options.sessionId !== undefined && Array.isArray(withCatalog)) {
             try {
-              const session = ctx.get?.('sessions')?.get?.(options.sessionId)
               const cwd = resolveWorkspaceCwd(ctx, session, undefined)
               const policy = resolvePolicy(ctx, session, cwd)
               const blocks = []
@@ -420,16 +484,13 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
                   })
                   : ''
               if (skills.trim().length > 0) blocks.push(skills)
-              blocks.push(`<permissions instructions>\n${permissionTextFor(policy)}\n</permissions instructions>`)
-              if (config.toolsContext === true) {
-                const toolsContext = forwardToolsContext(options)
-                if (toolsContext !== undefined) blocks.push(toolsContext)
-              }
-              messages = [{
-                role: 'developer',
-                source: { kind: 'codex-context' },
-                content: [{ type: 'text', text: blocks.join('\n\n') }],
-              }, ...forwarded]
+              const mcpInstructions = forwardMcpInstructions(options.sessionId)
+              if (mcpInstructions !== undefined) blocks.push(mcpInstructions)
+              const permissionPolicy = reviewTurn ? { ...policy, approval: 'never' } : policy
+              blocks.push(`<permissions instructions>\n${permissionTextFor(permissionPolicy)}\n</permissions instructions>`)
+              // Forwarding sends flat tools without tool_search/namespaces, so
+              // do not advertise deferred tool namespaces to the upstream model.
+              messages = appendForwardContext(forwarded, blocks.join('\n\n'))
             } catch {
               // Legacy forwarding is best-effort; keep forwarded messages unchanged on failure.
               messages = forwarded
@@ -442,10 +503,21 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
         delete upstreamOptions.tools
         delete upstreamOptions.toolHistory
       } else if (options.tools !== undefined) {
+        const toolAllowed = (tool) => {
+          if (RLITE_ONLY_TOOLS.has(tool?.name)) return false
+          if (reviewTurn && REVIEW_BLOCKED_TOOLS.has(tool?.name)) return false
+          if (isSubagent && SUBAGENT_BLOCKED_TOOLS.has(tool?.name)) return false
+          return true
+        }
         const reordered = reorderTools(options.tools)
-        upstreamOptions.tools = Array.isArray(reordered)
-          ? reordered.filter((tool) => !RLITE_ONLY_TOOLS.has(tool?.name))
-          : reordered
+        upstreamOptions.tools = Array.isArray(reordered) ? reordered.filter(toolAllowed) : reordered
+        if (options.toolHistory !== undefined && options.toolHistory !== null
+          && typeof options.toolHistory === 'object' && Array.isArray(options.toolHistory.tools)) {
+          upstreamOptions.toolHistory = {
+            ...options.toolHistory,
+            tools: options.toolHistory.tools.filter(toolAllowed),
+          }
+        }
       }
       recordCapture(config.captureFile, upstreamOptions, upstream)
       yield* ctx.llm.stream(upstreamOptions)

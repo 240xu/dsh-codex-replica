@@ -125,7 +125,7 @@
 | `apply_patch` | Model called it through the compat function schema; created `codex-preset-test.txt`; returned `Success. Updated the following files:\nA codex-preset-test.txt` |
 | `request_user_input` | Model called it; SDK client answered the question through `user-question/ask`; answer returned as JSON |
 | `view_image` | Model called it on a PNG; image reached the model and it described the image |
-| Tools exposed | 16 classic DSH-registered tools (`apply_patch`, `close_agent`, `create_goal`, `exec_command`, `get_goal`, `list_agent_models`, `request_user_input`, `resume_agent`, `send_input`, `spawn_agent`, `tool_search`, `update_goal`, `view_image`, `wait_agent`, `web_search`, `write_stdin`); with `enableExecTool: true` the preset additionally registers the 9 RLite/Code Mode tools (`exec`, `wait`, `sleep`, `request_user_input_async`, `send_message_to_user_async`, `followup_task`, `interrupt_agent`, `list_agents`, `send_message`), and classic requests filter those 9 out. A preset-scoped filtered tool root also admits registered DSH MCP tools (`mcp__*`), MCP resource tools, `skills__list`/`skills__read`, configured `extraTools`, and model-facing tools contributed by user-configured DSH plugins (timeline, sidebar, codex subscription/connectors, message ops, worktree); classic requests still expose 7 top-level tools in the clean baseline (plus `skills` only when pathless DSH skills exist), defer MCP tools through `tool_search`, and RLite nests MCP tools under Code Mode `exec` |
+| Tools exposed | 16 classic DSH-registered tools (`apply_patch`, `close_agent`, `create_goal`, `exec_command`, `get_goal`, `list_agent_models`, `request_user_input`, `resume_agent`, `send_input`, `spawn_agent`, `tool_search`, `update_goal`, `view_image`, `wait_agent`, `web_search`, `write_stdin`); with `enableExecTool: true` the preset additionally registers the 9 RLite/Code Mode tools (`exec`, `wait`, `sleep`, `request_user_input_async`, `send_message_to_user_async`, `followup_task`, `interrupt_agent`, `list_agents`, `send_message`), and classic requests filter those 9 out. A preset-scoped filtered tool root also admits registered DSH MCP tools (`mcp__*`), MCP resource tools, `skills__list`/`skills__read`, configured `extraTools`, `web_fetch` when a fetch provider is configured, and model-facing tools contributed by user-configured DSH plugins (timeline, sidebar, codex subscription preferences/image/sketch/connectors, message ops); classic requests expose 8 top-level tools in the clean baseline with a fetch provider (plus `skills` only when pathless DSH skills exist), defer MCP tools through `tool_search`, and RLite nests MCP tools under Code Mode `exec` |
 | Responses transport | Classic gpt-5.5 verified historically against WorkBuddy `/v1/responses` and offline against the official golden: two `developer` items (base prompt; skills/permissions/deferred-tools context), `user` context, seven top-level tools in Codex order, `tool_choice: auto`, `parallel_tool_calls: true`, `store: false`, `include: [reasoning.encrypted_content]`, `text.verbosity: low`, no `max_output_tokens`. Official Responses Lite models (`gpt-6.x`/`gpt-5.6`, per `assets/model-profiles.json`) use GPT-6 instructions, `additional_tools` built from available RLite tools, multi-agent role/mode blocks, no top-level tools, `parallel_tool_calls: false`, `reasoning: {effort, context: "all_turns"}`, and the RLite header (verified offline against the official gpt-6.3-astra golden and mock E2E) |
 | Multi-agent (WorkBuddy) | `spawn_agent` → child reply `CHILD-OK`; `wait_agent` returns `{completed:"CHILD-OK"}`; follow-up `send_input` produces `SECOND-OK`; `close_agent` completes |
 | Deferred tools (WorkBuddy, historical) | Historical probe (compat mode): initial request exposes 7 top-level tools; `tool_search` query activated `spawn_agent`/`wait_agent` in the next request; current Codex-native default exposes activated tools through `tool_search_output` history |
@@ -469,13 +469,18 @@ execution:
   resolvable model keep a 512 KiB fallback rather than the synthetic 12,000
   byte direct budget; MCP tools stay omitted from the exec prompt while DSH
   defers them through tool search.
-- **Plugin tools**: `extraTools` is an explicit allowlist for DSH plugin tool
-  names; it does not auto-expose other host tools. DSH plugins can still supply
-  skills through `ctx.skills` or services consumed by Codex tools. Because the
-  Codex persona sets `complete: true`, DSH host system-prompt sections (MCP
-  server instructions, on-demand tool catalogs, superpowers bootstrap) are not
-  injected into Codex sessions; MCP namespace descriptions use Codex's
-  `Tools in the mcp__<server> namespace.` fallback.
+- **Plugin tools and guidance**: the filtered tool root admits a fixed set of
+  model-facing tools contributed by configured DSH plugins (timeline, sidebar,
+  codex subscription preferences/image/sketch/connectors, message ops) plus
+  configured `extraTools`; `web_fetch` is exposed by default when a DSH web
+  fetch provider is configured (`webFetch:false` hides it). The `system-prompt/assemble`
+  waterfall captures `superpowers:bootstrap`, `websearch:research`, and
+  `timeline:planning` before the complete persona replaces the presentation,
+  adapts their tool vocabulary, and appends them to the Codex instructions
+  (required `timeline:state`/`timeline:maintenance` and subscription persistent
+  runtime-context snapshots are preserved). MCP server instructions are captured
+  into per-session state and injected into bridge namespace descriptions and
+  stock `<mcp_server_instructions>` blocks.
 - **Subagent V2 fixes**: RLite children omit `maxDepth: 1` and may spawn their
   own children; `fork_turns` accepts `none`/`all` case-insensitively and
   positive legacy turn counts as full history; `list_agent_models` renders the
@@ -487,10 +492,12 @@ execution:
   configured minimum (default 10s, max 1h), appends Codex's clamp note, and
   ignores children already completed before the wait began.
 - **Residuals**: DSH on-demand MCP tool loading (`toolLoading: on-demand`) is
-  not supported in Codex mode because its loader catalog prompt is suppressed
-  by the complete persona; configure MCP servers eagerly. MCP server
-  instructions are not injected; server names containing `__` or hashed
-  DSH-normalized names may fall back to flat function tools when ambiguous.
+  not supported in Codex mode; configure MCP servers eagerly. Server names
+  containing `__` or hashed DSH-normalized names may fall back to flat function
+  tools when ambiguous. The official parity profile explicitly disables
+  `webFetch` and DSH skills to compare the core official Codex surface; the
+  production defaults (`webFetch:true`, DSH skills/plugin guidance) are covered
+  by the mock E2E and unit suites.
   Codex `agent_type` roles are now parsed from `$CODEX_HOME/config.toml`
   `[agents.<role>]` declarations plus role config files, including the
   schema-visible `Available roles` description and locked model/effort notes,
@@ -620,7 +627,7 @@ provider.
   options flow through all profile/instruction lookups. `environment_context`
   now includes rootId-scoped V2/V1 `<subagents>`, per-step world-state refresh,
   cold-resume diff, global `$CODEX_HOME/AGENTS(.override).md`, correct
-  project-document joining, bridge-only `<codex_skills_catalog>` injection, and
+  project-document joining, Codex-preset `<skills_instructions>` injection for all provider routes, and
   persistent mode/deadline fragments. Classic/RLite tool surface honors
   `[agents].enabled`/feature flags, official parallel-safe concurrency flags,
   per-model async/clock/collaboration tools, MCP schema sanitization, service
@@ -2149,6 +2156,11 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.15 大规模深度审计与对抗修复验收（2026-12-30）：
+  - 50 路专家子代理完成 30 模块审计 + 20 专项对抗验证，根代理逐条筛选并 TDD 修复高优先级问题；新增 `tests/r6-regressions.test.js` 回归覆盖。
+  - 双宿主全量单测均 **1371/1371 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS（修复 parity profile 未禁用 `webFetch` 的偏差）。
+  - 已修复并验证：RLite/custom-template 插件指引保留；必需插件 runtime-context 桥接放行；MCP state 会话隔离、`:tools` 过滤、闭合标签转义；forward 上下文改走 system 消息、review/subagent 工具与 `toolHistory` 过滤、辅助上下文过滤、MCP instructions；`web_fetch`/`web_search` 超时/上限/不可信声明/HTML 清理/并发/`llmProvider`；图像工具准入去重与绑定级 `extraTools` 按 provider 隔离；技能镜像根符号链接安全、内容/真实路径哈希隔离、相对路径与目录转义；compaction carryover 冷恢复范围；原生时区负缓存；自定义模型目录 profile/env/空模板/默认技能指引；RLite 嵌套运行时 subagent 与 `shell_tool:false` 限制；桥接嵌套 env 密钥后缀脱敏；MCP parity/打包 staging/显式测试临时目录等。
+  - 0.2.15 明确保留的残余：`apply_patch` 预检与写入间的符号链接 TOCTOU 与硬链接绕过（需目录 fd 级写入）；DSH on-demand MCP loader 工具；Windows 盘符策略/非 Linux exec；桥接设置对未知绑定字段的持久化与旧配置清理；旧 stock 会话遗留 `<codex_skills_catalog>` 不做历史改写；`web_fetch` 未按 `fetchReady` 动态门控且未在 wrapper 层阻断私网；部分 MCP 工具名净化碰撞/Code Mode 声明转义与 shadow world-state 差异；运行中服务的 OOM 风险与 live profile 诊断项。以上残余不应被解读为已修复。
 - 0.2.14 插件提示词与 websearch 工具链对齐验收（2026-12-29）：
   - `system-prompt/assemble` waterfall 捕获 `superpowers:bootstrap`、`websearch:research`、`timeline:planning` 并按 Codex 工具词汇适配后追加到 `codex_instructions`；
     覆盖完整 persona 压制的插件系统段，包含 unit + host plugin assembly hook 测试。
@@ -2163,7 +2175,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 镜像：文件型技能按真实源目录哈希隔离同名技能；清理缺失 SKILL.md 的符号链接；共享会话保留有效条目。
   - 工具与第三方模型：插件工具精确名单（移除前缀绕过与原生 worktree 默认放行）、`codex_image_generate` 与 `image_gen__imagegen` 去重、
     绑定级 `extraTools` 合并并生效、`officialModelProfiles:false` 保留 apply_patch/tool_search。
-  - 双宿主全量单测均 **1366/1366 PASS**（含 ACL 无关临时目录复验），mock 3/3，矩阵 90/90+1/1，parity PASS。
+  - 双宿主全量单测均 **1361/1361 PASS**（含 ACL 无关临时目录复验），mock 3/3，矩阵 90/90+1/1，parity PASS。
 - 0.2.12 DSH Skills/MCP/插件与 Codex 预设环境对齐验收（2026-12-29）：
   - 技能：Codex 预设所有 provider（bridge/native/stock）均获得完整 `<skills_instructions>` + 触发规则，压缩/provider 切换后重注入；
     preset 判定以 `agent-preset/selected` 事件优先；过期宿主包技能路径重映射；共享 `.dsh-skills` 仅清理损坏条目，
@@ -2173,7 +2185,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 插件工具：默认接纳 timeline_*、sidebar_open、codex_subscription_preferences、codex_image_generate、codex_sketch、
     chatgpt_connector*、message_ops、enter/exit_worktree；DSH 原生编排工具保持隔离；`web_fetch` 可选（extraTools）
     以保持官方工具面对齐。
-  - 双宿主全量单测均 **1366/1366 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3，parity PASS。
+  - 双宿主全量单测均 **1353/1353 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3，parity PASS。
 - 0.2.11 三轮子系统深度审计修复验收（2026-12-29）：
   - MCP：scoped transport onmessage 生命周期隔离并在调用结束/异常后恢复，宿主原生 MCP 连接不再被永久兜底应答；
     legacy initialize 全局对齐仍为共享连接架构的已知限制。
@@ -2181,7 +2193,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 工具：close_agent 拒绝 root 目标并清理全部路径别名（含 reservedChildId）、spawn 失败回滚、exec_command 严格
     参数校验、request_user_input 问题/选项校验。
   - 图片/状态：引用图片先 stat 限流再读、generated_images 父链符号链接拒绝、Token Budget 状态 Map LRU 有界。
-  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1366/1366 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3，parity PASS；
+  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1345/1345 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3，parity PASS；
     0.2.10 在干净 0.3/0.4 profile 从 npm tarball 启动并验证 bridge 路由 200（0.2.11 为纯增量修复）。
 - 0.2.10 二轮回归与残留修复验收（2026-12-29）：
   - 网络/协议：非法 Content-Length 拒绝、HEAD 无体、IP 字面量不发 SNI、未知堆叠编码透传、
@@ -2194,7 +2206,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
     children.json 历史会话门控、legacy 凭据读取错误传播、vault 读取失败 fail-closed、schemeless proxy 归一、
     图片直调撤销标记、UNKNOWN_MODEL 结构化 failure、captureFile 防符号链接/O_NOFOLLOW、listModels effort 一致、
     宿主归因加载错误传播。
-  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1366/1366 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3，parity PASS。
+  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1339/1339 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3，parity PASS。
 - 0.2.9 多项交叉验证修复验收（2026-12-28/29）：
   - 网络/代理：CONNECT/TLS/响应头超时、64 MiB 响应文本与流清理、TLS Abort 泄漏、Content-Length/chunked 严格校验、
     1xx/128 KiB 头限制、多层 Content-Encoding、SSE 终态停止与 CR 换行、空 Retry-After、非 200 错误体超时、
@@ -2210,7 +2222,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - DSH 归因/0.4：realpath + DSH_INSTALL_DIR 解析、符号链接启动与显式 userAgent 仍保留归因；parity 比较
     排除 DSH 归因附加段；`officialModelProfiles:false` 不再套用官方 effort/RLite/verbosity 并应用绑定
     reasoningEffort；`reviewModel` 受 allowlist 约束。
-  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1366/1366 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3。
+  - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1323/1323 PASS**，宿主矩阵 90/90+1/1，mock E2E 3/3。
 - 0.2.8 严格兼容与增强验收（2026-12-28/29）：
   - DSH 0.4.0-rc.1：`purpose: 'translation'` 纳入 auxiliary，不再注入 Codex 角色/工具上下文；
     `llm/adapters-updated` 时重新同步上游 `retryPolicy`（覆盖注册顺序晚于上游的情况）；隔离的
@@ -2324,4 +2336,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1366 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1371 passing)

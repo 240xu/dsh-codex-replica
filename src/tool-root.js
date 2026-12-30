@@ -98,10 +98,19 @@ export function createFilteredToolRoot(options = {}) {
     if (mcpEnabled && isMcpToolName(definition.name)) return wrapMcpToolDefinition(definition, [], options.hostContext)
     return definition
   }
-  const officialImageToolPresent = (scope) => {
-    if (own.has('image_gen__imagegen')) return true
+  const officialImageToolAvailable = (scope) => {
+    const present = own.has('image_gen__imagegen')
+      || (() => {
+        try {
+          return typeof included?.get === 'function' && included.get('image_gen__imagegen', scope) !== undefined
+        } catch {
+          return false
+        }
+      })()
+    if (!present) return false
+    if (admitTool === undefined) return true
     try {
-      return typeof included?.get === 'function' && included.get('image_gen__imagegen', scope) !== undefined
+      return admitTool('image_gen__imagegen', scope, { explicit: false }) !== false
     } catch {
       return false
     }
@@ -109,16 +118,17 @@ export function createFilteredToolRoot(options = {}) {
   const admits = (name, scope) => {
     if (typeof name !== 'string' || name.length === 0) return false
     if (mcpResourceTools.has(name)) return mcpEnabled
-    if (allowed.has(name) || hasBridgeExtraTools(name)) {
-      const explicit = explicitAllowed.has(name) || hasBridgeExtraTools(name)
+    const bridgeExtra = hasBridgeExtraTools(name, scope)
+    if (allowed.has(name) || bridgeExtra) {
+      const explicit = explicitAllowed.has(name) || bridgeExtra
       return admitTool === undefined || admitTool(name, scope, { explicit }) !== false
     }
     if (isConfiguredDshPluginTool(name)) {
       // Avoid exposing two overlapping image-generation tools at once: when
-      // Replica's official image_gen__imagegen is available, keep the
-      // subscription plugin's codex_image_generate hidden (unless explicitly
-      // listed in extraTools).
-      if (name === 'codex_image_generate' && officialImageToolPresent(scope)) return false
+      // Replica's official image_gen__imagegen is actually admitted for this
+      // scope, keep the subscription plugin's codex_image_generate hidden
+      // (unless explicitly listed in extraTools).
+      if (name === 'codex_image_generate' && officialImageToolAvailable(scope)) return false
       return admitTool === undefined || admitTool(name, scope, { explicit: false }) !== false
     }
     return mcpEnabled && isMcpToolName(name)

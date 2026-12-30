@@ -7,7 +7,7 @@
 // module specifiers, so this script copies the runtime files to a staging
 // directory and rewrites that one specifier consistently.
 
-import { cp, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, extname, join, relative as relativeToRoot, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -29,6 +29,9 @@ if (existsSync(staging)) {
   if (requested && entries.length > 0) {
     const info = await stat(staging)
     if (!info.isDirectory()) throw new Error(`staging target is not a directory: ${staging}`)
+    // Clear stale files from a reused explicit staging directory so private or
+    // obsolete files can never leak into a publishable package.
+    for (const entry of entries) await rm(join(staging, entry), { recursive: true, force: true })
   }
 }
 await mkdir(staging, { recursive: true })

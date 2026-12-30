@@ -46,7 +46,8 @@ import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalToke
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { mirrorDshSkills } from './skills-mirror.js'
 import { buildSkillsInstructions } from './skills-instructions.js'
-import { snapshotMcpServerInstructions } from './mcp-state.js'
+import { mcpStateKeysForAgent, snapshotMcpServerInstructions } from './mcp-state.js'
+import { isAllowedPluginRuntimeContext } from './plugin-context.js'
 import { skillUsableOnLookupHost, withSkillHostLookup } from './skill-host-lookup.js'
 import { ensureCompactionCarryover } from './compaction-state.js'
 import { buildModelSwitchBlocks, buildMultiAgentModeBlock, makeModelSwitchMessage } from './model-switch.js'
@@ -969,24 +970,33 @@ function makeCodexSkillCatalogMessage(entries, incomplete, update, options = {})
   })
 }
 
-function stockMcpInstructionsBlock(options = {}) {
+function escapePromptClosingTag(value, tag) {
+  return String(value).replace(new RegExp(`</${tag}\\s*>`, 'gi'), `&lt;/${tag}&gt;`)
+}
+
+function sanitizeMcpServerName(server) {
+  return String(server).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/</g, '&lt;').replace(/>/g, '&gt;').trim()
+}
+
+function stockMcpInstructionsBlock(options = {}, payload = {}) {
   const preset = getPresetTransportConfig() ?? {}
   const raw = options.rawConfig ?? {}
   const mcpTools = raw.mcpTools ?? preset.mcpTools
   if (mcpTools === 'off' || mcpTools === false) return undefined
   let snapshot
   try {
-    snapshot = snapshotMcpServerInstructions()
+    snapshot = snapshotMcpServerInstructions(mcpStateKeysForAgent(payload?.agent))
   } catch {
     return undefined
   }
   if (snapshot === null || typeof snapshot !== 'object') return undefined
   const entries = Object.entries(snapshot)
     .filter(([server, text]) => typeof server === 'string' && server.length > 0
+      && !server.endsWith(':tools')
       && typeof text === 'string' && text.trim().length > 0)
     .sort(([left], [right]) => left.localeCompare(right))
   if (entries.length === 0) return undefined
-  const text = `<mcp_server_instructions>\n${entries.map(([server, instructions]) => `### MCP server: ${server}\n\n${instructions.trim()}`).join('\n\n')}\n</mcp_server_instructions>`
+  const text = `<mcp_server_instructions>\n${entries.map(([server, instructions]) => `### MCP server: ${sanitizeMcpServerName(server)}\n\n${escapePromptClosingTag(instructions.trim(), 'mcp_server_instructions')}`).join('\n\n')}\n</mcp_server_instructions>`
   const digest = createHash('sha256').update(text).digest('hex')
   return { text, digest }
 }
@@ -1018,7 +1028,7 @@ function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries,
       })
       if (typeof instructions === 'string' && instructions.trim().length > 0) base = instructions
     }
-    const mcp = stockMcpInstructionsBlock(options)
+    const mcp = stockMcpInstructionsBlock(options, payload)
     const combined = [base, mcp?.text].filter((part) => typeof part === 'string' && part.length > 0).join('\n\n')
     const text = combined.length > 0 ? combined : undefined
     return {
@@ -1967,7 +1977,7 @@ export function registerContext(ctx, state = {
     // user messages and Codex's own durable context reach the model.
     let messages = decision.messages.filter((message) => {
       const kind = message?.source?.kind
-      return ALLOWED_MESSAGE_SOURCES.has(kind)
+      return ALLOWED_MESSAGE_SOURCES.has(kind) || isAllowedPluginRuntimeContext(message)
     })
 
     // Some DSH adapters (notably the SDK JSON-RPC server) only dispatch

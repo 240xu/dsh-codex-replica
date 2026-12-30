@@ -370,22 +370,31 @@ export function registerBridgeExtraTools(provider, extraTools) {
   const names = Array.isArray(extraTools)
     ? [...new Set(extraTools.filter((name) => typeof name === 'string' && name.length > 0))]
     : []
-  if (names.length === 0) {
-    bridgeExtraTools.delete(provider)
-    return () => {}
+  if (names.length === 0) return () => {}
+  const entry = { names: new Set(names) }
+  let entries = bridgeExtraTools.get(provider)
+  if (entries === undefined) {
+    entries = new Set()
+    bridgeExtraTools.set(provider, entries)
   }
-  bridgeExtraTools.set(provider, new Set(names))
+  entries.add(entry)
   return () => {
     const current = bridgeExtraTools.get(provider)
-    if (current !== undefined && current.size === names.length && names.every((name) => current.has(name))) {
-      bridgeExtraTools.delete(provider)
-    }
+    if (current === undefined) return
+    current.delete(entry)
+    if (current.size === 0) bridgeExtraTools.delete(provider)
   }
 }
 
-export function hasBridgeExtraTools(name) {
+export function hasBridgeExtraTools(name, scopeOrProvider) {
   if (typeof name !== 'string' || name.length === 0) return false
-  for (const tools of bridgeExtraTools.values()) if (tools.has(name)) return true
+  const provider = typeof scopeOrProvider === 'string'
+    ? scopeOrProvider
+    : resolveAgentProvider(scopeOrProvider)
+  if (typeof provider !== 'string' || provider.length === 0) return false
+  const entries = bridgeExtraTools.get(provider)
+  if (entries === undefined) return false
+  for (const entry of entries) if (entry.names.has(name)) return true
   return false
 }
 
@@ -420,7 +429,7 @@ export function effectiveCatalogOptions(config = {}) {
   return out
 }
 
-export function presetConfigOverrides(config = {}) {
+export function presetConfigOverrides(config = {}, sessionId = undefined) {
   const preset = getPresetTransportConfig()
   const overrides = {}
   const catalog = effectiveModelCatalog(config)
@@ -441,7 +450,13 @@ export function presetConfigOverrides(config = {}) {
   }
   if (config.codexHome === undefined && preset.codexHome !== undefined) overrides.codexHome = preset.codexHome
   if (config.env === undefined && preset.env !== undefined) overrides.env = preset.env
-  const instructions = snapshotMcpServerInstructions()
+  const mcpKeys = [
+    sessionId,
+    config.__sessionId,
+    config.sessionId,
+    config.__sessionHeader?.id,
+  ].filter((key) => typeof key === 'string' && key.length > 0)
+  const instructions = snapshotMcpServerInstructions(mcpKeys.length > 0 ? mcpKeys : undefined)
   if (Object.keys(instructions).length > 0) overrides.mcpServerInstructions = instructions
   return { ...config, ...overrides }
 }

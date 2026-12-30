@@ -49,7 +49,21 @@ function isSensitiveKey(key) {
   const normalized = normalizedKey(key)
   if (normalized.length === 0) return false
   if (SENSITIVE_KEY_NAMES.has(normalized)) return true
-  return normalized === 'header' || normalized.endsWith('headers')
+  if (normalized === 'header' || normalized.endsWith('headers')) return true
+  for (const suffix of [
+    'apikey',
+    'secret',
+    'token',
+    'password',
+    'passwd',
+    'credential',
+    'credentials',
+    'authorization',
+    'cookie',
+  ]) {
+    if (normalized.endsWith(suffix)) return true
+  }
+  return false
 }
 
 function sanitizeString(value) {

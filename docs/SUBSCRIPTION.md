@@ -198,14 +198,15 @@ public extension points:
 
 - preset `persona` supplies the complete Codex system prompt with
   `includeRuntimeContext: false`;
-- `src/tool-root.js` allowlists official Codex tools, MCP, and explicit
-  `extraTools`, hiding subscription-native tools such as
-  `codex_image_generate`, `codex_subscription_preferences`, connectors, voice,
-  sketch, and Skydive;
-- `src/context.js` filters pre-step messages by source allowlist, dropping DSH
-  `runtime-context` (including required prompt contexts registered by the
-  subscription plugin) and unrelated host injections, while preserving the
-  explicit user-action sources `user-question-reply`, `session-reference`,
+- `src/tool-root.js` allowlists official Codex tools, MCP, `web_fetch`, and
+  explicit `extraTools`, plus model-facing tools from configured subscription
+  plugins (`codex_subscription_preferences`, `codex_image_generate` when the
+  official image tool is not admitted for the scope, connectors, sketch); voice,
+  Skydive, and worktree tools remain hidden unless explicitly opted in;
+- `src/context.js` filters pre-step messages by source allowlist, preserving
+  required plugin runtime contexts (`timeline:state`, `timeline:maintenance`,
+  `dsh-codex-subscription:persistent`) while dropping unrelated DSH host
+  injections; explicit user-action sources `user-question-reply`, `session-reference`,
   `plugin-reference`, and `skill-invocation`;
 - normal bridge turns and legacy forwarding repeat source filtering before
   dispatch (forwarding requires an explicit `upstreamProvider`; there is no

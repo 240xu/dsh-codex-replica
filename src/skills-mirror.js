@@ -14,6 +14,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -34,17 +35,30 @@ export function safeSkillMirrorName(name) {
   return sanitized
 }
 
-// File-backed skills are namespaced by their real source directory so two
-// sessions sharing CODEX_HOME with the same skill name but different projects
-// never overwrite each other's mirror link.
+function realSourceDir(path) {
+  const resolved = resolve(path)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+// Skills are namespaced by kind and source identity so same-named file-backed
+// skills from different projects, same-named content-only skills with different
+// bodies, and file/content name collisions never overwrite each other's mirror.
 export function mirroredSkillDirName(entry) {
   const safeName = safeSkillMirrorName(entry?.name)
   if (typeof entry?.filePath === 'string' && entry.filePath.length > 0) {
-    const realDir = resolve(dirname(entry.filePath))
+    const realDir = realSourceDir(dirname(entry.filePath))
     const shortHash = createHash('sha256').update(realDir).digest('hex').slice(0, 8)
-    return `${safeName}-${shortHash}`
+    return `file-${safeName}-${shortHash}`
   }
-  return safeName
+  if (typeof entry?.content === 'string') {
+    const shortHash = createHash('sha256').update(entry.content).digest('hex').slice(0, 8)
+    return `content-${safeName}-${shortHash}`
+  }
+  return `package-${safeName}`
 }
 
 function removeEntry(path) {
@@ -128,6 +142,27 @@ export function mirrorDshSkills(codexHome, entries = []) {
   }
   const root = dshSkillsMirrorRoot(codexHome)
   const rootResolved = resolve(root)
+  // The mirror root is plugin-owned. If it is a symlink (or another non-dir),
+  // never traverse it — cleanup could otherwise delete data outside CODEX_HOME.
+  try {
+    const rootInfo = lstatSync(root)
+    if (rootInfo.isSymbolicLink()) unlinkSync(root)
+    else if (!rootInfo.isDirectory()) throw new Error(`skills mirror root is not a directory: ${root}`)
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      // Fail closed to package fallback rather than touching an unsafe root.
+      return (Array.isArray(entries) ? entries : []).map((entry) => (
+        entry && typeof entry === 'object' ? { ...entry, unmirrored: true } : entry
+      ))
+    }
+  }
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 })
+  } catch {
+    return (Array.isArray(entries) ? entries : []).map((entry) => (
+      entry && typeof entry === 'object' ? { ...entry, unmirrored: true } : entry
+    ))
+  }
   const desired = new Set()
   const mapped = []
   for (const entry of Array.isArray(entries) ? entries : []) {
@@ -135,9 +170,10 @@ export function mirrorDshSkills(codexHome, entries = []) {
       mapped.push(entry)
       continue
     }
-    const sourceDir = typeof entry.filePath === 'string' && entry.filePath.length > 0
+    const rawSourceDir = typeof entry.filePath === 'string' && entry.filePath.length > 0
       ? resolve(dirname(entry.filePath))
       : undefined
+    const sourceDir = rawSourceDir === undefined ? undefined : realSourceDir(rawSourceDir)
     const sourceInsideRoot = sourceDir !== undefined
       && (sourceDir === rootResolved || sourceDir.startsWith(`${rootResolved}${sep}`))
     const safeName = sourceInsideRoot ? basename(sourceDir) : mirroredSkillDirName(entry)
@@ -145,13 +181,13 @@ export function mirrorDshSkills(codexHome, entries = []) {
     const mappedEntry = { ...entry }
     try {
       if (typeof entry.filePath === 'string' && entry.filePath.length > 0) {
-        const realDir = dirname(entry.filePath)
-        if (existsSync(entry.filePath) && existsSync(realDir)) {
-          const realDirResolved = resolve(realDir)
-          if (realDirResolved === resolve(targetDir)) {
+        const realDir = realSourceDir(dirname(entry.filePath))
+        const sourceFile = join(realDir, basename(entry.filePath) || 'SKILL.md')
+        if (existsSync(sourceFile)) {
+          if (realDir === resolve(targetDir)) {
             mappedEntry.filePath = join(targetDir, basename(entry.filePath) || 'SKILL.md')
             desired.add(safeName)
-          } else if (!realDirResolved.startsWith(`${rootResolved}/`)) {
+          } else if (!realDir.startsWith(`${rootResolved}${sep}`)) {
             ensureDirectorySymlink(targetDir, realDir)
             mappedEntry.filePath = join(targetDir, basename(entry.filePath) || 'SKILL.md')
             desired.add(safeName)
@@ -184,6 +220,10 @@ export function mirrorDshSkills(codexHome, entries = []) {
         const target = join(root, name)
         try {
           const info = lstatSync(target)
+          if (info.isFile() && /^\.SKILL\.md\.\d+\.\d+\.tmp$/.test(name)) {
+            removeEntry(target)
+            continue
+          }
           // Sessions sharing one CODEX_HOME may have different skill sets.
           // Keep valid entries that this snapshot does not know about; only
           // prune entries that are clearly broken (dangling links or mirror
