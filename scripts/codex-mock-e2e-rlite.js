@@ -271,11 +271,16 @@ async function run() {
     const assetExec = assets.additionalTools.find((namespace) => namespace.name === 'functions')?.tools?.find((tool) => tool.name === 'exec')?.description
     const actualFunctions = assetPart.find((namespace) => namespace.name === 'functions')
     const actualExec = actualFunctions?.tools?.find((tool) => tool.name === 'exec')?.description
-    if (assetExec === undefined || actualExec === undefined || !String(actualExec).startsWith(String(assetExec))) {
+    if (assetExec === undefined || actualExec === undefined) {
       fail('functions exec description does not start from the pinned GPT-6 asset')
     }
-    if (String(actualExec) !== String(assetExec)) {
-      fail('functions exec description must not append the pathless skills section for file-backed skills')
+    const actualWithoutWebFetch = String(actualExec).replace(/\n### `web_fetch`[\s\S]*?(?=\n### `|\n## |$)/u, '')
+    if (actualWithoutWebFetch !== String(assetExec)) {
+      fail('functions exec description does not start from the pinned GPT-6 asset')
+    }
+    if (String(actualExec) !== String(assetExec)
+      && !String(actualExec).includes('### `web_fetch`\nFetch the content of a specific HTTP(S) URL')) {
+      fail('functions exec description must only add the DSH web_fetch section for file-backed skills')
     }
     const normalizedAssetPart = JSON.parse(JSON.stringify(assetPart))
     const normalizedFunctions = normalizedAssetPart.find((namespace) => namespace.name === 'functions')

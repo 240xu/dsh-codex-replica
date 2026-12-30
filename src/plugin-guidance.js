@@ -1,0 +1,96 @@
+// Codex preset integration for DSH plugin prompt sections.
+//
+// The Codex persona uses `complete: true`, so DSH replaces all other system
+// prompt sections with the Codex instructions. Capture only the plugin sections
+// that carry model-facing guidance (superpowers bootstrap, websearch research
+// strategy, timeline planning), adapt their harness-specific tool vocabulary to
+// the Codex tool surface, and append the result to the Codex instructions
+// variable during the `system-prompt/assemble` waterfall.
+
+export const CODEX_PLUGIN_PROMPT_SECTIONS = Object.freeze([
+  'superpowers:bootstrap',
+  'websearch:research',
+  'timeline:planning',
+])
+
+const CODEX_PLUGIN_PROMPT_SECTION_SET = new Set(CODEX_PLUGIN_PROMPT_SECTIONS)
+
+const CODEX_TOOL_MAPPING = `Codex tool mapping (the skill bodies name Claude Code or other harness actions; these are the real tools in this session):
+- run a shell command or read/search files -> \`exec_command\`
+- create or edit files -> \`apply_patch\` (or \`exec_command\` when shell writes are needed)
+- view an image -> \`view_image\`
+- load a skill body -> open the \`SKILL.md\` path listed in your skills instructions (or use the skills read tool from your tool list); there is no separate \`skill\` tool
+- dispatch a subagent -> \`spawn_agent\`; send input -> \`send_input\`; wait -> \`wait_agent\`; close -> \`close_agent\`; resume -> \`resume_agent\`
+- search the web -> \`web_search\`; fetch a URL -> \`web_fetch\` when it is in your tool list
+- track tasks -> use the \`timeline_*\` tools when offered (\`timeline_tree\`, \`timeline_tasks\`, \`timeline_pull\`, \`timeline_read\`, \`timeline_reply\`), otherwise goal/plan tools when offered
+Skill names carry a \`superpower-\` prefix. Each skill's directory is its resource base: relative \`references/…\` paths resolve against that skill's \`SKILL.md\` directory, not the workspace.
+Codex-specific tool notes live at \`superpower-using-superpowers/references/codex-tools.md\`; read it when a skill's tool vocabulary is unclear.`
+
+function adaptSuperpowersBootstrap(text) {
+  let adapted = text
+    .replace(
+      'Do NOT use the skill tool to load "superpower-using-superpowers" again — that would be redundant.',
+      'Do NOT try to load "superpower-using-superpowers" again — that would be redundant.',
+    )
+  const marker = 'DeepSeek Harness tool mapping'
+  const start = adapted.indexOf(marker)
+  if (start === -1) {
+    if (!adapted.includes('Codex tool mapping')) {
+      const closing = adapted.lastIndexOf('</EXTREMELY_IMPORTANT>')
+      adapted = closing === -1
+        ? `${adapted.trimEnd()}\n\n${CODEX_TOOL_MAPPING}`
+        : `${adapted.slice(0, closing).trimEnd()}\n\n${CODEX_TOOL_MAPPING}\n${adapted.slice(closing)}`
+    }
+    return adapted
+  }
+  const closing = adapted.lastIndexOf('</EXTREMELY_IMPORTANT>')
+  if (closing > start) {
+    return `${adapted.slice(0, start)}${CODEX_TOOL_MAPPING}\n${adapted.slice(closing)}`
+  }
+  return `${adapted.slice(0, start)}${CODEX_TOOL_MAPPING}`
+}
+
+function adaptWebsearchGuidance(text) {
+  return text
+    .replaceAll(
+      'load the websearch-deep-research skill with the skill tool',
+      'load the websearch-deep-research skill from your skills list',
+    )
+}
+
+export function adaptPluginPromptText(sectionName, text) {
+  if (typeof text !== 'string' || text.trim().length === 0) return ''
+  if (sectionName === 'superpowers:bootstrap') return adaptSuperpowersBootstrap(text)
+  if (sectionName === 'websearch:research') return adaptWebsearchGuidance(text)
+  return text
+}
+
+export function buildPluginGuidance(assembly) {
+  const sections = Array.isArray(assembly?.sections) ? assembly.sections : []
+  const parts = []
+  for (const section of sections) {
+    if (section?.retire === true) continue
+    const name = section?.name
+    if (!CODEX_PLUGIN_PROMPT_SECTION_SET.has(name)) continue
+    const raw = typeof section?.text === 'string' ? section.text : ''
+    const adapted = adaptPluginPromptText(name, raw).trim()
+    if (adapted.length > 0) parts.push(adapted)
+  }
+  return parts.length > 0 ? parts.join('\n\n') : undefined
+}
+
+export function appendPluginGuidanceToVariables(assembly, transformed) {
+  const guidance = buildPluginGuidance(assembly)
+  if (guidance === undefined) return transformed
+  const variables = transformed?.variables
+  if (variables === null || typeof variables !== 'object') return transformed
+  const base = variables.codex_instructions
+  if (typeof base !== 'string' || base.length === 0) return transformed
+  return {
+    ...transformed,
+    variables: {
+      ...variables,
+      codex_instructions: `${base}\n\n${guidance}`,
+    },
+  }
+}

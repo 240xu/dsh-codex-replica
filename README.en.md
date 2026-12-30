@@ -25,6 +25,16 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.14
+
+Plugin prompt guidance and websearch toolchain alignment:
+
+- **Plugin system sections restored.** The `complete: true` Codex persona no longer silently drops key plugin guidance: during `system-prompt/assemble`, `superpowers:bootstrap`, `websearch:research`, and `timeline:planning` are captured, adapted to the Codex tool vocabulary, and appended to `codex_instructions`. Superpowers' DSH tool mapping is replaced with `exec_command`/`apply_patch`/`spawn_agent`/`wait_agent`/`send_input`/`close_agent`/`resume_agent`/`web_search`/`web_fetch`/`timeline_*` and points at the bundled `references/codex-tools.md`; Websearch guidance now loads `websearch-deep-research` from the skills list; Timeline planning guidance is visible again.
+- **`web_fetch` available by default.** When the DSH web service has a registered fetch provider, the Codex preset now exposes a `web_fetch` tool backed by `web.fetch` without manual `extraTools` configuration. New preset option `webFetch: true` (set `false` to hide; explicit `extraTools: ["web_fetch"]` still forces it). The description labels fetched content as untrusted data.
+- **`web_search` multi-query compatibility.** The compat tool accepts both legacy `query` and `queries: string[]` (1–10 queries merged in order with de-duplicated sources), matching the `websearch-deep-research` skill and research guidance.
+- **Test surface updates.** The mock E2E expected tool list now includes `web_fetch`; the RLite `functions.exec` nested description allows and verifies the `web_fetch` section. The official parity profile explicitly sets `webFetch: false` to compare the core official Codex surface.
+- **Verification.** **1366/1366** unit tests on both 0.3.0-rc.3 and 0.4.0-rc.1, mock E2E 3/3, host matrix 90/90+1/1, and the official parity scenario PASS.
+
 ## What's new · v0.2.13
 
 Compatibility and regression fixes:
@@ -102,7 +112,7 @@ Fixes from multiple independent red-team cross-validation passes:
 - **Keeps the simplified settings from 0.2.4.** Choose a source provider and check models; route ID, display name, auth, base URL, credential reference, and protocol shaping are derived automatically under **Advanced settings**. Only ChatGPT Subscription defaults to all models connected; other sources start unselected and disabled, enabling on check and disabling on clear.
 - **Keeps strict protocol and Hooks alignment.** Protocol UUIDv7, Hooks event order and stdin, shadow transcripts, Code Mode, and parallel-tool fixes remain; see [docs/PARITY.md](docs/PARITY.md) for known residuals and verification records.
 
-**Offline verification:** 1361 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
+**Offline verification:** 1366 offline tests pass in isolated environments. On both DSH **0.3.0-rc.3 and 0.4.0-rc.1**, 90/90 catalog and binding cases across 15 built-in models, the preset-switch regression (1/1), all three deterministic mock E2Es, and the compaction parity scenarios pass with mocked upstream responses. Differential runs against official Codex CLI v0.179.0 on a mock gateway align core model request bodies, Hooks stdin events (including subagent/compaction/token-budget), hook event ordering, and shadow transcript structure; known residuals (API-key fetch transport headers, non-time-ordered deterministic UUIDv7, hook session_id prefix, random nicknames, token estimates/provider naming, runtime dynamic values, plus occasional snapshot-timing races from async official rollout writes) and verification records are documented in [docs/PARITY.md](docs/PARITY.md). Live account testing is separate.
 
 [Detailed verification](docs/PARITY.md) · [Subscription route](docs/SUBSCRIPTION.md)
 
@@ -175,7 +185,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.13
+   @240xu/dsh-codex-replica@0.2.14
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -187,7 +197,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.13 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -196,7 +206,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.13 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.13 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -309,6 +319,7 @@ On the Codex preset row (`codex-replica`):
 | `enableExecTool` | `true` | Expose RLite / Code Mode `exec` / `wait` |
 | `mcpTools` | `auto` | MCP tool visibility: `auto` / `off` / `direct` |
 | `extraTools` | `[]` | Additional opted-in DSH plugin tool names |
+| `webFetch` | `true` | Expose `web_fetch` when a DSH fetch provider is configured (`false` hides it; explicit `extraTools` still enables) |
 | `includeDshSkills` | `true` | Include DSH skills in the Codex skills catalog |
 | `environmentTimezone` | `auto` | `auto` (proxy-derived) or a static IANA zone |
 | `reviewModel` | — | Model override for `/codex-review` turns |
@@ -449,7 +460,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.13 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

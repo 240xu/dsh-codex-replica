@@ -4249,3 +4249,56 @@ test('web_fetch registers when the web service exposes fetch and returns decoded
   await assert.rejects(() => fetchTool.execute({ url: 'ftp://example.test/file' }, { signal }), /valid HTTP\(S\) URL/)
   await assert.rejects(() => fetchTool.execute({}, { signal }), /non-empty string/)
 })
+
+test('web_search accepts a queries array, merges results, and keeps single-query compatibility', async () => {
+  const tools = new Map()
+  const calls = []
+  const ctx = {
+    tools: { register(definition) { tools.set(definition.name, definition); return () => {} }, getAll() { return [...tools.values()] } },
+    get(name) {
+      if (name === 'web') {
+        return {
+          async search({ query }) {
+            calls.push(query)
+            if (query === 'alpha') {
+              return {
+                content: 'alpha summary',
+                sources: [
+                  { url: 'https://example.test/shared', title: 'Shared', snippet: 'shared snippet' },
+                  { url: 'https://example.test/a', title: 'A', summary: 'A summary' },
+                ],
+              }
+            }
+            return {
+              content: 'beta summary',
+              sources: [
+                { url: 'https://example.test/shared', title: '', summary: 'shared summary' },
+                { url: 'https://example.test/b', title: 'B', snippet: 'B snippet' },
+              ],
+            }
+          },
+        }
+      }
+      if (name === 'workingDirectory') return { async ensure() { return process.cwd() } }
+      return undefined
+    },
+    effect() {},
+  }
+  registerTools(ctx, {})
+  const tool = tools.get('web_search')
+  assert.ok(tool)
+  assert.deepEqual(Object.keys(tool.parameters.properties).sort(), ['queries', 'query'])
+  assert.deepEqual(tool.parameters.required, [])
+  const merged = await tool.execute({ queries: ['alpha', 'beta', 'alpha', ''] }, { signal: undefined })
+  assert.deepEqual(calls, ['alpha', 'beta'])
+  assert.match(merged, /alpha summary/)
+  assert.match(merged, /beta summary/)
+  assert.equal(merged.match(/https:\/\/example\.test\/shared/g)?.length, 1)
+  assert.match(merged, /shared summary/)
+  calls.length = 0
+  const single = await tool.execute({ query: 'alpha' }, { signal: undefined })
+  assert.deepEqual(calls, ['alpha'])
+  assert.match(single, /alpha summary/)
+  await assert.rejects(() => tool.execute({ query: '   ' }, { signal: undefined }), /non-empty string/)
+  await assert.rejects(() => tool.execute({ queries: ['', 3] }, { signal: undefined }), /non-empty string/)
+})

@@ -9,6 +9,7 @@ import { resolveMode } from './src/modes.js'
 import { registerCodexCommands } from './src/commands.js'
 import { registerHooks } from './src/hooks.js'
 import { installFilteredToolRoot } from './src/tool-root.js'
+import { appendPluginGuidanceToVariables } from './src/plugin-guidance.js'
 import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
 import { getHostMcpBridge } from './src/mcp-host-bridge.js'
 import { replaceMcpServerInstructions } from './src/mcp-state.js'
@@ -104,8 +105,22 @@ export function apply(ctx, config = {}) {
     const disposeRoot = installFilteredToolRoot(ctx, {
       extraTools: config.extraTools,
       mcpTools: config.mcpTools,
-      admitTool: (name, scope) => name !== 'image_gen__imagegen'
-        || imageGenerationEligibleForAgent({ agent: scope, config }),
+      admitTool: (name, scope, admission = {}) => {
+        if (name === 'image_gen__imagegen') {
+          return imageGenerationEligibleForAgent({ agent: scope, config })
+        }
+        if (name === 'web_fetch') {
+          if (admission?.explicit === true) return true
+          if (config.webFetch === false || config.features?.web_fetch === false) return false
+          try {
+            const providers = ctx.get?.('web')?.listProviders?.()?.fetch
+            return Array.isArray(providers) && providers.length > 0
+          } catch {
+            return false
+          }
+        }
+        return true
+      },
       overrides,
       hostContext: ctx,
     })
@@ -140,7 +155,8 @@ export function apply(ctx, config = {}) {
         current[server] = text
       }
       replaceMcpServerInstructions(current)
-      return next()
+      const transformed = await next()
+      return appendPluginGuidanceToVariables(assembly, transformed)
     })
   }
   const hostSkillsRead = config.hostSkillsRead ?? config.features?.host_skills_read

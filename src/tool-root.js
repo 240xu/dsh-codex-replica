@@ -65,6 +65,7 @@ export const CONFIGURED_DSH_PLUGIN_TOOLS = Object.freeze([
   'chatgpt_connectors_describe',
   'chatgpt_connectors_call',
   'message_ops',
+  'web_fetch',
 ])
 
 const configuredDshPluginTools = new Set(CONFIGURED_DSH_PLUGIN_TOOLS)
@@ -74,10 +75,13 @@ export function isConfiguredDshPluginTool(name) {
 }
 
 export function createFilteredToolRoot(options = {}) {
-  const allowed = new Set([
-    ...CODEX_STATIC_TOOLS,
+  const explicitAllowed = new Set([
     ...(Array.isArray(options.allowedTools) ? options.allowedTools : []),
     ...(Array.isArray(options.extraTools) ? options.extraTools : []),
+  ])
+  const allowed = new Set([
+    ...CODEX_STATIC_TOOLS,
+    ...explicitAllowed,
   ])
   const mcpEnabled = options.mcpTools !== 'off' && options.mcpTools !== false
   const mcpResourceTools = new Set(['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'])
@@ -105,14 +109,17 @@ export function createFilteredToolRoot(options = {}) {
   const admits = (name, scope) => {
     if (typeof name !== 'string' || name.length === 0) return false
     if (mcpResourceTools.has(name)) return mcpEnabled
-    if (allowed.has(name) || hasBridgeExtraTools(name)) return admitTool === undefined || admitTool(name, scope) !== false
+    if (allowed.has(name) || hasBridgeExtraTools(name)) {
+      const explicit = explicitAllowed.has(name) || hasBridgeExtraTools(name)
+      return admitTool === undefined || admitTool(name, scope, { explicit }) !== false
+    }
     if (isConfiguredDshPluginTool(name)) {
       // Avoid exposing two overlapping image-generation tools at once: when
       // Replica's official image_gen__imagegen is available, keep the
       // subscription plugin's codex_image_generate hidden (unless explicitly
       // listed in extraTools).
       if (name === 'codex_image_generate' && officialImageToolPresent(scope)) return false
-      return admitTool === undefined || admitTool(name, scope) !== false
+      return admitTool === undefined || admitTool(name, scope, { explicit: false }) !== false
     }
     return mcpEnabled && isMcpToolName(name)
   }

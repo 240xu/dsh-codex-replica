@@ -367,8 +367,10 @@ function presetOverrideYaml(compactionConfig, bypassHookTrust = true, hookStates
   let block = lines.slice(start, end).map((line) => (line.startsWith('    ') ? line.slice(4) : line)).join('\n')
   if (!block.includes('includeDshSkills: true')) fail('preset-codex row has no includeDshSkills: true')
   block = block.replace(/^[ \t]*hooksBypassTrust:[^\n]*(?:\n|$)/m, '')
+  block = block.replace(/^[ \t]*webFetch:[^\n]*(?:\n|$)/m, '')
   const trustConfig = [
     'includeDshSkills: false',
+    '          webFetch: false',
     `          hooksBypassTrust: ${bypassHookTrust === true}`,
   ]
   if (hostSkillsRead === true) trustConfig.push('          hostSkillsRead: true')

@@ -1,8 +1,12 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { createFilteredToolRoot, CODEX_STATIC_TOOLS } from '../src/tool-root.js'
 import { presetConfigOverrides, registerBridgeExtraTools, resetPresetTransportConfig, setPresetTransportConfig } from '../src/preset-config.js'
+import { apply as applyHostPlugin } from '../index.js'
 
 function tool(name) {
   return { name, description: name, parameters: { type: 'object', properties: {} } }
@@ -90,15 +94,24 @@ test('filtered tool root admits configured DSH plugin tools while keeping DSH-na
   const root = createFilteredToolRoot({})
   root.include({ get: (name) => included.find((item) => item.name === name), getAll: () => included })
   const names = root.getAll({ id: 'agent' }).map((item) => item.name)
-  for (const name of ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply', 'sidebar_open', 'codex_subscription_preferences', 'codex_sketch', 'chatgpt_connectors_search']) {
+  for (const name of ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply', 'sidebar_open', 'codex_subscription_preferences', 'codex_sketch', 'chatgpt_connectors_search', 'web_fetch']) {
     assert.ok(names.includes(name), name)
   }
-  for (const name of ['subagent', 'plugin_manager', 'team_task_list', 'todo_write', 'web_fetch']) {
+  for (const name of ['subagent', 'plugin_manager', 'team_task_list', 'todo_write']) {
     assert.equal(names.includes(name), false, name)
   }
-  const optedIn = createFilteredToolRoot({ extraTools: ['web_fetch'] })
-  optedIn.include({ get: (name) => included.find((item) => item.name === name), getAll: () => included })
-  assert.equal(optedIn.getAll({ id: 'agent' }).some((item) => item.name === 'web_fetch'), true)
+  const registry = { get: (name) => included.find((item) => item.name === name), getAll: () => included }
+  const gated = createFilteredToolRoot({
+    admitTool: (name, _scope, admission) => name !== 'web_fetch' || admission?.explicit === true,
+  })
+  gated.include(registry)
+  assert.equal(gated.isAdmitted('web_fetch'), false)
+  const optedIn = createFilteredToolRoot({
+    extraTools: ['web_fetch'],
+    admitTool: (name, _scope, admission) => name !== 'web_fetch' || admission?.explicit === true,
+  })
+  optedIn.include(registry)
+  assert.equal(optedIn.isAdmitted('web_fetch'), true)
 })
 
 test('binding-level extraTools are admitted by the filtered root and merged with preset extras', () => {
@@ -113,12 +126,13 @@ test('binding-level extraTools are admitted by the filtered root and merged with
         return ['web_fetch', 'codex_image_generate', 'image_gen__imagegen', 'timeline_pull', 'exec_command'].map(tool)
       },
     }
-    const before = createFilteredToolRoot({})
+    const admitTool = (name, _scope, admission) => name !== 'web_fetch' || admission?.explicit === true
+    const before = createFilteredToolRoot({ admitTool })
     before.include(registry)
     assert.equal(before.isAdmitted('web_fetch'), false)
     const dispose = registerBridgeExtraTools('custom-bridge', ['web_fetch', 'codex_image_generate'])
     try {
-      const after = createFilteredToolRoot({})
+      const after = createFilteredToolRoot({ admitTool })
       after.include(registry)
       assert.equal(after.isAdmitted('web_fetch'), true)
       // Explicit extraTools wins over the default codex_image_generate dedupe.
@@ -126,10 +140,56 @@ test('binding-level extraTools are admitted by the filtered root and merged with
     } finally {
       dispose()
     }
-    const disposed = createFilteredToolRoot({})
+    const disposed = createFilteredToolRoot({ admitTool })
     disposed.include(registry)
     assert.equal(disposed.isAdmitted('web_fetch'), false)
   } finally {
     resetPresetTransportConfig()
+  }
+})
+
+test('web_fetch is admitted by default when a fetch provider is configured, and remains opt-in otherwise', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-web-fetch-gate-'))
+  resetPresetTransportConfig()
+  try {
+    const run = async (config) => {
+      let captureRoot
+      let providers = []
+      const ctx = {
+        tools: {
+          register() { return () => {} },
+          getAll() { return [] },
+          get() { return undefined },
+          setRoot(root) { captureRoot = root; return () => {} },
+        },
+        effect(callback) { return callback() },
+        on() { return () => {} },
+        get(name) {
+          if (name === 'web') {
+            return {
+              listProviders() { return { search: [], fetch: providers } },
+              async fetch() { throw new Error('not executed') },
+            }
+          }
+          return undefined
+        },
+        workingDirectory: { async ensure() { return dir } },
+      }
+      await applyHostPlugin(ctx, { codexHome: dir, hooks: false, ...config })
+      assert.ok(captureRoot)
+      return { root: captureRoot, setProviders(next) { providers = next } }
+    }
+    const gated = await run({})
+    assert.equal(gated.root.isAdmitted('web_fetch', { id: 'agent' }), false)
+    gated.setProviders([{ id: 'unified-fetch' }])
+    assert.equal(gated.root.isAdmitted('web_fetch', { id: 'agent' }), true)
+    const disabled = await run({ webFetch: false })
+    disabled.setProviders([{ id: 'unified-fetch' }])
+    assert.equal(disabled.root.isAdmitted('web_fetch', { id: 'agent' }), false)
+    const explicit = await run({ extraTools: ['web_fetch'] })
+    assert.equal(explicit.root.isAdmitted('web_fetch', { id: 'agent' }), true)
+  } finally {
+    resetPresetTransportConfig()
+    await rm(dir, { recursive: true, force: true })
   }
 })

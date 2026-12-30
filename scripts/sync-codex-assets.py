@@ -151,6 +151,7 @@ def render_cordis_patch() -> str:
               mcpTools: auto
               extraTools: []
               includeDshSkills: true
+              webFetch: true
               environmentTimezone: auto
               hooksBypassTrust: false
           - id: codex-prompt-instructions

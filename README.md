@@ -25,6 +25,16 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.14
+
+插件提示词与 websearch 工具链完全对齐：
+
+- **插件系统段恢复。** `complete: true` 的 Codex persona 不再静默吞掉关键插件指引：在 `system-prompt/assemble` 阶段捕获 `superpowers:bootstrap`、`websearch:research`、`timeline:planning`，改写为 Codex 工具词汇后追加到 `codex_instructions`。Superpowers 的 DSH 工具映射替换为 `exec_command`/`apply_patch`/`spawn_agent`/`wait_agent`/`send_input`/`close_agent`/`resume_agent`/`web_search`/`web_fetch`/`timeline_*`，并指向随技能附带的 `references/codex-tools.md`；Websearch 调研指引改为从 skills 列表加载 `websearch-deep-research`；Timeline 规划指引恢复可见。
+- **`web_fetch` 默认可用。** 当 DSH web 服务注册了 fetch provider 时，Codex 预设默认暴露宿主 `web.fetch` 驱动的 `web_fetch` 工具，无需手动配置 `extraTools`；新增预设开关 `webFetch: true`（设为 `false` 可隐藏，显式 `extraTools: ["web_fetch"]` 仍可强制启用）。工具描述标明抓取内容是不可信数据。
+- **`web_search` 多查询兼容。** 兼容工具同时接受 `query`（单查询旧形式）与 `queries: string[]`（1–10 条，按序合并并去重来源），与 `websearch-deep-research` 技能和调研指引一致。
+- **测试面同步。** mock E2E 预期工具面新增 `web_fetch`，RLite `functions.exec` 嵌套说明允许并验证 `web_fetch` 小节；官方 parity 场景在测试 profile 中显式设置 `webFetch: false`，用于对齐官方 Codex 核心工具面。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1366/1366 PASS**，mock E2E 3/3，宿主矩阵 90/90+1/1，官方 parity PASS。
+
 ## 本版更新 · v0.2.13
 
 兼容性与回归修复：
@@ -102,7 +112,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 - **保留 0.2.4 的设置页简化。** 只需选择来源供应商并勾选模型；路由 ID、显示名称、认证方式、Base URL、凭证引用与协议整形开关自动推导并收进「高级设置」。只有 ChatGPT Subscription 默认全选并接入，其他来源默认不选模型且不启用，勾选后自动启用、清空后自动停用。
 - **保留严格协议与 Hooks 对齐。** 包括协议 UUIDv7、Hooks 事件顺序与 stdin、影子 transcript、Code Mode 与并行工具修复等；已知残差与验证记录见 [docs/PARITY.md](docs/PARITY.md)。
 
-**离线验证：** 1361 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
+**离线验证：** 1366 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](docs/PARITY.md)；以上不代表真实账号联调结果。
 
 [详细校验记录](docs/PARITY.md) · [订阅路由说明](docs/SUBSCRIPTION.md)
 
@@ -175,7 +185,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.13
+   @240xu/dsh-codex-replica@0.2.14
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -187,7 +197,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.13 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -196,7 +206,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.13 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.13 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -307,6 +317,7 @@ Codex 预设行（`codex-replica`）支持：
 | `enableExecTool` | `true` | 暴露 RLite / Code Mode 的 `exec` / `wait` |
 | `mcpTools` | `auto` | MCP 工具可见性：`auto` / `off` / `direct` |
 | `extraTools` | `[]` | 额外显式启用的 DSH 插件工具名 |
+| `webFetch` | `true` | 配置了 DSH fetch provider 时暴露 `web_fetch`（`false` 隐藏；显式 `extraTools` 仍可启用） |
 | `includeDshSkills` | `true` | 将 DSH skills 加入 Codex skills 目录 |
 | `environmentTimezone` | `auto` | `auto`（按代理出口解析）或静态 IANA 时区 |
 | `reviewModel` | — | `/codex-review` 回合使用的模型覆盖 |
@@ -447,7 +458,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.13 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.14 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：
