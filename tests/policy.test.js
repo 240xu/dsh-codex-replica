@@ -248,13 +248,14 @@ test('workspace-write rejects canonical writes into protected metadata paths', a
     await assertPathAllowed(workspace, join(root, 'sub', 'new.txt'))
     await assertPathAllowed(workspace, join(root, '.git', 'config'), { write: false })
     const denied = /sandbox: file access denied under workspace-write mode/
+    const caseInsensitiveMetadata = process.platform === 'win32' || process.platform === 'darwin'
     for (const target of [
       join(root, '.git', 'config'),
       join(root, '.git', 'hooks', 'evil.sh'),
       join(root, '.agents', 'x'),
       join(root, '.codex', 'config.toml'),
       join(root, '.aws', 'credentials'),
-      join(root, '.GIT', 'hooks', 'evil.sh'),
+      ...(caseInsensitiveMetadata ? [join(root, '.GIT', 'hooks', 'evil.sh')] : []),
       join(root, 'sub', '..', '.git', 'hooks', 'evil.sh'),
       join(root, '.linkgit', 'x'),
       join(root, '.dangling'),
@@ -262,6 +263,9 @@ test('workspace-write rejects canonical writes into protected metadata paths', a
       join(root, '.linkgit', 'config'),
     ]) {
       await assert.rejects(() => assertPathAllowed(workspace, target), denied, target)
+    }
+    if (!caseInsensitiveMetadata) {
+      await assertPathAllowed(workspace, join(root, '.GIT', 'hooks', 'evil.sh'))
     }
     await assert.rejects(() => assertPathAllowed(workspace, '.git/hooks/evil.sh'), denied)
     await assert.rejects(() => assertPathAllowed(workspace, 'sub/../.git/hooks/evil.sh'), denied)

@@ -6,9 +6,9 @@
 // upstream templates and enforces the resolved policy before tool effects.
 
 import { readFileSync, realpathSync } from 'node:fs'
-import { lstat, readdir, readFile, readlink, realpath } from 'node:fs/promises'
+import { lstat, readdir, readFile, readlink, realpath, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const TEMPLATE_ROOT = fileURLToPath(new URL('../assets/gpt-5.5/permissions/', import.meta.url))
@@ -171,6 +171,11 @@ export const PROTECTED_METADATA_PATHS = ['.git', '.agents', '.codex', '.aws']
 // exec_command's bwrap confinement applies the same carveouts in
 // exec-carveout.js.
 
+const CASE_INSENSITIVE_PATHS = process.platform === 'win32' || process.platform === 'darwin'
+const GITDIR_POINTER_MAX_BYTES = 4096
+const NESTED_GIT_SCAN_BUDGET = 1024
+const NESTED_GIT_SCAN_MAX_DEPTH = 12
+
 /**
  * Render the Codex filesystem permission profile for the effective DSH
  * sandbox policy. The shape mirrors Codex's managed profile: read-only grants
@@ -200,12 +205,22 @@ export function environmentPermissionParts(policy, cwd) {
   return `<permission_profile type="managed"><file_system type="restricted">${entries.join('')}</file_system></permission_profile>`
 }
 
+function normalizePathCase(value) {
+  return CASE_INSENSITIVE_PATHS ? String(value).toLowerCase() : String(value)
+}
+
 function isInside(root, target) {
-  const left = process.platform === 'win32' ? String(root).toLowerCase() : root
-  const right = process.platform === 'win32' ? String(target).toLowerCase() : target
+  const left = normalizePathCase(root)
+  const right = normalizePathCase(target)
   if (right === left) return true
   const prefix = left.endsWith(sep) ? left : `${left}${sep}`
   return right.startsWith(prefix)
+}
+
+function metadataNameMatches(value, expected) {
+  return CASE_INSENSITIVE_PATHS
+    ? value.toLowerCase() === expected.toLowerCase()
+    : value === expected
 }
 
 async function canonicalPathForComparison(path, depth = 0) {
@@ -253,54 +268,232 @@ async function canonicalPathForComparison(path, depth = 0) {
   }
 }
 
-function isInsideCaseInsensitive(root, target) {
-  const left = root.toLowerCase()
-  const right = target.toLowerCase()
-  if (right === left) return true
-  const prefix = left.endsWith(sep) ? left : `${left}${sep}`
-  return right.startsWith(prefix)
+function addUniquePath(seen, paths, value) {
+  if (typeof value !== 'string' || value.length === 0 || seen.has(value)) return
+  seen.add(value)
+  paths.push(value)
 }
 
-async function protectedMetadataRoots(policy) {
-  const roots = []
-  const workspaceRoots = normalizedWorkspaceRoots(policy, undefined)
+async function canonicalMetadataPath(candidate) {
+  try {
+    return await canonicalPathForComparison(candidate)
+  } catch {
+    return candidate
+  }
+}
+
+function containsWritableRoot(candidate, roots) {
+  return roots.some((root) => root === candidate || isInside(candidate, root))
+}
+
+function metadataInspectionError(path) {
+  return new Error(`cannot inspect protected metadata: ${path}`)
+}
+
+async function readGitdirPointer(filePath) {
+  let info
+  try {
+    info = await lstat(filePath)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return undefined
+    throw metadataInspectionError(filePath)
+  }
+  if (!info.isFile()) throw metadataInspectionError(filePath)
+  if (info.size <= 0 || info.size > GITDIR_POINTER_MAX_BYTES) return undefined
+  let contents
+  try {
+    contents = await readFile(filePath, 'utf8')
+  } catch {
+    throw metadataInspectionError(filePath)
+  }
+  const trimmed = contents.trim()
+  const separator = trimmed.indexOf(':')
+  if (separator === -1 || trimmed.slice(0, separator).trim() !== 'gitdir') return undefined
+  const raw = trimmed.slice(separator + 1).trim()
+  return raw.length > 0 ? raw : undefined
+}
+
+async function readCommondirPointer(gitDir) {
+  const commondirPath = join(gitDir, 'commondir')
+  let info
+  try {
+    info = await lstat(commondirPath)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    throw metadataInspectionError(commondirPath)
+  }
+  // A commondir pointer must be a readable, non-empty, bounded regular file.
+  // Symlinks, directories, FIFOs, empty/oversized files and unreadable entries
+  // cannot be validated safely, so fail closed.
+  if (!info.isFile() || info.size <= 0 || info.size > GITDIR_POINTER_MAX_BYTES) {
+    throw metadataInspectionError(commondirPath)
+  }
+  let raw
+  try {
+    raw = (await readFile(commondirPath, 'utf8')).trim()
+  } catch {
+    throw metadataInspectionError(commondirPath)
+  }
+  if (raw.length === 0) throw metadataInspectionError(commondirPath)
+  return raw
+}
+
+// Resolve a commondir target. The target must exist and be a directory
+// (following symlinks); dangling/non-directory targets fail closed. A
+// malformed pointer at a writable root (or an ancestor containing one) is not
+// made protected wholesale because that would lock the workspace or temp root.
+async function resolveCommondirTarget(baseDir, raw, roots) {
+  let resolved
+  try {
+    resolved = await canonicalPathForComparison(resolve(baseDir, raw))
+  } catch {
+    throw metadataInspectionError(raw)
+  }
+  if (containsWritableRoot(resolved, roots)) return undefined
+  let info
+  try {
+    info = await stat(resolved)
+  } catch {
+    throw metadataInspectionError(resolved)
+  }
+  if (!info.isDirectory()) throw metadataInspectionError(resolved)
+  return resolved
+}
+
+async function registerGitMetadataEntry(entryPath, roots, add) {
+  const canonical = await canonicalMetadataPath(entryPath)
+  // A malformed `.git` symlink pointing at a writable root (or one of its
+  // ancestors) must not turn the whole workspace or temp root read-only.
+  if (!containsWritableRoot(canonical, roots)) add(canonical)
+  let info
+  try {
+    info = await lstat(canonical)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return
+    throw metadataInspectionError(canonical)
+  }
+  if (info.isFile()) {
+    // Resolve a relative gitdir pointer against the directory that contains
+    // the `.git` entry (the worktree root), matching git and exec-carveout.
+    // The canonical path may follow a `.git` symlink into another directory.
+    const raw = await readGitdirPointer(canonical)
+    if (raw === undefined) return
+    let gitdir
+    try {
+      gitdir = await canonicalPathForComparison(resolve(dirname(entryPath), raw))
+    } catch {
+      throw metadataInspectionError(raw)
+    }
+    if (containsWritableRoot(gitdir, roots)) return
+    add(gitdir)
+    const commonRaw = await readCommondirPointer(gitdir)
+    if (commonRaw === undefined) return
+    const commonDir = await resolveCommondirTarget(gitdir, commonRaw, roots)
+    if (commonDir !== undefined) add(commonDir)
+  } else if (info.isDirectory()) {
+    const commonRaw = await readCommondirPointer(canonical)
+    if (commonRaw === undefined) return
+    const commonDir = await resolveCommondirTarget(canonical, commonRaw, roots)
+    if (commonDir !== undefined) add(commonDir)
+  } else {
+    throw metadataInspectionError(canonical)
+  }
+}
+
+async function collectNestedGitEntries(workspaceRoots) {
+  const entries = []
+  let budget = NESTED_GIT_SCAN_BUDGET
   for (const root of workspaceRoots) {
-    for (const name of PROTECTED_METADATA_PATHS) {
-      const candidate = join(root, name)
-      let canonicalPath
+    if (root === '/' || root === '/tmp') continue
+    let rootInfo
+    try {
+      rootInfo = await lstat(root)
+    } catch {
+      continue
+    }
+    if (!rootInfo.isDirectory()) continue
+    const queue = [{ dir: root, depth: 0 }]
+    let cursor = 0
+    while (cursor < queue.length && budget > 0) {
+      const { dir, depth } = queue[cursor]
+      cursor += 1
+      if (depth >= NESTED_GIT_SCAN_MAX_DEPTH) continue
+      let children
       try {
-        canonicalPath = await canonicalPathForComparison(candidate)
+        children = await readdir(dir, { withFileTypes: true })
       } catch {
-        canonicalPath = candidate
+        continue
       }
-      roots.push(canonicalPath)
-      if (name !== '.git') continue
-      // A `.git` file points at the real gitdir (worktree/submodule). Protect
-      // the referenced metadata directory like exec-carveout does.
-      try {
-        const info = await lstat(canonicalPath)
-        if (info.isFile() && info.size > 0 && info.size <= 4096) {
-          const contents = await readFile(canonicalPath, 'utf8')
-          const trimmed = contents.trim()
-          const separator = trimmed.indexOf(':')
-          if (separator !== -1 && trimmed.slice(0, separator).trim() === 'gitdir') {
-            const raw = trimmed.slice(separator + 1).trim()
-            if (raw.length > 0) {
-              const resolved = await canonicalPathForComparison(resolve(dirname(canonicalPath), raw))
-              // A malformed `gitdir: .` pointer resolves to the workspace root
-              // itself; protecting it would deny every workspace write.
-              if (workspaceRoots.some((root) => resolved !== root && isInsideCaseInsensitive(root, resolved))) {
-                roots.push(resolved)
-              }
-            }
-          }
+      for (const child of children) {
+        if (budget <= 0) break
+        budget -= 1
+        const name = child.name
+        if (dir === root && PROTECTED_METADATA_PATHS.some((expected) => metadataNameMatches(name, expected))) {
+          continue
         }
-      } catch {
-        // Missing or unreadable .git pointer: the .git path itself is protected.
+        if (metadataNameMatches(name, '.git')) {
+          entries.push(join(dir, name))
+          continue
+        }
+        if (child.isSymbolicLink() || !child.isDirectory()) continue
+        queue.push({ dir: join(dir, name), depth: depth + 1 })
       }
     }
   }
-  return roots
+  return entries
+}
+
+function dedupeContainedRoots(roots) {
+  const sorted = [...roots].sort((left, right) => left.length - right.length)
+  const result = []
+  for (const root of sorted) {
+    if (result.some((parent) => isInside(parent, root))) continue
+    result.push(root)
+  }
+  return result
+}
+
+async function protectedMetadataContext(policy) {
+  const workspaceRoots = normalizedWorkspaceRoots(policy, undefined)
+  const tempRoots = normalizeRootList(['/tmp', tmpdir()], { existingOnly: true })
+  const writableRoots = []
+  const seenRoots = new Set()
+  for (const root of [...workspaceRoots, ...tempRoots]) {
+    addUniquePath(seenRoots, writableRoots, root)
+  }
+  const protectedRoots = []
+  const seenProtected = new Set()
+  const add = (value) => addUniquePath(seenProtected, protectedRoots, value)
+  for (const root of writableRoots) {
+    for (const name of PROTECTED_METADATA_PATHS) {
+      const candidate = join(root, name)
+      if (name === '.git') {
+        await registerGitMetadataEntry(candidate, writableRoots, add)
+      } else {
+        add(await canonicalMetadataPath(candidate))
+      }
+    }
+  }
+  // Nested repositories/submodule checkouts inside the project roots.
+  for (const entry of await collectNestedGitEntries(workspaceRoots)) {
+    await registerGitMetadataEntry(entry, writableRoots, add)
+  }
+  return {
+    workspaceRoots,
+    protectedRoots: dedupeContainedRoots(protectedRoots),
+  }
+}
+
+function hasNestedGitComponent(workspaceRoots, canonical) {
+  for (const root of workspaceRoots) {
+    if (canonical === root || !isInside(root, canonical)) continue
+    const rel = relative(root, canonical)
+    if (rel.length === 0 || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue
+    for (const part of rel.split(sep)) {
+      if (metadataNameMatches(part, '.git')) return true
+    }
+  }
+  return false
 }
 
 async function isHardlinkedToProtectedRoots(canonical, protectedRoots) {
@@ -346,8 +539,9 @@ async function isHardlinkedToProtectedRoots(canonical, protectedRoots) {
 }
 
 async function isProtectedCanonicalTarget(policy, canonical) {
-  const protectedRoots = await protectedMetadataRoots(policy)
-  if (protectedRoots.some((protectedPath) => isInsideCaseInsensitive(protectedPath, canonical))) return true
+  const { workspaceRoots, protectedRoots } = await protectedMetadataContext(policy)
+  if (protectedRoots.some((protectedPath) => isInside(protectedPath, canonical))) return true
+  if (hasNestedGitComponent(workspaceRoots, canonical)) return true
   return isHardlinkedToProtectedRoots(canonical, protectedRoots)
 }
 
@@ -370,7 +564,10 @@ export async function assertPathAllowed(policy, target, options = {}) {
   let canonical
   try {
     canonical = await canonicalPathForComparison(absoluteTarget)
-  } catch {
+  } catch (error) {
+    // A path that cannot exist (for example a >255-byte component) is an I/O
+    // error, not a sandbox policy denial: keep ENAMETOOLONG for the caller.
+    if (error?.code === 'ENAMETOOLONG') throw error
     throw denied()
   }
   const roots = normalizedWritableRoots(policy, undefined, { includeTemp: true, existingOnly: true })

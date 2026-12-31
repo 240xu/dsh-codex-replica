@@ -18,7 +18,7 @@ import { clearCompactionStateForSessions } from './src/compaction-state.js'
 import { forgetSpawnedAgentSettings } from './src/multi-agent-runtime.js'
 import { clearGoalStateForSessions } from './src/goal-state.js'
 import { clearCodeModeNotifySession } from './src/code-mode-notify.js'
-import { setPresetTransportConfig } from './src/preset-config.js'
+import { getPresetTransportConfig, setPresetTransportConfig } from './src/preset-config.js'
 import { ensureCodexSystemSkills } from './src/system-skills.js'
 import * as imageGenerationModule from './src/image-generation.js'
 import { imageGenerationEligibleForAgent } from './src/image-generation.js'
@@ -292,7 +292,8 @@ export function apply(ctx, config = {}) {
       const header = _context?.agent?.session?.header
       const subagent = header?.origin === 'subagent'
         || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
-      return appendPluginGuidanceToVariables(assembly, transformed, { subagent })
+      const effectiveMcpTools = getPresetTransportConfig()?.mcpTools ?? config.mcpTools
+      return appendPluginGuidanceToVariables(assembly, transformed, { subagent, mcpTools: effectiveMcpTools })
     })
   }
   const hostSkillsRead = config.hostSkillsRead ?? config.features?.host_skills_read

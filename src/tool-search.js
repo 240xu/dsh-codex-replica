@@ -82,7 +82,14 @@ export const CUSTOM_TOOL_SEARCH_TEXTS = Object.freeze({
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
-import { isMcpToolName, mcpToolSearchText } from './mcp-tools.js'
+import {
+  mcpToolSearchText,
+} from './mcp-tools.js'
+import {
+  isMcpToolDefinition,
+  mcpKnownServersFromConfig,
+  mcpToolCollisionInfo,
+} from './mcp-compat.js'
 
 const require = createRequire(import.meta.url)
 const snowballStemmer = require('../vendor/snowball-stemmers.cjs').newStemmer('english')
@@ -363,11 +370,15 @@ export function searchDeferredTools(tools, query, limit = 8, options = {}) {
   if (lower.length === 0) return []
   const list = Array.isArray(tools) ? tools : []
   const registered = new Map(list.map((tool) => [tool?.name, tool]))
+  const knownServers = mcpKnownServersFromConfig(options, list)
+  const collision = mcpToolCollisionInfo(list, knownServers)
   const names = DEFERRED_TOOL_ORDER.filter((name) => registered.has(name))
   const mcpNames = []
   for (const tool of list) {
     const name = tool?.name
-    if (typeof name !== 'string' || !isMcpToolName(name)) continue
+    if (typeof name !== 'string' || !name.startsWith('mcp__')) continue
+    if (!isMcpToolDefinition(tool, knownServers)) continue
+    if (collision.excluded.has(name)) continue
     if (!registered.has(name) || mcpNames.includes(name)) continue
     mcpNames.push(name)
   }
@@ -375,7 +386,7 @@ export function searchDeferredTools(tools, query, limit = 8, options = {}) {
   if (deferred.length === 0) return []
   const texts = deferred.map((name) => {
     if (CUSTOM_TOOL_SEARCH_TEXTS[name] !== undefined) return CUSTOM_TOOL_SEARCH_TEXTS[name]
-    if (isMcpToolName(name)) return mcpToolSearchText(registered.get(name), [], options)
+    if (name.startsWith('mcp__')) return mcpToolSearchText(registered.get(name), knownServers, options)
     const namespace = BUILTIN_TOOL_NAMESPACES.get(name)
     const text = toolSearchText(registered.get(name))
     return namespace === undefined ? text : `${namespace.name} ${namespace.description} ${text}`

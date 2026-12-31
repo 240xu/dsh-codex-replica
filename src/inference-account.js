@@ -36,8 +36,8 @@ function parsePreferenceFile(raw, path) {
   let parsed
   try {
     parsed = JSON.parse(raw)
-  } catch (error) {
-    throw new Error(`Invalid Codex inference account preference at ${path}: ${error?.message ?? error}`)
+  } catch {
+    throw new Error(`Invalid Codex inference account preference at ${path}: not valid JSON`)
   }
   if (parsed === null || typeof parsed !== 'object' || parsed.version !== 1 || typeof parsed.account !== 'string') {
     throw new Error(`Invalid Codex inference account preference at ${path}`)

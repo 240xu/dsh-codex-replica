@@ -818,6 +818,7 @@ export function apply(ctx, config = {}) {
             tokenBudget: effectiveTokenBudget,
             hookOptions,
             model: budgetModel,
+            catalogOptions: catalogOptionsFor(agent),
             flush: true,
             ...timezoneOption,
           })
@@ -833,6 +834,7 @@ export function apply(ctx, config = {}) {
                   tokenBudget: effectiveTokenBudget,
                   hookOptions,
                   model: budgetModel,
+                  catalogOptions: catalogOptionsFor(agent),
                   flush: true,
                   ...timezoneOption,
                 })

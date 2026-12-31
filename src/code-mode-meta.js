@@ -24,6 +24,13 @@ import {
   parseMcpToolName,
   resourceCodeModeMetadata,
 } from './mcp-tools.js'
+import {
+  isMcpLoaderDefinition,
+  isMcpToolDefinition,
+  mcpKnownServersFromConfig,
+  mcpModelToolDefinitionName,
+  parseMcpToolDefinitionName,
+} from './mcp-compat.js'
 
 export const CODEX_NESTED_TOOL_NAME_MAP = Object.freeze(new Map([
   ['create_goal', 'goals__create_goal'],
@@ -225,14 +232,29 @@ export function resolveCodeModeToolMeta({
   prefixes,
   builtinNamespaces,
 }) {
-  const loader = isMcpLoaderName(dshName)
-  const isMcp = isMcpToolName(dshName) || loader
+  const knownServers = mcpKnownServersFromConfig(config ?? {}, tool !== null && typeof tool === 'object' ? [tool] : [])
+  const loader = tool !== null && typeof tool === 'object'
+    ? isMcpLoaderDefinition(tool, knownServers)
+    : isMcpLoaderName(dshName)
+  const isMcp = tool !== null && typeof tool === 'object'
+    ? (loader || isMcpToolDefinition(tool, knownServers))
+    : (isMcpToolName(dshName) || loader)
   const exposedName = CODEX_NESTED_TOOL_NAME_MAP.get(dshName)
-    ?? (isMcp ? (loader ? dshName : (mcpModelToolName(dshName) ?? dshName)) : dshName)
+    ?? (isMcp
+      ? (loader
+        ? dshName
+        : ((tool !== null && typeof tool === 'object'
+          ? mcpModelToolDefinitionName(tool, knownServers)
+          : mcpModelToolName(dshName, knownServers)) ?? dshName))
+      : dshName)
   const rawDescription = String(description ?? '')
   const mcpParsed = loader
-    ? parseMcpLoaderName(dshName, config?.knownMcpServers)
-    : (isMcp ? parseMcpToolName(dshName, config?.knownMcpServers) : undefined)
+    ? parseMcpLoaderName(dshName, knownServers)
+    : (isMcp
+      ? ((tool !== null && typeof tool === 'object'
+        ? parseMcpToolDefinitionName(tool, knownServers)
+        : undefined) ?? parseMcpToolName(dshName, knownServers))
+      : undefined)
   const { namespace, server } = mcpParsed !== undefined
     ? { namespace: mcpParsed.namespace, server: mcpParsed.server }
     : namespaceForCodeModeName(exposedName)

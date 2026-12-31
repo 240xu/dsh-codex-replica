@@ -150,10 +150,27 @@ async function openParentDirectory(target, checkAllowed) {
   }
   if (FD_BASE === undefined) {
     // Non-Linux hosts have no traversable fd path. Validate the physical
-    // parent directory as well as the target and rely on temp+rename.
+    // parent directory as well as the target and rely on temp+rename. Hold the
+    // parent's device/inode identity and re-check it around the write; this
+    // narrows the ancestor-swap window (a micro-race before rename remains
+    // without native openat/renameat support).
+    let before
+    try {
+      before = await stat(realParent)
+    } catch {
+      throw new Error(`Failed to write file ${target}`)
+    }
     await checkAllowed(realParent)
     await checkAllowed(target)
-    return { handle: undefined, procfd: realParent }
+    const after = await stat(realParent).catch(() => undefined)
+    if (after === undefined || after.dev !== before.dev || after.ino !== before.ino) {
+      throw new Error(`Failed to write file ${target}`)
+    }
+    return {
+      handle: undefined,
+      procfd: realParent,
+      parentIdentity: { dev: after.dev, ino: after.ino },
+    }
   }
   let handle
   try {
@@ -175,28 +192,39 @@ async function openParentDirectory(target, checkAllowed) {
   return { handle, procfd }
 }
 
+async function verifyParentIdentity(parentPath, identity) {
+  if (identity === undefined) return
+  const info = await stat(parentPath).catch(() => undefined)
+  if (info === undefined || info.dev !== identity.dev || info.ino !== identity.ino) {
+    throw new Error('parent directory changed during patch')
+  }
+}
+
 async function writeFileNoFollow(target, content, checkAllowed, options = {}) {
   if (options.unsafe === true) {
     await writeFile(target, content, 'utf8')
     return
   }
-  const { handle, procfd } = await openParentDirectory(target, checkAllowed)
+  const { handle, procfd, parentIdentity } = await openParentDirectory(target, checkAllowed)
   const name = basename(target)
   const temporaryName = `.crb-${process.pid}-${randomBytes(6).toString('hex')}.tmp`
   let tempHandle
   let tempPath
   try {
     const existing = await stat(target).catch(() => undefined)
+    await verifyParentIdentity(procfd, parentIdentity)
     const mode = existing?.isFile() === true ? (existing.mode & 0o777) : 0o666
     tempPath = join(procfd, temporaryName)
     const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
     tempHandle = await open(tempPath, flags, mode)
+    await verifyParentIdentity(procfd, parentIdentity)
     if (existing?.isFile() === true) {
       try { await tempHandle.chmod(existing.mode & 0o777) } catch { /* ignore */ }
     }
     await tempHandle.writeFile(content, 'utf8')
     await tempHandle.close()
     tempHandle = undefined
+    await verifyParentIdentity(procfd, parentIdentity)
     // rename replaces the directory entry atomically, never follows a symlink
     // or writes through a hard link to an external/protected inode.
     await rename(tempPath, join(procfd, name))
@@ -219,8 +247,9 @@ async function removeFileNoFollow(target, checkAllowed, options = {}) {
     await rm(target)
     return
   }
-  const { handle, procfd } = await openParentDirectory(target, checkAllowed)
+  const { handle, procfd, parentIdentity } = await openParentDirectory(target, checkAllowed)
   try {
+    await verifyParentIdentity(procfd, parentIdentity)
     await unlink(join(procfd, basename(target)))
   } finally {
     if (handle !== undefined) {
@@ -328,13 +357,15 @@ export async function applyCodexPatch(input, cwd, options = {}) {
       const original = plannedContents.has(source)
         ? plannedContents.get(source)
         : await readText(source)
-      const result = applyHunks(normalizeLineEndings(original), op.hunks)
+      const hasBom = original.startsWith('\ufeff')
+      const originalBody = hasBom ? original.slice(1) : original
+      const result = applyHunks(normalizeLineEndings(originalBody), op.hunks)
       if (!result.ok) {
         const failure = result.failure
         const expected = Array.isArray(failure?.pattern) ? failure.pattern.join('\n') : ''
         throw new Error(`apply_patch verification failed: Failed to find expected lines in ${op.path}:\n${expected}`)
       }
-      const content = restoreMixedLineEndings(original, result.after)
+      const content = `${hasBom ? '\ufeff' : ''}${restoreMixedLineEndings(originalBody, result.after)}`
       plannedContents.set(source, content)
       if (destination !== undefined) {
         plannedContents.delete(source)

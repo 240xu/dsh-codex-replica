@@ -100,7 +100,7 @@ test('system lock: FIFO lock is removed without blocking readFileSync', () => {
   }
 })
 
-test('system lock: dangling-symlink, directory, and symlink-to-file locks recover quickly', () => {
+test('system lock: dangling-symlink, empty-directory, and symlink-to-file locks recover; non-empty directory is preserved', () => {
   const root = makeRoot('nonregular-lock')
   try {
     const dangling = makeHome(root, 'dangling')
@@ -108,11 +108,20 @@ test('system lock: dangling-symlink, directory, and symlink-to-file locks recove
     assertInstalledQuickly(runEnsureChild(dangling), 'dangling-symlink')
     assert.equal(existsSync(lockPathFor(dangling)), false)
 
-    const directory = makeHome(root, 'directory')
-    mkdirSync(lockPathFor(directory), { recursive: true })
-    writeFileSync(join(lockPathFor(directory), 'junk'), 'x')
-    assertInstalledQuickly(runEnsureChild(directory), 'directory')
-    assert.equal(lstatSync(lockPathFor(directory), { throwIfNoEntry: false }), undefined)
+    const emptyDirectory = makeHome(root, 'directory-empty')
+    mkdirSync(lockPathFor(emptyDirectory), { recursive: true })
+    assertInstalledQuickly(runEnsureChild(emptyDirectory), 'directory-empty')
+    assert.equal(lstatSync(lockPathFor(emptyDirectory), { throwIfNoEntry: false }), undefined)
+
+    const dataDirectory = makeHome(root, 'directory-data')
+    mkdirSync(lockPathFor(dataDirectory), { recursive: true })
+    writeFileSync(join(lockPathFor(dataDirectory), 'user-data.txt'), 'PRECIOUS')
+    const refused = runEnsureChild(dataDirectory)
+    assert.equal(refused.result.status, 0)
+    assert.equal(refused.parsed?.ok, false)
+    assert.match(String(refused.parsed?.error), /non-empty directory/)
+    assert.equal(readFileSync(join(lockPathFor(dataDirectory), 'user-data.txt'), 'utf8'), 'PRECIOUS')
+    assert.equal(existsSync(markerPathFor(dataDirectory)), false)
 
     const symlinkFile = makeHome(root, 'symlink-file')
     const external = join(root, 'external-target.txt')

@@ -71,7 +71,7 @@ import {
   uuidFrom,
 } from './token-budget-runtime.js'
 import { resolveModelCompactionProfile } from './compaction-policy.js'
-import { customInstructionsTemplate, snapshotModelCatalog } from './model-catalog.js'
+import { customInstructionsTemplate, customModelCatalog, snapshotModelCatalog } from './model-catalog.js'
 import * as hooksModule from './hooks.js'
 import { resolveTranscriptPath, runModelRequestHook } from './hooks.js'
 import {
@@ -94,13 +94,12 @@ import {
   resolveReviewModelProfile,
   syntheticInstructionsText,
 } from './model-profiles.js'
-import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
+import { DEFERRED_TOOL_NAMES } from './tool-search.js'
 import {
   buildMcpToolLookup,
   formatMcpToolSpecs,
-  isMcpLoaderName,
-  isMcpResourceToolName,
   isMcpToolName,
+  isMcpResourceToolName,
   mcpNamespaceDescription,
   mcpNamespaceSummary,
   mcpResourceToolDefinition,
@@ -110,6 +109,17 @@ import {
   resolveMcpFlatToolName,
   resolveMcpToolCallName,
 } from './mcp-tools.js'
+import {
+  isMcpLoaderDefinition,
+  isMcpSurfaceName,
+  isMcpToolDefinition,
+  loaderActivatedMcpTools,
+  mcpKnownServersFromConfig,
+  mcpToolCollisionInfo,
+  namespaceForToolDefinition,
+  parseMcpToolDefinitionName,
+  toolSearchActivatedToolNames,
+} from './mcp-compat.js'
 import {
   isSubscriptionTokenRevokedBody,
   noteSubscriptionTokenRevoked,
@@ -438,22 +448,6 @@ function wrapMultiAgentTag(text, tag) {
   return `<${tag}>${value}</${tag}>`
 }
 
-// Local fallback for loader-name parsing. Keeping this out of the static
-// import list lets a hot-reloaded provider entry load even when an older cached
-// copy of mcp-tools.js is still resident in the host process.
-function parseMcpLoaderName(name, knownServers = []) {
-  if (typeof name !== 'string' || !name.startsWith('mcp__') || !name.endsWith('__load_tools')) return undefined
-  const base = name.slice(0, -'__load_tools'.length)
-  if (!base.startsWith('mcp__') || base.length <= 'mcp__'.length) return undefined
-  const rest = base.slice('mcp__'.length)
-  const servers = [...new Set((Array.isArray(knownServers) ? knownServers : [])
-    .filter((server) => typeof server === 'string' && server.length > 0))]
-    .sort((left, right) => right.length - left.length)
-  const server = servers.find((candidate) => rest === candidate) ?? rest
-  const sanitized = String(server).replace(/[^A-Za-z0-9_]/g, '_') || '_'
-  return { server, namespace: `mcp__${sanitized}`, member: 'load_tools', rawMember: 'load_tools', loader: true }
-}
-
 // Optional for hot reload: an older cached hooks.js may not export this yet.
 const planModelRequestHooks = typeof hooksModule.planModelRequestHooks === 'function'
   ? hooksModule.planModelRequestHooks
@@ -461,13 +455,22 @@ const planModelRequestHooks = typeof hooksModule.planModelRequestHooks === 'func
 
 function mcpToolsAllowed(tools, config = {}) {
   if (mcpToolMode(config) === 'off') return []
-  return (Array.isArray(tools) ? tools : []).filter((tool) => isMcpToolName(tool?.name))
+  const list = Array.isArray(tools) ? tools : []
+  const knownServers = mcpKnownServersFromConfig(config, list)
+  return list.filter((tool) => tool !== null && typeof tool === 'object'
+    && typeof tool.name === 'string'
+    && tool.name.startsWith('mcp__')
+    && !isMcpLoaderDefinition(tool, knownServers))
 }
 
 function mcpNamespaceEntries(tools, config = {}) {
+  const list = Array.isArray(tools) ? tools : []
+  const knownServers = mcpKnownServersFromConfig(config, list)
+  const collision = mcpToolCollisionInfo(list, knownServers)
   const namespaces = new Map()
   for (const tool of mcpToolsAllowed(tools, config)) {
-    const parsed = parseMcpToolName(tool.name)
+    if (collision.excluded.has(tool.name)) continue
+    const parsed = collision.parsedByRaw.get(tool.name) ?? parseMcpToolDefinitionName(tool, knownServers)
     if (parsed !== undefined && !namespaces.has(parsed.namespace)) namespaces.set(parsed.namespace, parsed.server)
   }
   const instructions = config.mcpServerInstructions ?? {}
@@ -494,67 +497,17 @@ function mergeNamespaceEntries(baseEntries, tools, config = {}, includeMcp = tru
 
 function buildAllowedToolDefs(options, isReview, isSubagent, config = {}) {
   const defs = new Map()
+  const mcpOff = mcpToolMode(config) === 'off'
   for (const tool of options.tools ?? []) {
     const name = tool?.name
     if (typeof name !== 'string' || defs.has(name)) continue
     if (RLITE_ONLY_TOOLS.has(name)) continue
-    if (isMcpToolName(name) && (config.mcpTools === 'off' || config.mcpTools === false)) continue
+    if (mcpOff && isMcpSurfaceName(name)) continue
     if (isReview && REVIEW_BLOCKED_TOOLS.has(name)) continue
     if (isSubagent && SUBAGENT_BLOCKED_TOOLS.has(name)) continue
     defs.set(name, tool)
   }
   return defs
-}
-
-
-function activatedDeferredTools(messages, tools, options = {}) {
-  const activated = new Set()
-  for (const message of messages ?? []) {
-    if (message.role !== 'assistant') continue
-    for (const block of message.content ?? []) {
-      if (block.type !== 'tool-call') continue
-      if (typeof block.name === 'string' && isMcpLoaderName(block.name)) {
-        // Host on-demand loader calls permanently add the named tools to the
-        // agent's tool set; treat them as activated for deferred MCP filtering.
-        let loaderArgs = {}
-        try { loaderArgs = JSON.parse(block.arguments ?? '{}') ?? {} } catch { loaderArgs = {} }
-        const loaded = Array.isArray(loaderArgs.tools)
-          ? loaderArgs.tools.filter((name) => typeof name === 'string' && name.length > 0)
-          : []
-        if (loaded.length > 0) {
-          const parsedLoader = parseMcpLoaderName(block.name)
-          const server = parsedLoader?.server
-          for (const tool of Array.isArray(tools) ? tools : []) {
-            if (typeof tool?.name !== 'string' || !isMcpToolName(tool.name)) continue
-            const parsed = parseMcpToolName(tool.name)
-            if (server !== undefined && parsed?.server !== server) continue
-            if (parsed === undefined) continue
-            if (loaded.includes(parsed.rawMember) || loaded.includes(parsed.member) || loaded.includes(tool.name)) {
-              activated.add(tool.name)
-            }
-          }
-        }
-        continue
-      }
-      if (block.name !== 'tool_search') continue
-      let args = {}
-      try {
-        args = JSON.parse(block.arguments ?? '{}') ?? {}
-      } catch {
-        args = {}
-      }
-      const query = String(args.query ?? '').trim()
-      if (query.length === 0) continue
-      let limit = 8
-      if (args.limit !== undefined) {
-        const requested = Number(args.limit)
-        if (!Number.isInteger(requested) || requested <= 0) continue
-        limit = requested
-      }
-      for (const name of searchDeferredTools(tools, query, limit, options)) activated.add(name)
-    }
-  }
-  return activated
 }
 
 function gitOutput(args, cwd) {
@@ -1355,7 +1308,7 @@ function convertToolSchema(tool, config, modelProfile) {
       },
     }
   }
-  const parameters = isMcpToolName(tool.name)
+  const parameters = isMcpToolDefinition(tool, [])
     ? normalizeMcpSchema(tool.parameters ?? {})
     : { ...(tool.parameters ?? {}) }
   if (Array.isArray(parameters.required) && parameters.required.length === 0) {
@@ -1585,6 +1538,12 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const hostSkillsRead = config.hostSkillsRead === true || pathlessHostSkills
   const skillsToolsVisible = (pathlessSkills || hostSkillsRead) && config.skillsInstructions !== false
   const input = []
+  const mcpToolDefinitionsForRequest = Array.isArray(options.tools) ? options.tools : []
+  const mcpKnownServers = mcpKnownServersFromConfig(config, mcpToolDefinitionsForRequest)
+  const mcpToolDefinitionsByName = new Map()
+  for (const tool of mcpToolDefinitionsForRequest) {
+    if (tool !== null && typeof tool === 'object' && typeof tool.name === 'string') mcpToolDefinitionsByName.set(tool.name, tool)
+  }
   const leadingSystem = []
   let sawRealUserItem = false
   let pendingAbortedTurnMarker = false
@@ -3056,7 +3015,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
               },
             })
           } else {
-            const mapped = namespaceForFlatTool(name)
+            const callDefinition = mcpToolDefinitionsByName.get(name)
+            const mapped = (callDefinition !== undefined && name.startsWith('mcp__')
+              ? namespaceForToolDefinition(callDefinition, mcpKnownServers)
+              : undefined)
+              ?? namespaceForFlatTool(name, mcpKnownServers)
               ?? (rlite !== undefined && RLITE_TOOL_NAMESPACES.get(name) !== undefined
                 ? { namespace: RLITE_TOOL_NAMESPACES.get(name), name }
                 : (CODEX_NAMESPACES.get(name) !== undefined
@@ -3068,7 +3031,13 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             const namespace = typeof replayTool?.namespace === 'string' && replayTool.namespace.length > 0
               ? replayTool.namespace
               : (replayTool === undefined ? mapped?.namespace : undefined)
-            const itemName = mapped?.name ?? name
+            // Preserve the original replay namespace/member split: a host-true
+            // `namespace: mcp__my__server, name: tool` call must not become
+            // `server__tool`, and a flat name that starts with the replay
+            // namespace keeps its member part only.
+            const itemName = namespace !== undefined && name.startsWith(`${namespace}__`)
+              ? name.slice(namespace.length + 2)
+              : (mapped?.name ?? name)
             replayBlockItems.push({
               order: replayOrderByCallId.get(callId) ?? (replayToolId !== undefined ? replayOrderById.get(replayToolId) : undefined) ?? Number.MAX_SAFE_INTEGER + replayBlockItems.length,
               item: {
@@ -3118,7 +3087,11 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       const text = truncateHistoryOutput(normalizedText)
       let output = text
       let mcpOutputHandled = false
-      const isMcpTool = name !== undefined && isMcpToolName(name)
+      const historyToolDefinition = name === undefined ? undefined : mcpToolDefinitionsByName.get(name)
+      const isMcpTool = name !== undefined
+        && (historyToolDefinition !== undefined
+          ? isMcpToolDefinition(historyToolDefinition, mcpKnownServers)
+          : isMcpToolName(name))
       if (!hasContentItems && isMcpTool) {
         const textBlocks = content.filter((block) => (block?.type === 'text' || block?.type === 'input_text' || block?.type === 'output_text') && typeof block.text === 'string')
         const first = textBlocks[0]?.text
@@ -3260,7 +3233,35 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
             .filter((value) => value.length > 0 && value !== 'No')
           : []
         const toolDefs = buildAllowedToolDefs(options, isReview, isSubagent, config)
-        const tools = toolSearchOutputPayload(matched, toolDefs, config)
+        const payloadKnownServers = mcpKnownServersFromConfig(config, [...toolDefs.values()])
+        const payloadCollision = mcpToolCollisionInfo([...toolDefs.values()], payloadKnownServers)
+        const nonMcpMatched = []
+        const matchedMcpDefinitions = []
+        for (const name of matched) {
+          if (!name.startsWith('mcp__')) {
+            nonMcpMatched.push(name)
+            continue
+          }
+          const definition = toolDefs.get(name)
+          if (definition === undefined) continue
+          if (isMcpLoaderDefinition(definition, payloadKnownServers)) continue
+          if (payloadCollision.excluded.has(name)) continue
+          if (!isMcpToolDefinition(definition, payloadKnownServers)) continue
+          matchedMcpDefinitions.push(definition)
+        }
+        const basePayload = toolSearchOutputPayload(nonMcpMatched, toolDefs, {
+          ...config,
+          mcpServerInstructions: config.mcpServerInstructions ?? {},
+          knownMcpServers: payloadKnownServers,
+        })
+        const mcpPayload = matchedMcpDefinitions.length === 0
+          ? []
+          : formatMcpToolSpecs(matchedMcpDefinitions, {
+            knownServers: payloadKnownServers,
+            deferLoading: true,
+            instructionsByServer: config.mcpServerInstructions ?? {},
+          }).map(canonicalizeToolSpec)
+        const tools = [...basePayload, ...mcpPayload]
         outputItem = {
           type: 'tool_search_output',
           id: stableId('tso', `${callId}:${text}`),
@@ -3538,7 +3539,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       })
     }
     if (mcpToolMode(config) === 'off') {
-      ordered = ordered.filter((tool) => !isMcpToolName(tool?.name)
+      ordered = ordered.filter((tool) => !isMcpSurfaceName(tool?.name)
         && tool?.name !== 'list_mcp_resources'
         && tool?.name !== 'list_mcp_resource_templates'
         && tool?.name !== 'read_mcp_resource')
@@ -3584,28 +3585,44 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
     if ((config.deferTools === true || deferredMcp)
       && (config.officialModelProfiles === false || modelProfile?.supportsSearchTool !== false)) {
       const nativeDeferred = config.deferTools === true
-      const activated = nativeDeferred && config.toolSearchOutput !== true
-        ? activatedDeferredTools(options.messages, ordered, { instructionsByServer: config.mcpServerInstructions })
-        : new Set()
+      const loaderActivated = loaderActivatedMcpTools(options.messages, ordered, {
+        knownMcpServers: mcpKnownServersFromConfig(config, ordered),
+        mcpServerInstructions: config.mcpServerInstructions ?? {},
+      })
+      const searchActivated = toolSearchActivatedToolNames(options.messages, ordered)
+      const activated = new Set(loaderActivated)
+      if (config.toolSearchOutput !== true) {
+        for (const name of searchActivated) activated.add(name)
+      }
       ordered = ordered.filter((tool) => {
         if (DEFERRED_TOOL_NAMES.has(tool.name)) {
-          if (nativeDeferred) return config.toolSearchOutput === true ? false : activated.has(tool.name)
+          if (nativeDeferred) return config.toolSearchOutput === true ? false : searchActivated.has(tool.name)
           return true
         }
-        if (isMcpToolName(tool.name) && deferredMcp) {
-          return config.toolSearchOutput === true ? false : activated.has(tool.name)
+        if (deferredMcp && tool.name.startsWith('mcp__') && isMcpToolDefinition(tool, mcpKnownServers)) {
+          return activated.has(tool.name)
         }
         return true
       })
+    }
+    {
+      const collision = mcpToolCollisionInfo(ordered, mcpKnownServers)
+      if (collision.excluded.size > 0) {
+        ordered = ordered.filter((tool) => !collision.excluded.has(tool?.name))
+      }
     }
     if (config.namespaces === true) {
       const grouped = []
       const byNamespace = new Map()
       for (const tool of ordered) {
         const codexNamespace = CODEX_NAMESPACES.get(tool.name)
-        const flatNamespace = codexNamespace === undefined ? namespaceForFlatTool(tool.name) : undefined
+        const flatNamespace = codexNamespace === undefined
+          ? (tool.name.startsWith('mcp__')
+            ? namespaceForToolDefinition(tool, mcpKnownServers)
+            : namespaceForFlatTool(tool.name, mcpKnownServers))
+          : undefined
         const mcpServer = flatNamespace?.namespace.startsWith('mcp__')
-          ? parseMcpToolName(tool.name)?.server
+          ? parseMcpToolDefinitionName(tool, mcpKnownServers)?.server
           : undefined
         const namespace = codexNamespace ?? (flatNamespace !== undefined
           ? {
@@ -4381,8 +4398,9 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
   }
   const baseCatalogOptions = catalogOptionsFor(config)
-  const hadCustomCatalog = baseCatalogOptions.modelCatalogJson !== undefined
-    || baseCatalogOptions.catalogPath !== undefined
+  // A snapshot handle is always attached by the adapter; only a non-undefined
+  // resolved custom catalog (object/entries) counts as custom.
+  const hadCustomCatalog = customModelCatalog(baseCatalogOptions) !== undefined
   const pinnedCatalog = snapshotModelCatalog(baseCatalogOptions)
   const catalogOptions = { ...baseCatalogOptions, modelCatalogJson: pinnedCatalog }
   config = { ...config, modelCatalogJson: pinnedCatalog }
@@ -4716,7 +4734,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       })
       // Custom model catalogs keep the shadow transcript materialized even
       // with no model hooks, preserving catalog snapshot semantics.
-      const customCatalogShadow = hadCustomCatalog && config.hooksBypassTrust !== true
+      const customCatalogShadow = hadCustomCatalog
       if (hookPlan.active || customCatalogShadow) {
         const sessionState = ensureSessionState(config, sessionKey)
         const turnId = sessionState.turnId
@@ -4763,6 +4781,7 @@ export async function* streamResponses(ctx, options, config = {}) {
             permissionMode: policy?.approval === 'never' ? 'bypassPermissions' : 'default',
           })
           baseInput.transcriptPath = transcriptPath
+          modelHook.shadowMaterialized = true
           if (hookPlan.hasPre) {
             await runModelRequestHook(ctx, { ...baseInput, event: 'PreModelRequest' }, hookOptions)
           }
@@ -4796,7 +4815,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       ? { status: 'cancelled', error: null, tokenUsage: null, responseId: null }
       : { status: 'failed', error: 'model request failed', tokenUsage: null, responseId: null })
     try {
-      if (modelHook.hasPost !== false) {
+      if (modelHook.hasPost !== false || modelHook.shadowMaterialized === true) {
         let postTranscriptPath = modelHook.baseInput.transcriptPath
         try {
           postTranscriptPath = await resolveTranscriptPath(ctx, modelHook.baseInput.threadId, {
@@ -5192,7 +5211,8 @@ export async function* streamResponses(ctx, options, config = {}) {
   const mcpToolDefinitions = Array.isArray(options.tools)
     ? options.tools
     : (Array.isArray(options.toolHistory?.tools) ? options.toolHistory.tools : [])
-  const mcpToolLookup = buildMcpToolLookup(mcpToolDefinitions)
+  const knownMcpServers = mcpKnownServersFromConfig(config, mcpToolDefinitions)
+  const mcpToolLookup = buildMcpToolLookup(mcpToolDefinitions, knownMcpServers)
   const normalizeToolName = (item, fallback) => {
     let name = typeof item?.name === 'string' && item.name.length > 0
       ? item.name
@@ -5208,20 +5228,20 @@ export async function* streamResponses(ctx, options, config = {}) {
         else if (prefix === 'skills') name = `skills__${member}`
         else if (prefix === 'image_gen') name = `image_gen__${member}`
         else if (prefix.startsWith('mcp__')) {
-          name = resolveMcpToolCallName(mcpToolDefinitions, prefix, member, { lookup: mcpToolLookup })
+          name = resolveMcpToolCallName(mcpToolDefinitions, prefix, member, { lookup: mcpToolLookup, knownServers: knownMcpServers })
             ?? `${prefix}__${member}`
         }
-      } else if (isMcpToolName(name)) {
-        name = resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: mcpToolLookup }) ?? name
+      } else if (name.startsWith('mcp__')) {
+        name = resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: mcpToolLookup, knownServers: knownMcpServers }) ?? name
       }
     } else {
       const namespace = explicitNamespace ?? CODEX_NAMESPACES.get(name)?.name
       if (name.startsWith(`${namespace}.`)) name = name.slice(namespace.length + 1)
       if (namespace.startsWith('mcp__')) {
         if (name.startsWith(`${namespace}__`)) {
-          name = resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: mcpToolLookup }) ?? name
+          name = resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: mcpToolLookup, knownServers: knownMcpServers }) ?? name
         } else {
-          const resolved = resolveMcpToolCallName(mcpToolDefinitions, namespace, name, { lookup: mcpToolLookup })
+          const resolved = resolveMcpToolCallName(mcpToolDefinitions, namespace, name, { lookup: mcpToolLookup, knownServers: knownMcpServers })
           if (resolved !== undefined) name = resolved
           else if (!name.startsWith(`${namespace}__`)) name = `${namespace}__${name}`
         }
@@ -5710,8 +5730,11 @@ export async function* streamResponses(ctx, options, config = {}) {
       } else if (item?.type === 'reasoning') {
         rememberReasoning(outputIndex, item)
       }
-      let block = blocks.get(outputIndex)
       const doneKind = outputKindForItem(item)
+      // Items without a streamed block shape (e.g. id-less image generation)
+      // must never close an unrelated open text block.
+      if (doneKind === undefined) return
+      let block = blocks.get(outputIndex)
       const identityConflict = block !== undefined && item !== null && typeof item === 'object'
         && block.item !== null && typeof block.item === 'object'
         && ((typeof item.id === 'string' && item.id.length > 0 && typeof block.item.id === 'string' && block.item.id.length > 0 && item.id !== block.item.id)

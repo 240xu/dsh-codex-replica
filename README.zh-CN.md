@@ -25,11 +25,20 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.20
+
+第六轮 24 路低内存 swarm 审计与修复：
+
+- **执行/补丁安全。** `exec_command` 硬链接扫描支持 `.git` 目录与 `.git` 文件的 `commondir`（linked worktree），外部 gitdir/commondir 不可读/非 regular/空/超限/dangling 时 fail-closed，writable file bind 直指受保护元数据也 ro-bind，symlinked-parent workspace canonical 对齐；`apply_patch`/policy 同步保护 `.git` 目录/file commondir、嵌套 `.git`、/tmp 等临时可写根与 gitdir 目标，相对 gitdir 按 worktree `.git` 目录解析，修复 BOM 首行、`.GIT` Linux 误报、ENAMETOOLONG 被误分类；非 Linux fallback 增加父目录 inode 重验（微窗口残余）。
+- **工具面 / 多代理 / MCP。** V2 子代理保留递归 `spawn_agent`/`wait_agent`/`list_agent_models` 但屏蔽 `send_input`/`close_agent`/`resume_agent` 与 async 用户工具，review 阻断 V1 collab；role 设置持久化锁支持 FIFO/损坏锁/超时 release 修复/跨进程刷新，system-skills 锁支持纯数字 PID/oversized live-pid/目录数据保护，mirror FIFO SKILL.md 不阻塞；MCP 修复 `mcpTools:'off'` 下 loader/catalog 泄漏、loader 成功激活（classic/RLite/hashed/`__`）、`__` server 解析/namespace 回放、名称碰撞 fail-closed、eager loader 后缀误判、scoped 空快照不回退 global；新增 HMR 安全 compat 层避免热加载旧缓存模块失败。
+- **Web / 桥接 / 模型 / 状态 / 订阅。** Web HTML5 修复 foreign breakout、foreign rawtext/CDATA/table-part/void、active formatting 恢复、noscript、tag-name，搜索 citation 保留；桥接限制 extraTools 危险名与 mcpTools off、过滤 binding 运行时控制字段（防 hook/trust 注入）、URL raw `@`/复数敏感键/脱敏形态/同形数组/路径 env/409 rebase 自动合并防丢数据/枚举校验；模型 pre-step/per-binding catalog compaction/token-budget、hooks shadow binding catalog/catalogPath、null options、tokenBudgetDefaultsFor、stat 缓存快路径；sidecar 字节即时 prune/64MiB 原图、fork 持久化恢复与 LRU、goalOwners 同步淘汰；订阅 expires_in skew clamp、JSON 错误净化、account-proxy 错误脱敏、refreshTimeoutMs 透传；流式 done 无形状项不关文本块。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1760/1760 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
 ## 本版更新 · v0.2.19
 
 第五轮 36 路高并发 swarm 审计与修复（宿主内存压力导致一次重启后，按低并发恢复并完成关键修复）：
 
-- **执行与安全。** `exec_command` 受保护硬链接扫描补齐 linked-worktree `commondir`、外部 gitdir（follow symlink）、Landlock 额外可写目录/文件、writable file bind 覆盖，修复 `gitdir: .` 误保护/DoS；`MultiAgentV2` 子代理工具 guard 修正（V2 保留递归委派/模型列表，非 fork 子代理屏蔽 async 用户工具；review 增加 collab 工具阻断与 handler/tool_search 一致性）；role 设置持久化到 `DSH_HOME` 并支持冷恢复/resume，修复 dispose 丢失；spawn 路径覆盖/roster/env grant、config-layer role merge、forward route 角色限制、V3? roster XML 转义与 stale-lock `.steal` 互斥。
+- **执行与安全。** `exec_command` 受保护硬链接扫描补齐 linked-worktree `commondir`、外部 gitdir（follow symlink）、Landlock 额外可写目录/文件、writable file bind 覆盖，修复 `gitdir: .` 误保护/DoS；`MultiAgentV2` 子代理工具 guard 修正（V2 保留递归委派/模型列表，非 fork 子代理屏蔽 async 用户工具；review 增加 collab 工具阻断与 handler/tool_search 一致性）；role 设置持久化到 `DSH_HOME` 并支持冷恢复/resume，修复 dispose 丢失；spawn 路径覆盖/roster/env grant、config-layer role merge、forward route 角色限制、V1 roster XML 转义与 stale-lock `.steal` 互斥。
 - **流式与 SSE。** 修复 `output_item.done` 复用分支 `const` 赋值异常与 identity 冲突串项；SSE 改为 chunk-array 增量扫描（8 MiB 注释行 4 KiB chunks 10.3s→67ms，峰值内存减半），line/event cap 对齐、空 chunk CRLF、bounded 64KiB 非 2xx 错误体 + abort/idle 竞态、reader.cancel 不阻塞结束。
 - **Hooks/状态/打包。** 模型请求在 resolve transcript 前按 Codex preset + Pre/PostModelRequest 存在性 gating（300 turns 零 hook 938ms→2.9ms 且不写 shadow）；`configFor` 缓存包含 MCP runtime/env 字段；dispose 清理 sweep owner 与 SubagentStart spill；MCP hook env 过滤不可继承变量；compaction hook preset gate；sidecar 原子写 mkdir 移入 try、单文件/目录字节上限、fork snapshot 共享/8MiB 预算、goal LRU 上限；pack-npm 重写拆分 `@local` specifier 并修复安装后 harness-utils 解析。
 - **Web/桥接/技能/图像/订阅。** Web HTML5 完整命名/无分号数字实体、barrier/formatting/script double-escape/foreign CDATA、注释线性化、搜索 source 超长保留 citation；桥接恢复按 rowId+provider 匹配（删除/互换 fail-closed）、敏感 key/DSN/多 URL/空值脱敏、legacy 清理、revision 规范化、409 rebase/重复 adapter 文案与类型校验；技能系统锁 FIFO/损坏/live-pid 抢占/所有权释放/过期 stage 清理、mirror 权限与 legacy 迁移；图片附件 wrapper 按 enabled binding + Codex preset/session 作用域，history active surface/sidecar 原图、binding catalog/review/Free plan 准入、codexHome symlink/嵌套；订阅错误脱敏/限长、JSON 错误净化、abort 保 AbortError、expires_in 校验、Proxy 稳定锁、Content-Encoding 层数/1xx 累计头、尾点 SNI、request-id Unicode 清理；模型请求 hint 零 hook 快路径与 HMR 兼容 fallback。
@@ -240,7 +249,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.19
+   @240xu/dsh-codex-replica@0.2.20
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -252,7 +261,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -261,7 +270,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -513,7 +522,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

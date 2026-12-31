@@ -7,9 +7,17 @@
 // documented root contract: ToolRuntime passes its scope-resolved registrations
 // through include(), and lookups delegate to that view before filtering.
 
-import { isMcpToolName, isMcpLoaderName } from './mcp-tools.js'
+import {
+  isMcpLoaderName,
+  isMcpToolName,
+} from './mcp-tools.js'
+import {
+  isMcpToolDefinition,
+  mcpKnownServersFromConfig,
+} from './mcp-compat.js'
 import { wrapMcpToolDefinition } from './mcp-runtime.js'
 import { hasBridgeExtraTools } from './preset-config.js'
+import { isBlockedExtraToolName } from './bridge-compat.js'
 
 export const CODEX_STATIC_TOOLS = Object.freeze([
   'exec_command',
@@ -77,7 +85,7 @@ export function isConfiguredDshPluginTool(name) {
 export function createFilteredToolRoot(options = {}) {
   const explicitAllowed = new Set([
     ...(Array.isArray(options.allowedTools) ? options.allowedTools : []),
-    ...(Array.isArray(options.extraTools) ? options.extraTools : []),
+    ...(Array.isArray(options.extraTools) ? options.extraTools : []).filter((name) => !isBlockedExtraToolName(name)),
   ])
   const allowed = new Set([
     ...CODEX_STATIC_TOOLS,
@@ -91,11 +99,23 @@ export function createFilteredToolRoot(options = {}) {
   const own = new Map()
   let included
   const admitTool = typeof options.admitTool === 'function' ? options.admitTool : undefined
-  const present = (definition) => {
+  const knownServersFor = (scope) => {
+    const tools = [...own.values()]
+    try {
+      const registered = included?.getAll?.(scope)
+      if (Array.isArray(registered)) tools.push(...registered)
+    } catch {
+      // Fall back to plugin-owned definitions for known servers.
+    }
+    return mcpKnownServersFromConfig(options, tools)
+  }
+  const present = (definition, scope) => {
     if (definition === null || typeof definition !== 'object' || typeof definition.name !== 'string') return definition
     const override = overrides.get(definition.name)
     if (override !== undefined) return override
-    if (mcpEnabled && isMcpToolName(definition.name)) return wrapMcpToolDefinition(definition, [], options.hostContext)
+    if (mcpEnabled && isMcpToolDefinition(definition, knownServersFor(scope))) {
+      return wrapMcpToolDefinition(definition, knownServersFor(scope), options.hostContext)
+    }
     return definition
   }
   const officialImageToolAvailable = (scope) => {
@@ -118,7 +138,7 @@ export function createFilteredToolRoot(options = {}) {
   const admits = (name, scope) => {
     if (typeof name !== 'string' || name.length === 0) return false
     if (mcpResourceTools.has(name)) return mcpEnabled
-    const bridgeExtra = hasBridgeExtraTools(name, scope)
+    const bridgeExtra = !isBlockedExtraToolName(name) && hasBridgeExtraTools(name, scope)
     if (allowed.has(name) || bridgeExtra) {
       const explicit = explicitAllowed.has(name) || bridgeExtra
       return admitTool === undefined || admitTool(name, scope, { explicit }) !== false
@@ -157,7 +177,7 @@ export function createFilteredToolRoot(options = {}) {
       const local = own.get(name)
       if (local !== undefined) return local
       const definition = included?.get?.(name, scope)
-      return definition === undefined ? undefined : present(definition)
+      return definition === undefined ? undefined : present(definition, scope)
     },
     getAll(scope) {
       const result = []
@@ -167,7 +187,7 @@ export function createFilteredToolRoot(options = {}) {
       const registered = included?.getAll?.(scope)
       if (Array.isArray(registered)) {
         for (const tool of registered) {
-          if (admits(tool?.name, scope)) result.push(present(tool))
+          if (admits(tool?.name, scope)) result.push(present(tool, scope))
         }
       }
       return result

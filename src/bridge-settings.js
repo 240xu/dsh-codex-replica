@@ -5,7 +5,10 @@
 import { createHash } from 'node:crypto'
 import {
   MAX_BRIDGE_BINDINGS,
+  SETTINGS_BLOCKED_ENV_KEYS,
   hasRedactedPlaceholder,
+  isBlockedExtraToolName,
+  isForbiddenRuntimeBindingKey,
   isSensitiveKey,
   normalizeBindings,
   redactBindingForResponse,
@@ -14,9 +17,9 @@ import {
 } from './bridge-config.js'
 import { SUBSCRIPTION_LEGACY_REFS, accountIdFromAccessToken, assertOAuthCredential, validateSubscriptionVaultRecord } from './subscription-auth.js'
 import {
+  collectProviderProfiles,
   isPlainObject,
   isResponsesProtocol,
-  providerProfiles,
   sourceHeaderNames,
 } from './source-profile.js'
 
@@ -193,7 +196,7 @@ async function listSources(ctx, excludeIds = new Set()) {
     const llm = ctx.get?.('llm')
     const providers = typeof llm?.listProviders === 'function' ? llm.listProviders() : []
     if (!Array.isArray(providers)) return []
-    const profiles = providerProfiles(ctx)
+    const profiles = trustedProviderProfiles(ctx)
     const sources = providers
       .filter((provider) => provider && typeof provider.id === 'string' && !excludeIds.has(provider.id))
       .map((provider) => {
@@ -211,6 +214,32 @@ async function listSources(ctx, excludeIds = new Set()) {
   } catch {
     return []
   }
+}
+
+function trustedProviderProfiles(ctx) {
+  let editor
+  try {
+    editor = ctx?.get?.('configEditor')
+  } catch {
+    editor = undefined
+  }
+  if (editor === undefined || editor === null || typeof editor.configuration !== 'function') return new Map()
+  let rows
+  try {
+    rows = editor.configuration()
+  } catch {
+    return new Map()
+  }
+  if (!Array.isArray(rows)) return new Map()
+  // Unnamed profile override rows are not trusted to contribute providers
+  // metadata/headers to bridge settings sources. Synthetic profile-layer
+  // fixtures (no row id) keep the source-profile compatibility allowance.
+  const named = rows.filter((row) => {
+    const name = row?.entry?.options?.name
+    if (typeof name === 'string' && name.length > 0) return true
+    return row?.id === undefined && row?.entry?.id === undefined
+  })
+  return collectProviderProfiles(named)
 }
 
 async function subscriptionAccount(ctx) {
@@ -318,6 +347,40 @@ async function write(req, res, deps) {
   if (body.bindings.length > MAX_BRIDGE_BINDINGS) {
     sendJson(res, 400, { ok: false, error: `at most ${MAX_BRIDGE_BINDINGS} bindings are allowed` })
     return
+  }
+  for (let index = 0; index < body.bindings.length; index += 1) {
+    const entry = body.bindings[index]
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+    for (const key of Object.keys(entry)) {
+      if (key !== 'rowId' && isForbiddenRuntimeBindingKey(key)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: `bindings[${index}].${key} is not a supported bridge binding field`,
+        })
+        return
+      }
+    }
+    if (Array.isArray(entry.extraTools)) {
+      const blocked = entry.extraTools.find((name) => typeof name === 'string' && isBlockedExtraToolName(name))
+      if (blocked !== undefined) {
+        sendJson(res, 400, {
+          ok: false,
+          error: `bindings[${index}].extraTools must not include blocked tool "${blocked}"`,
+        })
+        return
+      }
+    }
+    if (entry.env !== null && typeof entry.env === 'object' && !Array.isArray(entry.env)) {
+      for (const envKey of Object.keys(entry.env)) {
+        if (SETTINGS_BLOCKED_ENV_KEYS.has(envKey.toUpperCase())) {
+          sendJson(res, 400, {
+            ok: false,
+            error: `bindings[${index}].env must not set ${envKey.toUpperCase()}`,
+          })
+          return
+        }
+      }
+    }
   }
   const incomingRowIds = body.bindings.map((entry) => (
     entry !== null && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.rowId === 'string'
@@ -448,11 +511,13 @@ async function write(req, res, deps) {
   } catch (error) {
     const message = String(error?.message ?? error)
     const duplicateAdapter = /an adapter for provider .* is already registered|DUPLICATE_ADAPTER/.test(message)
-    const status = Number.isInteger(error?.status)
-      ? error.status
-      : duplicateAdapter || /override|overridden|higher layer|active|configuration|row/i.test(message)
-        ? 409
-        : 500
+    const status = duplicateAdapter
+      ? 409
+      : Number.isInteger(error?.status)
+        ? error.status
+        : /override|overridden|higher layer/i.test(message)
+          ? 409
+          : 500
     sendJson(res, status, {
       ok: false,
       error: message.slice(0, 500),

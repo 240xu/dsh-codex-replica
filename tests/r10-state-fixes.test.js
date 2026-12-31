@@ -103,14 +103,16 @@ test('code-mode-notify sidecar directory failure does not throw and keeps memory
   })
 })
 
-test('image originals sidecar rejects oversized entries and enforces a byte budget', async () => {
+test('image originals sidecar persists large preservable entries and enforces a byte budget', async () => {
   await withFreshHome(async (home) => {
     clearImageOriginalsMemory()
     const big = Buffer.alloc(12 * 1024 * 1024, 0x41)
     rememberImageOriginal({ attachmentId: 'oversized-image', width: 10, height: 10 }, big, 'image/png')
     const directory = join(home, 'cache', 'codex-replica-image-originals')
-    assert.equal(existsSync(directory) ? readdirSync(directory).length : 0, 0)
+    assert.equal(existsSync(directory) ? readdirSync(directory).length : 0, 1)
+    clearImageOriginalsMemory()
     assert.equal(recallImageOriginal({ attachmentId: 'oversized-image' })?.data.length, big.length)
+    rmSync(join(directory, sidecarName('oversized-image')))
 
     for (let index = 0; index < 8; index += 1) {
       rememberImageOriginal({ attachmentId: `budget-image-${index}`, width: 10, height: 10 }, Buffer.alloc(300, 0x42 + index), 'image/png')

@@ -464,58 +464,88 @@ function readGitdirPointer(gitFile) {
   let info
   try {
     info = statSync(gitFile)
-  } catch {
-    return undefined
+  } catch (error) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot inspect gitfile ${gitFile}: ${error?.message ?? error}`)
   }
-  if (!info.isFile() || info.size > GITDIR_POINTER_MAX_BYTES) return undefined
+  if (!info.isFile()) return undefined
+  // Empty regular `.git` files are legitimate protected metadata files (bound
+  // as empty read-only files), not a gitfile pointer.
+  if (info.size === 0) return undefined
+  if (info.size > GITDIR_POINTER_MAX_BYTES) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: gitfile ${gitFile} exceeds ${GITDIR_POINTER_MAX_BYTES} bytes`)
+  }
   let contents
   try {
     contents = readFileSync(gitFile, 'utf8')
-  } catch {
-    return undefined
+  } catch (error) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot read gitfile ${gitFile}: ${error?.message ?? error}`)
   }
   const trimmed = contents.trim()
   const separator = trimmed.indexOf(':')
   if (separator === -1 || trimmed.slice(0, separator).trim() !== 'gitdir') return undefined
   const raw = trimmed.slice(separator + 1).trim()
-  if (raw.length === 0) return undefined
+  if (raw.length === 0) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: gitfile ${gitFile} has an empty gitdir target`)
+  }
   const target = resolve(dirname(gitFile), raw)
   try {
-    if (!statSync(target)) return undefined
-  } catch {
-    return undefined
+    statSync(target)
+  } catch (error) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot resolve gitdir ${target} referenced by ${gitFile}: ${error?.message ?? error}`)
   }
   return target
 }
 
-function canonicalExistingDirectory(path) {
+function canonicalExistingDirectory(path, label = path) {
   let canonical
   try {
     canonical = realpathSync.native(path)
-  } catch {
-    return undefined
+  } catch (error) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot resolve ${label}: ${error?.message ?? error}`)
   }
   try {
-    if (!statSync(canonical).isDirectory()) return undefined
-  } catch {
-    return undefined
+    if (!statSync(canonical).isDirectory()) {
+      throw carveoutError(`cannot verify sandbox protected metadata hardlinks: ${label} is not a directory`)
+    }
+  } catch (error) {
+    if (error?.code === 'SANDBOX_CARVEOUT_FAILED') throw error
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot inspect ${label}: ${error?.message ?? error}`)
   }
   return canonical
 }
 
 function readCommondirTarget(gitDir) {
   const commondirFile = join(gitDir, 'commondir')
-  let raw
   try {
-    const info = statSync(commondirFile)
-    if (!info.isFile() || info.size > GITDIR_POINTER_MAX_BYTES) return undefined
-    raw = readFileSync(commondirFile, 'utf8').trim()
-  } catch {
-    return undefined
+    lstatSync(commondirFile)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return undefined
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot inspect commondir ${commondirFile}: ${error?.message ?? error}`)
   }
-  if (raw.length === 0) return undefined
+  let info
+  try {
+    info = statSync(commondirFile)
+  } catch (error) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot resolve commondir ${commondirFile}: ${error?.message ?? error}`)
+  }
+  if (!info.isFile()) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: commondir ${commondirFile} is not a regular file`)
+  }
+  if (info.size > GITDIR_POINTER_MAX_BYTES) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: commondir ${commondirFile} exceeds ${GITDIR_POINTER_MAX_BYTES} bytes`)
+  }
+  let contents
+  try {
+    contents = readFileSync(commondirFile, 'utf8')
+  } catch (error) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot read commondir ${commondirFile}: ${error?.message ?? error}`)
+  }
+  const raw = contents.replace(/[\r\n]+$/, '')
+  if (raw.length === 0) {
+    throw carveoutError(`cannot verify sandbox protected metadata hardlinks: commondir ${commondirFile} is empty`)
+  }
   const resolved = isAbsolute(raw) ? raw : resolve(gitDir, raw)
-  return canonicalExistingDirectory(resolved)
+  return canonicalExistingDirectory(resolved, `commondir target ${resolved} referenced by ${commondirFile}`)
 }
 
 // Physical metadata directories a `.git` gitfile refers to: its gitdir
@@ -523,17 +553,41 @@ function readCommondirTarget(gitDir) {
 // target where config/hooks live.
 function gitfileMetadataDirs(gitFile, gitdir = readGitdirPointer(gitFile)) {
   if (gitdir === undefined) return []
-  const canonicalGitdir = canonicalExistingDirectory(gitdir)
-  if (canonicalGitdir === undefined) return []
+  const canonicalGitdir = canonicalExistingDirectory(gitdir, `gitdir ${gitdir} referenced by ${gitFile}`)
+  let hasHead = false
   try {
     lstatSync(join(canonicalGitdir, 'HEAD'))
-  } catch {
+    hasHead = true
+  } catch (error) {
+    if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') {
+      throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot inspect HEAD in gitdir ${canonicalGitdir}: ${error?.message ?? error}`)
+    }
+  }
+  const commonDir = readCommondirTarget(canonicalGitdir)
+  if (!hasHead) {
+    if (commonDir !== undefined) {
+      throw carveoutError(`cannot verify sandbox protected metadata hardlinks: gitdir ${canonicalGitdir} referenced by ${gitFile} has commondir but no HEAD`)
+    }
     return []
   }
   const targets = [canonicalGitdir]
-  const commonDir = readCommondirTarget(canonicalGitdir)
   if (commonDir !== undefined && !targets.includes(commonDir)) targets.push(commonDir)
   return targets
+}
+
+// Git reads `$GIT_DIR/commondir` both when `.git` is a gitfile (below the
+// worktree gitdir) and when `.git` is itself a directory. Validate and resolve
+// that target so linked-worktree main metadata is protected in either layout.
+function gitDirectoryCommondirTargets(dotGit) {
+  const canonicalDotGit = canonicalExistingDirectory(dotGit, `gitdir ${dotGit}`)
+  const commonDir = readCommondirTarget(canonicalDotGit)
+  return commonDir === undefined ? [] : [commonDir]
+}
+
+function metadataDirsForDotGit(dotGit, info) {
+  if (info?.isFile()) return gitfileMetadataDirs(dotGit)
+  if (info?.isDirectory()) return gitDirectoryCommondirTargets(dotGit)
+  return []
 }
 
 function firstSymlinkComponent(root, target) {
@@ -633,9 +687,39 @@ function parseBwrapProfile(argv) {
         throw carveoutError(`sandbox carveout: unsupported symlink writable bwrap bind ${source}`)
       }
       if (info.isDirectory()) {
-        if (!roots.includes(source)) roots.push(source)
+        let canonical
+        try {
+          canonical = realpathSync.native(source)
+        } catch (error) {
+          throw carveoutError(`sandbox carveout: cannot resolve writable bwrap bind ${source}: ${error?.message ?? error}`)
+        }
+        let canonicalInfo
+        try {
+          canonicalInfo = statSync(canonical)
+        } catch (error) {
+          throw carveoutError(`sandbox carveout: cannot inspect writable bwrap bind ${source}: ${error?.message ?? error}`)
+        }
+        if (!canonicalInfo.isDirectory()) {
+          throw carveoutError(`sandbox carveout: unsupported writable bwrap bind type ${source}`)
+        }
+        if (!roots.includes(canonical)) roots.push(canonical)
       } else if (info.isFile()) {
-        if (!writableFiles.includes(source)) writableFiles.push(source)
+        let canonical
+        try {
+          canonical = realpathSync.native(source)
+        } catch (error) {
+          throw carveoutError(`sandbox carveout: cannot resolve writable bwrap bind ${source}: ${error?.message ?? error}`)
+        }
+        let canonicalInfo
+        try {
+          canonicalInfo = statSync(canonical)
+        } catch (error) {
+          throw carveoutError(`sandbox carveout: cannot inspect writable bwrap bind ${source}: ${error?.message ?? error}`)
+        }
+        if (!canonicalInfo.isFile()) {
+          throw carveoutError(`sandbox carveout: unsupported writable bwrap bind type ${source}`)
+        }
+        if (!writableFiles.includes(canonical)) writableFiles.push(canonical)
       } else {
         throw carveoutError(`sandbox carveout: unsupported writable bwrap bind type ${source}`)
       }
@@ -741,18 +825,22 @@ function collectCandidates(roots) {
     } catch {
       info = undefined
     }
+    let targets = []
     if (info?.isFile()) {
       const gitdir = readGitdirPointer(dotGit)
       if (gitdir !== undefined && roots.some((candidateRoot) => isInside(candidateRoot, gitdir))) {
         addCandidate(candidates, gitdir, firstSymlinkComponent(root, gitdir))
       }
-      for (const target of gitfileMetadataDirs(dotGit, gitdir)) {
-        for (const candidateRoot of roots) {
-          if (candidateRoot === target) continue
-          if (isInside(candidateRoot, target)) {
-            addCandidate(candidates, target, firstSymlinkComponent(candidateRoot, target))
-            break
-          }
+      targets = gitfileMetadataDirs(dotGit, gitdir)
+    } else if (info?.isDirectory()) {
+      targets = gitDirectoryCommondirTargets(dotGit)
+    }
+    for (const target of targets) {
+      for (const candidateRoot of roots) {
+        if (candidateRoot === target) continue
+        if (isInside(candidateRoot, target)) {
+          addCandidate(candidates, target, firstSymlinkComponent(candidateRoot, target))
+          break
         }
       }
     }
@@ -1092,14 +1180,12 @@ async function scanProtectedMetadataHardlinkAliases(bindRoots, writableFiles = [
     } catch {
       info = undefined
     }
-    if (info?.isFile()) {
-      for (const target of gitfileMetadataDirs(dotGit)) {
-        if (candidateMap.has(target)) continue
-        // A gitdir/commondir equal to or containing a writable root would turn
-        // the whole workspace (or its parent) into protected metadata.
-        if (hostRoots.some((candidateRoot) => isInside(target, candidateRoot))) continue
-        candidateMap.set(target, undefined)
-      }
+    for (const target of metadataDirsForDotGit(dotGit, info)) {
+      if (candidateMap.has(target)) continue
+      // A gitdir/commondir equal to or containing a writable root would turn
+      // the whole workspace (or its parent) into protected metadata.
+      if (hostRoots.some((candidateRoot) => isInside(target, candidateRoot))) continue
+      candidateMap.set(target, undefined)
     }
   }
   const existingCandidates = []
@@ -1125,11 +1211,29 @@ async function scanProtectedMetadataHardlinkAliases(bindRoots, writableFiles = [
       protectedKeys.set(entry.key, entry.inode)
     }
   }
-  if (protectedKeys.size === 0) return []
+  const aliasPaths = new Map()
+  const writableFileList = [...new Set(writableFiles)]
+    .filter((file) => typeof file === 'string' && isAbsolute(file))
+  // A writable file bind/grant aimed directly at protected metadata must be
+  // made read-only even when its inode has nlink == 1: the hardlink scan only
+  // observes files with nlink > 1.
+  for (const file of writableFileList) {
+    if (!existingCandidates.some((candidatePath) => isInside(candidatePath, file))) continue
+    let info
+    try {
+      info = lstatSync(file, { bigint: true })
+    } catch (error) {
+      throw carveoutError(`cannot verify sandbox protected metadata hardlinks: writable file ${file} changed: ${error?.message ?? error}`)
+    }
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw carveoutError(`cannot verify sandbox protected metadata hardlinks: writable file ${file} is not a regular file`)
+    }
+    aliasPaths.set(file, { path: file, dev: String(info.dev), ino: String(info.ino) })
+  }
+  if (protectedKeys.size === 0) return [...aliasPaths.values()]
   if (bindRoots.includes('/')) {
     throw carveoutError('cannot verify sandbox protected metadata hardlinks: root slash bind is unsupported')
   }
-  const aliasPaths = new Map()
   const inodeNumbers = [...new Set([...protectedKeys.values()])]
   const inumFilter = inodeNumbers.length <= INUM_FILTER_LIMIT
     ? ['(', ...inodeNumbers.flatMap((inode, index) => (index === 0 ? ['-inum', inode] : ['-o', '-inum', inode])), ')']
@@ -1166,8 +1270,7 @@ async function scanProtectedMetadataHardlinkAliases(bindRoots, writableFiles = [
     }
     await collectAliasEntries(root, pruneArgs)
   }
-  for (const file of [...new Set(writableFiles)]) {
-    if (typeof file !== 'string' || !isAbsolute(file)) continue
+  for (const file of writableFileList) {
     await collectAliasEntries(file, [])
   }
   return [...aliasPaths.values()]
@@ -1319,7 +1422,27 @@ function carveoutBwrapArgv(argv, profile, options = {}) {
   try {
     withRegistryLock(registryRoot, () => {
       cleanupStaleRegistry(registryRoot)
-      for (const candidate of collectCandidates(hostRoots)) {
+      const candidates = collectCandidates(hostRoots)
+      const containsWritableRoot = (path) => hostRoots.some((root) => isInside(path, root))
+      const protectedTargets = new Set()
+      for (const candidate of candidates) {
+        if (containsWritableRoot(candidate.path)) continue
+        protectedTargets.add(candidate.path)
+      }
+      for (const root of hostRoots) {
+        const dotGit = join(root, '.git')
+        let dotGitInfo
+        try {
+          dotGitInfo = lstatSync(dotGit)
+        } catch {
+          dotGitInfo = undefined
+        }
+        for (const target of metadataDirsForDotGit(dotGit, dotGitInfo)) {
+          if (containsWritableRoot(target)) continue
+          protectedTargets.add(target)
+        }
+      }
+      for (const candidate of candidates) {
         const { path, symlinkLink } = candidate
         if (hostRoots.includes(path)) continue
         if (symlinkLink !== undefined) throw symlinkError(path, symlinkLink)
@@ -1343,6 +1466,23 @@ function carveoutBwrapArgv(argv, profile, options = {}) {
           continue
         }
         classifyExisting(path, info, registryRoot)
+      }
+
+      for (const file of writableFiles) {
+        if (typeof file !== 'string' || !isAbsolute(file)) continue
+        if (![...protectedTargets].some((target) => isInside(target, file))) continue
+        let fileInfo
+        try {
+          fileInfo = lstatSync(file)
+        } catch (error) {
+          throw carveoutError(`cannot enforce sandbox read-only path ${file}: ${error?.message ?? error}`)
+        }
+        if (fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
+          throw carveoutError(`cannot enforce sandbox read-only path ${file}: writable file bind is not a regular file`)
+        }
+        if (!specifications.some((spec) => spec.path === file)) {
+          specifications.push({ path: file, kind: 'ro-bind' })
+        }
       }
 
       for (const alias of hardlinkAliases) {

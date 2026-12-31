@@ -4,6 +4,8 @@
 // provider id and sends its requests through the Codex Responses transport.
 
 import { isDeepStrictEqual } from 'node:util'
+import { homedir, tmpdir } from 'node:os'
+import { resolve, sep } from 'node:path'
 
 export const SHAPING_DEFAULTS = Object.freeze({
   freeformApplyPatch: true,
@@ -22,6 +24,208 @@ export const PROTECTED_PROVIDER_IDS = new Set(['openai-codex'])
 export const MAX_BRIDGE_BINDINGS = 32
 const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
 const DEFAULT_SUBSCRIPTION_BASE_URL = 'https://chatgpt.com/backend-api'
+
+// Tool names that must never be exposed to the Codex model through the
+// binding/preset `extraTools` opt-in. DSH-native orchestration/shell/file
+// tools and MCP tools (which are governed by `mcpTools`) are excluded; the
+// documented plugin tools and explicit worktree/voice/skydive opt-ins remain
+// available. Keep this in sync with the public docs for `extraTools`.
+export const BLOCKED_EXTRA_TOOL_NAMES = Object.freeze([
+  'subagent',
+  'subagent_fork',
+  'subagent_claude_code',
+  'subagent_codex',
+  'plugin_manager',
+  'bash',
+  'pwsh',
+  'workflow',
+  'read',
+  'write',
+  'edit',
+  'glob',
+  'grep',
+  'todo_write',
+  'skill',
+  'ask_user_question',
+])
+const BLOCKED_EXTRA_TOOL_PREFIXES = Object.freeze([
+  'mcp__',
+  'subagent_',
+  'team_task_',
+  'terminal_',
+  'user_terminal_',
+  'job_',
+  'schedule_',
+])
+
+export function isBlockedExtraToolName(name) {
+  if (typeof name !== 'string') return false
+  const normalized = name.trim().toLowerCase()
+  if (normalized.length === 0) return false
+  if (BLOCKED_EXTRA_TOOL_NAMES.includes(normalized)) return true
+  return BLOCKED_EXTRA_TOOL_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+}
+
+// Runtime control keys that are valid on preset rows/modules but must never be
+// supplied by a bridge binding: forwarded into adapter config they could
+// change hook/trust behavior or other transport-wide switches.
+export const FORBIDDEN_RUNTIME_BINDING_KEYS = Object.freeze(new Set([
+  'sessionflagstoml',
+  'sessionflags',
+  'hookstates',
+  'hookmodel',
+  'hookoutputdir',
+  'hooksenabled',
+  'hooksbypasstrust',
+  'hookstrustproject',
+  'hooksenvmode',
+  'hooks',
+  'features',
+  'modelprofile',
+  'modelmessages',
+  'mcptools',
+  'enableexectool',
+  'enableupdateplan',
+  'updateplanenabled',
+  'codemodealltoolsschema',
+  'hostskillsread',
+  'pathlesshostskills',
+  'multitenantconfig',
+  'multiagentconfig',
+  'multiagentenabled',
+  'multiagentversion',
+  'collabenabled',
+  'agentsenabled',
+  'agents',
+  'tokenbudget',
+  'websearch',
+  'includeauth',
+  'autocompactfallbackprompt',
+  'autocompactfallbackbuffertokens',
+  'streamidletimeoutms',
+  'maxwaittimeoutms',
+  'minwaittimeoutms',
+  'defaultwaittimeoutms',
+  'imagegeneration',
+  'imagegenerationanimation',
+  'skill',
+  'skills',
+]))
+
+export function isForbiddenRuntimeBindingKey(key) {
+  return FORBIDDEN_RUNTIME_BINDING_KEYS.has(normalizedKey(key))
+}
+
+const BINDING_RUNTIME_FIELDS = Object.freeze([
+  'provider',
+  'upstreamProvider',
+  'displayName',
+  'transport',
+  'auth',
+  'baseURL',
+  'credentialMode',
+  'apiKeyEnv',
+  'officialModelProfiles',
+  'sendMaxOutputTokens',
+  'freeformApplyPatch',
+  'namespaces',
+  'toolSearch',
+  'toolSearchCall',
+  'toolSearchOutput',
+  'goalObjectiveContext',
+  'hostedWebSearch',
+  'toolsContext',
+  'skillsInstructions',
+  'deferTools',
+  'enabled',
+  'models',
+  'endpoint',
+  'captureFile',
+  'env',
+  'extraTools',
+  'webFetch',
+  'includeDshSkills',
+  'requirementsLayers',
+  'requirementsPath',
+  'catalogPath',
+  'codexHome',
+  'codexProfile',
+  'modelCatalogJson',
+  'reviewModel',
+  'review_model',
+  'environmentTimezone',
+  'environment_timezone',
+  'reasoningEffort',
+  'userAgent',
+  'originator',
+])
+
+// Only documented binding fields may reach the runtime adapter. Unknown
+// persisted extension fields stay in config for forward-compatible editing
+// but never become runtime switches.
+export function bindingRuntimeConfig(binding) {
+  const out = {}
+  if (binding === null || typeof binding !== 'object' || Array.isArray(binding)) return out
+  for (const key of BINDING_RUNTIME_FIELDS) {
+    if (Object.hasOwn(binding, key) && binding[key] !== undefined) out[key] = binding[key]
+  }
+  return out
+}
+
+// Env var names that can change code execution/loading in child processes.
+// CODEX_HOME is blocked from the settings surface (documented bindings use
+// `codexHome`/`catalogPath`); direct profile configuration keeps its
+// documented env.CODEX_HOME catalog feature.
+export const SETTINGS_BLOCKED_ENV_KEYS = Object.freeze(new Set([
+  'NODE_OPTIONS',
+  'CODEX_HOME',
+  'NODE_PATH',
+  'NODE_REPL_EXTERNAL_MODULE',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'BASH_ENV',
+  'ENV',
+  'PERL5OPT',
+  'RUBYOPT',
+  'JAVA_TOOL_OPTIONS',
+  'PYTHONSTARTUP',
+]))
+
+const ENV_KEY_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/
+const RAW_PATH_VALUE = /^[^\u0000-\u001f\u007f]+$/
+
+function isAbsoluteFilesystemPath(value) {
+  return value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
+}
+
+function hasPathTraversalSegment(value) {
+  return value.split(/[\\/]/).some((segment) => segment === '..')
+}
+
+function allowedPathRoots() {
+  const roots = new Set([
+    '/tmp',
+    '/var/tmp',
+    resolve(tmpdir()),
+    resolve(homedir(), '.codex'),
+    resolve(process.cwd()),
+  ])
+  return [...roots]
+}
+
+function isAllowedPath(value, { allowRelative = false } = {}) {
+  if (typeof value !== 'string' || value.length === 0) return false
+  if (value.trim() !== value || !RAW_PATH_VALUE.test(value)) return false
+  if (hasPathTraversalSegment(value)) return false
+  if (!isAbsoluteFilesystemPath(value)) {
+    if (!allowRelative || /[\\/]/.test(value)) return false
+  }
+  const resolved = resolve(value)
+  return allowedPathRoots().some((root) => resolved === root || resolved.startsWith(root.endsWith(sep) ? root : `${root}${sep}`))
+}
 const SENSITIVE_KEY_NAMES = new Set([
   'apikey',
   'xapikey',
@@ -58,6 +262,18 @@ const SENSITIVE_KEY_NAMES = new Set([
   'connectionstring',
   'dsn',
   'signature',
+  'authcode',
+  'oauthcode',
+  'codeverifier',
+  'csrf',
+  'xsrf',
+  'webhook',
+  'webhookurl',
+  'authvalue',
+  'bearer',
+  'storepass',
+  'keypass',
+  'keys',
 ])
 const SENSITIVE_KEY_SUFFIXES = [
   'apikey',
@@ -78,6 +294,14 @@ const SENSITIVE_KEY_SUFFIXES = [
   'keyid',
   'sas',
   'signature',
+  'webhook',
+  'webhookurl',
+  'authvalue',
+  'storepass',
+  'keypass',
+  'codeverifier',
+  'authcode',
+  'oauthcode',
 ]
 const TOKEN_COUNTER_WORDS = new Set([
   'max',
@@ -167,13 +391,8 @@ function keyTokens(key) {
 export function isSensitiveKey(key) {
   const normalized = normalizedKey(key)
   if (normalized.length === 0) return false
-  if (SENSITIVE_KEY_NAMES.has(normalized)) return true
   if (normalized === 'header' || normalized.endsWith('headers')) return true
   const withoutTrailingDigits = normalized.replace(/[0-9]+$/, '')
-  if (SENSITIVE_KEY_NAMES.has(withoutTrailingDigits)) return true
-  for (const suffix of SENSITIVE_KEY_SUFFIXES) {
-    if (withoutTrailingDigits.endsWith(suffix)) return true
-  }
   const tokens = keyTokens(key)
   while (tokens.length > 0 && /^[0-9]+$/.test(tokens[tokens.length - 1])) tokens.pop()
   if (tokens.length === 0) return false
@@ -181,6 +400,17 @@ export function isSensitiveKey(key) {
   if (last === 'tokens') {
     const prefix = tokens.slice(0, -1)
     return !prefix.some((token) => TOKEN_COUNTER_WORDS.has(token))
+  }
+  if (tokens.includes('webhook')) return true
+  const candidates = [withoutTrailingDigits]
+  if (withoutTrailingDigits.endsWith('s') && withoutTrailingDigits.length > 3) {
+    candidates.push(withoutTrailingDigits.slice(0, -1))
+  }
+  if (candidates.some((candidate) => SENSITIVE_KEY_NAMES.has(candidate))) return true
+  for (const candidate of candidates) {
+    for (const suffix of SENSITIVE_KEY_SUFFIXES) {
+      if (candidate.endsWith(suffix)) return true
+    }
   }
   const isPublicKey = last === 'key' && tokens.includes('public') && !tokens.some((token) => token === 'private' || token === 'secret')
   if (REFERENCE_SUFFIX_TOKENS.has(last) || isPublicKey) return false
@@ -201,14 +431,27 @@ export function isSensitiveKey(key) {
 export function isSensitiveQueryName(name) {
   if (isSensitiveKey(name)) return true
   const normalized = normalizedKey(name)
-  return normalized === 'sig' || normalized === 'signature' || normalized.endsWith('signature')
+  return normalized === 'sig'
+    || normalized === 'signature'
+    || normalized.endsWith('signature')
+    || normalized === 'code'
+    || normalized === 'codeverifier'
+    || normalized === 'nonce'
+    || normalized === 'bearer'
+    || normalized === 'authvalue'
+    || normalized === 'webhook'
+    || normalized === 'webhookurl'
 }
 
-const URL_SCHEME_USERINFO = /(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s@]+(?::[^/\s@]*)?)@/gi
-const URL_PROTOCOL_RELATIVE_USERINFO = /(^|[\s"'(=,;:\[])(\/\/)([^/\s@]+(?::[^/\s@]*)?)@/g
-const SCHEMELESS_USERINFO = /^(\s*)([^\s/@:]+:[^\s/@]+)@(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::\d+)?((?:[/?#].*)?)(\s*)$/
+// Userinfo may contain a raw `@` (WHATWG URLs use the last `@` in the
+// authority as the delimiter), so the prefix class is greedy up to the last
+// `@` before the authority ends at `/`, `?`, `#`, whitespace or quotes.
+const URL_SCHEME_USERINFO = /(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s"'<>]*@)([^/\s"'<>]*)/gi
+const URL_PROTOCOL_RELATIVE_USERINFO = /(^|[\s"'(=,;:\[])(\/\/)([^/\s"'<>]*@)([^/\s"'<>]*)/g
+const SCHEMELESS_USERINFO = /^(\s*)([^\s/@:]+:[^\s/?#]+)@(\[[0-9a-fA-F:]+\](?::\d+)?|[A-Za-z0-9._-]+(?::\d+)?)((?:[/?#].*)?)(\s*)$/
 const SCHEME_URL_TOKEN = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/g
-const SENSITIVE_BARE_ASSIGNMENT = /(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s;&,"']+)/gi
+const SENSITIVE_BARE_ASSIGNMENT = /(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)/gi
+const SENSITIVE_COLON_ASSIGNMENT = /(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]*)(\s*:\s*)/gi
 const JSON_SENSITIVE_STRING_PAIR = /(["'])([A-Za-z_][A-Za-z0-9_.-]*)\1(\s*:\s*)(["'])((?:\\.|[^\\])*?)\4/g
 
 function decodeQueryName(rawName) {
@@ -237,6 +480,15 @@ function redactKeyValueSegments(segmentText) {
 }
 
 function redactUrlToken(token) {
+  // Known webhook URL shapes carry their bearer token in the path.
+  token = token.replace(
+    /^([a-z][a-z0-9+.-]*:\/\/hooks\.slack\.com\/services\/)[^/?#]+(?:\/[^/?#]+)?(?:\/[^/?#]+)?/i,
+    `$1${REDACTED_VALUE}`,
+  )
+  token = token.replace(
+    /^([a-z][a-z0-9+.-]*:\/\/(?:[A-Za-z0-9-]+\.)?discord(?:app)?\.com\/api\/webhooks\/)[^/?#]+(?:\/[^/?#]+)?/i,
+    `$1${REDACTED_VALUE}`,
+  )
   const hashIndex = token.indexOf('#')
   const beforeHash = hashIndex >= 0 ? token.slice(0, hashIndex) : token
   const fragment = hashIndex >= 0 ? token.slice(hashIndex + 1) : undefined
@@ -272,23 +524,75 @@ function redactJsonStringPairs(text) {
   })
 }
 
-function redactBareAssignments(text) {
-  return text.replace(SENSITIVE_BARE_ASSIGNMENT, (match, name, separator, rawValue) => {
-    if (!isSensitiveKey(name) && !isSensitiveQueryName(name)) return match
-    let quote = ''
-    let value = rawValue
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      quote = value[0]
-      value = value.slice(1, -1)
+function parseAssignmentValue(text, start, delimiters) {
+  if (start >= text.length) return undefined
+  const first = text[start]
+  if (first === '"' || first === "'") {
+    let index = start + 1
+    let value = ''
+    while (index < text.length) {
+      const char = text[index]
+      if (char === '\\' && index + 1 < text.length) {
+        value += text[index + 1]
+        index += 2
+        continue
+      }
+      if (char === first) return { value, end: index + 1, quote: first }
+      value += char
+      index += 1
     }
-    if (value.length === 0 || value === REDACTED_VALUE) return match
-    return `${name}${separator}${quote}${REDACTED_VALUE}${quote}`
-  })
+    return undefined
+  }
+  const bearer = /^(?:Bearer|Basic|Token|Digest)\s+/i.exec(text.slice(start))
+  const valueStart = bearer === null ? start : start + bearer[0].length
+  let end = valueStart
+  while (end < text.length && !delimiters.test(text[end])) end += 1
+  if (end === valueStart) return undefined
+  return { value: text.slice(valueStart, end), end, quote: '' }
+}
+
+function redactAssignments(text, { pattern, delimiters }) {
+  let result = ''
+  let cursor = 0
+  let changed = false
+  const regex = new RegExp(pattern.source, pattern.flags)
+  let match
+  while ((match = regex.exec(text)) !== null) {
+    const [full, name, separator] = match
+    if (!isSensitiveKey(name) && !isSensitiveQueryName(name)) {
+      // Keep scanning inside non-sensitive values (e.g. `FOO=token=SECRET`).
+      regex.lastIndex = match.index + 1
+      continue
+    }
+    const valueStart = match.index + name.length + separator.length
+    const parsed = parseAssignmentValue(text, valueStart, delimiters)
+    if (parsed === undefined || parsed.value.length === 0 || parsed.value === REDACTED_VALUE) {
+      regex.lastIndex = match.index + full.length
+      continue
+    }
+    result += text.slice(cursor, match.index)
+    result += `${name}${separator}${parsed.quote}${REDACTED_VALUE}${parsed.quote}`
+    cursor = parsed.end
+    regex.lastIndex = parsed.end
+    changed = true
+  }
+  if (!changed) return text
+  result += text.slice(cursor)
+  return result
+}
+
+function redactBareAssignments(text) {
+  return redactAssignments(text, { pattern: SENSITIVE_BARE_ASSIGNMENT, delimiters: /[\s;&,"']/ })
+}
+
+function redactColonAssignments(text) {
+  return redactAssignments(text, { pattern: SENSITIVE_COLON_ASSIGNMENT, delimiters: /[\s,;'"<>}\]]/ })
 }
 
 function redactNonUrlText(text) {
   let output = redactJsonStringPairs(text)
   if (/[?#].*=/.test(output)) output = redactUrlToken(output)
+  output = redactColonAssignments(output)
   return redactBareAssignments(output)
 }
 
@@ -301,12 +605,12 @@ export function redactSensitiveString(value) {
   let output = value
   if (output.includes('@')) {
     let userinfoChanged = false
-    const schemeRedacted = output.replace(URL_SCHEME_USERINFO, `$1${REDACTED_VALUE}@`)
+    const schemeRedacted = output.replace(URL_SCHEME_USERINFO, `$1${REDACTED_VALUE}@$3`)
     if (schemeRedacted !== output) {
       output = schemeRedacted
       userinfoChanged = true
     }
-    const protocolRelative = output.replace(URL_PROTOCOL_RELATIVE_USERINFO, `$1$2${REDACTED_VALUE}@`)
+    const protocolRelative = output.replace(URL_PROTOCOL_RELATIVE_USERINFO, `$1$2${REDACTED_VALUE}@$4`)
     if (protocolRelative !== output) {
       output = protocolRelative
       userinfoChanged = true
@@ -378,8 +682,23 @@ function restoreFieldValue(incoming, current, redact) {
   }
   if (Array.isArray(incoming)) {
     if (!Array.isArray(current)) return incoming
-    return incoming.map((entry) => {
+    return incoming.map((entry, index) => {
       if (!containsRedactedPlaceholder(entry)) return entry
+      // Unchanged echo (same length and shape per slot) can be restored
+      // positionally without cross-assigning credentials.
+      if (incoming.length === current.length) {
+        const samePosition = current[index]
+        if (typeof entry === 'string') {
+          if (typeof samePosition === 'string' && samePosition !== entry && redact(samePosition) === entry) {
+            return samePosition
+          }
+        } else if (
+          samePosition !== null && typeof samePosition === 'object'
+          && isDeepStrictEqual(redactValueForResponse(samePosition), entry)
+        ) {
+          return restoreFieldValue(entry, samePosition, redact)
+        }
+      }
       if (typeof entry === 'string') {
         const matches = current.filter((candidate) => (
           typeof candidate === 'string' && candidate !== entry && redact(candidate) === entry
@@ -421,7 +740,7 @@ export function restoreRedactedBinding(incoming, current) {
 
 function containsRedactedPlaceholder(value, seen = new WeakSet()) {
   if (typeof value === 'string') {
-    return /\[REDACTED\]@|=\s*\[REDACTED\](?=$|[&#,;\s"'<>)\]])|["']\[REDACTED\]["']|%5BREDACTED%5D/.test(value)
+    return /\[REDACTED\]@|=\s*\[REDACTED\](?=$|[&#,;\s"'<>)\]])|:\s*\[REDACTED\](?=$|[,\s"'<>}\])])|\[REDACTED\](?=$|[/?#&,;\s"'<>)\]])|["']\[REDACTED\]["']|%5BREDACTED%5D/.test(value)
   }
   if (value === null || typeof value !== 'object') return false
   if (seen.has(value)) return false
@@ -507,6 +826,7 @@ function optionalModels(value, index) {
   for (const raw of value) {
     const id = text(raw)
     if (id.length === 0) throw new Error(`bindings[${index}].models entries must be non-empty strings`)
+    if (CONTROL_CHARS.test(id)) throw new Error(`bindings[${index}].models entries must not contain control characters`)
     if (seen.has(id)) continue
     seen.add(id)
     models.push(id)
@@ -566,6 +886,11 @@ function validateExtensionFields(input, index) {
     if (/[\u0000-\u001f\u007f]/.test(value)) {
       throw new Error(`bindings[${index}].${key} must not contain control characters`)
     }
+    if (['codexHome', 'catalogPath', 'captureFile', 'requirementsPath'].includes(key) && value.length > 0) {
+      if (!isAllowedPath(value, { allowRelative: key === 'captureFile' })) {
+        throw new Error(`bindings[${index}].${key} must be an absolute path inside an allowed root (temp, CODEX_HOME, or current workspace)`)
+      }
+    }
   }
   for (const key of ['webFetch', 'includeDshSkills']) {
     const value = input[key]
@@ -585,6 +910,17 @@ function validateExtensionFields(input, index) {
   if (input.env !== undefined) {
     if (!isRecord(input.env) || Object.values(input.env).some((entry) => typeof entry !== 'string')) {
       throw new Error(`bindings[${index}].env must be an object of string values`)
+    }
+    for (const [key, value] of Object.entries(input.env)) {
+      if (!ENV_KEY_NAME.test(key) || CONTROL_CHARS.test(key)) {
+        throw new Error(`bindings[${index}].env keys must be valid environment variable names without control characters`)
+      }
+      if (CONTROL_CHARS.test(value)) {
+        throw new Error(`bindings[${index}].env values must not contain control characters`)
+      }
+      if (key.toUpperCase() !== 'CODEX_HOME' && SETTINGS_BLOCKED_ENV_KEYS.has(key.toUpperCase())) {
+        throw new Error(`bindings[${index}].env must not set ${key.toUpperCase()}`)
+      }
     }
   }
   if (input.requirementsLayers !== undefined) {
@@ -653,10 +989,19 @@ export function normalizeBinding(input, index = 0) {
   const sanitizedRest = sanitizeBindingValue(rest)
   for (const key of Object.keys(rest)) delete rest[key]
   Object.assign(rest, sanitizedRest)
+  for (const key of Object.keys(rest)) {
+    if (isForbiddenRuntimeBindingKey(key)) delete rest[key]
+  }
+  if (Array.isArray(rest.extraTools)) {
+    rest.extraTools = rest.extraTools.filter((name) => !isBlockedExtraToolName(name))
+  }
   validateExtensionFields(input, index)
   const provider = requireProviderId(input.provider ?? input.id, 'provider', index)
   if (PROTECTED_PROVIDER_IDS.has(provider)) {
     throw new Error(`bindings[${index}].provider "${provider}" is owned by another provider plugin; choose an alias provider id`)
+  }
+  if (input.auth !== undefined && typeof input.auth !== 'string') {
+    throw new Error(`bindings[${index}].auth must be a string`)
   }
   const auth = text(input.auth) || 'api-key'
   if (auth !== 'api-key' && auth !== 'subscription') {
@@ -670,6 +1015,9 @@ export function normalizeBinding(input, index = 0) {
   )
   if (upstreamProvider === provider) {
     throw new Error(`bindings[${index}].provider must differ from upstreamProvider`)
+  }
+  if (input.transport !== undefined && typeof input.transport !== 'string') {
+    throw new Error(`bindings[${index}].transport must be a string`)
   }
   const transport = text(input.transport) || 'responses'
   if (transport !== 'responses' && transport !== 'chat-completions' && transport !== 'forward') {
@@ -693,6 +1041,9 @@ export function normalizeBinding(input, index = 0) {
   let apiKeyEnv = text(rawApiKeyEnv)
   let credentialMode
   if (auth === 'api-key' && !forwarded) {
+    if (rawCredentialMode !== undefined && typeof rawCredentialMode !== 'string') {
+      throw new Error(`bindings[${index}].credentialMode must be a string`)
+    }
     const rawMode = text(rawCredentialMode)
     credentialMode = rawMode || 'bearer'
     if (!CREDENTIAL_MODES.has(credentialMode)) {

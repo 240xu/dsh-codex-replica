@@ -1663,8 +1663,12 @@ function contextCatalogOptions(options = {}) {
   const out = {}
   const codexHome = options.codexHome ?? raw.codexHome ?? preset.codexHome
   if (typeof codexHome === 'string' && codexHome.length > 0) out.codexHome = codexHome
-  const modelCatalogJson = raw.modelCatalogJson ?? options.modelCatalogJson ?? preset.modelCatalogJson
+  const explicitCatalogJson = raw.modelCatalogJson ?? options.modelCatalogJson
+  const catalogPath = raw.catalogPath ?? options.catalogPath ?? preset.catalogPath
+  const modelCatalogJson = explicitCatalogJson
+    ?? (catalogPath === undefined ? preset.modelCatalogJson : undefined)
   if (modelCatalogJson !== undefined) out.modelCatalogJson = modelCatalogJson
+  if (catalogPath !== undefined) out.catalogPath = catalogPath
   const codexProfile = raw.codexProfile ?? options.codexProfile ?? preset.codexProfile
   if (typeof codexProfile === 'string' && codexProfile.length > 0) out.codexProfile = codexProfile
   const env = raw.env ?? options.env ?? preset.env
@@ -1910,8 +1914,13 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   const explicitStepModel = typeof options.modelSelection?.model === 'string' && options.modelSelection.model.length > 0
     ? options.modelSelection.model
     : undefined
+  const catalogOptions = options.catalogOptions
+    ?? catalogOptionsForStep(agent, options.modelSelection, options)
   const tokenBudget = options.tokenBudget
-    ?? resolveTokenBudgetForModel(model, { config: options.rawConfig ?? getTokenBudgetRuntimeRawConfig() })
+    ?? resolveTokenBudgetForModel(model, {
+      config: options.rawConfig ?? getTokenBudgetRuntimeRawConfig(),
+      catalogOptions,
+    })
     ?? getTokenBudgetRuntimeConfig()
   if (tokenBudget === undefined) return undefined
   const trigger = options.trigger === 'manual' ? 'manual' : 'auto'
@@ -1919,7 +1928,7 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
   const events = sessionEventsFor(agent)
   const windowNumber = completedWindowCount(events) + 1
   const policy = getTokenBudgetRuntimePolicy()
-  const profile = resolveModelCompactionProfile(model, policy)
+  const profile = resolveModelCompactionProfile(model, policy, catalogOptions)
   const contextEnabled = tokenBudgetContextAvailable(profile)
   let cwd
   try {
@@ -2219,6 +2228,7 @@ export function registerContext(ctx, state = {
     const budgetModel = currentModelForAgent(payload.agent, payload.modelSelection)
     const tokenBudgetConfig = options.tokenBudget ?? resolveTokenBudgetForModel(budgetModel, {
       config: options.rawConfig ?? getTokenBudgetRuntimeRawConfig(),
+      catalogOptions: modelCatalogOptions,
     })
     let tokenBudgetContextMessage
     let tokenBudgetStatus
@@ -2233,7 +2243,7 @@ export function registerContext(ctx, state = {
       syncTokenBudgetWindowState(tokenBudgetSessionId, currentWindow)
       const model = budgetModel
       const policy = getTokenBudgetRuntimePolicy()
-      const profile = resolveModelCompactionProfile(model, policy)
+      const profile = resolveModelCompactionProfile(model, policy, modelCatalogOptions)
       const contextAvailable = tokenBudgetContextAvailable(profile)
       tokenBudgetPriorResponse = hasAssistantResponseInCurrentWindow(events)
       tokenBudgetStatus = tokenBudgetPriorResponse
@@ -2244,6 +2254,7 @@ export function registerContext(ctx, state = {
           tokenBudgetConfig,
           policy,
           profile,
+          catalogOptions: modelCatalogOptions,
         })
         : undefined
       let tokenBudgetResetDone = false
@@ -2258,6 +2269,7 @@ export function registerContext(ctx, state = {
           model,
           modelSelection: payload.modelSelection,
           environmentTimezone,
+          catalogOptions: modelCatalogOptions,
         })
         if (reset !== undefined) {
           tokenBudgetResetDone = true

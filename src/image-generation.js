@@ -32,9 +32,15 @@ import {
   resolveSubscriptionAuth,
   resolveSubscriptionProxy,
   accountPlanFromAccessToken,
-  sanitizeJsonParseErrorMessage,
   SUBSCRIPTION_VAULT_KEY,
 } from './subscription-auth.js'
+import * as subscriptionAuthModule from './subscription-auth.js'
+
+// Optional for hot reload: an older cached subscription-auth.js may not export
+// this yet.
+const sanitizeJsonParseErrorMessage = typeof subscriptionAuthModule.sanitizeJsonParseErrorMessage === 'function'
+  ? subscriptionAuthModule.sanitizeJsonParseErrorMessage
+  : (error) => 'not valid JSON'
 import {
   isSubagentHeader,
   proxyAttemptOrder,

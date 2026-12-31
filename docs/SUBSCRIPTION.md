@@ -338,7 +338,8 @@ the settings UI (edit the bridge row config directly):
 - `sendMaxOutputTokens`: boolean shaping switch;
 - `credentialMode`: `bearer` / `source-headers` / `none`; `source-headers`
   relays the source provider's configured headers (no separate `sourceHeaders`
-  input is accepted from the UI).
+  input is accepted from the UI). The settings UI renders a credential-mode
+  select for API-key bindings.
 
 Unknown binding fields are currently retained in persisted bindings, so keep
 bridge configs to documented fields.

@@ -71,12 +71,16 @@ export function adaptPluginPromptText(sectionName, text) {
 export function buildPluginGuidance(assembly, options = {}) {
   const sections = Array.isArray(assembly?.sections) ? assembly.sections : []
   const subagent = options.subagent === true
+  const mcpCatalogEnabled = options.mcpTools !== 'off'
+    && options.mcpTools !== false
+    && options.includeMcpCatalog !== false
   const parts = []
   for (const section of sections) {
     if (section?.retire === true) continue
     const name = section?.name
     const mcpCatalog = typeof name === 'string' && /^mcp:.+:tools$/.test(name)
     if (!CODEX_PLUGIN_PROMPT_SECTION_SET.has(name) && !mcpCatalog) continue
+    if (mcpCatalog && !mcpCatalogEnabled) continue
     if (subagent && (name === 'superpowers:bootstrap' || name === 'websearch:research')) continue
     const raw = typeof section?.text === 'string' ? section.text : ''
     const adapted = (mcpCatalog ? raw : adaptPluginPromptText(name, raw))

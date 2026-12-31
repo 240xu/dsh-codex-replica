@@ -292,6 +292,7 @@ test('apply_patch rejects protected metadata writes, moves and deletes canonical
     await symlink('.git/newfile', join(dir, '.dangling'))
     const policy = { mode: 'workspace-write', workspaceRoot: dir, approval: 'never' }
     const denied = /apply_patch verification failed: .*sandbox: file access denied under workspace-write mode/
+    const caseInsensitiveMetadata = process.platform === 'win32' || process.platform === 'darwin'
     await assert.rejects(
       () => applyCodexPatch('*** Begin Patch\n*** Add File: .git/hooks/evil.sh\n+#!/bin/sh\n+echo pwned\n*** End Patch\n', dir, { policy }),
       denied,
@@ -322,7 +323,7 @@ test('apply_patch rejects protected metadata writes, moves and deletes canonical
       ['.agents/x', 'x'],
       ['.codex/config.toml', 'x'],
       ['.aws/credentials', 'x'],
-      ['.GIT/hooks/evil.sh', 'x'],
+      ...(caseInsensitiveMetadata ? [['.GIT/hooks/evil.sh', 'x']] : []),
       ['.linkgit/evil.sh', 'x'],
       ['.dangling', 'x'],
     ]) {
@@ -331,6 +332,11 @@ test('apply_patch rejects protected metadata writes, moves and deletes canonical
         denied,
         path,
       )
+    }
+    if (!caseInsensitiveMetadata) {
+      // `.GIT` is an ordinary directory on case-sensitive platforms.
+      await applyCodexPatch('*** Begin Patch\n*** Add File: .GIT/hooks/visible.sh\n+ok\n*** End Patch\n', dir, { policy })
+      assert.equal(await readFile(join(dir, '.GIT', 'hooks', 'visible.sh'), 'utf8'), 'ok\n')
     }
     await applyCodexPatch('*** Begin Patch\n*** Add File: ok.txt\n+ok\n*** End Patch\n', dir, { policy })
     assert.equal(await readFile(join(dir, 'ok.txt'), 'utf8'), 'ok\n')

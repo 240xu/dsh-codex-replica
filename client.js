@@ -106,8 +106,8 @@ window.__ModuleLoader__.load({
       errorSubscriptionTransport: '订阅认证只能使用 Responses 协议整形。',
       errorCredentialModeInvalid: '凭证方式无效，请选择 Bearer、来源请求头或无认证。',
       errorFields: '无法保存配置，请检查标出的字段。',
-      errorConflict: '配置已被其他页面或外部修改，请重新加载后再保存。',
-      errorConflictRebased: '配置已被其他页面或外部修改，已同步最新版本；请核对内容后再次保存。',
+      errorConflict: '配置已被其他页面或外部修改，无法自动合并；请重新加载最新配置后再应用你的更改。',
+      errorConflictRebased: '配置已被其他页面或外部修改；已载入最新版本并保留你的新增绑定，请核对后再次保存。',
       errorModelsEmpty: '已启用的绑定至少需要选择一个模型（或将模型留空以接入全部）。',
       errorTooManyBindings: '最多只能保存 32 个绑定。',
     }
@@ -209,8 +209,8 @@ window.__ModuleLoader__.load({
       errorSubscriptionTransport: 'Subscription auth requires the Responses shaping transport.',
       errorCredentialModeInvalid: 'Invalid credential mode; choose Bearer, source headers, or no auth.',
       errorFields: 'Could not save. Check the highlighted fields.',
-      errorConflict: 'The configuration was changed by another page or externally; reload before saving.',
-      errorConflictRebased: 'The configuration was changed by another page or externally; the latest revision has been loaded — review your edits and save again.',
+      errorConflict: 'The configuration was changed by another page or externally and could not be merged automatically; reload the latest configuration and reapply your changes.',
+      errorConflictRebased: 'The configuration was changed by another page or externally; the latest version has been loaded and your new bindings have been preserved — review and save again.',
       errorModelsEmpty: 'An enabled binding needs at least one model (or leave models unset to expose all).',
       errorTooManyBindings: 'At most 32 bindings can be saved.',
     }
@@ -589,6 +589,60 @@ window.__ModuleLoader__.load({
       if (match) return { message: t('errorFieldInvalid'), field: null }
       return { message, field: null }
     }
+    function canonicalConflictValue(value) {
+      if (Array.isArray(value)) return `[${value.map(canonicalConflictValue).join(',')}]`
+      if (value !== null && typeof value === 'object') {
+        const keys = Object.keys(value).filter((key) => value[key] !== undefined).sort()
+        return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalConflictValue(value[key])}`).join(',')}}`
+      }
+      return JSON.stringify(value) ?? 'null'
+    }
+    function mergeConflictBindings(submitted, latest) {
+      if (!Array.isArray(submitted) || !Array.isArray(latest)) return { ok: false }
+      const latestByRowId = new Map()
+      const latestByProvider = new Map()
+      const latestProviders = new Set()
+      for (const binding of latest) {
+        if (binding === null || typeof binding !== 'object' || Array.isArray(binding)) return { ok: false }
+        if (typeof binding.rowId === 'string') latestByRowId.set(binding.rowId, binding)
+        if (typeof binding.provider === 'string') {
+          latestProviders.add(binding.provider)
+          latestByProvider.set(binding.provider, latestByProvider.has(binding.provider) ? null : binding)
+        }
+      }
+      const newBindings = []
+      const newProviders = new Set()
+      const canonicalWithoutRowId = (binding) => {
+        const { rowId: _rowId, ...rest } = binding
+        return canonicalConflictValue(rest)
+      }
+      for (const local of submitted) {
+        if (local === null || typeof local !== 'object' || Array.isArray(local)) return { ok: false }
+        const rowId = typeof local.rowId === 'string' ? local.rowId : undefined
+        if (rowId !== undefined) {
+          const server = latestByRowId.get(rowId)
+          if (server === undefined || server.provider !== local.provider) return { ok: false }
+          // Only merge when the local row is unchanged relative to the latest
+          // server row; modified/deleted/renamed rows require an explicit
+          // reload so we never overwrite another page's edits with stale data.
+          if (canonicalConflictValue(server) !== canonicalConflictValue(local)) return { ok: false }
+          continue
+        }
+        const provider = local.provider
+        if (typeof provider !== 'string' || provider.length === 0) return { ok: false }
+        // Tolerate clients/payloads without rowId: an unchanged binding that
+        // matches a unique latest row with the same provider is the same row.
+        const sameProvider = latestByProvider.get(provider)
+        if (sameProvider !== undefined && sameProvider !== null) {
+          if (canonicalWithoutRowId(sameProvider) !== canonicalWithoutRowId(local)) return { ok: false }
+          continue
+        }
+        if (latestProviders.has(provider) || newProviders.has(provider)) return { ok: false }
+        newProviders.add(provider)
+        newBindings.push(local)
+      }
+      return { ok: true, bindings: [...latest, ...newBindings], addedCount: newBindings.length }
+    }
     const SHAPING_FIELDS = [
       { key: 'freeformApplyPatch', label: 'applyPatch', desc: 'applyPatchDesc' },
       { key: 'toolSearch', label: 'toolSearch', desc: 'toolSearchDesc' },
@@ -913,13 +967,52 @@ window.__ModuleLoader__.load({
           const adapterCollision = error?.code === 'DUPLICATE_ADAPTER'
             || /an adapter for provider .* is already registered/i.test(String(error?.message ?? ''))
           if (!adapterCollision && (error?.status === 409 || error?.code === 'CONFLICT')) {
-            const rebased = typeof error?.revision === 'string' && error.revision.length > 0
+            // Never blindly advance serverRevision and let the next save
+            // overwrite concurrent changes. Fetch the latest snapshot and only
+            // auto-merge when every existing local row is unchanged and all
+            // local additions are new provider ids; otherwise require reload.
+            let latest
+            try {
+              latest = await fetchBridge()
+            } catch {
+              latest = undefined
+            }
+            const merged = latest !== undefined
+              && latest.ok !== false
+              && Array.isArray(latest.bindings)
+              && typeof latest.revision === 'string'
+              ? mergeConflictBindings(submitted, latest.bindings)
+              : { ok: false }
+            if (merged.ok) {
+              const ownProviders = new Set(merged.bindings.map((binding) => binding?.provider))
+              setState((previous) => {
+                if (previous.revision !== submittedRevision) {
+                  return { ...previous, saving: false, error: t('errorConflict'), fieldError: null }
+                }
+                return {
+                  ...previous,
+                  saving: false,
+                  ...(latest.writable === undefined ? {} : { writable: latest.writable === true }),
+                  bindings: merged.bindings,
+                  sources: Array.isArray(latest.sources)
+                    ? latest.sources.filter((source) => !ownProviders.has(source?.id))
+                    : previous.sources,
+                  account: latest.account !== undefined ? latest.account : previous.account,
+                  serverRevision: latest.revision,
+                  error: t('errorConflictRebased'),
+                  fieldError: null,
+                  dirty: true,
+                  saved: false,
+                  revision: previous.revision + 1,
+                }
+              })
+              return
+            }
             setState((previous) => ({
               ...previous,
               saving: false,
-              error: t(rebased ? 'errorConflictRebased' : 'errorConflict'),
+              error: t('errorConflict'),
               fieldError: null,
-              ...(rebased ? { serverRevision: error.revision } : {}),
             }))
             return
           }

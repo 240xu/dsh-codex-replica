@@ -7,6 +7,7 @@
 import { snapshotMcpServerInstructions } from './mcp-state.js'
 import { codeModeAllToolsSchemaEnabled } from './all-tools.js'
 import { isAutoEnvironmentTimezone } from './environment-timezone.js'
+import { isBlockedExtraToolName } from './bridge-compat.js'
 
 let presetTransportConfig = {}
 const bridgeReviewModels = new Map()
@@ -307,7 +308,11 @@ export function resolveAgentProvider(agent, selection) {
 export function setPresetTransportConfig(config = {}) {
   const next = {}
   if (config.mcpTools !== undefined) next.mcpTools = config.mcpTools
-  if (config.extraTools !== undefined) next.extraTools = Array.isArray(config.extraTools) ? [...config.extraTools] : []
+  if (config.extraTools !== undefined) {
+    next.extraTools = Array.isArray(config.extraTools)
+      ? config.extraTools.filter((name) => !isBlockedExtraToolName(name))
+      : []
+  }
   if (config.includeDshSkills !== undefined) next.includeDshSkills = config.includeDshSkills !== false
   if (config.hostSkillsRead !== undefined || config.features?.host_skills_read !== undefined) {
     next.hostSkillsRead = config.hostSkillsRead === true || config.features?.host_skills_read === true
@@ -346,6 +351,7 @@ export function setPresetTransportConfig(config = {}) {
   if (typeof config.codexProfile === 'string' && config.codexProfile.length > 0) next.codexProfile = config.codexProfile
   if (typeof config.codexHome === 'string' && config.codexHome.length > 0) next.codexHome = config.codexHome
   if (config.modelCatalogJson !== undefined) next.modelCatalogJson = config.modelCatalogJson
+  if (config.catalogPath !== undefined) next.catalogPath = config.catalogPath
   if (config.env !== undefined) next.env = config.env
   if (typeof config.sessionFlagsToml === 'string') next.sessionFlagsToml = config.sessionFlagsToml
   if (Array.isArray(config.requirementsLayers)) next.requirementsLayers = config.requirementsLayers
@@ -368,7 +374,9 @@ const bridgeExtraTools = new Map()
 export function registerBridgeExtraTools(provider, extraTools) {
   if (typeof provider !== 'string' || provider.length === 0) return () => {}
   const names = Array.isArray(extraTools)
-    ? [...new Set(extraTools.filter((name) => typeof name === 'string' && name.length > 0))]
+    ? [...new Set(extraTools.filter((name) => (
+        typeof name === 'string' && name.length > 0 && !isBlockedExtraToolName(name)
+      )))]
     : []
   if (names.length === 0) return () => {}
   const entry = { names: new Set(names) }
@@ -405,6 +413,7 @@ function resetBridgeExtraToolsForTests() {
 export function effectiveModelCatalog(config = {}) {
   if (config.modelCatalogJson !== undefined) return config.modelCatalogJson
   if (config.catalogPath !== undefined) return undefined
+  if (presetTransportConfig.catalogPath !== undefined) return undefined
   return presetTransportConfig.modelCatalogJson
 }
 
@@ -424,7 +433,8 @@ export function effectiveCatalogOptions(config = {}) {
   const out = {}
   const catalog = effectiveModelCatalog(config)
   if (catalog !== undefined) out.modelCatalogJson = catalog
-  if (config.catalogPath !== undefined) out.catalogPath = config.catalogPath
+  const catalogPath = config.catalogPath !== undefined ? config.catalogPath : presetTransportConfig.catalogPath
+  if (catalogPath !== undefined) out.catalogPath = catalogPath
   const codexHome = effectiveCodexHome(config)
   if (codexHome !== undefined) out.codexHome = codexHome
   const codexProfile = effectiveCodexProfile(config)
@@ -439,11 +449,14 @@ export function presetConfigOverrides(config = {}, sessionId = undefined) {
   const overrides = {}
   const catalog = effectiveModelCatalog(config)
   if (catalog !== undefined) overrides.modelCatalogJson = catalog
+  if (preset.catalogPath !== undefined && config.catalogPath === undefined && config.modelCatalogJson === undefined) {
+    overrides.catalogPath = preset.catalogPath
+  }
   if (preset.extraTools !== undefined || config.extraTools !== undefined) {
     overrides.extraTools = [...new Set([
       ...(Array.isArray(preset.extraTools) ? preset.extraTools : []),
       ...(Array.isArray(config.extraTools) ? config.extraTools : []),
-    ])]
+    ].filter((name) => !isBlockedExtraToolName(name)))]
   }
   for (const key of [
     'mcpTools', 'includeDshSkills', 'hostSkillsRead', 'pathlessHostSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel', 'indirectDescriptionPrefixes', 'functionsNamespaceFunctionPrefixes', 'namespaceDescriptions',

@@ -87,16 +87,50 @@ function childForksPayloadBytes() {
   return total
 }
 
+function entryHasPayload(entry) {
+  const snapshot = entry?.snapshot
+  return snapshot !== null && typeof snapshot === 'object'
+    && (snapshot.parentInput !== undefined || snapshot.toolItem !== undefined)
+}
+
+function evictEntryPayload(entry) {
+  const snapshot = entry?.snapshot
+  if (snapshot === null || typeof snapshot !== 'object') return false
+  let changed = false
+  if (snapshot.parentInput !== undefined) {
+    snapshot.parentInput = undefined
+    changed = true
+  }
+  if (snapshot.toolItem !== undefined) {
+    snapshot.toolItem = undefined
+    changed = true
+  }
+  if (changed) entry.payloadHydrationChecked = false
+  return changed
+}
+
+function touchChildFork(primary) {
+  const entry = childForkPrimaries.get(primary)
+  if (entry === undefined) return
+  childForkPrimaries.delete(primary)
+  childForkPrimaries.set(primary, entry)
+}
+
 function trimChildForkPayloads() {
   let total = childForksPayloadBytes()
   if (total <= MAX_CHILD_FORK_MEMORY_BYTES) return
-  // Drop payloads from the oldest snapshots first; metadata stays available.
-  for (const entry of childForkPrimaries.values()) {
+  // Prefer evicting persisted (recoverable on lookup) payloads first, then
+  // the least-recently-used non-persisted snapshots. Metadata stays available.
+  const ordered = [...childForkPrimaries.values()].sort((left, right) => {
+    const leftPersisted = left?.persisted === true ? 0 : 1
+    const rightPersisted = right?.persisted === true ? 0 : 1
+    return leftPersisted - rightPersisted
+  })
+  for (const entry of ordered) {
     const snapshot = entry?.snapshot
     if (snapshot === null || typeof snapshot !== 'object') continue
     if (snapshot.parentInput === undefined && snapshot.toolItem === undefined) continue
-    if (snapshot.parentInput !== undefined) snapshot.parentInput = undefined
-    if (snapshot.toolItem !== undefined) snapshot.toolItem = undefined
+    evictEntryPayload(entry)
     total = childForksPayloadBytes()
     if (total <= MAX_CHILD_FORK_MEMORY_BYTES) return
   }
@@ -290,9 +324,11 @@ function persistChildForkSnapshot(key, snapshot, createdAt = Date.now()) {
   if (text === undefined) {
     // Do not keep stale history for this child; memory still has the snapshot.
     removeStoreFile(file)
-    return
+    return false
   }
-  if (writeTextAtomic(file, text)) pruneChildForkStore()
+  if (!writeTextAtomic(file, text)) return false
+  pruneChildForkStore()
+  return true
 }
 
 function persistChildForkAlias(alias, primary) {
@@ -355,6 +391,46 @@ function loadChildForkFromStore(key) {
   return { primary: target, snapshot: snapshotRecord.snapshot, createdAt: snapshotRecord.createdAt }
 }
 
+function evictPersistedPayloadsForRoom(keepPrimary, neededBytes) {
+  if (childForksPayloadBytes() + neededBytes <= MAX_CHILD_FORK_MEMORY_BYTES) return true
+  for (const [primary, entry] of childForkPrimaries) {
+    if (primary === keepPrimary) continue
+    if (entry?.persisted !== true || !entryHasPayload(entry)) continue
+    evictEntryPayload(entry)
+    if (childForksPayloadBytes() + neededBytes <= MAX_CHILD_FORK_MEMORY_BYTES) return true
+  }
+  return childForksPayloadBytes() + neededBytes <= MAX_CHILD_FORK_MEMORY_BYTES
+}
+
+function hydrateEntryPayload(primary, entry) {
+  const snapshot = entry?.snapshot
+  if (snapshot === null || typeof snapshot !== 'object') return
+  const needsParent = snapshot.parentInput === undefined
+  const needsTool = snapshot.toolItem === undefined
+  if (!needsParent && !needsTool) return
+  if (entry.payloadHydrationChecked === true) return
+  entry.payloadHydrationChecked = true
+  const loaded = loadChildForkFromStore(primary)
+  if (loaded === undefined) {
+    entry.persisted = false
+    return
+  }
+  const additions = []
+  if (needsParent && loaded.snapshot.parentInput !== undefined) additions.push(['parentInput', loaded.snapshot.parentInput])
+  if (needsTool && loaded.snapshot.toolItem !== undefined) additions.push(['toolItem', loaded.snapshot.toolItem])
+  if (additions.length === 0) return
+  const seen = new Set()
+  let addBytes = 0
+  for (const [, value] of additions) {
+    if (value === null || typeof value !== 'object' || seen.has(value)) continue
+    seen.add(value)
+    addBytes += payloadBytes(value)
+  }
+  if (!evictPersistedPayloadsForRoom(primary, addBytes)) return
+  for (const [field, value] of additions) snapshot[field] = value
+  entry.persisted = true
+}
+
 function trimChildForks() {
   while (childForkPrimaries.size > MAX_ENTRIES) {
     const oldest = childForkPrimaries.entries().next().value
@@ -410,9 +486,11 @@ function rememberChildFork(primary, snapshot, extraKey, createdAt = Date.now()) 
   if (entry !== undefined) {
     entry.snapshot = snapshot
     entry.createdAt = createdAt
+    entry.persisted = false
+    entry.payloadHydrationChecked = false
     childForkPrimaries.delete(primary)
   } else {
-    entry = { snapshot, aliases: new Set(), createdAt }
+    entry = { snapshot, aliases: new Set(), createdAt, persisted: false, payloadHydrationChecked: false }
   }
   childForkPrimaries.set(primary, entry)
   entry.aliases.add(primary)
@@ -531,7 +609,12 @@ export function captureChildForkSnapshot({
   const createdAt = Date.now()
   clearNegativeMiss(key)
   rememberChildFork(key, snapshot, undefined, createdAt)
-  persistChildForkSnapshot(key, snapshot, createdAt)
+  const persisted = persistChildForkSnapshot(key, snapshot, createdAt)
+  const entry = childForkPrimaries.get(key)
+  if (entry !== undefined) {
+    entry.persisted = persisted && entryHasPayload(entry)
+    entry.payloadHydrationChecked = false
+  }
 }
 
 export function aliasChildFork(aliasId, childId) {
@@ -546,7 +629,13 @@ export function aliasChildFork(aliasId, childId) {
     const loaded = loadChildForkFromStore(childKey)
     if (loaded !== undefined) {
       primary = loaded.primary
+      const loadedHasPayload = loaded.snapshot.parentInput !== undefined || loaded.snapshot.toolItem !== undefined
       rememberChildFork(primary, loaded.snapshot, childKey, loaded.createdAt)
+      const loadedEntry = childForkPrimaries.get(primary)
+      if (loadedEntry !== undefined) {
+        loadedEntry.persisted = loadedHasPayload
+        loadedEntry.payloadHydrationChecked = true
+      }
     }
   }
   if (primary === undefined) return
@@ -572,7 +661,13 @@ export function lookupChildFork(childSessionId) {
   if (cached !== undefined) {
     const primary = primaryInMemory(key)
     const entry = primary === undefined ? undefined : childForkPrimaries.get(primary)
-    if (entry === undefined || Date.now() - entry.createdAt <= FORK_STORE_TTL_MS) return cached
+    if (entry === undefined || Date.now() - entry.createdAt <= FORK_STORE_TTL_MS) {
+      if (entry !== undefined) {
+        touchChildFork(primary)
+        if (entry.persisted === true) hydrateEntryPayload(primary, entry)
+      }
+      return cached
+    }
     expireChildFork(primary)
   }
   if (negativeMissActive(key)) return undefined
@@ -587,7 +682,13 @@ export function lookupChildFork(childSessionId) {
     return undefined
   }
   clearNegativeMiss(key)
+  const loadedHasPayload = loaded.snapshot.parentInput !== undefined || loaded.snapshot.toolItem !== undefined
   rememberChildFork(loaded.primary, loaded.snapshot, key, loaded.createdAt)
+  const loadedEntry = childForkPrimaries.get(loaded.primary)
+  if (loadedEntry !== undefined) {
+    loadedEntry.persisted = loadedHasPayload
+    loadedEntry.payloadHydrationChecked = true
+  }
   return loaded.snapshot
 }
 

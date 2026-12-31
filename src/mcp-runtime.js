@@ -6,11 +6,14 @@
 
 import {
   MCP_RESOURCE_TOOL_NAMES,
-  isMcpToolName,
   mcpResourceToolDefinition,
   officialMcpRpcErrorText,
   parseMcpToolName,
 } from './mcp-tools.js'
+import {
+  isMcpToolDefinition,
+  parseMcpToolDefinitionName,
+} from './mcp-compat.js'
 import { getHostMcpBridge, lookupHostMcpToolOutputSchema, redactHostMcpResult } from './mcp-host-bridge.js'
 import { CLASSIC_MODEL_PROFILE, getModelProfile } from './model-profiles.js'
 import { effectiveCatalogOptions, getBridgeCatalogOptions, resolveAgentProvider } from './preset-config.js'
@@ -430,10 +433,12 @@ const wrappedDefinitions = new WeakMap()
 
 export function wrapMcpToolDefinition(definition, knownServers = [], hostContext = undefined) {
   if (definition === null || typeof definition !== 'object' || typeof definition.execute !== 'function') return definition
-  if (!isMcpToolName(definition.name)) return definition
+  if (!isMcpToolDefinition(definition, knownServers)) return definition
   const cached = wrappedDefinitions.get(definition)
   if (cached !== undefined) return cached
-  const parsed = parseMcpToolName(definition.name, knownServers) ?? parseMcpToolName(definition.name)
+  const parsed = parseMcpToolDefinitionName(definition, knownServers)
+    ?? parseMcpToolDefinitionName(definition)
+    ?? parseMcpToolName(definition.name, knownServers)
   if (parsed === undefined) return definition
   const original = definition
   const wrapper = { ...definition }

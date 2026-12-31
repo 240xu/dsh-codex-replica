@@ -17,7 +17,13 @@ import {
   resolveCodeModeToolMeta,
   resolveDescriptionPrefixes,
 } from './code-mode-meta.js'
-import { isMcpLoaderName, isMcpToolName } from './mcp-tools.js'
+import {
+  isMcpLoaderDefinition,
+  isMcpToolDefinition,
+  loaderActivatedMcpTools,
+  mcpKnownServersFromConfig,
+  mcpToolCollisionInfo,
+} from './mcp-compat.js'
 import { canonicalizeToolSpec } from './tool-search-output.js'
 import {
   applyV2SpawnToolSpec,
@@ -317,35 +323,52 @@ export function filterRliteAdditionalTools(additionalTools, options, isReview, i
 }
 
 export function codeModeExecEntries(tools, config, skillsToolsVisible, context = {}) {
+  const rawConfig = config !== null && typeof config === 'object' ? config : {}
   const list = Array.isArray(tools) ? tools : []
+  const knownServers = mcpKnownServersFromConfig(rawConfig, list)
+  const effectiveConfig = {
+    ...rawConfig,
+    knownMcpServers: knownServers,
+    // Never fall back to the legacy keyless global MCP instruction map from
+    // request shaping; callers that need global semantics use direct APIs.
+    mcpServerInstructions: rawConfig.mcpServerInstructions ?? {},
+  }
+  const collision = mcpToolCollisionInfo(list, knownServers)
+  const activatedMcpTools = context.activatedMcpTools instanceof Set ? context.activatedMcpTools : undefined
+  const mcpMode = mcpToolMode(rawConfig)
   const modelProfile = modelProfileFromOptions(context)
-    ?? config?.__modelProfile
-    ?? config?.modelProfile
+    ?? effectiveConfig.__modelProfile
+    ?? effectiveConfig.modelProfile
   const experimental = experimentalToolSet(modelProfile)
   const builtinNamespaces = new Set(['clock', 'functions'])
   for (const tool of list) {
     const dshName = tool?.name
     if (typeof dshName !== 'string' || dshName.length === 0) continue
-    if (isMcpToolName(dshName)) continue
-    if (Array.isArray(config.extraTools) && config.extraTools.includes(dshName)) continue
+    if (dshName.startsWith('mcp__') && (isMcpToolDefinition(tool, knownServers) || isMcpLoaderDefinition(tool, knownServers))) continue
+    if (Array.isArray(effectiveConfig.extraTools) && effectiveConfig.extraTools.includes(dshName)) continue
     const exposed = CODEX_NESTED_TOOL_NAME_MAP.get(dshName) ?? dshName
     builtinNamespaces.add(namespaceForCodeModeName(exposed).namespace)
   }
-  const prefixes = resolveDescriptionPrefixes(config, { builtinNamespaces })
+  const prefixes = resolveDescriptionPrefixes(effectiveConfig, { builtinNamespaces })
   const entries = []
   const seen = new Set()
-  const deferredMcp = mcpToolMode(config) !== 'direct'
+  const deferredMcp = mcpMode !== 'direct'
   for (const tool of list) {
     const dshName = tool?.name
     if (typeof dshName !== 'string' || dshName.length === 0) continue
     if (CODEX_NESTED_BLOCKED_TOOLS.has(dshName)) continue
     if ((dshName === 'skills__list' || dshName === 'skills__read') && !skillsToolsVisible) continue
-    if (dshName.startsWith('mcp__') && deferredMcp && !isMcpLoaderName(dshName)) continue
+    if (dshName.startsWith('mcp__')) {
+      if (mcpMode === 'off') continue
+      if (collision.excluded.has(dshName)) continue
+      const loader = isMcpLoaderDefinition(tool, knownServers)
+      if (deferredMcp && !loader && !(activatedMcpTools !== undefined && activatedMcpTools.has(dshName))) continue
+    }
     const resolved = resolveCodeModeToolMeta({
       dshName,
       description: tool.description,
       tool,
-      config,
+      config: effectiveConfig,
       prefixes,
       builtinNamespaces,
     })
@@ -359,8 +382,8 @@ export function codeModeExecEntries(tools, config, skillsToolsVisible, context =
       ...resolved,
       exposedName,
       builtinNamespaces,
-      thirdParty: isMcpToolName(dshName)
-        || (Array.isArray(config.extraTools) && config.extraTools.includes(dshName)),
+      thirdParty: dshName.startsWith('mcp__')
+        || (Array.isArray(effectiveConfig.extraTools) && effectiveConfig.extraTools.includes(dshName)),
     })
   }
   return entries
@@ -595,7 +618,19 @@ export function buildRliteAdditionalTools({
     }
   }
   if (skillsToolsVisible || additionalTools.some((namespace) => namespace.name === 'functions')) {
-    const entries = codeModeExecEntries(options.tools, config, skillsToolsVisible, { modelProfile: effectiveModelProfile })
+    const knownServers = mcpKnownServersFromConfig(config, options.tools ?? [])
+    const activatedMcpTools = options.activatedMcpTools instanceof Set
+      ? options.activatedMcpTools
+      : loaderActivatedMcpTools(options.messages, options.tools ?? [], {
+        knownMcpServers: knownServers,
+        mcpServerInstructions: config?.mcpServerInstructions ?? {},
+        inferLoadedFromScope: true,
+      })
+    const entries = codeModeExecEntries(options.tools, config, skillsToolsVisible, {
+      modelProfile: effectiveModelProfile,
+      activatedMcpTools,
+      knownServers,
+    })
     if (entries.length > 0) {
       const builtinNamespaces = entries[0].builtinNamespaces
       const prefixes = resolveDescriptionPrefixes(config, { builtinNamespaces })

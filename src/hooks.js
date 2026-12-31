@@ -29,6 +29,8 @@ import { takeCompletedExecOrigin } from './exec-sessions.js'
 import { resolvePolicy } from './policy.js'
 import { spawnedAgentSettings } from './multi-agent-runtime.js'
 import {
+  effectiveCatalogOptions,
+  getBridgeCatalogOptions,
   getPresetTransportConfig,
   resolveAgentProvider,
   shadowRequirementsForConfig,
@@ -3687,6 +3689,43 @@ function shadowProviderFor(ctx, sessionId, options = {}) {
   return undefined
 }
 
+// Resolve the shadow transcript catalog like the pre-step/transport paths:
+// explicit options win, then the provider binding, then the preset config.
+// `catalogPath` and `modelCatalogJson` follow the same mutual precedence as
+// binding catalog selection (explicit catalogPath overrides lower catalogs).
+function shadowCatalogOptionsFor(ctx, id, options = {}) {
+  const provider = shadowProviderFor(ctx, id, options)
+  const binding = provider === undefined ? undefined : getBridgeCatalogOptions(provider)
+  const preset = getPresetTransportConfig() ?? {}
+  const source = binding === undefined ? {} : { ...binding }
+  const explicit = options !== null && typeof options === 'object' ? options : {}
+  const hasBindingCatalog = binding !== undefined
+    && (binding.modelCatalogJson !== undefined || binding.catalogPath !== undefined)
+  // Hook options often forward the preset row config as top-level fields. Do
+  // not let a preset-forwarded catalog shadow an explicit provider binding.
+  const explicitCatalogJson = explicit.modelCatalogJson !== undefined
+    && !(hasBindingCatalog && explicit.modelCatalogJson === preset.modelCatalogJson)
+    ? explicit.modelCatalogJson
+    : undefined
+  const explicitCatalogPath = explicit.catalogPath !== undefined
+    && !(hasBindingCatalog && explicit.catalogPath === preset.catalogPath)
+    ? explicit.catalogPath
+    : undefined
+  if (explicitCatalogJson !== undefined) {
+    source.modelCatalogJson = explicitCatalogJson
+    delete source.catalogPath
+  } else if (explicitCatalogPath !== undefined) {
+    source.catalogPath = explicitCatalogPath
+    delete source.modelCatalogJson
+  }
+  for (const key of ['codexHome', 'codexProfile', 'env']) {
+    if (explicit[key] === undefined) continue
+    if (source[key] !== undefined && explicit[key] === preset[key]) continue
+    source[key] = explicit[key]
+  }
+  return effectiveCatalogOptions(source)
+}
+
 function shadowRequirementsOnly(value) {
   if (value === null || typeof value !== 'object') return {}
   return {
@@ -3798,18 +3837,15 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     }
   }
   const shadowPreset = getPresetTransportConfig() ?? {}
-  const effectiveCodexHome = resolvedOptions.codexHome === undefined
-    ? shadowPreset.codexHome
-    : resolvedOptions.codexHome
-  const effectiveCodexProfile = resolvedOptions.codexProfile === undefined
-    ? shadowPreset.codexProfile
-    : resolvedOptions.codexProfile
-  const effectiveModelCatalogJson = resolvedOptions.modelCatalogJson === undefined
-    ? shadowPreset.modelCatalogJson
-    : resolvedOptions.modelCatalogJson
-  const effectiveEnv = resolvedOptions.env === undefined ? shadowPreset.env : resolvedOptions.env
+  const shadowCatalog = shadowCatalogOptionsFor(ctx, id, resolvedOptions)
+  const effectiveCodexHome = shadowCatalog.codexHome
+  const effectiveCodexProfile = shadowCatalog.codexProfile
+  const effectiveModelCatalogJson = shadowCatalog.modelCatalogJson
+  const effectiveCatalogPath = shadowCatalog.catalogPath
+  const effectiveEnv = shadowCatalog.env
   const catalogSnapshot = snapshotModelCatalog({
     ...(effectiveModelCatalogJson === undefined ? {} : { modelCatalogJson: effectiveModelCatalogJson }),
+    ...(effectiveCatalogPath === undefined ? {} : { catalogPath: effectiveCatalogPath }),
     ...(effectiveCodexHome === undefined ? {} : { codexHome: effectiveCodexHome }),
     ...(effectiveCodexProfile === undefined ? {} : { codexProfile: effectiveCodexProfile }),
     ...(effectiveEnv === undefined ? {} : { env: effectiveEnv }),
@@ -3874,6 +3910,7 @@ export async function resolveTranscriptPath(ctx, sessionId, options = {}) {
     ...(effectiveCodexHome === undefined ? {} : { codexHome: effectiveCodexHome }),
     ...(effectiveCodexProfile === undefined ? {} : { codexProfile: effectiveCodexProfile }),
     ...(effectiveEnv === undefined ? {} : { env: effectiveEnv }),
+    ...(effectiveCatalogPath === undefined ? {} : { catalogPath: effectiveCatalogPath }),
     modelCatalogJson: catalogSnapshot,
     trustProject: effectiveTrustProject,
     ...(shadowTransportConfig === undefined ? {} : { transportConfig: shadowTransportConfig }),
@@ -3937,6 +3974,7 @@ function shadowSnapshotOptionsFor(options = {}) {
     ...(options.trustProject === undefined ? {} : { trustProject: options.trustProject === true }),
     ...(options.requirementsLayers === undefined ? {} : { requirementsLayers: options.requirementsLayers }),
     ...(options.requirementsPath === undefined ? {} : { requirementsPath: options.requirementsPath }),
+    ...(options.catalogPath === undefined ? {} : { catalogPath: options.catalogPath }),
     ...(options.rawConfig === undefined ? {} : { rawConfig: options.rawConfig }),
     ...(options.transportConfig === undefined ? {} : { transportConfig: options.transportConfig }),
   }
@@ -4221,6 +4259,7 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
   const shadowRequirements = shadowRequirementsSnapshot(options, options.ctx, agent)
   const hookConfigCapture = {
     ...(options.modelCatalogJson === undefined ? {} : { modelCatalogJson: options.modelCatalogJson }),
+    ...(options.catalogPath === undefined ? {} : { catalogPath: options.catalogPath }),
     ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
     ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
     ...(options.env === undefined ? {} : { env: options.env }),

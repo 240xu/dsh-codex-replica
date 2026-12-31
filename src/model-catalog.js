@@ -3,8 +3,7 @@
 // `model_messages.instructions_template`, picker metadata, comp_hash, and
 // model catalog listing.
 
-import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { readTopLevelTomlString } from './toml-path.js'
@@ -37,13 +36,37 @@ export function findModelProfileMatch(model) {
   return matchEntry(bundledEntries, model)
 }
 
-let lastConfigKey
-let lastConfigResult
-let lastCatalogKey
-let lastCatalogResult
+const MAX_CATALOG_CACHE_ENTRIES = 8
+const configPathCache = new Map()
+const catalogFileCache = new Map()
 
-function fileContentKey(path, text) {
-  return `${path}|${createHash('sha1').update(text, 'utf8').digest('hex')}`
+// Stat signatures keep the fast path fresh across same-size/same-mtime
+// rewrites: ctimeNs changes on every write and ino catches atomic replace.
+function fileStatSignature(path) {
+  try {
+    const stat = statSync(path, { bigint: true })
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+  } catch {
+    return undefined
+  }
+}
+
+function cacheLookup(cache, key) {
+  const entry = cache.get(key)
+  if (entry === undefined) return undefined
+  cache.delete(key)
+  cache.set(key, entry)
+  return entry
+}
+
+function cacheStore(cache, key, entry) {
+  cache.delete(key)
+  cache.set(key, entry)
+  while (cache.size > MAX_CATALOG_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
 }
 
 function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false, codexProfile = undefined } = {}) {
@@ -51,14 +74,18 @@ function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false, codexPro
   const configPath = typeof codexProfile === 'string' && codexProfile.length > 0
     ? join(codexHome, `${codexProfile}.config.toml`)
     : join(codexHome, 'config.toml')
+  const signature = fileStatSignature(configPath)
+  if (signature !== undefined) {
+    const cached = cacheLookup(configPathCache, configPath)
+    if (cached !== undefined && cached.signature === signature) return cached.value
+  }
   let text
   try {
     text = readFileSync(configPath, 'utf8')
   } catch {
     return undefined
   }
-  const key = fileContentKey(configPath, text)
-  if (!fresh && key === lastConfigKey) return lastConfigResult
+  const afterSignature = fileStatSignature(configPath)
   let result
   try {
     const value = readTopLevelTomlString(text, 'model_catalog_json')
@@ -68,9 +95,8 @@ function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false, codexPro
   } catch {
     result = undefined
   }
-  if (!fresh) {
-    lastConfigKey = key
-    lastConfigResult = result
+  if (afterSignature !== undefined && (signature === undefined || afterSignature === signature)) {
+    cacheStore(configPathCache, configPath, { signature: afterSignature, value: result })
   }
   return result
 }
@@ -432,14 +458,18 @@ function mergeSparseProfile(baseProfile, customProfile) {
 }
 
 function loadCatalogFile(catalogPath, { fresh = false } = {}) {
+  const signature = fileStatSignature(catalogPath)
+  if (signature !== undefined) {
+    const cached = cacheLookup(catalogFileCache, catalogPath)
+    if (cached !== undefined && cached.signature === signature) return cached.value
+  }
   let text
   try {
     text = readFileSync(catalogPath, 'utf8')
   } catch {
     return undefined
   }
-  const key = fileContentKey(catalogPath, text)
-  if (!fresh && key === lastCatalogKey) return lastCatalogResult
+  const afterSignature = fileStatSignature(catalogPath)
   let result
   try {
     const parsed = JSON.parse(text)
@@ -447,9 +477,8 @@ function loadCatalogFile(catalogPath, { fresh = false } = {}) {
   } catch {
     result = undefined
   }
-  if (!fresh) {
-    lastCatalogKey = key
-    lastCatalogResult = result
+  if (afterSignature !== undefined && (signature === undefined || afterSignature === signature)) {
+    cacheStore(catalogFileCache, catalogPath, { signature: afterSignature, value: result })
   }
   return result
 }
@@ -470,10 +499,8 @@ function normalizeCatalogDocument(document, origin = 'object') {
 }
 
 export function resetCustomModelCatalogCache() {
-  lastConfigKey = undefined
-  lastConfigResult = undefined
-  lastCatalogKey = undefined
-  lastCatalogResult = undefined
+  configPathCache.clear()
+  catalogFileCache.clear()
 }
 
 function codexHomeForCatalog(options = {}) {

@@ -938,12 +938,14 @@ function buildRolloutEntries(session, options = {}) {
   const catalogSnapshot = snapshotModelCatalog({
     ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
     ...(options.modelCatalogJson === undefined ? {} : { modelCatalogJson: options.modelCatalogJson }),
+    ...(options.catalogPath === undefined ? {} : { catalogPath: options.catalogPath }),
     ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
     ...(options.env === undefined ? {} : { env: options.env }),
   })
   const catalogOptions = {
     ...(options.codexHome === undefined ? {} : { codexHome: options.codexHome }),
     modelCatalogJson: catalogSnapshot,
+    ...(options.catalogPath === undefined ? {} : { catalogPath: options.catalogPath }),
     ...(options.codexProfile === undefined ? {} : { codexProfile: options.codexProfile }),
     ...(options.env === undefined ? {} : { env: options.env }),
   }

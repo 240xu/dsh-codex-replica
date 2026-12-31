@@ -6,12 +6,14 @@
 import { randomBytes } from 'node:crypto'
 import {
   closeSync,
+  constants,
   fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -91,6 +93,61 @@ function processAlive(pid) {
   }
 }
 
+// Read a bounded prefix of a regular lock file without following symlinks or
+// blocking on FIFOs/devices that may replace the path after lstat.
+function readLockPrefix(lockPath) {
+  let fd
+  try {
+    fd = openSync(lockPath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
+    const info = fstatSync(fd)
+    if (!info.isFile()) return undefined
+    const buffer = Buffer.allocUnsafe(LOCK_READ_LIMIT)
+    let total = 0
+    while (total < LOCK_READ_LIMIT) {
+      const count = readSync(fd, buffer, total, LOCK_READ_LIMIT - total, total)
+      if (count <= 0) break
+      total += count
+    }
+    return buffer.subarray(0, total).toString('utf8')
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+function parseLockPid(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    parsed = undefined
+  }
+  if (typeof parsed === 'number' && Number.isInteger(parsed) && parsed > 0) return parsed
+  const candidate = parsed?.pid
+  if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) return candidate
+  // Oversized/truncated JSON or plain numeric text: inspect the prefix.
+  const match = /"pid"\s*:\s*"?(\d+)"?/.exec(raw) ?? /^\s*(\d+)\s*$/.exec(raw)
+  if (match !== null) {
+    const value = Number(match[1])
+    if (Number.isInteger(value) && value > 0) return value
+  }
+  return undefined
+}
+
+function directoryIsRemovableLock(lockPath) {
+  let names
+  try {
+    names = readdirSync(lockPath)
+  } catch {
+    return false
+  }
+  return names.length === 0 || names.every((name) => STAGE_PATTERN.test(name))
+}
+
 function tryClearStaleLock(lockPath) {
   let info
   try {
@@ -101,35 +158,36 @@ function tryClearStaleLock(lockPath) {
   if (info.isSymbolicLink() || !info.isFile()) {
     // Never follow or read a non-regular lock path: opening a FIFO blocks
     // forever, and symlinks/devices/directories are not locks we own. Remove
-    // the entry itself (unlink never follows symlinks; the lock path is
-    // plugin-owned).
+    // the entry itself (unlink never follows symlinks). A real directory is
+    // only removed when it is empty or contains only known stale stage
+    // entries; never recursively delete user data.
+    if (info.isDirectory()) {
+      if (!directoryIsRemovableLock(lockPath)) {
+        throw new Error(`existing system skills lock path is a non-empty directory: ${lockPath}`)
+      }
+      try {
+        rmSync(lockPath, { recursive: true, force: true })
+      } catch {
+        // Another waiter may have cleared or replaced it.
+      }
+      return
+    }
     try {
-      if (info.isDirectory()) rmSync(lockPath, { recursive: true, force: true })
-      else unlinkSync(lockPath)
+      unlinkSync(lockPath)
     } catch {
       // Another waiter may have cleared it.
     }
     return
   }
-  let raw = ''
-  try {
-    if (info.size <= LOCK_READ_LIMIT) raw = readFileSync(lockPath, 'utf8')
-  } catch {
-    return
-  }
+  const raw = readLockPrefix(lockPath)
   const age = Date.now() - info.mtimeMs
-  let pid
-  try {
-    pid = JSON.parse(raw)?.pid
-  } catch {
-    pid = Number(raw.trim())
-  }
+  const pid = raw === undefined ? undefined : parseLockPid(raw)
   if (Number.isInteger(pid) && pid > 0) {
     // Never steal a lock whose owner is still alive, regardless of age.
     if (processAlive(pid)) return
   } else if (age >= 0 && age < LOCK_CORRUPT_GRACE_MS) {
-    // Empty/corrupt lock: allow a short grace for the open->write window of a
-    // live creator, well below LOCK_TIMEOUT_MS so callers can recover.
+    // Empty/corrupt/unreadable lock: allow a short grace for the open->write
+    // window of a live creator, well below LOCK_TIMEOUT_MS so callers recover.
     return
   }
   try {
@@ -147,8 +205,7 @@ function releaseLock(lockPath, lock) {
     const info = lstatSync(lockPath)
     if (info.isSymbolicLink() || !info.isFile()) return
     if (lock !== undefined && (info.dev !== lock.dev || info.ino !== lock.ino)) return
-    let raw = ''
-    if (info.size <= LOCK_READ_LIMIT) raw = readFileSync(lockPath, 'utf8')
+    const raw = readLockPrefix(lockPath) ?? ''
     let token
     try {
       token = JSON.parse(raw)?.token

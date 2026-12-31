@@ -5,6 +5,7 @@
 // adapter whose requests are shaped by this bundle's Codex Responses transport.
 
 import { normalizeBindings } from './bridge-config.js'
+import { bindingRuntimeConfig } from './bridge-compat.js'
 import { registerBridgeSettingsRoutes } from './bridge-settings.js'
 import { createCodexForwardingAdapter } from './provider.js'
 import { createCodexResponsesAdapter } from './responses-transport.js'
@@ -354,9 +355,10 @@ export function apply(ctx, config = {}) {
         binding.auth,
       ))
       const transport = resolveTransport(binding)
+      const runtimeConfig = bindingRuntimeConfig(binding)
       const adapter = transport === 'responses'
-        ? createCodexResponsesAdapter(ctx, { ...binding, provider: binding.provider })
-        : createCodexForwardingAdapter(ctx, { ...binding, provider: binding.provider })
+        ? createCodexResponsesAdapter(ctx, runtimeConfig)
+        : createCodexForwardingAdapter(ctx, runtimeConfig)
       const handle = ctx.llm.registerAdapter([binding.provider], adapter)
       disposers.push(handle)
       disposers.push(watchUpstreamRetryPolicy(ctx, handle, [binding.provider], adapter))

@@ -173,21 +173,33 @@ function matchTokenBudgetDefaultSlug(models, model) {
  * Model-owned `model_messages.token_budget` defaults from Codex's
  * models-manager/models.json (extracted to assets/token-budget-defaults.json).
  * Returns undefined for models without token-budget defaults (for example
- * gpt-5.5).
+ * gpt-5.5). When catalogOptions are supplied, custom model catalog token_budget
+ * defaults (and explicit null opt-outs) are merged like the runtime resolver.
  * @param {string} model
+ * @param {Record<string, any>} [catalogOptions]
  */
-export function tokenBudgetDefaultsFor(model) {
+export function tokenBudgetDefaultsFor(model, catalogOptions = undefined) {
   if (typeof model !== 'string' || model.length === 0) return undefined
   const asset = loadTokenBudgetDefaultsAsset()
   if (asset === null || typeof asset !== 'object') return undefined
   const slug = matchTokenBudgetDefaultSlug(asset.models ?? {}, model)
-  if (slug === undefined) return undefined
-  const flags = asset.models[slug] ?? {}
-  return {
-    ...(asset.defaults ?? {}),
-    enabled: flags.enabled === true,
-    use_history_notes_extension: flags.use_history_notes_extension === true,
-  }
+  const staticDefaults = slug === undefined
+    ? undefined
+    : {
+      ...(asset.defaults ?? {}),
+      enabled: (asset.models[slug] ?? {}).enabled === true,
+      use_history_notes_extension: (asset.models[slug] ?? {}).use_history_notes_extension === true,
+    }
+  if (catalogOptions === undefined || catalogOptions === null) return staticDefaults
+  const profile = getModelProfile(model, catalogOptions)
+  const custom = profile !== null && profile !== undefined && Object.hasOwn(profile, 'tokenBudget')
+    ? profile.tokenBudget
+    : undefined
+  if (custom === undefined) return staticDefaults
+  if (custom === null) return undefined
+  if (staticDefaults !== undefined) return { ...staticDefaults, ...custom }
+  const defaults = asset.defaults ?? {}
+  return { ...defaults, enabled: false, use_history_notes_extension: false, ...custom }
 }
 
 function longestPrefixProfile(model) {
@@ -220,6 +232,7 @@ export function requiresResponsesLite(model, options = {}) {
  * transport.
  */
 export function codexInstructionsForModel(model, options = {}) {
+  options = options ?? {}
   const custom = customInstructionsTemplate(model, options)
   if (custom !== undefined) return custom
   const profile = profileFor(model, options)
@@ -457,6 +470,7 @@ export function persistentTurnBudgetForModel(model, options = {}) {
  * (trimmed template with approval_request_channel / async_message_tool filled).
  */
 export function renderPersistentModeInstructions(model, options = {}) {
+  options = options ?? {}
   const profile = getModelProfile(model, options)
   const template = persistentInstructionsForModel(model, options)
   const approvalTool = typeof options.approvalRequestTool === 'string' && options.approvalRequestTool.length > 0
@@ -493,6 +507,7 @@ export function renderPersistentTurnBudget(model, deadline, options = {}) {
  * then features.multi_agent defaults to V1.
  */
 export function effectiveMultiAgentVersion(model, options = {}) {
+  options = options ?? {}
   const profile = options.modelProfile
     ?? options.profile
     ?? (model !== null && typeof model === 'object' ? model : profileFor(model, options))
@@ -577,6 +592,7 @@ function stripTag(text, tag) {
  * official default V2 role composed with that guidance). Unwrapped.
  */
 export function multiAgentRoleTextForModel(model, options = {}) {
+  options = options ?? {}
   const { isSubagent = false, ...rest } = options
   const catalogOptions = catalogOptionsFrom(rest)
   const profile = effectiveProfile(model, rest)
@@ -593,6 +609,7 @@ export function multiAgentRoleTextForModel(model, options = {}) {
 
 /** Wrapped `<multi_agent_role>` developer block for a model. */
 export function multiAgentRoleBlockForModel(model, options = {}) {
+  options = options ?? {}
   return wrapTag(multiAgentRoleTextForModel(model, options), 'multi_agent_role')
 }
 
@@ -602,6 +619,7 @@ export function multiAgentRoleBlockForModel(model, options = {}) {
  * or mode override suppresses the message (empty string).
  */
 export function multiAgentModeTextForModel(model, effort, options = {}) {
+  options = options ?? {}
   const catalogOptions = catalogOptionsFrom(options)
   const profile = effectiveProfile(model, options)
   if (effectiveMultiAgentVersion(model, { ...options, modelProfile: profile }) !== 'v2') {

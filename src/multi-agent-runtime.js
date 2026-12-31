@@ -6,11 +6,15 @@
 import { randomUUID } from 'node:crypto'
 import {
   closeSync,
+  constants,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -24,6 +28,7 @@ const sessions = new Map()
 const metadata = new Map()
 let diskEntries = new Map()
 let diskLoaded = false
+let diskStamp = null
 const dirtyKeys = new Set()
 const deletedKeys = new Set()
 // Cap by child group (one spawn = one group of aliases), not by alias key:
@@ -35,10 +40,86 @@ const MAX_SETTINGS_AGE_MS = 14 * 24 * 60 * 60 * 1000
 const LOCK_WAIT_MS = 300
 const LOCK_STALE_MS = 5000
 const LOCK_RETRY_MS = 5
+const LOCK_READ_LIMIT = 4096
 const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
 
 function settingsFile() {
   return join(dshHomeDir(process.env), 'state', 'codex-replica', 'subagent-settings.json')
+}
+
+function diskStampOf(file) {
+  try {
+    const info = statSync(file)
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}`
+  } catch {
+    return null
+  }
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+// Read only a bounded prefix of a regular lock file without following
+// symlinks and without blocking on FIFOs/devices swapped in after lstat.
+function readLockPayload(lock) {
+  let fd
+  try {
+    fd = openSync(lock, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
+    const info = fstatSync(fd)
+    if (!info.isFile()) return undefined
+    const buffer = Buffer.allocUnsafe(LOCK_READ_LIMIT)
+    let total = 0
+    while (total < LOCK_READ_LIMIT) {
+      const count = readSync(fd, buffer, total, LOCK_READ_LIMIT - total, total)
+      if (count <= 0) break
+      total += count
+    }
+    return buffer.subarray(0, total).toString('utf8')
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+function parseLockMetadata(raw) {
+  let pid
+  let createdAt
+  if (typeof raw !== 'string' || raw.length === 0) return { pid, createdAt }
+  try {
+    const parsed = JSON.parse(raw)
+    if (typeof parsed === 'number') pid = parsed
+    else {
+      pid = parsed?.pid
+      if (typeof parsed?.createdAt === 'number') createdAt = parsed.createdAt
+    }
+  } catch {
+    // Truncated/oversized lock: recover pid/createdAt from the bounded prefix.
+  }
+  if (!Number.isInteger(pid) || pid <= 0) {
+    const match = /"pid"\s*:\s*"?(\d+)"?/.exec(raw) ?? /^\s*(\d+)\s*$/.exec(raw)
+    if (match !== null) {
+      const value = Number(match[1])
+      if (Number.isInteger(value) && value > 0) pid = value
+    }
+  }
+  if (createdAt === undefined) {
+    const match = /"createdAt"\s*:\s*(\d+)/.exec(raw)
+    if (match !== null) {
+      const value = Number(match[1])
+      if (Number.isFinite(value)) createdAt = value
+    }
+  }
+  return { pid, createdAt }
 }
 
 function normalizeSpawnedSettings(settings) {
@@ -191,9 +272,31 @@ function loadDiskSettings() {
   if (diskLoaded) return
   diskLoaded = true
   diskEntries = readDiskEntries()
+  diskStamp = diskStampOf(settingsFile())
   for (const [key, entry] of diskEntries) {
     if (!sessions.has(key)) sessions.set(key, entry.settings)
     if (!metadata.has(key)) metadata.set(key, { groupId: entry.groupId, rootId: entry.rootId, updatedAt: entry.updatedAt })
+  }
+}
+
+// Another host process sharing DSH_HOME may persist child settings after this
+// process loaded the disk cache. Merge new entries when the file changes;
+// pending local dirty/deleted keys stay authoritative until saved.
+function refreshDiskEntriesIfChanged() {
+  if (!diskLoaded) {
+    loadDiskSettings()
+    return
+  }
+  const stamp = diskStampOf(settingsFile())
+  if (stamp === diskStamp) return
+  diskStamp = stamp
+  if (stamp === null) return
+  const fresh = readDiskEntries()
+  for (const [key, entry] of fresh) {
+    if (dirtyKeys.has(key) || deletedKeys.has(key)) continue
+    if (!sessions.has(key)) sessions.set(key, entry.settings)
+    if (!metadata.has(key)) metadata.set(key, { groupId: entry.groupId, rootId: entry.rootId, updatedAt: entry.updatedAt })
+    if (!diskEntries.has(key)) diskEntries.set(key, entry)
   }
 }
 
@@ -202,33 +305,39 @@ function acquireSettingsLock(file) {
   const deadline = Date.now() + LOCK_WAIT_MS
   const payload = JSON.stringify({ token: randomUUID(), pid: process.pid, createdAt: Date.now() })
   while (true) {
+    let fd
     try {
-      const fd = openSync(lock, 'wx', 0o600)
-      let stats
-      try {
-        writeSync(fd, payload, null, 'utf8')
-        stats = fstatSync(fd)
-      } finally {
-        try { closeSync(fd) } catch { /* ignore */ }
-      }
-      let released = false
-      return () => {
-        if (released) return
-        released = true
-        try {
-          const current = statSync(lock)
-          if (current.ino !== stats.ino || current.dev !== stats.dev) return
-          if (readFileSync(lock, 'utf8') !== payload) return
-          unlinkSync(lock)
-        } catch {
-          /* Lock already replaced or removed. */
-        }
-      }
+      fd = openSync(lock, 'wx', 0o600)
     } catch (error) {
       if (error?.code !== 'EEXIST') return null
       if (tryStealStaleLock(lock)) continue
       if (Date.now() >= deadline) return null
       Atomics.wait(LOCK_SLEEP, 0, 0, LOCK_RETRY_MS)
+      continue
+    }
+    let stats
+    try {
+      stats = fstatSync(fd)
+      writeSync(fd, payload, null, 'utf8')
+    } catch {
+      try { unlinkSync(lock) } catch { /* ignore */ }
+      try { closeSync(fd) } catch { /* ignore */ }
+      return null
+    }
+    try { closeSync(fd) } catch { /* ignore */ }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      try {
+        const current = lstatSync(lock)
+        if (current.isSymbolicLink() || !current.isFile()) return
+        if (current.ino !== stats.ino || current.dev !== stats.dev) return
+        if (readLockPayload(lock) !== payload) return
+        unlinkSync(lock)
+      } catch {
+        /* Lock already replaced or removed. */
+      }
     }
   }
 }
@@ -262,16 +371,28 @@ function tryStealStaleLock(lock) {
   try {
     let lockStats
     try {
-      lockStats = statSync(lock)
+      lockStats = lstatSync(lock)
     } catch (error) {
       return error?.code === 'ENOENT'
     }
+    if (lockStats.isSymbolicLink() || !lockStats.isFile()) {
+      // Never open/read symlinks, FIFOs, devices or real directories. Remove
+      // link/FIFO-style entries (never following them); an empty directory is
+      // removable, a non-empty one is left intact for the owner.
+      try {
+        if (lockStats.isDirectory()) rmdirSync(lock)
+        else unlinkSync(lock)
+        return true
+      } catch {
+        return false
+      }
+    }
     if (Date.now() - lockStats.mtimeMs <= LOCK_STALE_MS) return false
-    try {
-      const owner = JSON.parse(readFileSync(lock, 'utf8'))
-      if (typeof owner?.createdAt === 'number' && Date.now() - owner.createdAt <= LOCK_STALE_MS) return false
-    } catch {
-      /* Partial/legacy lock content: rely on mtime. */
+    const raw = readLockPayload(lock)
+    if (raw !== undefined) {
+      const owner = parseLockMetadata(raw)
+      if (Number.isInteger(owner.pid) && owner.pid > 0 && processAlive(owner.pid)) return false
+      if (typeof owner.createdAt === 'number' && Date.now() - owner.createdAt <= LOCK_STALE_MS) return false
     }
     const stale = `${lock}.stale.${process.pid}.${randomUUID()}`
     try {
@@ -310,12 +431,13 @@ function saveDiskSettings() {
     }), { encoding: 'utf8', mode: 0o600 })
     renameSync(temp, file)
     diskEntries = latest
+    diskStamp = diskStampOf(file)
     dirtyKeys.clear()
     deletedKeys.clear()
   } catch {
     try { unlinkSync(temp) } catch { /* ignore */ }
   } finally {
-    if (release !== undefined) release()
+    if (typeof release === 'function') release()
   }
 }
 
@@ -358,7 +480,11 @@ export function rememberSpawnedAgentSettings(ids, settings, options = {}) {
 export function spawnedAgentSettings(sessionId) {
   if (sessionId === undefined || sessionId === null) return undefined
   loadDiskSettings()
-  return sessions.get(String(sessionId))
+  const key = String(sessionId)
+  const current = sessions.get(key)
+  if (current !== undefined) return current
+  refreshDiskEntriesIfChanged()
+  return sessions.get(key)
 }
 
 /**
@@ -366,7 +492,7 @@ export function spawnedAgentSettings(sessionId) {
  * session id, reserved child id). Returns the first matching settings object.
  */
 export function restoreSpawnedAgentSettings(ids) {
-  loadDiskSettings()
+  refreshDiskEntriesIfChanged()
   let restored
   for (const id of Array.isArray(ids) ? ids : [ids]) {
     if (id === undefined || id === null) continue

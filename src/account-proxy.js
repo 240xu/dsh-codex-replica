@@ -143,7 +143,7 @@ function normalizeAccountProxyState(parsed) {
       const primary = normalizeOptionalStateProxyUrl(entry.primary)
       const backup = normalizeOptionalStateProxyUrl(entry.backup)
       if (primary.error !== undefined || backup.error !== undefined) {
-        return accountProxyStateError(`contains an invalid proxy URL for account ${id}`)
+        return accountProxyStateError('contains an invalid proxy URL for an account entry')
       }
       let primaryValue = primary.value
       let backupValue = backup.value
@@ -153,7 +153,7 @@ function normalizeAccountProxyState(parsed) {
         backupValue = undefined
       }
       if (primaryValue === undefined) {
-        return accountProxyStateError(`contains an empty account entry for ${id}`)
+        return accountProxyStateError('contains an empty account entry')
       }
       accounts[id] = { primary: primaryValue, ...(backupValue === undefined ? {} : { backup: backupValue }) }
     }

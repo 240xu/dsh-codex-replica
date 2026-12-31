@@ -18,6 +18,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -95,6 +96,25 @@ function linkPointsTo(target, realDir) {
   }
 }
 
+function linkMatchesTargets(target, dirs) {
+  let link
+  try {
+    link = readlinkSync(target)
+  } catch {
+    return false
+  }
+  const resolved = resolve(dirname(target), link)
+  for (const dir of dirs) {
+    if (resolved === resolve(dir)) return true
+    try {
+      if (realpathSync(resolved) === realpathSync(dir)) return true
+    } catch {
+      // Target missing or unreadable; keep checking other spellings.
+    }
+  }
+  return false
+}
+
 function tightenMirrorMode(path, expected, mode) {
   try {
     const info = lstatSync(path)
@@ -120,8 +140,13 @@ function unmirroredEntries(entries) {
 }
 
 function mirroredContentMatches(dir, content) {
+  const file = join(dir, 'SKILL.md')
   try {
-    return readFileSync(join(dir, 'SKILL.md'), 'utf8') === content
+    // Never read FIFOs/devices or follow a swapped-in non-regular entry:
+    // statSync follows symlinks to regular files (accepted) but reports a
+    // FIFO target as non-file, which returns false without blocking.
+    if (!statSync(file).isFile()) return false
+    return readFileSync(file, 'utf8') === content
   } catch {
     return false
   }
@@ -364,9 +389,16 @@ export function mirrorDshSkills(codexHome, entries = []) {
           desired.add(safeName)
           const legacyName = safeSkillMirrorName(entry.name)
           if (legacyName !== safeName) {
-            const sourceHash = createHash('sha256').update(sourceDir).digest('hex').slice(0, 8)
-            legacyFileAliases.push({ name: legacyName, sourceDir })
-            legacyFileAliases.push({ name: `${legacyName}-${sourceHash}`, sourceDir })
+            // Pre-0.2.15 used sha256(resolve(dirname(filePath))) for the alias
+            // name and linked to the resolved (possibly symlinked) path;
+            // 0.2.15+ used realpath. Match both spellings and targets.
+            const legacySourceDirs = [...new Set([resolve(dirname(rawPath)), sourceDir])]
+            const legacyNames = new Set([legacyName])
+            for (const legacySourceDir of legacySourceDirs) {
+              const sourceHash = createHash('sha256').update(legacySourceDir).digest('hex').slice(0, 8)
+              legacyNames.add(`${legacyName}-${sourceHash}`)
+            }
+            for (const name of legacyNames) legacyFileAliases.push({ name, sourceDirs: legacySourceDirs })
           }
         }
       } else if (typeof entry.content === 'string') {
@@ -448,7 +480,7 @@ export function mirrorDshSkills(codexHome, entries = []) {
       const candidate = join(root, alias.name)
       try {
         const info = lstatSync(candidate)
-        if (info.isSymbolicLink() && linkPointsTo(candidate, alias.sourceDir)) removeEntry(candidate)
+        if (info.isSymbolicLink() && linkMatchesTargets(candidate, alias.sourceDirs)) removeEntry(candidate)
       } catch {
         // Keep aliases whose state cannot be inspected safely.
       }

@@ -27,15 +27,32 @@ const objectiveTotals = { bytes: 0 }
 const MAX_MEMORY_ENTRIES = 512
 const MAX_MEMORY_BYTES = 16 * 1024 * 1024
 const SIDECAR_TTL_MS = 7 * 24 * 60 * 60 * 1000
-const MAX_SIDECAR_FILES = 512
-const SIDECAR_PRUNE_TARGET = Math.floor(MAX_SIDECAR_FILES * 3 / 4)
-const MAX_SIDECAR_ENTRY_BYTES = 1024 * 1024
-const MAX_SIDECAR_BYTES = 64 * 1024 * 1024
+const DEFAULT_MAX_SIDECAR_FILES = 512
+const DEFAULT_MAX_SIDECAR_ENTRY_BYTES = 1024 * 1024
+const DEFAULT_MAX_SIDECAR_BYTES = 64 * 1024 * 1024
 const PRUNE_INTERVAL_MS = 60 * 1000
+let maxSidecarFiles = DEFAULT_MAX_SIDECAR_FILES
+let maxSidecarEntryBytes = DEFAULT_MAX_SIDECAR_ENTRY_BYTES
+let maxSidecarBytes = DEFAULT_MAX_SIDECAR_BYTES
 let lastPruneAt = 0
 const sidecarCounts = {
-  notify: { known: false, count: 0 },
-  goal: { known: false, count: 0 },
+  notify: { known: false, count: 0, bytes: 0 },
+  goal: { known: false, count: 0, bytes: 0 },
+}
+
+export function setCodeModeNotifySidecarLimitsForTests(limits = {}) {
+  maxSidecarFiles = Number.isFinite(limits?.maxFiles) && limits.maxFiles > 0
+    ? limits.maxFiles
+    : DEFAULT_MAX_SIDECAR_FILES
+  maxSidecarEntryBytes = Number.isFinite(limits?.entryBytes) && limits.entryBytes > 0
+    ? limits.entryBytes
+    : DEFAULT_MAX_SIDECAR_ENTRY_BYTES
+  maxSidecarBytes = Number.isFinite(limits?.maxBytes) && limits.maxBytes > 0
+    ? limits.maxBytes
+    : DEFAULT_MAX_SIDECAR_BYTES
+  lastPruneAt = 0
+  sidecarCounts.notify = { known: false, count: 0, bytes: 0 }
+  sidecarCounts.goal = { known: false, count: 0, bytes: 0 }
 }
 
 function cacheKey(sessionId, callId) {
@@ -132,12 +149,12 @@ function writeTextAtomic(file, text) {
   }
 }
 
-function pruneDirectory(directory, now, maxFiles = MAX_SIDECAR_FILES, maxBytes = MAX_SIDECAR_BYTES) {
+function pruneDirectory(directory, now, maxFiles = maxSidecarFiles, maxBytes = maxSidecarBytes) {
   let entries
   try {
     entries = readdirSync(directory, { withFileTypes: true })
   } catch {
-    return { removed: 0, kept: 0 }
+    return { removed: 0, kept: 0, bytes: 0 }
   }
   const kept = []
   let removed = 0
@@ -191,32 +208,36 @@ function pruneDirectory(directory, now, maxFiles = MAX_SIDECAR_FILES, maxBytes =
       // Ignore files that disappeared concurrently.
     }
   }
-  return { removed, kept: kept.length }
+  return { removed, kept: kept.length, bytes: totalBytes }
 }
 
-export function pruneCodeModeNotifySidecars(now = Date.now(), maxFiles = MAX_SIDECAR_FILES, maxBytes = MAX_SIDECAR_BYTES) {
+export function pruneCodeModeNotifySidecars(now = Date.now(), maxFiles = maxSidecarFiles, maxBytes = maxSidecarBytes) {
   return {
     notify: pruneDirectory(sidecarDirectory('codex-replica-code-mode-notify'), now, maxFiles, maxBytes),
     goal: pruneDirectory(sidecarDirectory('codex-replica-code-mode-goal'), now, maxFiles, maxBytes),
   }
 }
 
-function noteSidecarWrite(kind) {
+function pruneCodeModeNotifySidecarsToTarget(now) {
+  const result = pruneCodeModeNotifySidecars(now, Math.floor(maxSidecarFiles * 3 / 4), maxSidecarBytes)
+  sidecarCounts.notify = { known: true, count: result.notify.kept, bytes: result.notify.bytes }
+  sidecarCounts.goal = { known: true, count: result.goal.kept, bytes: result.goal.bytes }
+  lastPruneAt = now
+}
+
+function noteSidecarWrite(kind, bytes) {
   const now = Date.now()
   const state = sidecarCounts[kind]
   if (!state.known) {
-    const result = pruneCodeModeNotifySidecars(now, SIDECAR_PRUNE_TARGET)
-    sidecarCounts.notify = { known: true, count: result.notify.kept }
-    sidecarCounts.goal = { known: true, count: result.goal.kept }
-    lastPruneAt = now
+    pruneCodeModeNotifySidecarsToTarget(now)
     return
   }
   state.count += 1
-  if (state.count > MAX_SIDECAR_FILES || now - lastPruneAt >= PRUNE_INTERVAL_MS) {
-    const result = pruneCodeModeNotifySidecars(now, SIDECAR_PRUNE_TARGET)
-    sidecarCounts.notify = { known: true, count: result.notify.kept }
-    sidecarCounts.goal = { known: true, count: result.goal.kept }
-    lastPruneAt = now
+  state.bytes += bytes
+  if (state.count > maxSidecarFiles
+    || state.bytes > maxSidecarBytes
+    || now - lastPruneAt >= PRUNE_INTERVAL_MS) {
+    pruneCodeModeNotifySidecarsToTarget(now)
   }
 }
 
@@ -234,8 +255,9 @@ export function rememberCodeModeNotification(sessionId, callId, text, displayCal
   if (file === undefined) return
   // Keep the in-memory notifications when the sidecar is unavailable.
   const payloadText = JSON.stringify(list)
-  if (Buffer.byteLength(payloadText, 'utf8') > MAX_SIDECAR_ENTRY_BYTES) return
-  if (writeTextAtomic(file, payloadText)) noteSidecarWrite('notify')
+  const bytes = Buffer.byteLength(payloadText, 'utf8')
+  if (bytes > maxSidecarEntryBytes) return
+  if (writeTextAtomic(file, payloadText)) noteSidecarWrite('notify', bytes)
 }
 
 function recallCodeModeNotificationRecords(sessionId, callId) {
@@ -290,8 +312,9 @@ export function rememberCodeModeGoalObjective(sessionId, callId, objective) {
   if (file === undefined) return
   // Keep the in-memory objective when the sidecar is unavailable.
   const payloadText = JSON.stringify(objective)
-  if (Buffer.byteLength(payloadText, 'utf8') > MAX_SIDECAR_ENTRY_BYTES) return
-  if (writeTextAtomic(file, payloadText)) noteSidecarWrite('goal')
+  const bytes = Buffer.byteLength(payloadText, 'utf8')
+  if (bytes > maxSidecarEntryBytes) return
+  if (writeTextAtomic(file, payloadText)) noteSidecarWrite('goal', bytes)
 }
 
 export function recallCodeModeGoalObjective(sessionId, callId) {

@@ -23,14 +23,33 @@ let memoryBytes = 0
 const MAX_MEMORY_ENTRIES = 256
 const MAX_MEMORY_BYTES = 64 * 1024 * 1024
 const SIDECAR_TTL_MS = 7 * 24 * 60 * 60 * 1000
-const MAX_SIDECAR_FILES = 512
-const SIDECAR_PRUNE_TARGET = Math.floor(MAX_SIDECAR_FILES * 3 / 4)
-const MAX_SIDECAR_ENTRY_BYTES = 16 * 1024 * 1024
-const MAX_SIDECAR_BYTES = 256 * 1024 * 1024
+const DEFAULT_MAX_SIDECAR_FILES = 512
+const DEFAULT_MAX_SIDECAR_ENTRY_BYTES = 64 * 1024 * 1024
+const DEFAULT_MAX_SIDECAR_BYTES = 256 * 1024 * 1024
 const PRUNE_INTERVAL_MS = 60 * 1000
+let maxSidecarFiles = DEFAULT_MAX_SIDECAR_FILES
+let maxSidecarEntryBytes = DEFAULT_MAX_SIDECAR_ENTRY_BYTES
+let maxSidecarBytes = DEFAULT_MAX_SIDECAR_BYTES
 let lastPruneAt = 0
 let sidecarCountKnown = false
 let knownSidecarCount = 0
+let knownSidecarBytes = 0
+
+export function setImageOriginalsSidecarLimitsForTests(limits = {}) {
+  maxSidecarFiles = Number.isFinite(limits?.maxFiles) && limits.maxFiles > 0
+    ? limits.maxFiles
+    : DEFAULT_MAX_SIDECAR_FILES
+  maxSidecarEntryBytes = Number.isFinite(limits?.entryBytes) && limits.entryBytes > 0
+    ? limits.entryBytes
+    : DEFAULT_MAX_SIDECAR_ENTRY_BYTES
+  maxSidecarBytes = Number.isFinite(limits?.maxBytes) && limits.maxBytes > 0
+    ? limits.maxBytes
+    : DEFAULT_MAX_SIDECAR_BYTES
+  lastPruneAt = 0
+  sidecarCountKnown = false
+  knownSidecarCount = 0
+  knownSidecarBytes = 0
+}
 
 // Codex 0.179.0 preserves PNG/JPEG/WebP bytes verbatim only while the image
 // fits within a 6000px long edge and 10,240,000 pixels; GIF is converted to a
@@ -125,14 +144,14 @@ function writeTextAtomic(file, text) {
   }
 }
 
-export function pruneImageOriginalsSidecars(now = Date.now(), maxFiles = MAX_SIDECAR_FILES, maxBytes = MAX_SIDECAR_BYTES) {
+export function pruneImageOriginalsSidecars(now = Date.now(), maxFiles = maxSidecarFiles, maxBytes = maxSidecarBytes) {
   const directory = sidecarDir()
-  if (directory === undefined) return { removed: 0, kept: 0 }
+  if (directory === undefined) return { removed: 0, kept: 0, bytes: 0 }
   let entries
   try {
     entries = readdirSync(directory, { withFileTypes: true })
   } catch {
-    return { removed: 0, kept: 0 }
+    return { removed: 0, kept: 0, bytes: 0 }
   }
   const kept = []
   let removed = 0
@@ -186,23 +205,29 @@ export function pruneImageOriginalsSidecars(now = Date.now(), maxFiles = MAX_SID
       // Ignore files that disappeared concurrently.
     }
   }
-  return { removed, kept: kept.length }
+  return { removed, kept: kept.length, bytes: totalBytes }
 }
 
-function noteSidecarWrite() {
+function pruneImageOriginalsSidecarsToTarget(now) {
+  const result = pruneImageOriginalsSidecars(now, Math.floor(maxSidecarFiles * 3 / 4), maxSidecarBytes)
+  sidecarCountKnown = true
+  knownSidecarCount = result.kept
+  knownSidecarBytes = result.bytes
+  lastPruneAt = now
+}
+
+function noteSidecarWrite(bytes) {
   const now = Date.now()
   if (!sidecarCountKnown) {
-    const result = pruneImageOriginalsSidecars(now, SIDECAR_PRUNE_TARGET)
-    sidecarCountKnown = true
-    knownSidecarCount = result.kept
-    lastPruneAt = now
+    pruneImageOriginalsSidecarsToTarget(now)
     return
   }
   knownSidecarCount += 1
-  if (knownSidecarCount > MAX_SIDECAR_FILES || now - lastPruneAt >= PRUNE_INTERVAL_MS) {
-    const result = pruneImageOriginalsSidecars(now, SIDECAR_PRUNE_TARGET)
-    knownSidecarCount = result.kept
-    lastPruneAt = now
+  knownSidecarBytes += bytes
+  if (knownSidecarCount > maxSidecarFiles
+    || knownSidecarBytes > maxSidecarBytes
+    || now - lastPruneAt >= PRUNE_INTERVAL_MS) {
+    pruneImageOriginalsSidecarsToTarget(now)
   }
 }
 
@@ -265,8 +290,9 @@ function writeEntry(key, entry) {
   if (file === undefined) return
   // The in-memory copy still covers this process when the sidecar fails.
   const text = JSON.stringify(entry)
-  if (Buffer.byteLength(text, 'utf8') > MAX_SIDECAR_ENTRY_BYTES) return
-  if (writeTextAtomic(file, text)) noteSidecarWrite()
+  const bytes = Buffer.byteLength(text, 'utf8')
+  if (bytes > maxSidecarEntryBytes) return
+  if (writeTextAtomic(file, text)) noteSidecarWrite(bytes)
 }
 
 function updateEntry(ref, update) {

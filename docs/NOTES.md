@@ -18,7 +18,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 1664 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 1760 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
 - `npm run test:parity:token-budget` — 17 deterministic differential scenarios
   covering classic/RLite token-budget context/tools/guidance, model-owned
   defaults, history-ingest metadata, `get_context_remaining` (including Code
@@ -365,7 +365,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       `use_responses_lite: true` + classic `gpt-5.5`), with per-model GPT-6
       instructions and v2 role/subagent bases extracted by
       `scripts/extract-gpt6-assets.py`; `assets/gpt-6/provenance.json` records
-      hashes (38 entries). `loadGpt6Assets(model)` exposes identity assets.
+      hashes (59 entries). `loadGpt6Assets(model)` exposes identity assets.
     - The transport builds RLite `additional_tools` dynamically from the
       actually available RLite tool names (review/subagent/compaction/empty
       sets prune namespaces), only injects multi-agent role/mode for v2

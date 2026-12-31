@@ -193,7 +193,8 @@ test('r10 F1: redacted restore requires rowId+provider and rejects id reuse, swa
   assert.equal(deleteFirst.status, 200)
   assert.deepEqual(hu.stored.bindings[0].extraUrls, [uniqueUrls[0]])
 
-  // Same-shape array elements are ambiguous: deletion/echo must fail closed 400.
+  // Same-shape array elements are ambiguous: deletion fails closed 400, while
+  // an unchanged same-length echo restores positionally (r11 F6) and succeeds.
   const sameUrls = [
     'https://userA:passA@proxy.example:8080',
     'https://userB:passB@proxy.example:8080',
@@ -210,7 +211,7 @@ test('r10 F1: redacted restore requires rowId+provider and rejects id reuse, swa
     bindings: gs.bindings,
     expectedRevision: gs.revision,
   })
-  assert.equal(sameEcho.status, 400)
+  assert.equal(sameEcho.status, 200)
   assert.deepEqual(hs.stored.bindings[0].extraUrls, sameUrls)
 })
 
@@ -470,7 +471,7 @@ test('r10 F7: extension type validation rejects malformed layer objects, nulls, 
   assert.deepEqual(valid.requirementsLayers[1], { source: 'system', text: '[hooks]\n' })
 })
 
-test('r10 F6: adapter collision keeps 409 with code and client maps it to provider field; 409 conflict rebases revision', async () => {
+test('r10 F6: adapter collision keeps 409 with code and client maps it to provider field; 409 conflict does not blind-rebase', async () => {
   const duplicate = createHarness({
     initial: { bindings: [] },
     editImpl: async () => { throw new Error('an adapter for provider "x" is already registered') },
@@ -528,12 +529,16 @@ test('r10 F6: adapter collision keeps 409 with code and client maps it to provid
   await ui.clickButton('保存配置')
   assert.match(ui.text(), /已被其他页面或外部修改/)
   assert.equal(posted.at(-1).expectedRevision, 'rev-1')
+  assert.equal(ui.text().includes('已同步最新版本'), false)
+  assert.equal(ui.text().includes('已载入最新版本'), false)
   assert.equal(ui.findById('crb-0-displayName').props.value, 'Renamed')
 
   mode = 'success'
   await ui.clickButton('保存配置')
   assert.equal(posted.length, 3)
-  assert.equal(posted.at(-1).expectedRevision, 'rev-2')
+  // 409 did not advance serverRevision, so a retry still carries the old
+  // revision and cannot silently overwrite the other page's changes.
+  assert.equal(posted.at(-1).expectedRevision, 'rev-1')
   assert.equal(posted.at(-1).bindings[0].displayName, 'Renamed')
   assert.match(ui.text(), /已保存/)
 })

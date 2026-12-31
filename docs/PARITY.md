@@ -1040,7 +1040,8 @@ provider.
    ["text","image"]}` by default (`hostedWebSearch: true`; set false for
    compatibility). The Chat Completions transport and DSH tool registry still
    carry a local `web_search` compat function backed by DSH's `web` seam
-   (`query: string`), registered when the `web` service is mounted.
+   (`query` plus `queries`, 1–10), registered when the `web` service is mounted
+   and reachable by default only when `hostedWebSearch` is false.
 4. **Modes and loop features**: Codex collaboration-mode assets
    (`collaboration/default.md`, `collaboration/plan.md`) are bundled and a
    `codex-mode` context message is lifted to a developer item by the Responses
@@ -2167,6 +2168,11 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.20 第六轮 swarm 审计与修复验收（2026-12-31）：
+  - 24 路低内存并发专家子代理审计/对抗验证 0.2.19（报告 /tmp/crb-r11/reports/），根代理复核并 TDD 修复。
+  - 已修复并验证：exec hardlink `.git` 目录/file commondir、fail-closed、writable file bind、canonical root；policy/apply_patch commondir/嵌套 .git/tmp 保护、gitdir 相对基址、BOM 首行、.GIT/ENAMETOOLONG/fallback inode 重验；V2 guard V1-only 工具阻断；role 设置 FIFO/超时 release/跨进程刷新、system lock 纯数字 PID/oversized/目录数据、mirror FIFO；MCP off loader/catalog、loader 激活、`__` 解析/回放、碰撞 fail-closed、eager loader、scoped 严格 fallback；HMR compat 层；web HTML5 foreign/rawtext/CDATA/table-part/formatting/noscript/tag-name；bridge extraTools 危险名/运行时控制字段过滤/raw @/复数 key/脱敏/路径 env/409 rebase/枚举校验；model binding catalog pre-step/compaction/token-budget、hooks shadow catalog、null options、stat cache；sidecar 即时字节 prune/64MiB、fork restore/LRU、goalOwners；subscription expires_in skew/JSON/account-proxy/refreshTimeoutMs；streaming shapeless done。
+  - 双宿主全量单测均 **1760/1760 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS。
+  - 0.2.20 仍保留的残余：RLite 插件指引仍宣传不存在工具及 superpowers dsh-tools/codex-tools 不匹配；stock 多旧 catalog/compaction-entry live carryover/媒体 carryover/token-budget reset carryover/旧 persisted system prompt 去重不全；MCP 碰撞 fail-closed 后工具不可用、`hook-rollout` shadow 旧 toolSearchOutputPayload、扁平 MCP 回放；web DNS 解析私网/redirect final URL、异步 readiness 首步/force cache、error.info、GFM markdown；apply_patch mkdir 竞态/非 Linux fallback 微窗口/symlink Move/xattr ACL mode；桥接未知扩展字段仍保留、extraTools 白名单可能过严、source-profile runtime headers；模型 tools.js per-binding catalog 与 preset catalogPath 注入、对象 catalog 缓存；hooks agent/created/SubagentStart 零 hook 物化、SessionStart preset 切换、unresolved gate fail-open；state 多代理 sidecar 写放大/context unregister/token-budget eviction；subscription refresh failover 轮转；image unsupported modalities/id-less duplicates/added-only/carrier/pinned plan cache；multiagent settlement/close-resume path/shadow role/tz 8s；live OOM 配置、明文 key 47 路、stale URL token、message-ops 日志；以上残余不应被解读为已修复。
 - 0.2.19 第五轮 swarm 审计与修复验收（2026-12-31）：
   - 36 路并发专家子代理审计/对抗验证 0.2.18；宿主在高并发期间因内存压力重启一次（NRestarts=3），按低并发波次恢复关键审计与 9 路 TDD 修复/复核；报告在 /tmp/crb-r10/reports/。
   - 已修复并验证：exec_command 硬链接保护补齐 commondir/外部 symlink gitdir/Landlock 额外根与 writable file bind/gitdir `.` 误保护；MultiAgentV2 子代理 guard 过度封禁与 review collab/V2 async 绕过；role 设置磁盘持久化+冷恢复与 root dispose 内存清理、spawn 路径/roster/env grant/config-layer/forward-role/V1 XML；output_item.done const/identity 回归；SSE chunk-array 线性扫描/line cap/空 chunk CRLF/非 2xx bounded 错误体/cancel；模型请求零 hook 快路径（938ms→2.9ms）+ MCP 配置签名热更新 + sweep owner/spill/env/compaction gate；attachments/fileUploads 按 binding 与 Codex session 作用域、history active surface/sidecar、image 准入与 codexHome；桥接 rowId 恢复/敏感 key/DSN/多 URL/legacy/revision/409/校验；系统技能锁 FIFO/损坏/live-pid 释放/所有权/stage；sidecar 字节上限/原子 mkdir、fork 内存预算、goal LRU；web HTML5 实体/barrier/formatting/script/CDATA/注释线性/搜索 citation；订阅错误脱敏/限长/abort/expires_in/Proxy 锁/Content-Encoding/1xx/SNI/request-id；packaging @local 拆分重写。
@@ -2366,4 +2372,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1664 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1760 passing)

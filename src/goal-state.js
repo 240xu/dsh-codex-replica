@@ -53,7 +53,20 @@ function rememberGoalOwner(agent, key) {
   if (roots.length === 0) return
   const owners = goalOwners.get(key) ?? new Set()
   for (const root of roots) owners.add(root)
-  touchBoundedMap(goalOwners, key, owners)
+  goalOwners.delete(key)
+  goalOwners.set(key, owners)
+  while (goalOwners.size > MAX_GOAL_TRACKING) {
+    const oldest = goalOwners.keys().next().value
+    if (oldest === undefined) break
+    goalOwners.delete(oldest)
+    // Keep the tracked maps/sets synchronized with the owner LRU so a goal
+    // cannot stay in budgets/budgetLimited without an owner (which would
+    // make disposal cleanup miss it after unrelated churn).
+    budgets.delete(oldest)
+    budgetLimited.delete(oldest)
+    budgetsCleared.delete(oldest)
+    budgetLimitedCleared.delete(oldest)
+  }
 }
 
 function clearGoalOwnership(key) {

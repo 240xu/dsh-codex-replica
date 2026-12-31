@@ -440,6 +440,11 @@ const DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS = 60_000
 const DEFAULT_RESPONSE_BODY_TIMEOUT_MS = 120_000
 const DEFAULT_REFRESH_TIMEOUT_MS = 60_000
 const MAX_SUBSCRIPTION_TOKEN_LIFETIME_MS = 365 * 24 * 60 * 60 * 1000
+// A refreshed token that expires inside the 5-minute refresh skew makes every
+// following resolve refresh again (and rotate the refresh token). Clamp short
+// positive lifetimes to a usable floor above the skew instead of writing a
+// credential that is stale on arrival.
+const MIN_SUBSCRIPTION_TOKEN_LIFETIME_MS = SUBSCRIPTION_EXPIRY_SKEW_MS * 2
 
 function timeoutMsOrDefault(value, fallback) {
   return Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback
@@ -1132,8 +1137,12 @@ async function refreshAccessToken(current, options) {
     if (typeof json?.expires_in !== 'number' || !Number.isFinite(json.expires_in) || json.expires_in <= 0) {
       throw new Error('OpenAI Codex token refresh response has an invalid expires_in')
     }
-    const expires = now + Math.min(json.expires_in * 1000, MAX_SUBSCRIPTION_TOKEN_LIFETIME_MS)
-    if (!Number.isFinite(expires) || expires <= now) {
+    const lifetimeMs = Math.min(
+      Math.max(json.expires_in * 1000, MIN_SUBSCRIPTION_TOKEN_LIFETIME_MS),
+      MAX_SUBSCRIPTION_TOKEN_LIFETIME_MS,
+    )
+    const expires = now + lifetimeMs
+    if (!Number.isFinite(expires) || expires <= now + SUBSCRIPTION_EXPIRY_SKEW_MS) {
       throw new Error('OpenAI Codex token refresh response has an invalid expires_in')
     }
     const refreshed = {
@@ -1278,5 +1287,6 @@ export async function resolveSubscriptionAuth(ctx, config = {}) {
     ...(typeof config.__vaultAccountId === 'string' && config.__vaultAccountId.length > 0
       ? { vaultAccountId: config.__vaultAccountId }
       : {}),
+    ...(config.refreshTimeoutMs === undefined ? {} : { refreshTimeoutMs: config.refreshTimeoutMs }),
   })
 }

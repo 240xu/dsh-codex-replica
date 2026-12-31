@@ -934,7 +934,7 @@ async function waitForLiveAgent(ctx, id, timeoutMs) {
 
 const HTML_OMIT_TEXT = '[HTML content omitted: unable to convert safely.]'
 const HTML_MAX_DEPTH = 512
-const HTML_RAW_TEXT_TAGS = new Set(['script', 'style', 'noscript', 'iframe', 'xmp', 'noembed', 'noframes'])
+const HTML_RAW_TEXT_TAGS = new Set(['script', 'style', 'iframe', 'xmp', 'noembed', 'noframes'])
 const HTML_RCDATA_TAGS = new Set(['title', 'textarea'])
 const HTML_DROP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'iframe', 'object', 'embed'])
 const HTML_VOID_TAGS = new Set([
@@ -962,10 +962,10 @@ const HTML_SCOPE_BOUNDARY_TAGS = new Set([
   'applet', 'caption', 'html', 'table', 'td', 'th', 'marquee', 'object', 'template',
   'mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml', 'foreignobject', 'desc', 'title',
 ])
-// Foreign elements whose children are parsed back in the HTML namespace.
-const HTML_HTML_INTEGRATION_POINT_TAGS = new Set([
-  'foreignobject', 'desc', 'title', 'mi', 'mo', 'mn', 'ms', 'mtext',
-])
+// SVG/MathML HTML integration points whose children are parsed back in the
+// HTML namespace (the namespace of the element itself matters).
+const HTML_SVG_INTEGRATION_POINT_TAGS = new Set(['foreignobject', 'desc', 'title'])
+const HTML_MATH_TEXT_INTEGRATION_POINT_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext'])
 // End tags handled by the explicit in-body block/heading/button rules.
 const HTML_BLOCK_END_TAGS = new Set([
   'address', 'article', 'aside', 'blockquote', 'button', 'center', 'details', 'dialog', 'dir', 'div', 'dl',
@@ -979,14 +979,13 @@ const HTML_TABLE_PART_TAGS = new Set(['caption', 'colgroup', 'tbody', 'thead', '
 const HTML_FORMATTING_TAGS = new Set([
   'a', 'b', 'big', 'code', 'em', 'font', 'i', 'nobr', 's', 'small', 'strike', 'strong', 'tt', 'u',
 ])
-const HTML_INLINE_TAGS = new Set([
-  'a', 'abbr', 'b', 'bdi', 'bdo', 'button', 'cite', 'code', 'data', 'del', 'dfn', 'em', 'font', 'i', 'ins',
-  'kbd', 'label', 'mark', 'q', 's', 'samp', 'small', 'span', 'strike', 'strong', 'sub', 'sup', 'time', 'tt',
-  'u', 'var',
-])
-const HTML_ONLY_TAGS = new Set([
-  ...HTML_RAW_TEXT_TAGS, ...HTML_RCDATA_TAGS, ...HTML_DROP_TAGS, ...HTML_VOID_TAGS, ...HTML_BLOCK_TAGS,
-  ...HTML_SPECIAL_TAGS, ...HTML_INLINE_TAGS, 'plaintext',
+// HTML5 "in foreign content" breakout tags: these pop the foreign element
+// stack and are then processed as ordinary HTML elements.
+const HTML_FOREIGN_BREAKOUT_TAGS = new Set([
+  'b', 'big', 'blockquote', 'body', 'br', 'center', 'code', 'dd', 'div', 'dl', 'dt', 'em', 'embed',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'hr', 'i', 'img', 'li', 'listing', 'menu', 'meta', 'nobr',
+  'ol', 'p', 'pre', 'ruby', 's', 'small', 'span', 'strong', 'strike', 'sub', 'sup', 'table', 'tt', 'u',
+  'ul', 'var',
 ])
 // Full HTML5 named character reference table (name without the trailing ';'
 // -> one or two code points in hex) and the legacy semicolonless names.
@@ -1039,10 +1038,9 @@ function isHtmlSpaceCode(code) {
 }
 
 function isHtmlTagNameCode(code) {
-  return (code >= 48 && code <= 57)
-    || (code >= 65 && code <= 90)
-    || (code >= 97 && code <= 122)
-    || code === 45 || code === 58 || code === 95 || code === 46
+  // HTML5 tag-name state consumes every character except whitespace, '/', '>'
+  // (and EOF); parse-error characters such as '<' and '=' stay in the name.
+  return !(code === 32 || code === 9 || code === 10 || code === 12 || code === 13 || code === 47 || code === 62)
 }
 
 function matchesTagNameIgnoreCase(source, start, name) {
@@ -1255,13 +1253,19 @@ function decodeHtmlEntities(text, inAttribute = false) {
 
 function htmlCloseTagBlocked(name, stack, match) {
   const matchedForeign = stack[match].elementForeign === true
+  if (matchedForeign) {
+    // Foreign end-tag rules walk past foreign elements (including SVG/MathML
+    // integration points) without applying HTML special/scope rules. An HTML
+    // element above the matched foreign node hands the token to the in-body
+    // rules, where it is ignored (fail closed).
+    for (let depth = match + 1; depth < stack.length; depth += 1) {
+      if (stack[depth].elementForeign !== true) return true
+    }
+    return false
+  }
   for (let depth = match + 1; depth < stack.length; depth += 1) {
     const entry = stack[depth]
     const open = entry.name
-    // A foreign element cannot be closed by an HTML end tag while HTML
-    // elements are still open above it (the in-body end-tag walk stops on
-    // the special foreign node instead of matching it).
-    if (matchedForeign && entry.elementForeign !== true) return true
     // While a select is open, HTML's "in select" insertion mode ignores
     // unrelated end tags, so a hidden ancestor cannot be popped across it.
     if (open === 'select' && name !== 'select' && name !== 'option' && name !== 'optgroup') return true
@@ -1320,6 +1324,23 @@ function styleHidesContent(style) {
   return false
 }
 
+function isForeignBreakoutTag(name, attrs) {
+  if (HTML_FOREIGN_BREAKOUT_TAGS.has(name)) return true
+  return name === 'font'
+    && (Object.hasOwn(attrs, 'color') || Object.hasOwn(attrs, 'face') || Object.hasOwn(attrs, 'size'))
+}
+
+function isHtmlIntegrationPoint(name, namespace, attrs) {
+  if (namespace === 'svg') return HTML_SVG_INTEGRATION_POINT_TAGS.has(name)
+  if (namespace !== 'math') return false
+  if (name === 'annotation-xml') {
+    if (typeof attrs.encoding !== 'string') return false
+    const encoding = attrs.encoding.trim().toLowerCase()
+    return encoding === 'text/html' || encoding === 'application/xhtml+xml'
+  }
+  return HTML_MATH_TEXT_INTEGRATION_POINT_TAGS.has(name)
+}
+
 function htmlToReadableText(input, maxInputChars = 200_000) {
   const source = String(input ?? '')
   const html = source.length > maxInputChars ? sliceWithoutSplit(source, maxInputChars) : source
@@ -1327,13 +1348,23 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
   const stack = []
   let suppressed = 0
   // Hidden formatting elements stay in the active formatting elements list
-  // after an ancestor close and are reopened around following content.
-  let formattingSuppress = 0
+  // after an ancestor close and are reopened around following content until a
+  // matching end tag or a table marker removes them.
+  const hiddenFormatting = []
   let openTableCount = 0
   let output = ''
   let index = 0
 
-  const quiet = () => suppressed === 0 && formattingSuppress === 0
+  const quiet = () => suppressed === 0 && hiddenFormatting.length === 0
+  const popEntries = (entries, closingName) => {
+    for (const entry of entries) {
+      if (entry.suppress) suppressed -= 1
+      if (entry.name === 'table') openTableCount -= 1
+      if (entry.suppress && entry.formatting && entry.elementForeign !== true && entry.name !== closingName) {
+        hiddenFormatting.push(entry.name)
+      }
+    }
+  }
   const appendText = (text) => {
     if (quiet() && text.length > 0) output += decodeHtmlEntities(text)
   }
@@ -1380,7 +1411,7 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
     }
     const marker = html.charCodeAt(lt + 1)
     if (marker === 33 && html.startsWith('<![CDATA[', lt)
-      && stack.length > 0 && stack[stack.length - 1].foreign === true) {
+      && stack.length > 0 && stack[stack.length - 1].elementForeign === true) {
       const end = html.indexOf(']]>', lt + 9)
       const contentEnd = end === -1 ? length : end
       if (quiet()) output += html.slice(lt + 9, contentEnd)
@@ -1410,12 +1441,13 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
         if (stack[depth].name === name) { match = depth; break }
       }
       if (match !== -1 && !htmlCloseTagBlocked(name, stack, match)) {
-        const popped = stack.splice(match)
-        for (const entry of popped) {
-          if (entry.suppress) suppressed -= 1
-          if (entry.name === 'table') openTableCount -= 1
-          if (entry.suppress && entry.formatting && entry.name !== name) formattingSuppress += 1
-        }
+        popEntries(stack.splice(match), name)
+      }
+      // A matching end tag for an off-stack hidden formatting element removes
+      // one active-formatting entry (HTML5 adoption agency parity).
+      if (match === -1 && HTML_FORMATTING_TAGS.has(name)) {
+        const active = hiddenFormatting.lastIndexOf(name)
+        if (active !== -1) hiddenFormatting.splice(active, 1)
       }
       if (quiet() && HTML_BLOCK_TAGS.has(name)) {
         ensureNewline()
@@ -1489,19 +1521,32 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
     }
     index = cursor
 
+    let inForeign = stack.length > 0 && stack[stack.length - 1].foreign === true
+    if (inForeign && isForeignBreakoutTag(name, attrs)) {
+      // HTML5 foreign-content breakout: pop foreign elements up to the HTML
+      // or integration-point context, then process the tag as HTML.
+      let popAt = stack.length
+      while (popAt > 0 && stack[popAt - 1].foreign === true) popAt -= 1
+      if (popAt < stack.length) popEntries(stack.splice(popAt), undefined)
+      inForeign = false
+    }
+
     // Table-internal start tags outside a table are ignored by HTML's
     // "in body" insertion mode (their attributes are dropped too).
-    if (HTML_TABLE_PART_TAGS.has(name) && openTableCount === 0) continue
+    if (!inForeign && HTML_TABLE_PART_TAGS.has(name) && openTableCount === 0) continue
+
+    // Table cells/captions insert an active-formatting marker.
+    if (!inForeign && (name === 'td' || name === 'th' || name === 'caption')) hiddenFormatting.length = 0
 
     const ariaHidden = typeof attrs['aria-hidden'] === 'string'
-      && attrs['aria-hidden'].trim().toLowerCase() === 'true'
-    const hidden = HTML_DROP_TAGS.has(name)
+      && attrs['aria-hidden'].toLowerCase() === 'true'
+    const hidden = (!inForeign && HTML_DROP_TAGS.has(name))
       || Object.hasOwn(attrs, 'hidden')
       || ariaHidden
       || styleHidesContent(attrs.style)
-      || (name === 'input' && typeof attrs.type === 'string' && attrs.type.trim().toLowerCase() === 'hidden')
+      || (name === 'input' && typeof attrs.type === 'string' && attrs.type.toLowerCase() === 'hidden')
 
-    if (HTML_RAW_TEXT_TAGS.has(name) || HTML_RCDATA_TAGS.has(name)) {
+    if (!inForeign && (HTML_RAW_TEXT_TAGS.has(name) || HTML_RCDATA_TAGS.has(name))) {
       const range = findRawTextRange(html, index, name)
       if (!hidden && quiet()) {
         const rawText = html.slice(index, range.contentEnd)
@@ -1510,7 +1555,7 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
       index = range.nextIndex
       continue
     }
-    if (name === 'plaintext') {
+    if (!inForeign && name === 'plaintext') {
       if (!hidden && quiet()) output += html.slice(index)
       break
     }
@@ -1526,21 +1571,20 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
       }
     }
 
-    if (HTML_VOID_TAGS.has(name)) continue
-    const inForeign = stack.length > 0 && stack[stack.length - 1].foreign === true
-    if (selfClosing && inForeign && !hidden && !HTML_ONLY_TAGS.has(name)) continue
+    if (!inForeign && HTML_VOID_TAGS.has(name)) continue
+    if (selfClosing && inForeign) continue
     const elementForeign = inForeign || name === 'svg' || name === 'math'
-    let childrenForeign = elementForeign && !HTML_HTML_INTEGRATION_POINT_TAGS.has(name)
-    if (name === 'annotation-xml' && elementForeign && typeof attrs.encoding === 'string') {
-      const encoding = attrs.encoding.trim().toLowerCase()
-      if (encoding === 'text/html' || encoding === 'application/xhtml+xml') childrenForeign = false
-    }
+    const namespace = !elementForeign
+      ? 'html'
+      : (inForeign ? (stack.length > 0 ? stack[stack.length - 1].namespace : 'html') : name)
+    const childrenForeign = elementForeign && !isHtmlIntegrationPoint(name, namespace, attrs)
     stack.push({
       name,
       suppress: hidden,
       formatting: HTML_FORMATTING_TAGS.has(name),
       foreign: childrenForeign,
       elementForeign,
+      namespace,
     })
     if (hidden) suppressed += 1
     if (name === 'table') openTableCount += 1
@@ -1786,8 +1830,11 @@ export function registerTools(ctx, config = {}) {
         const isV2 = settings?.multiAgentVersion === 'v2'
         if (!isV2) {
           if (SUBAGENT_BLOCKED_TOOLS.has(name)) return true
-        } else if (settings?.forked !== true && V2_NON_FORK_CHILD_BLOCKED_TOOLS.has(name)) {
-          return true
+        } else {
+          // V2 children keep collaboration recursion/model-list tools, but
+          // V1-only delegation handlers remain blocked.
+          if (name === 'send_input' || name === 'close_agent' || name === 'resume_agent') return true
+          if (settings?.forked !== true && V2_NON_FORK_CHILD_BLOCKED_TOOLS.has(name)) return true
         }
       }
     }

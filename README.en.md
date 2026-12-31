@@ -25,6 +25,15 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.20
+
+Sixth round: 24-way low-memory swarm audit and fixes:
+
+- **Execution/patch security.** `exec_command` hardlink scan covers `commondir` for both `.git` directories and gitfiles, fails closed for unreadable/non-regular/empty/oversized/dangling external gitdir/commondir, ro-binds writable file binds pointing at protected metadata, and canonicalizes symlinked workspace roots; `apply_patch`/policy protect `.git` dir/file commondir, nested `.git`, `/tmp` writable roots and gitdir targets, resolve relative gitdir from the worktree `.git` directory, fix BOM first-line matching, `.GIT` Linux false positives and ENAMETOOLONG misclassification; non-Linux fallback adds parent inode revalidation (small residual window).
+- **Tool surface / multi-agent / MCP.** V2 children keep recursive `spawn_agent`/`wait_agent`/`list_agent_models` while V1-only `send_input`/`close_agent`/`resume_agent` and non-fork async user tools are blocked; review blocks V1 collab tools; role settings lock handles FIFO/corrupt locks, fixes lock-timeout release crash and refreshes cross-process writes; system-skills locks support numeric PID/oversized live-pid and protect directory data; mirror no longer blocks on FIFO `SKILL.md`; MCP fixes `mcpTools:'off'` loader/catalog leaks, loader activation in classic/RLite/`__`/hashed cases, `__` server parsing/namespace replay, fail-closed collision handling, eager loader suffix misclassification and strict scoped fallback; HMR-safe compat modules avoid hot-reload failures against cached older modules.
+- **Web/bridge/model/state/subscription.** Web HTML5 foreign breakout/rawtext/CDATA/table-part/void/active-formatting/noscript/tag-name fixes with search citation preservation; bridge restricts dangerous extraTools and mcpTools-off bypass, filters binding runtime control fields (hook/trust injection), fixes raw `@` URL, plural sensitive keys, redaction shapes, same-shape arrays, path/env validation, 409 rebase merge avoiding data loss, and enum validation; model pre-step/per-binding catalog compaction/token-budget, hooks shadow binding catalog/catalogPath, null options, `tokenBudgetDefaultsFor`, stat cache fast path; sidecar immediate byte pruning/64MiB originals, fork persisted recovery/LRU, goalOwners sync eviction; subscription `expires_in` skew clamp, JSON error sanitization, account-proxy error redaction, refreshTimeoutMs passthrough; streaming shapeless done events no longer close text blocks.
+- **Verification.** DSH 0.3.0-rc.3 / 0.4.0-rc.1: **1760/1760 PASS** both hosts; mock E2E 3/3 (4 flows); host matrix 90/90+1/1; main official parity (gpt-5.5) PASS; MCP parity (`mcp-baseline`, `classic-mcp-redaction`) PASS.
+
 ## What's new · v0.2.19
 
 Fifth round: 36-way swarm audit and fixes (one host-memory restart, then recovery with bounded concurrency):
@@ -240,7 +249,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.19
+   @240xu/dsh-codex-replica@0.2.20
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -252,7 +261,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -261,7 +270,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -515,7 +524,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

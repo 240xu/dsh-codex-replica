@@ -512,7 +512,7 @@ The Round-9 residual scenarios add:
 - **New differential scenarios**: `classic/rlite-mcp-elicitation`,
   `classic/rlite-mcp-resource-env-args`, and
   `classic/rlite-mcp-audio-containers` (6 new commands; 47 total MCP
-  commands in `test:parity:mcp`, covering the original 42 scenario-model
+  commands in `test:parity:mcp`, covering the original 41 scenario-model
   runs plus 6 new scenarios).
 
 ## Residual edge cases
