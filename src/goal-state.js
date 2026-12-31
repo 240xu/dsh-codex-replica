@@ -27,6 +27,16 @@ function touchBoundedSet(set, key) {
   }
 }
 
+function touchBoundedMap(map, key, value) {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > MAX_GOAL_TRACKING) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
 function agentRootIds(agent) {
   if (!isAgentLike(agent)) return []
   const ids = []
@@ -41,12 +51,9 @@ function agentRootIds(agent) {
 function rememberGoalOwner(agent, key) {
   const roots = agentRootIds(agent)
   if (roots.length === 0) return
-  let owners = goalOwners.get(key)
-  if (owners === undefined) {
-    owners = new Set()
-    goalOwners.set(key, owners)
-  }
+  const owners = goalOwners.get(key) ?? new Set()
   for (const root of roots) owners.add(root)
+  touchBoundedMap(goalOwners, key, owners)
 }
 
 function clearGoalOwnership(key) {
@@ -197,7 +204,7 @@ export function setGoalTokenBudget(agentOrGoalId, goalIdOrBudget, maybeBudget) {
   }
   budgetsCleared.delete(key)
   budgetLimitedCleared.delete(key)
-  budgets.set(key, budget)
+  touchBoundedMap(budgets, key, budget)
   rememberGoalOwner(agent, key)
 }
 
@@ -231,7 +238,7 @@ export function markGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
   const key = keyOf(goalId)
   if (key === undefined) return
   budgetLimitedCleared.delete(key)
-  budgetLimited.add(key)
+  touchBoundedSet(budgetLimited, key)
   rememberGoalOwner(agent, key)
 }
 

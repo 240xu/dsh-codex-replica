@@ -87,9 +87,9 @@ function readAccountProxyState(paths) {
         }
       }
       return { state: normalized.state }
-    } catch (error) {
+    } catch {
       return {
-        error: new Error(`No proxy available: account-proxy state at ${path} is not valid JSON: ${error?.message ?? error}`),
+        error: new Error(`No proxy available: account-proxy state at ${path} is not valid JSON`),
       }
     }
   }

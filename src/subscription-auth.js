@@ -45,6 +45,18 @@ const REVOKED_TOKEN_LIMIT = 256
 const revokedTokens = new Set()
 const credentialLocks = new WeakMap()
 let legacyCredentialTail = Promise.resolve()
+const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+const JSON_PARSE_SNIPPET = /^(Unexpected token .*?), .* is not valid JSON$/s
+
+// V8's JSON.parse errors embed a short excerpt of the input (`"sk-proj-..."`).
+// Strip that excerpt before redaction/capping: a truncated token prefix no
+// longer matches token-shaped redaction patterns and would leak credential or
+// upstream response fragments into session-visible errors.
+export function sanitizeJsonParseErrorMessage(error) {
+  return redactSecrets(
+    String(error?.message ?? error).replace(JSON_PARSE_SNIPPET, '$1 is not valid JSON'),
+  ).slice(0, 300)
+}
 
 function tokenHash(access) {
   return createHash('sha256').update(String(access)).digest('hex')
@@ -222,7 +234,7 @@ async function readLegacyCredential(credentials) {
     try {
       parsed = JSON.parse(hit.value)
     } catch (error) {
-      throw new Error(`ChatGPT subscription legacy credential ${ref} is malformed: ${error.message}`)
+      throw new Error(`ChatGPT subscription legacy credential ${ref} is malformed: ${sanitizeJsonParseErrorMessage(error)}`)
     }
     return {
       accountId: undefined,
@@ -420,12 +432,14 @@ const MAX_RESPONSE_TEXT_BYTES = 64 * 1024 * 1024
 const MAX_RESPONSE_HEADER_BYTES = 128 * 1024
 const MAX_RESPONSE_CHUNK_BYTES = MAX_RESPONSE_TEXT_BYTES
 const MAX_CHUNK_LINE_BYTES = 4096
+const MAX_CONTENT_ENCODING_LAYERS = 8
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
 const DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS = 60_000
 // Idle timeout between response body reads; matches the 120 s stream idle
 // default while still bounding a stalled body after headers.
 const DEFAULT_RESPONSE_BODY_TIMEOUT_MS = 120_000
 const DEFAULT_REFRESH_TIMEOUT_MS = 60_000
+const MAX_SUBSCRIPTION_TOKEN_LIFETIME_MS = 365 * 24 * 60 * 60 * 1000
 
 function timeoutMsOrDefault(value, fallback) {
   return Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback
@@ -437,7 +451,8 @@ function bareHostname(hostname) {
 }
 
 export function tlsServernameFor(hostname) {
-  const host = bareHostname(hostname)
+  let host = bareHostname(hostname).replace(/\.+$/, '')
+  host = bareHostname(host)
   return isIP(host) === 0 && host.length > 0 ? host : undefined
 }
 
@@ -597,11 +612,12 @@ function createTimedReader(reader, timeoutMs, onTimeout) {
 
 export async function readResponseHeaders(reader, signal, timeoutMs = DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS) {
   let buffer = Buffer.alloc(0)
+  let consumed = 0
   const readHeaders = async () => {
     while (true) {
       if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' })
       const marker = buffer.indexOf('\r\n\r\n')
-      if (marker > MAX_RESPONSE_HEADER_BYTES) throw new Error('HTTP response headers exceed 128 KiB')
+      if (marker > MAX_RESPONSE_HEADER_BYTES - consumed) throw new Error('HTTP response headers exceed 128 KiB')
       if (marker >= 0) {
         const head = buffer.subarray(0, marker).toString('latin1')
         const rest = buffer.subarray(marker + 4)
@@ -612,6 +628,8 @@ export async function readResponseHeaders(reader, signal, timeoutMs = DEFAULT_RE
         const status = Number(match[1])
         if (status >= 100 && status < 200) {
           // Skip interim responses (100 Continue, 103 Early Hints, ...).
+          // Consumed interim bytes count toward the cumulative header limit.
+          consumed += marker + 4
           buffer = rest
           continue
         }
@@ -625,7 +643,7 @@ export async function readResponseHeaders(reader, signal, timeoutMs = DEFAULT_RE
         }
         return { status, statusText: match[2] ?? '', headers, rest }
       }
-      if (buffer.length > MAX_RESPONSE_HEADER_BYTES) throw new Error('HTTP response headers exceed 128 KiB')
+      if (consumed + buffer.length > MAX_RESPONSE_HEADER_BYTES) throw new Error('HTTP response headers exceed 128 KiB')
       const chunk = await reader.read()
       if (chunk === undefined) throw new Error('connection closed before HTTP response headers')
       buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk])
@@ -733,6 +751,9 @@ export function decodedBodyStream(headers, initial, reader, status = 200, method
     .map((value) => value.trim().toLowerCase())
     .filter((value) => value.length > 0 && value !== 'identity')
     .reverse()
+  if (encodings.length > MAX_CONTENT_ENCODING_LAYERS) {
+    throw new Error(`HTTP Content-Encoding exceeds ${MAX_CONTENT_ENCODING_LAYERS} layers`)
+  }
   let stream = Readable.from(rawBodyGenerator(headers, initial, reader, status, method))
   const known = new Set(['zstd', 'gzip', 'x-gzip', 'deflate', 'br'])
   if (encodings.some((encoding) => !known.has(encoding))) return stream
@@ -1065,6 +1086,16 @@ async function refreshAccessToken(current, options) {
   const requestSignal = signal === undefined
     ? timeoutController.signal
     : AbortSignal.any([signal, timeoutController.signal])
+  const rethrowAbort = (error) => {
+    if (error?.name === 'AbortError') throw error
+    if (!signal?.aborted) return
+    const reason = signal.reason
+    if (reason instanceof Error && reason.name === 'AbortError') throw reason
+    throw Object.assign(new Error('aborted'), {
+      name: 'AbortError',
+      ...(error instanceof Error ? { cause: error } : {}),
+    })
+  }
   try {
     const response = await Promise.race([
       request(SUBSCRIPTION_TOKEN_URL, {
@@ -1081,6 +1112,7 @@ async function refreshAccessToken(current, options) {
         text = await Promise.race([response.text(), timeoutPromise])
       } catch (error) {
         if (error?.code === 'ETIMEDOUT') throw error
+        rethrowAbort(error)
         /* ignore unreadable error bodies */
       }
       throw new Error(`OpenAI Codex token refresh failed (${response.status}): ${redactSecrets(text).slice(0, 300)}`)
@@ -1090,18 +1122,25 @@ async function refreshAccessToken(current, options) {
       json = await Promise.race([response.json(), timeoutPromise])
     } catch (error) {
       if (error?.code === 'ETIMEDOUT') throw error
-      throw new Error(`OpenAI Codex token refresh returned invalid JSON: ${error.message}`)
+      rethrowAbort(error)
+      throw new Error(`OpenAI Codex token refresh returned invalid JSON: ${sanitizeJsonParseErrorMessage(error)}`)
     }
     if (typeof json?.access_token !== 'string' || json.access_token.length === 0
-      || typeof json?.refresh_token !== 'string' || json.refresh_token.length === 0
-      || typeof json?.expires_in !== 'number' || !Number.isFinite(json.expires_in)) {
+      || typeof json?.refresh_token !== 'string' || json.refresh_token.length === 0) {
       throw new Error('OpenAI Codex token refresh response is missing required fields')
+    }
+    if (typeof json?.expires_in !== 'number' || !Number.isFinite(json.expires_in) || json.expires_in <= 0) {
+      throw new Error('OpenAI Codex token refresh response has an invalid expires_in')
+    }
+    const expires = now + Math.min(json.expires_in * 1000, MAX_SUBSCRIPTION_TOKEN_LIFETIME_MS)
+    if (!Number.isFinite(expires) || expires <= now) {
+      throw new Error('OpenAI Codex token refresh response has an invalid expires_in')
     }
     const refreshed = {
       type: 'oauth',
       access: json.access_token,
       refresh: json.refresh_token,
-      expires: now + json.expires_in * 1000,
+      expires,
     }
     const email = emailFromAccessToken(refreshed.access) ?? current.email
     if (email !== undefined) refreshed.email = email
@@ -1113,13 +1152,31 @@ async function refreshAccessToken(current, options) {
   }
 }
 
+function credentialLockKey(credentials) {
+  let current = credentials
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (current === null || (typeof current !== 'object' && typeof current !== 'function')) return current
+    let original
+    try {
+      original = current[CORDIS_ORIGINAL]
+    } catch {
+      break
+    }
+    if (original === undefined || original === null || original === current) break
+    if (typeof original !== 'object' && typeof original !== 'function') break
+    current = original
+  }
+  return current
+}
+
 function withCredentialLock(credentials, operation) {
-  if (credentials === null || (typeof credentials !== 'object' && typeof credentials !== 'function')) {
+  const key = credentialLockKey(credentials)
+  if (key === null || (typeof key !== 'object' && typeof key !== 'function')) {
     return operation()
   }
-  const previous = credentialLocks.get(credentials) ?? Promise.resolve()
+  const previous = credentialLocks.get(key) ?? Promise.resolve()
   const current = previous.catch(() => undefined).then(operation)
-  credentialLocks.set(credentials, current.catch(() => undefined))
+  credentialLocks.set(key, current.catch(() => undefined))
   return current
 }
 

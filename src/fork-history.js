@@ -39,6 +39,7 @@ const MAX_REQUEST_INPUT_ENTRY_BYTES = 4 * 1024 * 1024
 const MAX_REQUEST_INPUT_TOTAL_BYTES = 8 * 1024 * 1024
 const MAX_RESPONSE_TOOL_ENTRY_BYTES = 4 * 1024 * 1024
 const MAX_RESPONSE_TOOL_TOTAL_BYTES = 8 * 1024 * 1024
+const MAX_CHILD_FORK_MEMORY_BYTES = 8 * 1024 * 1024
 const MEMORY_PRUNE_INTERVAL_MS = 60 * 60 * 1000
 const requestInputs = new Map()
 const responseToolItems = new Map()
@@ -52,6 +53,7 @@ const childForks = new Map()
 // consume additional cache slots.
 const childForkPrimaries = new Map()
 const childForkMisses = new Map()
+const childForkPayloadSizes = new WeakMap()
 let lastMemoryPruneAt = 0
 
 function jsonBytes(value) {
@@ -59,6 +61,44 @@ function jsonBytes(value) {
     return JSON.stringify(value).length
   } catch {
     return 0
+  }
+}
+
+function payloadBytes(value) {
+  if (value === null || typeof value !== 'object') return 0
+  let bytes = childForkPayloadSizes.get(value)
+  if (bytes === undefined) {
+    bytes = jsonBytes(value)
+    childForkPayloadSizes.set(value, bytes)
+  }
+  return bytes
+}
+
+function childForksPayloadBytes() {
+  const seen = new Set()
+  let total = 0
+  for (const entry of childForkPrimaries.values()) {
+    for (const value of [entry?.snapshot?.parentInput, entry?.snapshot?.toolItem]) {
+      if (value === null || typeof value !== 'object' || seen.has(value)) continue
+      seen.add(value)
+      total += payloadBytes(value)
+    }
+  }
+  return total
+}
+
+function trimChildForkPayloads() {
+  let total = childForksPayloadBytes()
+  if (total <= MAX_CHILD_FORK_MEMORY_BYTES) return
+  // Drop payloads from the oldest snapshots first; metadata stays available.
+  for (const entry of childForkPrimaries.values()) {
+    const snapshot = entry?.snapshot
+    if (snapshot === null || typeof snapshot !== 'object') continue
+    if (snapshot.parentInput === undefined && snapshot.toolItem === undefined) continue
+    if (snapshot.parentInput !== undefined) snapshot.parentInput = undefined
+    if (snapshot.toolItem !== undefined) snapshot.toolItem = undefined
+    total = childForksPayloadBytes()
+    if (total <= MAX_CHILD_FORK_MEMORY_BYTES) return
   }
 }
 
@@ -326,6 +366,7 @@ function trimChildForks() {
     }
     if (childForks.get(primary) === entry.snapshot) childForks.delete(primary)
   }
+  trimChildForkPayloads()
 }
 
 function expireChildFork(primary) {
@@ -477,8 +518,11 @@ export function captureChildForkSnapshot({
     authorPath,
     fork: fork === true,
     messageFormat: format,
-    parentInput: cloneJson(parentInput),
-    toolItem: cloneJson(toolItem),
+    // Inputs in requestInputs/responseToolItems are already cloned and never
+    // mutated after insertion; share them across snapshots instead of
+    // retaining a full copy per child.
+    parentInput,
+    toolItem,
   }
   for (const [primary, entry] of childForkPrimaries) {
     if (primary === key) continue
@@ -548,7 +592,7 @@ export function lookupChildFork(childSessionId) {
 }
 
 export function forkHistoryCacheStatsForTests() {
-  return { primaries: childForkPrimaries.size, keys: childForks.size }
+  return { primaries: childForkPrimaries.size, keys: childForks.size, bytes: childForksPayloadBytes() }
 }
 
 export function resetForkHistoryForTests() {
@@ -561,6 +605,7 @@ export function resetForkHistoryForTests() {
   childForks.clear()
   childForkPrimaries.clear()
   childForkMisses.clear()
+  lastMemoryPruneAt = 0
 }
 
 export function resetForkHistoryPersistenceForTests() {

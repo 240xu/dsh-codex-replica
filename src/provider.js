@@ -19,6 +19,7 @@ import { convertTimelineReportMessages } from './report-evidence.js'
 import { CODEX_NAMESPACES } from './tool-search-output.js'
 import { REVIEW_BLOCKED_TOOLS, SUBAGENT_BLOCKED_TOOLS } from './rlite-tools.js'
 import { snapshotMcpServerInstructions } from './mcp-state.js'
+import { spawnedAgentSettings } from './multi-agent-runtime.js'
 
 export const CODEX_TOOL_ORDER = Object.freeze([
   'exec_command',
@@ -425,6 +426,19 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
       const sessionHeader = session?.header
       const isSubagent = !auxiliary && (sessionHeader?.origin === 'subagent'
         || (typeof sessionHeader?.delegationDepth === 'number' && sessionHeader.delegationDepth > 0))
+      const spawnedSettings = auxiliary || options?.sessionId === undefined
+        ? undefined
+        : spawnedAgentSettings(options.sessionId)
+      const roleFeatures = isSubagent ? spawnedSettings?.features : undefined
+      const roleSkills = isSubagent ? spawnedSettings?.skills : undefined
+      const roleDeveloperInstructions = isSubagent
+        && typeof spawnedSettings?.developerInstructions === 'string'
+        && spawnedSettings.developerInstructions.length > 0
+        ? spawnedSettings.developerInstructions
+        : undefined
+      const childNoEnvironment = isSubagent
+        && Array.isArray(spawnedSettings?.environmentIds)
+        && !spawnedSettings.environmentIds.includes('local')
       const reviewModel = reviewTurn ? resolveReviewModel(activeConfig) : undefined
       let effectiveModel = options.model
       let effectiveEffort = options.reasoningEffort
@@ -472,23 +486,56 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
               const cwd = resolveWorkspaceCwd(ctx, session, undefined)
               const policy = resolvePolicy(ctx, session, cwd)
               const blocks = []
-              const skills = typeof config.skillsInstructions === 'string'
-                ? config.skillsInstructions
-                : config.skillsInstructions === true
-                  ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'), true, dshSkills, {
-                    cwd,
-                    trustProject: config.hooksTrustProject === true || activeConfig.hooksTrustProject === true,
-                    requirementsLayers: activeConfig.requirementsLayers ?? config.requirementsLayers,
-                    requirementsPath: activeConfig.requirementsPath ?? config.requirementsPath,
-                    skillReadTool: 'skills__read',
-                    skillListTool: 'skills__list',
-                  })
-                  : ''
+              if (roleDeveloperInstructions !== undefined) blocks.push(roleDeveloperInstructions)
+              const skillsSuppressed = roleSkills?.includeInstructions === false
+              const skills = skillsSuppressed
+                ? ''
+                : typeof config.skillsInstructions === 'string'
+                  ? config.skillsInstructions
+                  : config.skillsInstructions === true
+                    ? buildSkillsInstructions(config.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex'), true, dshSkills, {
+                      cwd,
+                      trustProject: config.hooksTrustProject === true || activeConfig.hooksTrustProject === true,
+                      requirementsLayers: activeConfig.requirementsLayers ?? config.requirementsLayers,
+                      requirementsPath: activeConfig.requirementsPath ?? config.requirementsPath,
+                      disabledSkillNames: roleSkills?.disabledNames,
+                      disabledSkillPaths: roleSkills?.disabledPaths,
+                      disableBundledSkills: roleSkills?.bundledEnabled === false ? true : undefined,
+                      skillReadTool: 'skills__read',
+                      skillListTool: 'skills__list',
+                    })
+                    : ''
               if (skills.trim().length > 0) blocks.push(skills)
               const mcpInstructions = forwardMcpInstructions(options.sessionId)
               if (mcpInstructions !== undefined) blocks.push(mcpInstructions)
-              const permissionPolicy = reviewTurn ? { ...policy, approval: 'never' } : policy
+              let permissionPolicy = reviewTurn ? { ...policy, approval: 'never' } : policy
+              if (childNoEnvironment) {
+                permissionPolicy = {
+                  ...policy,
+                  approval: permissionPolicy.approval ?? 'never',
+                  workspaceRoot: undefined,
+                  additionalWritableRoots: [],
+                }
+              }
               blocks.push(`<permissions instructions>\n${permissionTextFor(permissionPolicy)}\n</permissions instructions>`)
+              if (childNoEnvironment) {
+                let timezone
+                try {
+                  timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Etc/UTC'
+                } catch {
+                  timezone = 'Etc/UTC'
+                }
+                const currentDate = new Date().toISOString().slice(0, 10)
+                blocks.push([
+                  '<environment_context>',
+                  '  <environments>',
+                  '    <environment id="local" status="unavailable" />',
+                  '  </environments>',
+                  `  <current_date>${currentDate}</current_date>`,
+                  `  <timezone>${timezone}</timezone>`,
+                  '</environment_context>',
+                ].join('\n'))
+              }
               // Forwarding sends flat tools without tool_search/namespaces, so
               // do not advertise deferred tool namespaces to the upstream model.
               messages = appendForwardContext(forwarded, blocks.join('\n\n'))
@@ -508,6 +555,8 @@ export function createCodexForwardingAdapter(ctx, config = {}) {
           if (RLITE_ONLY_TOOLS.has(tool?.name)) return false
           if (reviewTurn && REVIEW_BLOCKED_TOOLS.has(tool?.name)) return false
           if (isSubagent && SUBAGENT_BLOCKED_TOOLS.has(tool?.name)) return false
+          if (roleFeatures?.shell_tool === false && (tool?.name === 'exec_command' || tool?.name === 'write_stdin')) return false
+          if (roleFeatures?.request_permissions_tool === false && tool?.name === 'request_permissions') return false
           return true
         }
         const reordered = reorderTools(options.tools)

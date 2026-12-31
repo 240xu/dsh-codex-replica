@@ -265,7 +265,7 @@ test('cold restore (empty memory cache) recovers the fork snapshot from durable 
     // Simulate a fresh process: all in-process fork tables are gone while the
     // child's durable metadata remains on disk.
     resetForkHistoryForTests()
-    assert.deepEqual(forkHistoryCacheStatsForTests(), { primaries: 0, keys: 0 })
+    assert.deepEqual(forkHistoryCacheStatsForTests(), { primaries: 0, keys: 0, bytes: 0 })
 
     const after = buildForkChildRequest('cold-child', parentId)
     assertForkReplay(after, parentId, 'call_cold')

@@ -29,6 +29,8 @@ const MAX_MEMORY_BYTES = 16 * 1024 * 1024
 const SIDECAR_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_SIDECAR_FILES = 512
 const SIDECAR_PRUNE_TARGET = Math.floor(MAX_SIDECAR_FILES * 3 / 4)
+const MAX_SIDECAR_ENTRY_BYTES = 1024 * 1024
+const MAX_SIDECAR_BYTES = 64 * 1024 * 1024
 const PRUNE_INTERVAL_MS = 60 * 1000
 let lastPruneAt = 0
 const sidecarCounts = {
@@ -117,9 +119,9 @@ function readSidecarJson(file) {
 }
 
 function writeTextAtomic(file, text) {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 })
     try { chmodSync(temporary, 0o600) } catch { /* best effort */ }
     renameSync(temporary, file)
@@ -130,7 +132,7 @@ function writeTextAtomic(file, text) {
   }
 }
 
-function pruneDirectory(directory, now, maxFiles = MAX_SIDECAR_FILES) {
+function pruneDirectory(directory, now, maxFiles = MAX_SIDECAR_FILES, maxBytes = MAX_SIDECAR_BYTES) {
   let entries
   try {
     entries = readdirSync(directory, { withFileTypes: true })
@@ -162,7 +164,7 @@ function pruneDirectory(directory, now, maxFiles = MAX_SIDECAR_FILES) {
         removed += 1
         continue
       }
-      kept.push({ path, mtimeMs: stats.mtimeMs })
+      kept.push({ path, mtimeMs: stats.mtimeMs, size: stats.size })
     } catch {
       // Ignore files that disappeared concurrently.
     }
@@ -177,13 +179,25 @@ function pruneDirectory(directory, now, maxFiles = MAX_SIDECAR_FILES) {
       // Ignore files that disappeared concurrently.
     }
   }
+  let totalBytes = 0
+  for (const item of kept) totalBytes += item.size
+  while (totalBytes > maxBytes && kept.length > 0) {
+    const oldest = kept.shift()
+    totalBytes -= oldest.size
+    try {
+      unlinkSync(oldest.path)
+      removed += 1
+    } catch {
+      // Ignore files that disappeared concurrently.
+    }
+  }
   return { removed, kept: kept.length }
 }
 
-export function pruneCodeModeNotifySidecars(now = Date.now(), maxFiles = MAX_SIDECAR_FILES) {
+export function pruneCodeModeNotifySidecars(now = Date.now(), maxFiles = MAX_SIDECAR_FILES, maxBytes = MAX_SIDECAR_BYTES) {
   return {
-    notify: pruneDirectory(sidecarDirectory('codex-replica-code-mode-notify'), now, maxFiles),
-    goal: pruneDirectory(sidecarDirectory('codex-replica-code-mode-goal'), now, maxFiles),
+    notify: pruneDirectory(sidecarDirectory('codex-replica-code-mode-notify'), now, maxFiles, maxBytes),
+    goal: pruneDirectory(sidecarDirectory('codex-replica-code-mode-goal'), now, maxFiles, maxBytes),
   }
 }
 
@@ -219,7 +233,9 @@ export function rememberCodeModeNotification(sessionId, callId, text, displayCal
   const file = sidecarFile(sessionId, callId)
   if (file === undefined) return
   // Keep the in-memory notifications when the sidecar is unavailable.
-  if (writeTextAtomic(file, JSON.stringify(list))) noteSidecarWrite('notify')
+  const payloadText = JSON.stringify(list)
+  if (Buffer.byteLength(payloadText, 'utf8') > MAX_SIDECAR_ENTRY_BYTES) return
+  if (writeTextAtomic(file, payloadText)) noteSidecarWrite('notify')
 }
 
 function recallCodeModeNotificationRecords(sessionId, callId) {
@@ -273,7 +289,9 @@ export function rememberCodeModeGoalObjective(sessionId, callId, objective) {
   const file = objectiveSidecarFile(sessionId, callId)
   if (file === undefined) return
   // Keep the in-memory objective when the sidecar is unavailable.
-  if (writeTextAtomic(file, JSON.stringify(objective))) noteSidecarWrite('goal')
+  const payloadText = JSON.stringify(objective)
+  if (Buffer.byteLength(payloadText, 'utf8') > MAX_SIDECAR_ENTRY_BYTES) return
+  if (writeTextAtomic(file, payloadText)) noteSidecarWrite('goal')
 }
 
 export function recallCodeModeGoalObjective(sessionId, callId) {

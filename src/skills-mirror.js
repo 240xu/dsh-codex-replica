@@ -8,6 +8,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -94,6 +95,17 @@ function linkPointsTo(target, realDir) {
   }
 }
 
+function tightenMirrorMode(path, expected, mode) {
+  try {
+    const info = lstatSync(path)
+    if (info.isSymbolicLink()) return
+    if (expected === 'dir' ? !info.isDirectory() : !info.isFile()) return
+    if ((info.mode & 0o077) !== 0) chmodSync(path, mode)
+  } catch {
+    // Best effort: tightening permissions must not fail a valid mirror.
+  }
+}
+
 function randomSuffix() {
   return `${process.pid}-${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`
 }
@@ -115,10 +127,17 @@ function mirroredContentMatches(dir, content) {
   }
 }
 
+function reuseMatchingContentDir(dir, content) {
+  if (!mirroredContentMatches(dir, content)) return false
+  tightenMirrorMode(dir, 'dir', 0o700)
+  tightenMirrorMode(join(dir, 'SKILL.md'), 'file', 0o600)
+  return true
+}
+
 function publishContentDir(root, targetDir, content) {
   const existing = lstatIfExists(targetDir)
   if (existing !== undefined) {
-    if (existing.isDirectory() && !existing.isSymbolicLink() && mirroredContentMatches(targetDir, content)) {
+    if (existing.isDirectory() && !existing.isSymbolicLink() && reuseMatchingContentDir(targetDir, content)) {
       return
     }
     removeEntry(targetDir)
@@ -142,7 +161,7 @@ function publishContentDir(root, targetDir, content) {
     // replace it once and retry.
     const current = lstatIfExists(targetDir)
     if (current !== undefined) {
-      if (current.isDirectory() && !current.isSymbolicLink() && mirroredContentMatches(targetDir, content)) {
+      if (current.isDirectory() && !current.isSymbolicLink() && reuseMatchingContentDir(targetDir, content)) {
         return
       }
       removeEntry(targetDir)
@@ -282,13 +301,22 @@ export function mirrorDshSkills(codexHome, entries = []) {
   } catch {
     return unmirroredEntries(input)
   }
+  tightenMirrorMode(root, 'dir', 0o700)
   const rootReal = realSourceDir(root)
   const desired = new Set()
   const protectedNames = new Set()
   const mapped = []
+  const legacyFileAliases = []
+  const legacyContentAliases = []
   for (const entry of input) {
-    if (entry === null || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.name !== 'string' || entry.name.length === 0) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
       mapped.push(entry)
+      continue
+    }
+    if (typeof entry.name !== 'string' || entry.name.length === 0) {
+      const mappedEntry = { ...entry, unmirrored: true }
+      delete mappedEntry.filePath
+      mapped.push(mappedEntry)
       continue
     }
     const mappedEntry = { ...entry }
@@ -334,11 +362,19 @@ export function mirrorDshSkills(codexHome, entries = []) {
           ensureDirectorySymlink(root, targetDir, sourceDir)
           mappedEntry.filePath = join(targetDir, basename(rawPath) || 'SKILL.md')
           desired.add(safeName)
+          const legacyName = safeSkillMirrorName(entry.name)
+          if (legacyName !== safeName) {
+            const sourceHash = createHash('sha256').update(sourceDir).digest('hex').slice(0, 8)
+            legacyFileAliases.push({ name: legacyName, sourceDir })
+            legacyFileAliases.push({ name: `${legacyName}-${sourceHash}`, sourceDir })
+          }
         }
       } else if (typeof entry.content === 'string') {
         publishContentDir(root, targetDir, entry.content)
         mappedEntry.filePath = join(targetDir, 'SKILL.md')
         desired.add(safeName)
+        const legacyName = safeSkillMirrorName(entry.name)
+        if (legacyName !== safeName) legacyContentAliases.push({ name: legacyName, content: entry.content })
       } else {
         mappedEntry.unmirrored = true
       }
@@ -401,6 +437,39 @@ export function mirrorDshSkills(codexHome, entries = []) {
     }
   } catch {
     // Cleanup is best effort and limited to the plugin-owned mirror dir.
+  }
+  // Migrate provable legacy generation aliases (pre-hashed bare names and
+  // `<name>-<hash>` symlinks) after their hashed replacement is published.
+  // Only remove entries whose target/body exactly matches the mirrored skill,
+  // and never touch names still desired or protected by this snapshot.
+  try {
+    for (const alias of legacyFileAliases) {
+      if (desired.has(alias.name) || protectedNames.has(alias.name)) continue
+      const candidate = join(root, alias.name)
+      try {
+        const info = lstatSync(candidate)
+        if (info.isSymbolicLink() && linkPointsTo(candidate, alias.sourceDir)) removeEntry(candidate)
+      } catch {
+        // Keep aliases whose state cannot be inspected safely.
+      }
+    }
+    for (const alias of legacyContentAliases) {
+      if (desired.has(alias.name) || protectedNames.has(alias.name)) continue
+      const candidate = join(root, alias.name)
+      try {
+        const info = lstatSync(candidate)
+        if (info.isSymbolicLink() || !info.isDirectory()) continue
+        const names = readdirSync(candidate)
+        if (names.length !== 1 || names[0] !== 'SKILL.md') continue
+        const skillInfo = lstatSync(join(candidate, 'SKILL.md'))
+        if (skillInfo.isSymbolicLink() || !skillInfo.isFile()) continue
+        if (mirroredContentMatches(candidate, alias.content)) removeEntry(candidate)
+      } catch {
+        // Keep aliases whose state cannot be inspected safely.
+      }
+    }
+  } catch {
+    // Legacy migration is best effort and limited to the plugin-owned mirror dir.
   }
   return mapped
 }

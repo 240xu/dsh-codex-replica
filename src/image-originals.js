@@ -25,6 +25,8 @@ const MAX_MEMORY_BYTES = 64 * 1024 * 1024
 const SIDECAR_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_SIDECAR_FILES = 512
 const SIDECAR_PRUNE_TARGET = Math.floor(MAX_SIDECAR_FILES * 3 / 4)
+const MAX_SIDECAR_ENTRY_BYTES = 16 * 1024 * 1024
+const MAX_SIDECAR_BYTES = 256 * 1024 * 1024
 const PRUNE_INTERVAL_MS = 60 * 1000
 let lastPruneAt = 0
 let sidecarCountKnown = false
@@ -110,9 +112,9 @@ function readSidecarEntry(file) {
 }
 
 function writeTextAtomic(file, text) {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
   try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 })
     try { chmodSync(temporary, 0o600) } catch { /* best effort */ }
     renameSync(temporary, file)
@@ -123,7 +125,7 @@ function writeTextAtomic(file, text) {
   }
 }
 
-export function pruneImageOriginalsSidecars(now = Date.now(), maxFiles = MAX_SIDECAR_FILES) {
+export function pruneImageOriginalsSidecars(now = Date.now(), maxFiles = MAX_SIDECAR_FILES, maxBytes = MAX_SIDECAR_BYTES) {
   const directory = sidecarDir()
   if (directory === undefined) return { removed: 0, kept: 0 }
   let entries
@@ -157,7 +159,7 @@ export function pruneImageOriginalsSidecars(now = Date.now(), maxFiles = MAX_SID
         removed += 1
         continue
       }
-      kept.push({ path, mtimeMs: stats.mtimeMs })
+      kept.push({ path, mtimeMs: stats.mtimeMs, size: stats.size })
     } catch {
       // Ignore files that disappeared concurrently.
     }
@@ -165,6 +167,18 @@ export function pruneImageOriginalsSidecars(now = Date.now(), maxFiles = MAX_SID
   kept.sort((left, right) => left.mtimeMs - right.mtimeMs)
   while (kept.length > maxFiles) {
     const oldest = kept.shift()
+    try {
+      unlinkSync(oldest.path)
+      removed += 1
+    } catch {
+      // Ignore files that disappeared concurrently.
+    }
+  }
+  let totalBytes = 0
+  for (const item of kept) totalBytes += item.size
+  while (totalBytes > maxBytes && kept.length > 0) {
+    const oldest = kept.shift()
+    totalBytes -= oldest.size
     try {
       unlinkSync(oldest.path)
       removed += 1
@@ -250,7 +264,9 @@ function writeEntry(key, entry) {
   const file = sidecarFile(key)
   if (file === undefined) return
   // The in-memory copy still covers this process when the sidecar fails.
-  if (writeTextAtomic(file, JSON.stringify(entry))) noteSidecarWrite()
+  const text = JSON.stringify(entry)
+  if (Buffer.byteLength(text, 'utf8') > MAX_SIDECAR_ENTRY_BYTES) return
+  if (writeTextAtomic(file, text)) noteSidecarWrite()
 }
 
 function updateEntry(ref, update) {

@@ -17,6 +17,8 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const localName = '@local/dsh-codex-replica'
 const publishName = process.env.NPM_PACKAGE_NAME || '@240xu/dsh-codex-replica'
+const localScope = localName.slice(0, localName.indexOf('/'))
+const publishScope = publishName.includes('/') ? publishName.slice(0, publishName.indexOf('/')) : publishName
 const publishVersion = process.env.NPM_VERSION || pkg.version
 const requested = process.argv[2]
 const staging = requested
@@ -77,6 +79,31 @@ const textExtensions = new Set([
   '.cjs', '.css', '.html', '.js', '.json', '.jsonl', '.md', '.mjs', '.py', '.sh', '.svg', '.txt', '.yaml', '.yml',
 ])
 
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+// Package specifiers are not always one contiguous literal: path helpers may
+// split the scope and package name across arguments (`'@local', 'dsh-codex-replica'`),
+// template literals (`` `@local/${name}` ``), or relative joins. Rewrite the
+// standalone scope token too so every assembly form publishes as the public
+// package; unrelated ids such as `demo@local` are left untouched.
+const standaloneScopePattern = new RegExp(`(?<![\\w@.-])${escapeRegExp(localScope)}(?![\\w.-])`, 'g')
+const standaloneScopeProbe = new RegExp(standaloneScopePattern.source)
+
+function rewriteText(text) {
+  let rewritten = text.replaceAll(localName, publishName)
+  if (localScope !== publishScope) rewritten = rewritten.replace(standaloneScopePattern, publishScope)
+  return rewritten
+}
+
+function hasLocalSpecifier(text) {
+  if (text.includes(localName)) return true
+  return localScope !== publishScope && standaloneScopeProbe.test(text)
+}
+
+const needsRewrite = localName !== publishName
+
 async function rewrite(dir) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name)
@@ -86,12 +113,13 @@ async function rewrite(dir) {
     }
     if (!entry.isFile() || !textExtensions.has(extname(entry.name))) continue
     const original = await readFile(path, 'utf8')
-    if (!original.includes(localName)) continue
-    await writeFile(path, original.replaceAll(localName, publishName))
+    if (!original.includes(localScope)) continue
+    const rewritten = rewriteText(original)
+    if (rewritten !== original) await writeFile(path, rewritten)
   }
 }
 
-await rewrite(staging)
+if (needsRewrite) await rewrite(staging)
 
 let leftover = 0
 async function scan(dir) {
@@ -103,10 +131,12 @@ async function scan(dir) {
     }
     if (!entry.isFile() || !textExtensions.has(extname(entry.name))) continue
     const text = await readFile(path, 'utf8')
-    if (text.includes(localName)) leftover++
+    if (hasLocalSpecifier(text)) leftover++
   }
 }
-await scan(staging)
-if (leftover > 0) throw new Error(`staging still contains ${localName} in ${leftover} file(s)`)
+if (needsRewrite) {
+  await scan(staging)
+  if (leftover > 0) throw new Error(`staging still contains ${localName} in ${leftover} file(s)`)
+}
 
 console.log(staging)

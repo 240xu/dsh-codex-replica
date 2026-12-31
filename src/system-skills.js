@@ -6,6 +6,7 @@
 import { randomBytes } from 'node:crypto'
 import {
   closeSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -26,9 +27,10 @@ export const SYSTEM_SKILLS_MARKER_FILE = '.codex-system-skills.marker'
 const DEFAULT_ASSET_ROOT = fileURLToPath(new URL('../assets/codex-system-skills', import.meta.url))
 const LOCK_FILE = '.codex-system-skills.lock'
 const STAGE_PREFIX = '.codex-system-skills.stage.'
-const STAGE_PATTERN = /^\.codex-system-skills\.stage\.\d+\.[0-9a-f]+\.tmp$/
+const STAGE_PATTERN = /^\.codex-system-skills\.stage\.(\d+)\.[0-9a-f]+\.tmp$/
 const LOCK_TIMEOUT_MS = 15_000
-const LOCK_STALE_MS = 60_000
+const LOCK_CORRUPT_GRACE_MS = 1000
+const LOCK_READ_LIMIT = 4096
 const WAIT_SIGNAL = new Int32Array(new SharedArrayBuffer(4))
 
 export function resolveCodexHome(config = {}) {
@@ -91,15 +93,31 @@ function processAlive(pid) {
 
 function tryClearStaleLock(lockPath) {
   let info
+  try {
+    info = lstatSync(lockPath)
+  } catch {
+    return
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    // Never follow or read a non-regular lock path: opening a FIFO blocks
+    // forever, and symlinks/devices/directories are not locks we own. Remove
+    // the entry itself (unlink never follows symlinks; the lock path is
+    // plugin-owned).
+    try {
+      if (info.isDirectory()) rmSync(lockPath, { recursive: true, force: true })
+      else unlinkSync(lockPath)
+    } catch {
+      // Another waiter may have cleared it.
+    }
+    return
+  }
   let raw = ''
   try {
-    info = statSync(lockPath)
-    raw = readFileSync(lockPath, 'utf8')
+    if (info.size <= LOCK_READ_LIMIT) raw = readFileSync(lockPath, 'utf8')
   } catch {
     return
   }
   const age = Date.now() - info.mtimeMs
-  if (age < 1000) return
   let pid
   try {
     pid = JSON.parse(raw)?.pid
@@ -107,15 +125,46 @@ function tryClearStaleLock(lockPath) {
     pid = Number(raw.trim())
   }
   if (Number.isInteger(pid) && pid > 0) {
-    if (processAlive(pid) && age < LOCK_STALE_MS) return
-  } else if (age < LOCK_STALE_MS) {
+    // Never steal a lock whose owner is still alive, regardless of age.
+    if (processAlive(pid)) return
+  } else if (age >= 0 && age < LOCK_CORRUPT_GRACE_MS) {
+    // Empty/corrupt lock: allow a short grace for the open->write window of a
+    // live creator, well below LOCK_TIMEOUT_MS so callers can recover.
     return
   }
-  try { unlinkSync(lockPath) } catch { /* another waiter may have cleared it */ }
+  try {
+    const current = lstatSync(lockPath)
+    if (current.isSymbolicLink() || !current.isFile()
+      || current.dev !== info.dev || current.ino !== info.ino) return
+    unlinkSync(lockPath)
+  } catch {
+    // Another waiter may have cleared or replaced it.
+  }
+}
+
+function releaseLock(lockPath, lock) {
+  try {
+    const info = lstatSync(lockPath)
+    if (info.isSymbolicLink() || !info.isFile()) return
+    if (lock !== undefined && (info.dev !== lock.dev || info.ino !== lock.ino)) return
+    let raw = ''
+    if (info.size <= LOCK_READ_LIMIT) raw = readFileSync(lockPath, 'utf8')
+    let token
+    try {
+      token = JSON.parse(raw)?.token
+    } catch {
+      token = undefined
+    }
+    if (lock === undefined || token !== lock.token) return
+    unlinkSync(lockPath)
+  } catch {
+    // Best effort release: never unlink a lock we cannot prove is ours.
+  }
 }
 
 function acquireLock(lockPath) {
   const deadline = Date.now() + LOCK_TIMEOUT_MS
+  const token = randomBytes(8).toString('hex')
   for (;;) {
     let fd
     try {
@@ -130,11 +179,15 @@ function acquireLock(lockPath) {
       continue
     }
     try {
-      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }))
+      const identity = fstatSync(fd)
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token }))
+      return { token, dev: identity.dev, ino: identity.ino }
+    } catch (error) {
+      try { unlinkSync(lockPath) } catch { /* best effort rollback */ }
+      throw error
     } finally {
       closeSync(fd)
     }
-    return
   }
 }
 
@@ -146,7 +199,10 @@ function cleanupStaleStages(skillsDir) {
     return
   }
   for (const name of names) {
-    if (!STAGE_PATTERN.test(name)) continue
+    const match = STAGE_PATTERN.exec(name)
+    if (match === null) continue
+    // Never delete a stage still owned by a live installer process.
+    if (processAlive(Number(match[1]))) continue
     try {
       rmSync(join(skillsDir, name), { recursive: true, force: true })
     } catch {
@@ -180,7 +236,7 @@ function copyAssetTree(sourceDir, targetDir, skipRootMarker = false) {
 }
 
 function installUnderLock(assetRoot, skillsDir, systemDir, markerPath, lockPath) {
-  acquireLock(lockPath)
+  const lock = acquireLock(lockPath)
   try {
     // Another installer may have completed while this process waited.
     const existing = assertSystemDirSafe(systemDir)
@@ -239,7 +295,7 @@ function installUnderLock(assetRoot, skillsDir, systemDir, markerPath, lockPath)
       }
     }
   } finally {
-    try { unlinkSync(lockPath) } catch { /* best effort release */ }
+    releaseLock(lockPath, lock)
   }
 }
 
@@ -271,6 +327,7 @@ export function ensureCodexSystemSkills(options = {}) {
     // install; a symlinked `.system` is never traversed or deleted.
     const existing = assertSystemDirSafe(systemDir)
     if (existing !== undefined && readRegularMarker(markerPath) === SYSTEM_SKILLS_MARKER) {
+      cleanupStaleStages(join(codexHome, 'skills'))
       return { ok: true, installed: false, skipped: true, codexHome, systemDir, markerPath }
     }
     const assetRoot = typeof options.assetRoot === 'string' && options.assetRoot.length > 0

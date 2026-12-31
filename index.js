@@ -20,7 +20,11 @@ import { clearGoalStateForSessions } from './src/goal-state.js'
 import { clearCodeModeNotifySession } from './src/code-mode-notify.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
 import { ensureCodexSystemSkills } from './src/system-skills.js'
+import * as imageGenerationModule from './src/image-generation.js'
 import { imageGenerationEligibleForAgent } from './src/image-generation.js'
+const refreshImageGenerationAccountPlan = typeof imageGenerationModule.refreshImageGenerationAccountPlan === 'function'
+  ? imageGenerationModule.refreshImageGenerationAccountPlan
+  : async () => undefined
 
 export const name = 'dsh-codex-replica'
 export const inject = ['tools', 'workingDirectory']
@@ -124,6 +128,7 @@ export function apply(ctx, config = {}) {
   const webReadiness = new Map()
   const webReadinessPending = new Map()
   const webReadinessKeys = new Map()
+  const lastImagePlanRefresh = new Map()
   let webReadinessGeneration = 0
   const providerForScope = (scope) => webRouteProvider(scope)
   const webReadinessKey = (kind, provider) => {
@@ -172,6 +177,20 @@ export function apply(ctx, config = {}) {
     }
     return false
   }
+  const refreshAgentImagePlan = (agent, force = false) => {
+    if (providerForScope(agent) === undefined) return
+    const key = String(agent?.session?.id ?? agent?.id ?? '')
+    if (!force && key.length > 0) {
+      const previous = lastImagePlanRefresh.get(key)
+      if (previous !== undefined && Date.now() - previous < 30_000) return
+    }
+    if (key.length > 0) lastImagePlanRefresh.set(key, Date.now())
+    try {
+      Promise.resolve(refreshImageGenerationAccountPlan(ctx, agent, config)).catch(() => {})
+    } catch {
+      // Best effort: a missing credentials service leaves admission unchanged.
+    }
+  }
   if (typeof ctx.on === 'function') {
     const refreshAgent = (agent, force = false) => {
       const provider = providerForScope(agent)
@@ -180,12 +199,16 @@ export function apply(ctx, config = {}) {
     }
     ctx.on('agent/created', ({ agent }) => {
       refreshAgent(agent, true)
+      refreshAgentImagePlan(agent, true)
     })
     ctx.on('session/event', (session, event) => {
       if (event?.type !== 'model/selection' && event?.type !== 'request/header' && event?.type !== 'agent-preset/selected') return
       const agent = ctx.get?.('agents')?.get?.(session?.id)
       if (agent === undefined) return
       refreshAgent(agent, event.type === 'agent-preset/selected')
+      if (event.type === 'model/selection' || event.type === 'agent-preset/selected') {
+        refreshAgentImagePlan(agent, true)
+      }
     })
     const invalidateWebReadiness = () => {
       webReadinessGeneration += 1
@@ -206,6 +229,7 @@ export function apply(ctx, config = {}) {
       mcpTools: config.mcpTools,
       admitTool: (name, scope, admission = {}) => {
         if (name === 'image_gen__imagegen') {
+          refreshAgentImagePlan(scope, false)
           return imageGenerationEligibleForAgent({ agent: scope, config })
         }
         if (name === 'web_fetch') {
@@ -328,7 +352,18 @@ export function apply(ctx, config = {}) {
         resetAgentState(state, id, sessionId)
         clearContextStateForSessions(disposedIds)
         clearCompactionStateForSessions(disposedIds)
-        forgetSpawnedAgentSettings(disposedIds)
+        // DSH disposes settled child Agents immediately, but a Codex child can
+        // still be followed up, explicitly resumed, or cold-resumed. Keep its
+        // role settings (memory + durable sidecar) for those paths; only
+        // root-like agents release settings on disposal.
+        const header = agent?.session?.header
+        const continuableChild = header?.origin === 'subagent'
+          || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+          || header?.parentSession !== undefined
+        // Root teardown clears descendant role settings from memory (bounded)
+        // while retaining the durable entries so a cold resume can restore
+        // them; exact root settings are removed from disk as well.
+        if (!continuableChild) forgetSpawnedAgentSettings(disposedIds, { keepDescendantDisk: true })
         clearGoalStateForSessions(disposedIds)
         clearCodeModeNotifySession(disposedIds)
         try {
@@ -339,7 +374,6 @@ export function apply(ctx, config = {}) {
         // Only drop the tree's /root/... path registry when its root goes
         // away. DSH also disposes settled child Agents, and clearing paths on
         // that event makes FINAL_ANSWER fall back to the raw child session id.
-        const header = agent?.session?.header
         if (header?.parentSession === undefined && header?.origin !== 'subagent') {
           // Keep the durable mapping for a later cold resume of the same root
           // session (the transport resolves replayed V2 sender paths from it).

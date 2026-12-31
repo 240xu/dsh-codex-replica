@@ -8,6 +8,7 @@
 
 import { spawn } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
+import { isOfficialNonInheritableEnvVar, isScrubbedEnvKey } from './env.js'
 
 const DEFAULT_PROTOCOL_VERSION = '2025-11-25'
 const MAX_STDOUT_BYTES = 2_000_000
@@ -37,16 +38,29 @@ export function callMcpServerTool({
   input,
   baseEnv = {},
   pluginEnv = {},
+  envMode,
   cwd,
   timeoutMs = 600_000,
   signal,
 }) {
   return new Promise((resolve) => {
-    const env = {
-      ...baseEnv,
-      ...(config?.env ?? {}),
-      ...(pluginEnv ?? {}),
+    // baseEnv is already built by hookChildEnv; still strip official
+    // non-inheritable names defensively. config.env/pluginEnv are merged
+    // afterwards, so they must pass the same filter (scrubbed mode also
+    // removes credential/DSH_* names, matching command hooks).
+    const env = {}
+    const applyEnv = (source, scrub) => {
+      if (source === null || source === undefined || typeof source !== 'object') return
+      for (const [key, value] of Object.entries(source)) {
+        if (value === undefined) continue
+        if (isOfficialNonInheritableEnvVar(key)) continue
+        if (scrub && isScrubbedEnvKey(key)) continue
+        env[key] = value
+      }
     }
+    applyEnv(baseEnv, false)
+    applyEnv(config?.env, envMode === 'scrubbed')
+    applyEnv(pluginEnv, envMode === 'scrubbed')
     const args = Array.isArray(config?.args) ? config.args : []
     let child
     try {

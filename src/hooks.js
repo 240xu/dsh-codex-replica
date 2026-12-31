@@ -736,7 +736,10 @@ function activeHookOutputIds() {
   }
   for (const runtime of hookRuntimes) addRuntime(runtime)
   addRuntime(standaloneHookRuntime)
-  for (const sessionId of hookSessionOwners.keys()) add(sessionId)
+  for (const [sessionId, owner] of hookSessionOwners) {
+    if (owner?.disposed === true) continue
+    add(sessionId)
+  }
   return active
 }
 
@@ -2868,6 +2871,7 @@ async function runMcpHookProcess(hook, payload, options, event, runtime = null) 
       input,
       baseEnv,
       pluginEnv: hook.env,
+      envMode,
       cwd: options?.cwd,
       timeoutMs: effectiveHookTimeoutMs(hook, event),
       signal: options?.signal,
@@ -3014,6 +3018,7 @@ export async function runHookEvent(config, event, payload, options) {
   const sessionId = options?.threadId ?? payload?.session_id ?? options?.session?.id
   const spillOwnerIds = []
   for (const candidate of [
+    ...(Array.isArray(options?.ownerIds) ? options.ownerIds : []),
     options?.threadId,
     options?.agent?.session?.id,
     options?.agent?.id,
@@ -4168,6 +4173,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
     ctx,
     agent: parentAgent,
     hookRuntime: runtime,
+    ownerIds: [String(childId), childSessionId],
   })
   const key = String(childId)
   if (outcome.stop || outcome.decision === 'deny') {
@@ -4190,6 +4196,7 @@ export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signa
  */
 export async function runCompactionHook(agent, event, trigger, options = {}) {
   if (options.enabled === false) return undefined
+  if (isNonCodexPresetAgent(agent)) return undefined
   const sessionId = String(agent?.session?.id ?? agent?.id ?? '')
   const runtime = resolveHookRuntime({
     ctx: options.ctx,
@@ -4291,6 +4298,7 @@ export async function runCompactSessionStartHook(agent, ctx, options = {}) {
   if (sessionId.length === 0) return undefined
   if (!takePendingSessionStartCompactSource(sessionId)) return undefined
   if (isSubagentSessionHeader(session?.header)) return undefined
+  if (isNonCodexPresetAgent(agent)) return undefined
   try {
     const cwd = await compactSessionStartCwd(ctx, agent, options)
     const config = loadHooksConfig(cwd, {
@@ -4413,6 +4421,46 @@ export function modelRequestHookCharge(outcome, input = {}) {
 }
 
 /**
+ * Resolve whether PreModelRequest/PostModelRequest hooks can run for a
+ * model request (Codex preset + at least one allowed handler) and return
+ * the loaded config so callers can avoid resolving a shadow transcript when
+ * no hook will consume it.
+ */
+export function planModelRequestHooks(ctx, options = {}) {
+  const sessionId = options.sessionId ?? options.threadId
+    ?? options.session?.id ?? options.agent?.session?.id
+  let session = options.session ?? options.agent?.session
+  if (session === undefined && typeof sessionId === 'string' && sessionId.length > 0) {
+    try {
+      session = ctx?.get?.('sessions')?.get?.(sessionId)
+    } catch {
+      session = undefined
+    }
+  }
+  if (isNonCodexPresetAgent(options.agent, session)) {
+    return { active: false, config: undefined, hasPre: false, hasPost: false, session }
+  }
+  const cwd = typeof options.cwd === 'string' && options.cwd.length > 0
+    ? options.cwd
+    : process.cwd()
+  let config = options.config
+  if (config === undefined) {
+    try {
+      config = loadHooksConfig(cwd, {
+        ...hookConfigDiscoveryOptions(options),
+        trustProject: options.trustProject === true,
+        bypassHookTrust: options.bypassHookTrust === true,
+      })
+    } catch {
+      return { active: false, config: undefined, hasPre: false, hasPost: false, session }
+    }
+  }
+  const hasPre = (config?.PreModelRequest?.length ?? 0) > 0
+  const hasPost = (config?.PostModelRequest?.length ?? 0) > 0
+  return { active: hasPre || hasPost, config, hasPre, hasPost, session }
+}
+
+/**
  * Dispatch Codex's observer PreModelRequest/PostModelRequest hooks. These
  * hooks cannot modify or block the model request; stdout is diagnostic only.
  */
@@ -4439,15 +4487,17 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
   const cwd = typeof input.cwd === 'string' && input.cwd.length > 0
     ? input.cwd
     : (typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : process.cwd())
-  let config
-  try {
-    config = loadHooksConfig(cwd, {
-      ...hookConfigDiscoveryOptions(options),
-      trustProject: options.trustProject === true,
-      bypassHookTrust: options.bypassHookTrust === true,
-    })
-  } catch {
-    return undefined
+  let config = options.config
+  if (config === undefined) {
+    try {
+      config = loadHooksConfig(cwd, {
+        ...hookConfigDiscoveryOptions(options),
+        trustProject: options.trustProject === true,
+        bypassHookTrust: options.bypassHookTrust === true,
+      })
+    } catch {
+      return undefined
+    }
   }
   if ((config?.[event]?.length ?? 0) === 0) return undefined
   let agentType = input.agentType
@@ -4587,6 +4637,11 @@ export function registerHooks(ctx, options = {}) {
           officialKey: entry.hook.officialKey,
           hash: entry.hook.hash,
           contentHash: entry.hook.contentHash ?? null,
+          command: entry.hook.command ?? null,
+          mcpServerConfig: entry.hook.mcpServerConfig ?? null,
+          env: entry.hook.env ?? null,
+          pluginRoot: entry.hook.pluginRoot ?? null,
+          pluginDataRoot: entry.hook.pluginDataRoot ?? null,
           enabled: entry.enabled,
           trustStatus: entry.trustStatus,
           allowed: entry.allowed,
@@ -4903,22 +4958,30 @@ export function registerHooks(ctx, options = {}) {
     const cleanupSpill = () => {
       const outputRoot = hookOutputRoot(options)
       const keys = new Set([stateKey, sessionId].filter((key) => key.length > 0))
-      for (const key of keys) {
-        for (const path of hookRuntime.takeSpillFiles(key)) {
-          unlinkRecordedFile(path)
-          // Spill files for subagent hooks live in the root session's
-          // directory; derive the real session directory from the path.
-          removeEmptyDirectoriesUpTo(path, dirname(path))
+      const runtimes = new Set([hookRuntime, ...hookRuntimes, standaloneHookRuntime])
+      for (const runtime of runtimes) {
+        if (runtime === undefined || runtime === null) continue
+        for (const key of keys) {
+          for (const path of runtime.takeSpillFiles(key)) {
+            unlinkRecordedFile(path)
+            // Spill files for subagent hooks live in the root session's
+            // directory; derive the real session directory from the path.
+            removeEmptyDirectoriesUpTo(path, dirname(path))
+          }
+        }
+        for (const [shadowKey, entry] of [...runtime.shadowTranscripts]) {
+          if (!keys.has(entry.sessionId)) continue
+          const sessionRoot = join(entry.root, safeThreadComponent(entry.sessionId))
+          for (const transcriptPath of entry.paths) {
+            unlinkRecordedFile(transcriptPath)
+            removeEmptyDirectoriesUpTo(transcriptPath, sessionRoot)
+          }
+          // Drop the runtime bookkeeping entry as well, otherwise the sweep
+          // active-set keeps treating the disposed session as live.
+          runtime.shadowTranscripts.delete(shadowKey)
         }
       }
-      for (const entry of hookRuntime.shadowTranscripts.values()) {
-        if (!keys.has(entry.sessionId)) continue
-        const sessionRoot = join(entry.root, safeThreadComponent(entry.sessionId))
-        for (const transcriptPath of entry.paths) {
-          unlinkRecordedFile(transcriptPath)
-          removeEmptyDirectoriesUpTo(transcriptPath, sessionRoot)
-        }
-      }
+      for (const key of keys) hookSessionOwners.delete(key)
       for (const key of keys) {
         for (const transcriptPath of removeShadowTranscriptFile(key, { hookOutputDir: outputRoot })) {
           const rel = relative(outputRoot, transcriptPath)

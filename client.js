@@ -90,6 +90,7 @@ window.__ModuleLoader__.load({
       error: '操作失败',
       errorProviderInvalid: '桥接路由 ID 格式无效：请以字母或数字开头，只能包含字母、数字、点、下划线或连字符（最长 80 个字符）。',
       errorProviderReserved: '不能使用 openai-codex 作为桥接路由 ID，请换一个别名。',
+      errorProviderInUse: '该路由 ID 已被其他供应商占用，请换一个别名。',
       errorProviderSame: '桥接路由 ID 不能与来源供应商相同。',
       errorDuplicateProvider: '桥接路由 ID 重复，请为每个绑定使用唯一的路由 ID。',
       errorSourceInvalid: '来源供应商格式无效。',
@@ -106,6 +107,7 @@ window.__ModuleLoader__.load({
       errorCredentialModeInvalid: '凭证方式无效，请选择 Bearer、来源请求头或无认证。',
       errorFields: '无法保存配置，请检查标出的字段。',
       errorConflict: '配置已被其他页面或外部修改，请重新加载后再保存。',
+      errorConflictRebased: '配置已被其他页面或外部修改，已同步最新版本；请核对内容后再次保存。',
       errorModelsEmpty: '已启用的绑定至少需要选择一个模型（或将模型留空以接入全部）。',
       errorTooManyBindings: '最多只能保存 32 个绑定。',
     }
@@ -191,6 +193,7 @@ window.__ModuleLoader__.load({
       error: 'Operation failed',
       errorProviderInvalid: 'Bridge route id must start with a letter or digit and contain only letters, digits, dots, underscores, or hyphens (up to 80 characters).',
       errorProviderReserved: 'openai-codex is owned by another provider; choose an alias bridge route id.',
+      errorProviderInUse: 'This route id is already in use by another provider; choose an alias bridge route id.',
       errorProviderSame: 'Bridge route id must differ from the source provider.',
       errorDuplicateProvider: 'Bridge route ids must be unique.',
       errorSourceInvalid: 'Source provider format is invalid.',
@@ -207,6 +210,7 @@ window.__ModuleLoader__.load({
       errorCredentialModeInvalid: 'Invalid credential mode; choose Bearer, source headers, or no auth.',
       errorFields: 'Could not save. Check the highlighted fields.',
       errorConflict: 'The configuration was changed by another page or externally; reload before saving.',
+      errorConflictRebased: 'The configuration was changed by another page or externally; the latest revision has been loaded — review your edits and save again.',
       errorModelsEmpty: 'An enabled binding needs at least one model (or leave models unset to expose all).',
       errorTooManyBindings: 'At most 32 bindings can be saved.',
     }
@@ -524,7 +528,7 @@ window.__ModuleLoader__.load({
       match = /^bindings\[(\d+)\]\.upstreamProvider must be a provider id matching /.exec(message)
       if (match) return fieldError(Number(match[1]), 'source', 'errorSourceInvalid')
       match = /^bindings\[(\d+)\]\.provider "(.+)" is owned by another provider plugin/.exec(message)
-      if (match) return fieldError(Number(match[1]), 'provider', 'errorProviderReserved')
+      if (match) return fieldError(Number(match[1]), 'provider', match[2] === 'openai-codex' ? 'errorProviderReserved' : 'errorProviderInUse')
       match = /^bindings\[(\d+)\]\.provider must differ from upstreamProvider/.exec(message)
       if (match) return fieldError(Number(match[1]), 'provider', 'errorProviderSame')
       match = /^duplicate bridge provider id "(.+)"$/.exec(message)
@@ -576,8 +580,8 @@ window.__ModuleLoader__.load({
       match = /^an adapter for provider "(.+)" is already registered$/.exec(message)
       if (match) {
         const index = bindings.findIndex((binding) => binding?.provider === match[1])
-        if (index >= 0) return fieldError(index, 'provider', 'errorProviderReserved')
-        return { message: t('errorProviderReserved'), field: null }
+        if (index >= 0) return fieldError(index, 'provider', 'errorProviderInUse')
+        return { message: t('errorProviderInUse'), field: null }
       }
       match = /^bindings\[(\d+)\]\.([A-Za-z0-9_]+) (?:must|is) /.exec(message)
       if (match) return fieldError(Number(match[1]), match[2], 'errorFieldInvalid')
@@ -849,6 +853,7 @@ window.__ModuleLoader__.load({
             const requestError = new Error(payload.error || `HTTP ${response.status}`)
             requestError.status = response.status
             requestError.code = payload.code
+            requestError.revision = typeof payload.revision === 'string' ? payload.revision : undefined
             throw requestError
           }
           let refreshed
@@ -905,12 +910,16 @@ window.__ModuleLoader__.load({
             }, 4000)
           }
         } catch (error) {
-          if (error?.status === 409 || error?.code === 'CONFLICT') {
+          const adapterCollision = error?.code === 'DUPLICATE_ADAPTER'
+            || /an adapter for provider .* is already registered/i.test(String(error?.message ?? ''))
+          if (!adapterCollision && (error?.status === 409 || error?.code === 'CONFLICT')) {
+            const rebased = typeof error?.revision === 'string' && error.revision.length > 0
             setState((previous) => ({
               ...previous,
               saving: false,
-              error: t('errorConflict'),
+              error: t(rebased ? 'errorConflictRebased' : 'errorConflict'),
               fieldError: null,
+              ...(rebased ? { serverRevision: error.revision } : {}),
             }))
             return
           }

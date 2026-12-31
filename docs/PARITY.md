@@ -2167,6 +2167,11 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.19 第五轮 swarm 审计与修复验收（2026-12-31）：
+  - 36 路并发专家子代理审计/对抗验证 0.2.18；宿主在高并发期间因内存压力重启一次（NRestarts=3），按低并发波次恢复关键审计与 9 路 TDD 修复/复核；报告在 /tmp/crb-r10/reports/。
+  - 已修复并验证：exec_command 硬链接保护补齐 commondir/外部 symlink gitdir/Landlock 额外根与 writable file bind/gitdir `.` 误保护；MultiAgentV2 子代理 guard 过度封禁与 review collab/V2 async 绕过；role 设置磁盘持久化+冷恢复与 root dispose 内存清理、spawn 路径/roster/env grant/config-layer/forward-role/V1 XML；output_item.done const/identity 回归；SSE chunk-array 线性扫描/line cap/空 chunk CRLF/非 2xx bounded 错误体/cancel；模型请求零 hook 快路径（938ms→2.9ms）+ MCP 配置签名热更新 + sweep owner/spill/env/compaction gate；attachments/fileUploads 按 binding 与 Codex session 作用域、history active surface/sidecar、image 准入与 codexHome；桥接 rowId 恢复/敏感 key/DSN/多 URL/legacy/revision/409/校验；系统技能锁 FIFO/损坏/live-pid 释放/所有权/stage；sidecar 字节上限/原子 mkdir、fork 内存预算、goal LRU；web HTML5 实体/barrier/formatting/script/CDATA/注释线性/搜索 citation；订阅错误脱敏/限长/abort/expires_in/Proxy 锁/Content-Encoding/1xx/SNI/request-id；packaging @local 拆分重写。
+  - 双宿主全量单测均 **1664/1664 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS。
+  - 0.2.19 仍保留的残余：RLite 插件指引仍宣传不存在工具；stock 多旧 catalog 仅替换最新、compaction-entry live carryover/媒体 carryover/token-budget reset carryover；MCP 名称净化碰撞、server `__`、knownServers、loader 激活/toolSearchOutput 与 mcpTools off loader/catalog；web DNS 解析私网/redirect 最终 URL、异步 readiness 首步、错误 error.info 与 GFM markdown；apply_patch mkdir 竞态、symlink Move、xattr/ACL/mode、非 Linux fallback 竞态、/tmp gitdir 保护缺口；桥接未知扩展字段/extraTools/env 持久化；模型 context per-binding catalog/compaction/token budget 与 tools binding 列表、null options/cache 性能；hooks agent/created/SubagentStart 零 hook 物化；goal/context 部分 unbounded 状态；live OOM 配置、明文网关 key 与备份、stale URL token、message-ops 日志；以上残余不应被解读为已修复。
 - 0.2.18 第四轮高并发审计与修复验收（2026-12-31）：
   - 40 路并行专家子代理完成 0.2.17 新改动回归、exec 硬链接、SSE/流式模糊、apply_patch、web/SSE 解析、桥接设置、技能/MCP/loader、状态锁与侧车、hooks 性能/OOM、模型目录、订阅网络、旧会话/compaction、真实宿主 E2E、安全红队、跨平台、live 状态与文档审计，报告在 /tmp/crb-r9/reports/（40 份 + 1 份复核），根代理逐条复核并 TDD 修复。
   - 已修复并验证：provider 热重载静态 import 兼容（本地 parseMcpLoaderName fallback，修复 0.2.17 线上 HMR 失败/provider 失活）；exec_command 受保护元数据硬链接别名扫描 + bwrap 只读绑定（Landlock fallback、普通/pnpm 硬链接可写）；apply_patch 物理父目录校验、approval 重试保护元数据 + 安全写入、macOS /dev/fd 回退、gitdir `.` 修正；默认 web_fetch 私网/loopback 尾点/IPv4-translated/NAT64/6to4；review/subagent/role 集中 handler guard 与 tool_search 过滤；流式 completed 元数据、added/done 身份、output_index 冲突/复用、message/web_search family、refusal、类型归一化、SSE 长行线性扫描与 per-event 上限；web HTML tokenizer 绕过/注释/实体/搜索截断/abort/readiness；桥接位置错配密钥、env/扩展 URL 查询脱敏、key 谓词/legacy、provider 豁免、models:[]、413 keepalive、source profile；技能唯一句柄/碰撞/role list+read/转义；MCP scoped 严格 fallback/dispose/guidance 闭合转义；per-session 状态释放/sidecar TTL/原子写/token-budget 双代保留/fork 上限；hooks 零 hook 短路/缓存/preset 增量/清理/sweep；模型 verbosity/自定义 compaction/token_budget/listing/picker。
@@ -2361,4 +2366,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1561 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1664 passing)

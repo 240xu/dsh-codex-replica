@@ -25,6 +25,16 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.19
+
+Fifth round: 36-way swarm audit and fixes (one host-memory restart, then recovery with bounded concurrency):
+
+- **Execution and security.** `exec_command` protected-hardlink scan now covers linked-worktree `commondir`, external gitdirs followed through symlinks, Landlock extra writable dirs/files, writable file binds, and fixes `gitdir: .` over-protection/DoS; MultiAgentV2 child tool guards fixed (V2 keeps recursive delegation/model list, non-fork children lose async user tools; review also blocks collab tools with consistent handler/tool_search policy); role settings persisted under `DSH_HOME` with cold-resume/restore and no dispose loss; spawn path overwrite/roster/env grant, config-layer role merge, forward-route role restrictions, V1 roster XML escaping and stale-lock `.steal` mutex fixed.
+- **Streaming and SSE.** Fixed `output_item.done` reuse branch const-assignment crash and identity-conflict block hijack; SSE rewritten to chunk-array incremental scanning (8 MiB comment line in 4 KiB chunks: 10.3s→67ms, half peak memory), aligned line/event caps, empty-chunk CRLF, bounded 64 KiB non-2xx error body with abort/idle races, and non-blocking reader.cancel.
+- **Hooks/state/packaging.** Model-request hooks gate on Codex preset + Pre/PostModelRequest presence before resolving transcripts (zero-hook 300 turns: 938ms→2.9ms, no shadow writes); `configFor` cache includes MCP runtime/env fields; dispose cleans sweep owners and SubagentStart spills; MCP hook env filters non-inheritable vars; compaction hook preset gate; sidecar atomic-write mkdir inside try, per-file/dir byte caps, fork snapshot sharing/8 MiB budget, goal LRU bounds; pack-npm rewrites split `@local` specifiers and fixes installed harness-utils resolution.
+- **Web/bridge/skills/images/subscription.** Web HTML5 full named/legacy/numeric-without-semicolon entities, barriers/active-formatting/script double-escape/foreign CDATA, linear comments, search source-overflow keeps citation; bridge restore matches rowId+provider (delete/swap fail-closed), sensitive-key/DSN/multi-URL/empty-value redaction, legacy cleanup, canonical revision, 409 rebase/duplicate adapter messages and validation; system-skills lock recovery for FIFO/corrupt/live-pid/foreign release/stale stages, mirror modes and legacy migration; image attachment wrappers scoped by enabled binding + Codex preset/session, history active surface/sidecar originals, binding catalog/review/Free admission, symlinked/nested codexHome; subscription error redaction/caps, JSON error sanitization, AbortError preservation, expires_in validation, stable Proxy lock, Content-Encoding layer/1xx header caps, trailing-dot SNI, request-id Unicode cleanup; model-request hint zero-hook fast path and HMR-safe fallbacks.
+- **Verification.** DSH 0.3.0-rc.3 / 0.4.0-rc.1: **1664/1664 PASS** both hosts; mock E2E 3/3 (4 flows); host matrix 90/90+1/1; main official parity (gpt-5.5) PASS; MCP parity (`mcp-baseline`, `classic-mcp-redaction`) PASS.
+
 ## What's new · v0.2.18
 
 Fourth round: 40 parallel expert audits, adversarial verification and fixes (0.2.17 regressions, live bridge hot-reload recovery and performance):
@@ -230,7 +240,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.18
+   @240xu/dsh-codex-replica@0.2.19
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -242,7 +252,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -251,7 +261,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -505,7 +515,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.19 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

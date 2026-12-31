@@ -64,6 +64,58 @@ function reloadFromDisk() {
   loadFromDisk(true)
 }
 
+function tryStealStaleLock(lock) {
+  const guard = `${lock}.steal`
+  let guardFd
+  try {
+    guardFd = openSync(guard, 'wx', 0o600)
+    writeSync(guardFd, JSON.stringify({ token: randomUUID(), pid: process.pid, createdAt: Date.now() }), null, 'utf8')
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      try {
+        if (Date.now() - statSync(guard).mtimeMs > LOCK_STALE_MS) {
+          const staleGuard = `${guard}.stale.${process.pid}.${randomUUID()}`
+          try {
+            renameSync(guard, staleGuard)
+            unlinkSync(staleGuard)
+          } catch {
+            /* Another waiter cleaned the stale guard. */
+          }
+        }
+      } catch {
+        /* Guard disappeared. */
+      }
+    }
+    return false
+  }
+  try {
+    let lockStats
+    try {
+      lockStats = statSync(lock)
+    } catch (error) {
+      return error?.code === 'ENOENT'
+    }
+    if (Date.now() - lockStats.mtimeMs <= LOCK_STALE_MS) return false
+    try {
+      const owner = JSON.parse(readFileSync(lock, 'utf8'))
+      if (typeof owner?.createdAt === 'number' && Date.now() - owner.createdAt <= LOCK_STALE_MS) return false
+    } catch {
+      /* Partial/legacy lock content: rely on mtime. */
+    }
+    const stale = `${lock}.stale.${process.pid}.${randomUUID()}`
+    try {
+      renameSync(lock, stale)
+      unlinkSync(stale)
+      return true
+    } catch (error) {
+      return error?.code === 'ENOENT'
+    }
+  } finally {
+    try { closeSync(guardFd) } catch { /* ignore */ }
+    try { unlinkSync(guard) } catch { /* ignore */ }
+  }
+}
+
 function acquireStateLock() {
   const file = subagentProxyStatePath()
   try {
@@ -99,23 +151,7 @@ function acquireStateLock() {
       }
     } catch (error) {
       if (error?.code !== 'EEXIST') return null
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
-          const stale = `${lock}.stale.${process.pid}.${randomUUID()}`
-          try {
-            renameSync(lock, stale)
-            unlinkSync(stale)
-            continue
-          } catch (stealError) {
-            // Another waiter moved/removed the stale lock; retry.
-            if (stealError?.code === 'ENOENT') continue
-          }
-        }
-      } catch (statError) {
-        // Lock disappeared between open and stat; retry.
-        if (statError?.code === 'ENOENT') continue
-        return null
-      }
+      if (tryStealStaleLock(lock)) continue
       if (Date.now() >= deadline) return null
       Atomics.wait(LOCK_SLEEP, 0, 0, LOCK_RETRY_MS)
     }

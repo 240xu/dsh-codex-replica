@@ -488,6 +488,54 @@ function readGitdirPointer(gitFile) {
   return target
 }
 
+function canonicalExistingDirectory(path) {
+  let canonical
+  try {
+    canonical = realpathSync.native(path)
+  } catch {
+    return undefined
+  }
+  try {
+    if (!statSync(canonical).isDirectory()) return undefined
+  } catch {
+    return undefined
+  }
+  return canonical
+}
+
+function readCommondirTarget(gitDir) {
+  const commondirFile = join(gitDir, 'commondir')
+  let raw
+  try {
+    const info = statSync(commondirFile)
+    if (!info.isFile() || info.size > GITDIR_POINTER_MAX_BYTES) return undefined
+    raw = readFileSync(commondirFile, 'utf8').trim()
+  } catch {
+    return undefined
+  }
+  if (raw.length === 0) return undefined
+  const resolved = isAbsolute(raw) ? raw : resolve(gitDir, raw)
+  return canonicalExistingDirectory(resolved)
+}
+
+// Physical metadata directories a `.git` gitfile refers to: its gitdir
+// (validated by HEAD, following symlinks) plus the linked-worktree commondir
+// target where config/hooks live.
+function gitfileMetadataDirs(gitFile, gitdir = readGitdirPointer(gitFile)) {
+  if (gitdir === undefined) return []
+  const canonicalGitdir = canonicalExistingDirectory(gitdir)
+  if (canonicalGitdir === undefined) return []
+  try {
+    lstatSync(join(canonicalGitdir, 'HEAD'))
+  } catch {
+    return []
+  }
+  const targets = [canonicalGitdir]
+  const commonDir = readCommondirTarget(canonicalGitdir)
+  if (commonDir !== undefined && !targets.includes(commonDir)) targets.push(commonDir)
+  return targets
+}
+
 function firstSymlinkComponent(root, target) {
   const rel = relative(root, target)
   if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined
@@ -529,6 +577,7 @@ function parseBwrapProfile(argv) {
     start = profileStart
   }
   const roots = []
+  const writableFiles = []
   let sawReadOnlyRoot = false
   let sawTmpfs = false
   let splitIndex = -1
@@ -585,7 +634,9 @@ function parseBwrapProfile(argv) {
       }
       if (info.isDirectory()) {
         if (!roots.includes(source)) roots.push(source)
-      } else if (!info.isFile()) {
+      } else if (info.isFile()) {
+        if (!writableFiles.includes(source)) writableFiles.push(source)
+      } else {
         throw carveoutError(`sandbox carveout: unsupported writable bwrap bind type ${source}`)
       }
     } else if (BWRAP_UNSUPPORTED_WRITABLE_OPTIONS.has(token)) {
@@ -615,7 +666,7 @@ function parseBwrapProfile(argv) {
   if (!sawTmpfs && !roots.includes('/') && !roots.includes('/tmp')) {
     throw carveoutError('sandbox carveout: unsupported bwrap layout: missing --tmpfs /tmp')
   }
-  return { splitIndex, roots }
+  return { splitIndex, roots, writableFiles }
 }
 
 function isBwrapLikeArgv(argv, prepared) {
@@ -694,6 +745,15 @@ function collectCandidates(roots) {
       const gitdir = readGitdirPointer(dotGit)
       if (gitdir !== undefined && roots.some((candidateRoot) => isInside(candidateRoot, gitdir))) {
         addCandidate(candidates, gitdir, firstSymlinkComponent(root, gitdir))
+      }
+      for (const target of gitfileMetadataDirs(dotGit, gitdir)) {
+        for (const candidateRoot of roots) {
+          if (candidateRoot === target) continue
+          if (isInside(candidateRoot, target)) {
+            addCandidate(candidates, target, firstSymlinkComponent(candidateRoot, target))
+            break
+          }
+        }
       }
     }
     for (const name of PROTECTED_METADATA_PATHS) {
@@ -1013,7 +1073,7 @@ function dedupeContainedPaths(paths, pruneAncestors) {
     && (pruneAncestors === undefined || !pruneAncestors.some((pruned) => isInside(other, pruned) && isInside(pruned, candidate)))))
 }
 
-async function scanProtectedMetadataHardlinkAliases(bindRoots) {
+async function scanProtectedMetadataHardlinkAliases(bindRoots, writableFiles = []) {
   if (process.platform !== 'linux') return []
   const hostRoots = expandPlanningRoots(bindRoots)
   // Mirror the carveout candidate list, plus valid `.git` gitfile targets
@@ -1033,17 +1093,12 @@ async function scanProtectedMetadataHardlinkAliases(bindRoots) {
       info = undefined
     }
     if (info?.isFile()) {
-      const gitdir = readGitdirPointer(dotGit)
-      if (gitdir !== undefined && !candidateMap.has(gitdir)) {
-        try {
-          const target = lstatSync(gitdir)
-          if (target.isDirectory() && !target.isSymbolicLink()) {
-            lstatSync(join(gitdir, 'HEAD'))
-            candidateMap.set(gitdir, undefined)
-          }
-        } catch {
-          // Not a usable gitdir: only the `.git` pointer file itself stays protected.
-        }
+      for (const target of gitfileMetadataDirs(dotGit)) {
+        if (candidateMap.has(target)) continue
+        // A gitdir/commondir equal to or containing a writable root would turn
+        // the whole workspace (or its parent) into protected metadata.
+        if (hostRoots.some((candidateRoot) => isInside(target, candidateRoot))) continue
+        candidateMap.set(target, undefined)
       }
     }
   }
@@ -1079,22 +1134,13 @@ async function scanProtectedMetadataHardlinkAliases(bindRoots) {
   const inumFilter = inodeNumbers.length <= INUM_FILTER_LIMIT
     ? ['(', ...inodeNumbers.flatMap((inode, index) => (index === 0 ? ['-inum', inode] : ['-o', '-inum', inode])), ')']
     : []
-  for (const root of dedupeContainedPaths(bindRoots, [...candidateMap.keys()])) {
-    const pruned = []
-    for (const candidatePath of candidateMap.keys()) {
-      if (candidatePath !== root && isInside(root, candidatePath)) pruned.push(candidatePath)
-    }
-    if (root === '/') pruned.push('/tmp')
-    const pruneArgs = []
-    for (const candidatePath of dedupeContainedPaths(pruned)) {
-      pruneArgs.push('-path', escapeFindPattern(candidatePath), '-prune', '-o')
-    }
+  const collectAliasEntries = async (target, pruneArgs) => {
     const output = await runFind([
-      root, '-xdev', ...pruneArgs,
+      target, '-xdev', ...pruneArgs,
       '-type', 'f', '-links', '+1', ...inumFilter,
       '-printf', '%D:%i\\0%p\\0',
-    ], `writable ${root}`)
-    for (const entry of parseFindInodePaths(output, `writable ${root}`)) {
+    ], `writable ${target}`)
+    for (const entry of parseFindInodePaths(output, `writable ${target}`)) {
       if (!protectedKeys.has(entry.key)) continue
       let info
       try {
@@ -1108,11 +1154,28 @@ async function scanProtectedMetadataHardlinkAliases(bindRoots) {
       aliasPaths.set(entry.path, { path: entry.path, dev: String(info.dev), ino: String(info.ino) })
     }
   }
+  for (const root of dedupeContainedPaths(bindRoots, [...candidateMap.keys()])) {
+    const pruned = []
+    for (const candidatePath of candidateMap.keys()) {
+      if (candidatePath !== root && isInside(root, candidatePath)) pruned.push(candidatePath)
+    }
+    if (root === '/') pruned.push('/tmp')
+    const pruneArgs = []
+    for (const candidatePath of dedupeContainedPaths(pruned)) {
+      pruneArgs.push('-path', escapeFindPattern(candidatePath), '-prune', '-o')
+    }
+    await collectAliasEntries(root, pruneArgs)
+  }
+  for (const file of [...new Set(writableFiles)]) {
+    if (typeof file !== 'string' || !isAbsolute(file)) continue
+    await collectAliasEntries(file, [])
+  }
   return [...aliasPaths.values()]
 }
 
 function carveoutBwrapArgv(argv, profile, options = {}) {
   const bindRoots = [...profile.roots]
+  const writableFiles = [...(profile.writableFiles ?? [])]
   const hostRoots = expandPlanningRoots(bindRoots)
   const symlinkCandidate = findFirstSymlinkCandidate(hostRoots)
   if (symlinkCandidate !== undefined) {
@@ -1299,7 +1362,10 @@ function carveoutBwrapArgv(argv, profile, options = {}) {
         if (String(aliasInfo.dev) !== String(alias.dev) || String(aliasInfo.ino) !== String(alias.ino)) {
           throw carveoutError(`cannot enforce sandbox read-only hardlink alias ${aliasPath}: inode changed during scan`)
         }
-        if (!profile.roots.some((root) => isInside(root, aliasPath))) {
+        if (
+          !profile.roots.some((root) => isInside(root, aliasPath))
+          && !writableFiles.includes(aliasPath)
+        ) {
           throw carveoutError(`cannot enforce sandbox read-only hardlink alias ${aliasPath}: outside writable roots`)
         }
         if (!specifications.some((spec) => spec.path === aliasPath)) {
@@ -1352,14 +1418,22 @@ export async function findProtectedMetadataHardlinkAliases(argv, options = {}) {
   if (process.platform !== 'linux') return []
   const profile = parseBwrapProfile(argv)
   let bindRoots
+  let writableFiles = []
   if (profile !== undefined) {
     bindRoots = [...profile.roots]
+    writableFiles = [...(profile.writableFiles ?? [])]
   } else if (options?.policy?.mode === 'workspace-write') {
-    bindRoots = resolveFallbackRoots(options.policy)
+    if (isLandlockArgv(argv, options.prepared)) {
+      const plan = resolveLandlockFallbackPlan(argv, options.policy)
+      bindRoots = plan.roots
+      writableFiles = plan.writableFiles ?? []
+    } else {
+      bindRoots = resolveFallbackRoots(options.policy)
+    }
   } else {
     return []
   }
-  return await scanProtectedMetadataHardlinkAliases(bindRoots)
+  return await scanProtectedMetadataHardlinkAliases(bindRoots, writableFiles)
 }
 
 /**

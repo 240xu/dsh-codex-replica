@@ -362,10 +362,25 @@ function layerRoles(agents, baseDir) {
     if (Array.isArray(raw.nickname_candidates)) {
       role.nickname_candidates = raw.nickname_candidates.filter((entry) => typeof entry === 'string')
     }
-    if (role.description === undefined) continue
     roles[name] = role
   }
   return roles
+}
+
+function mergeLayerRoles(base, overlay) {
+  const merged = { ...base }
+  for (const [key, value] of Object.entries(overlay)) {
+    if (key === 'name' || value === undefined) continue
+    merged[key] = value
+  }
+  // If an overlay points at an unreadable/invalid config_file, do not keep
+  // the base role's parsed config as if it were still active.
+  if (overlay.config_file !== undefined && overlay.unavailable === true) {
+    merged.unavailable = true
+    delete merged.config
+    delete merged.configText
+  }
+  return merged
 }
 
 export function formatAgentTypeDescription(roles) {
@@ -491,8 +506,12 @@ export function loadMultiAgentConfig(options = {}) {
   for (const layer of layers) {
     merged = mergeConfigObjects(merged, layer.parsed)
     for (const [name, role] of Object.entries(layerRoles(layer.parsed.agents, layer.dir))) {
-      userRoles.set(name, role)
+      const existing = userRoles.get(name)
+      userRoles.set(name, existing === undefined ? role : mergeLayerRoles(existing, role))
     }
+  }
+  for (const [name, role] of [...userRoles]) {
+    if (role.description === undefined) userRoles.delete(name)
   }
   const features = merged.features ?? {}
   const v2Raw = features.multi_agent_v2

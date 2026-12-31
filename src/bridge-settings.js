@@ -27,8 +27,21 @@ const DEFAULT_SUBSCRIPTION_BASE_URL = 'https://chatgpt.com/backend-api'
 const MODEL_LIST_TIMEOUT_MS = 2000
 const BRIDGE_MANAGED_PROVIDER_IDS = new Set(['codex-replica', 'codex-replica-subscription'])
 
+function canonicalRevisionString(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalRevisionString).join(',')}]`
+  if (value !== null && typeof value === 'object') {
+    const keys = Object.keys(value).sort()
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalRevisionString(value[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'null'
+}
+
 function bindingRevision(bindings) {
-  return createHash('sha256').update(JSON.stringify(bindings)).digest('hex').slice(0, 32)
+  return createHash('sha256').update(canonicalRevisionString(bindings)).digest('hex').slice(0, 32)
+}
+
+function bindingRowId(index) {
+  return `row-${index}`
 }
 
 function sendJson(res, status, payload, options = {}) {
@@ -275,7 +288,10 @@ async function describe(deps) {
   return {
     ok: true,
     writable: writableEditor(deps) !== undefined,
-    bindings: bindings.map((binding) => redactBindingForResponse(binding)),
+    bindings: bindings.map((binding, index) => ({
+      ...redactBindingForResponse(binding),
+      rowId: bindingRowId(index),
+    })),
     revision: bindingRevision(bindings),
     sources: await listSources(deps.ctx, new Set(bindings.map((binding) => binding.provider))),
     account: await subscriptionAccount(deps.ctx),
@@ -303,9 +319,20 @@ async function write(req, res, deps) {
     sendJson(res, 400, { ok: false, error: `at most ${MAX_BRIDGE_BINDINGS} bindings are allowed` })
     return
   }
+  const incomingRowIds = body.bindings.map((entry) => (
+    entry !== null && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.rowId === 'string'
+      ? entry.rowId
+      : undefined
+  ))
+  const incomingBindings = body.bindings.map((entry) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return entry
+    if (!Object.hasOwn(entry, 'rowId')) return entry
+    const { rowId: _rowId, ...rest } = entry
+    return rest
+  })
   let bindings
   try {
-    bindings = normalizeBindings({ bindings: body.bindings })
+    bindings = normalizeBindings({ bindings: incomingBindings })
   } catch (error) {
     sendJson(res, 400, { ok: false, error: error.message })
     return
@@ -391,8 +418,13 @@ async function write(req, res, deps) {
           throw conflict
         }
       }
-      const restored = bindings.map((binding) => {
-        const matching = currentBindings.find((candidate) => candidate.provider === binding.provider)
+      const restored = bindings.map((binding, index) => {
+        const rowId = incomingRowIds[index]
+        const matching = rowId === undefined
+          ? undefined
+          : currentBindings.find((candidate, candidateIndex) => (
+              bindingRowId(candidateIndex) === rowId && candidate.provider === binding.provider
+            ))
         return restoreRedactedBinding(binding, matching)
       })
       for (let index = 0; index < restored.length; index += 1) {
@@ -415,15 +447,18 @@ async function write(req, res, deps) {
     })
   } catch (error) {
     const message = String(error?.message ?? error)
+    const duplicateAdapter = /an adapter for provider .* is already registered|DUPLICATE_ADAPTER/.test(message)
     const status = Number.isInteger(error?.status)
       ? error.status
-      : /an adapter for provider .* is already registered|DUPLICATE_ADAPTER|override|overridden|higher layer|active|configuration|row/i.test(message)
+      : duplicateAdapter || /override|overridden|higher layer|active|configuration|row/i.test(message)
         ? 409
         : 500
     sendJson(res, status, {
       ok: false,
       error: message.slice(0, 500),
-      ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+      ...(duplicateAdapter
+        ? { code: 'DUPLICATE_ADAPTER' }
+        : typeof error?.code === 'string' ? { code: error.code } : {}),
       ...(typeof error?.currentRevision === 'string' ? { revision: error.currentRevision } : {}),
     })
     return
@@ -431,7 +466,10 @@ async function write(req, res, deps) {
   sendJson(res, 200, {
     ok: true,
     saved: true,
-    bindings: savedBindings.map((binding) => redactBindingForResponse(binding)),
+    bindings: savedBindings.map((binding, index) => ({
+      ...redactBindingForResponse(binding),
+      rowId: bindingRowId(index),
+    })),
     revision: bindingRevision(savedBindings),
   })
 }
@@ -464,6 +502,19 @@ const LEGACY_TOP_LEVEL_BINDING_FIELDS = new Set([
   'skillsInstructions',
   'deferTools',
   'captureFile',
+  'env',
+  'extraTools',
+  'webFetch',
+  'includeDshSkills',
+  'requirementsLayers',
+  'requirementsPath',
+  'catalogPath',
+  'codexProfile',
+  'modelCatalogJson',
+  'reviewModel',
+  'review_model',
+  'environmentTimezone',
+  'environment_timezone',
   'apiKey',
   'api_key',
   'apiKeyValue',

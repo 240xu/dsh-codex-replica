@@ -10,11 +10,14 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 
+export const PACKAGE_SPECIFIER = '@local/dsh-codex-replica'
+const PACKAGE_SEGMENTS = PACKAGE_SPECIFIER.split('/')
+
 export const REQUIRED_BUNDLES = [
   '@deepseek-ai/dsh-base',
   '@deepseek-ai/dsh-sdk-app',
   '@deepseek-ai/dsh-sdk-preset',
-  '@local/dsh-codex-replica',
+  PACKAGE_SPECIFIER,
 ]
 
 function fail(message) {
@@ -161,7 +164,7 @@ export async function prepareProfileDirectory({ profileDir, root }) {
     private: true,
     dependencies: {
       ...dependencies,
-      '@local/dsh-codex-replica': `link:${root}`,
+      [PACKAGE_SPECIFIER]: `link:${root}`,
     },
     dsh: {
       ...(isPlainObject(sourceManifest?.dsh) ? sourceManifest.dsh : {}),
@@ -176,7 +179,7 @@ export async function prepareProfileDirectory({ profileDir, root }) {
     await writeFile(join(profileDir, 'pnpm-workspace.yaml'), 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n')
   }
   const modulesDir = join(profileDir, 'node_modules')
-  const linkPath = join(modulesDir, '@local', 'dsh-codex-replica')
+  const linkPath = join(modulesDir, ...PACKAGE_SEGMENTS)
   await mkdir(dirname(linkPath), { recursive: true })
   await rm(linkPath, { recursive: true, force: true })
   await symlink(root, linkPath, 'dir')
@@ -185,17 +188,17 @@ export async function prepareProfileDirectory({ profileDir, root }) {
 
 export async function verifyProfileResolution({ profileDir, root }) {
   const repoReal = await realpath(root)
-  const linkPath = join(profileDir, 'node_modules', '@local', 'dsh-codex-replica')
+  const linkPath = join(profileDir, 'node_modules', ...PACKAGE_SEGMENTS)
   const resolvedLink = await realpath(linkPath)
   if (resolvedLink !== repoReal) {
-    fail(`temporary profile resolves @local/dsh-codex-replica to ${resolvedLink}, expected ${repoReal}`)
+    fail(`temporary profile resolves ${PACKAGE_SPECIFIER} to ${resolvedLink}, expected ${repoReal}`)
   }
   const requireFromProfile = createRequire(join(profileDir, 'package.json'))
   let providerEntry
   try {
-    providerEntry = requireFromProfile.resolve('@local/dsh-codex-replica/provider')
+    providerEntry = requireFromProfile.resolve(`${PACKAGE_SPECIFIER}/provider`)
   } catch (error) {
-    fail(`temporary profile cannot resolve @local/dsh-codex-replica/provider: ${error?.message ?? error}`)
+    fail(`temporary profile cannot resolve ${PACKAGE_SPECIFIER}/provider: ${error?.message ?? error}`)
   }
   const providerReal = await realpath(providerEntry)
   if (providerReal !== join(repoReal, 'src', 'provider-entry.js')) {
@@ -203,9 +206,9 @@ export async function verifyProfileResolution({ profileDir, root }) {
   }
   let manifestResolved
   try {
-    manifestResolved = requireFromProfile.resolve('@local/dsh-codex-replica/package.json')
+    manifestResolved = requireFromProfile.resolve(`${PACKAGE_SPECIFIER}/package.json`)
   } catch (error) {
-    fail(`temporary profile cannot resolve @local/dsh-codex-replica/package.json: ${error?.message ?? error}`)
+    fail(`temporary profile cannot resolve ${PACKAGE_SPECIFIER}/package.json: ${error?.message ?? error}`)
   }
   if (await realpath(manifestResolved) !== join(repoReal, 'package.json')) {
     fail('temporary profile manifest does not resolve to the current checkout')

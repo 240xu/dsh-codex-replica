@@ -20,11 +20,12 @@ const sourceProfile = resolve(process.env.CODEX_MOCK_PROFILE || join(homedir(), 
 const sdkDrive = join(root, 'scripts', 'sdk-drive.js')
 const mockMcpServer = join(root, 'scripts', 'mock-mcp-server.js')
 const mockMcpParityServer = join(root, 'scripts', 'mock-mcp-parity-server.js')
+const PACKAGE_SPECIFIER = '@local/dsh-codex-replica'
 const REQUIRED_BUNDLES = [
   '@deepseek-ai/dsh-base',
   '@deepseek-ai/dsh-sdk-app',
   '@deepseek-ai/dsh-sdk-preset',
-  '@local/dsh-codex-replica',
+  PACKAGE_SPECIFIER,
 ]
 
 function harnessTimeZone() {
@@ -188,7 +189,7 @@ async function prepareProfile(profileDir) {
     ...(sourceManifest ?? {}),
     name: 'dsh-profile-codesdk',
     private: true,
-    dependencies: { ...dependencies, '@local/dsh-codex-replica': `link:${root}` },
+    dependencies: { ...dependencies, [PACKAGE_SPECIFIER]: `link:${root}` },
     dsh: {
       ...(sourceManifest?.dsh && typeof sourceManifest.dsh === 'object' ? sourceManifest.dsh : {}),
       profile: {
@@ -202,7 +203,7 @@ async function prepareProfile(profileDir) {
     await writeFile(join(profileDir, 'pnpm-workspace.yaml'), 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n')
   }
   const modulesDir = join(profileDir, 'node_modules')
-  const linkPath = join(modulesDir, '@local', 'dsh-codex-replica')
+  const linkPath = join(modulesDir, ...PACKAGE_SPECIFIER.split('/'))
   await mkdir(dirname(linkPath), { recursive: true })
   await rm(linkPath, { recursive: true, force: true })
   await symlink(root, linkPath, 'dir')
@@ -274,7 +275,7 @@ function dshPatch({ gatewayUrl, model, effort, mcpServers = [] }) {
     model: ${model}
     reasoningEffort: ${effort}
 - id: codex-replica-bridge
-  name: '@local/dsh-codex-replica/provider'
+  name: '${PACKAGE_SPECIFIER}/provider'
   config:
     bindings:
       - provider: codex-replica

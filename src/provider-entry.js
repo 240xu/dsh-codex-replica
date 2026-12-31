@@ -8,6 +8,7 @@ import { normalizeBindings } from './bridge-config.js'
 import { registerBridgeSettingsRoutes } from './bridge-settings.js'
 import { createCodexForwardingAdapter } from './provider.js'
 import { createCodexResponsesAdapter } from './responses-transport.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   registerBridgeCatalogOptions,
   registerBridgeEnvironmentTimezone,
@@ -289,6 +290,7 @@ export function watchUpstreamRetryPolicy(ctx, handle, routes, adapter) {
 
 export function apply(ctx, config = {}) {
   const bindings = normalizeBindings(config)
+  const enabledBindings = bindings.filter((binding) => binding.enabled !== false)
   // Match official Codex startup before any provider request can render the
   // skills instructions block. Installation failures are swallowed inside
   // ensureCodexSystemSkills so provider registration still succeeds.
@@ -376,7 +378,94 @@ export function apply(ctx, config = {}) {
     })
   }
   // Capture original user-upload bytes before DSH normalizes the attachment.
-  if (typeof ctx.inject === 'function') {
+  // The host attachment services are shared by every preset in the profile at
+  // the top-level plugin row, so install these wrappers only when the bridge
+  // actually has an enabled binding and scope their behavior to Codex-preset
+  // sessions/calls. Non-Codex callers keep the host admission limits,
+  // validation, and MIME rejection.
+  const codexImageContext = new AsyncLocalStorage()
+  const readService = (name) => {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get(name) : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const sessionPreset = (session) => {
+    try {
+      const events = session?.snapshotEvents?.() ?? []
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index]
+        if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') {
+          return event.data.agentPreset
+        }
+      }
+    } catch {
+      // Preset metadata is best effort on minimal harnesses.
+    }
+    const header = session?.header
+    if (typeof header?.agentPreset === 'string' && header.agentPreset.length > 0) {
+      return header.agentPreset
+    }
+    return undefined
+  }
+  const hasSessionRoster = () => readService('agents') !== undefined || readService('sessions') !== undefined
+  const resolveSession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+    const agents = readService('agents')
+    const agent = agents?.get?.(sessionId)
+    if (agent?.session !== undefined && agent.session !== null) return agent.session
+    const sessions = readService('sessions')
+    return sessions?.get?.(sessionId)
+  }
+  const liveSessionList = () => {
+    const sessions = []
+    const seen = new Set()
+    const add = (session) => {
+      if (session === null || typeof session !== 'object') return
+      const key = session.id ?? session
+      if (seen.has(key)) return
+      seen.add(key)
+      sessions.push(session)
+    }
+    try {
+      const agents = readService('agents')
+      const list = agents?.list?.()
+      if (Array.isArray(list)) for (const agent of list) add(agent?.session)
+    } catch {
+      // Fall through to the sessions service.
+    }
+    try {
+      const sessionsService = readService('sessions')
+      const list = sessionsService?.list?.()
+      if (Array.isArray(list)) for (const session of list) add(session)
+    } catch {
+      // Best effort only.
+    }
+    return sessions
+  }
+  const isCodexUploadSession = (sessionId) => {
+    // Minimal harnesses without session services keep the legacy Codex path.
+    if (!hasSessionRoster()) return true
+    const session = resolveSession(sessionId)
+    if (session === undefined) return false
+    return sessionPreset(session) === 'codex'
+  }
+  const isCodexCallContext = () => {
+    const scoped = codexImageContext.getStore()
+    if (scoped === true) return true
+    if (scoped === false) return false
+    if (!hasSessionRoster()) return true
+    const sessions = liveSessionList()
+    if (sessions.length === 0) return false
+    return sessions.every((session) => sessionPreset(session) === 'codex')
+  }
+  const hasCodexImageRef = (content) => Array.isArray(content) && content.some((part) =>
+    part?.type === 'image'
+    && part.attachment !== null
+    && typeof part.attachment === 'object'
+    && (typeof part.attachment.codexImageKey === 'string' || typeof part.attachment.codexClientPath === 'string'))
+  if (enabledBindings.length > 0 && typeof ctx.inject === 'function') {
     ctx.inject(['attachments'], (attCtx) => {
       const store = attCtx.attachments
       if (store === undefined || typeof store.saveImages !== 'function') return
@@ -385,9 +474,11 @@ export function apply(ctx, config = {}) {
       const originalAdmitPromptContent = typeof store.admitPromptContent === 'function' ? store.admitPromptContent : undefined
       const wrappedSaveImages = async function (inputs) {
         if (!Array.isArray(inputs) || inputs.length === 0) return originalSaveImages.call(store, inputs)
+        if (!isCodexCallContext()) return originalSaveImages.call(store, inputs)
         return admitImageCandidates({ store, originalSaveImages, inputs })
       }
       const wrappedSaveImage = async function (input) {
+        if (!isCodexCallContext()) return originalSaveImage.call(store, input)
         const detected = sniffImageMediaType(input?.data)
         const normalized = detected !== undefined && detected !== input?.mediaType ? { ...input, mediaType: detected } : input
         const rawName = typeof input?.name === 'string' ? input.name : undefined
@@ -398,8 +489,14 @@ export function apply(ctx, config = {}) {
       }
       const wrappedAdmitPromptContent = async function (content) {
         if (!Array.isArray(content)) return originalAdmitPromptContent.call(store, content)
+        const codex = codexImageContext.getStore() === true
+          || hasCodexImageRef(content)
+          || (codexImageContext.getStore() !== false && isCodexCallContext())
+        if (!codex) return codexImageContext.run(false, () => originalAdmitPromptContent.call(store, content))
         const hasStoredImage = content.some((part) => part?.type === 'image' && 'attachment' in part)
-        if (!hasStoredImage) return originalAdmitPromptContent.call(store, content)
+        if (!hasStoredImage) {
+          return codexImageContext.run(true, () => originalAdmitPromptContent.call(store, content))
+        }
         // Host admitPromptContent pre-checks the combined stored+encoded count
         // and aggregate bytes against maxImagesPerMessage/maxMessageImageBytes
         // before reaching saveImages. Admit encoded parts through the original
@@ -409,7 +506,7 @@ export function apply(ctx, config = {}) {
         const encodedParts = content.filter((part) => part?.type === 'image' && !('attachment' in part))
         const admittedEncoded = encodedParts.length === 0
           ? []
-          : await originalAdmitPromptContent.call(store, encodedParts)
+          : await codexImageContext.run(true, () => originalAdmitPromptContent.call(store, encodedParts))
         let next = 0
         return content.map((part) => {
           if (part?.type === 'text') return { type: 'text', text: part.text }
@@ -434,15 +531,18 @@ export function apply(ctx, config = {}) {
       if (typeof attCtx.effect === 'function') attCtx.effect(() => restore, 'codex-replica: capture user image originals')
     })
   }
-  if (typeof ctx.inject === 'function') {
+  if (enabledBindings.length > 0 && typeof ctx.inject === 'function') {
     ctx.inject(['fileUploads'], (uploadCtx) => {
       const fileUploads = uploadCtx.fileUploads
       if (fileUploads === undefined || typeof fileUploads.uploadImageStream !== 'function') return
       const originalUploadImageStream = fileUploads.uploadImageStream
       const wrappedUploadImageStream = async function (request) {
+        if (!isCodexUploadSession(request?.sessionId)) {
+          return codexImageContext.run(false, () => originalUploadImageStream.call(this, request))
+        }
         const declared = typeof request?.mediaType === 'string' ? request.mediaType : ''
         if (ACCEPTED_IMAGE_MEDIA_TYPES.has(declared)) {
-          return originalUploadImageStream.call(this, request)
+          return codexImageContext.run(true, () => originalUploadImageStream.call(this, request))
         }
         // The host rejects declared MIME types outside imageLimits.mediaTypes
         // before reading bytes or calling the chunked saveImages wrapper. Peek
@@ -450,12 +550,12 @@ export function apply(ctx, config = {}) {
         // stream under a supported declaration: valid images are corrected to
         // their sniffed MIME; unsupported bytes become the official placeholder.
         const peeked = await sniffUploadedStream(request)
-        if (peeked === undefined) return originalUploadImageStream.call(this, request)
-        return originalUploadImageStream.call(this, {
+        if (peeked === undefined) return codexImageContext.run(true, () => originalUploadImageStream.call(this, request))
+        return codexImageContext.run(true, () => originalUploadImageStream.call(this, {
           ...request,
           data: peeked.replay,
           mediaType: peeked.detected ?? 'image/png',
-        })
+        }))
       }
       fileUploads.uploadImageStream = wrappedUploadImageStream
       const restoreUploads = () => {

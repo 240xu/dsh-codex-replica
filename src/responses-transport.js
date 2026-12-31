@@ -72,6 +72,7 @@ import {
 } from './token-budget-runtime.js'
 import { resolveModelCompactionProfile } from './compaction-policy.js'
 import { customInstructionsTemplate, snapshotModelCatalog } from './model-catalog.js'
+import * as hooksModule from './hooks.js'
 import { resolveTranscriptPath, runModelRequestHook } from './hooks.js'
 import {
   currentTurnNumber as currentHookTurnNumber,
@@ -452,6 +453,11 @@ function parseMcpLoaderName(name, knownServers = []) {
   const sanitized = String(server).replace(/[^A-Za-z0-9_]/g, '_') || '_'
   return { server, namespace: `mcp__${sanitized}`, member: 'load_tools', rawMember: 'load_tools', loader: true }
 }
+
+// Optional for hot reload: an older cached hooks.js may not export this yet.
+const planModelRequestHooks = typeof hooksModule.planModelRequestHooks === 'function'
+  ? hooksModule.planModelRequestHooks
+  : (ctx, options = {}) => ({ active: true, config: undefined, hasPre: true, hasPost: true, session: options.session })
 
 function mcpToolsAllowed(tools, config = {}) {
   if (mcpToolMode(config) === 'off') return []
@@ -4375,6 +4381,8 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
   }
   const baseCatalogOptions = catalogOptionsFor(config)
+  const hadCustomCatalog = baseCatalogOptions.modelCatalogJson !== undefined
+    || baseCatalogOptions.catalogPath !== undefined
   const pinnedCatalog = snapshotModelCatalog(baseCatalogOptions)
   const catalogOptions = { ...baseCatalogOptions, modelCatalogJson: pinnedCatalog }
   config = { ...config, modelCatalogJson: pinnedCatalog }
@@ -4676,14 +4684,6 @@ export async function* streamResponses(ctx, options, config = {}) {
   if (config.hooksEnabled === true && options.sessionId !== undefined && !isAuxiliaryRequestPurpose(options.purpose)) {
     try {
       const sessionKey = String(options.sessionId)
-      const sessionState = ensureSessionState(config, sessionKey)
-      const turnId = sessionState.turnId
-      const previousState = sessionState.modelRequestState
-      const reuse = previousState !== undefined && previousState.turnId === turnId && previousState.failed === true
-      const modelRequest = reuse ? previousState : { requestId: randomUUID(), turnId, attempts: 0, failed: false }
-      modelRequest.attempts = (Number.isSafeInteger(modelRequest.attempts) ? modelRequest.attempts : 0) + 1
-      modelRequest.failed = false
-      sessionState.modelRequestState = modelRequest
       const agent = findAgentForModelHook(ctx, sessionKey)
       const header = sessionHeader ?? session?.header
       const subagent = header?.origin === 'subagent'
@@ -4693,15 +4693,6 @@ export async function* streamResponses(ctx, options, config = {}) {
       const hookModel = typeof options.model === 'string' && options.model.length > 0
         ? options.model
         : (config.hookModel ?? '')
-      const transcriptPath = await resolveTranscriptPath(ctx, sessionKey, {
-        ...hookConfigCapture,
-        trustProject: config.hooksTrustProject === true,
-        hookOutputDir: config.hookOutputDir,
-        cwd: hookCwd,
-        model: hookModel,
-        session,
-        permissionMode: policy?.approval === 'never' ? 'bypassPermissions' : 'default',
-      })
       const hookOptions = {
         ...hookConfigCapture,
         enabled: true,
@@ -4715,31 +4706,68 @@ export async function* streamResponses(ctx, options, config = {}) {
         session,
         agent,
       }
-      const baseInput = {
-        kind: options.purpose === 'compaction' ? 'foreground_compaction' : 'sampling',
-        requestId: modelRequest.requestId,
-        attemptNumber: modelRequest.attempts,
-        sessionId: rootId,
+      // Resolve the shadow transcript only when a Pre/PostModelRequest hook
+      // can actually run for a Codex-preset session.
+      const hookPlan = planModelRequestHooks(ctx, {
+        ...hookOptions,
+        sessionId: sessionKey,
         threadId: sessionKey,
-        turnId,
         cwd: hookCwd,
-        transcriptPath,
-        model: hookModel,
-        ...(subagent ? { agentId: sessionKey, agentType: 'default' } : {}),
+      })
+      // Custom model catalogs keep the shadow transcript materialized even
+      // with no model hooks, preserving catalog snapshot semantics.
+      const customCatalogShadow = hadCustomCatalog && config.hooksBypassTrust !== true
+      if (hookPlan.active || customCatalogShadow) {
+        const sessionState = ensureSessionState(config, sessionKey)
+        const turnId = sessionState.turnId
+        const previousState = sessionState.modelRequestState
+        const reuse = previousState !== undefined && previousState.turnId === turnId && previousState.failed === true
+        const modelRequest = reuse ? previousState : { requestId: randomUUID(), turnId, attempts: 0, failed: false }
+        modelRequest.attempts = (Number.isSafeInteger(modelRequest.attempts) ? modelRequest.attempts : 0) + 1
+        modelRequest.failed = false
+        sessionState.modelRequestState = modelRequest
+        hookOptions.config = hookPlan.config
+        const baseInput = {
+          kind: options.purpose === 'compaction' ? 'foreground_compaction' : 'sampling',
+          requestId: modelRequest.requestId,
+          attemptNumber: modelRequest.attempts,
+          sessionId: rootId,
+          threadId: sessionKey,
+          turnId,
+          cwd: hookCwd,
+          model: hookModel,
+          ...(subagent ? { agentId: sessionKey, agentType: 'default' } : {}),
+        }
+        modelHook = {
+          sessionState,
+          modelRequest,
+          hookOptions,
+          baseInput,
+          hasPre: hookPlan.hasPre,
+          hasPost: hookPlan.hasPost,
+          outcome: undefined,
+          dispatched: false,
+          latestResponseId: null,
+          latestUsage: undefined,
+          responseOutput: undefined,
+          session,
+        }
+        if (hookPlan.hasPre || customCatalogShadow) {
+          const transcriptPath = await resolveTranscriptPath(ctx, sessionKey, {
+            ...hookConfigCapture,
+            trustProject: config.hooksTrustProject === true,
+            hookOutputDir: config.hookOutputDir,
+            cwd: hookCwd,
+            model: hookModel,
+            session,
+            permissionMode: policy?.approval === 'never' ? 'bypassPermissions' : 'default',
+          })
+          baseInput.transcriptPath = transcriptPath
+          if (hookPlan.hasPre) {
+            await runModelRequestHook(ctx, { ...baseInput, event: 'PreModelRequest' }, hookOptions)
+          }
+        }
       }
-      modelHook = {
-        sessionState,
-        modelRequest,
-        hookOptions,
-        baseInput,
-        outcome: undefined,
-        dispatched: false,
-        latestResponseId: null,
-        latestUsage: undefined,
-        responseOutput: undefined,
-        session,
-      }
-      await runModelRequestHook(ctx, { ...baseInput, event: 'PreModelRequest' }, hookOptions)
     } catch {
       modelHook = undefined
     }
@@ -4768,27 +4796,29 @@ export async function* streamResponses(ctx, options, config = {}) {
       ? { status: 'cancelled', error: null, tokenUsage: null, responseId: null }
       : { status: 'failed', error: 'model request failed', tokenUsage: null, responseId: null })
     try {
-      let postTranscriptPath = modelHook.baseInput.transcriptPath
-      try {
-        postTranscriptPath = await resolveTranscriptPath(ctx, modelHook.baseInput.threadId, {
-          ...hookConfigCapture,
-          trustProject: config.hooksTrustProject === true,
-          hookOutputDir: config.hookOutputDir,
-          cwd: modelHook.baseInput.cwd,
-          model: modelHook.baseInput.model,
-          session: modelHook.hookOptions.session,
-          pendingResponseItems: outcome.status === 'completed' ? modelHook.responseOutput : undefined,
-          responseId: outcome.responseId ?? undefined,
-        })
-      } catch {
-        // Keep the PreModelRequest path if rematerialization fails.
+      if (modelHook.hasPost !== false) {
+        let postTranscriptPath = modelHook.baseInput.transcriptPath
+        try {
+          postTranscriptPath = await resolveTranscriptPath(ctx, modelHook.baseInput.threadId, {
+            ...hookConfigCapture,
+            trustProject: config.hooksTrustProject === true,
+            hookOutputDir: config.hookOutputDir,
+            cwd: modelHook.baseInput.cwd,
+            model: modelHook.baseInput.model,
+            session: modelHook.hookOptions.session,
+            pendingResponseItems: outcome.status === 'completed' ? modelHook.responseOutput : undefined,
+            responseId: outcome.responseId ?? undefined,
+          })
+        } catch {
+          // Keep the PreModelRequest path if rematerialization fails.
+        }
+        await runModelRequestHook(ctx, {
+          ...modelHook.baseInput,
+          event: 'PostModelRequest',
+          ...outcome,
+          transcriptPath: postTranscriptPath,
+        }, modelHook.hookOptions)
       }
-      await runModelRequestHook(ctx, {
-        ...modelHook.baseInput,
-        event: 'PostModelRequest',
-        ...outcome,
-        transcriptPath: postTranscriptPath,
-      }, modelHook.hookOptions)
     } finally {
       if (modelHook.sessionState?.modelRequestState === modelHook.modelRequest) {
         modelHook.modelRequest.failed = outcome.status === 'failed'
@@ -4919,13 +4949,58 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     return
   }
+  let abortReject
+  const abortPromise = new Promise((_, reject) => { abortReject = reject })
+  abortPromise.catch(() => {})
+  const onAbort = () => {
+    abortReject(Object.assign(new Error(idleTimedOut ? 'stream idle timeout' : 'aborted'), { name: 'AbortError' }))
+  }
+  combinedSignal.addEventListener('abort', onAbort, { once: true })
+  if (combinedSignal.aborted) onAbort()
+  const cleanupAbort = () => {
+    combinedSignal.removeEventListener('abort', onAbort)
+  }
   if (!response.ok) {
     let text = ''
     try {
-      text = await response.text()
+      const errorReader = response.body?.getReader?.()
+      if (errorReader !== undefined) {
+        const errorDecoder = new TextDecoder()
+        const parts = []
+        const maxErrorBodyBytes = 64 * 1024
+        let totalBytes = 0
+        try {
+          while (totalBytes < maxErrorBodyBytes) {
+            const { value, done } = await Promise.race([errorReader.read(), abortPromise])
+            if (done) break
+            if (value === undefined || value === null) continue
+            if (typeof value === 'string') {
+              const encoded = Buffer.from(value, 'utf8')
+              const remaining = maxErrorBodyBytes - totalBytes
+              const slice = encoded.length > remaining ? encoded.subarray(0, remaining) : encoded
+              parts.push(errorDecoder.decode(slice, { stream: true }))
+              totalBytes += slice.length
+              if (slice.length < encoded.length) break
+              continue
+            }
+            const remaining = maxErrorBodyBytes - totalBytes
+            const view = value.byteLength > remaining ? value.subarray(0, remaining) : value
+            parts.push(errorDecoder.decode(view, { stream: true }))
+            totalBytes += view.byteLength
+          }
+          parts.push(errorDecoder.decode())
+          text = parts.join('')
+        } finally {
+          try { errorReader.cancel().catch(() => {}) } catch { /* ignore */ }
+        }
+      } else {
+        text = await Promise.race([response.text(), abortPromise])
+      }
+      if (typeof text !== 'string') text = String(text ?? '')
     } catch {
       // The caller's abort or the idle timer may cancel a stalled error body.
     }
+    cleanupAbort()
     clearIdle()
     if (options.signal?.aborted) {
       yield failChunk('aborted', options.signal)
@@ -5621,7 +5696,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       })
     } else if (type === 'response.output_item.done') {
       const item = event.item
-      const outputIndex = resolveEventOutputIndex(event, item, { forNewItem: true, completion: true })
+      let outputIndex = resolveEventOutputIndex(event, item, { forNewItem: true, completion: true })
       rememberItemIndex(item, outputIndex)
       rememberOutputOrder(item, outputIndex)
       if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
@@ -5637,7 +5712,11 @@ export async function* streamResponses(ctx, options, config = {}) {
       }
       let block = blocks.get(outputIndex)
       const doneKind = outputKindForItem(item)
-      if (block !== undefined && (block.closed || (doneKind !== undefined && block.kind !== doneKind))) {
+      const identityConflict = block !== undefined && item !== null && typeof item === 'object'
+        && block.item !== null && typeof block.item === 'object'
+        && ((typeof item.id === 'string' && item.id.length > 0 && typeof block.item.id === 'string' && block.item.id.length > 0 && item.id !== block.item.id)
+          || (typeof item.call_id === 'string' && item.call_id.length > 0 && typeof block.item.call_id === 'string' && block.item.call_id.length > 0 && item.call_id !== block.item.call_id))
+      if (block !== undefined && (block.closed || identityConflict || (doneKind !== undefined && block.kind !== doneKind))) {
         outputIndex = nextFreeOutputIndex()
         rememberItemIndex(item, outputIndex)
         rememberOutputOrder(item, outputIndex)
@@ -5786,20 +5865,12 @@ export async function* streamResponses(ctx, options, config = {}) {
 
   const reader = response.body?.getReader()
   if (reader === undefined) {
+    cleanupAbort()
     clearIdle()
     yield failChunk('Responses returned no body', options.signal, { streamClosed: true })
     return
   }
-  let abortReject
-  const abortPromise = new Promise((_, reject) => { abortReject = reject })
-  abortPromise.catch(() => {})
-  const onAbort = () => {
-    abortReject(Object.assign(new Error(idleTimedOut ? 'stream idle timeout' : 'aborted'), { name: 'AbortError' }))
-  }
-  combinedSignal.addEventListener('abort', onAbort, { once: true })
-  if (combinedSignal.aborted) onAbort()
   const decoder = new TextDecoder()
-  let buffer = ''
   let dataLines = []
   let dataLineBytes = 0
   let pendingCrLf = false
@@ -5843,91 +5914,98 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     return false
   }
-  const consumeLine = (rawLine) => {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    if (line === '') {
+  const SSE_LINE_CAP_SLACK_BYTES = 64 * 1024
+  const maxLineBytes = sseMaxEventBytes + SSE_LINE_CAP_SLACK_BYTES
+  let lineParts = []
+  let lineHead = ''
+  let lineBytes = 0
+  const finishLine = () => {
+    if (lineParts.length === 0) {
       if (dataLines.length === 0) return false
       const data = dataLines.join('\n')
       dataLines = []
       dataLineBytes = 0
       return dispatch(data)
     }
-    if (line.startsWith('data:')) {
-      const data = line.slice(5).trimStart()
-      dataLineBytes += Buffer.byteLength(data, 'utf8') + (dataLines.length > 0 ? 1 : 0)
-      if (dataLineBytes > sseMaxEventBytes) throw new Error('Responses SSE event exceeds the maximum allowed size')
-      dataLines.push(data)
-    }
+    if (!lineHead.startsWith('data:')) return false
+    const line = lineParts.join('')
+    const data = line.startsWith('data: ') ? line.slice(6) : line.slice(5)
+    dataLineBytes += Buffer.byteLength(data, 'utf8') + (dataLines.length > 0 ? 1 : 0)
+    if (dataLineBytes > sseMaxEventBytes) throw new Error('Responses SSE event exceeds the maximum allowed size')
+    dataLines.push(data)
     return false
   }
-  let lineScanOffset = 0
-  const maxLineChars = Math.max(sseMaxEventBytes * 2, 2_000_000)
-  const nextLine = (final = false) => {
-    if (buffer.length === 0) return null
-    let index = -1
-    for (let position = lineScanOffset; position < buffer.length; position += 1) {
-      if (buffer[position] === '\n' || buffer[position] === '\r') {
-        index = position
+  const appendLinePiece = (piece) => {
+    if (piece.length === 0) return
+    lineParts.push(piece)
+    lineBytes += Buffer.byteLength(piece, 'utf8')
+    if (lineHead.length < 6) lineHead = (lineHead + piece).slice(0, 6)
+    if (lineHead.startsWith('data:')) {
+      const skipLeadingSpace = lineHead.length >= 6 && lineHead[5] === ' '
+      const payloadBytes = Math.max(0, lineBytes - 5 - (skipLeadingSpace ? 1 : 0))
+      const eventBytes = dataLineBytes + (dataLines.length > 0 ? 1 : 0) + payloadBytes
+      if (eventBytes > sseMaxEventBytes) throw new Error('Responses SSE event exceeds the maximum allowed size')
+    }
+    if (lineBytes > maxLineBytes) throw new Error('Responses SSE line exceeds the maximum allowed size')
+  }
+  function* processText(text, final) {
+    let position = 0
+    if (pendingCrLf && text.length > 0) {
+      if (text[0] === '\n') position = 1
+      pendingCrLf = false
+    }
+    while (position < text.length && !finished && !stop) {
+      let index = -1
+      for (let cursor = position; cursor < text.length; cursor += 1) {
+        const code = text.charCodeAt(cursor)
+        if (code === 10 || code === 13) {
+          index = cursor
+          break
+        }
+      }
+      if (index === -1) {
+        appendLinePiece(text.slice(position))
+        break
+      }
+      if (index > position) appendLinePiece(text.slice(position, index))
+      const ended = finishLine()
+      lineParts = []
+      lineHead = ''
+      lineBytes = 0
+      let next = index + 1
+      if (text[index] === '\r') {
+        if (next === text.length && !final) {
+          // Treat a trailing CR as a line break immediately so CR-only streams do
+          // not stall waiting for a byte; a leading LF in the next chunk is
+          // consumed as the second half of CRLF.
+          pendingCrLf = true
+        } else if (text[next] === '\n') {
+          next += 1
+        }
+      }
+      position = next
+      while (chunks.length > 0) yield chunks.shift()
+      if (ended) {
+        stop = true
         break
       }
     }
-    if (index === -1) {
-      lineScanOffset = buffer.length
-      if (buffer.length > maxLineChars) throw new Error('Responses SSE line exceeds the maximum allowed size')
-      return null
-    }
-    let next = index + 1
-    if (buffer[index] === '\r') {
-      if (next === buffer.length && !final) {
-        // Treat a trailing CR as a line break immediately so CR-only streams do
-        // not stall waiting for a byte; a leading LF in the next chunk is
-        // consumed as the second half of CRLF.
-        pendingCrLf = true
-      } else if (buffer[next] === '\n') {
-        next += 1
-      }
-    }
-    const line = buffer.slice(0, index)
-    buffer = buffer.slice(next)
-    lineScanOffset = 0
-    return line
   }
   try {
     while (!finished && !stop) {
       const { value, done } = await Promise.race([reader.read(), abortPromise])
       if (done) break
       resetIdle()
-      buffer += decoder.decode(value, { stream: true })
-      if (pendingCrLf) {
-        if (buffer.startsWith('\n')) buffer = buffer.slice(1)
-        pendingCrLf = false
-        lineScanOffset = 0
-      }
-      let line
-      while (!finished && (line = nextLine(false)) !== null) {
-        const ended = consumeLine(line)
-        while (chunks.length > 0) yield chunks.shift()
-        if (ended) {
-          stop = true
-          break
-        }
-      }
+      yield* processText(decoder.decode(value, { stream: true }), false)
       if (stop || finished) break
     }
     if (!stop && !finished) {
-      buffer += decoder.decode()
-      let line
-      while (!finished && (line = nextLine(true)) !== null) {
-        const ended = consumeLine(line)
-        while (chunks.length > 0) yield chunks.shift()
-        if (ended) {
-          stop = true
-          break
-        }
-      }
-      if (!stop && !finished && buffer.length > 0) {
-        const ended = consumeLine(buffer)
-        buffer = ''
+      yield* processText(decoder.decode(), true)
+      if (!stop && !finished && lineParts.length > 0) {
+        const ended = finishLine()
+        lineParts = []
+        lineHead = ''
+        lineBytes = 0
         while (chunks.length > 0) yield chunks.shift()
         if (ended) stop = true
       }
@@ -5952,8 +6030,8 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
   } finally {
     clearIdle()
-    combinedSignal.removeEventListener('abort', onAbort)
-    await reader.cancel().catch(() => {})
+    cleanupAbort()
+    try { reader.cancel().catch(() => {}) } catch { /* ignore */ }
   }
   } finally {
     await finishModelRequestHook()

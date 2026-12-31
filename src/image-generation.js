@@ -15,10 +15,12 @@ import { fileURLToPath } from 'node:url'
 import { codexUserAgent } from './codex-headers.js'
 import { attributionUserAgentFor, mergeUserAgentAttribution } from './host-attribution.js'
 import { redactSecrets } from './redaction.js'
-import { rememberImageOriginal, isImageOriginalPreservable } from './image-originals.js'
+import { recallImageRecord, rememberImageOriginal, isImageOriginalPreservable } from './image-originals.js'
 import { parentModelFromAgent } from './agent-models.js'
 import { profileFor } from './model-profiles.js'
 import {
+  getBridgeCatalogOptions,
+  getConfiguredReviewModel,
   resolveAgentProvider,
   subscriptionProviderConfig,
 } from './preset-config.js'
@@ -30,6 +32,8 @@ import {
   resolveSubscriptionAuth,
   resolveSubscriptionProxy,
   accountPlanFromAccessToken,
+  sanitizeJsonParseErrorMessage,
+  SUBSCRIPTION_VAULT_KEY,
 } from './subscription-auth.js'
 import {
   isSubagentHeader,
@@ -149,9 +153,123 @@ function profileOptions(config = {}) {
   return {
     ...(config.codexHome === undefined ? {} : { codexHome: config.codexHome }),
     ...(config.modelCatalogJson === undefined ? {} : { modelCatalogJson: config.modelCatalogJson }),
+    ...(config.catalogPath === undefined ? {} : { catalogPath: config.catalogPath }),
     ...(config.codexProfile === undefined ? {} : { codexProfile: config.codexProfile }),
     ...(config.env === undefined ? {} : { env: config.env }),
   }
+}
+
+const imageGenerationPlans = new Map()
+
+function imageGenerationPlanKeys(agent) {
+  const keys = []
+  if (agent?.id !== undefined && agent?.id !== null) keys.push(`agent:${String(agent.id)}`)
+  const sessionId = agent?.session?.id
+  if (sessionId !== undefined && sessionId !== null) keys.push(`session:${String(sessionId)}`)
+  return keys
+}
+
+function rememberImageGenerationPlan(agent, planType) {
+  if (typeof planType !== 'string' || planType.length === 0) return
+  for (const key of imageGenerationPlanKeys(agent)) imageGenerationPlans.set(key, planType)
+}
+
+function cachedImageGenerationPlan(agent) {
+  for (const key of imageGenerationPlanKeys(agent)) {
+    const plan = imageGenerationPlans.get(key)
+    if (plan !== undefined) return plan
+  }
+  return undefined
+}
+
+export function clearImageGenerationPlanCache() {
+  imageGenerationPlans.clear()
+}
+
+// Best-effort synchronous-admission cache: decode the active subscription
+// vault access token so the tool root can hide imagegen for Free accounts
+// before the first turn. Never refreshes over the network.
+export async function refreshImageGenerationAccountPlan(ctx, agent, config = {}) {
+  const provider = resolveAgentProvider(agent)
+  if (provider === undefined) return undefined
+  const credentials = ctx?.get?.('credentials')
+  if (credentials === undefined || credentials === null || typeof credentials.readRecord !== 'function') return undefined
+  try {
+    const record = await credentials.readRecord(SUBSCRIPTION_VAULT_KEY)
+    const payload = record?.payload
+    if (payload === null || typeof payload !== 'object' || !Array.isArray(payload.accounts)) return undefined
+    const account = payload.accounts.find((candidate) => candidate?.id === payload.activeId)
+      ?? payload.accounts.find((candidate) => typeof candidate?.credential?.access === 'string')
+    const access = account?.credential?.access
+    if (typeof access !== 'string' || access.length === 0) return undefined
+    const planType = accountPlanFromAccessToken(access)
+    if (planType === undefined) return undefined
+    rememberImageGenerationPlan(agent, planType)
+    return planType
+  } catch {
+    return undefined
+  }
+}
+
+function foldSurfaceEvents(events) {
+  const active = new Map()
+  let index = 0
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue
+    const key = Number.isInteger(event.seq) ? event.seq : `order:${index}`
+    index += 1
+    const op = event.surfaceOp
+    if (op !== undefined && op !== 'append' && op?.op === 'replace'
+      && Number.isInteger(op.startSeq) && Number.isInteger(op.endSeq)) {
+      for (const [existingKey, existing] of [...active]) {
+        if (Number.isInteger(existing?.seq) && existing.seq >= op.startSeq && existing.seq <= op.endSeq) {
+          active.delete(existingKey)
+        }
+      }
+    }
+    active.set(key, event)
+  }
+  return [...active.values()].sort((left, right) => (left?.seq ?? 0) - (right?.seq ?? 0))
+}
+
+function historyMessageFromEvent(event) {
+  if (event?.type === 'user/message') return event.data
+  if (event?.type === 'assistant/message') return event.data?.message ?? event.data
+  if (event?.type === 'tool/result') return event.data?.message ?? event.data
+  return undefined
+}
+
+function derivedHistoryMessages(agent) {
+  const session = agent?.session
+  if (typeof session?.deriveMessages === 'function') {
+    try {
+      const messages = session.deriveMessages()
+      if (Array.isArray(messages)) return messages
+    } catch {
+      // Fall back to folding the raw event log.
+    }
+  }
+  let events = []
+  try {
+    events = session?.snapshotEvents?.() ?? []
+  } catch {
+    events = []
+  }
+  const messages = []
+  for (const event of foldSurfaceEvents(Array.isArray(events) ? events : [])) {
+    const message = historyMessageFromEvent(event)
+    if (message !== undefined && message !== null) messages.push(message)
+  }
+  return messages
+}
+
+function inspectReviewTurn(agent) {
+  const messages = derivedHistoryMessages(agent)
+  if (messages.length === 0) return { hasMessages: false, isReview: false }
+  const lastUser = [...messages].reverse().find((message) =>
+    message?.role === 'user'
+    && (message?.source?.kind === undefined || message?.source?.kind === 'user' || message?.source?.kind === 'codex-review'))
+  return { hasMessages: true, isReview: lastUser?.source?.kind === 'codex-review' }
 }
 
 export function imageGenerationEligibleForAgent({ agent, config = {} } = {}) {
@@ -159,12 +277,31 @@ export function imageGenerationEligibleForAgent({ agent, config = {} } = {}) {
   const provider = resolveAgentProvider(agent)
   const route = subscriptionProviderConfig(provider)
   if (route === undefined || route.auth !== 'subscription') return false
-  const model = parentModelFromAgent(agent)
-  const profile = model === undefined ? undefined : profileFor(model, profileOptions(config))
+  const catalogOptions = profileOptions(config)
+  const bindingCatalog = getBridgeCatalogOptions(provider) ?? {}
+  for (const key of ['modelCatalogJson', 'catalogPath', 'codexHome', 'codexProfile', 'env']) {
+    if (bindingCatalog[key] !== undefined) catalogOptions[key] = bindingCatalog[key]
+  }
+  const configuredReviewModelInput = typeof config.reviewModel === 'string' && config.reviewModel.trim().length > 0
+    ? config.reviewModel
+    : (typeof config.review_model === 'string' && config.review_model.trim().length > 0 ? config.review_model : undefined)
+  const configuredReviewModelFallback = getConfiguredReviewModel(provider)
+  const configuredReviewModel = configuredReviewModelInput
+    ?? (typeof configuredReviewModelFallback === 'string' && configuredReviewModelFallback.trim().length > 0
+      ? configuredReviewModelFallback
+      : undefined)
+  const review = configuredReviewModel === undefined ? undefined : inspectReviewTurn(agent)
+  const useReviewModel = configuredReviewModel !== undefined
+    && (review?.isReview === true || review?.hasMessages === false)
+  const model = useReviewModel ? configuredReviewModel : parentModelFromAgent(agent)
+  const profile = model === undefined ? undefined : profileFor(model, catalogOptions)
   const modalities = Array.isArray(profile?.inputModalities)
     ? profile.inputModalities
     : ['text', 'image']
-  return modalities.includes('image')
+  if (!modalities.includes('image')) return false
+  const planType = config.planType ?? config.accountPlan ?? cachedImageGenerationPlan(agent)
+  if (typeof planType === 'string' && planType.trim().toLowerCase() === 'free') return false
+  return true
 }
 
 function detectImageMediaType(data) {
@@ -318,10 +455,18 @@ async function resolveReferencedImage(path, cwd, signal) {
 
 async function resolveHistoryImageDataUrl(ctx, block, signal) {
   if (block === null || typeof block !== 'object') return undefined
-  if (typeof block.dataUrl === 'string' && uniqueDataUrl(block.dataUrl)) return block.dataUrl
-  if (typeof block.url === 'string' && uniqueDataUrl(block.url)) return block.url
   let attachment = block.attachment
   if (typeof attachment === 'string' && attachment.length > 0) attachment = { attachmentId: attachment }
+  if (attachment !== null && typeof attachment === 'object') {
+    const record = recallImageRecord(attachment)
+    if (record?.unprocessable === true) return undefined
+    if (record?.data !== undefined) {
+      const mediaType = record.mediaType ?? attachment.mediaType ?? 'image/png'
+      return `data:${mediaType};base64,${Buffer.from(record.data).toString('base64')}`
+    }
+  }
+  if (typeof block.dataUrl === 'string' && uniqueDataUrl(block.dataUrl)) return block.dataUrl
+  if (typeof block.url === 'string' && uniqueDataUrl(block.url)) return block.url
   if (attachment === null || typeof attachment !== 'object') return undefined
   try {
     const attachments = ctx?.get?.('attachments')
@@ -342,23 +487,12 @@ async function resolveHistoryImageDataUrl(ctx, block, signal) {
 }
 
 async function sessionHistoryImages(ctx, agent, signal) {
-  let events = []
-  try {
-    events = agent?.session?.snapshotEvents?.() ?? []
-  } catch {
-    events = []
-  }
   const images = []
-  for (const event of events) {
-    const message = event?.type === 'user/message'
-      ? event.data
-      : (event?.type === 'assistant/message'
-        ? event.data?.message ?? event.data
-        : (event?.type === 'tool/result' ? event.data?.message ?? event.data : undefined))
-    if (message === undefined || message === null) continue
+  for (const message of derivedHistoryMessages(agent)) {
+    if (message === null || typeof message !== 'object') continue
     const blocks = Array.isArray(message.content) ? message.content : []
     for (const block of blocks) {
-      if (block?.type !== 'image') continue
+      if (block?.type !== 'image' || block.offloaded === true) continue
       const url = await resolveHistoryImageDataUrl(ctx, block, signal)
       if (url !== undefined) images.push(url)
     }
@@ -374,28 +508,38 @@ async function sessionHistoryImages(ctx, agent, signal) {
   return images
 }
 
+const MAX_IMAGE_GENERATION_REQUEST_ID_LENGTH = 128
+const MAX_IMAGE_GENERATION_JSON_ERROR_LENGTH = 1200
+const MAX_IMAGE_GENERATION_TEXT_ERROR_LENGTH = 300
+const UNSAFE_IMAGE_GENERATION_REQUEST_ID = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu
+
 function imageGenerationErrorMessage(status, bodyText, requestId) {
   let detail
+  let fromJson = false
   try {
     const parsed = JSON.parse(bodyText)
     const error = parsed?.error ?? parsed
-    detail = typeof error?.message === 'string' ? error.message : (typeof parsed?.detail === 'string' ? parsed.detail : undefined)
+    const candidate = typeof error?.message === 'string'
+      ? error.message
+      : (typeof parsed?.detail === 'string' ? parsed.detail : undefined)
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      detail = candidate
+      fromJson = true
+    }
   } catch {
     // Non-JSON error body.
   }
-  if (typeof detail !== 'string' || detail.trim().length === 0) {
-    detail = bodyText.trim().slice(0, 300) || `HTTP ${status}`
-  }
+  const safeDetail = fromJson
+    ? redactSecrets(detail.trim()).slice(0, MAX_IMAGE_GENERATION_JSON_ERROR_LENGTH)
+    : redactSecrets(String(bodyText ?? '').trim()).slice(0, MAX_IMAGE_GENERATION_TEXT_ERROR_LENGTH)
   const safeRequestId = sanitizeImageGenerationRequestId(requestId)
   const suffix = safeRequestId === undefined ? '' : ` (request id: ${safeRequestId})`
-  return `image generation failed: ${redactSecrets(detail.trim())}${suffix}`
+  return `image generation failed: ${safeDetail || `HTTP ${status}`}${suffix}`
 }
-
-const MAX_IMAGE_GENERATION_REQUEST_ID_LENGTH = 128
 
 function sanitizeImageGenerationRequestId(requestId) {
   if (typeof requestId !== 'string') return undefined
-  const cleaned = requestId.replace(/[\x00-\x1f\x7f]/g, ' ').trim()
+  const cleaned = requestId.replace(UNSAFE_IMAGE_GENERATION_REQUEST_ID, ' ').trim()
   if (cleaned.length === 0) return undefined
   return redactSecrets(cleaned).slice(0, MAX_IMAGE_GENERATION_REQUEST_ID_LENGTH)
 }
@@ -507,7 +651,7 @@ export async function runImageGeneration(rawArgs, deps = {}) {
       responseJson = await response.json()
     } catch (error) {
       if (signal?.aborted) throw signal.reason ?? error
-      throw new Error(`image generation failed: failed to decode image generation response: ${error?.message ?? String(error)}`)
+      throw new Error(`image generation failed: failed to decode image generation response: ${sanitizeJsonParseErrorMessage(error)}`)
     }
     const imageData = Array.isArray(responseJson?.data) ? responseJson.data[0] : undefined
     if (typeof imageData?.b64_json !== 'string' || imageData.b64_json.length === 0) {
@@ -539,18 +683,27 @@ export async function runImageGeneration(rawArgs, deps = {}) {
     let outputHint
     try {
       const artifactRoot = join(codexHome, GENERATED_IMAGE_ARTIFACTS_DIR)
-      for (const directory of [codexHome, artifactRoot, outputDir]) {
+      const ensureDirectory = async (directory, { allowSymlink = false, recursive = false } = {}) => {
+        let info
         try {
-          await lstat(directory)
+          info = allowSymlink ? await stat(directory) : await lstat(directory)
         } catch (error) {
           if (error?.code !== 'ENOENT') throw error
-          await mkdir(directory)
+          await mkdir(directory, recursive ? { recursive: true } : undefined)
+          info = allowSymlink ? await stat(directory) : await lstat(directory)
         }
-        const directoryInfo = await lstat(directory)
-        if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) {
+        if (allowSymlink) {
+          if (!info.isDirectory()) throw new Error('generated image root is not a directory')
+        } else if (info.isSymbolicLink() || !info.isDirectory()) {
           throw new Error('generated image directory is not a real directory')
         }
       }
+      // The configured Codex home is trusted and may be a symlink or a nested
+      // path whose parents do not exist yet; generated_images and the session
+      // directory inside it must remain real directories.
+      await ensureDirectory(codexHome, { allowSymlink: true, recursive: true })
+      await ensureDirectory(artifactRoot)
+      await ensureDirectory(outputDir)
       await writeFile(outputPath, bytes, { flag: 'wx' })
       const hint = `Generated images are saved to ${outputDir} as ${outputPath} by default.\nIf you need to use a generated image at another path, copy it and leave the original in place unless the user explicitly asks you to delete it.\nThe generated image is already displayed to the user. There is no need to render it in the final response as a Markdown image or file link.`
       if (Buffer.byteLength(hint, 'utf8') <= MAX_OUTPUT_HINT_BYTES) outputHint = hint
@@ -676,6 +829,7 @@ export function createImageGenerationTool(ctx, config = {}, dependencies = {}) {
           signal,
         })
       const planType = accountPlanFromAccessToken(auth.access)
+      rememberImageGenerationPlan(agent, planType)
       if (planType === 'free') throw new Error('image generation requires a paid ChatGPT plan')
       let cwd
       try {

@@ -3,6 +3,8 @@
 // A binding mirrors one DSH provider (model catalog + credentials) under a new
 // provider id and sends its requests through the Codex Responses transport.
 
+import { isDeepStrictEqual } from 'node:util'
+
 export const SHAPING_DEFAULTS = Object.freeze({
   freeformApplyPatch: true,
   namespaces: true,
@@ -46,6 +48,16 @@ const SENSITIVE_KEY_NAMES = new Set([
   'proxyauthorization',
   'cookie',
   'setcookie',
+  'auth',
+  'jwt',
+  'session',
+  'sessionid',
+  'phpsessid',
+  'jsessionid',
+  'sas',
+  'connectionstring',
+  'dsn',
+  'signature',
 ])
 const SENSITIVE_KEY_SUFFIXES = [
   'apikey',
@@ -64,6 +76,8 @@ const SENSITIVE_KEY_SUFFIXES = [
   'accesskey',
   'accesskeyid',
   'keyid',
+  'sas',
+  'signature',
 ]
 const TOKEN_COUNTER_WORDS = new Set([
   'max',
@@ -101,6 +115,7 @@ const TOKEN_COUNTER_WORDS = new Set([
   'window',
   'used',
   'remaining',
+  'sync',
 ])
 const LAST_SENSITIVE_TOKENS = new Set([
   'key',
@@ -155,6 +170,7 @@ export function isSensitiveKey(key) {
   if (SENSITIVE_KEY_NAMES.has(normalized)) return true
   if (normalized === 'header' || normalized.endsWith('headers')) return true
   const withoutTrailingDigits = normalized.replace(/[0-9]+$/, '')
+  if (SENSITIVE_KEY_NAMES.has(withoutTrailingDigits)) return true
   for (const suffix of SENSITIVE_KEY_SUFFIXES) {
     if (withoutTrailingDigits.endsWith(suffix)) return true
   }
@@ -189,8 +205,11 @@ export function isSensitiveQueryName(name) {
 }
 
 const URL_SCHEME_USERINFO = /(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s@]+(?::[^/\s@]*)?)@/gi
+const URL_PROTOCOL_RELATIVE_USERINFO = /(^|[\s"'(=,;:\[])(\/\/)([^/\s@]+(?::[^/\s@]*)?)@/g
 const SCHEMELESS_USERINFO = /^(\s*)([^\s/@:]+:[^\s/@]+)@(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::\d+)?((?:[/?#].*)?)(\s*)$/
 const SCHEME_URL_TOKEN = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/g
+const SENSITIVE_BARE_ASSIGNMENT = /(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_.-]*)(\s*=\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:(?:Bearer|Basic|Token|Digest)\s+)?[^\s;&,"']+)/gi
+const JSON_SENSITIVE_STRING_PAIR = /(["'])([A-Za-z_][A-Za-z0-9_.-]*)\1(\s*:\s*)(["'])((?:\\.|[^\\])*?)\4/g
 
 function decodeQueryName(rawName) {
   try {
@@ -202,19 +221,19 @@ function decodeQueryName(rawName) {
 
 function redactKeyValueSegments(segmentText) {
   let changed = false
-  const parts = segmentText.split('&')
-  for (let index = 0; index < parts.length; index += 1) {
+  const parts = segmentText.split(/([&;])/)
+  for (let index = 0; index < parts.length; index += 2) {
     const part = parts[index]
     const equals = part.indexOf('=')
     if (equals <= 0) continue
     const rawName = part.slice(0, equals)
     if (!isSensitiveQueryName(decodeQueryName(rawName))) continue
     const value = part.slice(equals + 1)
-    if (value === REDACTED_VALUE) continue
+    if (value.length === 0 || value === REDACTED_VALUE) continue
     parts[index] = `${rawName}=${REDACTED_VALUE}`
     changed = true
   }
-  return changed ? parts.join('&') : segmentText
+  return changed ? parts.join('') : segmentText
 }
 
 function redactUrlToken(token) {
@@ -229,6 +248,50 @@ function redactUrlToken(token) {
   return `${maskedPath}${maskedFragment === undefined ? '' : `#${maskedFragment}`}`
 }
 
+function redactSchemeToken(token) {
+  const pieces = token.split(/(?<=[,;])(?=[A-Za-z][A-Za-z0-9+.-]*:\/\/)/)
+  let changed = false
+  const masked = pieces.map((piece) => {
+    let end = piece.length
+    while (end > 0 && ')]},.;'.includes(piece[end - 1])) end -= 1
+    const core = piece.slice(0, end)
+    const suffix = piece.slice(end)
+    if (core.length === 0) return piece
+    const redactedCore = redactUrlToken(core)
+    if (redactedCore !== core) changed = true
+    return `${redactedCore}${suffix}`
+  }).join('')
+  return { masked, changed }
+}
+
+function redactJsonStringPairs(text) {
+  return text.replace(JSON_SENSITIVE_STRING_PAIR, (match, quote, name, separator, valueQuote, value) => {
+    if (!isSensitiveKey(name) && !isSensitiveQueryName(name)) return match
+    if (value.length === 0 || value === REDACTED_VALUE) return match
+    return `${quote}${name}${quote}${separator}${valueQuote}${REDACTED_VALUE}${valueQuote}`
+  })
+}
+
+function redactBareAssignments(text) {
+  return text.replace(SENSITIVE_BARE_ASSIGNMENT, (match, name, separator, rawValue) => {
+    if (!isSensitiveKey(name) && !isSensitiveQueryName(name)) return match
+    let quote = ''
+    let value = rawValue
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      quote = value[0]
+      value = value.slice(1, -1)
+    }
+    if (value.length === 0 || value === REDACTED_VALUE) return match
+    return `${name}${separator}${quote}${REDACTED_VALUE}${quote}`
+  })
+}
+
+function redactNonUrlText(text) {
+  let output = redactJsonStringPairs(text)
+  if (/[?#].*=/.test(output)) output = redactUrlToken(output)
+  return redactBareAssignments(output)
+}
+
 /**
  * Mask URL userinfo and sensitive query/fragment parameter values for
  * settings responses. This never mutates or replaces persisted config values.
@@ -237,26 +300,35 @@ export function redactSensitiveString(value) {
   if (typeof value !== 'string' || value.length === 0) return value
   let output = value
   if (output.includes('@')) {
+    let userinfoChanged = false
     const schemeRedacted = output.replace(URL_SCHEME_USERINFO, `$1${REDACTED_VALUE}@`)
     if (schemeRedacted !== output) {
       output = schemeRedacted
-    } else {
+      userinfoChanged = true
+    }
+    const protocolRelative = output.replace(URL_PROTOCOL_RELATIVE_USERINFO, `$1$2${REDACTED_VALUE}@`)
+    if (protocolRelative !== output) {
+      output = protocolRelative
+      userinfoChanged = true
+    }
+    if (!userinfoChanged) {
       const match = SCHEMELESS_USERINFO.exec(output)
       if (match !== null) {
         output = `${match[1]}${REDACTED_VALUE}@${match[3]}${match[4]}${match[5]}`
       }
     }
   }
-  let replaced = false
-  output = output.replace(SCHEME_URL_TOKEN, (token) => {
-    const masked = redactUrlToken(token)
-    if (masked !== token) replaced = true
-    return masked
-  })
-  if (!replaced && /[?#].*=/.test(output)) {
-    output = redactUrlToken(output)
+  let result = ''
+  let lastIndex = 0
+  const tokenPattern = new RegExp(SCHEME_URL_TOKEN.source, 'g')
+  let match
+  while ((match = tokenPattern.exec(output)) !== null) {
+    result += redactNonUrlText(output.slice(lastIndex, match.index))
+    result += redactSchemeToken(match[0]).masked
+    lastIndex = match.index + match[0].length
   }
-  return output
+  result += redactNonUrlText(output.slice(lastIndex))
+  return result
 }
 
 /**
@@ -305,11 +377,19 @@ function restoreFieldValue(incoming, current, redact) {
     return incoming
   }
   if (Array.isArray(incoming)) {
-    return incoming.map((entry, index) => restoreFieldValue(
-      entry,
-      Array.isArray(current) ? current[index] : undefined,
-      redact,
-    ))
+    if (!Array.isArray(current)) return incoming
+    return incoming.map((entry) => {
+      if (!containsRedactedPlaceholder(entry)) return entry
+      if (typeof entry === 'string') {
+        const matches = current.filter((candidate) => (
+          typeof candidate === 'string' && candidate !== entry && redact(candidate) === entry
+        ))
+        return matches.length === 1 ? matches[0] : entry
+      }
+      const matches = current.filter((candidate) => isDeepStrictEqual(redactValueForResponse(candidate), entry))
+      if (matches.length === 1) return restoreFieldValue(entry, matches[0], redact)
+      return entry
+    })
   }
   if (incoming !== null && typeof incoming === 'object') {
     const output = {}
@@ -341,7 +421,7 @@ export function restoreRedactedBinding(incoming, current) {
 
 function containsRedactedPlaceholder(value, seen = new WeakSet()) {
   if (typeof value === 'string') {
-    return /\[REDACTED\]@|=\[REDACTED\](?=$|[&#,;\s"'<>)\]])|%5BREDACTED%5D/.test(value)
+    return /\[REDACTED\]@|=\s*\[REDACTED\](?=$|[&#,;\s"'<>)\]])|["']\[REDACTED\]["']|%5BREDACTED%5D/.test(value)
   }
   if (value === null || typeof value !== 'object') return false
   if (seen.has(value)) return false
@@ -438,6 +518,34 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+function isValidRequirementLayerEntry(entry) {
+  if (typeof entry === 'string') return true
+  if (!isRecord(entry)) return false
+  for (const key of [
+    'text',
+    'path',
+    'file',
+    'source',
+    'managedDir',
+    'windowsManagedDir',
+    'managed_dir',
+    'windows_managed_dir',
+  ]) {
+    if (entry[key] !== undefined && typeof entry[key] !== 'string') return false
+  }
+  for (const key of ['allowManagedHooksOnly', 'allow_managed_hooks_only']) {
+    if (entry[key] !== undefined && typeof entry[key] !== 'boolean') return false
+  }
+  for (const key of ['hooks', 'hookEvents']) {
+    if (entry[key] !== undefined && !isRecord(entry[key])) return false
+  }
+  return (typeof entry.text === 'string' && entry.text.length > 0)
+    || (typeof entry.path === 'string' && entry.path.length > 0)
+    || (typeof entry.file === 'string' && entry.file.length > 0)
+    || isRecord(entry.hooks)
+    || isRecord(entry.hookEvents)
+}
+
 function validateExtensionFields(input, index) {
   for (const key of [
     'codexHome',
@@ -451,19 +559,22 @@ function validateExtensionFields(input, index) {
     'environment_timezone',
   ]) {
     const value = input[key]
-    if (value === undefined || value === null) continue
+    if (value === undefined) continue
     if (typeof value !== 'string') {
       throw new Error(`bindings[${index}].${key} must be a string`)
+    }
+    if (/[\u0000-\u001f\u007f]/.test(value)) {
+      throw new Error(`bindings[${index}].${key} must not contain control characters`)
     }
   }
   for (const key of ['webFetch', 'includeDshSkills']) {
     const value = input[key]
-    if (value === undefined || value === null) continue
+    if (value === undefined) continue
     if (typeof value !== 'boolean') {
       throw new Error(`bindings[${index}].${key} must be a boolean`)
     }
   }
-  if (input.extraTools !== undefined && input.extraTools !== null) {
+  if (input.extraTools !== undefined) {
     if (
       !Array.isArray(input.extraTools)
       || input.extraTools.some((entry) => typeof entry !== 'string' || entry.trim().length === 0)
@@ -471,23 +582,31 @@ function validateExtensionFields(input, index) {
       throw new Error(`bindings[${index}].extraTools must be an array of non-empty strings`)
     }
   }
-  if (input.env !== undefined && input.env !== null) {
+  if (input.env !== undefined) {
     if (!isRecord(input.env) || Object.values(input.env).some((entry) => typeof entry !== 'string')) {
       throw new Error(`bindings[${index}].env must be an object of string values`)
     }
   }
-  if (input.requirementsLayers !== undefined && input.requirementsLayers !== null) {
+  if (input.requirementsLayers !== undefined) {
     if (
       !Array.isArray(input.requirementsLayers)
-      || input.requirementsLayers.some((entry) => typeof entry !== 'string' && !isRecord(entry))
+      || input.requirementsLayers.some((entry) => !isValidRequirementLayerEntry(entry))
     ) {
       throw new Error(`bindings[${index}].requirementsLayers must be an array of strings or layer objects`)
     }
   }
-  if (input.modelCatalogJson !== undefined && input.modelCatalogJson !== null) {
+  if (input.modelCatalogJson !== undefined) {
     const value = input.modelCatalogJson
     if (typeof value !== 'string' && !isRecord(value)) {
       throw new Error(`bindings[${index}].modelCatalogJson must be a string or object`)
+    }
+  }
+  if (input.displayName !== undefined) {
+    if (typeof input.displayName !== 'string') {
+      throw new Error(`bindings[${index}].displayName must be a string`)
+    }
+    if (/[\u0000-\u001f\u007f]/.test(input.displayName)) {
+      throw new Error(`bindings[${index}].displayName must not contain control characters`)
     }
   }
 }

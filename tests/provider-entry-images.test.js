@@ -172,7 +172,15 @@ function installWrapper(store, { fileUploads } = {}) {
       }
     },
   }
-  apply(ctx, { bindings: [] })
+  apply(ctx, {
+    bindings: [{
+      provider: 'codex-replica-images-test',
+      upstreamProvider: 'upstream-images-test',
+      auth: 'api-key',
+      baseURL: 'https://example.invalid/v1',
+      apiKeyEnv: 'IMAGES_TEST_KEY',
+    }],
+  })
   return () => {
     while (cleanups.length > 0) cleanups.pop()()
   }
