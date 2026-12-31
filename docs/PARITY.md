@@ -2117,7 +2117,7 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 
 ### 验证记录
 
-- 离线全量测试：**1366/1366 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
+- 离线全量测试：**1241/1241 PASS**（隔离环境，无 `--import offline-guard`）；宿主矩阵
   **90/90** + 预设切换 **1/1**；line2 probes（MCP namespace / Skills mirror / commands）通过。
 - DSH **0.4.0-rc.1** 双宿主兼容验收（`engines.dsh` 为 `^0.3.0-rc.3 || ^0.4.0-rc.1`，
   全部在隔离临时目录与隔离 `DSH_HOME` 运行，未改线上 profile / 服务）：
@@ -2167,6 +2167,11 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.18 第四轮高并发审计与修复验收（2026-12-31）：
+  - 40 路并行专家子代理完成 0.2.17 新改动回归、exec 硬链接、SSE/流式模糊、apply_patch、web/SSE 解析、桥接设置、技能/MCP/loader、状态锁与侧车、hooks 性能/OOM、模型目录、订阅网络、旧会话/compaction、真实宿主 E2E、安全红队、跨平台、live 状态与文档审计，报告在 /tmp/crb-r9/reports/（40 份 + 1 份复核），根代理逐条复核并 TDD 修复。
+  - 已修复并验证：provider 热重载静态 import 兼容（本地 parseMcpLoaderName fallback，修复 0.2.17 线上 HMR 失败/provider 失活）；exec_command 受保护元数据硬链接别名扫描 + bwrap 只读绑定（Landlock fallback、普通/pnpm 硬链接可写）；apply_patch 物理父目录校验、approval 重试保护元数据 + 安全写入、macOS /dev/fd 回退、gitdir `.` 修正；默认 web_fetch 私网/loopback 尾点/IPv4-translated/NAT64/6to4；review/subagent/role 集中 handler guard 与 tool_search 过滤；流式 completed 元数据、added/done 身份、output_index 冲突/复用、message/web_search family、refusal、类型归一化、SSE 长行线性扫描与 per-event 上限；web HTML tokenizer 绕过/注释/实体/搜索截断/abort/readiness；桥接位置错配密钥、env/扩展 URL 查询脱敏、key 谓词/legacy、provider 豁免、models:[]、413 keepalive、source profile；技能唯一句柄/碰撞/role list+read/转义；MCP scoped 严格 fallback/dispose/guidance 闭合转义；per-session 状态释放/sidecar TTL/原子写/token-budget 双代保留/fork 上限；hooks 零 hook 短路/缓存/preset 增量/清理/sweep；模型 verbosity/自定义 compaction/token_budget/listing/picker。
+  - 双宿主全量单测均 **1561/1561 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS。
+  - 0.2.18 仍保留的残余：桥接/stock 历史 system prompt 去重不完整（旧 CLI 完整 prompt 与当前 base 不同时仍保留；stock 不 shadow）；compaction-entry 在线 carryover 仍用原始事件、token-budget reset 后可能复活旧 prompt、带媒体最新消息丢更早 carryover；多旧 catalog 仅替换最新一份；MCP 名称净化碰撞、server 名含 `__`、host-hash loader 名与 knownServers 未全面接线；web HTML 命名实体表不完整、异步 readiness 首次/刷新期间短暂隐藏、DNS 解析到私网的域名仍可绕过字面策略；provider-entry 全局 attachments/fileUploads 包装未按 binding 门控；imagegen 参考图片路径/侧车与未支持模态清理；桥接未知扩展字段/extraTools/env/captureFile 持久化；hooks model request transport 仍会在零 hook 时解析/重写 shadow transcript；apply_patch mkdir 竞态与 symlink move 语义、xattr/ACL/权限元数据；跨平台 Windows junction/UNC/大小写与非 Linux exec；live profile 的 OOM 配置（MemoryMax/High 无限、OOMPolicy=stop）、Chrome MCP 仍启用、cordis.patch.yml 明文 FP_GATEWAY_API_KEY 与备份、/tmp/hook_outputs 历史大文件、stale dsh-web.url token、dsh-message-ops storageDomain 日志刷屏；以上残余不应被解读为已修复。
 - 0.2.17 第三轮大规模并行审计与修复验收（2026-12-30）：
   - 30 路并行专家子代理完成流式/响应契约、apply_patch 安全、跨平台、skills/MCP/loader、hooks 性能与作用域、状态锁、订阅鉴权、桥接设置、web 工具、模型目录、旧会话、测试质量、文档发布、真实宿主 E2E、live 状态与安全红队审计，报告在 /tmp/crb-r8/reports/；根代理逐条复核并 TDD 修复。
   - 已修复并验证：0.2.16 流式回归（无 output_index 新块、completed 对齐、空 completed 字段、字符串 reasoning replay、call_id-only replay、数字字符串 index）；`response.failed` 仅保留整数 100–599 status；持久化 system prompt 去重；compaction carryover 保留 checkpoint 遮蔽用户并排除非 checkpoint replacement；`apply_patch` 父目录 fd + 原子 rename、硬链接 fail-closed、gitdir、approval 不绕过、POSIX 反斜杠、Move 别名、BOM、长临时名与跨平台 `/dev/fd`；stock provider 旧 catalog 原位替换、role 技能限制、cwd 服务；混合 host/service 同名技能路由、技能目录可逆转义、pathless 边界、skills TOML 原型污染；系统技能与技能镜像并发锁/原子发布；hooks 事件优先预设判定、SessionEnd/SubagentStart/ModelRequest 门控、hook state TOML 安全；MCP loader catalog 指引、RLite/Code Mode/Catalog 接入、deferred 激活与 scoped instructions；subagent-proxy/timezone/paths 锁与 native 时区缓存账号/代理绑定、fork TTL；订阅 IP 证书/body timeout/chunked/request-id/锁隔离；桥接 URL/query 脱敏、敏感 key 后缀、legacy 清理、4MiB/revision/空 models/类型校验；web 工具 readiness、线性 HTML 清理、200k 上限、查询校验/同批 abort、私网/loopback 默认拒绝；模型目录 preset/binding profile、verbosity 字段、web_search/picker 默认、null catalog/template、内容指纹缓存；文档/发布包准确性、私密 docs/captures 排除。
@@ -2356,4 +2361,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1478 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1561 passing)

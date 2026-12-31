@@ -36,12 +36,14 @@ import {
 import { snapshotModelCatalog } from './model-catalog.js'
 import {
   bindHookTurnId,
+  clearCompactionResponseIds,
   clearHookTurnOverrides,
   disposeShadowTranscripts,
   ensureShadowTranscript,
   forgetShadowTranscript,
   hookTurnIdForSession,
   noteHookTurnTimes,
+  removeShadowTranscriptFile,
 } from './hook-rollout.js'
 import { resolveShadowEnvironmentTimezone } from './shadow-context.js'
 import { toolBatchCoordinatorFor } from './tool-batch-state.js'
@@ -72,6 +74,13 @@ const MAX_ASYNC_HOOKS_PER_KEY = 8
 const MAX_COMPACTION_HOOK_IDS = 1024
 const MAX_COMPLETED_COMPACTION_HOOK_IDS = 1024
 const COMPLETED_COMPACTION_HOOK_TTL_MS = 60 * 1000
+const PLUGIN_HASH_CACHE_LIMIT = 64
+const PLUGIN_HASH_CACHE_TTL_MS = 5 * 60 * 1000
+const DEFAULT_HOOK_OUTPUT_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const DEFAULT_HOOK_OUTPUT_QUOTA_BYTES = 512 * 1024 * 1024
+
+const pluginHashCache = new Map()
+const sessionPresetCache = new WeakMap()
 
 const UNSAFE_HOOK_STATE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -81,16 +90,43 @@ function isUnsafeHookStateKey(key) {
 
 function sessionAgentPreset(session) {
   if (session === null || typeof session !== 'object') return undefined
-  try {
-    const events = session.snapshotEvents?.() ?? []
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-      const event = events[index]
-      if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') {
-        return event.data.agentPreset
-      }
+  let cache = sessionPresetCache.get(session)
+  if (cache === undefined) {
+    cache = { scannedLength: 0, lastEvent: undefined, preset: undefined, valid: false }
+    sessionPresetCache.set(session, cache)
+  }
+  if (typeof session.snapshotEvents === 'function') {
+    let events
+    try {
+      events = session.snapshotEvents?.() ?? []
+    } catch {
+      events = undefined
     }
-  } catch {
-    // Fall through to the durable header when the session cannot replay events.
+    if (events !== undefined) {
+      if (!Array.isArray(events)) events = []
+      const length = events.length
+      const prefixValid = cache.valid
+        && length >= cache.scannedLength
+        && (cache.scannedLength === 0 || events[cache.scannedLength - 1] === cache.lastEvent)
+      if (!prefixValid) {
+        cache.scannedLength = 0
+        cache.lastEvent = undefined
+        cache.preset = undefined
+        cache.valid = true
+      }
+      // Only scan events appended since the last observed snapshot; the newest
+      // durable `agent-preset/selected` event still wins over the header.
+      for (let index = length - 1; index >= cache.scannedLength; index -= 1) {
+        const event = events[index]
+        if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') {
+          cache.preset = event.data.agentPreset
+          break
+        }
+      }
+      cache.scannedLength = length
+      cache.lastEvent = length > 0 ? events[length - 1] : undefined
+      if (cache.preset !== undefined) return cache.preset
+    }
   }
   const header = session.header
   return typeof header?.agentPreset === 'string' ? header.agentPreset : undefined
@@ -672,6 +708,148 @@ function cleanupRuntimeShadowTranscripts(runtime) {
     }
   }
   runtime.shadowTranscripts.clear()
+}
+
+function cleanupRuntimeSpillFiles(runtime) {
+  if (runtime === undefined || runtime === null) return
+  for (const paths of runtime.spillFiles.values()) {
+    for (const path of paths) {
+      unlinkRecordedFile(path)
+      removeEmptyDirectoriesUpTo(path, dirname(path))
+    }
+  }
+  runtime.spillFiles.clear()
+}
+
+function activeHookOutputIds() {
+  const active = new Set()
+  const add = (id) => {
+    if (typeof id !== 'string' || id.length === 0) return
+    active.add(id)
+    active.add(safeThreadComponent(id))
+  }
+  const addRuntime = (runtime) => {
+    if (runtime === undefined || runtime === null) return
+    for (const entry of runtime.shadowTranscripts.values()) add(entry.sessionId)
+    for (const key of runtime.spillFiles.keys()) add(key)
+    for (const key of runtime.pendingSessionStartSources?.keys?.() ?? []) add(key)
+  }
+  for (const runtime of hookRuntimes) addRuntime(runtime)
+  addRuntime(standaloneHookRuntime)
+  for (const sessionId of hookSessionOwners.keys()) add(sessionId)
+  return active
+}
+
+// Conservative cleanup for stale hook_outputs state: remove old files inside
+// inactive session directories, then apply a byte quota to the oldest
+// remaining inactive files. Active sessions and symlinks are never followed or
+// removed, `.state` sidecars only expire by TTL, and only regular files are
+// unlinked before empty directories are removed bottom-up.
+function pruneHookOutputDir(root, options = {}) {
+  if (typeof root !== 'string' || root.length === 0) return
+  let entries
+  try {
+    entries = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return
+  }
+  const active = activeHookOutputIds()
+  const ttlMs = Number.isFinite(options.ttlMs) && options.ttlMs >= 0
+    ? options.ttlMs
+    : DEFAULT_HOOK_OUTPUT_TTL_MS
+  const quotaBytes = Number.isFinite(options.quotaBytes) && options.quotaBytes >= 0
+    ? options.quotaBytes
+    : DEFAULT_HOOK_OUTPUT_QUOTA_BYTES
+  const cutoff = Date.now() - ttlMs
+  const files = []
+  const dirs = []
+  const collect = (dirPath, depth) => {
+    let dirEntries
+    try {
+      dirEntries = readdirSync(dirPath, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of dirEntries) {
+      const path = join(dirPath, entry.name)
+      let stats
+      try {
+        stats = lstatSync(path)
+      } catch {
+        continue
+      }
+      if (stats.isSymbolicLink()) continue
+      if (stats.isDirectory()) {
+        dirs.push({ path, depth })
+        collect(path, depth + 1)
+      } else if (stats.isFile()) {
+        files.push({ path, size: stats.size, mtimeMs: stats.mtimeMs })
+      }
+    }
+  }
+  for (const entry of entries) {
+    if (entry.name === '.state') continue
+    const path = join(root, entry.name)
+    let stats
+    try {
+      stats = lstatSync(path)
+    } catch {
+      continue
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) continue
+    if (active.has(entry.name)) continue
+    dirs.push({ path, depth: 0 })
+    collect(path, 1)
+  }
+  const sidecarDir = join(root, '.state', 'compaction-response-ids')
+  try {
+    for (const entry of readdirSync(sidecarDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue
+      const path = join(sidecarDir, entry.name)
+      let stats
+      try {
+        stats = lstatSync(path)
+      } catch {
+        continue
+      }
+      if (!stats.isFile() || stats.mtimeMs >= cutoff) continue
+      const id = entry.name.replace(/\.json$/, '')
+      if (active.has(id) || active.has(safeThreadComponent(id))) continue
+      unlinkRecordedFile(path)
+    }
+  } catch {
+    // Missing sidecar directory is normal.
+  }
+  let total = files.reduce((sum, file) => sum + file.size, 0)
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs)
+  const removed = new Set()
+  for (const file of files) {
+    if (file.mtimeMs >= cutoff) continue
+    if (unlinkRecordedFile(file.path)) {
+      removed.add(file.path)
+      total -= file.size
+    }
+  }
+  if (total > quotaBytes) {
+    for (const file of files) {
+      if (removed.has(file.path)) continue
+      if (total <= quotaBytes) break
+      if (unlinkRecordedFile(file.path)) {
+        removed.add(file.path)
+        total -= file.size
+      }
+    }
+  }
+  if (removed.size > 0) {
+    dirs.sort((a, b) => b.depth - a.depth)
+    for (const { path } of dirs) {
+      try {
+        rmdirSync(path)
+      } catch {
+        // Directory is non-empty or already gone.
+      }
+    }
+  }
 }
 
 /**
@@ -1914,12 +2092,77 @@ function legacyTrustBaseline(path) {
   }
 }
 
+// Lightweight stat-only fingerprint of a plugin tree. `pluginContentHash`
+// reads every file and hashes its contents; caching by this signature avoids
+// re-reading unchanged plugin assets on every hook event while still
+// invalidating trust/content hashes on edits, additions, removals, and
+// replacements. A TTL bounds staleness if metadata is spoofed or preserved.
+function pluginTreeStatSignature(root) {
+  const skipped = (name) => name === '__pycache__' || name === '.venv'
+    || name.endsWith('.pyc') || name.endsWith('.egg-info')
+  const pending = [root]
+  const lines = []
+  while (pending.length > 0) {
+    const path = pending.pop()
+    const rel = relative(root, path)
+    const baseName = rel.length === 0 ? '' : rel.split('/').at(-1)
+    if (baseName.length > 0 && skipped(baseName)) continue
+    const stats = lstatSync(path)
+    const kind = stats.isDirectory() ? 'd' : (stats.isFile() ? 'f' : 'o')
+    lines.push(`${rel}\u0000${kind}\u0000${stats.size}\u0000${stats.mtimeMs}\u0000${stats.ctimeMs}\u0000${stats.ino}\u0000${stats.mode}`)
+    if (stats.isDirectory()) {
+      const entries = readdirSync(path).sort()
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        pending.push(join(path, entries[index]))
+      }
+    }
+  }
+  lines.sort()
+  return lines.join('\n')
+}
+
+function cachedPluginContentHash(root) {
+  const signature = pluginTreeStatSignature(root)
+  const cached = pluginHashCache.get(root)
+  if (cached !== undefined
+    && cached.signature === signature
+    && Date.now() - cached.checkedAt < PLUGIN_HASH_CACHE_TTL_MS) {
+    pluginHashCache.delete(root)
+    pluginHashCache.set(root, cached)
+    return cached.hash
+  }
+  let hash
+  try {
+    hash = pluginContentHash(root)
+  } catch (error) {
+    pluginHashCache.delete(root)
+    throw error
+  }
+  pluginHashCache.delete(root)
+  pluginHashCache.set(root, { signature, hash, checkedAt: Date.now() })
+  while (pluginHashCache.size > PLUGIN_HASH_CACHE_LIMIT) {
+    const oldest = pluginHashCache.keys().next().value
+    if (oldest === undefined) break
+    pluginHashCache.delete(oldest)
+  }
+  return hash
+}
+
 /**
  * Discover all configured hook handlers with Codex-compatible source/layer
  * metadata, enabled/trust status, and origin tracking. Disabled/untrusted
  * handlers are returned for inspection; loadHooksConfig only keeps `allowed`.
  */
 export function discoverHooks(cwd, options = {}) {
+  // Several hooks can share one plugin; compute/cache its content hash once
+  // per discovery instead of once per hook declaration.
+  const discoveryPluginHashes = new Map()
+  const pluginHashForDiscovery = (root) => {
+    if (discoveryPluginHashes.has(root)) return discoveryPluginHashes.get(root)
+    const hash = cachedPluginContentHash(root)
+    discoveryPluginHashes.set(root, hash)
+    return hash
+  }
   const layers = hookLayerSources(cwd, options)
   const bypassHookTrust = options.bypassHookTrust === true
     || process.env.CODEX_REPLICA_BYPASS_HOOK_TRUST === '1'
@@ -2006,7 +2249,7 @@ export function discoverHooks(cwd, options = {}) {
             trustStatus = 'managed'
           } else if (source.pluginId !== undefined) {
             try {
-              contentHash = pluginContentHash(source.pluginRoot)
+              contentHash = pluginHashForDiscovery(source.pluginRoot)
             } catch {
               contentHash = undefined
             }
@@ -2435,6 +2678,7 @@ async function parseHookOutput(exitCode, stdout, stderr, event, hookLimit, optio
   if (context !== undefined) {
     context = await spillHookText(context, hookLimit, {
       threadId: options?.threadId,
+      ownerIds: options?.ownerIds,
       hookOutputDir: options?.hookOutputDir,
       runtime: options?.runtime,
     })
@@ -2768,6 +3012,18 @@ function recordHookSessionEvent(options, type, data) {
 
 export async function runHookEvent(config, event, payload, options) {
   const sessionId = options?.threadId ?? payload?.session_id ?? options?.session?.id
+  const spillOwnerIds = []
+  for (const candidate of [
+    options?.threadId,
+    options?.agent?.session?.id,
+    options?.agent?.id,
+    options?.session?.id,
+    payload?.session_id,
+  ]) {
+    if (typeof candidate === 'string' && candidate.length > 0 && !spillOwnerIds.includes(candidate)) {
+      spillOwnerIds.push(candidate)
+    }
+  }
   const runtime = resolveHookRuntime({
     ctx: options?.ctx,
     sessionId,
@@ -2853,6 +3109,7 @@ export async function runHookEvent(config, event, payload, options) {
             hook.additionalContextLimit,
             {
               threadId: options?.threadId ?? payload?.session_id,
+              ownerIds: spillOwnerIds,
               hookOutputDir: options?.hookOutputDir,
               runtime,
               timedOut: result.timedOut === true,
@@ -2884,6 +3141,7 @@ export async function runHookEvent(config, event, payload, options) {
         hook.additionalContextLimit,
         {
           threadId: options?.threadId ?? payload?.session_id,
+          ownerIds: spillOwnerIds,
           hookOutputDir: options?.hookOutputDir,
           runtime,
           timedOut: result.timedOut === true,
@@ -3136,6 +3394,11 @@ async function spillHookText(text, tokenLimit, options = {}) {
     const path = join(dir, `${randomUUID()}.txt`)
     await writeFile(path, text, { encoding: 'utf8', mode: 0o600 })
     options.runtime?.recordSpillFile(options.threadId, path)
+    for (const ownerId of options.ownerIds ?? []) {
+      if (typeof ownerId === 'string' && ownerId.length > 0 && ownerId !== options.threadId) {
+        options.runtime?.recordSpillFile(ownerId, path)
+      }
+    }
     footer = `\n\nFull hook output saved to: ${path}`
     previewLimit = Math.max(0, limit - approxTokenCount(footer))
   } catch {
@@ -3940,6 +4203,7 @@ export async function runCompactionHook(agent, event, trigger, options = {}) {
     trustProject: options.trustProject === true,
     bypassHookTrust: options.bypassHookTrust === true,
   })
+  if ((config?.[event]?.length ?? 0) === 0) return undefined
   const stepModel = typeof options.stepModel === 'string' && options.stepModel.length > 0
     ? options.stepModel
     : undefined
@@ -4034,6 +4298,7 @@ export async function runCompactSessionStartHook(agent, ctx, options = {}) {
       trustProject: options.trustProject === true,
       bypassHookTrust: options.bypassHookTrust === true,
     })
+    if ((config?.SessionStart?.length ?? 0) === 0) return undefined
     const model = currentModelFor(agent, options.model ?? 'gpt-5.5')
     const permissionMode = hookPermissionMode(ctx, agent, cwd)
     const transcriptPath = await resolveTranscriptPath(ctx, sessionId, {
@@ -4240,6 +4505,14 @@ export function registerHooks(ctx, options = {}) {
     mode: (options.hooksEnvMode ?? options.envMode) === 'official' ? 'official' : 'scrubbed',
   }
   absorbStandaloneRuntimeState(hookRuntime)
+  try {
+    pruneHookOutputDir(hookOutputRoot(options), {
+      ttlMs: options.hookOutputTtlMs,
+      quotaBytes: options.hookOutputQuotaBytes,
+    })
+  } catch {
+    // Best effort cleanup of stale hook_outputs state.
+  }
   let cachedConfig
   let cachedCwd
   const stopHookActive = new Map()
@@ -4289,7 +4562,10 @@ export function registerHooks(ctx, options = {}) {
       // Per-instance shadow transcripts were removed by dispose(); the global
       // store still holds turn/compaction ids and is cleared when no instance
       // remains live.
-      if (hookRuntimes.size === 0) disposeShadowTranscripts()
+      if (hookRuntimes.size === 0) {
+        disposeShadowTranscripts()
+        cleanupRuntimeSpillFiles(standaloneHookRuntime)
+      }
     }, 'codex-replica hook processes')
   }
   let cachedSignature
@@ -4576,6 +4852,7 @@ export function registerHooks(ctx, options = {}) {
     const config = configFor(cwd)
     const trigger = event?.data?.sourceCommandId !== undefined ? 'manual' : 'auto'
     const eventName = type === 'compaction/start' ? 'PreCompact' : 'PostCompact'
+    if ((config?.[eventName]?.length ?? 0) === 0) return
     const turnId = typeof event?.data?.turn === 'number'
       ? event.data.turn
       : (currentTurnNumber(agent) ?? String(session?.id ?? ''))
@@ -4624,12 +4901,14 @@ export function registerHooks(ctx, options = {}) {
     compactSessionStartStops.delete(sessionId)
     forgetQueuedCompactSessionEvents(session)
     const cleanupSpill = () => {
+      const outputRoot = hookOutputRoot(options)
       const keys = new Set([stateKey, sessionId].filter((key) => key.length > 0))
       for (const key of keys) {
-        const spillRoot = join(hookOutputRoot(options), safeThreadComponent(key))
         for (const path of hookRuntime.takeSpillFiles(key)) {
           unlinkRecordedFile(path)
-          removeEmptyDirectoriesUpTo(path, spillRoot)
+          // Spill files for subagent hooks live in the root session's
+          // directory; derive the real session directory from the path.
+          removeEmptyDirectoriesUpTo(path, dirname(path))
         }
       }
       for (const entry of hookRuntime.shadowTranscripts.values()) {
@@ -4639,6 +4918,14 @@ export function registerHooks(ctx, options = {}) {
           unlinkRecordedFile(transcriptPath)
           removeEmptyDirectoriesUpTo(transcriptPath, sessionRoot)
         }
+      }
+      for (const key of keys) {
+        for (const transcriptPath of removeShadowTranscriptFile(key, { hookOutputDir: outputRoot })) {
+          const rel = relative(outputRoot, transcriptPath)
+          const sessionDir = rel.startsWith('..') || isAbsolute(rel) ? outputRoot : join(outputRoot, rel.split(sep)[0])
+          removeEmptyDirectoriesUpTo(transcriptPath, sessionDir)
+        }
+        clearCompactionResponseIds(key, { hookOutputDir: outputRoot })
       }
       forgetShadowTranscript(sessionId)
       clearHookTurnOverrides(sessionId)
@@ -4653,6 +4940,10 @@ export function registerHooks(ctx, options = {}) {
     }
     const cwd = await ensureCwd(agent, undefined)
     const config = configFor(cwd)
+    if ((config?.SessionEnd?.length ?? 0) === 0) {
+      cleanupSpill()
+      return
+    }
     const payload = {
       session_id: sessionId,
       transcript_path: await resolveTranscriptPath(ctx, sessionId, {
@@ -4695,16 +4986,17 @@ export function registerHooks(ctx, options = {}) {
     if (info?.local !== false) return
     const agents = ctx.get?.('agents')
     const agent = agents?.get?.(info.id)
+    const parentSession = ctx.get?.('sessions')?.get?.(String(info.parentSessionId))
+    if (isNonCodexPresetAgent(undefined, parentSession)) return
     const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
     const config = configFor(cwd)
+    if ((config?.SubagentStop?.length ?? 0) === 0) return
     const agentType = resolvedAgentTypeFor(agent, {
       agentId: info.id,
       childId: info.id,
       roleName: info.roleName,
       agentRole: info.agentType,
     })
-    const parentSession = ctx.get?.('sessions')?.get?.(String(info.parentSessionId))
-    if (isNonCodexPresetAgent(undefined, parentSession)) return
     const parentAgent = agentForSession(ctx, info.parentSessionId)
     const parentPolicy = resolveParentHookPolicy(ctx, parentAgent, parentSession, info.parentSessionId, cwd)
     const parentTranscript = await resolveTranscriptPath(ctx, info.parentSessionId, {
@@ -5020,6 +5312,7 @@ export function registerHooks(ctx, options = {}) {
     }
     const cwd = await ensureCwd(exec.agent, exec.signal)
     const config = configFor(cwd)
+    if ((config?.PostToolUse?.length ?? 0) === 0) return next()
     const toolName = hookToolName(effective.name)
     const matcherInputs = [toolName, ...(HOOK_TOOL_ALIASES.get(effective.name) ?? [])]
     const payloadCwd = effective.name === 'exec_command'
@@ -5114,6 +5407,11 @@ export function registerHooks(ctx, options = {}) {
     rememberHookSessionOwner(hookRuntime, stateKey)
     const isSubagent = isSubagentSessionHeader(agent?.session?.header)
     const event = isSubagent ? 'SubagentStop' : 'Stop'
+    if ((config?.[event]?.length ?? 0) === 0) {
+      stopHookActive.set(stateKey, false)
+      stopContinuations.delete(stateKey)
+      return
+    }
     const agentSessionId = String(agent?.session?.id ?? agent?.id ?? '')
     const parentSessionId = agent?.session?.header?.parentSession ?? agent?.session?.parentSession
     const parentSession = isSubagent

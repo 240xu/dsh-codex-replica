@@ -52,6 +52,7 @@ window.__ModuleLoader__.load({
       modelsHint: '只把勾选的模型接入 Codex Replica；勾选模型后自动启用绑定。',
       selectModels: '选择模型',
       hideModels: '收起模型',
+      useAllModels: '接入全部模型',
       selectAll: '全选',
       clearAll: '清空',
       provider: '桥接路由 ID',
@@ -71,6 +72,7 @@ window.__ModuleLoader__.load({
       credentialModeNone: '无认证（本机/免密钥端点）',
       credentialModeHint: 'Bearer 由凭证引用生成 Authorization；来源请求头沿用来源供应商配置的 headers；无认证适用于本地免密钥网关。',
       baseURL: '上游 Base URL',
+      baseURLRedactedHint: '该地址来自来源配置，其中敏感参数已脱敏；保存前请用完整地址（含真实凭据）替换 [REDACTED]。',
       apiKeyEnv: 'API Key 凭证引用',
       shaping: 'Codex 协议整形',
       applyPatch: '自定义 apply_patch',
@@ -94,6 +96,10 @@ window.__ModuleLoader__.load({
       errorBaseURLRequired: '上游 Base URL 不能为空。',
       errorBaseURLInvalid: '上游 Base URL 必须是有效的 http(s) 地址。',
       errorBaseURLHTTPS: 'ChatGPT 订阅认证必须使用 https 地址。',
+      errorBaseURLCredentials: '上游 Base URL 不能包含用户名或密码，请改用鉴权配置。',
+      errorRedactedPlaceholder: '配置中包含已脱敏的凭据占位符；请重新填写对应的 Base URL 或环境变量后再保存。',
+      errorBodyTooLarge: '请求体过大（上限 4 MiB），请减小模型目录或绑定配置后再保存。',
+      errorFieldInvalid: '绑定字段格式或类型无效，请检查后重试。',
       errorAPIKeyRequired: 'API Key 认证需要填写凭证引用。',
       errorTransportInvalid: '传输方式无效，请选择 Responses 整形或转发上游适配器。',
       errorSubscriptionTransport: '订阅认证只能使用 Responses 协议整形。',
@@ -147,6 +153,7 @@ window.__ModuleLoader__.load({
       modelsHint: 'Only checked models are exposed under Codex Replica; checking a model enables the binding.',
       selectModels: 'Select models',
       hideModels: 'Hide models',
+      useAllModels: 'Use all models',
       selectAll: 'Select all',
       clearAll: 'Clear',
       provider: 'Bridge route ID',
@@ -166,6 +173,7 @@ window.__ModuleLoader__.load({
       credentialModeNone: 'No auth (local/keyless endpoint)',
       credentialModeHint: 'Bearer generates Authorization from the credential reference; source headers relay the source provider headers; no auth suits local keyless gateways.',
       baseURL: 'Upstream base URL',
+      baseURLRedactedHint: 'This address comes from the source profile and sensitive parameters are redacted; replace [REDACTED] with the full address (including the real credential) before saving.',
       apiKeyEnv: 'API key credential reference',
       shaping: 'Codex protocol shaping',
       applyPatch: 'Custom apply_patch',
@@ -189,6 +197,10 @@ window.__ModuleLoader__.load({
       errorBaseURLRequired: 'Upstream base URL is required.',
       errorBaseURLInvalid: 'Upstream base URL must be a valid http(s) URL.',
       errorBaseURLHTTPS: 'ChatGPT subscription auth requires an https URL.',
+      errorBaseURLCredentials: 'Upstream base URL must not contain a username or password; use credential configuration instead.',
+      errorRedactedPlaceholder: 'The configuration contains a redacted credential placeholder; re-enter the affected base URL or environment value before saving.',
+      errorBodyTooLarge: 'Request body is too large (limit 4 MiB); reduce the model catalog or binding configuration and save again.',
+      errorFieldInvalid: 'A binding field has an invalid format or type; check the binding and try again.',
       errorAPIKeyRequired: 'API key auth requires a credential reference.',
       errorTransportInvalid: 'Invalid transport; choose Responses shaping or upstream forwarding.',
       errorSubscriptionTransport: 'Subscription auth requires the Responses shaping transport.',
@@ -374,6 +386,7 @@ window.__ModuleLoader__.load({
       const transport = binding.transport === 'chat-completions' || binding.transport === 'forward'
         || source?.transport === 'chat-completions' || source?.transport === 'forward'
       if (transport) return false
+      if (typeof source?.baseURL === 'string' && source.baseURL.includes('[REDACTED]')) return true
       const sourceMode = source?.credentialMode === 'source-headers' || source?.credentialMode === 'none'
         ? source.credentialMode
         : 'bearer'
@@ -488,8 +501,20 @@ window.__ModuleLoader__.load({
         return date.toLocaleString()
       }
     }
+    function shiftIndexMap(map, removedIndex) {
+      const next = {}
+      for (const [key, value] of Object.entries(map ?? {})) {
+        const index = Number(key)
+        if (!Number.isInteger(index)) continue
+        if (index < removedIndex) next[index] = value
+        else if (index > removedIndex) next[index - 1] = value
+      }
+      return next
+    }
+    let decodeEditedIndex = null
     function decodeBridgeError(raw, t, bindings) {
       const message = typeof raw === 'string' ? raw : String(raw ?? '')
+      const editedIndex = decodeEditedIndex
       const fieldError = (index, field, key) => ({
         message: t(key),
         field: { index, field },
@@ -508,11 +533,28 @@ window.__ModuleLoader__.load({
         for (let index = 0; index < bindings.length; index += 1) {
           if (bindings[index]?.provider === match[1]) indexes.push(index)
         }
-        const index = indexes.length > 1 ? indexes[1] : indexes[0]
+        const index = indexes.includes(editedIndex)
+          ? editedIndex
+          : (indexes.length > 1 ? indexes[indexes.length - 1] : indexes[0])
         if (index !== undefined) return fieldError(index, 'provider', 'errorDuplicateProvider')
+      }
+      match = /^bindings\[(\d+)\] contains a redacted credential placeholder/.exec(message)
+      if (match) {
+        const index = Number(match[1])
+        const binding = bindings[index]
+        const hasRedactedBase = typeof binding?.baseURL === 'string' && binding.baseURL.includes('[REDACTED]')
+        if (hasRedactedBase) return fieldError(index, 'baseURL', 'errorRedactedPlaceholder')
+        return { message: t('errorRedactedPlaceholder'), field: null }
+      }
+      if (/request body exceeds 4 MiB|request body is too large/i.test(message)) {
+        return { message: t('errorBodyTooLarge'), field: null }
       }
       match = /^bindings\[(\d+)\]\.baseURL is required$/.exec(message)
       if (match) return fieldError(Number(match[1]), 'baseURL', 'errorBaseURLRequired')
+      match = /^bindings\[(\d+)\]\.baseURL must not contain credentials$/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'baseURL', 'errorBaseURLCredentials')
+      match = /^bindings\[(\d+)\]\.baseURL must not contain whitespace or control characters$/.exec(message)
+      if (match) return fieldError(Number(match[1]), 'baseURL', 'errorBaseURLInvalid')
       match = /^bindings\[(\d+)\]\.baseURL must be an absolute URL$/.exec(message)
       if (match) return fieldError(Number(match[1]), 'baseURL', 'errorBaseURLInvalid')
       match = /^bindings\[(\d+)\]\.baseURL must be an http\(s\) URL$/.exec(message)
@@ -537,6 +579,10 @@ window.__ModuleLoader__.load({
         if (index >= 0) return fieldError(index, 'provider', 'errorProviderReserved')
         return { message: t('errorProviderReserved'), field: null }
       }
+      match = /^bindings\[(\d+)\]\.([A-Za-z0-9_]+) (?:must|is) /.exec(message)
+      if (match) return fieldError(Number(match[1]), match[2], 'errorFieldInvalid')
+      match = /^bindings\[(\d+)\] (?:must|is) /.exec(message)
+      if (match) return { message: t('errorFieldInvalid'), field: null }
       return { message, field: null }
     }
     const SHAPING_FIELDS = [
@@ -554,7 +600,7 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState({
         loading: true, error: null, fieldError: null, saving: false, saved: false, dirty: false,
         writable: false, bindings: [], sources: [], account: null, revision: 0, confirmRemove: null,
-        advancedOpen: {}, modelsOpen: {}, serverRevision: null,
+        advancedOpen: {}, modelsOpen: {}, serverRevision: null, lastEdited: null,
       })
       const fetchBridge = React.useCallback(() => {
         return fetch('/api/codex-replica/bridge', { credentials: 'same-origin', headers: { accept: 'application/json' } })
@@ -568,7 +614,7 @@ window.__ModuleLoader__.load({
         let cancelled = false
         setState((previous) => ({
           ...previous, loading: true, error: null, fieldError: null, saved: false, dirty: false,
-          confirmRemove: null, advancedOpen: {}, modelsOpen: {},
+          confirmRemove: null, advancedOpen: {}, modelsOpen: {}, lastEdited: null,
         }))
         fetchBridge()
           .then((payload) => {
@@ -586,6 +632,7 @@ window.__ModuleLoader__.load({
               dirty: false,
               saved: false,
               confirmRemove: null,
+              lastEdited: null,
               revision: previous.revision + 1,
             }))
           })
@@ -610,7 +657,7 @@ window.__ModuleLoader__.load({
             if (position !== index) return binding
             return applyBindingPatch(binding, patch)
           })
-          return { ...previous, bindings, dirty: true, saved: false, error: null, fieldError: null, confirmRemove: null, revision: previous.revision + 1 }
+          return { ...previous, bindings, dirty: true, saved: false, error: null, fieldError: null, confirmRemove: null, lastEdited: index, revision: previous.revision + 1 }
         })
       }
       const updateSource = (index, value) => {
@@ -647,6 +694,7 @@ window.__ModuleLoader__.load({
             error: null,
             fieldError: null,
             confirmRemove: null,
+            lastEdited: index,
             advancedOpen: { ...previous.advancedOpen, [index]: Boolean(value) && missingAuto },
             modelsOpen: { ...previous.modelsOpen, [index]: Boolean(value) && !subscription },
             revision: previous.revision + 1,
@@ -708,6 +756,7 @@ window.__ModuleLoader__.load({
             error: null,
             fieldError: null,
             confirmRemove: null,
+            lastEdited: index,
             revision: previous.revision + 1,
           }
         })
@@ -731,6 +780,7 @@ window.__ModuleLoader__.load({
             error: null,
             fieldError: null,
             confirmRemove: null,
+            lastEdited: previous.bindings.length,
             revision: previous.revision + 1,
           }
         })
@@ -741,11 +791,18 @@ window.__ModuleLoader__.load({
           return {
             ...previous,
             bindings: previous.bindings.filter((_, position) => position !== index),
+            advancedOpen: shiftIndexMap(previous.advancedOpen, index),
+            modelsOpen: shiftIndexMap(previous.modelsOpen, index),
             dirty: true,
             saved: false,
             error: null,
             fieldError: null,
             confirmRemove: null,
+            lastEdited: previous.lastEdited === null || previous.lastEdited === undefined
+              ? null
+              : previous.lastEdited === index
+                ? null
+                : (previous.lastEdited > index ? previous.lastEdited - 1 : previous.lastEdited),
             revision: previous.revision + 1,
           }
         })
@@ -858,6 +915,7 @@ window.__ModuleLoader__.load({
             return
           }
           const raw = error.message || String(error)
+          decodeEditedIndex = state.lastEdited
           const decoded = decodeBridgeError(raw, t, submitted)
           const fieldError = decoded.field === null
             ? null
@@ -954,6 +1012,7 @@ window.__ModuleLoader__.load({
                     const hasCardError = state.fieldError !== null && state.fieldError.index === index
                     const missingAuto = sourceNeedsAdvanced(binding, source)
                     const forwarded = binding.transport === 'chat-completions' || binding.transport === 'forward'
+                    const redactedBaseURL = typeof binding.baseURL === 'string' && binding.baseURL.includes('[REDACTED]')
                     const advancedOpen = hasCardError || missingAuto || state.advancedOpen[index] === true
                     return h('section', { className: 'crb-card', key: index, 'aria-labelledby': titleId },
                       h('div', { className: 'crb-cardHead' },
@@ -1008,7 +1067,13 @@ window.__ModuleLoader__.load({
                             'aria-expanded': modelOpen,
                             'aria-controls': `crb-${index}-models-panel`,
                             onClick: () => toggleModels(index),
-                          }, modelOpen ? t('hideModels') : t('selectModels')))),
+                          }, modelOpen ? t('hideModels') : t('selectModels')),
+                          Array.isArray(binding.models) && models.length === 0 && h('button', {
+                            className: 'crb-miniBtn',
+                            type: 'button',
+                            disabled: locked,
+                            onClick: () => update(index, { models: undefined }),
+                          }, t('useAllModels')))),
                       modelOpen && h('div', { className: 'crb-modelSection', id: `crb-${index}-models-panel` },
                         models.length === 0
                           ? h('span', { className: 'crb-hint' }, source === undefined ? t('modelsUnavailable') : t('modelsEmpty'))
@@ -1129,7 +1194,7 @@ window.__ModuleLoader__.load({
                         'aria-describedby': describedBy,
                         'aria-invalid': invalid ? 'true' : undefined,
                         onChange: (event) => update(index, { baseURL: event.target.value }),
-                      })),
+                      }), redactedBaseURL ? 'baseURLRedactedHint' : undefined),
                       !forwarded && auth === 'api-key' && (binding.credentialMode ?? 'bearer') === 'bearer'
                         && field('apiKeyEnv', 'apiKeyEnv', (id, describedBy, invalid) => h('input', {
                         id,

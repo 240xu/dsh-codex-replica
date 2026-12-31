@@ -35,21 +35,53 @@ const MAX_PERSISTED_BYTES = 512 * 1024
 const STORE_FILE_PATTERN = /^[0-9a-f]{64}\.json$/
 const NEGATIVE_TTL_MS = 5000
 const MAX_NEGATIVE_ENTRIES = 512
+const MAX_REQUEST_INPUT_ENTRY_BYTES = 4 * 1024 * 1024
+const MAX_REQUEST_INPUT_TOTAL_BYTES = 8 * 1024 * 1024
+const MAX_RESPONSE_TOOL_ENTRY_BYTES = 4 * 1024 * 1024
+const MAX_RESPONSE_TOOL_TOTAL_BYTES = 8 * 1024 * 1024
+const MEMORY_PRUNE_INTERVAL_MS = 60 * 60 * 1000
 const requestInputs = new Map()
 const responseToolItems = new Map()
+const requestInputSizes = new Map()
+const requestInputTotals = { bytes: 0 }
+const responseToolItemSizes = new Map()
+const responseToolItemTotals = { bytes: 0 }
 // Every child or alias key mapped to its snapshot.
 const childForks = new Map()
 // Distinct children in FIFO order. Aliases attach to one child entry and never
 // consume additional cache slots.
 const childForkPrimaries = new Map()
 const childForkMisses = new Map()
+let lastMemoryPruneAt = 0
 
-function trimMap(map) {
-  while (map.size > MAX_ENTRIES) {
+function jsonBytes(value) {
+  try {
+    return JSON.stringify(value).length
+  } catch {
+    return 0
+  }
+}
+
+function setBoundedEntry(map, sizes, totals, key, value, bytes, maxEntryBytes, maxTotalBytes) {
+  const previous = sizes.get(key)
+  if (previous !== undefined) {
+    totals.bytes -= previous
+    sizes.delete(key)
+    map.delete(key)
+  }
+  if (bytes > maxEntryBytes) return false
+  map.set(key, value)
+  sizes.set(key, bytes)
+  totals.bytes += bytes
+  while (map.size > MAX_ENTRIES || totals.bytes > maxTotalBytes) {
+    if (map.size <= 1) break
     const oldest = map.keys().next().value
     if (oldest === undefined) break
     map.delete(oldest)
+    totals.bytes -= sizes.get(oldest) ?? 0
+    sizes.delete(oldest)
   }
+  return true
 }
 
 function cloneJson(value) {
@@ -368,9 +400,18 @@ export function rememberRequestInput(sessionId, input) {
   if (sessionId === undefined || sessionId === null) return
   const key = String(sessionId)
   if (key.length === 0 || !Array.isArray(input)) return
-  requestInputs.delete(key)
-  requestInputs.set(key, cloneJson(input))
-  trimMap(requestInputs)
+  const cloned = cloneJson(input)
+  if (cloned === undefined) return
+  setBoundedEntry(
+    requestInputs,
+    requestInputSizes,
+    requestInputTotals,
+    key,
+    cloned,
+    jsonBytes(cloned),
+    MAX_REQUEST_INPUT_ENTRY_BYTES,
+    MAX_REQUEST_INPUT_TOTAL_BYTES,
+  )
 }
 
 export function rememberResponseToolItems(sessionId, items) {
@@ -378,14 +419,25 @@ export function rememberResponseToolItems(sessionId, items) {
   const key = String(sessionId)
   if (key.length === 0 || !Array.isArray(items)) return
   const byCallId = new Map()
+  let bytes = 0
   for (const item of items) {
     if (item === null || typeof item !== 'object') continue
     if (typeof item.call_id !== 'string' || item.call_id.length === 0) continue
-    byCallId.set(item.call_id, cloneJson(item))
+    const cloned = cloneJson(item)
+    if (cloned === undefined) continue
+    byCallId.set(item.call_id, cloned)
+    bytes += jsonBytes(cloned)
   }
-  responseToolItems.delete(key)
-  responseToolItems.set(key, byCallId)
-  trimMap(responseToolItems)
+  setBoundedEntry(
+    responseToolItems,
+    responseToolItemSizes,
+    responseToolItemTotals,
+    key,
+    byCallId,
+    bytes,
+    MAX_RESPONSE_TOOL_ENTRY_BYTES,
+    MAX_RESPONSE_TOOL_TOTAL_BYTES,
+  )
 }
 
 export function lookupResponseToolItem(sessionId, callId) {
@@ -482,6 +534,11 @@ export function lookupChildFork(childSessionId) {
   if (negativeMissActive(key)) return undefined
   const loaded = loadChildForkFromStore(key)
   if (loaded === undefined) {
+    const now = Date.now()
+    if (now - lastMemoryPruneAt >= MEMORY_PRUNE_INTERVAL_MS) {
+      lastMemoryPruneAt = now
+      pruneChildForkStore(now)
+    }
     rememberNegativeMiss(key)
     return undefined
   }
@@ -496,7 +553,11 @@ export function forkHistoryCacheStatsForTests() {
 
 export function resetForkHistoryForTests() {
   requestInputs.clear()
+  requestInputSizes.clear()
+  requestInputTotals.bytes = 0
   responseToolItems.clear()
+  responseToolItemSizes.clear()
+  responseToolItemTotals.bytes = 0
   childForks.clear()
   childForkPrimaries.clear()
   childForkMisses.clear()

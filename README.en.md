@@ -25,6 +25,17 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.18
+
+Fourth round: 40 parallel expert audits, adversarial verification and fixes (0.2.17 regressions, live bridge hot-reload recovery and performance):
+
+- **Hot-reload fix and live bridge recovery.** Removed the provider chain's static import of the new `mcp-tools.js` export `parseMcpLoaderName` (local fallback instead), fixing 0.2.17 hot-reload failure when the host process has an older cached module (`codex-replica-bridge` inactive, bridge 404, provider missing); 0.2.18 hot-reloads cleanly without restarting dsh-web.
+- **Security and isolation.** `exec_command` under workspace-write scans protected-metadata/gitdir hardlink aliases and adds read-only binds for aliases in bwrap (Landlock fallback, fail-closed, normal/pnpm hardlinks stay writable); `apply_patch` validates the physical parent, keeps protected-metadata protection and safe writes on approval retry, falls back from non-traversable macOS `/dev/fd`, and skips whole-workspace protection for a `.git` `gitdir: .` pointer; default `web_fetch` private/loopback policy covers trailing dots, IPv4-translated/NAT64/6to4; centralized handler-level guards enforce review/subagent/role restrictions (direct `create_goal`/`update_goal`/`spawn_agent`/`web_search` calls rejected; `request_user_input` keeps the official error) and `tool_search` no longer returns blocked tools.
+- **Streaming and response contract.** Fixed 0.2.17 regressions: completed items losing reasoning `encrypted_content`/tool metadata, added/done identity mismatches duplicating blocks, direct `output_index` overriding known item identity, reused `output_index` mixing blocks, message/web_search completed misalignment; refusal content/deltas preserved; empty/non-string deltas, numeric id/name and null arguments normalized; SSE long lines scanned incrementally (no quadratic rescans) and per-event limits measured per event rather than whole buffer/chunk.
+- **Web tools and bridge settings.** HTML tokenizer fixes for non-void `/>`, raw/RCDATA/iframe/template/select/table hidden bypasses, duplicate attributes, entity decoding, `<!-->` comments, surrogate slicing, linear entity scan, search truncation preserving Sources/citation, abort races and readiness provider selection/retry; bridge settings fix cross-binding secret restore after delete+rename, sensitive query/fragment redaction in env/extension URL strings, sensitive-key and legacy cleanup, provider-conflict exemption narrowing, legacy `models:[]` recovery, 413 keep-alive, source-profile providers/header consistency.
+- **Skills/MCP/state/hooks/model catalog.** Deterministic skill handles avoid entity-name and qualified-locator collisions, role skill restrictions apply to `skills__list`/`skills__read`, bidi/control chars escaped; MCP scoped instructions strict fallback (legacy seed vs assembly), Code Mode/tool_search scoped injection, `agent/disposed` cleanup, plugin-guidance closing-tag escaping; per-session state cleanup on `agent/disposed`, LRU goal cleared sets, sidecar TTL/caps/atomic writes/temp cleanup, token-budget 4096 two-generation retention, fork memory caps; zero-hook event short-circuits (PostToolUse/Stop/compaction/SessionEnd/SubagentStart), plugin hash/stat caching, incremental preset cache, spill/sidecar cleanup and `/tmp/hook_outputs` TTL/quota sweep; model catalog verbosity/custom compaction/token_budget/listing-helper wiring and visibility-derived picker; compaction carryover residuals remain (see PARITY).
+- **Verification.** DSH 0.3.0-rc.3 / 0.4.0-rc.1: **1561/1561 PASS** both hosts; mock E2E 3/3 (4 flows); host matrix 90/90+1/1; main official parity (gpt-5.5) PASS; MCP parity (`mcp-baseline`, `classic-mcp-redaction`) PASS.
+
 ## What's new · v0.2.17
 
 Third round: 30 parallel expert audits, adversarial verification, and fixes:
@@ -219,7 +230,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.17
+   @240xu/dsh-codex-replica@0.2.18
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -231,7 +242,7 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -240,7 +251,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -494,7 +505,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

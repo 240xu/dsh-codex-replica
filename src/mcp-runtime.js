@@ -13,6 +13,7 @@ import {
 } from './mcp-tools.js'
 import { getHostMcpBridge, lookupHostMcpToolOutputSchema, redactHostMcpResult } from './mcp-host-bridge.js'
 import { CLASSIC_MODEL_PROFILE, getModelProfile } from './model-profiles.js'
+import { effectiveCatalogOptions, getBridgeCatalogOptions, resolveAgentProvider } from './preset-config.js'
 
 const wallTimes = new WeakMap()
 
@@ -289,7 +290,16 @@ function modelProfileForExecution(exec) {
   } catch { /* best effort */ }
   try { push(agent.options?.model) } catch { /* best effort */ }
   const model = candidates[0]
-  return model === undefined ? undefined : (getModelProfile(model) ?? CLASSIC_MODEL_PROFILE)
+  if (model === undefined) return undefined
+  let provider
+  try {
+    provider = resolveAgentProvider(agent)
+  } catch {
+    provider = undefined
+  }
+  const binding = provider === undefined ? undefined : getBridgeCatalogOptions(provider)
+  const catalogOptions = effectiveCatalogOptions(binding !== undefined ? binding : {})
+  return getModelProfile(model, catalogOptions) ?? CLASSIC_MODEL_PROFILE
 }
 
 function sanitizeMcpContentForModel(content, modelProfile) {

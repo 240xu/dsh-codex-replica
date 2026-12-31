@@ -259,8 +259,10 @@ export function resolveCodeModeToolMeta({
       name: dshName,
       description: rawDescription,
       server: parsed?.server,
-      instructions: (typeof config?.mcpServerInstructions?.[parsed?.server] === 'string'
-        ? config.mcpServerInstructions[parsed.server]
+      instructions: (config !== null && typeof config === 'object' && config.mcpServerInstructions !== undefined
+        ? (typeof config.mcpServerInstructions?.[parsed?.server] === 'string'
+          ? config.mcpServerInstructions[parsed.server]
+          : '')
         : getMcpServerInstructions(parsed?.server)),
       inputSchema: tool?.parameters,
       outputSchema: mcpOutputSchemaOf(tool),

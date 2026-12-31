@@ -26,8 +26,8 @@ import {
 import { hookTurnUuid } from './hook-turn.js'
 import {
   customInstructionsTemplate,
-  customModelCatalogEntries,
   customModelCatalogEntry,
+  pickerVisibleCatalogProfiles,
 } from './model-catalog.js'
 import {
   CODEX_TRANSPORT_DEFAULTS,
@@ -89,9 +89,11 @@ function localTimeZone(timezone) {
 }
 
 function catalogOptionsFor(options = {}) {
+  options = options ?? {}
   const out = {}
   if (typeof options.codexHome === 'string' && options.codexHome.length > 0) out.codexHome = options.codexHome
   if (options.modelCatalogJson !== undefined) out.modelCatalogJson = options.modelCatalogJson
+  if (options.catalogPath !== undefined) out.catalogPath = options.catalogPath
   if (typeof options.codexProfile === 'string' && options.codexProfile.length > 0) out.codexProfile = options.codexProfile
   if (options.env !== undefined) out.env = options.env
   return out
@@ -366,18 +368,13 @@ function loadModelCatalogProfiles() {
  * to false).
  */
 export function shadowModelCatalogHashes(options = {}) {
+  options = options ?? {}
   const modelCatalog = shadowFragmentHash(
     'developer',
     '<model_catalog>\nThe previous spawn_agent model catalog no longer applies.\n</model_catalog>',
   )
-  const customEntries = customModelCatalogEntries(catalogOptionsFor(options))
-  const profiles = customEntries === undefined
-    ? loadModelCatalogProfiles()
-    : Object.fromEntries(customEntries.map((entry) => [entry.slug, entry.profile]))
-  const visible = Object.entries(profiles)
-    .filter(([, entry]) => entry?.visibility === 'list' && entry?.showInPicker !== false)
-    .map(([slug, entry]) => ({ slug, ...entry }))
-    .sort((left, right) => (left.priority ?? 0) - (right.priority ?? 0))
+  const visible = pickerVisibleCatalogProfiles(catalogOptionsFor(options))
+    .map(({ slug, profile }) => ({ slug, ...profile }))
     .slice(0, 16)
   let listing
   if (visible.length === 0) {
@@ -402,6 +399,7 @@ export function shadowModelCatalogHashes(options = {}) {
 
 /** Official base_instructions text for the rollout session_meta record. */
 export function shadowBaseInstructions(model, options = {}) {
+  options = options ?? {}
   const catalogOptions = catalogOptionsFor(options)
   const customTemplate = customInstructionsTemplate(model, catalogOptions)
   if (customTemplate !== undefined) return customTemplate
@@ -415,7 +413,7 @@ export function shadowBaseInstructions(model, options = {}) {
     }
   }
   if (profile?.synthetic === true) {
-    return syntheticInstructionsText(options.updatePlanEnabled === true)
+    return syntheticInstructionsText(options?.updatePlanEnabled === true)
   }
   return classicInstructionsText(true)
 }
@@ -440,6 +438,7 @@ export function shadowSummaryMessage(summary) {
 }
 
 export function shadowCompHash(model, options = {}) {
+  options = options ?? {}
   const catalogOptions = catalogOptionsFor(options)
   const customEntry = customModelCatalogEntry(model, catalogOptions)
   if (typeof customEntry?.profile?.compHash === 'string' && customEntry.profile.compHash.length > 0) {
@@ -452,6 +451,7 @@ export function shadowCompHash(model, options = {}) {
 }
 
 export function shadowMultiAgentVersion(model, options = {}) {
+  options = options ?? {}
   const catalogOptions = catalogOptionsFor(options)
   const customEntry = customModelCatalogEntry(model, catalogOptions)
   if (customEntry !== undefined) {
@@ -645,6 +645,7 @@ function shadowMessageMetadata(kinds, provenances, options = {}) {
  * and world_state snapshot payload for a shadow rollout.
  */
 export function buildInitialShadowContext(options = {}) {
+  options = options ?? {}
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : process.cwd()
   const model = typeof options.model === 'string' && options.model.length > 0 ? options.model : 'gpt-5.5'
   const catalogOptions = catalogOptionsFor(options)

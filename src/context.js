@@ -129,6 +129,40 @@ function consumePostCompactionStep(agent) {
   return pendingPostCompactionSteps.delete(key)
 }
 
+/**
+ * Release process-local context bookkeeping for disposed agents/sessions:
+ * baseline registrations, pending post-compaction steps, and per-state goal
+ * budget notice markers keyed by the agent or session id.
+ */
+export function clearContextStateForSessions(ids) {
+  const wanted = []
+  for (const id of Array.isArray(ids) ? ids : [ids]) {
+    if (id === undefined || id === null) continue
+    const key = String(id)
+    if (key.length > 0 && !wanted.includes(key)) wanted.push(key)
+  }
+  if (wanted.length === 0) return
+  for (const key of wanted) {
+    contextBaselineStates.delete(key)
+    pendingPostCompactionSteps.delete(key)
+    for (const state of registeredContextStates) {
+      const notices = state?.goalBudgetNotices
+      if (notices === undefined || notices === null || typeof notices[Symbol.iterator] !== 'function') continue
+      for (const noticeKey of [...notices]) {
+        if (typeof noticeKey === 'string' && noticeKey.startsWith(`${key}:`)) notices.delete(noticeKey)
+      }
+    }
+  }
+}
+
+export function contextStateForTests() {
+  return {
+    baselineKeys: [...contextBaselineStates.keys()],
+    pendingSteps: [...pendingPostCompactionSteps],
+    registeredStates: registeredContextStates.size,
+  }
+}
+
 const PERSISTENT_MODE_REPLACEMENT_NOTICE =
   'These persistent-mode instructions replace all previously provided persistent-mode instructions.'
 const PERSISTENT_MODE_REMOVAL_NOTICE =

@@ -26,6 +26,7 @@ const bundledEntries = Object.entries(MODEL_PROFILES).map(([slug, profile]) => (
 const catalogProfileSources = new WeakMap()
 const catalogSnapshots = new WeakMap()
 const mergedProfileCache = new WeakMap()
+const catalogOrigins = new WeakMap()
 
 /** Internal metadata recording which fields a custom catalog entry supplied. */
 export function catalogProfileSource(profile) {
@@ -128,6 +129,30 @@ function normalizePersistentTurnBudget(raw) {
   }
 }
 
+function normalizeModelTokenBudget(raw) {
+  if (raw === null) return null
+  if (raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const budget = {}
+  if (typeof raw.enabled === 'boolean') budget.enabled = raw.enabled
+  const history = raw.use_history_notes_extension ?? raw.useHistoryNotesExtension
+  if (typeof history === 'boolean') budget.use_history_notes_extension = history
+  const reminderThreshold = raw.reminder_threshold_tokens ?? raw.reminderThresholdTokens
+  if (typeof reminderThreshold === 'number' && Number.isFinite(reminderThreshold)) {
+    budget.reminder_threshold_tokens = reminderThreshold
+  }
+  const reminderTemplate = raw.reminder_message_template ?? raw.reminderMessageTemplate
+  if (typeof reminderTemplate === 'string') budget.reminder_message_template = reminderTemplate
+  const guidance = raw.guidance_message ?? raw.guidanceMessage
+  if (typeof guidance === 'string') budget.guidance_message = guidance
+  const fallbackPrompt = raw.auto_compact_fallback_prompt ?? raw.autoCompactFallbackPrompt
+  if (typeof fallbackPrompt === 'string') budget.auto_compact_fallback_prompt = fallbackPrompt
+  const fallbackBuffer = raw.auto_compact_fallback_buffer_tokens ?? raw.autoCompactFallbackBufferTokens
+  if (typeof fallbackBuffer === 'number' && Number.isFinite(fallbackBuffer)) {
+    budget.auto_compact_fallback_buffer_tokens = fallbackBuffer
+  }
+  return budget
+}
+
 function normalizeMultiAgentRole(raw) {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const role = {}
@@ -186,6 +211,20 @@ function normalizeCatalogProfile(entry) {
       ?? entry.persistent_turn_budget
       ?? entry.persistentTurnBudget,
   )
+  const modelMessagesHasTokenBudget = modelMessages !== null && typeof modelMessages === 'object'
+    && (Object.prototype.hasOwnProperty.call(modelMessages, 'token_budget')
+      || Object.prototype.hasOwnProperty.call(modelMessages, 'tokenBudget'))
+  const entryHasTokenBudget = Object.prototype.hasOwnProperty.call(entry, 'token_budget')
+    || Object.prototype.hasOwnProperty.call(entry, 'tokenBudget')
+  const hasTokenBudgetField = modelMessagesHasTokenBudget || entryHasTokenBudget
+  const rawTokenBudget = modelMessagesHasTokenBudget
+    ? (Object.prototype.hasOwnProperty.call(modelMessages, 'token_budget')
+      ? modelMessages.token_budget
+      : modelMessages.tokenBudget)
+    : (Object.prototype.hasOwnProperty.call(entry, 'token_budget')
+      ? entry.token_budget
+      : entry.tokenBudget)
+  const tokenBudget = hasTokenBudgetField ? normalizeModelTokenBudget(rawTokenBudget) : undefined
   const multiAgentRole = normalizeMultiAgentRole(multiAgent?.role ?? entry.multi_agent_role ?? entry.multiAgentRole)
   const multiAgentMode = normalizeMultiAgentMode(multiAgent?.mode ?? entry.multi_agent_mode ?? entry.multiAgentMode)
   const contextWindow = normalizePositiveIntegerWindow(entry.context_window ?? entry.contextWindow)
@@ -205,9 +244,10 @@ function normalizeCatalogProfile(entry) {
     ? rawWebSearchToolType
     : 'text'
   const visibility = typeof entry.visibility === 'string' ? entry.visibility : 'list'
-  const rawShowInPicker = entry.show_in_picker ?? entry.showInPicker
-  const hasExplicitShowInPicker = rawShowInPicker === true || rawShowInPicker === false
-  const showInPicker = hasExplicitShowInPicker ? rawShowInPicker : visibility === 'list'
+  // Official ModelPreset.show_in_picker is derived solely from visibility
+  // (`info.visibility == ModelVisibility::List`); an input show_in_picker
+  // field is not part of official ModelInfo and must not override it.
+  const showInPicker = visibility === 'list'
   const profile = {
     useResponsesLite: entry.use_responses_lite === true || entry.useResponsesLite === true,
     supportsImageDetailOriginal,
@@ -273,6 +313,7 @@ function normalizeCatalogProfile(entry) {
       : null,
     persistentInstructions,
     persistentTurnBudget,
+    tokenBudget,
     multiAgentRole,
     multiAgentMode,
   }
@@ -295,6 +336,12 @@ function normalizeCatalogProfile(entry) {
   if (contentFilterGuidance !== null) supplied.add('contentFilterGuidance')
   if (modelMessages.persistent_instructions !== undefined || modelMessages.persistentInstructions !== undefined) supplied.add('persistentInstructions')
   if (modelMessages.persistent_turn_budget !== undefined || modelMessages.persistentTurnBudget !== undefined) supplied.add('persistentTurnBudget')
+  if (hasTokenBudgetField && (rawTokenBudget === null
+    || (typeof rawTokenBudget === 'object' && !Array.isArray(rawTokenBudget)))) {
+    supplied.add('tokenBudget')
+  } else {
+    supplied.delete('tokenBudget')
+  }
   if (multiAgent?.role !== undefined) supplied.add('multiAgentRole')
   if (multiAgent?.mode !== undefined) supplied.add('multiAgentMode')
   if (contextWindow === undefined) supplied.delete('contextWindow')
@@ -313,11 +360,10 @@ function normalizeCatalogProfile(entry) {
     supplied.delete('webSearchToolType')
   }
   if (typeof entry.visibility !== 'string') supplied.delete('visibility')
-  if (!hasExplicitShowInPicker) {
-    supplied.delete('showInPicker')
-    // A visibility-only override must also replace an inherited showInPicker.
-    if (typeof entry.visibility === 'string') supplied.add('showInPicker')
-  }
+  // Derive show_in_picker from visibility; only a visibility override replaces
+  // an inherited showInPicker value.
+  supplied.delete('showInPicker')
+  if (typeof entry.visibility === 'string') supplied.add('showInPicker')
   const explicit = {}
   for (const key of Object.keys(profile)) {
     if (supplied.has(key)) explicit[key] = profile[key]
@@ -397,7 +443,7 @@ function loadCatalogFile(catalogPath, { fresh = false } = {}) {
   let result
   try {
     const parsed = JSON.parse(text)
-    result = normalizeCatalogDocument(parsed)
+    result = normalizeCatalogDocument(parsed, 'file')
   } catch {
     result = undefined
   }
@@ -408,7 +454,7 @@ function loadCatalogFile(catalogPath, { fresh = false } = {}) {
   return result
 }
 
-function normalizeCatalogDocument(document) {
+function normalizeCatalogDocument(document, origin = 'object') {
   const rawModels = Array.isArray(document)
     ? document
     : (Array.isArray(document?.models) ? document.models : undefined)
@@ -418,7 +464,9 @@ function normalizeCatalogDocument(document) {
     const profile = normalizeCatalogProfile(raw)
     if (profile !== undefined) entries.push({ slug: raw.slug, profile })
   }
-  return { entries }
+  const catalog = { entries }
+  catalogOrigins.set(catalog, origin)
+  return catalog
 }
 
 export function resetCustomModelCatalogCache() {
@@ -574,23 +622,29 @@ export function customInstructionsTemplate(model, options = {}) {
 
 /**
  * Shared model listing for picker, shadow world-state, and spawn_agent
- * consumers. `overlay` (default) keeps bundled profiles and replaces matching
- * slugs with sparse custom entries; `replace` uses only custom entries when a
- * catalog is configured (official standalone catalog shape) and falls back to
- * bundled profiles when no custom catalog exists.
+ * consumers. `overlay` keeps bundled profiles and replaces matching slugs with
+ * sparse custom entries; `replace` uses only custom entries when a catalog is
+ * configured and falls back to bundled profiles when no custom catalog exists.
+ * `auto` (default) treats a file-backed `model_catalog_json` catalog (config.toml
+ * or catalogPath) as the official complete catalog (`replace`), while an
+ * in-memory `modelCatalogJson` object is a sparse overlay (`overlay`).
  */
-export function catalogListingProfiles(options = {}, { mode = 'overlay' } = {}) {
-  if (mode !== 'overlay' && mode !== 'replace') {
-    throw new Error(`model catalog listing mode must be "overlay" or "replace" (got ${JSON.stringify(mode)})`)
+export function catalogListingProfiles(options = {}, { mode = 'auto' } = {}) {
+  if (mode !== 'auto' && mode !== 'overlay' && mode !== 'replace') {
+    throw new Error(`model catalog listing mode must be "auto", "overlay" or "replace" (got ${JSON.stringify(mode)})`)
   }
-  const customEntries = customModelCatalogEntries(options)
+  const catalog = customModelCatalog(options)
+  const customEntries = catalog?.entries
+  const effectiveMode = mode === 'auto'
+    ? (catalog !== undefined && catalogOrigins.get(catalog) === 'file' ? 'replace' : 'overlay')
+    : mode
   const bySlug = new Map()
   let nextIndex = 0
   const addEntry = (slug, profile) => {
     const existing = bySlug.get(slug)
     bySlug.set(slug, { slug, profile, index: existing === undefined ? nextIndex++ : existing.index })
   }
-  if (mode === 'overlay' || customEntries === undefined) {
+  if (effectiveMode === 'overlay' || customEntries === undefined) {
     for (const [slug, profile] of Object.entries(MODEL_PROFILES)) addEntry(slug, profile)
   }
   for (const entry of customEntries ?? []) addEntry(entry.slug, entry.profile)

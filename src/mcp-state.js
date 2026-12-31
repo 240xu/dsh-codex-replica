@@ -11,6 +11,10 @@
 const MAX_SCOPES = 512
 const globalInstructions = new Map()
 const instructionsByScope = new Map()
+// Direct test/legacy seeding via setMcpServerInstructions is distinct from a
+// keyless system-prompt assembly: legacy seeds remain a deterministic fallback
+// for explicit session keys, while unscoped assemblies must not leak globally.
+let legacySeeded = false
 
 function normalizeKeys(keys) {
   const raw = Array.isArray(keys) ? keys : [keys]
@@ -57,6 +61,7 @@ export function setMcpServerInstructions(server, instructions) {
   if (typeof server !== 'string' || server.length === 0) return
   if (typeof instructions !== 'string') return
   globalInstructions.set(server, instructions)
+  legacySeeded = true
 }
 
 export function getMcpServerInstructions(server, keys = undefined) {
@@ -64,7 +69,7 @@ export function getMcpServerInstructions(server, keys = undefined) {
   const scoped = scopeMapFor(keys)
   if (scoped !== undefined) return scoped.get(server)
   const explicit = (Array.isArray(keys) ? keys : [keys]).filter((key) => typeof key === 'string' && key.length > 0 && key !== 'global')
-  if (explicit.length > 0 && instructionsByScope.size > 0) return undefined
+  if (explicit.length > 0 && !legacySeeded) return undefined
   return globalInstructions.get(server)
 }
 
@@ -78,7 +83,7 @@ export function snapshotMcpServerInstructions(keys = undefined) {
   const scoped = scopeMapFor(keys)
   if (scoped !== undefined) return Object.fromEntries(scoped.entries())
   const explicit = (Array.isArray(keys) ? keys : [keys]).filter((key) => typeof key === 'string' && key.length > 0 && key !== 'global')
-  if (explicit.length > 0 && instructionsByScope.size > 0) return {}
+  if (explicit.length > 0 && !legacySeeded) return {}
   return Object.fromEntries(globalInstructions.entries())
 }
 
@@ -99,6 +104,7 @@ export function replaceMcpServerInstructions(instructions = {}, keys = 'global')
   const keyList = normalizeKeys(keys)
   if (keyList.includes('global')) {
     globalInstructions.clear()
+    legacySeeded = false
     for (const [server, text] of clean) globalInstructions.set(server, text)
   }
   for (const key of keyList) {
@@ -124,4 +130,5 @@ export function clearMcpSessionInstructions(keys) {
 export function resetMcpServerInstructions() {
   globalInstructions.clear()
   instructionsByScope.clear()
+  legacySeeded = false
 }

@@ -25,6 +25,7 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024
 const MAX_BODY_LABEL = '4 MiB'
 const DEFAULT_SUBSCRIPTION_BASE_URL = 'https://chatgpt.com/backend-api'
 const MODEL_LIST_TIMEOUT_MS = 2000
+const BRIDGE_MANAGED_PROVIDER_IDS = new Set(['codex-replica', 'codex-replica-subscription'])
 
 function bindingRevision(bindings) {
   return createHash('sha256').update(JSON.stringify(bindings)).digest('hex').slice(0, 32)
@@ -37,6 +38,10 @@ function sendJson(res, status, payload, options = {}) {
   res.setHeader('content-length', String(Buffer.byteLength(body)))
   res.setHeader('cache-control', 'no-store')
   res.setHeader('x-content-type-options', 'nosniff')
+  if (options.closeConnection === true) {
+    res.setHeader('connection', 'close')
+    if (res.shouldKeepAlive !== undefined) res.shouldKeepAlive = false
+  }
   if (options.head === true) res.end()
   else res.end(body)
 }
@@ -282,7 +287,12 @@ async function write(req, res, deps) {
   try {
     body = await readJsonBody(req)
   } catch (error) {
-    sendJson(res, error.status ?? 400, { ok: false, error: error.message })
+    const closeConnection = (error.status ?? 400) === 413
+    if (closeConnection) {
+      if (req.shouldKeepAlive !== undefined) req.shouldKeepAlive = false
+      if (res.shouldKeepAlive !== undefined) res.shouldKeepAlive = false
+    }
+    sendJson(res, error.status ?? 400, { ok: false, error: error.message }, { closeConnection })
     return
   }
   if (!Array.isArray(body.bindings)) {
@@ -300,22 +310,31 @@ async function write(req, res, deps) {
     sendJson(res, 400, { ok: false, error: error.message })
     return
   }
-  for (let index = 0; index < bindings.length; index += 1) {
-    const binding = bindings[index]
-    if (binding.enabled !== false && Array.isArray(binding.models) && binding.models.length === 0) {
-      sendJson(res, 400, { ok: false, error: `bindings[${index}].models must not be empty when enabled` })
-      return
-    }
-  }
-  // Provider ids already owned by a live non-bridge DSH route cannot be taken
-  // over by a binding; reject before touching configEditor instead of letting
-  // adapter registration fail with a generic 500 later.
   let currentBindings = []
   try {
     currentBindings = normalizeBindings(currentBindingConfig(deps))
   } catch {
     currentBindings = []
   }
+  for (let index = 0; index < bindings.length; index += 1) {
+    const binding = bindings[index]
+    if (binding.enabled !== false && Array.isArray(binding.models) && binding.models.length === 0) {
+      // Grandfather an unchanged legacy empty allowlist so an unrelated edit can
+      // still be saved; the UI offers an action to clear the allowlist.
+      const previous = currentBindings.find((candidate) => candidate.provider === binding.provider)
+      const legacyEmpty = previous !== undefined
+        && previous.enabled !== false
+        && Array.isArray(previous.models)
+        && previous.models.length === 0
+      if (!legacyEmpty) {
+        sendJson(res, 400, { ok: false, error: `bindings[${index}].models must not be empty when enabled` })
+        return
+      }
+    }
+  }
+  // Provider ids already owned by a live non-bridge DSH route cannot be taken
+  // over by a binding; reject before touching configEditor instead of letting
+  // adapter registration fail with a generic 500 later.
   const ownedProviderIds = new Set(currentBindings.map((binding) => binding.provider))
   let liveProviders = []
   try {
@@ -331,10 +350,9 @@ async function write(req, res, deps) {
   )
   for (let index = 0; index < bindings.length; index += 1) {
     const provider = bindings[index].provider
-    // `codex-replica*` ids belong to this bridge's own namespace; the live
-    // provider list may still advertise the standard subscription route before
-    // the first bindings table is saved.
-    if (liveProviderIds.has(provider) && !ownedProviderIds.has(provider) && !provider.startsWith('codex-replica')) {
+    // Only the bridge's exact managed route ids may be claimed while the live
+    // provider list still advertises them before the bindings table is saved.
+    if (liveProviderIds.has(provider) && !ownedProviderIds.has(provider) && !BRIDGE_MANAGED_PROVIDER_IDS.has(provider)) {
       sendJson(res, 400, {
         ok: false,
         error: `bindings[${index}].provider "${provider}" is owned by another provider plugin; choose an alias provider id`,
@@ -373,10 +391,9 @@ async function write(req, res, deps) {
           throw conflict
         }
       }
-      const restored = bindings.map((binding, index) => {
+      const restored = bindings.map((binding) => {
         const matching = currentBindings.find((candidate) => candidate.provider === binding.provider)
-        const currentBinding = matching ?? currentBindings[index]
-        return restoreRedactedBinding(binding, currentBinding)
+        return restoreRedactedBinding(binding, matching)
       })
       for (let index = 0; index < restored.length; index += 1) {
         if (hasRedactedPlaceholder(restored[index])) {
@@ -478,7 +495,9 @@ function normalizeLegacyBindingKey(key) {
 
 function isLegacyTopLevelBindingField(key) {
   if (LEGACY_TOP_LEVEL_BINDING_FIELDS.has(key)) return true
-  if (LEGACY_TOP_LEVEL_NORMALIZED_FIELDS.has(normalizeLegacyBindingKey(key))) return true
+  const normalized = normalizeLegacyBindingKey(key)
+  if (LEGACY_TOP_LEVEL_NORMALIZED_FIELDS.has(normalized)) return true
+  if (LEGACY_TOP_LEVEL_NORMALIZED_FIELDS.has(normalized.replace(/[0-9]+$/, ''))) return true
   return isSensitiveKey(key)
 }
 

@@ -4,9 +4,10 @@
 // process-local one-shot claims shared by the context, tool, and transport
 // plugins.
 
+import { readFileSync } from 'node:fs'
 import { evaluateTokenBudgetStatus, hasTokenBudgetConfigSource, resolveTokenBudgetConfigForModel } from './token-budget.js'
 import { normalizeCompactionPolicyConfig, resolveModelCompactionProfile } from './compaction-policy.js'
-import { tokenBudgetDefaultsFor } from './model-profiles.js'
+import { getModelProfile, tokenBudgetDefaultsFor } from './model-profiles.js'
 import { deterministicUuidV7 } from './protocol-ids.js'
 
 export const TOKEN_BUDGET_SOURCE_KINDS = Object.freeze({
@@ -20,6 +21,54 @@ let runtimeTokenBudgetRawConfig
 let runtimeCompactionPolicy = normalizeCompactionPolicyConfig({})
 const sessionStates = new Map()
 const MAX_SESSION_STATES = 4096
+// A bounded second generation keeps recently evicted window claims available
+// so an active session is not reset merely because >4096 other sessions were
+// created between its turns. Accessing a retained session restores it.
+const retainedSessionStates = new Map()
+const MAX_RETAINED_SESSION_STATES = 1024
+
+const TOKEN_BUDGET_DEFAULTS_URL = new URL('../assets/token-budget-defaults.json', import.meta.url)
+let tokenBudgetAssetDefaults
+function loadTokenBudgetAssetDefaults() {
+  if (tokenBudgetAssetDefaults !== undefined) return tokenBudgetAssetDefaults
+  try {
+    const parsed = JSON.parse(readFileSync(TOKEN_BUDGET_DEFAULTS_URL, 'utf8'))
+    tokenBudgetAssetDefaults = parsed?.defaults !== null && typeof parsed?.defaults === 'object'
+      ? parsed.defaults
+      : null
+  } catch {
+    tokenBudgetAssetDefaults = null
+  }
+  return tokenBudgetAssetDefaults
+}
+
+const CATALOG_OPTION_KEYS = ['modelCatalogJson', 'catalogPath', 'codexHome', 'codexProfile', 'env']
+
+function catalogOptionsForConfig(config) {
+  if (config === null || typeof config !== 'object') return undefined
+  const out = {}
+  for (const key of CATALOG_OPTION_KEYS) {
+    if (config[key] !== undefined) out[key] = config[key]
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function tokenBudgetModelDefaultsFor(model, catalogOptions) {
+  if (typeof model !== 'string' || model.length === 0) return undefined
+  if (catalogOptions === undefined || catalogOptions === null) return tokenBudgetDefaultsFor(model)
+  const profile = getModelProfile(model, catalogOptions)
+  const custom = profile !== null && profile !== undefined && Object.hasOwn(profile, 'tokenBudget')
+    ? profile.tokenBudget
+    : undefined
+  if (custom === undefined) return tokenBudgetDefaultsFor(model)
+  if (custom === null) return undefined
+  const base = tokenBudgetDefaultsFor(model)
+  if (base !== undefined) return { ...base, ...custom }
+  const defaults = loadTokenBudgetAssetDefaults()
+  return defaults === null
+    ? { ...custom }
+    : { ...defaults, enabled: false, use_history_notes_extension: false, ...custom }
+}
 
 export function uuidFrom(seed) {
   return deterministicUuidV7(seed)
@@ -73,9 +122,14 @@ export function resolveTokenBudgetForModel(model, options = {}) {
   const config = provided !== undefined && hasTokenBudgetConfigSource(provided)
     ? provided
     : getTokenBudgetRuntimeRawConfig()
+  const catalogOptions = options.catalogOptions !== undefined
+    ? options.catalogOptions
+    : (catalogOptionsForConfig(options.rawConfig)
+      ?? catalogOptionsForConfig(provided)
+      ?? catalogOptionsForConfig(getTokenBudgetRuntimeRawConfig()))
   const modelDefaults = options.modelDefaults !== undefined
     ? options.modelDefaults
-    : tokenBudgetDefaultsFor(model)
+    : tokenBudgetModelDefaultsFor(model, catalogOptions)
   return resolveTokenBudgetConfigForModel({ config, modelDefaults })
 }
 
@@ -92,24 +146,42 @@ export function resetTokenBudgetRuntime() {
   runtimeTokenBudgetRawConfig = undefined
   runtimeCompactionPolicy = normalizeCompactionPolicyConfig({})
   sessionStates.clear()
+  retainedSessionStates.clear()
 }
 
 export function tokenBudgetSessionState(sessionId) {
   const key = String(sessionId ?? '')
-  let state = sessionStates.get(key)
-  if (state === undefined) {
+  const existing = sessionStates.get(key)
+  if (existing !== undefined) {
+    sessionStates.delete(key)
+    sessionStates.set(key, existing)
+    return existing
+  }
+  let state = retainedSessionStates.get(key)
+  if (state !== undefined) {
+    retainedSessionStates.delete(key)
+  } else {
     state = {
       windowNumber: 0,
       reminderClaimed: false,
       fallbackClaimed: false,
       newContextRequested: false,
     }
-    while (sessionStates.size >= MAX_SESSION_STATES) sessionStates.delete(sessionStates.keys().next().value)
-    sessionStates.set(key, state)
-  } else {
-    sessionStates.delete(key)
-    sessionStates.set(key, state)
   }
+  while (sessionStates.size >= MAX_SESSION_STATES) {
+    const oldestKey = sessionStates.keys().next().value
+    if (oldestKey === undefined) break
+    const oldestState = sessionStates.get(oldestKey)
+    sessionStates.delete(oldestKey)
+    retainedSessionStates.delete(oldestKey)
+    retainedSessionStates.set(oldestKey, oldestState)
+    while (retainedSessionStates.size > MAX_RETAINED_SESSION_STATES) {
+      const retainedOldest = retainedSessionStates.keys().next().value
+      if (retainedOldest === undefined) break
+      retainedSessionStates.delete(retainedOldest)
+    }
+  }
+  sessionStates.set(key, state)
   return state
 }
 
@@ -259,7 +331,7 @@ export function resolveTokenBudgetSessionStatus(input = {}) {
   const activeTokens = readActiveTokens(ctx, agent)
   if (activeTokens === undefined) return undefined
   const effectivePolicy = policy ?? normalizeCompactionPolicyConfig({})
-  const profile = input.profile ?? resolveModelCompactionProfile(model, effectivePolicy)
+  const profile = input.profile ?? resolveModelCompactionProfile(model, effectivePolicy, input.catalogOptions)
   const scopeTokens = scopeTokensFor(ctx, agent, activeTokens, effectivePolicy)
   const status = evaluateTokenBudgetStatus({
     activeTokens,

@@ -1,7 +1,7 @@
 import './helpers/isolated-env.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { registerTools } from '../src/tools.js'
@@ -292,7 +292,18 @@ test('PostToolUse waits for parallel siblings and passes pendingToolResults to t
   const outputs = join(dir, 'outputs')
   const { ctx, tools, listeners } = makeToolsContext(dir)
   const dispose = registerTools(ctx, {})
-  registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: outputs })
+  // Shadow transcripts are materialized only when a hook needs them; this
+  // test exercises the batch-aware PostToolUse/Stop rollout path.
+  const script = join(dir, 'noop-hook.mjs')
+  await writeFile(script, "process.stdout.write('{}')")
+  const hookCommand = `"${process.execPath}" "${script}"`
+  await writeFile(join(dir, 'hooks.json'), JSON.stringify({
+    hooks: {
+      PostToolUse: [{ hooks: [{ type: 'command', command: hookCommand }] }],
+      Stop: [{ hooks: [{ type: 'command', command: hookCommand }] }],
+    },
+  }))
+  registerHooks(ctx, { model: 'gpt-5.5', bypassHookTrust: true, hookOutputDir: outputs, codexHome: dir })
   try {
     const postToolUse = [...(listeners.get('tools/post-execute') ?? [])][0]
     assert.equal(typeof postToolUse, 'function')

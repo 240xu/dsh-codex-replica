@@ -8,7 +8,7 @@
 // the durable DSH session log if the process was restarted.
 
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -237,12 +237,111 @@ export function clearCompactionEffort(sessionId) {
   compactionEfforts.delete(String(sessionId ?? ''))
 }
 
+/**
+ * Release every process-local compaction entry tracked for disposed
+ * agents/sessions (carryover, trigger metadata, turn model and effort).
+ */
+export function clearCompactionStateForSessions(ids) {
+  for (const id of Array.isArray(ids) ? ids : [ids]) {
+    if (id === undefined || id === null) continue
+    const key = String(id)
+    if (key.length === 0) continue
+    carryovers.delete(key)
+    compactionTriggerMetadata.delete(key)
+    compactionTurnModels.delete(key)
+    compactionEfforts.delete(key)
+  }
+}
+
 function persistedFingerprintPath(sessionId) {
+  const digest = createHash('sha256').update(String(sessionId)).digest('hex')
+  return join(persistedFingerprintDirectory(), `${digest}.json`)
+}
+
+const FINGERPRINT_VERSION = 1
+const FINGERPRINT_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const MAX_FINGERPRINT_FILES = 1024
+const FINGERPRINT_PRUNE_TARGET = Math.floor(MAX_FINGERPRINT_FILES * 3 / 4)
+const FINGERPRINT_TEMP_TTL_MS = 60 * 60 * 1000
+const FINGERPRINT_PRUNE_INTERVAL_MS = 60 * 60 * 1000
+let lastFingerprintPruneAt = 0
+let fingerprintCountKnown = false
+let knownFingerprintCount = 0
+
+function persistedFingerprintDirectory() {
   const dshHome = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.length > 0
     ? process.env.DSH_HOME
     : join(homedir(), '.dsh')
-  const digest = createHash('sha256').update(String(sessionId)).digest('hex')
-  return join(dshHome, 'state', 'codex-replica-compaction', 'fingerprints', `${digest}.json`)
+  return join(dshHome, 'state', 'codex-replica-compaction', 'fingerprints')
+}
+
+export function prunePersistedFingerprints(now = Date.now(), maxFiles = MAX_FINGERPRINT_FILES) {
+  const directory = persistedFingerprintDirectory()
+  let entries
+  try {
+    entries = readdirSync(directory, { withFileTypes: true })
+  } catch {
+    return { removed: 0, kept: 0 }
+  }
+  const kept = []
+  let removed = 0
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const path = join(directory, entry.name)
+    if (!entry.name.endsWith('.json')) {
+      if (entry.name.endsWith('.tmp')) {
+        try {
+          if (now - statSync(path).mtimeMs > FINGERPRINT_TEMP_TTL_MS) {
+            unlinkSync(path)
+            removed += 1
+          }
+        } catch {
+          // Ignore files that disappeared concurrently.
+        }
+      }
+      continue
+    }
+    try {
+      const stats = statSync(path)
+      if (now - stats.mtimeMs > FINGERPRINT_TTL_MS) {
+        unlinkSync(path)
+        removed += 1
+        continue
+      }
+      kept.push({ path, mtimeMs: stats.mtimeMs })
+    } catch {
+      // Ignore files that disappeared concurrently.
+    }
+  }
+  kept.sort((left, right) => left.mtimeMs - right.mtimeMs)
+  while (kept.length > maxFiles) {
+    const oldest = kept.shift()
+    try {
+      unlinkSync(oldest.path)
+      removed += 1
+    } catch {
+      // Ignore files that disappeared concurrently.
+    }
+  }
+  return { removed, kept: kept.length }
+}
+
+function noteFingerprintWrite() {
+  const now = Date.now()
+  if (!fingerprintCountKnown) {
+    const result = prunePersistedFingerprints(now, FINGERPRINT_PRUNE_TARGET)
+    fingerprintCountKnown = true
+    knownFingerprintCount = result.kept
+    lastFingerprintPruneAt = now
+    return
+  }
+  knownFingerprintCount += 1
+  if (knownFingerprintCount > MAX_FINGERPRINT_FILES
+    || now - lastFingerprintPruneAt >= FINGERPRINT_PRUNE_INTERVAL_MS) {
+    const result = prunePersistedFingerprints(now, FINGERPRINT_PRUNE_TARGET)
+    knownFingerprintCount = result.kept
+    lastFingerprintPruneAt = now
+  }
 }
 
 /**
@@ -258,20 +357,26 @@ export function savePersistedFingerprint(sessionId, fingerprint) {
   if (key.length === 0) return
   if (typeof fingerprint?.model !== 'string' || fingerprint.model.length === 0) return
   const record = {
-    version: 1,
+    version: FINGERPRINT_VERSION,
     sessionId: key,
     model: fingerprint.model,
     ...(typeof fingerprint.compHash === 'string' ? { compHash: fingerprint.compHash } : {}),
   }
+  let temporary
   try {
     const path = persistedFingerprintPath(key)
     const directory = join(path, '..')
     mkdirSync(directory, { recursive: true, mode: 0o700 })
-    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
+    temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
     writeFileSync(temporary, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 })
     renameSync(temporary, path)
+    temporary = undefined
+    noteFingerprintWrite()
   } catch {
     // Persistence is best effort; fingerprinting still works in-process.
+    if (temporary !== undefined) {
+      try { unlinkSync(temporary) } catch { /* best effort */ }
+    }
   }
 }
 
@@ -280,12 +385,19 @@ export function savePersistedFingerprint(sessionId, fingerprint) {
  * @param {string} sessionId
  * @returns {{ model: string, compHash?: string } | undefined}
  */
-export function loadPersistedFingerprint(sessionId) {
+export function loadPersistedFingerprint(sessionId, now = Date.now()) {
   const key = String(sessionId ?? '')
   if (key.length === 0) return undefined
+  const path = persistedFingerprintPath(key)
   try {
-    const parsed = JSON.parse(readFileSync(persistedFingerprintPath(key), 'utf8'))
+    const stats = statSync(path)
+    if (now - stats.mtimeMs > FINGERPRINT_TTL_MS) {
+      try { unlinkSync(path) } catch { /* best effort */ }
+      return undefined
+    }
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
     if (parsed === null || typeof parsed !== 'object') return undefined
+    if (parsed.version !== FINGERPRINT_VERSION) return undefined
     if (parsed.sessionId !== key) return undefined
     if (typeof parsed.model !== 'string' || parsed.model.length === 0) return undefined
     return {

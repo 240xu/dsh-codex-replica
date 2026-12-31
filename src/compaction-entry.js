@@ -20,10 +20,13 @@ import {
   resolveEnvironmentTimezoneForReset,
 } from './context.js'
 import {
+  effectiveCatalogOptions,
   effectiveHooksConfig,
+  getBridgeCatalogOptions,
   resolveAgentProvider,
   shadowRequirementsForConfig,
 } from './preset-config.js'
+import { snapshotModelCatalog } from './model-catalog.js'
 import { getTokenBudgetRuntimeConfig, getTokenBudgetRuntimeRawConfig, resolveTokenBudgetForModel, setTokenBudgetRuntimePolicy } from './token-budget-runtime.js'
 import {
   clearCompactionHooksHandledForSession,
@@ -281,7 +284,25 @@ export function apply(ctx, config = {}) {
   const engine = ctx.compaction ?? ctx.get?.('compaction')
   if (engine === undefined || engine === null) return
   const policy = normalizeCompactionPolicyConfig(config)
+  const initialHooks = effectiveHooksConfig(config)
+  const policyCatalogOptions = effectiveCatalogOptions(initialHooks)
+  if (Object.keys(policyCatalogOptions).length > 0) policy.catalogOptions = policyCatalogOptions
   setTokenBudgetRuntimePolicy(policy)
+  const catalogOptionsFor = (agent, hooks = effectiveHooksConfig(config)) => {
+    let provider
+    try {
+      provider = resolveAgentProvider(agent)
+    } catch {
+      provider = undefined
+    }
+    const binding = provider === undefined ? undefined : getBridgeCatalogOptions(provider)
+    const options = effectiveCatalogOptions(binding !== undefined ? binding : hooks)
+    try {
+      return { ...options, modelCatalogJson: snapshotModelCatalog(options) }
+    } catch {
+      return options
+    }
+  }
   const original = {
     compactIfNeeded: engine.compactIfNeeded,
     compactPressure: engine.compactPressure,
@@ -363,14 +384,14 @@ export function apply(ctx, config = {}) {
   // Codex's previous_model_turn_context = current turn.with_model(previous):
   // keep the selected effort when the previous model supports it, otherwise
   // use the previous model's middle supported level (its default when empty).
-  const previousModelAdjustedEffort = (previousModel, selectedEffort) => {
-    const levels = supportedReasoningLevelsFor(previousModel)
+  const previousModelAdjustedEffort = (previousModel, selectedEffort, catalogOptions) => {
+    const levels = supportedReasoningLevelsFor(previousModel, catalogOptions)
     if (typeof selectedEffort === 'string' && levels.includes(selectedEffort)) return selectedEffort
     if (levels.length > 0) return levels[Math.floor((levels.length - 1) / 2)]
-    return defaultReasoningLevelFor(previousModel)
+    return defaultReasoningLevelFor(previousModel, catalogOptions)
   }
-  const rememberedProfile = (agent, model) => {
-    const profile = resolveModelCompactionProfile(model, policy)
+  const rememberedProfile = (agent, model, catalogOptions = catalogOptionsFor(agent)) => {
+    const profile = resolveModelCompactionProfile(model, policy, catalogOptions)
     const key = agentKey(agent)
     let stored = sessionFingerprints.get(key)
     if ((stored === undefined || stored.model !== model) && key.length > 0) {
@@ -389,7 +410,7 @@ export function apply(ctx, config = {}) {
     if (typeof model !== 'string' || model.length === 0) return
     const key = agentKey(agent)
     if (key.length === 0) return
-    const profile = resolveModelCompactionProfile(model, policy)
+    const profile = resolveModelCompactionProfile(model, policy, catalogOptionsFor(agent))
     const next = {
       model,
       ...(typeof profile.compHash === 'string' ? { compHash: profile.compHash } : {}),
@@ -460,14 +481,15 @@ export function apply(ctx, config = {}) {
     if (session === undefined || typeof meterFor()?.measure !== 'function') return undefined
     const currentModel = currentModelFor(agent)
     if (currentModel === undefined) return undefined
-    const currentProfile = resolveModelCompactionProfile(currentModel, policy)
+    const catalogOptions = catalogOptionsFor(agent)
+    const currentProfile = resolveModelCompactionProfile(currentModel, policy, catalogOptions)
     if (!currentProfile.known) return undefined
     const activeTokens = readActiveTokens(agent)
     if (activeTokens === undefined) return undefined
     const phase = compactionPhaseForSessionEvents(eventsFor(session))
     const previousModel = previousModelFor(agent)
     if (phase === 'pre_turn' && previousModel !== undefined) {
-      const previousProfile = rememberedProfile(agent, previousModel)
+      const previousProfile = rememberedProfile(agent, previousModel, catalogOptions)
       const reason = compactionModelSwitchReason({
         previousModel,
         previousProfile,
@@ -481,7 +503,7 @@ export function apply(ctx, config = {}) {
         return {
           reason,
           phase: 'pre_turn',
-          effort: previousModelAdjustedEffort(previousModel, selectedEffort),
+          effort: previousModelAdjustedEffort(previousModel, selectedEffort, catalogOptions),
         }
       }
     }
@@ -502,12 +524,13 @@ export function apply(ctx, config = {}) {
       ? headerModel
       : currentModelFor(agent)
     if (currentModel === undefined) return null
-    const previousProfileBase = resolveModelCompactionProfile(previousModel, policy)
-    const currentProfile = resolveModelCompactionProfile(currentModel, policy)
+    const catalogOptions = catalogOptionsFor(agent)
+    const previousProfileBase = resolveModelCompactionProfile(previousModel, policy, catalogOptions)
+    const currentProfile = resolveModelCompactionProfile(currentModel, policy, catalogOptions)
     if (!previousProfileBase.known || !currentProfile.known) return undefined
     const activeTokens = readActiveTokens(agent)
     if (activeTokens === undefined) return undefined
-    const previousProfile = rememberedProfile(agent, previousModel)
+    const previousProfile = rememberedProfile(agent, previousModel, catalogOptions)
     const reason = compactionModelSwitchReason({
       previousModel,
       previousProfile,
@@ -678,7 +701,7 @@ export function apply(ctx, config = {}) {
         if (session === undefined) return
         const model = currentModelFor(agent) ?? previousModelFor(agent)
         if (model === undefined) return
-        const profile = resolveModelCompactionProfile(model, policy)
+        const profile = resolveModelCompactionProfile(model, policy, catalogOptionsFor(agent))
         if (!profile.known) return
         const activeTokens = readActiveTokens(agent)
         if (activeTokens === undefined) return
@@ -776,6 +799,7 @@ export function apply(ctx, config = {}) {
         const budgetModel = currentModelFor(agent) ?? previousModelFor(agent)
         const effectiveTokenBudget = resolveTokenBudgetForModel(budgetModel, {
           config: getTokenBudgetRuntimeRawConfig(),
+          catalogOptions: catalogOptionsFor(agent),
         }) ?? getTokenBudgetRuntimeConfig()
         let resetEnvironmentTimezone
         try {

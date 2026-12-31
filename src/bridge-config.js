@@ -68,11 +68,26 @@ const SENSITIVE_KEY_SUFFIXES = [
 const TOKEN_COUNTER_WORDS = new Set([
   'max',
   'min',
+  'num',
+  'n',
   'input',
   'output',
   'context',
   'prompt',
   'completion',
+  'generated',
+  'audio',
+  'text',
+  'image',
+  'video',
+  'vision',
+  'speech',
+  'tool',
+  'embed',
+  'embedding',
+  'new',
+  'billable',
+  'uncached',
   'total',
   'cached',
   'cache',
@@ -87,6 +102,37 @@ const TOKEN_COUNTER_WORDS = new Set([
   'used',
   'remaining',
 ])
+const LAST_SENSITIVE_TOKENS = new Set([
+  'key',
+  'secret',
+  'token',
+  'tokens',
+  'password',
+  'passwd',
+  'pass',
+  'pwd',
+  'passphrase',
+  'pat',
+  'credential',
+  'credentials',
+  'authorization',
+  'cookie',
+  'apikey',
+  'header',
+  'headers',
+])
+const ANY_SENSITIVE_TOKENS = new Set([
+  'secret',
+  'password',
+  'passwd',
+  'passphrase',
+  'credential',
+  'credentials',
+  'cookie',
+  'authorization',
+])
+const REFERENCE_SUFFIX_TOKENS = new Set(['path', 'file', 'dir', 'name', 'url', 'env', 'type', 'mode'])
+const COMPOUND_KEY_PREFIXES = new Set(['private', 'secret', 'signing', 'encryption', 'master', 'access', 'api', 'auth', 'client'])
 export const REDACTED_VALUE = '[REDACTED]'
 const CREDENTIAL_MODES = new Set(['bearer', 'source-headers', 'none'])
 
@@ -114,11 +160,25 @@ export function isSensitiveKey(key) {
   }
   const tokens = keyTokens(key)
   while (tokens.length > 0 && /^[0-9]+$/.test(tokens[tokens.length - 1])) tokens.pop()
-  if (tokens.length > 0 && tokens[tokens.length - 1] === 'key') return true
-  if (withoutTrailingDigits.endsWith('tokens')) {
+  if (tokens.length === 0) return false
+  const last = tokens[tokens.length - 1]
+  if (last === 'tokens') {
     const prefix = tokens.slice(0, -1)
-    if (!prefix.some((token) => TOKEN_COUNTER_WORDS.has(token))) return true
+    return !prefix.some((token) => TOKEN_COUNTER_WORDS.has(token))
   }
+  const isPublicKey = last === 'key' && tokens.includes('public') && !tokens.some((token) => token === 'private' || token === 'secret')
+  if (REFERENCE_SUFFIX_TOKENS.has(last) || isPublicKey) return false
+  if (last === 'auth') {
+    if (normalized !== 'auth' && tokens.length > 1) return true
+  } else if (LAST_SENSITIVE_TOKENS.has(last)) {
+    return true
+  }
+  if (tokens.some((token) => ANY_SENSITIVE_TOKENS.has(token))) return true
+  if (
+    tokens.includes('key')
+    && tokens.some((token) => COMPOUND_KEY_PREFIXES.has(token))
+    && !tokens.includes('public')
+  ) return true
   return false
 }
 
@@ -129,47 +189,82 @@ export function isSensitiveQueryName(name) {
 }
 
 const URL_SCHEME_USERINFO = /(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s@]+(?::[^/\s@]*)?)@/gi
-const SCHEMELESS_USERINFO = /^(\s*)([^\s/@:]+:[^\s/@]+)@(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::\d+)?((?:\/.*)?)(\s*)$/
+const SCHEMELESS_USERINFO = /^(\s*)([^\s/@:]+:[^\s/@]+)@(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::\d+)?((?:[/?#].*)?)(\s*)$/
+const SCHEME_URL_TOKEN = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/g
 
-/**
- * Mask URL userinfo (scheme URLs and schemeless proxy URLs) for settings
- * responses. This never mutates or replaces persisted config values.
- */
-export function redactSensitiveString(value) {
-  if (typeof value !== 'string' || !value.includes('@')) return value
-  const schemeRedacted = value.replace(URL_SCHEME_USERINFO, `$1${REDACTED_VALUE}@`)
-  if (schemeRedacted !== value) return schemeRedacted
-  const match = SCHEMELESS_USERINFO.exec(schemeRedacted)
-  if (match !== null) {
-    return `${match[1]}${REDACTED_VALUE}@${match[3]}${match[4]}${match[5]}`
+function decodeQueryName(rawName) {
+  try {
+    return decodeURIComponent(rawName.replace(/\+/g, ' '))
+  } catch {
+    return rawName
   }
-  return schemeRedacted
+}
+
+function redactKeyValueSegments(segmentText) {
+  let changed = false
+  const parts = segmentText.split('&')
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]
+    const equals = part.indexOf('=')
+    if (equals <= 0) continue
+    const rawName = part.slice(0, equals)
+    if (!isSensitiveQueryName(decodeQueryName(rawName))) continue
+    const value = part.slice(equals + 1)
+    if (value === REDACTED_VALUE) continue
+    parts[index] = `${rawName}=${REDACTED_VALUE}`
+    changed = true
+  }
+  return changed ? parts.join('&') : segmentText
+}
+
+function redactUrlToken(token) {
+  const hashIndex = token.indexOf('#')
+  const beforeHash = hashIndex >= 0 ? token.slice(0, hashIndex) : token
+  const fragment = hashIndex >= 0 ? token.slice(hashIndex + 1) : undefined
+  const queryIndex = beforeHash.indexOf('?')
+  const path = queryIndex >= 0 ? beforeHash.slice(0, queryIndex) : beforeHash
+  const query = queryIndex >= 0 ? beforeHash.slice(queryIndex + 1) : undefined
+  const maskedPath = query === undefined ? path : `${path}?${redactKeyValueSegments(query)}`
+  const maskedFragment = fragment === undefined ? undefined : redactKeyValueSegments(fragment)
+  return `${maskedPath}${maskedFragment === undefined ? '' : `#${maskedFragment}`}`
 }
 
 /**
- * Mask sensitive query-parameter values in a URL for display. URLs without
- * sensitive parameters are returned unchanged to avoid canonicalizing them.
+ * Mask URL userinfo and sensitive query/fragment parameter values for
+ * settings responses. This never mutates or replaces persisted config values.
  */
-export function redactSensitiveUrl(value) {
-  if (typeof value !== 'string') return value
-  let parsed
-  try {
-    parsed = new URL(value)
-  } catch {
-    return redactSensitiveString(value)
-  }
-  let sensitive = false
-  for (const name of parsed.searchParams.keys()) {
-    if (isSensitiveQueryName(name)) {
-      sensitive = true
-      break
+export function redactSensitiveString(value) {
+  if (typeof value !== 'string' || value.length === 0) return value
+  let output = value
+  if (output.includes('@')) {
+    const schemeRedacted = output.replace(URL_SCHEME_USERINFO, `$1${REDACTED_VALUE}@`)
+    if (schemeRedacted !== output) {
+      output = schemeRedacted
+    } else {
+      const match = SCHEMELESS_USERINFO.exec(output)
+      if (match !== null) {
+        output = `${match[1]}${REDACTED_VALUE}@${match[3]}${match[4]}${match[5]}`
+      }
     }
   }
-  if (!sensitive) return value
-  for (const name of [...new Set(parsed.searchParams.keys())]) {
-    if (isSensitiveQueryName(name)) parsed.searchParams.set(name, REDACTED_VALUE)
+  let replaced = false
+  output = output.replace(SCHEME_URL_TOKEN, (token) => {
+    const masked = redactUrlToken(token)
+    if (masked !== token) replaced = true
+    return masked
+  })
+  if (!replaced && /[?#].*=/.test(output)) {
+    output = redactUrlToken(output)
   }
-  return parsed.toString().replaceAll('%5BREDACTED%5D', REDACTED_VALUE)
+  return output
+}
+
+/**
+ * Mask sensitive URL credentials/query parameters for display. URLs without
+ * sensitive parts are returned unchanged to avoid canonicalizing them.
+ */
+export function redactSensitiveUrl(value) {
+  return redactSensitiveString(value)
 }
 
 function redactValueForResponse(value, seen = new WeakSet()) {
@@ -183,10 +278,6 @@ function redactValueForResponse(value, seen = new WeakSet()) {
     }
     const output = {}
     for (const [key, entry] of Object.entries(value)) {
-      if (key === 'baseURL' || key === 'endpoint') {
-        output[key] = typeof entry === 'string' ? redactSensitiveUrl(entry) : redactValueForResponse(entry, seen)
-        continue
-      }
       output[key] = redactValueForResponse(entry, seen)
     }
     return output
@@ -243,18 +334,14 @@ export function restoreRedactedBinding(incoming, current) {
   const currentBinding = current !== null && typeof current === 'object' && !Array.isArray(current) ? current : {}
   for (const [key, entry] of Object.entries(incoming)) {
     const currentEntry = currentBinding[key]
-    if (key === 'baseURL' || key === 'endpoint') {
-      output[key] = restoreFieldValue(entry, currentEntry, redactSensitiveUrl)
-    } else {
-      output[key] = restoreFieldValue(entry, currentEntry, redactSensitiveString)
-    }
+    output[key] = restoreFieldValue(entry, currentEntry, redactSensitiveString)
   }
   return output
 }
 
 function containsRedactedPlaceholder(value, seen = new WeakSet()) {
   if (typeof value === 'string') {
-    return /\[REDACTED\]@|=\[REDACTED\](?:&|#|$)|%5BREDACTED%5D/.test(value)
+    return /\[REDACTED\]@|=\[REDACTED\](?=$|[&#,;\s"'<>)\]])|%5BREDACTED%5D/.test(value)
   }
   if (value === null || typeof value !== 'object') return false
   if (seen.has(value)) return false
@@ -390,13 +477,16 @@ function validateExtensionFields(input, index) {
     }
   }
   if (input.requirementsLayers !== undefined && input.requirementsLayers !== null) {
-    if (!Array.isArray(input.requirementsLayers)) {
-      throw new Error(`bindings[${index}].requirementsLayers must be an array`)
+    if (
+      !Array.isArray(input.requirementsLayers)
+      || input.requirementsLayers.some((entry) => typeof entry !== 'string' && !isRecord(entry))
+    ) {
+      throw new Error(`bindings[${index}].requirementsLayers must be an array of strings or layer objects`)
     }
   }
   if (input.modelCatalogJson !== undefined && input.modelCatalogJson !== null) {
     const value = input.modelCatalogJson
-    if (typeof value !== 'string' && (typeof value !== 'object' || value === null)) {
+    if (typeof value !== 'string' && !isRecord(value)) {
       throw new Error(`bindings[${index}].modelCatalogJson must be a string or object`)
     }
   }

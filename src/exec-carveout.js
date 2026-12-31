@@ -10,7 +10,7 @@
 // It is deliberately self-contained (Node builtins + the bundle's policy
 // constant).
 
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
@@ -122,6 +122,10 @@ const BWRAP_UNSUPPORTED_WRITABLE_OPTIONS = new Set([
 ])
 
 const BWRAP_EXECUTABLE = 'bwrap'
+const FIND_EXECUTABLE = process.platform === 'linux' && existsSync('/usr/bin/find') ? '/usr/bin/find' : 'find'
+const FIND_TIMEOUT_MS = 10_000
+const FIND_MAX_BUFFER = 16 * 1024 * 1024
+const INUM_FILTER_LIMIT = 64
 const BWRAP_PROBE_TIMEOUT_MS = 5_000
 const LOCK_TIMEOUT_MS = 2_000
 const LOCK_STALE_MS = 10_000
@@ -942,7 +946,7 @@ function fallbackBwrapWorkspaceMetadata(argv, options) {
   if (baseProfile === undefined) {
     throw carveoutError('sandbox fallback: failed to construct the bwrap workspace profile')
   }
-  const carved = carveoutBwrapArgv(baseArgv, baseProfile)
+  const carved = carveoutBwrapArgv(baseArgv, baseProfile, options)
   try {
     const inserted = carved.argv.length - baseArgv.length
     const separator = baseProfile.splitIndex + inserted
@@ -956,7 +960,158 @@ function fallbackBwrapWorkspaceMetadata(argv, options) {
   }
 }
 
-function carveoutBwrapArgv(argv, profile) {
+
+function escapeFindPattern(path) {
+  return path.replace(/[\\*?[]/g, '\\$&')
+}
+
+function runFind(args, label) {
+  return new Promise((resolve, reject) => {
+    execFile(FIND_EXECUTABLE, args, {
+      encoding: 'buffer',
+      maxBuffer: FIND_MAX_BUFFER,
+      timeout: FIND_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+    }, (error, stdout, stderr) => {
+      if (error) {
+        const detail = stderr && stderr.length > 0
+          ? `: ${stderr.toString('utf8').trim().slice(0, 240)}`
+          : ''
+        reject(carveoutError(`cannot verify sandbox protected metadata hardlinks (${label}): ${error.message}${detail}`))
+        return
+      }
+      resolve(stdout)
+    })
+  })
+}
+
+function parseFindInodePaths(buffer, label) {
+  const text = buffer.toString('utf8')
+  const parts = text.split('\0')
+  const entries = []
+  for (let index = 0; index + 1 < parts.length; index += 2) {
+    const key = parts[index]
+    const path = parts[index + 1]
+    if (key === '' && path === '') continue
+    const match = /^(\d+):(\d+)$/.exec(key)
+    if (match === null || path.length === 0) {
+      throw carveoutError(`cannot verify sandbox protected metadata hardlinks (${label}): malformed find output`)
+    }
+    entries.push({ key: `${BigInt(match[1])}:${BigInt(match[2])}`, inode: match[2], path })
+  }
+  return entries
+}
+
+function inodeKeyFromStat(info) {
+  return `${info.dev}:${info.ino}`
+}
+
+function dedupeContainedPaths(paths, pruneAncestors) {
+  const unique = [...new Set(paths)].sort()
+  return unique.filter((candidate, index) => !unique.some((other, otherIndex) => otherIndex !== index
+    && isInside(other, candidate)
+    && (pruneAncestors === undefined || !pruneAncestors.some((pruned) => isInside(other, pruned) && isInside(pruned, candidate)))))
+}
+
+async function scanProtectedMetadataHardlinkAliases(bindRoots) {
+  if (process.platform !== 'linux') return []
+  const hostRoots = expandPlanningRoots(bindRoots)
+  // Mirror the carveout candidate list, plus valid `.git` gitfile targets
+  // outside the writable roots (linked worktrees/submodules), whose inodes are
+  // still part of repository metadata protected by the read-only root bind.
+  const candidateMap = new Map()
+  for (const candidate of collectCandidates(hostRoots)) {
+    if (hostRoots.includes(candidate.path)) continue
+    candidateMap.set(candidate.path, candidate.symlinkLink)
+  }
+  for (const root of hostRoots) {
+    const dotGit = join(root, '.git')
+    let info
+    try {
+      info = lstatSync(dotGit)
+    } catch {
+      info = undefined
+    }
+    if (info?.isFile()) {
+      const gitdir = readGitdirPointer(dotGit)
+      if (gitdir !== undefined && !candidateMap.has(gitdir)) {
+        try {
+          const target = lstatSync(gitdir)
+          if (target.isDirectory() && !target.isSymbolicLink()) {
+            lstatSync(join(gitdir, 'HEAD'))
+            candidateMap.set(gitdir, undefined)
+          }
+        } catch {
+          // Not a usable gitdir: only the `.git` pointer file itself stays protected.
+        }
+      }
+    }
+  }
+  const existingCandidates = []
+  for (const candidatePath of candidateMap.keys()) {
+    let info
+    try {
+      info = lstatSync(candidatePath)
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') continue
+      throw carveoutError(`cannot verify sandbox protected metadata hardlinks: cannot inspect ${candidatePath}: ${error?.message ?? error}`)
+    }
+    if (info.isSymbolicLink()) continue
+    if (info.isFile() || info.isDirectory()) existingCandidates.push(candidatePath)
+  }
+  const protectedScanRoots = dedupeContainedPaths(existingCandidates)
+  const protectedKeys = new Map()
+  for (const candidatePath of protectedScanRoots) {
+    const output = await runFind([
+      candidatePath, '-xdev', '-type', 'f', '-links', '+1',
+      '-printf', '%D:%i\\0%p\\0',
+    ], `protected ${candidatePath}`)
+    for (const entry of parseFindInodePaths(output, `protected ${candidatePath}`)) {
+      protectedKeys.set(entry.key, entry.inode)
+    }
+  }
+  if (protectedKeys.size === 0) return []
+  if (bindRoots.includes('/')) {
+    throw carveoutError('cannot verify sandbox protected metadata hardlinks: root slash bind is unsupported')
+  }
+  const aliasPaths = new Map()
+  const inodeNumbers = [...new Set([...protectedKeys.values()])]
+  const inumFilter = inodeNumbers.length <= INUM_FILTER_LIMIT
+    ? ['(', ...inodeNumbers.flatMap((inode, index) => (index === 0 ? ['-inum', inode] : ['-o', '-inum', inode])), ')']
+    : []
+  for (const root of dedupeContainedPaths(bindRoots, [...candidateMap.keys()])) {
+    const pruned = []
+    for (const candidatePath of candidateMap.keys()) {
+      if (candidatePath !== root && isInside(root, candidatePath)) pruned.push(candidatePath)
+    }
+    if (root === '/') pruned.push('/tmp')
+    const pruneArgs = []
+    for (const candidatePath of dedupeContainedPaths(pruned)) {
+      pruneArgs.push('-path', escapeFindPattern(candidatePath), '-prune', '-o')
+    }
+    const output = await runFind([
+      root, '-xdev', ...pruneArgs,
+      '-type', 'f', '-links', '+1', ...inumFilter,
+      '-printf', '%D:%i\\0%p\\0',
+    ], `writable ${root}`)
+    for (const entry of parseFindInodePaths(output, `writable ${root}`)) {
+      if (!protectedKeys.has(entry.key)) continue
+      let info
+      try {
+        info = lstatSync(entry.path, { bigint: true })
+      } catch (error) {
+        throw carveoutError(`cannot verify sandbox protected metadata hardlinks: alias ${entry.path} changed: ${error?.message ?? error}`)
+      }
+      if (info.isSymbolicLink() || !info.isFile() || inodeKeyFromStat(info) !== entry.key) {
+        throw carveoutError(`cannot verify sandbox protected metadata hardlinks: alias ${entry.path} changed during scan`)
+      }
+      aliasPaths.set(entry.path, { path: entry.path, dev: String(info.dev), ino: String(info.ino) })
+    }
+  }
+  return [...aliasPaths.values()]
+}
+
+function carveoutBwrapArgv(argv, profile, options = {}) {
   const bindRoots = [...profile.roots]
   const hostRoots = expandPlanningRoots(bindRoots)
   const symlinkCandidate = findFirstSymlinkCandidate(hostRoots)
@@ -972,6 +1127,7 @@ function carveoutBwrapArgv(argv, profile) {
   const registrations = []
   const temporaryFiles = []
   let emptyFileSource
+  const hardlinkAliases = Array.isArray(options?.hardlinkAliases) ? options.hardlinkAliases : []
 
   const ensureEmptyFileSource = () => {
     if (emptyFileSource !== undefined) return emptyFileSource
@@ -1126,6 +1282,31 @@ function carveoutBwrapArgv(argv, profile) {
         classifyExisting(path, info, registryRoot)
       }
 
+      for (const alias of hardlinkAliases) {
+        const aliasPath = alias?.path
+        if (typeof aliasPath !== 'string' || !isAbsolute(aliasPath)) {
+          throw carveoutError(`cannot enforce sandbox read-only hardlink alias: invalid path ${String(aliasPath)}`)
+        }
+        let aliasInfo
+        try {
+          aliasInfo = lstatSync(aliasPath, { bigint: true })
+        } catch (error) {
+          throw carveoutError(`cannot enforce sandbox read-only hardlink alias ${aliasPath}: ${error?.message ?? error}`)
+        }
+        if (aliasInfo.isSymbolicLink() || !aliasInfo.isFile()) {
+          throw carveoutError(`cannot enforce sandbox read-only hardlink alias ${aliasPath}: target is not a regular file`)
+        }
+        if (String(aliasInfo.dev) !== String(alias.dev) || String(aliasInfo.ino) !== String(alias.ino)) {
+          throw carveoutError(`cannot enforce sandbox read-only hardlink alias ${aliasPath}: inode changed during scan`)
+        }
+        if (!profile.roots.some((root) => isInside(root, aliasPath))) {
+          throw carveoutError(`cannot enforce sandbox read-only hardlink alias ${aliasPath}: outside writable roots`)
+        }
+        if (!specifications.some((spec) => spec.path === aliasPath)) {
+          specifications.push({ path: aliasPath, kind: 'ro-bind' })
+        }
+      }
+
       if (!hasSlashTmpRoot) {
         for (const name of PROTECTED_METADATA_PATHS) {
           const path = join('/tmp', name)
@@ -1166,6 +1347,21 @@ function carveoutBwrapArgv(argv, profile) {
   return { argv: carvedArgv, cleanup: cleanupRegistrations(registrations, temporaryFiles) }
 }
 
+
+export async function findProtectedMetadataHardlinkAliases(argv, options = {}) {
+  if (process.platform !== 'linux') return []
+  const profile = parseBwrapProfile(argv)
+  let bindRoots
+  if (profile !== undefined) {
+    bindRoots = [...profile.roots]
+  } else if (options?.policy?.mode === 'workspace-write') {
+    bindRoots = resolveFallbackRoots(options.policy)
+  } else {
+    return []
+  }
+  return await scanProtectedMetadataHardlinkAliases(bindRoots)
+}
+
 /**
  * Add workspace metadata read-only carveouts to a DSH bwrap workspace-write
  * argv. Known Landlock runners and unrecognised bwrap layouts can be replaced
@@ -1181,7 +1377,7 @@ function carveoutBwrapArgv(argv, profile) {
  */
 export function protectWorkspaceMetadata(argv, options = {}) {
   const profile = parseBwrapProfile(argv)
-  if (profile !== undefined) return carveoutBwrapArgv(argv, profile)
+  if (profile !== undefined) return carveoutBwrapArgv(argv, profile, options)
   if (
     options?.policy?.mode === 'workspace-write'
     && Array.isArray(options.originalArgv)

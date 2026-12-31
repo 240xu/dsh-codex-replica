@@ -3,20 +3,21 @@
 // contains pathless (package) skills; the Classic/RLite transport enforces
 // that visibility, while core host services own execution and approvals.
 
+import { realpathSync } from 'node:fs'
 import { lstat, open, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { renderCodeModeSignature } from './all-tools.js'
-import { discoverHostSkills, unescapePromptText } from './skills-discovery.js'
+import { allocateSkillHandles, discoverHostSkills, escapePromptText, unescapePromptText } from './skills-discovery.js'
 import { parentModelFromAgent } from './agent-models.js'
 import { isCodeModeNestedCall } from './code-mode-call-context.js'
 import { profileFor } from './model-profiles.js'
+import { spawnedAgentSettings } from './multi-agent-runtime.js'
 import { skillUsableOnLookupHost, withSkillHostLookup } from './skill-host-lookup.js'
 import {
   hostListCursorFingerprint,
   hostReadCursorFingerprint,
   hostReadLocator,
-  isReservedHostReadName,
   listedName,
   takeUtf8BytesAtCharBoundary,
   truncateSkillDescription,
@@ -413,6 +414,46 @@ function validHostResourcePath(resource) {
     && !segment.endsWith(' ') && !segment.endsWith('.'))
 }
 
+function roleSkillsForAgent(agent) {
+  try {
+    const settings = spawnedAgentSettings(agent?.session?.id) ?? spawnedAgentSettings(agent?.id)
+    const skills = settings?.skills
+    return skills !== null && typeof skills === 'object' ? skills : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function canonicalRolePath(path) {
+  try {
+    return realpathSync(path)
+  } catch {
+    return resolve(path)
+  }
+}
+
+function roleSkillAllows(roleSkills, skill) {
+  if (roleSkills === undefined || roleSkills === null) return true
+  if (Array.isArray(roleSkills.disabledNames)
+    && typeof skill?.name === 'string' && roleSkills.disabledNames.includes(skill.name)) return false
+  if (Array.isArray(roleSkills.disabledPaths) && roleSkills.disabledPaths.length > 0) {
+    const disabledPaths = new Set()
+    for (const path of roleSkills.disabledPaths) {
+      if (typeof path !== 'string' || path.length === 0) continue
+      disabledPaths.add(path)
+      disabledPaths.add(canonicalRolePath(path))
+    }
+    const candidates = []
+    if (typeof skill?.canonicalPath === 'string' && skill.canonicalPath.length > 0) candidates.push(skill.canonicalPath)
+    if (typeof skill?.path === 'string' && skill.path.length > 0) candidates.push(skill.path)
+    if (typeof skill?.filePath === 'string' && skill.filePath.length > 0) candidates.push(skill.filePath)
+    for (const candidate of candidates) {
+      if (disabledPaths.has(candidate) || disabledPaths.has(canonicalRolePath(candidate))) return false
+    }
+  }
+  return true
+}
+
 async function readHostSkillResource(skill, relative) {
   const skillRoot = dirname(skill.canonicalPath)
   const boundary = skill.boundary
@@ -586,12 +627,13 @@ export function registerSkillsTools(ctx, options = {}) {
   const hostReadMode = options.hostSkillsRead === true || options.pathlessHostSkills === true
   const codexHome = () => options.codexHome || process.env.CODEX_HOME || join(homedir(), '.codex')
   const hostHome = () => options.home || homedir()
-  const hostSkills = (lookup) => hostReadMode
+  const hostSkills = (lookup, roleSkills) => hostReadMode
     ? discoverHostSkills({
       codexHome: codexHome(),
       cwd: lookup?.cwd,
       home: hostHome(),
       trustProject: options.trustProject === true,
+      bundledEnabled: roleSkills?.bundledEnabled === false ? false : undefined,
       requirementsLayers: options.requirementsLayers,
       requirementsPath: options.requirementsPath,
     })
@@ -625,6 +667,10 @@ export function registerSkillsTools(ctx, options = {}) {
       const lookup = await lookupFor(exec?.agent, exec?.signal)
       const service = skills()
       if (!hostReadMode && service === undefined) throw new Error('skills service is unavailable')
+      const roleSkills = roleSkillsForAgent(exec?.agent)
+      if (roleSkills?.includeInstructions === false) {
+        return { skills: [], warnings: [], next_cursor: null }
+      }
       const includeService = service !== undefined && (!hostReadMode || options.includeDshSkills !== false)
       const warnings = []
       let serviceVisibleAll = []
@@ -632,7 +678,7 @@ export function registerSkillsTools(ctx, options = {}) {
         const snapshot = await service.snapshot(lookup)
         if (snapshot?.complete === false) warnings.push('Skill discovery is incomplete.')
         serviceVisibleAll = (Array.isArray(snapshot?.skills) ? snapshot.skills : [])
-          .filter((skill) => modelInvocable(skill) && usable(lookup, skill))
+          .filter((skill) => modelInvocable(skill) && usable(lookup, skill) && roleSkillAllows(roleSkills, skill))
           .map((skill) => ({
             skill,
             listed: {
@@ -647,21 +693,23 @@ export function registerSkillsTools(ctx, options = {}) {
             || compareBytes(String(left.skill.path ?? left.skill.filePath ?? ''), String(right.skill.path ?? right.skill.filePath ?? '')))
       }
       const hostVisibleAll = hostReadMode
-        ? sortHostSkillsForList(hostSkills(lookup).filter((skill) => skill.enabled && !skill.hidden))
+        ? sortHostSkillsForList(hostSkills(lookup, roleSkills).filter((skill) => skill.enabled && !skill.hidden && roleSkillAllows(roleSkills, skill)))
         : []
-      const visibleNameCounts = new Map()
-      for (const skill of hostVisibleAll) {
-        visibleNameCounts.set(skill.name, (visibleNameCounts.get(skill.name) ?? 0) + 1)
-      }
-      for (const entry of serviceVisibleAll) {
-        visibleNameCounts.set(entry.skill.name, (visibleNameCounts.get(entry.skill.name) ?? 0) + 1)
-      }
-      const qualifiedHostNames = new Set()
-      for (const skill of hostVisibleAll) {
-        if ((visibleNameCounts.get(skill.name) ?? 0) > 1 || isReservedHostReadName(skill.name)) {
-          qualifiedHostNames.add(skill.name)
-        }
-      }
+      const handles = allocateSkillHandles([
+        ...serviceVisibleAll.map((entry) => ({
+          key: entry,
+          kind: 'service',
+          rawName: entry.skill.name,
+          sortKey: String(entry.skill.path ?? entry.skill.filePath ?? ''),
+        })),
+        ...hostVisibleAll.map((skill) => ({
+          key: skill,
+          kind: 'host',
+          rawName: skill.name,
+          hostLocator: hostReadLocator(skill),
+          sortKey: String(skill.canonicalPath ?? ''),
+        })),
+      ])
       let hostPluginFiltered = hostVisibleAll
       let servicePluginFiltered = serviceVisibleAll
       if (args?.plugin !== undefined) {
@@ -685,12 +733,15 @@ export function registerSkillsTools(ctx, options = {}) {
       }
       const hostEntries = hostPluginFiltered.map((skill) => ({
         authority: { kind: 'host' },
-        package: qualifiedHostNames.has(skill.name) ? hostReadLocator(skill) : skill.name,
+        package: handles.get(skill),
         name: listedName(skill.name),
         description: cleanDescription(skill.description),
         main_resource: 'SKILL.md',
       }))
-      const serviceEntries = servicePluginFiltered.map((entry) => entry.listed)
+      const serviceEntries = servicePluginFiltered.map((entry) => ({
+        ...entry.listed,
+        package: handles.get(entry),
+      }))
       const listed = hostReadMode ? [...serviceEntries, ...hostEntries] : serviceEntries
       return paginateHostList({ listed, args, warnings, responseByteBudget })
     },
@@ -705,8 +756,9 @@ export function registerSkillsTools(ctx, options = {}) {
     async execute(args, exec) {
       const packageName = args?.package
       if (hostReadMode) {
-        if (!validHostHandle(packageName)) throw hostHandleError('package')
-        if (args?.resource !== undefined && !validHostHandle(args.resource)) throw hostHandleError('resource')
+        if (typeof packageName !== 'string' || packageName.length === 0
+          || Buffer.byteLength(packageName, 'utf8') > MAX_HANDLE_BYTES) throw hostHandleError('package')
+        if (args?.resource !== undefined && typeof args.resource !== 'string') throw hostHandleError('resource')
       } else {
         if (typeof packageName !== 'string' || packageName.length === 0) throw new Error('skills.read package must be a non-empty string')
         if (args?.resource !== undefined && typeof args.resource !== 'string') throw new Error('skills.read resource must be a string')
@@ -714,65 +766,128 @@ export function registerSkillsTools(ctx, options = {}) {
       const responseByteBudget = skillResponseByteBudget(exec)
       const lookup = await lookupFor(exec?.agent, exec?.signal)
       const service = skills()
+      const roleSkills = roleSkillsForAgent(exec?.agent)
+      if (roleSkills?.includeInstructions === false) {
+        throw hostReadMode
+          ? new Error('skill package is not available')
+          : new Error(`skill "${packageName}" is unknown or no longer available`)
+      }
       const decodedPackageName = unescapePromptText(packageName)
+      const hostUnavailableError = () => {
+        if (hostReadMode && /\p{Cc}/u.test(packageName)) return hostHandleError('package')
+        return new Error(hostReadMode ? 'skill package is not available' : `skill "${packageName}" is unknown or no longer available`)
+      }
       let serviceSnapshot
-      let serviceSkillName
+      let serviceSkillName = hostReadMode ? packageName : undefined
+      if (hostReadMode && args?.source !== undefined) {
+        throw new Error('skill package is not available from the requested source')
+      }
+      let serviceSummary = []
+      if (service !== undefined && (!hostReadMode || options.includeDshSkills !== false)) {
+        serviceSnapshot = await service.snapshot(lookup)
+        serviceSummary = (Array.isArray(serviceSnapshot?.skills) ? serviceSnapshot.skills : [])
+          .filter((skill) => roleSkillAllows(roleSkills, skill))
+      }
+      const serviceVisibleSkills = serviceSummary
+        .filter((skill) => modelInvocable(skill) && usable(lookup, skill))
+      const hostEnabledSkills = hostReadMode
+        ? sortHostSkillsForList(hostSkills(lookup, roleSkills).filter((skill) => skill.enabled && roleSkillAllows(roleSkills, skill)))
+        : []
+      const hostVisibleSkills = hostReadMode ? hostEnabledSkills.filter((skill) => !skill.hidden) : []
+      const handleRecords = []
+      for (const skill of serviceVisibleSkills) {
+        handleRecords.push({
+          kind: 'service',
+          skill,
+          rawName: skill.name,
+          sortKey: String(skill.path ?? skill.filePath ?? ''),
+        })
+      }
+      for (const skill of hostVisibleSkills) {
+        handleRecords.push({
+          kind: 'host',
+          skill,
+          rawName: skill.name,
+          hostLocator: hostReadLocator(skill),
+          sortKey: String(skill.canonicalPath ?? ''),
+        })
+      }
+      const allocatedHandles = allocateSkillHandles(handleRecords.map((record, index) => ({
+        key: index,
+        kind: record.kind,
+        rawName: record.rawName,
+        hostLocator: record.hostLocator,
+        sortKey: record.sortKey,
+      })))
+      for (let index = 0; index < handleRecords.length; index += 1) {
+        const record = handleRecords[index]
+        record.handle = allocatedHandles.get(index)
+        record.display = escapePromptText(record.handle)
+      }
+      const findHandleRecord = (value) => {
+        const matches = handleRecords.filter((record) => record.handle === value || record.display === value)
+        return matches.length === 1 ? matches[0] : undefined
+      }
+      const allocationMatch = findHandleRecord(packageName)
+        ?? (decodedPackageName !== packageName ? findHandleRecord(decodedPackageName) : undefined)
+      let hostSkill
+      if (allocationMatch !== undefined) {
+        if (allocationMatch.kind === 'service') serviceSkillName = allocationMatch.skill.name
+        else hostSkill = allocationMatch.skill
+      }
       if (hostReadMode) {
-        if (args?.source !== undefined) throw new Error('skill package is not available from the requested source')
-        if (args?.resource !== undefined && !validHostResourcePath(args.resource)) {
-          throw new Error('Use a relative resource inside the selected skill package.')
-        }
-        serviceSkillName = packageName
-        let serviceVisible = false
-        let serviceSummary = []
-        if (service !== undefined && options.includeDshSkills !== false) {
-          serviceSnapshot = await service.snapshot(lookup)
-          serviceSummary = Array.isArray(serviceSnapshot?.skills) ? serviceSnapshot.skills : []
+        if (hostSkill === undefined && allocationMatch === undefined) {
+          let serviceVisible = false
           const rawService = serviceSummary.find((skill) => skill?.name === packageName && usable(lookup, skill))
-          if (rawService !== undefined && modelInvocable(rawService)) serviceVisible = true
-        }
-        let hostSkill
-        if (!serviceVisible) {
-          const enabledHost = sortHostSkillsForList(hostSkills(lookup).filter((skill) => skill.enabled))
-          const matchHost = (candidate) => {
-            const found = []
-            for (const skill of enabledHost) {
-              const locator = hostReadLocator(skill)
-              if (skill.name === candidate || (candidate.includes('@') && locator === candidate)) {
-                found.push(skill)
-              }
-            }
-            return found
+          if (rawService !== undefined && modelInvocable(rawService)) {
+            serviceVisible = true
+            serviceSkillName = rawService.name
           }
-          const pickHost = (matches) => {
-            let selected = matches
+          if (!serviceVisible) {
+            const matchHost = (candidate) => {
+              const found = []
+              for (const skill of hostEnabledSkills) {
+                const locator = hostReadLocator(skill)
+                if (skill.name === candidate || (candidate.includes('@') && locator === candidate)) {
+                  found.push(skill)
+                }
+              }
+              return found
+            }
+            const pickHost = (matches) => {
+              let selected = matches
+              if (selected.length > 1) {
+                const visible = selected.filter((skill) => !skill.hidden)
+                if (visible.length > 0) selected = visible
+              }
+              return selected
+            }
+            let selected = pickHost(matchHost(packageName))
+            if (selected.length === 0 && decodedPackageName !== packageName) {
+              if (service !== undefined && options.includeDshSkills !== false) {
+                const decodedService = serviceSummary.find((skill) => skill?.name === decodedPackageName && usable(lookup, skill))
+                if (decodedService !== undefined && modelInvocable(decodedService)) {
+                  serviceVisible = true
+                  serviceSkillName = decodedService.name
+                }
+              }
+              if (!serviceVisible) selected = pickHost(matchHost(decodedPackageName))
+            }
             if (selected.length > 1) {
-              const visible = selected.filter((skill) => !skill.hidden)
-              if (visible.length > 0) selected = visible
+              const choices = selected.slice(0, 16)
+                .map((skill) => `${hostReadLocator(skill)} (host)`)
+                .join(', ')
+              throw new Error(`Ambiguous skill name. Retry skills.read with one of these package values: ${choices}`)
             }
-            return selected
+            if (selected.length === 1) hostSkill = selected[0]
           }
-          let selected = pickHost(matchHost(packageName))
-          if (selected.length === 0 && decodedPackageName !== packageName) {
-            if (service !== undefined && options.includeDshSkills !== false) {
-              const decodedService = serviceSummary.find((skill) => skill?.name === decodedPackageName && usable(lookup, skill))
-              if (decodedService !== undefined && modelInvocable(decodedService)) {
-                serviceVisible = true
-                serviceSkillName = decodedPackageName
-              }
-            }
-            if (!serviceVisible) selected = pickHost(matchHost(decodedPackageName))
-          }
-          if (selected.length > 1) {
-            const choices = selected.slice(0, 16)
-              .map((skill) => `${hostReadLocator(skill)} (host)`)
-              .join(', ')
-            throw new Error(`Ambiguous skill name. Retry skills.read with one of these package values: ${choices}`)
-          }
-          if (selected.length === 1) hostSkill = selected[0]
         }
         if (hostSkill !== undefined) {
           const requested = args?.resource
+          if (requested !== undefined && !validHostHandle(requested)) throw hostHandleError('resource')
+          if (requested !== undefined && !validHostResourcePath(requested)) {
+            throw new Error('Use a relative resource inside the selected skill package.')
+          }
           const resourceName = requested === undefined || requested === 'SKILL.md' ? 'SKILL.md' : requested
           const contents = await readHostSkillResource(hostSkill, resourceName)
           const skillRoot = dirname(hostSkill.canonicalPath)
@@ -809,13 +924,12 @@ export function registerSkillsTools(ctx, options = {}) {
           })
         }
         if (service === undefined || options.includeDshSkills === false) {
-          throw new Error('skill package is not available')
+          throw hostUnavailableError()
         }
       }
       if (service === undefined) throw new Error('skills service is unavailable')
-      const snapshot = serviceSnapshot ?? await service.snapshot(lookup)
-      const summary = Array.isArray(snapshot?.skills) ? snapshot.skills : []
-      let lookupName = hostReadMode ? serviceSkillName : packageName
+      const summary = serviceSummary
+      let lookupName = serviceSkillName ?? packageName
       let found = summary.find((skill) => skill?.name === lookupName && usable(lookup, skill))
       if (!hostReadMode && found === undefined && decodedPackageName !== packageName) {
         const decodedFound = summary.find((skill) => skill?.name === decodedPackageName && usable(lookup, skill))
@@ -825,14 +939,14 @@ export function registerSkillsTools(ctx, options = {}) {
         }
       }
       if (found === undefined) {
-        throw new Error(hostReadMode ? 'skill package is not available' : `skill "${packageName}" is unknown or no longer available`)
+        throw hostUnavailableError()
       }
       if (!modelInvocable(found)) {
         throw new Error(hostReadMode ? 'skill package is not available' : `skill "${packageName}" is not available for model invocation`)
       }
       const skill = await service.get(lookupName, lookup)
       if (skill === undefined || !usable(lookup, skill)) {
-        throw new Error(hostReadMode ? 'skill package is not available' : `skill "${packageName}" is unknown or no longer available`)
+        throw hostUnavailableError()
       }
       if (!modelInvocable(skill)) {
         throw new Error(hostReadMode ? 'skill package is not available' : `skill "${packageName}" is not available for model invocation`)

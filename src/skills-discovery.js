@@ -64,7 +64,7 @@ function headerHasUnsafeKey(parts) {
 }
 
 export function escapePromptText(value) {
-  return String(value ?? '').replace(/[&<>`\u0000-\u001f\u007f\u2028\u2029]/g, (char) => {
+  return String(value ?? '').replace(/[&<>`\p{Cc}\p{Cf}\u2028\u2029]/gu, (char) => {
     if (char === '&') return '&amp;'
     if (char === '<') return '&lt;'
     if (char === '>') return '&gt;'
@@ -82,6 +82,79 @@ export function unescapePromptText(value) {
       || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return match
     return String.fromCodePoint(codePoint)
   })
+}
+
+function compareAllocationItems(left, right) {
+  const kindLeft = left.kind === 'service' ? 0 : 1
+  const kindRight = right.kind === 'service' ? 0 : 1
+  if (kindLeft !== kindRight) return kindLeft - kindRight
+  const byName = compareBytes(left.rawName, right.rawName)
+  if (byName !== 0) return byName
+  const byLocator = compareBytes(left.hostLocator ?? '', right.hostLocator ?? '')
+  if (byLocator !== 0) return byLocator
+  const bySortKey = compareBytes(left.sortKey ?? '', right.sortKey ?? '')
+  if (bySortKey !== 0) return bySortKey
+  return left.index - right.index
+}
+
+// Allocate deterministic, collision-free handles for skills.list, skills.read and
+// the prompt catalog. Service handles keep their package name unless they collide
+// with another service; host handles keep their name/locator unless they collide
+// with services or another host. Both the canonical handle and its escaped
+// prompt display are kept disjoint across entries so a literal entity name can
+// never shadow another skill's prompt handle.
+export function allocateSkillHandles(entries) {
+  const items = (Array.isArray(entries) ? entries : []).map((entry, index) => ({
+    entry,
+    index,
+    kind: entry.kind === 'host' ? 'host' : 'service',
+    rawName: String(entry.rawName ?? ''),
+    hostLocator: typeof entry.hostLocator === 'string' ? entry.hostLocator : undefined,
+    sortKey: typeof entry.sortKey === 'string' ? entry.sortKey : '',
+  }))
+  const nameCounts = new Map()
+  for (const item of items) nameCounts.set(item.rawName, (nameCounts.get(item.rawName) ?? 0) + 1)
+  for (const item of items) {
+    if (item.kind === 'host') {
+      const qualified = (nameCounts.get(item.rawName) ?? 0) > 1 || isReservedHostReadName(item.rawName)
+      item.base = qualified ? (item.hostLocator ?? item.rawName) : item.rawName
+    } else {
+      item.base = item.rawName
+    }
+  }
+  const baseCounts = new Map()
+  for (const item of items) baseCounts.set(item.base, (baseCounts.get(item.base) ?? 0) + 1)
+  const ordered = [...items].sort(compareAllocationItems)
+  const ownerByBase = new Map()
+  for (const item of ordered) {
+    if (!ownerByBase.has(item.base)) ownerByBase.set(item.base, item)
+  }
+  const otherBaseCount = (item, value) => (baseCounts.get(value) ?? 0) - (value === item.base ? 1 : 0)
+  const used = new Set()
+  const handles = new Map()
+  for (const item of ordered) {
+    const displayBase = escapePromptText(item.base)
+    const canKeepBase = ownerByBase.get(item.base) === item
+      && (displayBase === item.base || otherBaseCount(item, displayBase) === 0)
+    let chosen
+    for (let n = canKeepBase ? 0 : 1; ; n += 1) {
+      if (n > 100000) throw new Error('failed to allocate unique skill handle')
+      let candidate
+      if (n === 0) candidate = item.base
+      else if (item.kind === 'host') candidate = `${'host:'.repeat(n)}${item.hostLocator ?? item.rawName}`
+      else candidate = `${'pkg:'.repeat(n)}${item.rawName}`
+      const display = escapePromptText(candidate)
+      if (used.has(candidate) || used.has(display)) continue
+      if (candidate !== item.base && otherBaseCount(item, candidate) > 0) continue
+      if (display !== item.base && otherBaseCount(item, display) > 0) continue
+      chosen = candidate
+      break
+    }
+    used.add(chosen)
+    used.add(escapePromptText(chosen))
+    handles.set(item.entry.key, chosen)
+  }
+  return handles
 }
 
 export function sanitizeSingleLine(raw) {
@@ -2220,10 +2293,14 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
 
   const lines = []
   const usedRoots = new Set()
-  const visibleNameCounts = new Map()
-  for (const row of [...fileRows, ...packageRows]) {
-    visibleNameCounts.set(row.name, (visibleNameCounts.get(row.name) ?? 0) + 1)
-  }
+  const handleEntries = [...fileRows, ...packageRows].map((row) => ({
+    key: row,
+    kind: row.kind === 'host' ? 'host' : 'service',
+    rawName: row.name,
+    hostLocator: row.kind === 'host' ? hostReadLocator(row) : undefined,
+    sortKey: row.canonicalPath ?? row.filePath ?? row.rootPath ?? '',
+  }))
+  const handles = allocateSkillHandles(handleEntries)
   let promptEscaped = false
   const renderPromptText = (value) => {
     const raw = String(value ?? '')
@@ -2233,8 +2310,7 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   }
   for (const row of fileRows) {
     if (row.kind === 'host' && pathlessHostSkills) {
-      const qualified = (visibleNameCounts.get(row.name) ?? 0) > 1 || isReservedHostReadName(row.name)
-      const handle = qualified ? hostReadLocator(row) : row.name
+      const handle = handles.get(row)
       lines.push(`- ${renderPromptText(handle)}`)
       continue
     }
@@ -2254,10 +2330,11 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
       locator = `${root.name}/${file}`
       usedRoots.add(root.name)
     }
-    lines.push(`- ${renderPromptText(row.name)}: (file: ${renderPromptText(locator)})`)
+    const displayName = pathlessHostSkills && row.kind === 'dsh-file' ? handles.get(row) : row.name
+    lines.push(`- ${renderPromptText(displayName)}: (file: ${renderPromptText(locator)})`)
   }
   for (const row of packageRows) {
-    const nameText = renderPromptText(row.name)
+    const nameText = renderPromptText(handles.get(row))
     lines.push(`- ${nameText}: (package: ${nameText})`)
   }
 

@@ -1,10 +1,10 @@
 // Host plugin for the Codex replica preset: registers Codex model-facing
 // tools and the Codex world-state context injector in the preset's scope.
 
-import { registerContext } from './src/context.js'
+import { clearContextStateForSessions, registerContext } from './src/context.js'
 import { tokenBudgetFromConfig } from './src/token-budget.js'
 import { setTokenBudgetRuntimeConfig, setTokenBudgetRuntimeRawConfig } from './src/token-budget-runtime.js'
-import { registerTools } from './src/tools.js'
+import { registerTools, webRouteProvider } from './src/tools.js'
 import { resolveMode } from './src/modes.js'
 import { registerCodexCommands } from './src/commands.js'
 import { registerHooks } from './src/hooks.js'
@@ -12,8 +12,12 @@ import { installFilteredToolRoot } from './src/tool-root.js'
 import { appendPluginGuidanceToVariables } from './src/plugin-guidance.js'
 import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
 import { getHostMcpBridge } from './src/mcp-host-bridge.js'
-import { mcpStateKeysForContext, replaceMcpServerInstructions } from './src/mcp-state.js'
+import { clearMcpSessionInstructions, mcpStateKeysForContext, replaceMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
+import { clearCompactionStateForSessions } from './src/compaction-state.js'
+import { forgetSpawnedAgentSettings } from './src/multi-agent-runtime.js'
+import { clearGoalStateForSessions } from './src/goal-state.js'
+import { clearCodeModeNotifySession } from './src/code-mode-notify.js'
 import { setPresetTransportConfig } from './src/preset-config.js'
 import { ensureCodexSystemSkills } from './src/system-skills.js'
 import { imageGenerationEligibleForAgent } from './src/image-generation.js'
@@ -23,18 +27,30 @@ export const inject = ['tools', 'workingDirectory']
 
 const hostMcpBridgePreload = getHostMcpBridge()
 
-export function resetAgentState(state, agentId) {
-  const key = String(agentId)
-  state.startInjected?.delete(key)
-  state.modes?.delete(key)
-  state.lastModes?.delete(key)
-  state.fingerprints?.delete(key)
-  state.snapshots?.delete(key)
-  state.modelSnapshots?.delete(key)
-  state.persistentModes?.delete(key)
-  if (state.goalObjectives !== undefined) {
-    for (const objectiveKey of [...state.goalObjectives.keys()]) {
-      if (objectiveKey.startsWith(`${key}:`)) state.goalObjectives.delete(objectiveKey)
+export function resetAgentState(state, agentId, sessionId = undefined) {
+  const keys = []
+  for (const id of [agentId, sessionId]) {
+    if (id === undefined || id === null) continue
+    const key = String(id)
+    if (key.length > 0 && !keys.includes(key)) keys.push(key)
+  }
+  for (const key of keys) {
+    state.startInjected?.delete(key)
+    state.modes?.delete(key)
+    state.lastModes?.delete(key)
+    state.fingerprints?.delete(key)
+    state.snapshots?.delete(key)
+    state.modelSnapshots?.delete(key)
+    state.persistentModes?.delete(key)
+    if (state.goalObjectives !== undefined) {
+      for (const objectiveKey of [...state.goalObjectives.keys()]) {
+        if (objectiveKey.startsWith(`${key}:`)) state.goalObjectives.delete(objectiveKey)
+      }
+    }
+    if (state.goalBudgetNotices !== undefined) {
+      for (const noticeKey of [...state.goalBudgetNotices]) {
+        if (typeof noticeKey === 'string' && noticeKey.startsWith(`${key}:`)) state.goalBudgetNotices.delete(noticeKey)
+      }
     }
   }
 }
@@ -109,25 +125,20 @@ export function apply(ctx, config = {}) {
   const webReadinessPending = new Map()
   const webReadinessKeys = new Map()
   let webReadinessGeneration = 0
-  const providerForScope = (scope) => {
-    try {
-      const value = scope?.model?.current?.()?.provider
-        ?? scope?.session?.requestContext?.()?.provider
-      return typeof value === 'string' && value.length > 0 ? value : undefined
-    } catch {
-      return undefined
-    }
-  }
+  const providerForScope = (scope) => webRouteProvider(scope)
   const webReadinessKey = (kind, provider) => {
     const key = `${kind}\u0000${provider ?? ''}`
     if (!webReadinessKeys.has(key)) webReadinessKeys.set(key, { kind, provider })
     return key
   }
-  const checkWebReadiness = (kind, provider) => {
+  const checkWebReadiness = (kind, provider, force = false) => {
     const web = ctx.get?.('web')
     const fn = kind === 'fetch' ? web?.fetchReady : web?.searchReady
     if (typeof fn !== 'function') return undefined
     const key = webReadinessKey(kind, provider)
+    if (force && !webReadinessPending.has(key)) {
+      webReadiness.delete(key)
+    }
     if (webReadiness.has(key)) return webReadiness.get(key)
     if (!webReadinessPending.has(key)) {
       const generation = webReadinessGeneration
@@ -140,10 +151,14 @@ export function apply(ctx, config = {}) {
       }
       if (value !== null && typeof value === 'object' && typeof value.then === 'function') {
         const pending = Promise.resolve(value).then((ready) => {
-          if (webReadinessGeneration === generation) webReadiness.set(key, ready !== false)
+          if (webReadinessGeneration === generation) {
+            webReadiness.set(key, ready !== false)
+          }
           return ready !== false
         }, () => {
-          if (webReadinessGeneration === generation) webReadiness.set(key, false)
+          if (webReadinessGeneration === generation) {
+            webReadiness.set(key, false)
+          }
           return false
         }).finally(() => {
           if (webReadinessPending.get(key) === pending) webReadinessPending.delete(key)
@@ -158,18 +173,19 @@ export function apply(ctx, config = {}) {
     return false
   }
   if (typeof ctx.on === 'function') {
-    const refreshAgent = (agent) => {
+    const refreshAgent = (agent, force = false) => {
       const provider = providerForScope(agent)
-      checkWebReadiness('fetch', provider)
-      checkWebReadiness('search', provider)
+      checkWebReadiness('fetch', provider, force)
+      checkWebReadiness('search', provider, force)
     }
     ctx.on('agent/created', ({ agent }) => {
-      refreshAgent(agent)
+      refreshAgent(agent, true)
     })
     ctx.on('session/event', (session, event) => {
       if (event?.type !== 'model/selection' && event?.type !== 'request/header' && event?.type !== 'agent-preset/selected') return
-      const agent = ctx.get?.('agents')?.get?.(session?.id) ?? session
-      refreshAgent(agent)
+      const agent = ctx.get?.('agents')?.get?.(session?.id)
+      if (agent === undefined) return
+      refreshAgent(agent, event.type === 'agent-preset/selected')
     })
     const invalidateWebReadiness = () => {
       webReadinessGeneration += 1
@@ -304,7 +320,22 @@ export function apply(ctx, config = {}) {
     ctx.on('agent/disposed', ({ agent }) => {
       const id = agent?.id ?? agent?.session?.id
       if (id !== undefined) {
-        resetAgentState(state, id)
+        const sessionId = agent?.session?.id
+        const disposedIds = [id]
+        if (sessionId !== undefined && sessionId !== null && String(sessionId) !== String(id)) {
+          disposedIds.push(sessionId)
+        }
+        resetAgentState(state, id, sessionId)
+        clearContextStateForSessions(disposedIds)
+        clearCompactionStateForSessions(disposedIds)
+        forgetSpawnedAgentSettings(disposedIds)
+        clearGoalStateForSessions(disposedIds)
+        clearCodeModeNotifySession(disposedIds)
+        try {
+          clearMcpSessionInstructions(mcpStateKeysForContext({ agent }))
+        } catch {
+          // MCP state cleanup is best effort.
+        }
         // Only drop the tree's /root/... path registry when its root goes
         // away. DSH also disposes settled child Agents, and clearing paths on
         // that event makes FINAL_ANSWER fall back to the raw child session id.

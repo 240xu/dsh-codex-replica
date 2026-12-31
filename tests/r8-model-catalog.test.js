@@ -110,7 +110,8 @@ test('custom catalog defaults web_search_tool_type to text and derives showInPic
   assert.equal(profileFor('ws-text-image', options).webSearchToolType, 'text_and_image')
   assert.equal(profileFor('visible-model', options).showInPicker, true)
   assert.equal(profileFor('hidden-model', options).showInPicker, false)
-  assert.equal(profileFor('explicit-hidden', options).showInPicker, false)
+  // Official ModelPreset derives show_in_picker solely from visibility.
+  assert.equal(profileFor('explicit-hidden', options).showInPicker, true)
 
   const inherited = profileFor('gpt-6.3-astra', { modelCatalogJson: { models: [{ slug: 'gpt-6.3-astra', description: 'label' }] } })
   assert.equal(inherited.webSearchToolType, 'text_and_image')

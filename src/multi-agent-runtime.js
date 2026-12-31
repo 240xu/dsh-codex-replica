@@ -58,6 +58,25 @@ export function spawnedAgentSettings(sessionId) {
   return sessions.get(String(sessionId))
 }
 
+/**
+ * Drop spawned-agent settings for disposed agents/sessions. Every alias id
+ * registered for a spawn shares the same normalized settings object, so
+ * deleting all entries that reference that object releases every alias.
+ */
+export function forgetSpawnedAgentSettings(ids) {
+  const list = Array.isArray(ids) ? ids : [ids]
+  for (const id of list) {
+    if (id === undefined || id === null) continue
+    const key = String(id)
+    const settings = sessions.get(key)
+    if (settings === undefined) continue
+    sessions.delete(key)
+    for (const [candidate, value] of [...sessions]) {
+      if (value === settings) sessions.delete(candidate)
+    }
+  }
+}
+
 export function serviceTierForSession(sessionId) {
   return spawnedAgentSettings(sessionId)?.serviceTier
 }

@@ -8,7 +8,7 @@ import { mkdir, open, readFile, realpath, rename, rm, stat, unlink, writeFile } 
 import { basename, dirname, join, resolve } from 'node:path'
 import { applyHunks, parsePatch } from '../vendor/dsh-fs-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
-import { assertPathAllowed } from './policy.js'
+import { assertPathAllowed, isProtectedMetadataPath } from './policy.js'
 
 export function parseApplyPatchOperations(input) {
   if (typeof input !== 'string' || input.trim().length === 0) {
@@ -136,9 +136,9 @@ function resolvedPath(cwd, path) {
   return resolve(cwd, path)
 }
 
-const FD_BASE = process.platform === 'linux'
-  ? '/proc/self/fd'
-  : (process.platform === 'darwin' ? '/dev/fd' : undefined)
+// /dev/fd entries are not traversable on macOS (open(/dev/fd/N/name) ENOENT);
+// only Linux procfs fd paths support child lookups.
+const FD_BASE = process.platform === 'linux' ? '/proc/self/fd' : undefined
 
 async function openParentDirectory(target, checkAllowed) {
   const parent = dirname(target)
@@ -149,8 +149,9 @@ async function openParentDirectory(target, checkAllowed) {
     realParent = parent
   }
   if (FD_BASE === undefined) {
-    // Windows has no /proc or /dev/fd. Keep the path-based recheck and rely
-    // on temp+rename (O_NOFOLLOW is unavailable there as well).
+    // Non-Linux hosts have no traversable fd path. Validate the physical
+    // parent directory as well as the target and rely on temp+rename.
+    await checkAllowed(realParent)
     await checkAllowed(target)
     return { handle: undefined, procfd: realParent }
   }
@@ -162,9 +163,10 @@ async function openParentDirectory(target, checkAllowed) {
   }
   const procfd = `${FD_BASE}/${handle.fd}`
   try {
-    // Re-validate through the held directory descriptor; if an ancestor was
-    // swapped to a symlink between check and open, this resolves outside the
-    // writable roots and is rejected.
+    // Validate the physical parent directory itself (rejects an outside
+    // symlink-parent whose basename points back inside the workspace), then
+    // re-validate the target through the held descriptor.
+    await checkAllowed(procfd)
     await checkAllowed(join(procfd, basename(target)))
   } catch (error) {
     try { await handle.close() } catch { /* ignore */ }
@@ -282,6 +284,17 @@ export async function applyCodexPatch(input, cwd, options = {}) {
   }
 
   const checkAllowed = async (target) => {
+    if (options.protectedPolicy !== undefined) {
+      let protectedTarget = false
+      try {
+        protectedTarget = await isProtectedMetadataPath(options.protectedPolicy, target)
+      } catch {
+        protectedTarget = true
+      }
+      if (protectedTarget) {
+        throw new Error('apply_patch verification failed: [sandbox: file access denied under protected metadata policy]')
+      }
+    }
     if (options.policy === undefined) return
     try {
       await assertPathAllowed(options.policy, target)
@@ -338,7 +351,8 @@ export async function applyCodexPatch(input, cwd, options = {}) {
     }
   }
 
-  const unsafeWrites = options.policy === undefined || (options.policy?.mode ?? 'danger-full-access') === 'danger-full-access'
+  const unsafeWrites = options.safeWrites !== true
+    && (options.policy === undefined || (options.policy?.mode ?? 'danger-full-access') === 'danger-full-access')
   const completed = []
   for (const item of planned) {
     const { op, source, destination, content, delete: isDelete } = item

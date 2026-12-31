@@ -62,6 +62,10 @@ function parseScope(value) {
  */
 export function normalizeCompactionPolicyConfig(config = {}) {
   const source = config ?? {}
+  const catalogOptions = {}
+  for (const key of ['modelCatalogJson', 'catalogPath', 'codexHome', 'codexProfile', 'env']) {
+    if (source[key] !== undefined) catalogOptions[key] = source[key]
+  }
   const autoRaw = firstDefined(
     source.modelAutoCompactTokenLimit,
     source.autoCompactTokenLimit,
@@ -103,6 +107,7 @@ export function normalizeCompactionPolicyConfig(config = {}) {
     modelProfiles: source.modelProfiles !== null && typeof source.modelProfiles === 'object'
       ? source.modelProfiles
       : undefined,
+    catalogOptions: Object.keys(catalogOptions).length > 0 ? catalogOptions : undefined,
   }
 }
 
@@ -112,9 +117,13 @@ export function normalizeCompactionPolicyConfig(config = {}) {
  * `model_auto_compact_token_limit` config values.
  * @param {string} model
  * @param {ReturnType<typeof normalizeCompactionPolicyConfig>} [policy]
+ * @param {Record<string, any>} [catalogOptions]
  */
-export function resolveModelCompactionProfile(model, policy = normalizeCompactionPolicyConfig({})) {
-  const asset = typeof model === 'string' && model.length > 0 ? getModelProfile(model) : null
+export function resolveModelCompactionProfile(model, policy = normalizeCompactionPolicyConfig({}), catalogOptions = undefined) {
+  const effectiveCatalogOptions = catalogOptions === undefined ? policy?.catalogOptions : catalogOptions
+  const asset = typeof model === 'string' && model.length > 0
+    ? getModelProfile(model, effectiveCatalogOptions ?? {})
+    : null
   const override = typeof model === 'string' && policy?.modelProfiles !== undefined
     ? (policy.modelProfiles[model] ?? {})
     : {}

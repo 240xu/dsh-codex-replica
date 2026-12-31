@@ -692,9 +692,9 @@ function pushSearchPart(parts, part) {
 export function mcpToolSearchText(tool, knownServers = [], options = {}) {
   const parsed = parseMcpToolName(tool?.name, knownServers)
   if (parsed === undefined) return ''
-  const instructions = options.instructionsByServer?.[parsed.server]
-    ?? options.instructions
-    ?? getMcpServerInstructions(parsed.server, options.sessionKeys)
+  const instructions = options.instructionsByServer !== undefined
+    ? (typeof options.instructionsByServer?.[parsed.server] === 'string' ? options.instructionsByServer[parsed.server] : '')
+    : (options.instructions ?? getMcpServerInstructions(parsed.server, options.sessionKeys))
   const parts = []
   pushSearchPart(parts, `${parsed.namespace}${parsed.member}`)
   pushSearchPart(parts, parsed.member)

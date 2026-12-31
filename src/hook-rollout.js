@@ -342,13 +342,24 @@ export function compactionSummaryMessageIdFor(sessionId, index, hookOutputDirOrO
   return typeof value === 'string' && value.length > 0 ? value : null
 }
 
-export function clearCompactionResponseIds(sessionId) {
+export function clearCompactionResponseIds(sessionId, hookOutputDirOrOptions = undefined) {
+  const hookOptions = compactionResponseOptions(hookOutputDirOrOptions)
   if (sessionId === undefined || sessionId === null) {
     compactionResponseIds.clear()
     compactionSummaryMessageIds.clear()
-  } else {
-    compactionResponseIds.delete(String(sessionId))
-    compactionSummaryMessageIds.delete(String(sessionId))
+    return
+  }
+  const id = String(sessionId)
+  compactionResponseIds.delete(id)
+  compactionSummaryMessageIds.delete(id)
+  // Persisted sidecars back cold-resume; callers that own session teardown
+  // (agent/disposed, cleanup) opt in by passing the hook output root.
+  if (typeof hookOptions.hookOutputDir === 'string' && hookOptions.hookOutputDir.length > 0) {
+    try {
+      rmSync(compactionResponseSidecarPath(id, hookOptions), { force: true })
+    } catch {
+      // Best effort cleanup of the persisted sidecar.
+    }
   }
 }
 
@@ -3733,7 +3744,15 @@ export function ensureShadowTranscript(session, options = {}) {
     while (shadowStates.size > MAX_SHADOW_STATES) {
       const oldest = shadowStates.keys().next().value
       if (oldest === undefined) break
+      const evicted = shadowStates.get(oldest)
       shadowStates.delete(oldest)
+      if (evicted !== undefined && typeof evicted.path === 'string' && evicted.path.length > 0) {
+        try {
+          rmSync(evicted.path, { force: true })
+        } catch {
+          // Best effort removal of the evicted rollout file.
+        }
+      }
     }
   }
   if (typeof options.compactionTurnId === 'string' && options.compactionTurnId.length > 0) {
@@ -3781,6 +3800,33 @@ export function forgetShadowTranscript(sessionId, options = {}) {
   for (const key of [...shadowStates.keys()]) {
     if (key.endsWith(`|${id}`)) shadowStates.delete(key)
   }
+}
+
+/**
+ * Remove the on-disk rollout file for an existing shadow state entry without
+ * materializing a new transcript. Used by agent disposal cleanup so files
+ * created outside the runtime bookkeeping are still reclaimed.
+ */
+export function removeShadowTranscriptFile(sessionId, options = {}) {
+  const id = String(sessionId ?? '')
+  if (id.length === 0) return []
+  const roots = typeof options?.hookOutputDir === 'string' && options.hookOutputDir.length > 0
+    ? [hookOutputRoot(options)]
+    : [...new Set([...shadowStates.keys()].map((key) => key.slice(0, key.lastIndexOf('|'))))]
+  const removed = []
+  for (const root of roots) {
+    const key = `${root}|${id}`
+    const state = shadowStates.get(key)
+    if (state === undefined) continue
+    try {
+      rmSync(state.path, { force: true })
+      removed.push(state.path)
+    } catch {
+      // Best effort removal; forget the state either way.
+    }
+    shadowStates.delete(key)
+  }
+  return removed
 }
 
 export function disposeShadowTranscripts() {

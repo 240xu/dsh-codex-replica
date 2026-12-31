@@ -14,6 +14,46 @@ const budgets = new Map()
 const budgetLimited = new Set()
 const budgetsCleared = new Set()
 const budgetLimitedCleared = new Set()
+const goalOwners = new Map()
+const MAX_GOAL_TRACKING = 4096
+
+function touchBoundedSet(set, key) {
+  set.delete(key)
+  set.add(key)
+  while (set.size > MAX_GOAL_TRACKING) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
+}
+
+function agentRootIds(agent) {
+  if (!isAgentLike(agent)) return []
+  const ids = []
+  const sessionId = agent?.session?.id
+  if (sessionId !== undefined && sessionId !== null && String(sessionId).length > 0) ids.push(String(sessionId))
+  if (agent?.id !== undefined && agent?.id !== null && String(agent.id).length > 0 && !ids.includes(String(agent.id))) {
+    ids.push(String(agent.id))
+  }
+  return ids
+}
+
+function rememberGoalOwner(agent, key) {
+  const roots = agentRootIds(agent)
+  if (roots.length === 0) return
+  let owners = goalOwners.get(key)
+  if (owners === undefined) {
+    owners = new Set()
+    goalOwners.set(key, owners)
+  }
+  for (const root of roots) owners.add(root)
+}
+
+function clearGoalOwnership(key) {
+  const owners = goalOwners.get(key)
+  if (owners === undefined) return
+  goalOwners.delete(key)
+}
 
 function keyOf(goalId) {
   return goalId === undefined || goalId === null ? undefined : String(goalId)
@@ -147,12 +187,18 @@ export function setGoalTokenBudget(agentOrGoalId, goalIdOrBudget, maybeBudget) {
   if (key === undefined) return
   if (budget === undefined || budget === null) {
     budgets.delete(key)
-    budgetsCleared.add(key)
+    touchBoundedSet(budgetsCleared, key)
+    rememberGoalOwner(agent, key)
+    if (agent !== undefined) {
+      const cacheKey = goalCacheKey(agent, key)
+      if (cacheKey !== undefined) persistedGoalTokenCache.delete(cacheKey)
+    }
     return
   }
   budgetsCleared.delete(key)
   budgetLimitedCleared.delete(key)
   budgets.set(key, budget)
+  rememberGoalOwner(agent, key)
 }
 
 export function getGoalTokenBudget(agentOrGoalId, maybeGoalId) {
@@ -169,9 +215,14 @@ export function clearGoalTokenBudget(agentOrGoalId, maybeGoalId) {
   const key = keyOf(goalId)
   if (key === undefined) return
   budgets.delete(key)
-  budgetsCleared.add(key)
+  touchBoundedSet(budgetsCleared, key)
   budgetLimited.delete(key)
-  budgetLimitedCleared.add(key)
+  touchBoundedSet(budgetLimitedCleared, key)
+  rememberGoalOwner(agent, key)
+  if (agent !== undefined) {
+    const cacheKey = goalCacheKey(agent, key)
+    if (cacheKey !== undefined) persistedGoalTokenCache.delete(cacheKey)
+  }
 }
 
 /** Codex marks a goal budget_limited once tokens_used reaches token_budget. */
@@ -181,6 +232,7 @@ export function markGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
   if (key === undefined) return
   budgetLimitedCleared.delete(key)
   budgetLimited.add(key)
+  rememberGoalOwner(agent, key)
 }
 
 export function isGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
@@ -204,7 +256,48 @@ export function clearGoalBudgetLimited(agentOrGoalId, maybeGoalId) {
   const key = keyOf(goalId)
   if (key === undefined) return
   budgetLimited.delete(key)
-  budgetLimitedCleared.add(key)
+  touchBoundedSet(budgetLimitedCleared, key)
+  rememberGoalOwner(agent, key)
+}
+
+/**
+ * Drop all process-local goal tracking associated with disposed agents or
+ * sessions (budgets, budget-limited markers, cleared-cache entries and
+ * persisted descendant token cache keys).
+ */
+export function clearGoalStateForSessions(ids) {
+  const wanted = new Set(
+    (Array.isArray(ids) ? ids : [ids])
+      .filter((id) => id !== undefined && id !== null && String(id).length > 0)
+      .map((id) => String(id)),
+  )
+  if (wanted.size === 0) return
+  for (const [goalId, owners] of [...goalOwners]) {
+    for (const owner of owners) {
+      if (!wanted.has(owner)) continue
+      budgets.delete(goalId)
+      budgetLimited.delete(goalId)
+      budgetsCleared.delete(goalId)
+      budgetLimitedCleared.delete(goalId)
+      clearGoalOwnership(goalId)
+      break
+    }
+  }
+  for (const cacheKey of [...persistedGoalTokenCache.keys()]) {
+    const separator = cacheKey.indexOf(':')
+    if (separator !== -1 && wanted.has(cacheKey.slice(0, separator))) persistedGoalTokenCache.delete(cacheKey)
+  }
+}
+
+export function goalStateForTests() {
+  return {
+    budgets: budgets.size,
+    budgetLimited: budgetLimited.size,
+    budgetsCleared: budgetsCleared.size,
+    budgetLimitedCleared: budgetLimitedCleared.size,
+    persistedGoalTokenCache: persistedGoalTokenCache.size,
+    goalOwners: goalOwners.size,
+  }
 }
 
 /** Sequence of the most recent goal create operation, or -1. */
@@ -297,6 +390,17 @@ function goalActiveTimeIntervals(events) {
 }
 
 const persistedGoalTokenCache = new Map()
+
+function setPersistedGoalTokenCache(key, value) {
+  if (key === undefined) return
+  persistedGoalTokenCache.delete(key)
+  persistedGoalTokenCache.set(key, value)
+  while (persistedGoalTokenCache.size > MAX_GOAL_TRACKING) {
+    const oldest = persistedGoalTokenCache.keys().next().value
+    if (oldest === undefined) break
+    persistedGoalTokenCache.delete(oldest)
+  }
+}
 
 function goalCacheKey(agent, goalId) {
   const rootId = String(agent?.session?.id ?? agent?.id ?? '')
@@ -466,7 +570,7 @@ export async function goalTokensUsedIncludingPersisted(agent, ctx, signal, optio
   }
   if (!Array.isArray(records) || records.length === 0) {
     const noDescendantKey = goalCacheKey(agent, cacheGoalId)
-    if (noDescendantKey !== undefined) persistedGoalTokenCache.set(noDescendantKey, 0)
+    if (noDescendantKey !== undefined) setPersistedGoalTokenCache(noDescendantKey, 0)
     return liveTokens
   }
   const byId = new Map()
@@ -499,7 +603,7 @@ export async function goalTokensUsedIncludingPersisted(agent, ctx, signal, optio
   }
   if (descendantIds.size === 0) {
     const noDescendantKey = goalCacheKey(agent, cacheGoalId)
-    if (noDescendantKey !== undefined) persistedGoalTokenCache.set(noDescendantKey, 0)
+    if (noDescendantKey !== undefined) setPersistedGoalTokenCache(noDescendantKey, 0)
     return liveTokens
   }
   const persistedEvents = []
@@ -514,7 +618,7 @@ export async function goalTokensUsedIncludingPersisted(agent, ctx, signal, optio
   const extraTokens = descendantGoalTokensUsed(agent, sessionEvents(agent), persistedEvents)
   const total = liveTokens + extraTokens
   const cacheKey = goalCacheKey(agent, cacheGoalId)
-  if (cacheKey !== undefined) persistedGoalTokenCache.set(cacheKey, extraTokens)
+  if (cacheKey !== undefined) setPersistedGoalTokenCache(cacheKey, extraTokens)
   return total
 }
 

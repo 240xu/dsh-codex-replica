@@ -71,10 +71,10 @@ import {
 } from './multi-agent-runtime.js'
 import { aliasChildFork, captureChildForkSnapshot, lookupResponseToolItem } from './fork-history.js'
 import { encodeV2Deliveries, isPlaintextToolCall } from './multiagent-v2-messages.js'
-import { MODEL_PROFILES, profileFor } from './model-profiles.js'
-import { customModelCatalogEntries } from './model-catalog.js'
+import { profileFor } from './model-profiles.js'
+import { catalogListingProfiles } from './model-catalog.js'
 import { runAsCodeModeNestedCall } from './code-mode-call-context.js'
-import { REVIEW_BLOCKED_TOOLS } from './rlite-tools.js'
+import { REVIEW_BLOCKED_TOOLS, SUBAGENT_BLOCKED_TOOLS } from './rlite-tools.js'
 import { registerSkillsTools } from './skills-tools.js'
 import { createImageGenerationTool, imageGenerationEnabled } from './image-generation.js'
 import { renderContextRemainingText, tokenBudgetFromConfig } from './token-budget.js'
@@ -253,29 +253,7 @@ function requestedServiceTier(args, multiAgentConfig, model, config = {}) {
 }
 
 function pickerOrderedProfiles(profileOptions = {}) {
-  const bySlug = new Map()
-  let index = 0
-  for (const [slug, profile] of Object.entries(MODEL_PROFILES)) {
-    bySlug.set(slug, { slug, profile, index: index++ })
-  }
-  for (const entry of customModelCatalogEntries(profileOptions) ?? []) {
-    const existing = bySlug.get(entry.slug)
-    if (existing !== undefined) {
-      bySlug.set(entry.slug, {
-        slug: entry.slug,
-        profile: { ...existing.profile, ...entry.profile },
-        index: existing.index,
-      })
-    } else {
-      bySlug.set(entry.slug, { slug: entry.slug, profile: entry.profile, index: index++ })
-    }
-  }
-  return [...bySlug.values()].sort((left, right) => {
-    const leftPriority = Number.isInteger(left.profile?.priority) ? left.profile.priority : Number.POSITIVE_INFINITY
-    const rightPriority = Number.isInteger(right.profile?.priority) ? right.profile.priority : Number.POSITIVE_INFINITY
-    if (leftPriority !== rightPriority) return leftPriority - rightPriority
-    return left.index - right.index
-  })
+  return catalogListingProfiles(profileOptions)
 }
 
 function resolveSpawnModel(requestedModel, multiAgentVersion, profileOptions = {}) {
@@ -953,7 +931,8 @@ async function waitForLiveAgent(ctx, id, timeoutMs) {
 
 const HTML_OMIT_TEXT = '[HTML content omitted: unable to convert safely.]'
 const HTML_MAX_DEPTH = 512
-const HTML_RAW_TEXT_TAGS = new Set(['script', 'style', 'noscript'])
+const HTML_RAW_TEXT_TAGS = new Set(['script', 'style', 'noscript', 'iframe', 'xmp', 'noembed', 'noframes'])
+const HTML_RCDATA_TAGS = new Set(['title', 'textarea'])
 const HTML_DROP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'iframe', 'object', 'embed'])
 const HTML_VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
@@ -962,6 +941,19 @@ const HTML_BLOCK_TAGS = new Set([
   'address', 'article', 'aside', 'blockquote', 'dd', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure',
   'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre',
   'section', 'table', 'tr', 'ul',
+])
+const HTML_BARRIER_TAGS = new Set([
+  'template', 'select', 'option', 'optgroup', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th',
+  'caption', 'colgroup', 'col',
+])
+const HTML_INLINE_TAGS = new Set([
+  'a', 'abbr', 'b', 'bdi', 'bdo', 'button', 'cite', 'code', 'data', 'del', 'dfn', 'em', 'font', 'i', 'ins',
+  'kbd', 'label', 'mark', 'q', 's', 'samp', 'small', 'span', 'strike', 'strong', 'sub', 'sup', 'time', 'tt',
+  'u', 'var',
+])
+const HTML_ONLY_TAGS = new Set([
+  ...HTML_RAW_TEXT_TAGS, ...HTML_RCDATA_TAGS, ...HTML_DROP_TAGS, ...HTML_VOID_TAGS, ...HTML_BLOCK_TAGS,
+  ...HTML_BARRIER_TAGS, ...HTML_INLINE_TAGS, 'plaintext',
 ])
 const HTML_NAMED_ENTITIES = new Map(Object.entries({
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', mdash: '—', ndash: '–',
@@ -992,26 +984,48 @@ function matchesTagNameIgnoreCase(source, start, name) {
   return true
 }
 
-function findRawTextEnd(source, from, name) {
+function findHtmlTagEnd(source, from) {
+  let quote = 0
+  for (let cursor = from; cursor < source.length; cursor += 1) {
+    const code = source.charCodeAt(cursor)
+    if (quote !== 0) {
+      if (code === quote) quote = 0
+    } else if (code === 34 || code === 39) {
+      quote = code
+    } else if (code === 62) {
+      return cursor
+    }
+  }
+  return -1
+}
+
+function findRawTextRange(source, from, name) {
   let cursor = from
   while (cursor < source.length) {
     const found = source.indexOf('</', cursor)
-    if (found === -1) return source.length
+    if (found === -1) return { contentEnd: source.length, nextIndex: source.length }
     const nameStart = found + 2
     if (matchesTagNameIgnoreCase(source, nameStart, name)) {
       const after = source.charCodeAt(nameStart + name.length)
       if (Number.isNaN(after) || isHtmlSpaceCode(after) || after === 62 || after === 47) {
-        if (after === 47) {
-          cursor = nameStart + name.length
-          continue
-        }
-        const close = source.indexOf('>', nameStart + name.length)
-        return close === -1 ? source.length : close + 1
+        const close = findHtmlTagEnd(source, nameStart + name.length)
+        return { contentEnd: found, nextIndex: close === -1 ? source.length : close + 1 }
       }
     }
     cursor = found + 2
   }
-  return source.length
+  return { contentEnd: source.length, nextIndex: source.length }
+}
+
+function sliceWithoutSplit(text, limit) {
+  const value = String(text ?? '')
+  if (value.length <= limit) return value
+  let end = Math.max(0, limit)
+  if (end > 0) {
+    const code = value.charCodeAt(end - 1)
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  }
+  return value.slice(0, end)
 }
 
 function decodeHtmlEntities(text) {
@@ -1025,8 +1039,12 @@ function decodeHtmlEntities(text) {
       break
     }
     output += text.slice(index, amp)
-    const semi = text.indexOf(';', amp + 1)
-    if (semi === -1 || semi - amp > 32) {
+    let semi = -1
+    const scanLimit = Math.min(text.length, amp + 33)
+    for (let cursor = amp + 1; cursor < scanLimit; cursor += 1) {
+      if (text.charCodeAt(cursor) === 59) { semi = cursor; break }
+    }
+    if (semi === -1) {
       output += '&'
       index = amp + 1
       continue
@@ -1082,7 +1100,7 @@ function styleHidesContent(style) {
 
 function htmlToReadableText(input, maxInputChars = 200_000) {
   const source = String(input ?? '')
-  const html = source.length > maxInputChars ? source.slice(0, maxInputChars) : source
+  const html = source.length > maxInputChars ? sliceWithoutSplit(source, maxInputChars) : source
   const length = html.length
   const stack = []
   let suppressed = 0
@@ -1105,8 +1123,23 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
     appendText(html.slice(index, lt))
 
     if (html.startsWith('<!--', lt)) {
+      if (html.startsWith('<!-->', lt)) {
+        index = lt + 5
+        continue
+      }
+      if (html.startsWith('<!--->', lt)) {
+        index = lt + 6
+        continue
+      }
       const end = html.indexOf('-->', lt + 4)
-      index = end === -1 ? length : end + 3
+      const bangEnd = html.indexOf('--!>', lt + 4)
+      if (end !== -1 && (bangEnd === -1 || end < bangEnd)) {
+        index = end + 3
+      } else if (bangEnd !== -1) {
+        index = bangEnd + 4
+      } else {
+        index = length
+      }
       continue
     }
     const marker = html.charCodeAt(lt + 1)
@@ -1126,15 +1159,21 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
         continue
       }
       const name = html.slice(nameStart, cursor).toLowerCase()
-      const close = html.indexOf('>', cursor)
+      const close = findHtmlTagEnd(html, cursor)
       index = close === -1 ? length : close + 1
       let match = -1
       for (let depth = stack.length - 1; depth >= 0; depth -= 1) {
         if (stack[depth].name === name) { match = depth; break }
       }
       if (match !== -1) {
-        const popped = stack.splice(match)
-        for (const entry of popped) if (entry.suppress) suppressed -= 1
+        let blockedByBarrier = false
+        for (let depth = match + 1; depth < stack.length; depth += 1) {
+          if (stack[depth].barrier) { blockedByBarrier = true; break }
+        }
+        if (!blockedByBarrier) {
+          const popped = stack.splice(match)
+          for (const entry of popped) if (entry.suppress) suppressed -= 1
+        }
       }
       if (suppressed === 0 && HTML_BLOCK_TAGS.has(name)) {
         ensureNewline()
@@ -1200,18 +1239,13 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
           attrValue = html.slice(valueStart, cursor)
         }
       }
-      attrs[attrName] = attrValue
+      if (!Object.hasOwn(attrs, attrName)) attrs[attrName] = decodeHtmlEntities(attrValue)
     }
     if (!tagClosed) {
       index = length
       continue
     }
     index = cursor
-
-    if (HTML_RAW_TEXT_TAGS.has(name)) {
-      index = findRawTextEnd(html, index, name)
-      continue
-    }
 
     const ariaHidden = typeof attrs['aria-hidden'] === 'string'
       && attrs['aria-hidden'].trim().toLowerCase() === 'true'
@@ -1220,6 +1254,20 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
       || ariaHidden
       || styleHidesContent(attrs.style)
       || (name === 'input' && typeof attrs.type === 'string' && attrs.type.trim().toLowerCase() === 'hidden')
+
+    if (HTML_RAW_TEXT_TAGS.has(name) || HTML_RCDATA_TAGS.has(name)) {
+      const range = findRawTextRange(html, index, name)
+      if (!hidden && suppressed === 0) {
+        const rawText = html.slice(index, range.contentEnd)
+        output += HTML_RCDATA_TAGS.has(name) ? decodeHtmlEntities(rawText) : rawText
+      }
+      index = range.nextIndex
+      continue
+    }
+    if (name === 'plaintext') {
+      if (!hidden && suppressed === 0) output += html.slice(index)
+      break
+    }
 
     if (!hidden && suppressed === 0) {
       if (name === 'br') output += '\n'
@@ -1232,8 +1280,11 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
       }
     }
 
-    if (selfClosing || HTML_VOID_TAGS.has(name)) continue
-    stack.push({ name, suppress: hidden })
+    if (HTML_VOID_TAGS.has(name)) continue
+    const inForeign = stack.length > 0 && stack[stack.length - 1].foreign === true
+    if (selfClosing && inForeign && !hidden && !HTML_ONLY_TAGS.has(name)) continue
+    const foreign = inForeign || name === 'svg' || name === 'math'
+    stack.push({ name, suppress: hidden, barrier: HTML_BARRIER_TAGS.has(name), foreign })
     if (hidden) suppressed += 1
     if (stack.length > HTML_MAX_DEPTH) return HTML_OMIT_TEXT
   }
@@ -1319,6 +1370,9 @@ function isBlockedIPv4Bytes(bytes) {
 function isBlockedIPv6Hextets(hextets) {
   if (hextets === undefined) return true
   const first = hextets[0]
+  const embeddedIPv4Blocked = (high, low) => isBlockedIPv4Bytes([
+    high >> 8, high & 0xff, low >> 8, low & 0xff,
+  ])
   const zeroPrefix = hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0
     && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0
   if (zeroPrefix && hextets[6] === 0 && (hextets[7] === 0 || hextets[7] === 1)) return true
@@ -1328,7 +1382,12 @@ function isBlockedIPv6Hextets(hextets) {
     const bytes = [hextets[6] >> 8, hextets[6] & 0xff, hextets[7] >> 8, hextets[7] & 0xff]
     if (isBlockedIPv4Bytes(bytes)) return true
   }
+  if (hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0
+    && hextets[4] === 0xffff && hextets[5] === 0 && embeddedIPv4Blocked(hextets[6], hextets[7])) return true
+  if (first === 0x0064 && hextets[1] === 0xff9b && embeddedIPv4Blocked(hextets[6], hextets[7])) return true
+  if (first === 0x2002 && embeddedIPv4Blocked(hextets[1], hextets[2])) return true
   if ((first & 0xffc0) === 0xfe80) return true
+  if ((first & 0xffc0) === 0xfec0) return true
   if ((first & 0xfe00) === 0xfc00) return true
   if ((first & 0xff00) === 0xff00) return true
   if (first === 0x2001 && hextets[1] === 0x0db8) return true
@@ -1336,7 +1395,7 @@ function isBlockedIPv6Hextets(hextets) {
 }
 
 function isBlockedWebHost(hostname) {
-  const host = String(hostname ?? '').toLowerCase().replace(/\.$/, '')
+  const host = String(hostname ?? '').toLowerCase().replace(/\.+$/, '')
   if (host.length === 0) return true
   if (host.startsWith('[') && host.endsWith(']')) return isBlockedIPv6Hextets(parseIPv6Hextets(host))
   if (host.includes(':')) return isBlockedIPv6Hextets(parseIPv6Hextets(host))
@@ -1360,6 +1419,16 @@ function webUrlRejectionReason(url) {
   if (parsed.username.length > 0 || parsed.password.length > 0) return 'url must not contain credentials'
   if (isBlockedWebHost(parsed.hostname)) return 'url must not target a private, loopback, link-local, or metadata address'
   return undefined
+}
+
+export function webRouteProvider(scope) {
+  try {
+    const value = scope?.model?.current?.()?.provider
+      ?? scope?.session?.requestContext?.()?.provider
+    return typeof value === 'string' && value.length > 0 ? value : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -1417,6 +1486,49 @@ export function registerTools(ctx, config = {}) {
   const pendingAsyncAsks = new Set()
   const disposers = [() => execSessions.dispose()]
   const hookSessionKeyOf = (exec) => String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '')
+  const toolAgentIsReview = (agent) => {
+    try {
+      const events = agent?.session?.snapshotEvents?.() ?? []
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        const event = events[index]
+        if (event?.type !== 'user/message') continue
+        const data = event.data ?? {}
+        const kind = data.source?.kind ?? data.message?.source?.kind
+        if (kind === 'codex-review') return true
+        if (kind === undefined || kind === 'user') return false
+      }
+    } catch {
+      // Unknown session shape: keep legacy behavior.
+    }
+    return false
+  }
+  const toolAgentIsSubagent = (agent) => {
+    const header = agent?.session?.header
+    return header?.origin === 'subagent'
+      || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+  }
+  const toolRoleSettings = (agent) => {
+    try {
+      return spawnedAgentSettings(agent?.session?.id ?? agent?.id)
+    } catch {
+      return undefined
+    }
+  }
+  const toolBlockedForAgent = (name, exec) => {
+    if (typeof name !== 'string' || name.length === 0) return false
+    const agent = exec?.agent
+    if (agent === undefined) return false
+    // request_user_input has its own review/subagent guard with the official
+    // root-thread error message; keep that handler-specific path.
+    if (name !== 'request_user_input') {
+      if (toolAgentIsReview(agent) && REVIEW_BLOCKED_TOOLS.has(name)) return true
+      if (toolAgentIsSubagent(agent) && SUBAGENT_BLOCKED_TOOLS.has(name)) return true
+    }
+    const features = toolRoleSettings(agent)?.features
+    if (features?.shell_tool === false && (name === 'exec_command' || name === 'write_stdin')) return true
+    if (features?.request_permissions_tool === false && name === 'request_permissions') return true
+    return false
+  }
   const registerTool = (definition) => {
     if (definition === null || typeof definition !== 'object' || typeof definition.execute !== 'function') {
       return ctx.tools.register(definition)
@@ -1425,6 +1537,9 @@ export function registerTools(ctx, config = {}) {
     const wrappedDefinition = {
       ...definition,
       execute(args, exec) {
+        if (toolBlockedForAgent(definition.name, exec)) {
+          throw new Error(`${definition.name} is not available in this agent context`)
+        }
         const sessionId = exec?.agent?.session?.id ?? exec?.agent?.id
         let argumentError = takeModelToolArgumentError(sessionId, exec?.callId)
         if (argumentError === undefined && typeof args === 'string') {
@@ -1949,7 +2064,7 @@ export function registerTools(ctx, config = {}) {
         if (signal?.aborted) throw signal.reason ?? error
         throw new Error('patch rejected by user')
       }
-      const content = await applyCodexPatch(input, cwd, { policy: { ...policy, mode: 'danger-full-access' } })
+      const content = await applyCodexPatch(input, cwd, { policy: { ...policy, mode: 'danger-full-access' }, protectedPolicy: policy, safeWrites: true })
       return formatApplyPatchExecOutput(content, Date.now() - started)
     }
   }
@@ -2176,13 +2291,18 @@ export function registerTools(ctx, config = {}) {
             model = undefined
           }
         }
-        const effectiveTokenBudget = resolveTokenBudgetForModel(model, { config }) ?? tokenBudgetConfig
+        const profileOptions = runtimeProfileOptions(config)
+        const effectiveTokenBudget = resolveTokenBudgetForModel(model, {
+          config,
+          catalogOptions: profileOptions,
+        }) ?? tokenBudgetConfig
         const status = resolveTokenBudgetSessionStatus({
           ctx,
           agent,
           model,
           tokenBudgetConfig: effectiveTokenBudget,
           policy: getTokenBudgetRuntimePolicy(),
+          catalogOptions: profileOptions,
         })
         const tokensLeft = typeof status?.baseWindowTokensRemaining === 'number'
           ? status.baseWindowTokensRemaining
@@ -2278,7 +2398,7 @@ export function registerTools(ctx, config = {}) {
           if (exec?.signal?.aborted) throw exec.signal.reason ?? error
           throw new Error('patch rejected by user')
         }
-        const content = await applyCodexPatch(input, cwd, { policy: { ...policy, mode: 'danger-full-access' } })
+        const content = await applyCodexPatch(input, cwd, { policy: { ...policy, mode: 'danger-full-access' }, protectedPolicy: policy, safeWrites: true })
         return formatApplyPatchExecOutput(content, Date.now() - started)
       }
     },
@@ -2358,7 +2478,9 @@ export function registerTools(ctx, config = {}) {
           || multiAgentConfig?.exposeSpawnAgentServiceTier === true
           || multiAgentConfig?.v2?.exposeSpawnAgentServiceTier === true
         const serviceTierEnabled = isServiceTierEnabled(multiAgentConfig, 'priority')
+        const profileOptions = runtimeProfileOptions(config)
         return formatAgentModelOverrides(parentModelFromAgent(exec?.agent), {
+          ...profileOptions,
           exposeServiceTiers: exposeServiceTiers && serviceTierEnabled,
         })
       },
@@ -2397,11 +2519,12 @@ export function registerTools(ctx, config = {}) {
       let instructionsByServer = config.mcpServerInstructions
       try {
         const scoped = snapshotMcpServerInstructions(mcpStateKeysForContext({ agent: exec?.agent }))
-        if (scoped !== null && typeof scoped === 'object' && Object.keys(scoped).length > 0) instructionsByServer = scoped
+        if (scoped !== null && typeof scoped === 'object') instructionsByServer = scoped
       } catch {
         // Fall back to the configured snapshot/global state.
       }
       const matched = searchDeferredTools(visibleTools, query, limit, { instructionsByServer })
+        .filter((name) => !toolBlockedForAgent(name, exec))
       if (matched.length === 0) return 'No deferred tools matched.'
       return `Available deferred tools: ${matched.join(', ')}`
     },
@@ -2446,22 +2569,7 @@ export function registerTools(ctx, config = {}) {
       return { input }
     }
     const nestedBlockedTools = CODEX_NESTED_BLOCKED_TOOLS
-    const isReviewAgent = (agent) => {
-      try {
-        const events = agent?.session?.snapshotEvents?.() ?? []
-        for (let index = events.length - 1; index >= 0; index -= 1) {
-          const event = events[index]
-          if (event?.type !== 'user/message') continue
-          const data = event.data ?? {}
-          const kind = data.source?.kind ?? data.message?.source?.kind
-          if (kind === 'codex-review') return true
-          if (kind === undefined || kind === 'user') return false
-        }
-      } catch {
-        // Unknown session shape: keep default non-review behavior.
-      }
-      return false
-    }
+    const isReviewAgent = (agent) => toolAgentIsReview(agent)
     const nestedRuntimeBlockedTools = (exec) => {
       const blocked = new Set()
       if (isReviewAgent(exec?.agent)) {
@@ -2518,6 +2626,15 @@ export function registerTools(ctx, config = {}) {
       let prefixes
       let builtinNamespaces
       const runtimeBlocked = nestedRuntimeBlockedTools(exec)
+      let execConfig = config
+      try {
+        const scopedInstructions = snapshotMcpServerInstructions(mcpStateKeysForContext({ agent: exec?.agent }))
+        if (scopedInstructions !== null && typeof scopedInstructions === 'object') {
+          execConfig = { ...config, mcpServerInstructions: scopedInstructions }
+        }
+      } catch {
+        // Fall back to the configured/global snapshot.
+      }
       const add = (name, description, tool) => {
         if (typeof name !== 'string' || name.length === 0) return
         if (nestedBlockedTools.has(name) || runtimeBlocked.has(name)) return
@@ -2531,7 +2648,7 @@ export function registerTools(ctx, config = {}) {
           dshName: name,
           description,
           tool,
-          config,
+          config: execConfig,
           prefixes,
           builtinNamespaces,
         })
@@ -4851,16 +4968,6 @@ export function registerTools(ctx, config = {}) {
     error.code = 'WEB_PROVIDER_UNAVAILABLE'
     return error
   }
-  const sliceWithoutSplit = (text, limit) => {
-    const value = String(text ?? '')
-    if (value.length <= limit) return value
-    let end = Math.max(0, limit)
-    if (end > 0) {
-      const code = value.charCodeAt(end - 1)
-      if (code >= 0xd800 && code <= 0xdbff) end -= 1
-    }
-    return value.slice(0, end)
-  }
   const isDuplicateWebToolError = (error) => {
     if (error?.name === 'ToolCompositionError' || error?.code === 'INVALID_TOOL_COMPOSITION') return true
     const message = String(error?.message ?? error)
@@ -4891,23 +4998,33 @@ export function registerTools(ctx, config = {}) {
       : ''
     return `- [${label}](${url})${summary.length > 0 ? ` — ${summary}` : ''}${date}`
   }
-  const formatBoundedSearchOutput = ({ body, citation, truncated }) => {
-    const full = `${body}\n\n${citation}`
-    if (!truncated) return full
+  const formatBoundedSearchOutput = ({ contentText, sourcesText, citation, resultTruncated }) => {
     const suffix = WEB_SEARCH_TRUNCATED_SUFFIX
-    const maxBody = WEB_OUTPUT_LIMIT - suffix.length
-    if (full.length <= maxBody) return `${full}${suffix}`
-    if (body.length <= maxBody) return `${body}${suffix}`
-    return `${sliceWithoutSplit(body, maxBody)}${suffix}`
-  }
-  const providerForWebExec = (exec) => {
-    try {
-      const value = exec?.agent?.session?.requestContext?.()?.provider
-        ?? exec?.agent?.model?.current?.()?.provider
-      return typeof value === 'string' && value.length > 0 ? value : undefined
-    } catch {
-      return undefined
+    const build = (content) => {
+      const parts = [WEB_UNTRUSTED_NOTICE]
+      if (content.length > 0) parts.push(content)
+      if (sourcesText.length > 0) parts.push(sourcesText)
+      if (content.length === 0 && sourcesText.length === 0) parts.push('No results found.')
+      parts.push(citation)
+      return parts.join('\n\n')
     }
+    const full = build(contentText)
+    if (!resultTruncated && full.length <= WEB_OUTPUT_LIMIT) return full
+    const tail = `${sourcesText.length > 0 ? `\n\n${sourcesText}` : ''}\n\n${citation}${suffix}`
+    const budget = WEB_OUTPUT_LIMIT - WEB_UNTRUSTED_NOTICE.length - 2 - tail.length
+    if (contentText.length > 0 && budget > 0) {
+      const clipped = sliceWithoutSplit(contentText, budget)
+      return `${WEB_UNTRUSTED_NOTICE}\n\n${clipped}${tail}`
+    }
+    const noContent = build('')
+    const maxBase = WEB_OUTPUT_LIMIT - suffix.length
+    if (noContent.length <= maxBase) return `${noContent}${suffix}`
+    return `${sliceWithoutSplit(noContent, maxBase)}${suffix}`
+  }
+  const providerForWebExec = (exec) => webRouteProvider(exec?.agent)
+  const throwIfWebAborted = (signal, message) => {
+    if (!signal?.aborted) return
+    throw signal.reason instanceof Error ? signal.reason : new Error(message)
   }
   const assertWebReady = async (web, kind, exec) => {
     const fn = kind === 'fetch' ? web?.fetchReady : web?.searchReady
@@ -4983,10 +5100,9 @@ export function registerTools(ctx, config = {}) {
           throw webToolArgsError('query or queries must contain at least one non-empty string')
         }
         const llmProvider = providerForWebExec(exec)
+        throwIfWebAborted(exec?.signal, 'web_search aborted')
         await assertWebReady(web, 'search', exec)
-        if (exec?.signal?.aborted) {
-          throw exec.signal.reason instanceof Error ? exec.signal.reason : new Error('web_search aborted')
-        }
+        throwIfWebAborted(exec?.signal, 'web_search aborted')
         const request = (index, signal) => web.search({
           query: queries[index],
           maxResults: WEB_SEARCH_MAX_RESULTS,
@@ -5079,13 +5195,14 @@ export function registerTools(ctx, config = {}) {
           }
           contentSections.push(`### ${queries[index]}\n\n${content}`)
         }
-        const sections = []
-        if (contentSections.length > 0) sections.push(contentSections.join('\n\n'))
-        if (sources.length > 0) sections.push(`Sources:\n${sources.map(webSourceLine).join('\n')}`)
-        else if (contentSections.length === 0) sections.push('No results found.')
-        const body = `${WEB_UNTRUSTED_NOTICE}\n\n${sections.join('\n\n')}`
-        const truncated = resultTruncated || (`${body}\n\n${WEB_CITATION_INSTRUCTION}`).length > WEB_OUTPUT_LIMIT
-        return formatBoundedSearchOutput({ body, citation: WEB_CITATION_INSTRUCTION, truncated })
+        const contentText = contentSections.join('\n\n')
+        const sourcesText = sources.length > 0 ? `Sources:\n${sources.map(webSourceLine).join('\n')}` : ''
+        return formatBoundedSearchOutput({
+          contentText,
+          sourcesText,
+          citation: WEB_CITATION_INSTRUCTION,
+          resultTruncated,
+        })
       },
     }
     try {
@@ -5127,7 +5244,9 @@ export function registerTools(ctx, config = {}) {
         if (!url) throw webToolArgsError('url must be a non-empty string')
         const rejection = webUrlRejectionReason(url)
         if (rejection !== undefined) throw webToolArgsError(rejection)
+        throwIfWebAborted(exec?.signal, 'web_fetch aborted')
         await assertWebReady(web, 'fetch', exec)
+        throwIfWebAborted(exec?.signal, 'web_fetch aborted')
         const result = await web.fetch({ url }, exec?.signal)
         const kind = typeof result?.body?.kind === 'string' ? result.body.kind : 'text'
         const rawContent = typeof result?.body?.content === 'string' ? result.body.content : ''

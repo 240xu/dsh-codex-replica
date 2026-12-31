@@ -15,7 +15,7 @@ import { userInfo } from 'node:os'
 import { resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { applySnapshotEnv, isSnapshotEnvKeyAllowed, unifiedExecChildEnv } from './env.js'
-import { protectWorkspaceMetadata } from './exec-carveout.js'
+import { findProtectedMetadataHardlinkAliases, protectWorkspaceMetadata } from './exec-carveout.js'
 import { protocolUuid } from './protocol-ids.js'
 import { captureLoginShellEnv, shellSnapshotKind } from './shell-snapshot.js'
 
@@ -41,6 +41,11 @@ const MAX_PROCESS_ID = 99_999
 const MAX_SESSIONS_PER_SESSION = 16
 const MAX_SNAPSHOT_SESSIONS = 16
 const EXEC_FAILURE_MAX_BYTES = 900
+
+async function protectWorkspaceMetadataForExec(argv, options) {
+  const hardlinkAliases = await findProtectedMetadataHardlinkAliases(argv, options)
+  return protectWorkspaceMetadata(argv, { ...options, hardlinkAliases })
+}
 
 export const WRITE_STDIN_BYPASS_REASON = 'Send input to an existing terminal. This terminal was launched outside the sandbox, bypassing any managed network proxy. The cwd is its launch directory; the terminal\'s current directory and state may have changed.'
 export const WRITE_STDIN_DRIFT_REASON = 'Send input to an existing terminal. This terminal retains sandbox or network settings that differ from the current permissions. The cwd is its launch directory; the terminal\'s current directory and state may have changed.'
@@ -420,7 +425,7 @@ export class ExecSessionManager {
               ) {
                 return capturePrepared
               }
-              const protectedCapture = protectWorkspaceMetadata(capturePrepared.argv, {
+              const protectedCapture = await protectWorkspaceMetadataForExec(capturePrepared.argv, {
                 originalArgv: captureArgv,
                 policy: sandboxOptions,
                 prepared: capturePrepared,
@@ -460,7 +465,7 @@ export class ExecSessionManager {
     }
     let carveoutCleanup = () => {}
     if (policy !== undefined && policy.mode === 'workspace-write') {
-      const protectedArgv = protectWorkspaceMetadata(argv, {
+      const protectedArgv = await protectWorkspaceMetadataForExec(argv, {
         originalArgv,
         policy: sandboxOptions,
         prepared,

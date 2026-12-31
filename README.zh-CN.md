@@ -25,6 +25,17 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.18
+
+第四轮 40 路并行专家审计、对抗验证与修复（含 0.2.17 回归修正、实时线上桥接恢复与高负载优化）：
+
+- **实时热重载修复与线上桥接恢复。** 移除 provider 链对新增 `mcp-tools.js` 导出 `parseMcpLoaderName` 的静态 import（改本地 fallback），修复 0.2.17 在宿主进程已缓存旧模块时热重载失败、`codex-replica-bridge` 失活（bridge 404、provider 缺失）的问题；线上 0.2.18 可热加载恢复，无需重启 dsh-web。
+- **安全与隔离。** `exec_command` 在 workspace-write 下增加受保护元数据/gitdir 硬链接别名扫描并在 bwrap 中对别名加只读绑定（含 Landlock fallback、fail-closed，保留普通/pnpm 硬链接可写）；`apply_patch` 增加物理父目录校验、approval 重试继续保护元数据并走安全写入、macOS `/dev/fd` 不可遍历回退、`.git` gitdir `.` 保护修正；默认 `web_fetch` 私网/loopback URL 策略补齐尾点、IPv4-translated/NAT64/6to4 等；review/subagent/role 工具限制增加集中 handler 级 guard（`create_goal`/`update_goal`/`spawn_agent`/`web_search` 等直接调用拒绝，`request_user_input` 保留官方错误），`tool_search` 不再返回被阻断工具。
+- **流式与响应契约。** 修复 0.2.17 新引入的 completed 项丢失 reasoning encrypted_content/tool 元数据、added/done 身份字段不一致重复块、直接 `output_index` 覆盖已知 item 身份、复用 `output_index` 串块、message/web_search  completed 对齐串项；refusal 内容/增量保留；空/非字符串 delta、数字 id/name、null arguments 归一化；SSE 长行改增量扫描消除二次复杂度，per-event 上限按事件而非整个 buffer/chunk 计算。
+- **web 工具与桥接设置。** HTML tokenizer 修复非 void `/>`、raw/RCDATA/iframe/template/select/table 隐藏绕过、重复属性、实体解码、注释 `<!-->`、surrogate 切片、实体扫描线性化、搜索长内容保留 Sources/citation、abort 竞态与 readiness provider 选择/重试；桥接设置修复删除+重命名时按位置错配恢复他人密钥、env/扩展 URL 与 fragment 敏感参数脱敏、敏感 key 匹配与 legacy 清理、provider 冲突豁免收窄、legacy `models:[]` 可解除、413 keepalive、source profile providers/header 校验一致。
+- **Skills/MCP/状态/Hooks/模型目录。** 技能句柄唯一分配避免 entity 名与 qualified locator 碰撞/遮蔽，role skills 限制在 `skills__list`/`skills__read` 生效，bidi/控制字符转义；MCP scoped instructions 严格 fallback（legacy seed 与 assembly 区分）、Code Mode/tool_search 注入 scoped、`agent/disposed` 清理、plugin guidance 闭合标签转义；per-session 状态在 `agent/disposed` 清理、goal cleared 集合 LRU、sidecar TTL/容量/原子写/temp 清理、token-budget 4096 双代保留、fork 内存上限；hooks 零 hook 事件级短路（PostToolUse/Stop/compaction/SessionEnd/SubagentStart）、plugin hash/stat 缓存、preset 增量缓存、spill/sidecar 清理与 `/tmp/hook_outputs` TTL/quota sweep；模型目录 verbosity/自定义 compaction/token_budget/listing helper 接线、picker 按 visibility 派生；compaction carryover 仍保留残余（见 PARITY）。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1561/1561 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
 ## 本版更新 · v0.2.17
 
 第三轮 30 路并行专家审计、对抗验证与修复：
@@ -219,7 +230,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.17
+   @240xu/dsh-codex-replica@0.2.18
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -231,7 +242,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -240,7 +251,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -492,7 +503,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.18 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

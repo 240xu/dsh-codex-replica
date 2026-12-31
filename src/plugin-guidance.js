@@ -79,7 +79,9 @@ export function buildPluginGuidance(assembly, options = {}) {
     if (!CODEX_PLUGIN_PROMPT_SECTION_SET.has(name) && !mcpCatalog) continue
     if (subagent && (name === 'superpowers:bootstrap' || name === 'websearch:research')) continue
     const raw = typeof section?.text === 'string' ? section.text : ''
-    const adapted = (mcpCatalog ? raw : adaptPluginPromptText(name, raw)).trim()
+    const adapted = (mcpCatalog ? raw : adaptPluginPromptText(name, raw))
+      .replace(/<\/codex_plugin_instructions\s*>/gi, '&lt;/codex_plugin_instructions&gt;')
+      .trim()
     if (adapted.length > 0) parts.push(adapted)
   }
   return parts.length > 0 ? parts.join('\n\n') : undefined

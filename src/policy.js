@@ -287,7 +287,9 @@ async function protectedMetadataRoots(policy) {
             const raw = trimmed.slice(separator + 1).trim()
             if (raw.length > 0) {
               const resolved = await canonicalPathForComparison(resolve(dirname(canonicalPath), raw))
-              if (workspaceRoots.some((workspaceRoot) => isInsideCaseInsensitive(workspaceRoot, resolved))) {
+              // A malformed `gitdir: .` pointer resolves to the workspace root
+              // itself; protecting it would deny every workspace write.
+              if (workspaceRoots.some((root) => resolved !== root && isInsideCaseInsensitive(root, resolved))) {
                 roots.push(resolved)
               }
             }
