@@ -18,7 +18,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 1380 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 1478 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
 - `npm run test:parity:token-budget` — 17 deterministic differential scenarios
   covering classic/RLite token-budget context/tools/guidance, model-owned
   defaults, history-ingest metadata, `get_context_remaining` (including Code
@@ -119,16 +119,24 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
    `docs/PARITY.md`; model-visible gaps are implemented in the bundle.
 6. **DSH MCP / skills / plugin integration**: the preset uses a bundle-local
    filtered `ToolRegistry` root via `ctx.tools.setRoot()` (replacing the static
-   `dsh-tool-registry-native` allow list) and admits fixed Codex tools plus
-   `mcp__*`, MCP resource tools, `skills__list`/`skills__read`, and
-   `extraTools` opt-ins. `dsh-skill-filesystem` is mounted in the preset;
-   `ctx.skills` snapshots are published as a durable digest-tracked
-   `codex-skills` catalog and merged into `<skills_instructions>`. Eager MCP
-   tools are deferred through `tool_search` on classic and nested under Code
-   Mode `exec` on RLite, with bidirectional namespace/member mapping. DSH
-   `complete: true` persona suppresses host prompt sections, so MCP server
-   instructions/on-demand catalogs are not injected; on-demand MCP loaders are
-   intentionally unsupported and should use eager loading.
+   `dsh-tool-registry-native` allow list). It admits the fixed Codex tools,
+   `mcp__*` tools and on-demand `mcp__<server>__load_tools` loader tools
+   (unless `mcpTools:'off'`), MCP resource tools,
+   `skills__list`/`skills__read`, `web_fetch` when a DSH fetch provider is
+   available (`webFetch:false` hides it), configured plugin tools from the
+   exact `CONFIGURED_DSH_PLUGIN_TOOLS` allowlist, and explicit `extraTools`
+   opt-ins. `dsh-skill-filesystem` is mounted in the preset; `ctx.skills`
+   snapshots are published as a durable digest-tracked `codex-skills` catalog
+   and merged into `<skills_instructions>`. Eager MCP tools are deferred
+   through `tool_search` on classic and nested under Code Mode `exec` on RLite,
+   with bidirectional namespace/member mapping. The `complete: true` persona
+   suppresses generic host prompt sections, but plugin guidance sections
+   (`superpowers:bootstrap`, `websearch:research`, `timeline:planning`) are
+   captured and appended to `codex_instructions` on `system-prompt/assemble`,
+   and MCP server instructions are captured per session and injected into
+   bridge namespace descriptions / stock `<mcp_server_instructions>` blocks.
+   On-demand loader tools are admitted, but server-side on-demand loading E2E
+   behavior is not fully verified.
 
 ## Ordered implementation plan (bundle-only)
 
@@ -386,7 +394,8 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
       pre-turn compaction turn reuse, `command_sessions` outside
       `clientMetadata`, and `reasoningTokens` usage.
     - Known residuals: eager MCP nested tools inside Code Mode are supported
-      (on-demand MCP loaders are not); Code Mode custom tool outputs carry the
+      (the on-demand loader tool is admitted, but server-side on-demand loading
+      E2E is not fully verified); Code Mode custom tool outputs carry the
       official content-item array shape (header + output, all indexed by the
       provider item id in replay); Code Mode yielded cells are supported
       (`yield_time_ms` / `yield_control()` return `Script running with cell
@@ -1159,10 +1168,14 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   bundle does not modify DSH or the profile, so strict model-visible isolation
   is enforced at public extension points: tool-root allowlist, persona complete
   prompt with runtime-context suppression, pre-step source allowlist, and a
-  second source filter in the Responses transport. Subscription-native tools
-  (`codex_image_generate`, `codex_subscription_preferences`, connectors, voice,
-  sketch, Skydive) and required prompt contexts (`persistent` / `ultra`) do not
-  reach Codex Replica requests.
+  second source filter in the Responses transport. Subscription-native
+  model-facing tools are limited to the exact `CONFIGURED_DSH_PLUGIN_TOOLS`
+  allowlist (`codex_subscription_preferences`, `codex_image_generate` while the
+  official image tool is not admitted, connectors, sketch); voice, Skydive, and
+  worktree tools remain hidden unless explicitly opted in. Required plugin
+  runtime context (`dsh-codex-subscription:persistent`, `timeline:state` /
+  `timeline:maintenance`) is preserved; unrelated host/plugin request-side
+  context is dropped.
   Pre-step filtering drops DSH `runtime-context` and unrelated host injections
   while preserving explicit user actions (`user-question-reply`,
   `session-reference`, `plugin-reference`, `skill-invocation`); normal bridge
@@ -1235,8 +1248,10 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
   official `<timezone>` / `<current_date>` fields are model-visible. Native
   `openai-codex` route keeps non-rotating candidate order as best-effort because
   Replica does not own that route's egress, and native resolution clears any
-  stale bridge proxy binding from the session cache. Request-level proxy failover and
-  automatic account switching remain out of scope.
+  stale bridge proxy binding from the session cache. Request-level proxy
+  candidate failover is implemented for pre-response transport/CONNECT/TLS
+  errors only; proxy cooldown and automatic account switching remain out of
+  scope.
 - Public package defaults: the generated and distributed patch ship only the
   standard subscription binding `codex-replica-subscription` (upstream
   `openai-codex`, auth `subscription`, ChatGPT backend default). No preloaded

@@ -358,7 +358,7 @@ export function bm25SearchTexts(texts, query) {
   return scored
 }
 
-export function searchDeferredTools(tools, query, limit = 8) {
+export function searchDeferredTools(tools, query, limit = 8, options = {}) {
   const lower = String(query ?? '').trim().toLowerCase()
   if (lower.length === 0) return []
   const list = Array.isArray(tools) ? tools : []
@@ -375,7 +375,7 @@ export function searchDeferredTools(tools, query, limit = 8) {
   if (deferred.length === 0) return []
   const texts = deferred.map((name) => {
     if (CUSTOM_TOOL_SEARCH_TEXTS[name] !== undefined) return CUSTOM_TOOL_SEARCH_TEXTS[name]
-    if (isMcpToolName(name)) return mcpToolSearchText(registered.get(name))
+    if (isMcpToolName(name)) return mcpToolSearchText(registered.get(name), [], options)
     const namespace = BUILTIN_TOOL_NAMESPACES.get(name)
     const text = toolSearchText(registered.get(name))
     return namespace === undefined ? text : `${namespace.name} ${namespace.description} ${text}`

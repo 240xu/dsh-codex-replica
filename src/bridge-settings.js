@@ -2,7 +2,16 @@
 // All route requests sit behind the host's connection admission (including
 // BrowserAuth); this module deliberately adds no Host/Origin fence.
 
-import { MAX_BRIDGE_BINDINGS, normalizeBindings } from './bridge-config.js'
+import { createHash } from 'node:crypto'
+import {
+  MAX_BRIDGE_BINDINGS,
+  hasRedactedPlaceholder,
+  isSensitiveKey,
+  normalizeBindings,
+  redactBindingForResponse,
+  redactSensitiveUrl,
+  restoreRedactedBinding,
+} from './bridge-config.js'
 import { SUBSCRIPTION_LEGACY_REFS, accountIdFromAccessToken, assertOAuthCredential, validateSubscriptionVaultRecord } from './subscription-auth.js'
 import {
   isPlainObject,
@@ -12,9 +21,14 @@ import {
 } from './source-profile.js'
 
 export const BRIDGE_SETTINGS_PATH = '/api/codex-replica/bridge'
-const MAX_BODY_BYTES = 64 * 1024
+const MAX_BODY_BYTES = 4 * 1024 * 1024
+const MAX_BODY_LABEL = '4 MiB'
 const DEFAULT_SUBSCRIPTION_BASE_URL = 'https://chatgpt.com/backend-api'
 const MODEL_LIST_TIMEOUT_MS = 2000
+
+function bindingRevision(bindings) {
+  return createHash('sha256').update(JSON.stringify(bindings)).digest('hex').slice(0, 32)
+}
 
 function sendJson(res, status, payload, options = {}) {
   const body = JSON.stringify(payload)
@@ -38,7 +52,7 @@ async function readJsonBody(req) {
   for await (const chunk of req) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     size += buffer.length
-    if (size > MAX_BODY_BYTES) throw Object.assign(new Error('request body exceeds 64 KiB'), { status: 413 })
+    if (size > MAX_BODY_BYTES) throw Object.assign(new Error(`request body exceeds ${MAX_BODY_LABEL}`), { status: 413 })
     chunks.push(buffer)
   }
   if (size === 0) throw Object.assign(new Error('request body is empty'), { status: 400 })
@@ -115,6 +129,7 @@ function sourceMetadata(id, provider, profile) {
       profileBaseURL = undefined
     }
   }
+  if (profileBaseURL !== undefined) profileBaseURL = redactSensitiveUrl(profileBaseURL)
   const baseURL = subscription ? (profileBaseURL ?? DEFAULT_SUBSCRIPTION_BASE_URL) : profileBaseURL
   const apiKeyEnv = !subscription && typeof profile?.apiKeyEnv === 'string' && profile.apiKeyEnv.trim().length > 0
     ? profile.apiKeyEnv.trim()
@@ -255,7 +270,8 @@ async function describe(deps) {
   return {
     ok: true,
     writable: writableEditor(deps) !== undefined,
-    bindings,
+    bindings: bindings.map((binding) => redactBindingForResponse(binding)),
+    revision: bindingRevision(bindings),
     sources: await listSources(deps.ctx, new Set(bindings.map((binding) => binding.provider))),
     account: await subscriptionAccount(deps.ctx),
   }
@@ -284,26 +300,123 @@ async function write(req, res, deps) {
     sendJson(res, 400, { ok: false, error: error.message })
     return
   }
+  for (let index = 0; index < bindings.length; index += 1) {
+    const binding = bindings[index]
+    if (binding.enabled !== false && Array.isArray(binding.models) && binding.models.length === 0) {
+      sendJson(res, 400, { ok: false, error: `bindings[${index}].models must not be empty when enabled` })
+      return
+    }
+  }
+  // Provider ids already owned by a live non-bridge DSH route cannot be taken
+  // over by a binding; reject before touching configEditor instead of letting
+  // adapter registration fail with a generic 500 later.
+  let currentBindings = []
+  try {
+    currentBindings = normalizeBindings(currentBindingConfig(deps))
+  } catch {
+    currentBindings = []
+  }
+  const ownedProviderIds = new Set(currentBindings.map((binding) => binding.provider))
+  let liveProviders = []
+  try {
+    const listed = deps.ctx?.get?.('llm')?.listProviders?.()
+    if (Array.isArray(listed)) liveProviders = listed
+  } catch {
+    liveProviders = []
+  }
+  const liveProviderIds = new Set(
+    liveProviders
+      .map((provider) => provider?.id)
+      .filter((id) => typeof id === 'string' && id.length > 0),
+  )
+  for (let index = 0; index < bindings.length; index += 1) {
+    const provider = bindings[index].provider
+    // `codex-replica*` ids belong to this bridge's own namespace; the live
+    // provider list may still advertise the standard subscription route before
+    // the first bindings table is saved.
+    if (liveProviderIds.has(provider) && !ownedProviderIds.has(provider) && !provider.startsWith('codex-replica')) {
+      sendJson(res, 400, {
+        ok: false,
+        error: `bindings[${index}].provider "${provider}" is owned by another provider plugin; choose an alias provider id`,
+      })
+      return
+    }
+  }
+  const headerIfMatch = req.headers?.['if-match']
+  const ifMatch = typeof headerIfMatch === 'string'
+    ? headerIfMatch.trim().replace(/^W\//, '').replace(/^"(.*)"$/, '$1')
+    : ''
+  const expectedRevision = typeof body.expectedRevision === 'string' && body.expectedRevision.length > 0
+    ? body.expectedRevision
+    : (ifMatch.length > 0 && ifMatch !== '*' ? ifMatch : undefined)
   const target = writableEditor(deps)
   if (target === undefined) {
     sendJson(res, 503, { ok: false, error: 'bridge settings are not writable in this profile' })
     return
   }
+  let savedBindings = bindings
   try {
     await target.editor.edit(target.entry, (current) => {
-      const next = { ...current, bindings }
+      let currentBindings = []
+      try {
+        currentBindings = normalizeBindings(current)
+      } catch {
+        currentBindings = []
+      }
+      if (expectedRevision !== undefined) {
+        const currentRevision = bindingRevision(currentBindings)
+        if (expectedRevision !== currentRevision) {
+          const conflict = new Error('bridge configuration changed since it was loaded; reload and try again')
+          conflict.status = 409
+          conflict.code = 'CONFLICT'
+          conflict.currentRevision = currentRevision
+          throw conflict
+        }
+      }
+      const restored = bindings.map((binding, index) => {
+        const matching = currentBindings.find((candidate) => candidate.provider === binding.provider)
+        const currentBinding = matching ?? currentBindings[index]
+        return restoreRedactedBinding(binding, currentBinding)
+      })
+      for (let index = 0; index < restored.length; index += 1) {
+        if (hasRedactedPlaceholder(restored[index])) {
+          const invalid = new Error(
+            `bindings[${index}] contains a redacted credential placeholder; re-enter the value or leave it unchanged`,
+          )
+          invalid.status = 400
+          throw invalid
+        }
+      }
+      savedBindings = restored
+      const next = { ...current, bindings: restored }
       // Drop legacy single-provider fields (and any stale inline secrets) once
       // the normalized bindings table owns the configuration.
-      for (const key of LEGACY_TOP_LEVEL_BINDING_FIELDS) delete next[key]
+      for (const key of Object.keys(next)) {
+        if (isLegacyTopLevelBindingField(key)) delete next[key]
+      }
       return next
     })
   } catch (error) {
     const message = String(error?.message ?? error)
-    const status = /override|overridden|higher layer|active|configuration|row/i.test(message) ? 409 : 500
-    sendJson(res, status, { ok: false, error: message.slice(0, 500) })
+    const status = Number.isInteger(error?.status)
+      ? error.status
+      : /an adapter for provider .* is already registered|DUPLICATE_ADAPTER|override|overridden|higher layer|active|configuration|row/i.test(message)
+        ? 409
+        : 500
+    sendJson(res, status, {
+      ok: false,
+      error: message.slice(0, 500),
+      ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+      ...(typeof error?.currentRevision === 'string' ? { revision: error.currentRevision } : {}),
+    })
     return
   }
-  sendJson(res, 200, { ok: true, saved: true, bindings })
+  sendJson(res, 200, {
+    ok: true,
+    saved: true,
+    bindings: savedBindings.map((binding) => redactBindingForResponse(binding)),
+    revision: bindingRevision(savedBindings),
+  })
 }
 
 const LEGACY_TOP_LEVEL_BINDING_FIELDS = new Set([
@@ -353,6 +466,21 @@ const LEGACY_TOP_LEVEL_BINDING_FIELDS = new Set([
   'secret',
   'token',
 ])
+
+const LEGACY_TOP_LEVEL_NORMALIZED_FIELDS = new Set([
+  ...[...LEGACY_TOP_LEVEL_BINDING_FIELDS].map((key) => normalizeLegacyBindingKey(key)),
+  'sourceheader',
+])
+
+function normalizeLegacyBindingKey(key) {
+  return String(key).toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+function isLegacyTopLevelBindingField(key) {
+  if (LEGACY_TOP_LEVEL_BINDING_FIELDS.has(key)) return true
+  if (LEGACY_TOP_LEVEL_NORMALIZED_FIELDS.has(normalizeLegacyBindingKey(key))) return true
+  return isSensitiveKey(key)
+}
 
 /**
  * @param {{ register?: Function }} ws late-mounted webServer

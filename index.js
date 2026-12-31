@@ -100,6 +100,89 @@ export function apply(ctx, config = {}) {
   // tools and opted-in plugin tools). Install the preset root before
   // registering tools; DSH passes the scope-resolved registrations through
   // include() and our root filters lookups without hiding MCP tools.
+  // Web tools follow the selected provider's per-route readiness
+  // (`web.fetchReady` / `web.searchReady`), like host `dsh-tool-web`. Those
+  // checks are asynchronous while `admits()` is synchronous, so cache the
+  // last known answer per (kind, provider), fail closed while a check is
+  // pending, and refresh on the same lifecycle events the host uses.
+  const webReadiness = new Map()
+  const webReadinessPending = new Map()
+  const webReadinessKeys = new Map()
+  let webReadinessGeneration = 0
+  const providerForScope = (scope) => {
+    try {
+      const value = scope?.model?.current?.()?.provider
+        ?? scope?.session?.requestContext?.()?.provider
+      return typeof value === 'string' && value.length > 0 ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const webReadinessKey = (kind, provider) => {
+    const key = `${kind}\u0000${provider ?? ''}`
+    if (!webReadinessKeys.has(key)) webReadinessKeys.set(key, { kind, provider })
+    return key
+  }
+  const checkWebReadiness = (kind, provider) => {
+    const web = ctx.get?.('web')
+    const fn = kind === 'fetch' ? web?.fetchReady : web?.searchReady
+    if (typeof fn !== 'function') return undefined
+    const key = webReadinessKey(kind, provider)
+    if (webReadiness.has(key)) return webReadiness.get(key)
+    if (!webReadinessPending.has(key)) {
+      const generation = webReadinessGeneration
+      let value
+      try {
+        value = fn.call(web, provider)
+      } catch {
+        webReadiness.set(key, false)
+        return false
+      }
+      if (value !== null && typeof value === 'object' && typeof value.then === 'function') {
+        const pending = Promise.resolve(value).then((ready) => {
+          if (webReadinessGeneration === generation) webReadiness.set(key, ready !== false)
+          return ready !== false
+        }, () => {
+          if (webReadinessGeneration === generation) webReadiness.set(key, false)
+          return false
+        }).finally(() => {
+          if (webReadinessPending.get(key) === pending) webReadinessPending.delete(key)
+        })
+        webReadinessPending.set(key, pending)
+        return false
+      }
+      const ready = value !== false
+      webReadiness.set(key, ready)
+      return ready
+    }
+    return false
+  }
+  if (typeof ctx.on === 'function') {
+    const refreshAgent = (agent) => {
+      const provider = providerForScope(agent)
+      checkWebReadiness('fetch', provider)
+      checkWebReadiness('search', provider)
+    }
+    ctx.on('agent/created', ({ agent }) => {
+      refreshAgent(agent)
+    })
+    ctx.on('session/event', (session, event) => {
+      if (event?.type !== 'model/selection' && event?.type !== 'request/header' && event?.type !== 'agent-preset/selected') return
+      const agent = ctx.get?.('agents')?.get?.(session?.id) ?? session
+      refreshAgent(agent)
+    })
+    const invalidateWebReadiness = () => {
+      webReadinessGeneration += 1
+      webReadiness.clear()
+      webReadinessPending.clear()
+      for (const entry of webReadinessKeys.values()) checkWebReadiness(entry.kind, entry.provider)
+      const agents = ctx.get?.('agents')?.list?.()
+      if (Array.isArray(agents)) for (const agent of agents) refreshAgent(agent)
+    }
+    ctx.on('web/providers-changed', invalidateWebReadiness)
+    ctx.on('credentials/reference-updated', invalidateWebReadiness)
+    ctx.on('credentials/record-updated', invalidateWebReadiness)
+  }
   const overrides = new Map()
   if (typeof ctx.tools?.setRoot === 'function') {
     const disposeRoot = installFilteredToolRoot(ctx, {
@@ -112,12 +195,20 @@ export function apply(ctx, config = {}) {
         if (name === 'web_fetch') {
           if (admission?.explicit === true) return true
           if (config.webFetch === false || config.features?.web_fetch === false) return false
+          const ready = checkWebReadiness('fetch', providerForScope(scope))
+          if (ready !== undefined) return ready
           try {
             const providers = ctx.get?.('web')?.listProviders?.()?.fetch
             return Array.isArray(providers) && providers.length > 0
           } catch {
             return false
           }
+        }
+        if (name === 'web_search') {
+          if (admission?.explicit === true) return true
+          if (config.webSearch === false || config.features?.web_search === false) return false
+          const ready = checkWebReadiness('search', providerForScope(scope))
+          return ready === undefined ? true : ready
         }
         return true
       },

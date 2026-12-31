@@ -5,53 +5,173 @@
 // spawn tool records the mapping here; the transport resolves it in the same
 // process and reloads it from disk after a cold resume.
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { dshHomeDir } from './account-proxy.js'
 
 const paths = new Map()
 const explicitlyResumed = new Set()
+const pendingSets = new Map()
+const pendingDeletes = new Set()
 let diskLoaded = false
+let diskStamp
+let rehydrateGeneration = 0
+const LOCK_WAIT_MS = 300
+const LOCK_STALE_MS = 5000
+const LOCK_RETRY_MS = 5
+const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
 
 function stateFile() {
   return join(dshHomeDir(process.env), 'state', 'codex-replica', 'subagent-paths.json')
 }
 
-function loadDiskPaths() {
-  if (diskLoaded) return
-  diskLoaded = true
+function stateFileStamp(file) {
   try {
-    const parsed = JSON.parse(readFileSync(stateFile(), 'utf8'))
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const [id, info] of Object.entries(parsed)) {
-        if (info !== null && typeof info === 'object' && !paths.has(id)) {
-          paths.set(id, {
-            taskName: info.taskName,
-            taskPath: info.taskPath,
-            parentPath: info.parentPath,
-            rootId: info.rootId === undefined ? undefined : String(info.rootId),
-            name: info.name,
-            nickname: info.nickname,
-            reference: info.reference,
-            environmentIds: Array.isArray(info.environmentIds) ? [...info.environmentIds] : undefined,
-          })
-        }
-      }
-    }
+    const stats = statSync(file)
+    return `${stats.ino}:${stats.size}:${stats.mtimeMs}`
   } catch {
-    // Missing or malformed state falls back to in-memory mappings.
+    return 'absent'
   }
 }
 
-function persistPaths() {
+function normalizeEntry(info) {
+  return {
+    taskName: info.taskName,
+    taskPath: info.taskPath,
+    parentPath: info.parentPath,
+    rootId: info.rootId === undefined ? undefined : String(info.rootId),
+    name: info.name,
+    nickname: info.nickname,
+    reference: info.reference,
+    environmentIds: Array.isArray(info.environmentIds) ? [...info.environmentIds] : undefined,
+  }
+}
+
+function readDiskPaths() {
+  let parsed
   try {
-    const file = stateFile()
-    mkdirSync(dirname(file), { recursive: true })
-    const temp = `${file}.${process.pid}.${Date.now()}.tmp`
-    writeFileSync(temp, JSON.stringify(Object.fromEntries(paths)), { encoding: 'utf8', mode: 0o600 })
-    renameSync(temp, file)
+    parsed = JSON.parse(readFileSync(stateFile(), 'utf8'))
+  } catch (error) {
+    return { ok: error?.code === 'ENOENT', map: new Map() }
+  }
+  const map = new Map()
+  if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    for (const [id, info] of Object.entries(parsed)) {
+      if (info !== null && typeof info === 'object') map.set(id, normalizeEntry(info))
+    }
+  } else {
+    return { ok: false, map }
+  }
+  return { ok: true, map }
+}
+
+function memoryView(diskMap) {
+  const merged = diskMap === null ? new Map(paths) : new Map(diskMap)
+  for (const id of pendingDeletes) merged.delete(id)
+  for (const [id, info] of pendingSets) merged.set(id, info)
+  return merged
+}
+
+function replaceMemory(merged) {
+  paths.clear()
+  for (const [id, info] of merged) paths.set(id, info)
+}
+
+function loadDiskPaths({ force = false } = {}) {
+  const file = stateFile()
+  const stamp = stateFileStamp(file)
+  if (!force && diskLoaded && stamp === diskStamp) return
+  const disk = readDiskPaths()
+  if (!disk.ok && diskLoaded) return
+  diskLoaded = true
+  diskStamp = stamp
+  replaceMemory(memoryView(disk.map))
+}
+
+function acquirePathsLock() {
+  const file = stateFile()
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   } catch {
-    // Persistence is best-effort; in-memory mappings remain authoritative.
+    return null
+  }
+  const lock = `${file}.lock`
+  const deadline = Date.now() + LOCK_WAIT_MS
+  const payload = JSON.stringify({ token: randomUUID(), pid: process.pid, createdAt: Date.now() })
+  while (true) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600)
+      let stats
+      try {
+        writeSync(fd, payload, null, 'utf8')
+        stats = fstatSync(fd)
+      } finally {
+        try { closeSync(fd) } catch { /* ignore */ }
+      }
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        try {
+          const current = statSync(lock)
+          if (current.ino !== stats.ino || current.dev !== stats.dev) return
+          if (readFileSync(lock, 'utf8') !== payload) return
+          unlinkSync(lock)
+        } catch {
+          /* Lock already replaced or removed. */
+        }
+      }
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return null
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
+          const stale = `${lock}.stale.${process.pid}.${randomUUID()}`
+          try {
+            renameSync(lock, stale)
+            unlinkSync(stale)
+            continue
+          } catch (stealError) {
+            // Another waiter moved/removed the stale lock; retry.
+            if (stealError?.code === 'ENOENT') continue
+          }
+        }
+      } catch (statError) {
+        if (statError?.code === 'ENOENT') continue
+        return null
+      }
+      if (Date.now() >= deadline) return null
+      Atomics.wait(LOCK_SLEEP, 0, 0, LOCK_RETRY_MS)
+    }
+  }
+}
+
+function flushPaths() {
+  if (pendingSets.size === 0 && pendingDeletes.size === 0) return true
+  const file = stateFile()
+  const release = acquirePathsLock()
+  if (release === null) return false
+  const temp = `${file}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`
+  try {
+    const disk = readDiskPaths()
+    const merged = disk.ok ? disk.map : new Map(paths)
+    for (const id of pendingDeletes) merged.delete(id)
+    for (const [id, info] of pendingSets) merged.set(id, info)
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    writeFileSync(temp, JSON.stringify(Object.fromEntries(merged)), { encoding: 'utf8', mode: 0o600 })
+    renameSync(temp, file)
+    pendingSets.clear()
+    pendingDeletes.clear()
+    replaceMemory(merged)
+    diskLoaded = true
+    diskStamp = stateFileStamp(file)
+    return true
+  } catch {
+    try { unlinkSync(temp) } catch { /* ignore */ }
+    // Persistence is best-effort; pending changes remain for the next locked write.
+    return false
+  } finally {
+    release()
   }
 }
 
@@ -60,17 +180,20 @@ export function rememberSubagentPath(id, info) {
   const key = String(id)
   if (key.length === 0) return
   loadDiskPaths()
-  paths.set(key, {
+  const entry = normalizeEntry({
     taskName: info?.taskName,
     taskPath: info?.taskPath,
     parentPath: info?.parentPath,
-    rootId: info?.rootId === undefined ? undefined : String(info.rootId),
+    rootId: info?.rootId,
     name: info?.name,
     nickname: info?.nickname,
     reference: info?.reference,
-    environmentIds: Array.isArray(info?.environmentIds) ? [...info.environmentIds] : undefined,
+    environmentIds: info?.environmentIds,
   })
-  persistPaths()
+  paths.set(key, entry)
+  pendingSets.set(key, entry)
+  pendingDeletes.delete(key)
+  flushPaths()
 }
 
 export function lookupSubagentPath(id) {
@@ -159,8 +282,11 @@ export function listSubagentPaths(rootId = undefined) {
 export function forgetSubagentPath(id) {
   if (id === undefined || id === null) return
   loadDiskPaths()
-  paths.delete(String(id))
-  persistPaths()
+  const key = String(id)
+  paths.delete(key)
+  pendingSets.delete(key)
+  pendingDeletes.add(key)
+  flushPaths()
 }
 
 export function clearSubagentPathsForRoot(rootId, { persist = true } = {}) {
@@ -168,10 +294,30 @@ export function clearSubagentPathsForRoot(rootId, { persist = true } = {}) {
   loadDiskPaths()
   const key = String(rootId)
   const aliases = rootAliasesFor([key])
+  const removed = []
   for (const [id, info] of [...paths]) {
-    if (aliases.has(id) || entryBelongsToRoot({ id, ...info }, aliases)) paths.delete(id)
+    if (aliases.has(id) || entryBelongsToRoot({ id, ...info }, aliases)) {
+      paths.delete(id)
+      removed.push(id)
+    }
   }
-  if (persist) persistPaths()
+  if (persist) {
+    for (const id of removed) {
+      pendingSets.delete(id)
+      pendingDeletes.add(id)
+    }
+    flushPaths()
+  } else {
+    scheduleRehydrate()
+  }
+}
+
+function scheduleRehydrate() {
+  const generation = rehydrateGeneration
+  queueMicrotask(() => {
+    if (generation !== rehydrateGeneration) return
+    loadDiskPaths({ force: true })
+  })
 }
 
 function xmlAttribute(value) {
@@ -272,7 +418,10 @@ export function subagentRosterLines(ids, options = {}) {
 export function rememberExplicitResume(id) {
   if (id === undefined || id === null) return
   const key = String(id)
-  if (key.length > 0) explicitlyResumed.add(key)
+  if (key.length === 0) return
+  explicitlyResumed.delete(key)
+  explicitlyResumed.add(key)
+  while (explicitlyResumed.size > 4096) explicitlyResumed.delete(explicitlyResumed.values().next().value)
 }
 
 export function isExplicitlyResumed(id) {
@@ -281,9 +430,13 @@ export function isExplicitlyResumed(id) {
 }
 
 export function resetSubagentPaths() {
+  rehydrateGeneration += 1
   paths.clear()
   explicitlyResumed.clear()
+  pendingSets.clear()
+  pendingDeletes.clear()
   diskLoaded = true
+  diskStamp = 'absent'
   try {
     rmSync(stateFile(), { force: true })
   } catch {

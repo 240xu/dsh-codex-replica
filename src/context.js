@@ -42,6 +42,7 @@ import {
 } from './proxy-timezone.js'
 import { subagentProxyIndexForSession } from './subagent-proxy.js'
 import { isSubagentHeader } from './subscription-proxy.js'
+import { spawnedAgentSettings } from './multi-agent-runtime.js'
 import { clearGoalTokenBudget, getGoalTokenBudget, goalTimeUsedSeconds, goalTokensUsed, goalTokensUsedCached, goalTokensUsedIncludingPersisted, isGoalBudgetLimited, markGoalBudgetLimited } from './goal-state.js'
 import { environmentPermissionParts, normalizedWorkspaceRoots, resolvePolicy } from './policy.js'
 import { mirrorDshSkills } from './skills-mirror.js'
@@ -1001,7 +1002,25 @@ function stockMcpInstructionsBlock(options = {}, payload = {}) {
   return { text, digest }
 }
 
+const STOCK_SKILLS_CLEARED_TEXT = 'No skills are available in this session.'
+
+function stockRoleSkillsFor(payload) {
+  try {
+    const session = payload?.agent?.session
+    const header = session?.header
+    const isSubagent = header?.origin === 'subagent'
+      || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+    if (!isSubagent) return undefined
+    const settings = spawnedAgentSettings(session?.id)
+      ?? spawnedAgentSettings(payload?.agent?.id)
+    return settings?.skills
+  } catch {
+    return undefined
+  }
+}
+
 function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries, { includeSkills = true } = {}) {
+  let suppressedSkills = false
   try {
     const preset = getPresetTransportConfig() ?? {}
     const raw = options.rawConfig ?? {}
@@ -1009,7 +1028,7 @@ function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries,
     let cwd = options.cwd
     if (typeof cwd !== 'string' || cwd.length === 0) {
       try {
-        const workingDirectory = ctx?.get?.('workingDirectory')
+        const workingDirectory = workingDirectoryServiceFor(ctx)
         const session = payload?.agent?.session
         const hostCwd = workingDirectory?.host?.(session)?.cwd
         const currentCwd = hostCwd ?? workingDirectory?.get?.(session)
@@ -1021,10 +1040,11 @@ function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries,
     if (typeof cwd !== 'string' || cwd.length === 0) {
       cwd = payload?.agent?.session?.header?.cwd
         ?? raw.cwd
-        ?? process.cwd()
     }
+    const roleSkills = stockRoleSkillsFor(payload)
+    suppressedSkills = roleSkills?.includeInstructions === false
     let base = ''
-    {
+    if (!suppressedSkills) {
       // includeDshSkills:false excludes DSH-provided entries, but CODEX_HOME
       // host skills remain part of the official Codex skills surface (matching
       // the bridge route's behavior).
@@ -1047,6 +1067,13 @@ function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries,
           || preset.hooksTrustProject === true,
         ...(requirementsLayers !== undefined ? { requirementsLayers } : {}),
         ...(requirementsPath !== undefined ? { requirementsPath } : {}),
+        ...(Array.isArray(roleSkills?.disabledNames) && roleSkills.disabledNames.length > 0
+          ? { disabledSkillNames: roleSkills.disabledNames }
+          : {}),
+        ...(Array.isArray(roleSkills?.disabledPaths) && roleSkills.disabledPaths.length > 0
+          ? { disabledSkillPaths: roleSkills.disabledPaths }
+          : {}),
+        ...(roleSkills?.bundledEnabled === false ? { disableBundledSkills: true } : {}),
         skillReadTool: 'skills__read',
         skillListTool: 'skills__list',
       })
@@ -1063,9 +1090,15 @@ function codexSkillsInstructionsForStockProvider(ctx, payload, options, entries,
       text,
       mcpDigest: mcp?.digest,
       instructionsDigest: text === undefined ? undefined : createHash('sha256').update(text).digest('hex'),
+      ...(suppressedSkills ? { suppressedSkills: true } : {}),
     }
   } catch {
-    return { text: undefined, mcpDigest: undefined, instructionsDigest: undefined }
+    return {
+      text: undefined,
+      mcpDigest: undefined,
+      instructionsDigest: undefined,
+      ...(suppressedSkills ? { suppressedSkills: true } : {}),
+    }
   }
 }
 
@@ -1091,7 +1124,7 @@ function codexSkillCatalogHistory(agent) {
         event.data.source.format,
       )
       const visible = visibleNodes === undefined || event.seq === undefined || visibleNodes.has(event.seq)
-      if (visible) return { visibleDigest: digest, published }
+      if (visible) return { visibleDigest: digest, published, visibleSeq: event.seq }
     }
     return { published }
   } catch {
@@ -1304,21 +1337,23 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
   const stockInstructions = stockProvider
     ? codexSkillsInstructionsForStockProvider(ctx, payload, options, entries, { includeSkills })
     : undefined
+  if (stockProvider && stockInstructions?.suppressedSkills === true) entries = []
   const hasStockText = typeof stockInstructions?.text === 'string' && stockInstructions.text.length > 0
-  if (stockProvider && !hasStockText && entries.length === 0 && !incomplete) {
-    return existing === undefined ? messages : messages.filter((message) => message.id !== existing.message.id)
-  }
   const format = stockProvider ? 'instructions' : undefined
+  const stockCleared = stockProvider && !hasStockText && entries.length === 0 && !incomplete
+  const clearedDigest = stockCleared
+    ? createHash('sha256').update(STOCK_SKILLS_CLEARED_TEXT).digest('hex')
+    : undefined
   const effectiveDigest = codexSkillCatalogDigest(
     entries,
     incomplete,
-    stockInstructions?.instructionsDigest,
+    stockInstructions?.instructionsDigest ?? clearedDigest,
     format,
   )
   const history = codexSkillCatalogHistory(payload.agent)
+  const removeExisting = () => messages.filter((message) => message.id !== existing.message.id)
   if (history.visibleDigest === effectiveDigest) {
-    if (existing === undefined) return messages
-    return messages.filter((message) => message.id !== existing.message.id)
+    return existing === undefined ? messages : removeExisting()
   }
   if (existing !== undefined
     && codexSkillCatalogDigest(
@@ -1330,18 +1365,34 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
     return messages
   }
   if (!history.published && entries.length === 0 && !incomplete && !hasStockText) {
-    if (existing === undefined) return messages
-    return messages.filter((message) => message.id !== existing.message.id)
+    return existing === undefined ? messages : removeExisting()
   }
   const catalog = makeCodexSkillCatalogMessage(entries, incomplete, history.published === true, {
-    instructionsText: stockInstructions?.text,
-    mcpInstructionsDigest: stockInstructions?.mcpDigest,
-    instructionsDigest: stockInstructions?.instructionsDigest,
+    instructionsText: stockCleared ? STOCK_SKILLS_CLEARED_TEXT : stockInstructions?.text,
+    mcpInstructionsDigest: stockCleared ? undefined : stockInstructions?.mcpDigest,
+    instructionsDigest: stockCleared ? clearedDigest : stockInstructions?.instructionsDigest,
     format,
   })
+  if (stockProvider && existing === undefined) {
+    if (typeof history.visibleSeq === 'number'
+      && typeof payload?.agent?.session?.append === 'function') {
+      try {
+        payload.agent.session.append('user/message', catalog, {
+          surfaceOp: { op: 'replace', startSeq: history.visibleSeq, endSeq: history.visibleSeq },
+          sourceEventSeqs: [history.visibleSeq],
+        })
+        return messages
+      } catch {
+        // Fall back to a normal appended update when replacement is rejected.
+      }
+    }
+    return [...messages, catalog]
+  }
   return existing === undefined
     ? [...messages, catalog]
-    : messages.map((message) => (message.id === existing.message.id ? catalog : message))
+    : stockCleared
+      ? removeExisting()
+      : messages.map((message) => (message.id === existing.message.id ? catalog : message))
 }
 
 function eventMessageSourceKind(event) {
@@ -1467,6 +1518,7 @@ export async function buildCompactedCodexSkillsCatalog(agent, ctx, options = {},
   const stockInstructions = stockProvider
     ? codexSkillsInstructionsForStockProvider(ctx, { agent }, options, entries, { includeSkills })
     : undefined
+  if (stockProvider && stockInstructions?.suppressedSkills === true) entries = []
   const hasStockText = typeof stockInstructions?.text === 'string' && stockInstructions.text.length > 0
   if (stockProvider && !hasStockText && entries.length === 0 && !incomplete) return undefined
   const format = stockProvider ? 'instructions' : undefined

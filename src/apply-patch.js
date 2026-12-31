@@ -3,8 +3,9 @@
 // Preflight checks every operation before touching the filesystem.
 
 import { constants as fsConstants } from 'node:fs'
-import { mkdir, open, readFile, rm, stat } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { mkdir, open, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 import { applyHunks, parsePatch } from '../vendor/dsh-fs-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
 import { assertPathAllowed } from './policy.js'
@@ -135,12 +136,90 @@ function resolvedPath(cwd, path) {
   return resolve(cwd, path)
 }
 
-async function writeFileNoFollow(target, content) {
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0)
+const FD_BASE = process.platform === 'linux'
+  ? '/proc/self/fd'
+  : (process.platform === 'darwin' ? '/dev/fd' : undefined)
+
+async function openParentDirectory(target, checkAllowed) {
+  const parent = dirname(target)
+  let realParent
+  try {
+    realParent = await realpath(parent)
+  } catch {
+    realParent = parent
+  }
+  if (FD_BASE === undefined) {
+    // Windows has no /proc or /dev/fd. Keep the path-based recheck and rely
+    // on temp+rename (O_NOFOLLOW is unavailable there as well).
+    await checkAllowed(target)
+    return { handle: undefined, procfd: realParent }
+  }
   let handle
   try {
-    handle = await open(target, flags, 0o666)
-    await handle.writeFile(content, 'utf8')
+    handle = await open(realParent, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0))
+  } catch {
+    throw new Error(`Failed to write file ${target}`)
+  }
+  const procfd = `${FD_BASE}/${handle.fd}`
+  try {
+    // Re-validate through the held directory descriptor; if an ancestor was
+    // swapped to a symlink between check and open, this resolves outside the
+    // writable roots and is rejected.
+    await checkAllowed(join(procfd, basename(target)))
+  } catch (error) {
+    try { await handle.close() } catch { /* ignore */ }
+    throw error
+  }
+  return { handle, procfd }
+}
+
+async function writeFileNoFollow(target, content, checkAllowed, options = {}) {
+  if (options.unsafe === true) {
+    await writeFile(target, content, 'utf8')
+    return
+  }
+  const { handle, procfd } = await openParentDirectory(target, checkAllowed)
+  const name = basename(target)
+  const temporaryName = `.crb-${process.pid}-${randomBytes(6).toString('hex')}.tmp`
+  let tempHandle
+  let tempPath
+  try {
+    const existing = await stat(target).catch(() => undefined)
+    const mode = existing?.isFile() === true ? (existing.mode & 0o777) : 0o666
+    tempPath = join(procfd, temporaryName)
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
+    tempHandle = await open(tempPath, flags, mode)
+    if (existing?.isFile() === true) {
+      try { await tempHandle.chmod(existing.mode & 0o777) } catch { /* ignore */ }
+    }
+    await tempHandle.writeFile(content, 'utf8')
+    await tempHandle.close()
+    tempHandle = undefined
+    // rename replaces the directory entry atomically, never follows a symlink
+    // or writes through a hard link to an external/protected inode.
+    await rename(tempPath, join(procfd, name))
+    tempPath = undefined
+  } finally {
+    if (tempHandle !== undefined) {
+      try { await tempHandle.close() } catch { /* ignore */ }
+    }
+    if (tempPath !== undefined) {
+      try { await unlink(tempPath) } catch { /* ignore */ }
+    }
+    if (handle !== undefined) {
+      try { await handle.close() } catch { /* ignore */ }
+    }
+  }
+}
+
+async function removeFileNoFollow(target, checkAllowed, options = {}) {
+  if (options.unsafe === true) {
+    await rm(target)
+    return
+  }
+  const { handle, procfd } = await openParentDirectory(target, checkAllowed)
+  try {
+    await unlink(join(procfd, basename(target)))
   } finally {
     if (handle !== undefined) {
       try { await handle.close() } catch { /* ignore */ }
@@ -173,7 +252,9 @@ async function readSourceBytes(source, update) {
 async function readText(source) {
   const bytes = await readSourceBytes(source, true)
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    // ignoreBOM keeps a leading UTF-8 BOM in the decoded text so patch
+    // application and rewrite preserve it.
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
   } catch {
     throw verificationError(`Failed to read file to update ${source}: invalid UTF-8`)
   }
@@ -257,6 +338,7 @@ export async function applyCodexPatch(input, cwd, options = {}) {
     }
   }
 
+  const unsafeWrites = options.policy === undefined || (options.policy?.mode ?? 'danger-full-access') === 'danger-full-access'
   const completed = []
   for (const item of planned) {
     const { op, source, destination, content, delete: isDelete } = item
@@ -265,8 +347,9 @@ export async function applyCodexPatch(input, cwd, options = {}) {
       // preflight (symlink) cannot escape the policy.
       await checkAllowed(source)
       try {
-        await rm(source)
-      } catch {
+        await removeFileNoFollow(source, checkAllowed, { unsafe: unsafeWrites })
+      } catch (error) {
+        if (/\[sandbox: file access denied under/.test(error?.message ?? '')) throw error
         throw new Error(`Failed to delete file ${source}`)
       }
       completed.push({ kind: 'delete', path: op.path, line: op.lineNumber })
@@ -277,7 +360,7 @@ export async function applyCodexPatch(input, cwd, options = {}) {
       try {
         await mkdir(dirname(source), { recursive: true })
         await checkAllowed(source)
-        await writeFileNoFollow(source, content)
+        await writeFileNoFollow(source, content, checkAllowed, { unsafe: unsafeWrites })
       } catch (error) {
         if (/\[sandbox: file access denied under/.test(error?.message ?? '')) throw error
         throw new Error(`Failed to write file ${source}`)
@@ -288,19 +371,37 @@ export async function applyCodexPatch(input, cwd, options = {}) {
     if (op.kind === 'update') {
       if (destination !== undefined) {
         await checkAllowed(destination)
+        let sameMoveTarget = false
+        try {
+          const [sourceReal, destinationReal] = await Promise.all([realpath(source), realpath(destination)])
+          sameMoveTarget = sourceReal === destinationReal
+        } catch {
+          try {
+            const [sourceParent, destinationParent] = await Promise.all([realpath(dirname(source)), realpath(dirname(destination))])
+            sameMoveTarget = sourceParent === destinationParent && basename(source) === basename(destination)
+          } catch {
+            sameMoveTarget = false
+          }
+        }
         try {
           await mkdir(dirname(destination), { recursive: true })
           await checkAllowed(destination)
-          await writeFileNoFollow(destination, content)
+          await writeFileNoFollow(destination, content, checkAllowed, { unsafe: unsafeWrites })
         } catch (error) {
           if (/\[sandbox: file access denied under/.test(error?.message ?? '')) throw error
           throw new Error(`Failed to write file ${destination}`)
         }
-        await checkAllowed(source)
-        try {
-          await rm(source)
-        } catch {
-          throw new Error(`Failed to delete file ${source}`)
+        // Moving a file onto one of its own aliases (symlinked directory,
+        // hard link, case-insensitive volume) must not delete the file after
+        // writing it.
+        if (!sameMoveTarget) {
+          await checkAllowed(source)
+          try {
+            await removeFileNoFollow(source, checkAllowed, { unsafe: unsafeWrites })
+          } catch (error) {
+            if (/\[sandbox: file access denied under/.test(error?.message ?? '')) throw error
+            throw new Error(`Failed to delete file ${source}`)
+          }
         }
         completed.push({ kind: 'update', path: op.moveTo, line: op.lineNumber })
       } else {
@@ -308,7 +409,7 @@ export async function applyCodexPatch(input, cwd, options = {}) {
         try {
           await mkdir(dirname(source), { recursive: true })
           await checkAllowed(source)
-          await writeFileNoFollow(source, content)
+          await writeFileNoFollow(source, content, checkAllowed, { unsafe: unsafeWrites })
         } catch (error) {
           if (/\[sandbox: file access denied under/.test(error?.message ?? '')) throw error
           throw new Error(`Failed to write file ${source}`)

@@ -22,11 +22,13 @@ function normalizeKeys(keys) {
 }
 
 export function mcpStateKeysForContext(context) {
-  const session = context?.session ?? context?.agent?.session
+  const scopeAgent = context?.scope !== null && typeof context?.scope === 'object' ? context.scope : undefined
+  const agent = context?.agent ?? scopeAgent
+  const session = context?.session ?? agent?.session ?? scopeAgent?.session
   const keys = []
   if (typeof session?.id === 'string' && session.id.length > 0) keys.push(String(session.id))
-  if (typeof context?.agent?.id === 'string' && context.agent.id.length > 0 && !keys.includes(String(context.agent.id))) {
-    keys.push(String(context.agent.id))
+  for (const id of [context?.agent?.id, scopeAgent?.id]) {
+    if (typeof id === 'string' && id.length > 0 && !keys.includes(String(id))) keys.push(String(id))
   }
   return keys.length > 0 ? keys : ['global']
 }
@@ -60,7 +62,10 @@ export function setMcpServerInstructions(server, instructions) {
 export function getMcpServerInstructions(server, keys = undefined) {
   if (typeof server !== 'string') return undefined
   const scoped = scopeMapFor(keys)
-  return (scoped ?? globalInstructions).get(server)
+  if (scoped !== undefined) return scoped.get(server)
+  const explicit = (Array.isArray(keys) ? keys : [keys]).filter((key) => typeof key === 'string' && key.length > 0 && key !== 'global')
+  if (explicit.length > 0 && instructionsByScope.size > 0) return undefined
+  return globalInstructions.get(server)
 }
 
 export function clearMcpServerInstructions(server) {
@@ -71,7 +76,10 @@ export function clearMcpServerInstructions(server) {
 
 export function snapshotMcpServerInstructions(keys = undefined) {
   const scoped = scopeMapFor(keys)
-  return Object.fromEntries((scoped ?? globalInstructions).entries())
+  if (scoped !== undefined) return Object.fromEntries(scoped.entries())
+  const explicit = (Array.isArray(keys) ? keys : [keys]).filter((key) => typeof key === 'string' && key.length > 0 && key !== 'global')
+  if (explicit.length > 0 && instructionsByScope.size > 0) return {}
+  return Object.fromEntries(globalInstructions.entries())
 }
 
 function cleanInstructions(instructions) {

@@ -23,6 +23,24 @@ export function isMcpLoaderName(name) {
   return typeof name === 'string' && name.startsWith(MCP_PREFIX) && name.endsWith(MCP_LOADER_SUFFIX)
 }
 
+export function parseMcpLoaderName(name, knownServers = []) {
+  if (!isMcpLoaderName(name)) return undefined
+  const base = name.slice(0, -MCP_LOADER_SUFFIX.length)
+  if (!base.startsWith(MCP_PREFIX) || base.length <= MCP_PREFIX.length) return undefined
+  const rest = base.slice(MCP_PREFIX.length)
+  const servers = [...new Set((Array.isArray(knownServers) ? knownServers : [])
+    .filter((server) => typeof server === 'string' && server.length > 0))]
+    .sort((left, right) => right.length - left.length)
+  const server = servers.find((candidate) => rest === candidate) ?? rest
+  return {
+    server,
+    namespace: `${MCP_PREFIX}${sanitizeMcpToolNameComponent(server)}`,
+    member: 'load_tools',
+    rawMember: 'load_tools',
+    loader: true,
+  }
+}
+
 // Codex's Responses API sanitizer:
 // codex-rs/codex-mcp/src/mcp/mod.rs sanitize_responses_api_tool_name keeps
 // only ASCII alphanumerics and `_`, replacing everything else (including
@@ -676,7 +694,7 @@ export function mcpToolSearchText(tool, knownServers = [], options = {}) {
   if (parsed === undefined) return ''
   const instructions = options.instructionsByServer?.[parsed.server]
     ?? options.instructions
-    ?? getMcpServerInstructions(parsed.server)
+    ?? getMcpServerInstructions(parsed.server, options.sessionKeys)
   const parts = []
   pushSearchPart(parts, `${parsed.namespace}${parsed.member}`)
   pushSearchPart(parts, parsed.member)

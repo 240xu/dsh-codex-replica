@@ -2,16 +2,18 @@
 // restarts. Main sessions use candidate 0; each child gets the next candidate
 // index (rotating over the account's configured proxy candidates).
 
-import { createHash } from 'node:crypto'
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { dshHomeDir } from './account-proxy.js'
 
 const assignments = new Map()
 const nextByRoot = new Map()
 let loadedFromDisk = false
-const LOCK_WAIT_MS = 2000
+let diskStamp
+const LOCK_WAIT_MS = 300
 const LOCK_STALE_MS = 5000
+const LOCK_RETRY_MS = 5
 const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
 const MAX_ASSIGNMENTS = 4096
 const MAX_ROOTS = 1024
@@ -20,11 +22,25 @@ export function subagentProxyStatePath(env = process.env) {
   return join(dshHomeDir(env), 'state', 'codex-replica', 'subagent-proxies.json')
 }
 
-function loadFromDisk() {
-  if (loadedFromDisk) return
-  loadedFromDisk = true
+function stateFileStamp(file) {
   try {
-    const parsed = JSON.parse(readFileSync(subagentProxyStatePath(), 'utf8'))
+    const stats = statSync(file)
+    return `${stats.ino}:${stats.size}:${stats.mtimeMs}`
+  } catch {
+    return 'absent'
+  }
+}
+
+function loadFromDisk(force = false) {
+  const path = subagentProxyStatePath()
+  const stamp = stateFileStamp(path)
+  if (!force && loadedFromDisk && stamp === diskStamp) return
+  loadedFromDisk = true
+  diskStamp = stamp
+  assignments.clear()
+  nextByRoot.clear()
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.version === 1) {
       if (parsed.assignments && typeof parsed.assignments === 'object' && !Array.isArray(parsed.assignments)) {
         for (const [id, index] of Object.entries(parsed.assignments)) {
@@ -45,10 +61,7 @@ function loadFromDisk() {
 }
 
 function reloadFromDisk() {
-  assignments.clear()
-  nextByRoot.clear()
-  loadedFromDisk = false
-  loadFromDisk()
+  loadFromDisk(true)
 }
 
 function acquireStateLock() {
@@ -56,52 +69,80 @@ function acquireStateLock() {
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
   } catch {
-    return () => {}
+    return null
   }
   const lock = `${file}.lock`
   const deadline = Date.now() + LOCK_WAIT_MS
+  const payload = JSON.stringify({ token: randomUUID(), pid: process.pid, createdAt: Date.now() })
   while (true) {
     try {
       const fd = openSync(lock, 'wx', 0o600)
-      return () => {
+      let stats
+      try {
+        writeSync(fd, payload, null, 'utf8')
+        stats = fstatSync(fd)
+      } finally {
         try { closeSync(fd) } catch { /* ignore */ }
-        try { unlinkSync(lock) } catch { /* ignore */ }
+      }
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        try {
+          const current = statSync(lock)
+          if (current.ino !== stats.ino || current.dev !== stats.dev) return
+          if (readFileSync(lock, 'utf8') !== payload) return
+          unlinkSync(lock)
+        } catch {
+          /* Lock already replaced or removed. */
+        }
       }
     } catch (error) {
-      if (error?.code !== 'EEXIST') return () => {}
+      if (error?.code !== 'EEXIST') return null
       try {
         if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
-          unlinkSync(lock)
-          continue
+          const stale = `${lock}.stale.${process.pid}.${randomUUID()}`
+          try {
+            renameSync(lock, stale)
+            unlinkSync(stale)
+            continue
+          } catch (stealError) {
+            // Another waiter moved/removed the stale lock; retry.
+            if (stealError?.code === 'ENOENT') continue
+          }
         }
-      } catch {
+      } catch (statError) {
         // Lock disappeared between open and stat; retry.
-        continue
+        if (statError?.code === 'ENOENT') continue
+        return null
       }
-      if (Date.now() >= deadline) return () => {}
-      Atomics.wait(LOCK_SLEEP, 0, 0, 10)
+      if (Date.now() >= deadline) return null
+      Atomics.wait(LOCK_SLEEP, 0, 0, LOCK_RETRY_MS)
     }
   }
 }
 
 function saveToDisk() {
+  const file = subagentProxyStatePath()
+  const temp = `${file}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`
   try {
-    const file = subagentProxyStatePath()
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    const temp = `${file}.${process.pid}.${Date.now()}.tmp`
     writeFileSync(temp, JSON.stringify({
       version: 1,
       nextByRoot: Object.fromEntries(nextByRoot),
       assignments: Object.fromEntries(assignments),
     }), { encoding: 'utf8', mode: 0o600 })
     renameSync(temp, file)
+    diskStamp = stateFileStamp(file)
   } catch {
+    try { unlinkSync(temp) } catch { /* ignore */ }
     // Assignment persistence is best effort.
   }
 }
 
 export function beginSubagentProxyAssignment(sessionId, { rootId } = {}) {
   const release = acquireStateLock()
+  if (release === null) return undefined
   try {
     reloadFromDisk()
     const key = String(sessionId)
@@ -130,6 +171,7 @@ export function beginSubagentProxyAssignment(sessionId, { rootId } = {}) {
 
 export function aliasSubagentProxyAssignment(aliases, primaryId) {
   const release = acquireStateLock()
+  if (release === null) return
   try {
     reloadFromDisk()
     const index = assignments.get(String(primaryId))
@@ -163,4 +205,5 @@ export function resetSubagentProxyAssignmentsForTest() {
   assignments.clear()
   nextByRoot.clear()
   loadedFromDisk = true
+  diskStamp = null
 }

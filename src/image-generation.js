@@ -386,8 +386,18 @@ function imageGenerationErrorMessage(status, bodyText, requestId) {
   if (typeof detail !== 'string' || detail.trim().length === 0) {
     detail = bodyText.trim().slice(0, 300) || `HTTP ${status}`
   }
-  const suffix = typeof requestId === 'string' && requestId.length > 0 ? ` (request id: ${requestId})` : ''
+  const safeRequestId = sanitizeImageGenerationRequestId(requestId)
+  const suffix = safeRequestId === undefined ? '' : ` (request id: ${safeRequestId})`
   return `image generation failed: ${redactSecrets(detail.trim())}${suffix}`
+}
+
+const MAX_IMAGE_GENERATION_REQUEST_ID_LENGTH = 128
+
+function sanitizeImageGenerationRequestId(requestId) {
+  if (typeof requestId !== 'string') return undefined
+  const cleaned = requestId.replace(/[\x00-\x1f\x7f]/g, ' ').trim()
+  if (cleaned.length === 0) return undefined
+  return redactSecrets(cleaned).slice(0, MAX_IMAGE_GENERATION_REQUEST_ID_LENGTH)
 }
 
 function buildImageRequestBody(args, prepared) {
@@ -574,7 +584,13 @@ export async function runImageGeneration(rawArgs, deps = {}) {
     return {
       value,
       attachment,
-      ...(deps.includeDebug === true ? { requestId, generationId: imageData.generation_id, imageMetadata: imageData.image_metadata } : {}),
+      ...(deps.includeDebug === true
+        ? {
+            requestId: sanitizeImageGenerationRequestId(requestId),
+            generationId: imageData.generation_id,
+            imageMetadata: imageData.image_metadata,
+          }
+        : {}),
     }
   } catch (error) {
     if (signal?.aborted) throw signal.reason ?? error

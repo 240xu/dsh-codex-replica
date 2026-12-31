@@ -248,11 +248,11 @@ test('web tools enforce trust notice, caps, concurrency, provider route, and HTM
   assert.equal((output.match(/https:\/\/example\.test\//g) ?? []).length, 10)
   assert.match(output, /Published: 2026-01-01/)
   assert.ok(output.length <= 200_000)
-  const fetched = await fetch.execute({ url: 'https://example.test/page' }, { signal: exec.signal })
+  const fetched = await fetch.execute({ url: 'https://example.test/page' }, { agent: exec.agent, signal: exec.signal })
   assert.match(fetched, /External web content follows\./)
   assert.equal(fetched.includes('<script>'), false)
   assert.match(fetched, /Hello world/)
-  await assert.rejects(() => fetch.execute({ url: 'https://user:pass@example.test/' }, { signal: exec.signal }), /credentials/)
+  await assert.rejects(() => fetch.execute({ url: 'https://user:pass@example.test/' }, { agent: exec.agent, signal: exec.signal }), /credentials/)
 })
 
 test('tool root dedupe uses actual image-tool admission and binding extraTools stay provider-scoped', async () => {

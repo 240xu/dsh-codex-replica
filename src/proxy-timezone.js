@@ -2,8 +2,8 @@
 // cached per proxy URL (memory + hashed disk cache) so context assembly does
 // not repeatedly query geolocation services.
 
-import { createHash } from 'node:crypto'
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { normalizeSubscriptionProxyUrl, dshHomeDir } from './account-proxy.js'
 import { proxyFetch } from './subscription-auth.js'
@@ -18,10 +18,11 @@ const MAX_CACHE_AGE_MS = 30 * 24 * 60 * 60 * 1000
 const cache = new Map()
 const sessionTimezones = new Map()
 const failureCache = new Map()
+const nativeSessionBindings = new Map()
 let diskLoaded = false
-const LOCK_WAIT_MS = 2000
+const LOCK_WAIT_MS = 400
 const LOCK_STALE_MS = 5000
-const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
+const LOCK_RETRY_MS = 10
 
 function cacheKey(proxy) {
   return createHash('sha256').update(String(proxy)).digest('hex').slice(0, 32)
@@ -58,38 +59,65 @@ function loadDiskCache(env = process.env) {
   }
 }
 
-function acquireCacheLock(file) {
+async function acquireCacheLock(file) {
   const lock = `${file}.lock`
   const deadline = Date.now() + LOCK_WAIT_MS
+  const payload = JSON.stringify({ token: randomUUID(), pid: process.pid, createdAt: Date.now() })
   while (true) {
     try {
       const fd = openSync(lock, 'wx', 0o600)
-      return () => {
+      let stats
+      try {
+        writeSync(fd, payload, null, 'utf8')
+        stats = fstatSync(fd)
+      } finally {
         try { closeSync(fd) } catch { /* ignore */ }
-        try { unlinkSync(lock) } catch { /* ignore */ }
+      }
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        try {
+          const current = statSync(lock)
+          if (current.ino !== stats.ino || current.dev !== stats.dev) return
+          if (readFileSync(lock, 'utf8') !== payload) return
+          unlinkSync(lock)
+        } catch {
+          /* Lock already replaced or removed. */
+        }
       }
     } catch (error) {
-      if (error?.code !== 'EEXIST') return () => {}
+      if (error?.code !== 'EEXIST') return undefined
       try {
         if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
-          unlinkSync(lock)
-          continue
+          const stale = `${lock}.stale.${process.pid}.${randomUUID()}`
+          try {
+            renameSync(lock, stale)
+            unlinkSync(stale)
+            continue
+          } catch (stealError) {
+            // Another waiter moved/removed the stale lock; retry.
+            if (stealError?.code === 'ENOENT') continue
+          }
         }
-      } catch {
-        continue
+      } catch (statError) {
+        if (statError?.code === 'ENOENT') continue
+        return undefined
       }
-      if (Date.now() >= deadline) return () => {}
-      Atomics.wait(LOCK_SLEEP, 0, 0, 10)
+      if (Date.now() >= deadline) return undefined
+      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS))
     }
   }
 }
 
-function saveDiskCache(env = process.env, now = Date.now()) {
+async function saveDiskCache(env = process.env, now = Date.now()) {
   const file = diskCachePath(env)
-  let release = () => {}
+  const temp = `${file}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`
+  let release
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    release = acquireCacheLock(file)
+    release = await acquireCacheLock(file)
+    if (release === undefined) return
     const merged = new Map()
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8'))
@@ -121,13 +149,13 @@ function saveDiskCache(env = process.env, now = Date.now()) {
     }
     cache.clear()
     for (const [key, entry] of merged) cache.set(key, entry)
-    const temp = `${file}.${process.pid}.${Date.now()}.tmp`
     writeFileSync(temp, JSON.stringify(Object.fromEntries(merged)), { encoding: 'utf8', mode: 0o600 })
     renameSync(temp, file)
   } catch {
+    try { unlinkSync(temp) } catch { /* ignore */ }
     // Disk caching is best effort; memory cache remains authoritative.
   } finally {
-    release()
+    if (release !== undefined) release()
   }
 }
 
@@ -211,7 +239,7 @@ export async function lookupProxyTimezone(proxy, {
           ...extractMetadata(endpoint, payload),
         })
         failureCache.delete(key)
-        saveDiskCache(env, now)
+        await saveDiskCache(env, now)
         return timezone
       }
     } catch {
@@ -259,7 +287,28 @@ export function resetProxyTimezoneCacheForTest({ reloadDisk = false } = {}) {
   cache.clear()
   failureCache.clear()
   sessionTimezones.clear()
+  nativeSessionBindings.clear()
   diskLoaded = !reloadDisk
+}
+
+function nativePlanBindingKey(plan) {
+  const candidates = Array.isArray(plan?.candidates)
+    ? plan.candidates.map((candidate) => normalizeSubscriptionProxyUrl(candidate)).filter((candidate) => candidate !== undefined)
+    : []
+  const selected = normalizeSubscriptionProxyUrl(plan?.proxy ?? plan?.candidates?.[0])
+  return JSON.stringify({
+    accountId: plan?.accountId === undefined || plan?.accountId === null ? '' : String(plan.accountId),
+    selected: selected ?? '',
+    candidates,
+  })
+}
+
+function rememberNativeBinding(key, binding) {
+  nativeSessionBindings.delete(key)
+  nativeSessionBindings.set(key, binding)
+  while (nativeSessionBindings.size > MAX_CACHE_ENTRIES) {
+    nativeSessionBindings.delete(nativeSessionBindings.keys().next().value)
+  }
 }
 
 export async function resolveProxyTimezoneForSession(ctx, {
@@ -284,46 +333,56 @@ export async function resolveProxyTimezoneForSession(ctx, {
   if (plan.error !== undefined) throw plan.error
   if (proxyMode === 'host') return undefined
   if (native) {
-    if (sessionId !== undefined && sessionId !== null) {
-      const key = String(sessionId)
+    const key = sessionId === undefined || sessionId === null ? undefined : String(sessionId)
+    const candidates = Array.isArray(plan.candidates) ? plan.candidates : []
+    const binding = nativePlanBindingKey(plan)
+    if (key !== undefined) {
       const rememberedEntry = sessionTimezones.get(key)
-      const selectedProxy = normalizeSubscriptionProxyUrl(plan.proxy ?? plan.candidates?.[0])
-      if (rememberedEntry !== undefined
-        && (rememberedEntry.proxy === undefined || selectedProxy === undefined || rememberedEntry.proxy === selectedProxy)) {
+      if (candidates.length > 0 && rememberedEntry !== undefined && nativeSessionBindings.get(key) === binding) {
         return rememberedEntry.timezone
       }
+      // A changed account/proxy plan or a removed proxy invalidates the old
+      // session timezone. Do not reuse a timezone from a different exit.
+      sessionTimezones.delete(key)
+      nativeSessionBindings.delete(key)
     }
-    for (const candidate of plan.candidates) {
+    if (candidates.length === 0) return undefined
+    for (const candidate of candidates) {
       const timezone = await lookupProxyTimezone(candidate, { env, fetchImpl, allowStale: false })
       if (timezone !== undefined) {
-        if (sessionId !== undefined && sessionId !== null) {
-          rememberSessionEnvironmentTimezone(sessionId, timezone)
+        if (key !== undefined) {
+          rememberSessionEnvironmentTimezone(key, timezone)
+          rememberNativeBinding(key, binding)
         }
         return timezone
       }
     }
-    for (const candidate of plan.candidates) {
+    for (const candidate of candidates) {
       const stale = cachedProxyTimezone(candidate, env)
       if (stale !== undefined) {
-        if (sessionId !== undefined && sessionId !== null) {
-          rememberSessionEnvironmentTimezone(sessionId, stale)
+        if (key !== undefined) {
+          rememberSessionEnvironmentTimezone(key, stale)
+          rememberNativeBinding(key, binding)
         }
         return stale
       }
     }
     return undefined
   }
-  if (plan.proxy === undefined) return undefined
-  const cached = sessionId === undefined || sessionId === null
-    ? undefined
-    : sessionTimezones.get(String(sessionId))
+  const sessionKey = sessionId === undefined || sessionId === null ? undefined : String(sessionId)
+  if (plan.proxy === undefined) {
+    if (sessionKey !== undefined) sessionTimezones.delete(sessionKey)
+    return undefined
+  }
+  const cached = sessionKey === undefined ? undefined : sessionTimezones.get(sessionKey)
   const selected = normalizeSubscriptionProxyUrl(plan.proxy)
   if (cached !== undefined && selected !== undefined && cached.proxy === selected) {
     return cached.timezone
   }
+  if (sessionKey !== undefined && cached !== undefined) sessionTimezones.delete(sessionKey)
   const timezone = await lookupProxyTimezone(plan.proxy, { env, fetchImpl })
-  if (timezone !== undefined && sessionId !== undefined && sessionId !== null) {
-    rememberSessionEnvironmentTimezone(sessionId, timezone, { proxy: plan.proxy })
+  if (timezone !== undefined && sessionKey !== undefined) {
+    rememberSessionEnvironmentTimezone(sessionKey, timezone, { proxy: plan.proxy })
   }
   return timezone
 }

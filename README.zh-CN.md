@@ -25,6 +25,16 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.17
+
+第三轮 30 路并行专家审计、对抗验证与修复：
+
+- **流式/响应契约回归修复。** 修复 0.2.16 引入的多 item 缺 `output_index` 覆盖已关闭块、completed 项按位置重复块/工具调用、空字符串 completed 字段覆盖已累积 delta、字符串 reasoning 不回放、call_id-only 工具不进 replayState、数字字符串 output_index 等问题；`response.failed` 仅把 100–599 整数写入 `failure.status`，避免真实 DSH `LlmError` 因字符串 `"failed"` 抛错；补充持久化 system prompt 去重、旧 model-switch 通知过滤。
+- **apply_patch 安全与跨平台。** 写入/删除使用父目录 fd（Linux `/proc/self/fd`、macOS `/dev/fd`）+ 临时文件原子 rename，阻断父目录符号链接竞态；受保护元数据硬链接扫描 fail-closed、解析 `.git` gitdir 指针、approval 重试不再绕过保护；修复 POSIX 反斜杠文件名逃逸、Move 到自身别名删除文件、UTF-8 BOM 丢失、长文件名临时名失败。
+- **Skills/MCP。** 混合 host/service 同名技能读取优先按 list 的 service 语义、隐藏 host 不再抢先；技能目录名/路径可逆转义并支持 read 解码；pathless 目录按边界过滤；技能 TOML 解析拒绝 `__proto__` 等原型污染；MCP on-demand catalog 进入插件指引、RLite/Code Mode 暴露 loader、loader 成功加载的工具激活 deferred MCP、按 session 的 MCP instructions 传入 Code Mode/tool_search；系统技能与技能镜像改为加锁/原子发布，修复并发安装不完整、清理误删与并发创建失败；stock provider 旧 catalog 原位 replace 并透传 subagent role 技能限制/cwd 服务。
+- **Hooks/状态/订阅/桥接/Web/模型目录。** Hooks 预设判定改为 `agent-preset/selected` 事件优先并覆盖 SessionEnd/SubagentStart/ModelRequest，hook state TOML 拒绝不安全键；subagent-proxy/proxy-timezone/subagent-paths 锁改为 owner-token、fail-closed、锁内重载合并，native 时区缓存绑定账号/代理并随切换失效，fork-history TTL/负缓存；订阅鉴权修复 IP 证书身份、响应体/refresh 超时、chunked 大 chunk、imagegen request-id 脱敏、注入 fetchImpl 不强依赖代理、凭据 refresh 锁隔离；桥接设置修复 URL 凭据/query 密钥脱敏、`*_KEY`/复数 token 过滤、legacy 清理、4MiB 限制、revision 并发保存、空 models 校验与类型校验；Web 工具增加 readiness 门控、线性 HTML tokenizer（隐藏/脚本/iframe/template 清理）、严格 200k 上限、查询校验/并发 abort 与默认私网/loopback URL 拒绝；自定义模型目录支持 preset/binding `codexProfile` 优先级、`support_verbosity`/`default_verbosity` 字段、默认 `web_search_tool_type:'text'`、null catalog/template、内容指纹缓存；文档与打包同步修正（README/PARITY/SUBSCRIPTION/NOTES/MONITORING，发布包移除私密 docs/captures）。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1478/1478 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
 ## 本版更新 · v0.2.16
 
 第二轮残余审计、对抗验证与修复：
@@ -155,7 +165,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 - **专用账号代理**：环境变量 `DSH_CODEX_SUBSCRIPTION_PROXY` 优先，其后依次为 `account-proxies.json` 的账号主备、默认代理和旧版 `codex-subscription.proxy`。桥接使用 HTTP 代理，子代理按候选轮转，主备代理在传输错误时按候选顺序故障转移，时区按所选代理缓存；401 `token_revoked` 会在下次请求前强制续期。会话级固定推理账号（`inference-accounts/`）及子任务默认账号（`children.json`）会覆盖 vault 的全局 active 账号。配置非法或选中不支持的协议时明确报错，不直连。
 - **请求协议层**：订阅账号的模型请求复用本插件自己的 Codex Responses 传输整形，而不是走订阅插件的原生聊天请求路径；官方 Codex 提示词、工具、压缩和 hook 行为因此同样作用于订阅额度。
 - **图片生成**：`image_gen__imagegen` 使用同一订阅账号与代理调用 Images API，不额外要求 API Key。
-- **严格模型可见面隔离**：只复用订阅插件的账号、额度、模型目录和代理；连接器、语音、草图、手机远控、Skydive 等原生工具，以及订阅插件的 persistent / ultra 提示词 context 等原生请求侧内容，都不会进入 Codex Replica 的模型请求。
+- **严格模型可见面隔离**：只复用订阅插件的账号、额度、模型目录和代理；订阅插件的模型请求侧上下文以及未列入白名单的原生工具不会进入 Codex Replica 的模型请求。工具根本身通过精确名单（`src/tool-root.js` 的 `CONFIGURED_DSH_PLUGIN_TOOLS`）接纳订阅插件的模型可见工具：`codex_subscription_preferences`、`codex_image_generate`（仅当官方 `image_gen__imagegen` 未准入时）、`codex_sketch` 与 `chatgpt_connectors_search/describe/call`；语音（`codex_voice`）、Skydive（`codex_skydive`）和 DSH 原生 worktree 工具保持隐藏，除非通过 `extraTools` 显式启用。
 
 升级 `dsh-codex-subscription` 后，如果其账号 vault 或代理文件格式发生变化，可能需要同步更新本插件；遇到登录状态或代理读取异常时，请先确认订阅插件自身可正常使用。
 
@@ -165,7 +175,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 | --- | --- |
 | **像官方 Codex 一样对话和改代码** | 选择 **Codex Replica** 预设，使用官方 v0.179.0 的模型指令、工具面、权限文案、`AGENTS.md`、上下文差异与压缩行为；支持经典 `gpt-5.5` 和官方 Responses Lite（`gpt-6.x` / `gpt-5.6`）模型。 |
 | **直接用 ChatGPT 订阅额度** | 复用已安装的 `dsh-codex-subscription` 的账号登录 / 额度 / 模型目录 / 账号代理；模型请求由本插件重新整形为 Codex Responses 请求，并在模型选择器中选择 **Codex Replica (ChatGPT Subscription)**。 |
-| **接自己的 API Key 或兼容网关** | 在 **设置 → Codex Replica** 添加绑定：选择来源供应商并勾选要接入的模型，路由、认证、Base URL 与凭证引用会自动带入（高级设置可覆盖传输方式、凭证方式、来源请求头透传、显式 endpoint、官方向模型目录是否覆盖上游能力等）。 |
+| **接自己的 API Key 或兼容网关** | 在 **设置 → Codex Replica** 添加绑定：选择来源供应商并勾选要接入的模型，路由、认证、Base URL 与凭证引用会自动带入（高级设置可覆盖传输方式、凭证方式（含使用来源供应商请求头）、Base URL、API Key 凭证引用及整形开关；`endpoint`、`officialModelProfiles` 等字段仅支持编辑配置文件）。 |
 | **生成和编辑图片** | 订阅且模型支持图片输入时，模型可直接调用官方 `image_gen__imagegen` 出图或编辑参考图；结果自动保存到 `$CODEX_HOME/generated_images`。 |
 | **使用 MCP、Skills 和 Code Mode** | DSH MCP 工具以 Codex namespace / deferred 工具暴露；DSH skills 进入 Codex skills 目录；Responses Lite 模型使用 Code Mode 的 `exec` / `wait` 单元格。 |
 | **运行 Codex Hooks** | 从 `$CODEX_HOME/hooks.json` 和可信项目 `.codex/hooks.json` 读取 hooks，覆盖工具调用、会话、压缩、Stop、子代理和模型请求观察事件。 |
@@ -209,7 +219,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.16
+   @240xu/dsh-codex-replica@0.2.17
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -221,7 +231,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -230,7 +240,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -262,7 +272,7 @@ dsh plugin --profile web add dsh-codex-subscription@3.6.5 --registry=https://reg
 | **设置 → Codex Replica** | 管理供应商桥接绑定：新增 / 移除绑定、选择来源供应商、按需勾选要接入的模型。ChatGPT Subscription 默认全选并启用；其他来源默认不选模型、不启用。路由 ID、显示名称、认证方式、Base URL、API Key 凭证引用及 custom `apply_patch`、`tool_search`、`web_search`、延迟工具、工具上下文、skills 指令等整形开关会自动推导，并收在可折叠的「高级设置」中。保存会触发桥接插件重新加载。 |
 | **设置 → Codex 订阅** | 订阅账号登录 / 切换、查看额度和重置时间、配置账号级主 / 备代理。本插件只复用账号 vault、模型目录和代理选择，不复制这里的功能页面。 |
 
-订阅桥接只有在 `dsh-codex-subscription` 已登录、且当前路由是 **Codex Replica (ChatGPT Subscription)** 时才会拿到账号与代理。订阅插件自带的连接器、语音、草图、远程控制、Skydive 等原生工具**不会**被暴露到严格 Codex 工具面；本插件只使用它的账号、额度、模型目录和代理。
+订阅桥接只有在 `dsh-codex-subscription` 已登录、且当前路由是 **Codex Replica (ChatGPT Subscription)** 时才会拿到账号与代理。订阅插件自带的原生工具仅按精确白名单进入 Codex 工具面（`codex_subscription_preferences`、`codex_image_generate`（官方图片工具未准入时）、`codex_sketch`、`chatgpt_connectors_search/describe/call`）；语音、远程控制 / Skydive 等未列入白名单的工具保持隐藏。本插件不复制订阅插件的登录、额度与设置页面。
 
 ## 全部功能
 
@@ -324,9 +334,9 @@ dsh plugin --profile web add dsh-codex-subscription@3.6.5 --registry=https://reg
 <summary><b>订阅与 API-key 桥接细节</b></summary>
 
 - **ChatGPT 订阅**：复用 `dsh-codex-subscription` 的账号 vault、登录 / 设置界面、模型目录和账号代理。切换 active 账号后，下一次请求立即使用新账号及其代理候选；模型请求不走订阅插件自带的聊天路径，而是由本插件的 Responses 传输整形并发送。
-- **代理**：订阅路由按账号代理文件 / 环境变量 fail-closed 选择代理；账号代理文件损坏或字段非法时直接报错，不会静默回退；子代理会在账号的代理候选中轮转；请求失败不会静默直连或切到其他付费路由，也不做跨候选自动 failover。
+- **代理**：订阅路由按账号代理文件 / 环境变量 fail-closed 选择代理；账号代理文件损坏或字段非法时直接报错，不会静默回退；子代理会在账号的代理候选中轮转；请求失败不会静默直连或切到其他付费路由。仅在收到任何 HTTP 响应或中止之前的传输 / CONNECT / TLS 错误时，按账号候选顺序尝试主备代理 failover（不做 cooldown，不自动切换账号）。
 - **API-key binding**：将请求发送到配置的 OpenAI 兼容端点，附带 Codex 形状的 system / developer 上下文、工具、reasoning 与 metadata。适合自建网关或其他模型供应商。
-- **不使用订阅插件原生工具**：连接器、语音、草图、手机远控、Skydive 等不属于官方 Codex 工具面，因此不会出现在 Codex Replica 的工具列表中。需要这些功能时，请在普通 DSH 预设中使用 `dsh-codex-subscription`。
+- **订阅插件原生工具的边界**：连接器、草图、订阅偏好与图片生成等工具只有在订阅插件注册且名称在 `CONFIGURED_DSH_PLUGIN_TOOLS` 精确白名单中时才会出现在 Codex Replica 工具列表；语音、手机远控、Skydive 等其他原生工具不在白名单中，保持隐藏。需要完整原生扩展时，请在普通 DSH 预设中使用 `dsh-codex-subscription`。
 
 </details>
 
@@ -358,7 +368,7 @@ Codex 预设行（`codex-replica`）支持：
 <details>
 <summary><b>已知边界</b></summary>
 
-- 本插件在 bundle 层复刻官方 Codex 的默认模型可见行为；DSH 宿主能力边界仍会留下少量差异，例如 Code Mode 不是独立 OS 沙箱、on-demand MCP loader 不支持、Review 不新开独立 DSH session、浏览器上传图片缺少 sidecar 时无法还原原始绝对路径、zsh/fish shell 快照不支持等。
+- 本插件在 bundle 层复刻官方 Codex 的默认模型可见行为；DSH 宿主能力边界仍会留下少量差异，例如 Code Mode 不是独立 OS 沙箱、on-demand MCP loader 工具虽已准入（`mcpTools:'off'` 仍关闭）但服务端按需加载的端到端行为尚未完全验证、Review 不新开独立 DSH session、浏览器上传图片缺少 sidecar 时无法还原原始绝对路径、zsh/fish shell 快照不支持等。
 - 上游默认关闭的实验特性（`CurrentTimeReminder`、`RequestPermissionsTool`、`RolloutBudget`、`ContextManagement`、`AsyncCompaction`、`MemoryTool` 等）保持默认关闭；`TokenBudget` 需显式配置。
 - 完整残差清单与验证方式见 [docs/PARITY.md](docs/PARITY.md) 与 [docs/NOTES.md](docs/NOTES.md)。
 
@@ -415,7 +425,7 @@ DSH 分别加载供应商桥接模块和浏览器设置页。请先确认插件�
 <details>
 <summary>为什么 Codex 预设还要过滤 DSH 宿主注入的内容？</summary>
 
-DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：根层的全局插件、工具注册表、systemPrompt context 和 runtime-context 会出现在预设的可见层里。本插件不改 DSH 宿主，因此只能在这些公开边界按严格白名单把非官方 Codex 内容挡在模型可见面之外；这不会影响 DSH 继续负责会话、权限、审批、MCP、附件和工具执行。
+DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：根层的全局插件、工具注册表、systemPrompt context 和 runtime-context 会出现在预设的可见层里。本插件不改 DSH 宿主，因此只能在这些公开边界按严格白名单把非官方 Codex 内容挡在模型可见面之外；工具根按精确白名单接纳官方 Codex 工具、MCP（含按需 loader 工具）、`web_fetch`、显式 `extraTools` 及已配置插件的模型工具，其余宿主 / 插件工具保持隐藏。这不会影响 DSH 继续负责会话、权限、审批、MCP、附件和工具执行。
 
 </details>
 
@@ -482,7 +492,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.16 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.17 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：
@@ -508,7 +518,7 @@ dsh plugin --profile web remove @240xu/dsh-codex-replica
 
 ```bash
 npm test                  # 单元测试
-npm run test:mock         # 4 组确定性 mock-gateway E2E
+npm run test:mock         # 3 个脚本 / 4 条流程的确定性 mock-gateway E2E
 npm run test:parity       # Codex 0.179.0 主矩阵（136 项，不含独立 MCP 矩阵）
 npm run pack:npm -- /tmp/codex-replica-stage  # 生成可发布的 @240xu 包
 ```
@@ -520,6 +530,7 @@ env -i PATH="$PATH" HOME="$(mktemp -d)" node tests/verify-host-matrix.mjs /path/
 ```
 
 - 源码仓库使用私有包名，方便本地 profile 链接。请用 `pack:npm` 在全新的暂存目录生成公共包 `@240xu/dsh-codex-replica`，不要从源码目录直接发布。
+- 仅源码仓库包含 `tests/`、`deploy/` 与 `captures/` 等开发文件；npm 发布包不包含它们。在发布包内运行 `npm test` 会明确失败并提示仅源码仓库可用。
 
 ## 项目与支持
 

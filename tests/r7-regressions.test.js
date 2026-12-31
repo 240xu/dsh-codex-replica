@@ -139,7 +139,8 @@ test('failed string status and null tools are handled without losing status or c
   ])
   const finish = failed.find((chunk) => chunk.type === 'finish')
   assert.ok(finish)
-  assert.equal(finish.reason.failure.status, 'failed')
+  assert.equal('status' in (finish.reason.failure ?? {}), false)
+  assert.equal(finish.reason.failure.errorCode, 'server_error')
 
   assert.doesNotThrow(() => buildResponsesRequest({
     model: 'm',

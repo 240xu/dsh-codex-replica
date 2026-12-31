@@ -48,6 +48,42 @@ const DSH_SOURCE_RANKS = Object.freeze({
 
 export const PACKAGE_GUIDANCE = '- Package entries: Entries marked `(package: <name>)` have no local `SKILL.md` path; call `skills.read` with that package before acting. Use `skills.list` if you need the package list.'
 
+const UNSAFE_TOML_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const PROMPT_ENTITY_NAMES = Object.freeze({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })
+
+function isUnsafeTomlKey(key) {
+  return typeof key === 'string' && UNSAFE_TOML_KEYS.has(key)
+}
+
+function emptyRecord() {
+  return Object.create(null)
+}
+
+function headerHasUnsafeKey(parts) {
+  return Array.isArray(parts) && parts.some(isUnsafeTomlKey)
+}
+
+export function escapePromptText(value) {
+  return String(value ?? '').replace(/[&<>`\u0000-\u001f\u007f\u2028\u2029]/g, (char) => {
+    if (char === '&') return '&amp;'
+    if (char === '<') return '&lt;'
+    if (char === '>') return '&gt;'
+    return `&#${char.codePointAt(0)};`
+  })
+}
+
+export function unescapePromptText(value) {
+  const text = String(value ?? '')
+  if (!text.includes('&')) return text
+  return text.replace(/&(?:#x([0-9a-fA-F]+)|#([0-9]+)|(amp|lt|gt|quot|apos));/g, (match, hex, decimal, name) => {
+    if (name !== undefined) return PROMPT_ENTITY_NAMES[name]
+    const codePoint = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(decimal, 10)
+    if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff
+      || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return match
+    return String.fromCodePoint(codePoint)
+  })
+}
+
 export function sanitizeSingleLine(raw) {
   return String(raw ?? '').split(/\p{White_Space}+/u).filter(Boolean).join(' ')
 }
@@ -418,10 +454,12 @@ function parseTomlValue(raw) {
     return splitTomlTopLevel(text.slice(1, -1)).map((part) => part.trim()).filter((part) => part.length > 0).map(parseTomlValue)
   }
   if (text.startsWith('{') && text.endsWith('}')) {
-    const table = {}
+    const table = emptyRecord()
     for (const part of splitTomlTopLevel(text.slice(1, -1))) {
       const pair = splitTomlAssignment(part.trim())
       if (pair === undefined) continue
+      const keyParts = parseTomlHeaderKey(pair[0])
+      if (headerHasUnsafeKey(keyParts)) continue
       const value = parseTomlValue(pair[1])
       if (value !== undefined) table[parseTomlKey(pair[0])] = value
     }
@@ -471,15 +509,16 @@ function emptySkillsConfigParsed() {
     bundledEnabled: undefined,
     bundledSpecified: false,
     configs: [],
-    plugins: {},
+    plugins: emptyRecord(),
     pluginDefault: { enabled: undefined, enabledSpecified: false },
-    projects: {},
-    marketplaces: {},
+    projects: emptyRecord(),
+    marketplaces: emptyRecord(),
     malformed: false,
   }
 }
 
 function applyPluginEntry(parsed, key, value) {
+  if (typeof key !== 'string' || key.length === 0 || isUnsafeTomlKey(key)) return
   const targetDefault = key === '_default'
   let enabled
   let enabledSpecified = false
@@ -512,7 +551,7 @@ function applyPluginEntry(parsed, key, value) {
 }
 
 function applyProjectTrustEntry(parsed, key, value) {
-  if (typeof key !== 'string' || key.length === 0) return
+  if (typeof key !== 'string' || key.length === 0 || isUnsafeTomlKey(key)) return
   if (!isPlainMapping(value)) {
     parsed.malformed = true
     return
@@ -526,12 +565,12 @@ function applyProjectTrustEntry(parsed, key, value) {
 }
 
 function applyMarketplaceEntry(parsed, name, value) {
-  if (typeof name !== 'string' || name.length === 0) return
+  if (typeof name !== 'string' || name.length === 0 || isUnsafeTomlKey(name)) return
   if (!isPlainMapping(value)) {
     parsed.malformed = true
     return
   }
-  const entry = parsed.marketplaces[name] ?? {}
+  const entry = parsed.marketplaces[name] ?? emptyRecord()
   if (Object.hasOwn(value, 'source_type')) {
     if (value.source_type === 'local' || value.source_type === 'git') entry.sourceType = value.source_type
     else parsed.malformed = true
@@ -559,7 +598,7 @@ function parseSkillsConfigToml(text) {
   let currentProjectKey
   let currentMarketplaceKey
   const setPluginField = (key, field, rawValue) => {
-    if (field !== 'enabled') return
+    if (field !== 'enabled' || isUnsafeTomlKey(key)) return
     const value = parseTomlValue(rawValue)
     if (typeof value !== 'boolean') {
       parsed.malformed = true
@@ -573,6 +612,7 @@ function parseSkillsConfigToml(text) {
     }
   }
   const setMarketplaceField = (name, field, rawValue) => {
+    if (isUnsafeTomlKey(name)) return
     const value = parseTomlValue(rawValue)
     if (value === undefined) {
       parsed.malformed = true
@@ -588,6 +628,11 @@ function parseSkillsConfigToml(text) {
       currentPluginKey = undefined
       currentProjectKey = undefined
       currentMarketplaceKey = undefined
+      if (headerHasUnsafeKey(parts)) {
+        currentConfig = undefined
+        section = 'other'
+        continue
+      }
       if (parts.length === 2 && parts[0] === 'skills' && parts[1] === 'config') {
         currentConfig = {}
         parsed.configs.push(currentConfig)
@@ -604,6 +649,10 @@ function parseSkillsConfigToml(text) {
       currentPluginKey = undefined
       currentProjectKey = undefined
       currentMarketplaceKey = undefined
+      if (headerHasUnsafeKey(parts)) {
+        section = 'other'
+        continue
+      }
       if (parts.length === 1 && parts[0] === 'skills') section = 'skills'
       else if (parts.length === 2 && parts[0] === 'skills' && parts[1] === 'bundled') section = 'skills.bundled'
       else if (parts.length === 1 && parts[0] === 'plugins') section = 'plugins.root'
@@ -650,7 +699,7 @@ function parseSkillsConfigToml(text) {
       setPluginField(currentPluginKey, key, rawValue)
     } else if (section === 'plugins.root') {
       const entryKey = parseTomlKey(key)
-      if (value !== undefined) applyPluginEntry(parsed, entryKey, value)
+      if (value !== undefined && !isUnsafeTomlKey(entryKey)) applyPluginEntry(parsed, entryKey, value)
     } else if (section === 'projects.entry' && currentProjectKey !== undefined) {
       if (key === 'trust_level') {
         if (value === 'trusted' || value === 'untrusted') parsed.projects[currentProjectKey] = value
@@ -658,14 +707,14 @@ function parseSkillsConfigToml(text) {
       }
     } else if (section === 'projects.root') {
       const entryKey = parseTomlKey(key)
-      if (value !== undefined) applyProjectTrustEntry(parsed, entryKey, value)
+      if (value !== undefined && !isUnsafeTomlKey(entryKey)) applyProjectTrustEntry(parsed, entryKey, value)
     } else if (section === 'marketplaces.entry' && currentMarketplaceKey !== undefined) {
       if (key === 'source_type' || key === 'source' || key === 'ref' || key === 'ref_name') {
         setMarketplaceField(currentMarketplaceKey, key, rawValue)
       }
     } else if (section === 'marketplaces.root') {
       const entryKey = parseTomlKey(key)
-      if (value !== undefined) applyMarketplaceEntry(parsed, entryKey, value)
+      if (value !== undefined && !isUnsafeTomlKey(entryKey)) applyMarketplaceEntry(parsed, entryKey, value)
     } else if (section === 'root') {
       if (key === 'projects' && isPlainMapping(value)) {
         for (const [entryKey, entryValue] of Object.entries(value)) applyProjectTrustEntry(parsed, entryKey, entryValue)
@@ -680,7 +729,7 @@ function parseSkillsConfigToml(text) {
 }
 
 function parseRequirementsMarketplaceToml(text) {
-  const out = { restrictSpecified: false, restrictToAllowedSources: undefined, allowedSources: {}, malformed: false }
+  const out = { restrictSpecified: false, restrictToAllowedSources: undefined, allowedSources: emptyRecord(), malformed: false }
   let section = 'root'
   let currentSourceKey
   for (const rawLine of String(text ?? '').split('\n')) {
@@ -689,12 +738,16 @@ function parseRequirementsMarketplaceToml(text) {
     if (line.startsWith('[') && line.endsWith(']')) {
       const parts = parseTomlHeaderKey(line.slice(1, -1))
       currentSourceKey = undefined
+      if (headerHasUnsafeKey(parts)) {
+        section = 'other'
+        continue
+      }
       if (parts.length === 1 && parts[0] === 'marketplaces') section = 'marketplaces'
       else if (parts.length === 2 && parts[0] === 'marketplaces' && parts[1] === 'allowed_sources') section = 'allowed_sources'
       else if (parts.length === 3 && parts[0] === 'marketplaces' && parts[1] === 'allowed_sources') {
         section = 'allowed_source.entry'
         currentSourceKey = parts[2]
-        if (out.allowedSources[currentSourceKey] === undefined) out.allowedSources[currentSourceKey] = {}
+        if (out.allowedSources[currentSourceKey] === undefined) out.allowedSources[currentSourceKey] = emptyRecord()
       } else section = 'other'
       continue
     }
@@ -707,15 +760,16 @@ function parseRequirementsMarketplaceToml(text) {
         out.restrictSpecified = true
         out.restrictToAllowedSources = value
       } else out.malformed = true
-    } else if (section === 'allowed_source.entry' && currentSourceKey !== undefined) {
+    } else if (section === 'allowed_source.entry' && currentSourceKey !== undefined && !isUnsafeTomlKey(currentSourceKey)) {
       if (['source', 'url', 'ref', 'host_pattern', 'path'].includes(key)) {
         if (typeof value === 'string') out.allowedSources[currentSourceKey][key] = value
         else out.malformed = true
       } else if (value === undefined) out.malformed = true
     } else if (section === 'allowed_sources' && value !== undefined) {
       const entryKey = parseTomlKey(key)
+      if (isUnsafeTomlKey(entryKey)) continue
       if (isPlainMapping(value)) {
-        const entry = out.allowedSources[entryKey] ?? {}
+        const entry = out.allowedSources[entryKey] ?? emptyRecord()
         for (const [field, fieldValue] of Object.entries(value)) {
           if (['source', 'url', 'ref', 'host_pattern', 'path'].includes(field) && typeof fieldValue === 'string') entry[field] = fieldValue
           else if (['source', 'url', 'ref', 'host_pattern', 'path'].includes(field)) out.malformed = true
@@ -1000,14 +1054,15 @@ function readRequirementsMarketplacePolicy(options = {}) {
     if (text !== undefined) rawLayers.push(text)
   }
   let restricted = false
-  const allowed = {}
+  const allowed = emptyRecord()
   let malformed = false
   for (const text of rawLayers) {
     const parsed = parseRequirementsMarketplaceToml(text)
     if (parsed.malformed) malformed = true
     if (parsed.restrictSpecified) restricted = parsed.restrictToAllowedSources === true
     for (const [key, fields] of Object.entries(parsed.allowedSources)) {
-      allowed[key] = { ...(allowed[key] ?? {}), ...fields }
+      if (isUnsafeTomlKey(key)) continue
+      allowed[key] = { ...(allowed[key] ?? emptyRecord()), ...fields }
     }
   }
   if (!restricted) return { restricted: false, allowedSources: [], malformed }
@@ -1958,23 +2013,50 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
     requirementsLayers: options.requirementsLayers,
     requirementsPath: options.requirementsPath,
   })
-  const { roots, projectRoot } = discoverSkillRoots(codexHome, cwd, home)
+  const { roots, projectRoot, configProjectRoot } = discoverSkillRoots(codexHome, cwd, home)
+  const codexHomePath = resolve(String(codexHome))
+  const realCodexHome = safeRealpath(codexHomePath)
+  const realCwd = typeof cwd === 'string' && cwd.length > 0 ? safeRealpath(resolve(cwd)) : undefined
+  const realProjectRoot = configProjectRoot !== undefined ? safeRealpath(resolve(configProjectRoot)) : undefined
+  const realAgentsProjectRoot = projectRoot !== undefined ? safeRealpath(resolve(projectRoot)) : undefined
+  const realHome = safeRealpath(resolve(home))
+  const realAdmin = safeRealpath(resolve('/etc/codex/skills'))
+  const boundaryForRoot = (root) => {
+    switch (root.kind) {
+      case 'project-codex':
+        return realProjectRoot ?? realCwd
+      case 'project-agents':
+        return realAgentsProjectRoot ?? realCwd
+      case 'codex-home':
+      case 'system':
+        return realCodexHome
+      case 'home-agents':
+        return realHome
+      case 'admin':
+        return realAdmin
+      default:
+        return realCodexHome
+    }
+  }
   const hostSkills = []
   const seenCanonicalPaths = new Set()
   roots.forEach((root, rootOrder) => {
     if (root.scope === 'System' && (!config.bundledEnabled || options.disableBundledSkills === true)) return
+    const boundary = pathlessHostSkills ? boundaryForRoot(root) : undefined
+    if (pathlessHostSkills && boundary === undefined) return
     const scanned = scanRootSkills(root.path, root.scope)
+    if (pathlessHostSkills && !canonicalPathWithin(boundary, scanned.root)) return
     for (const discoveryPath of scanned.skillFiles) {
       const skill = readHostSkill(discoveryPath, scanned.root, root.scope, rootOrder)
       if (skill === undefined || !skill.productAllowed) continue
+      if (pathlessHostSkills && !canonicalPathWithin(boundary, skill.canonicalPath)) continue
       if (seenCanonicalPaths.has(skill.canonicalPath)) continue
       seenCanonicalPaths.add(skill.canonicalPath)
       hostSkills.push(skill)
     }
   })
-  const realCodexHome = safeRealpath(resolve(String(codexHome)))
   for (const skill of discoverPluginSkills({
-    codexHome: resolve(String(codexHome)),
+    codexHome: codexHomePath,
     config,
     boundary: realCodexHome,
   })) {
@@ -2142,14 +2224,18 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
   for (const row of [...fileRows, ...packageRows]) {
     visibleNameCounts.set(row.name, (visibleNameCounts.get(row.name) ?? 0) + 1)
   }
-  const escapePromptPath = (value) => String(value ?? '')
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
+  let promptEscaped = false
+  const renderPromptText = (value) => {
+    const raw = String(value ?? '')
+    const escaped = escapePromptText(raw)
+    if (escaped !== raw) promptEscaped = true
+    return escaped
+  }
   for (const row of fileRows) {
     if (row.kind === 'host' && pathlessHostSkills) {
       const qualified = (visibleNameCounts.get(row.name) ?? 0) > 1 || isReservedHostReadName(row.name)
-      lines.push(`- ${qualified ? escapePromptPath(hostReadLocator(row)) : row.name}`)
+      const handle = qualified ? hostReadLocator(row) : row.name
+      lines.push(`- ${renderPromptText(handle)}`)
       continue
     }
     let locator
@@ -2168,20 +2254,24 @@ export function buildSkillsCatalog(codexHome, dshSkills = [], options = {}) {
       locator = `${root.name}/${file}`
       usedRoots.add(root.name)
     }
-    lines.push(`- ${row.name}: (file: ${escapePromptPath(locator)})`)
+    lines.push(`- ${renderPromptText(row.name)}: (file: ${renderPromptText(locator)})`)
   }
   for (const row of packageRows) {
-    lines.push(`- ${row.name}: (package: ${row.name})`)
+    const nameText = renderPromptText(row.name)
+    lines.push(`- ${nameText}: (package: ${nameText})`)
   }
 
   let rootLines = rootPlan
     .filter((root) => usedRoots.has(root.name))
-    .map((root) => `- \`${root.name}\` = \`${escapePromptPath(root.value)}\``)
+    .map((root) => `- \`${root.name}\` = \`${renderPromptText(root.value)}\``)
   if (rootLines.length === 0 && !pathlessHostSkills) {
     const systemRoot = join(codexHome, 'skills', '.system')
-    rootLines = [`- \`r0\` = \`${escapePromptPath(systemRoot)}\``]
+    rootLines = [`- \`r0\` = \`${renderPromptText(systemRoot)}\``]
   }
-  const available = lines.length > 0 ? lines.join('\n') : '- (no skills installed)'
+  let available = lines.length > 0 ? lines.join('\n') : '- (no skills installed)'
+  if (promptEscaped) {
+    available += '\n(Escaped entries above use XML character references; decode &lt;, &gt;, &amp;, &#96; and numeric references before using a path. skills.read also accepts escaped package names.)'
+  }
   const hasPackages = packageRows.length > 0
   return { rootLines, available, hasPackages }
 }

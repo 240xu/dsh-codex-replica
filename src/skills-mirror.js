@@ -6,7 +6,7 @@
 // readable); package skills without a path are exported as a SKILL.md file.
 // Only `$CODEX_HOME/skills/.dsh-skills` is owned and cleaned by this module.
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
   existsSync,
   lstatSync,
@@ -21,9 +21,12 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
 export const DSH_SKILLS_MIRROR_DIR = '.dsh-skills'
+export const DSH_SKILLS_MIRROR_TEMP_PREFIX = '.dsh-skills-tmp-'
+export const DSH_SKILLS_CLEANUP_GRACE_MS = 30_000
+const STALE_TEMP_FILE = /^\.SKILL\.md\.\d+\.\d+\.tmp$/
 
 export function dshSkillsMirrorRoot(codexHome) {
   return join(codexHome, 'skills', DSH_SKILLS_MIRROR_DIR)
@@ -61,6 +64,15 @@ export function mirroredSkillDirName(entry) {
   return `package-${safeName}`
 }
 
+function lstatIfExists(path) {
+  try {
+    return lstatSync(path)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
 function removeEntry(path) {
   let info
   try {
@@ -82,50 +94,161 @@ function linkPointsTo(target, realDir) {
   }
 }
 
-function ensureDirectorySymlink(target, realDir) {
-  mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
-  let info
-  try {
-    info = lstatSync(target)
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error
-  }
-  if (info !== undefined) {
-    if (info.isSymbolicLink() && linkPointsTo(target, realDir)) return
-    removeEntry(target)
-  }
-  symlinkSync(realDir, target, 'dir')
+function randomSuffix() {
+  return `${process.pid}-${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`
 }
 
-function ensureMirrorDirectory(target) {
-  let info
-  try {
-    info = lstatSync(target)
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error
-  }
-  if (info !== undefined && (info.isSymbolicLink() || !info.isDirectory())) {
-    removeEntry(target)
-    info = undefined
-  }
-  if (info === undefined) mkdirSync(target, { recursive: true, mode: 0o700 })
+function unmirroredEntries(entries) {
+  return (Array.isArray(entries) ? entries : []).map((entry) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return entry
+    const mapped = { ...entry, unmirrored: true }
+    delete mapped.filePath
+    return mapped
+  })
 }
 
-function writeMirroredFileAtomic(target, content) {
-  mkdirSync(dirname(target), { recursive: true, mode: 0o700 })
+function mirroredContentMatches(dir, content) {
   try {
-    if (readFileSync(target, 'utf8') === content) return
+    return readFileSync(join(dir, 'SKILL.md'), 'utf8') === content
   } catch {
-    // Missing or unreadable existing entry is replaced below.
+    return false
   }
-  const temporary = join(dirname(target), `.${basename(target)}.${process.pid}.${Date.now()}.tmp`)
+}
+
+function publishContentDir(root, targetDir, content) {
+  const existing = lstatIfExists(targetDir)
+  if (existing !== undefined) {
+    if (existing.isDirectory() && !existing.isSymbolicLink() && mirroredContentMatches(targetDir, content)) {
+      return
+    }
+    removeEntry(targetDir)
+  }
+  const temporary = join(root, `${DSH_SKILLS_MIRROR_TEMP_PREFIX}content-${randomSuffix()}`)
+  let temporaryExists = false
   try {
-    writeFileSync(temporary, content, { mode: 0o600 })
-    renameSync(temporary, target)
-  } catch (error) {
-    try { unlinkSync(temporary) } catch { /* ignore */ }
-    throw error
+    mkdirSync(temporary, { mode: 0o700 })
+    temporaryExists = true
+    writeFileSync(join(temporary, 'SKILL.md'), content, { mode: 0o600 })
+    try {
+      renameSync(temporary, targetDir)
+      temporaryExists = false
+      return
+    } catch (error) {
+      const code = error?.code
+      if (code !== 'EEXIST' && code !== 'ENOTEMPTY' && code !== 'EISDIR') throw error
+    }
+    // Another session published the same hashed target (or state changed)
+    // between our lstat and rename. Reuse it when the body matches; otherwise
+    // replace it once and retry.
+    const current = lstatIfExists(targetDir)
+    if (current !== undefined) {
+      if (current.isDirectory() && !current.isSymbolicLink() && mirroredContentMatches(targetDir, content)) {
+        return
+      }
+      removeEntry(targetDir)
+    }
+    renameSync(temporary, targetDir)
+    temporaryExists = false
+  } finally {
+    if (temporaryExists) {
+      try { removeEntry(temporary) } catch { /* best effort */ }
+    }
   }
+}
+
+function ensureDirectorySymlink(root, target, realDir) {
+  const existing = lstatIfExists(target)
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink()) {
+      if (linkPointsTo(target, realDir)) return
+      removeEntry(target)
+    } else if (existing.isDirectory()) {
+      // Never delete another session's valid directory entry to make room for
+      // a symlink; namespaced names make this a genuine collision.
+      if (existsSync(join(target, 'SKILL.md'))) {
+        throw new Error(`skills mirror target collides with an existing directory: ${target}`)
+      }
+      removeEntry(target)
+    } else {
+      removeEntry(target)
+    }
+  }
+  const temporary = join(root, `${DSH_SKILLS_MIRROR_TEMP_PREFIX}symlink-${randomSuffix()}`)
+  let temporaryExists = false
+  let published = false
+  try {
+    symlinkSync(realDir, temporary, 'dir')
+    temporaryExists = true
+    try {
+      renameSync(temporary, target)
+      temporaryExists = false
+      published = true
+    } catch (error) {
+      const code = error?.code
+      if (code !== 'EEXIST' && code !== 'ENOTEMPTY' && code !== 'EISDIR' && code !== 'EPERM') {
+        throw error
+      }
+      const current = lstatIfExists(target)
+      if (current === undefined) {
+        renameSync(temporary, target)
+        temporaryExists = false
+        published = true
+      } else if (current.isSymbolicLink() && linkPointsTo(target, realDir)) {
+        // Another session published the same link; treat as success.
+        published = true
+      } else if (current.isDirectory() && existsSync(join(target, 'SKILL.md'))) {
+        throw new Error(`skills mirror target collides with an existing directory: ${target}`)
+      } else if (!current.isDirectory()) {
+        removeEntry(target)
+        renameSync(temporary, target)
+        temporaryExists = false
+        published = true
+      }
+    }
+    if (!published) {
+      throw new Error(`could not publish skills mirror symlink: ${target}`)
+    }
+  } finally {
+    if (temporaryExists) {
+      try { unlinkSync(temporary) } catch { /* best effort */ }
+    }
+  }
+}
+
+function cleanStaleTempFiles(dir, cutoff) {
+  let names
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (!STALE_TEMP_FILE.test(name)) continue
+    const path = join(dir, name)
+    try {
+      const info = lstatSync(path)
+      if (!info.isFile() || info.isSymbolicLink()) continue
+      if (info.mtimeMs <= cutoff) removeEntry(path)
+    } catch {
+      // Best effort: keep entries whose state cannot be inspected safely.
+    }
+  }
+}
+
+function containsNestedSkill(dir, depth = 0) {
+  if (depth > 8) return false
+  let entries
+  try {
+    entries = readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue
+    if (entry.isFile() && entry.name === 'SKILL.md') return true
+    if (entry.isDirectory() && containsNestedSkill(join(dir, entry.name), depth + 1)) return true
+  }
+  return false
 }
 
 /**
@@ -135,10 +258,9 @@ function writeMirroredFileAtomic(target, content) {
  * `unmirrored: true`.
  */
 export function mirrorDshSkills(codexHome, entries = []) {
+  const input = Array.isArray(entries) ? entries : []
   if (typeof codexHome !== 'string' || codexHome.length === 0) {
-    return (Array.isArray(entries) ? entries : []).map((entry) => (
-      entry && typeof entry === 'object' && (entry.filePath === undefined) ? { ...entry, unmirrored: true } : entry
-    ))
+    return unmirroredEntries(input)
   }
   const root = dshSkillsMirrorRoot(codexHome)
   const rootResolved = resolve(root)
@@ -150,57 +272,72 @@ export function mirrorDshSkills(codexHome, entries = []) {
     else if (!rootInfo.isDirectory()) throw new Error(`skills mirror root is not a directory: ${root}`)
   } catch (error) {
     if (error?.code !== 'ENOENT') {
-      // Fail closed to package fallback rather than touching an unsafe root.
-      return (Array.isArray(entries) ? entries : []).map((entry) => (
-        entry && typeof entry === 'object' ? { ...entry, unmirrored: true } : entry
-      ))
+      // Fail closed to package fallback rather than touching an unsafe root or
+      // exposing an unmirrored host path.
+      return unmirroredEntries(input)
     }
   }
   try {
     mkdirSync(root, { recursive: true, mode: 0o700 })
   } catch {
-    return (Array.isArray(entries) ? entries : []).map((entry) => (
-      entry && typeof entry === 'object' ? { ...entry, unmirrored: true } : entry
-    ))
+    return unmirroredEntries(input)
   }
+  const rootReal = realSourceDir(root)
   const desired = new Set()
+  const protectedNames = new Set()
   const mapped = []
-  for (const entry of Array.isArray(entries) ? entries : []) {
-    if (entry === null || typeof entry !== 'object' || typeof entry.name !== 'string' || entry.name.length === 0) {
+  for (const entry of input) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.name !== 'string' || entry.name.length === 0) {
       mapped.push(entry)
       continue
     }
-    const rawSourceDir = typeof entry.filePath === 'string' && entry.filePath.length > 0
-      ? resolve(dirname(entry.filePath))
-      : undefined
-    const sourceDir = rawSourceDir === undefined ? undefined : realSourceDir(rawSourceDir)
-    const sourceInsideRoot = sourceDir !== undefined
-      && (sourceDir === rootResolved || sourceDir.startsWith(`${rootResolved}${sep}`))
-    const safeName = sourceInsideRoot ? basename(sourceDir) : mirroredSkillDirName(entry)
-    const targetDir = join(root, safeName)
     const mappedEntry = { ...entry }
+    const rawPath = typeof entry.filePath === 'string' && entry.filePath.length > 0
+      ? entry.filePath
+      : undefined
+    const sourceDir = rawPath === undefined ? undefined : realSourceDir(resolve(dirname(rawPath)))
+    let insideBase
+    if (sourceDir !== undefined) {
+      if (sourceDir === rootResolved || sourceDir === rootReal) insideBase = sourceDir
+      else if (sourceDir.startsWith(`${rootReal}${sep}`)) insideBase = rootReal
+      else if (sourceDir.startsWith(`${rootResolved}${sep}`)) insideBase = rootResolved
+    }
+    const isSelfSource = sourceDir !== undefined && (sourceDir === rootResolved || sourceDir === rootReal)
+    const isDirectChildSource = insideBase !== undefined && !isSelfSource && dirname(sourceDir) === insideBase
+    const safeName = isDirectChildSource ? basename(sourceDir) : mirroredSkillDirName(entry)
+    const targetDir = join(root, safeName)
     try {
-      if (typeof entry.filePath === 'string' && entry.filePath.length > 0) {
-        const realDir = realSourceDir(dirname(entry.filePath))
-        const sourceFile = join(realDir, basename(entry.filePath) || 'SKILL.md')
-        if (existsSync(sourceFile)) {
-          if (realDir === resolve(targetDir)) {
-            mappedEntry.filePath = join(targetDir, basename(entry.filePath) || 'SKILL.md')
-            desired.add(safeName)
-          } else if (!realDir.startsWith(`${rootResolved}${sep}`)) {
-            ensureDirectorySymlink(targetDir, realDir)
-            mappedEntry.filePath = join(targetDir, basename(entry.filePath) || 'SKILL.md')
-            desired.add(safeName)
-          }
-        } else {
+      if (rawPath !== undefined) {
+        const sourceFile = join(sourceDir, basename(rawPath) || 'SKILL.md')
+        if (!existsSync(sourceFile)) {
           delete mappedEntry.filePath
           mappedEntry.unmirrored = true
+        } else if (insideBase !== undefined) {
+          if (isDirectChildSource && realSourceDir(targetDir) === sourceDir) {
+            mappedEntry.filePath = join(targetDir, basename(rawPath) || 'SKILL.md')
+            desired.add(safeName)
+          } else {
+            // Never create a self symlink or map nested sources inside the
+            // mirror. Protect nested source directories from this call's
+            // cleanup so rejecting the entry does not delete its files.
+            if (!isSelfSource) {
+              for (const base of new Set([rootResolved, rootReal])) {
+                if (sourceDir === base || !sourceDir.startsWith(`${base}${sep}`)) continue
+                const top = relative(base, sourceDir).split(sep)[0]
+                if (top.length > 0) protectedNames.add(top)
+              }
+            }
+            delete mappedEntry.filePath
+            mappedEntry.unmirrored = true
+          }
+        } else {
+          ensureDirectorySymlink(root, targetDir, sourceDir)
+          mappedEntry.filePath = join(targetDir, basename(rawPath) || 'SKILL.md')
+          desired.add(safeName)
         }
       } else if (typeof entry.content === 'string') {
-        ensureMirrorDirectory(targetDir)
-        const targetFile = join(targetDir, 'SKILL.md')
-        writeMirroredFileAtomic(targetFile, entry.content)
-        mappedEntry.filePath = targetFile
+        publishContentDir(root, targetDir, entry.content)
+        mappedEntry.filePath = join(targetDir, 'SKILL.md')
         desired.add(safeName)
       } else {
         mappedEntry.unmirrored = true
@@ -215,23 +352,47 @@ export function mirrorDshSkills(codexHome, entries = []) {
   }
   try {
     if (existsSync(root)) {
+      const cutoff = Date.now() - DSH_SKILLS_CLEANUP_GRACE_MS
       for (const name of readdirSync(root)) {
-        if (desired.has(name)) continue
+        if (desired.has(name)) {
+          const target = join(root, name)
+          try {
+            const info = lstatSync(target)
+            if (info.isDirectory() && !info.isSymbolicLink()) cleanStaleTempFiles(target, cutoff)
+          } catch {
+            // Keep entries whose state cannot be inspected safely.
+          }
+          continue
+        }
+        if (protectedNames.has(name)) continue
         const target = join(root, name)
         try {
           const info = lstatSync(target)
-          if (info.isFile() && /^\.SKILL\.md\.\d+\.\d+\.tmp$/.test(name)) {
-            removeEntry(target)
+          if (info.isFile() && STALE_TEMP_FILE.test(name)) {
+            if (info.mtimeMs <= cutoff) removeEntry(target)
+            continue
+          }
+          if (name.startsWith(DSH_SKILLS_MIRROR_TEMP_PREFIX)) {
+            // Temporary/uncommitted entries are skipped while fresh so a
+            // concurrent creator is never raced; stale leftovers are reaped.
+            if (info.mtimeMs <= cutoff) removeEntry(target)
             continue
           }
           // Sessions sharing one CODEX_HOME may have different skill sets.
           // Keep valid entries that this snapshot does not know about; only
           // prune entries that are clearly broken (dangling links or mirror
-          // directories without a SKILL.md).
+          // directories without a SKILL.md) and respect the grace window for
+          // real directories that may still be under construction.
           if (info.isSymbolicLink()) {
             if (!existsSync(target) || !existsSync(join(target, 'SKILL.md'))) removeEntry(target)
-          } else if (info.isDirectory() && !existsSync(join(target, 'SKILL.md'))) {
-            removeEntry(target)
+          } else if (info.isDirectory()) {
+            if (existsSync(join(target, 'SKILL.md'))) {
+              cleanStaleTempFiles(target, cutoff)
+            } else if (containsNestedSkill(target)) {
+              // Keep nested skill sources/directories owned by another session.
+            } else if (info.mtimeMs <= cutoff) {
+              removeEntry(target)
+            }
           }
         } catch {
           // Keep entries whose state cannot be inspected safely.

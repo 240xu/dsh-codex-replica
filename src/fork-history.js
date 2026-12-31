@@ -33,6 +33,8 @@ const MAX_ALIAS_FILES = 512
 const MAX_PERSISTED_STRING_CHARS = 32 * 1024
 const MAX_PERSISTED_BYTES = 512 * 1024
 const STORE_FILE_PATTERN = /^[0-9a-f]{64}\.json$/
+const NEGATIVE_TTL_MS = 5000
+const MAX_NEGATIVE_ENTRIES = 512
 const requestInputs = new Map()
 const responseToolItems = new Map()
 // Every child or alias key mapped to its snapshot.
@@ -40,6 +42,7 @@ const childForks = new Map()
 // Distinct children in FIFO order. Aliases attach to one child entry and never
 // consume additional cache slots.
 const childForkPrimaries = new Map()
+const childForkMisses = new Map()
 
 function trimMap(map) {
   while (map.size > MAX_ENTRIES) {
@@ -107,11 +110,11 @@ function exceedsPersistedLimits(value, depth = 0) {
   return false
 }
 
-function serializeSnapshotRecord(key, snapshot) {
+function serializeSnapshotRecord(key, snapshot, createdAt = Date.now()) {
   if (exceedsPersistedLimits(snapshot, 0)) return undefined
   let text
   try {
-    text = JSON.stringify({ version: STORE_VERSION, childId: key, createdAt: Date.now(), snapshot })
+    text = JSON.stringify({ version: STORE_VERSION, childId: key, createdAt, snapshot })
   } catch {
     return undefined
   }
@@ -209,9 +212,9 @@ function pruneChildForkStore(now = Date.now()) {
   }
 }
 
-function persistChildForkSnapshot(key, snapshot) {
+function persistChildForkSnapshot(key, snapshot, createdAt = Date.now()) {
   const file = forkSnapshotPath(key)
-  const text = serializeSnapshotRecord(key, snapshot)
+  const text = serializeSnapshotRecord(key, snapshot, createdAt)
   if (text === undefined) {
     // Do not keep stale history for this child; memory still has the snapshot.
     removeStoreFile(file)
@@ -251,7 +254,12 @@ function readSnapshotRecord(primary) {
   const record = readFreshRecord(forkSnapshotPath(primary))
   if (record === undefined) return undefined
   if (record.version !== STORE_VERSION || record.childId !== primary) return undefined
-  return sanitizeSnapshot(record.snapshot)
+  const snapshot = sanitizeSnapshot(record.snapshot)
+  if (snapshot === undefined) return undefined
+  const createdAt = typeof record.createdAt === 'number' && Number.isFinite(record.createdAt)
+    ? record.createdAt
+    : Date.now()
+  return { snapshot, createdAt }
 }
 
 function readAliasRecord(alias) {
@@ -264,15 +272,15 @@ function readAliasRecord(alias) {
 
 function loadChildForkFromStore(key) {
   const direct = readSnapshotRecord(key)
-  if (direct !== undefined) return { primary: key, snapshot: direct }
+  if (direct !== undefined) return { primary: key, snapshot: direct.snapshot, createdAt: direct.createdAt }
   const target = readAliasRecord(key)
   if (target === undefined) return undefined
-  const snapshot = readSnapshotRecord(target)
-  if (snapshot === undefined) {
+  const snapshotRecord = readSnapshotRecord(target)
+  if (snapshotRecord === undefined) {
     removeStoreFile(forkAliasPath(key))
     return undefined
   }
-  return { primary: target, snapshot }
+  return { primary: target, snapshot: snapshotRecord.snapshot, createdAt: snapshotRecord.createdAt }
 }
 
 function trimChildForks() {
@@ -288,13 +296,50 @@ function trimChildForks() {
   }
 }
 
-function rememberChildFork(primary, snapshot, extraKey) {
+function expireChildFork(primary) {
+  const entry = childForkPrimaries.get(primary)
+  if (entry === undefined) return
+  childForkPrimaries.delete(primary)
+  for (const key of entry.aliases) {
+    if (childForks.get(key) === entry.snapshot) childForks.delete(key)
+  }
+  if (childForks.get(primary) === entry.snapshot) childForks.delete(primary)
+}
+
+function negativeMissActive(key, now = Date.now()) {
+  const until = childForkMisses.get(key)
+  if (until === undefined) return false
+  if (until <= now) {
+    childForkMisses.delete(key)
+    return false
+  }
+  childForkMisses.delete(key)
+  childForkMisses.set(key, until)
+  return true
+}
+
+function rememberNegativeMiss(key, now = Date.now()) {
+  childForkMisses.delete(key)
+  childForkMisses.set(key, now + NEGATIVE_TTL_MS)
+  while (childForkMisses.size > MAX_NEGATIVE_ENTRIES) {
+    const oldest = childForkMisses.keys().next().value
+    if (oldest === undefined) break
+    childForkMisses.delete(oldest)
+  }
+}
+
+function clearNegativeMiss(key) {
+  childForkMisses.delete(key)
+}
+
+function rememberChildFork(primary, snapshot, extraKey, createdAt = Date.now()) {
   let entry = childForkPrimaries.get(primary)
   if (entry !== undefined) {
     entry.snapshot = snapshot
+    entry.createdAt = createdAt
     childForkPrimaries.delete(primary)
   } else {
-    entry = { snapshot, aliases: new Set() }
+    entry = { snapshot, aliases: new Set(), createdAt }
   }
   childForkPrimaries.set(primary, entry)
   entry.aliases.add(primary)
@@ -387,8 +432,10 @@ export function captureChildForkSnapshot({
     if (primary === key) continue
     if (entry.aliases.delete(key) && childForks.get(key) === entry.snapshot) childForks.delete(key)
   }
-  rememberChildFork(key, snapshot)
-  persistChildForkSnapshot(key, snapshot)
+  const createdAt = Date.now()
+  clearNegativeMiss(key)
+  rememberChildFork(key, snapshot, undefined, createdAt)
+  persistChildForkSnapshot(key, snapshot, createdAt)
 }
 
 export function aliasChildFork(aliasId, childId) {
@@ -396,12 +443,14 @@ export function aliasChildFork(aliasId, childId) {
   const alias = String(aliasId)
   if (alias.length === 0 || alias === String(childId)) return
   const childKey = String(childId)
+  clearNegativeMiss(alias)
+  clearNegativeMiss(childKey)
   let primary = primaryInMemory(childKey)
   if (primary === undefined) {
     const loaded = loadChildForkFromStore(childKey)
     if (loaded !== undefined) {
       primary = loaded.primary
-      rememberChildFork(primary, loaded.snapshot, childKey)
+      rememberChildFork(primary, loaded.snapshot, childKey, loaded.createdAt)
     }
   }
   if (primary === undefined) return
@@ -424,10 +473,20 @@ export function lookupChildFork(childSessionId) {
   const key = String(childSessionId)
   if (key.length === 0) return undefined
   const cached = childForks.get(key)
-  if (cached !== undefined) return cached
+  if (cached !== undefined) {
+    const primary = primaryInMemory(key)
+    const entry = primary === undefined ? undefined : childForkPrimaries.get(primary)
+    if (entry === undefined || Date.now() - entry.createdAt <= FORK_STORE_TTL_MS) return cached
+    expireChildFork(primary)
+  }
+  if (negativeMissActive(key)) return undefined
   const loaded = loadChildForkFromStore(key)
-  if (loaded === undefined) return undefined
-  rememberChildFork(loaded.primary, loaded.snapshot, key)
+  if (loaded === undefined) {
+    rememberNegativeMiss(key)
+    return undefined
+  }
+  clearNegativeMiss(key)
+  rememberChildFork(loaded.primary, loaded.snapshot, key, loaded.createdAt)
   return loaded.snapshot
 }
 
@@ -440,6 +499,7 @@ export function resetForkHistoryForTests() {
   responseToolItems.clear()
   childForks.clear()
   childForkPrimaries.clear()
+  childForkMisses.clear()
 }
 
 export function resetForkHistoryPersistenceForTests() {

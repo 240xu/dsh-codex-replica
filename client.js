@@ -7,6 +7,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const NS = 'codex-replica.settings'
+    const MAX_BRIDGE_BINDINGS = 32
     const zh = {
       nav: 'Codex Replica',
       title: 'Codex Replica 供应商桥接',
@@ -98,6 +99,9 @@ window.__ModuleLoader__.load({
       errorSubscriptionTransport: '订阅认证只能使用 Responses 协议整形。',
       errorCredentialModeInvalid: '凭证方式无效，请选择 Bearer、来源请求头或无认证。',
       errorFields: '无法保存配置，请检查标出的字段。',
+      errorConflict: '配置已被其他页面或外部修改，请重新加载后再保存。',
+      errorModelsEmpty: '已启用的绑定至少需要选择一个模型（或将模型留空以接入全部）。',
+      errorTooManyBindings: '最多只能保存 32 个绑定。',
     }
     const en = {
       nav: 'Codex Replica',
@@ -190,6 +194,9 @@ window.__ModuleLoader__.load({
       errorSubscriptionTransport: 'Subscription auth requires the Responses shaping transport.',
       errorCredentialModeInvalid: 'Invalid credential mode; choose Bearer, source headers, or no auth.',
       errorFields: 'Could not save. Check the highlighted fields.',
+      errorConflict: 'The configuration was changed by another page or externally; reload before saving.',
+      errorModelsEmpty: 'An enabled binding needs at least one model (or leave models unset to expose all).',
+      errorTooManyBindings: 'At most 32 bindings can be saved.',
     }
     const css = `
       .crb-page{box-sizing:border-box;display:flex;flex-direction:column;gap:20px;max-width:720px;min-width:0;color:var(--dsw-alias-label-primary)}
@@ -375,6 +382,7 @@ window.__ModuleLoader__.load({
     function derivedBindingPatch(source, sourceId, bindings, index) {
       const subscription = isSubscriptionSource(source, sourceId)
       const auth = subscription ? 'subscription' : 'api-key'
+      const sourceModels = Array.isArray(source?.models) ? source.models : []
       const transport = subscription
         ? 'responses'
         : (source?.transport === 'chat-completions' || source?.transport === 'forward' ? 'chat-completions' : 'responses')
@@ -422,7 +430,7 @@ window.__ModuleLoader__.load({
         skillsInstructions: true,
         deferTools: true,
         enabled: subscription,
-        models: subscription ? undefined : [],
+        models: subscription || sourceModels.length === 0 ? undefined : [],
       }
     }
     function modelSummary(t, binding, models) {
@@ -519,6 +527,16 @@ window.__ModuleLoader__.load({
       if (match) return fieldError(Number(match[1]), 'transport', 'errorSubscriptionTransport')
       match = /^bindings\[(\d+)\]\.credentialMode must be /.exec(message)
       if (match) return fieldError(Number(match[1]), 'credentialMode', 'errorCredentialModeInvalid')
+      match = /^bindings\[(\d+)\]\.models must not be empty when enabled$/.exec(message)
+      if (match) return { message: t('errorModelsEmpty'), field: null }
+      match = /^at most \d+ bindings are allowed$/.exec(message)
+      if (match) return { message: t('errorTooManyBindings'), field: null }
+      match = /^an adapter for provider "(.+)" is already registered$/.exec(message)
+      if (match) {
+        const index = bindings.findIndex((binding) => binding?.provider === match[1])
+        if (index >= 0) return fieldError(index, 'provider', 'errorProviderReserved')
+        return { message: t('errorProviderReserved'), field: null }
+      }
       return { message, field: null }
     }
     const SHAPING_FIELDS = [
@@ -536,7 +554,7 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState({
         loading: true, error: null, fieldError: null, saving: false, saved: false, dirty: false,
         writable: false, bindings: [], sources: [], account: null, revision: 0, confirmRemove: null,
-        advancedOpen: {}, modelsOpen: {},
+        advancedOpen: {}, modelsOpen: {}, serverRevision: null,
       })
       const fetchBridge = React.useCallback(() => {
         return fetch('/api/codex-replica/bridge', { credentials: 'same-origin', headers: { accept: 'application/json' } })
@@ -562,6 +580,7 @@ window.__ModuleLoader__.load({
               bindings: Array.isArray(payload.bindings) ? payload.bindings : [],
               sources: Array.isArray(payload.sources) ? payload.sources : [],
               account: payload.account ?? null,
+              serverRevision: typeof payload.revision === 'string' ? payload.revision : null,
               error: null,
               fieldError: null,
               dirty: false,
@@ -703,6 +722,7 @@ window.__ModuleLoader__.load({
       const add = () => {
         setState((previous) => {
           if (!previous.writable || previous.saving) return previous
+          if (previous.bindings.length >= MAX_BRIDGE_BINDINGS) return previous
           return {
             ...previous,
             bindings: [...previous.bindings, defaultBinding(previous.bindings)],
@@ -755,17 +775,25 @@ window.__ModuleLoader__.load({
         if (!state.writable || state.saving) return
         const submitted = state.bindings
         const submittedRevision = state.revision
+        const expectedRevision = typeof state.serverRevision === 'string' ? state.serverRevision : undefined
         const noticeToken = ++saveNoticeToken
         setState((previous) => ({ ...previous, saving: true, error: null, fieldError: null, saved: false }))
         try {
+          const requestBody = { bindings: submitted }
+          if (expectedRevision !== undefined) requestBody.expectedRevision = expectedRevision
           const response = await fetch('/api/codex-replica/bridge', {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ bindings: submitted }),
+            body: JSON.stringify(requestBody),
           })
           const payload = await response.json().catch(() => ({}))
-          if (!response.ok || payload.ok === false) throw new Error(payload.error || `HTTP ${response.status}`)
+          if (!response.ok || payload.ok === false) {
+            const requestError = new Error(payload.error || `HTTP ${response.status}`)
+            requestError.status = response.status
+            requestError.code = payload.code
+            throw requestError
+          }
           let refreshed
           try {
             refreshed = await fetchBridge()
@@ -791,6 +819,9 @@ window.__ModuleLoader__.load({
                   : Array.isArray(payload.bindings) ? payload.bindings : previous.bindings,
                 sources: Array.isArray(refreshed.sources) ? refreshed.sources : previous.sources,
                 account: refreshed.account !== undefined ? refreshed.account : (previous.account ?? null),
+                serverRevision: typeof refreshed.revision === 'string'
+                  ? refreshed.revision
+                  : (typeof payload.revision === 'string' ? payload.revision : previous.serverRevision),
                 revision: previous.revision + 1,
               }
             }
@@ -803,6 +834,7 @@ window.__ModuleLoader__.load({
               saved: true,
               bindings,
               sources: previous.sources.filter((source) => !ownProviders.has(source.id)),
+              serverRevision: typeof payload.revision === 'string' ? payload.revision : previous.serverRevision,
               revision: previous.revision + 1,
             }
           })
@@ -816,6 +848,15 @@ window.__ModuleLoader__.load({
             }, 4000)
           }
         } catch (error) {
+          if (error?.status === 409 || error?.code === 'CONFLICT') {
+            setState((previous) => ({
+              ...previous,
+              saving: false,
+              error: t('errorConflict'),
+              fieldError: null,
+            }))
+            return
+          }
           const raw = error.message || String(error)
           const decoded = decodeBridgeError(raw, t, submitted)
           const fieldError = decoded.field === null
@@ -1125,7 +1166,7 @@ window.__ModuleLoader__.load({
                     )
                   )
                 }),
-                  h('button', { className: 'crb-add', type: 'button', disabled: locked, onClick: add }, t('add'))),
+                  h('button', { className: 'crb-add', type: 'button', disabled: locked || state.bindings.length >= MAX_BRIDGE_BINDINGS, onClick: add }, t('add'))),
                 h('div', { className: 'crb-footer' },
                   h('span', { className: `crb-status ${statusClass}`.trim(), role: state.error ? 'alert' : 'status', 'aria-live': state.error ? 'assertive' : 'polite' }, statusText),
                   h('div', { className: 'crb-footerActions' },

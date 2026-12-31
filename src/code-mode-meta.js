@@ -15,10 +15,12 @@ import {
 import { getMcpServerInstructions } from './mcp-state.js'
 import { OFFICIAL_SKILLS_CODE_MODE_METADATA } from './skills-tools.js'
 import {
+  isMcpLoaderName,
   isMcpResourceToolName,
   isMcpToolName,
   mcpCodeModeMetadata,
   mcpModelToolName,
+  parseMcpLoaderName,
   parseMcpToolName,
   resourceCodeModeMetadata,
 } from './mcp-tools.js'
@@ -138,6 +140,10 @@ export function resolveNamespaceDescriptions(config = {}) {
 
 export function namespaceForCodeModeName(name) {
   if (typeof name !== 'string' || name.length === 0) return { namespace: 'functions' }
+  if (isMcpLoaderName(name)) {
+    const parsed = parseMcpLoaderName(name)
+    if (parsed !== undefined) return { namespace: parsed.namespace, server: parsed.server }
+  }
   if (isMcpToolName(name)) {
     const parsed = parseMcpToolName(name)
     if (parsed !== undefined) return { namespace: parsed.namespace, server: parsed.server }
@@ -219,11 +225,14 @@ export function resolveCodeModeToolMeta({
   prefixes,
   builtinNamespaces,
 }) {
-  const isMcp = isMcpToolName(dshName)
+  const loader = isMcpLoaderName(dshName)
+  const isMcp = isMcpToolName(dshName) || loader
   const exposedName = CODEX_NESTED_TOOL_NAME_MAP.get(dshName)
-    ?? (isMcp ? (mcpModelToolName(dshName) ?? dshName) : dshName)
+    ?? (isMcp ? (loader ? dshName : (mcpModelToolName(dshName) ?? dshName)) : dshName)
   const rawDescription = String(description ?? '')
-  const mcpParsed = isMcp ? parseMcpToolName(dshName) : undefined
+  const mcpParsed = loader
+    ? parseMcpLoaderName(dshName, config?.knownMcpServers)
+    : (isMcp ? parseMcpToolName(dshName, config?.knownMcpServers) : undefined)
   const { namespace, server } = mcpParsed !== undefined
     ? { namespace: mcpParsed.namespace, server: mcpParsed.server }
     : namespaceForCodeModeName(exposedName)
@@ -250,7 +259,9 @@ export function resolveCodeModeToolMeta({
       name: dshName,
       description: rawDescription,
       server: parsed?.server,
-      instructions: getMcpServerInstructions(parsed?.server),
+      instructions: (typeof config?.mcpServerInstructions?.[parsed?.server] === 'string'
+        ? config.mcpServerInstructions[parsed.server]
+        : getMcpServerInstructions(parsed?.server)),
       inputSchema: tool?.parameters,
       outputSchema: mcpOutputSchemaOf(tool),
     })

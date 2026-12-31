@@ -17,7 +17,7 @@ import {
   resolveCodeModeToolMeta,
   resolveDescriptionPrefixes,
 } from './code-mode-meta.js'
-import { isMcpToolName } from './mcp-tools.js'
+import { isMcpLoaderName, isMcpToolName } from './mcp-tools.js'
 import { canonicalizeToolSpec } from './tool-search-output.js'
 import {
   applyV2SpawnToolSpec,
@@ -340,7 +340,7 @@ export function codeModeExecEntries(tools, config, skillsToolsVisible, context =
     if (typeof dshName !== 'string' || dshName.length === 0) continue
     if (CODEX_NESTED_BLOCKED_TOOLS.has(dshName)) continue
     if ((dshName === 'skills__list' || dshName === 'skills__read') && !skillsToolsVisible) continue
-    if (dshName.startsWith('mcp__') && deferredMcp) continue
+    if (dshName.startsWith('mcp__') && deferredMcp && !isMcpLoaderName(dshName)) continue
     const resolved = resolveCodeModeToolMeta({
       dshName,
       description: tool.description,

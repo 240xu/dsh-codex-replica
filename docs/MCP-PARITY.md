@@ -208,6 +208,8 @@ malformed/extra-field block variants, audio/image payload edge variants,
   replay, and Code Mode media output;
   `tests/mcp-host-bridge.test.js` covers the scoped codec/listResources
   patches, Ajv compile fallback, redaction helper, and reload idempotence.
+  These `tests/` files exist only in the source repository and are not
+  included in the npm package.
   `package.json` exposes all MCP differential scenarios as
   `npm run test:parity:mcp`.
 

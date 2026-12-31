@@ -26,7 +26,15 @@ const SENSITIVE_KEY_NAMES = new Set([
   'apikeyvalue',
   'secret',
   'secretkey',
+  'secretaccesskey',
   'clientsecret',
+  'privatekey',
+  'signingkey',
+  'encryptionkey',
+  'masterkey',
+  'accesskey',
+  'accesskeyid',
+  'keyid',
   'token',
   'authtoken',
   'accesstoken',
@@ -39,39 +47,232 @@ const SENSITIVE_KEY_NAMES = new Set([
   'cookie',
   'setcookie',
 ])
+const SENSITIVE_KEY_SUFFIXES = [
+  'apikey',
+  'secret',
+  'token',
+  'password',
+  'passwd',
+  'credential',
+  'credentials',
+  'authorization',
+  'cookie',
+  'privatekey',
+  'signingkey',
+  'encryptionkey',
+  'masterkey',
+  'accesskey',
+  'accesskeyid',
+  'keyid',
+]
+const TOKEN_COUNTER_WORDS = new Set([
+  'max',
+  'min',
+  'input',
+  'output',
+  'context',
+  'prompt',
+  'completion',
+  'total',
+  'cached',
+  'cache',
+  'reasoning',
+  'budget',
+  'buffer',
+  'threshold',
+  'limit',
+  'compact',
+  'auto',
+  'window',
+  'used',
+  'remaining',
+])
+export const REDACTED_VALUE = '[REDACTED]'
 const CREDENTIAL_MODES = new Set(['bearer', 'source-headers', 'none'])
 
 function normalizedKey(key) {
   return String(key).toLowerCase().replace(/[^a-z0-9]/g, '')
 }
 
-function isSensitiveKey(key) {
+function keyTokens(key) {
+  return String(key)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Za-z])([0-9]+)/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((token) => token.toLowerCase())
+}
+
+export function isSensitiveKey(key) {
   const normalized = normalizedKey(key)
   if (normalized.length === 0) return false
   if (SENSITIVE_KEY_NAMES.has(normalized)) return true
   if (normalized === 'header' || normalized.endsWith('headers')) return true
-  for (const suffix of [
-    'apikey',
-    'secret',
-    'token',
-    'password',
-    'passwd',
-    'credential',
-    'credentials',
-    'authorization',
-    'cookie',
-  ]) {
-    if (normalized.endsWith(suffix)) return true
+  const withoutTrailingDigits = normalized.replace(/[0-9]+$/, '')
+  for (const suffix of SENSITIVE_KEY_SUFFIXES) {
+    if (withoutTrailingDigits.endsWith(suffix)) return true
+  }
+  const tokens = keyTokens(key)
+  while (tokens.length > 0 && /^[0-9]+$/.test(tokens[tokens.length - 1])) tokens.pop()
+  if (tokens.length > 0 && tokens[tokens.length - 1] === 'key') return true
+  if (withoutTrailingDigits.endsWith('tokens')) {
+    const prefix = tokens.slice(0, -1)
+    if (!prefix.some((token) => TOKEN_COUNTER_WORDS.has(token))) return true
   }
   return false
 }
 
-function sanitizeString(value) {
-  return value.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s@]+(?::[^/\s@]*)?)@/gi, '$1[REDACTED]@')
+export function isSensitiveQueryName(name) {
+  if (isSensitiveKey(name)) return true
+  const normalized = normalizedKey(name)
+  return normalized === 'sig' || normalized === 'signature' || normalized.endsWith('signature')
+}
+
+const URL_SCHEME_USERINFO = /(\b[a-z][a-z0-9+.-]*:\/\/)([^/\s@]+(?::[^/\s@]*)?)@/gi
+const SCHEMELESS_USERINFO = /^(\s*)([^\s/@:]+:[^\s/@]+)@(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::\d+)?((?:\/.*)?)(\s*)$/
+
+/**
+ * Mask URL userinfo (scheme URLs and schemeless proxy URLs) for settings
+ * responses. This never mutates or replaces persisted config values.
+ */
+export function redactSensitiveString(value) {
+  if (typeof value !== 'string' || !value.includes('@')) return value
+  const schemeRedacted = value.replace(URL_SCHEME_USERINFO, `$1${REDACTED_VALUE}@`)
+  if (schemeRedacted !== value) return schemeRedacted
+  const match = SCHEMELESS_USERINFO.exec(schemeRedacted)
+  if (match !== null) {
+    return `${match[1]}${REDACTED_VALUE}@${match[3]}${match[4]}${match[5]}`
+  }
+  return schemeRedacted
+}
+
+/**
+ * Mask sensitive query-parameter values in a URL for display. URLs without
+ * sensitive parameters are returned unchanged to avoid canonicalizing them.
+ */
+export function redactSensitiveUrl(value) {
+  if (typeof value !== 'string') return value
+  let parsed
+  try {
+    parsed = new URL(value)
+  } catch {
+    return redactSensitiveString(value)
+  }
+  let sensitive = false
+  for (const name of parsed.searchParams.keys()) {
+    if (isSensitiveQueryName(name)) {
+      sensitive = true
+      break
+    }
+  }
+  if (!sensitive) return value
+  for (const name of [...new Set(parsed.searchParams.keys())]) {
+    if (isSensitiveQueryName(name)) parsed.searchParams.set(name, REDACTED_VALUE)
+  }
+  return parsed.toString().replaceAll('%5BREDACTED%5D', REDACTED_VALUE)
+}
+
+function redactValueForResponse(value, seen = new WeakSet()) {
+  if (typeof value === 'string') return redactSensitiveString(value)
+  if (value === null || typeof value !== 'object') return value
+  if (seen.has(value)) return undefined
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value.map((entry) => redactValueForResponse(entry, seen)).filter((entry) => entry !== undefined)
+    }
+    const output = {}
+    for (const [key, entry] of Object.entries(value)) {
+      if (key === 'baseURL' || key === 'endpoint') {
+        output[key] = typeof entry === 'string' ? redactSensitiveUrl(entry) : redactValueForResponse(entry, seen)
+        continue
+      }
+      output[key] = redactValueForResponse(entry, seen)
+    }
+    return output
+  } finally {
+    seen.delete(value)
+  }
+}
+
+/** Return a settings-safe copy of a normalized binding without mutating it. */
+export function redactBindingForResponse(binding) {
+  if (binding === null || typeof binding !== 'object' || Array.isArray(binding)) return binding
+  return redactValueForResponse(binding)
+}
+
+function restoreFieldValue(incoming, current, redact) {
+  if (typeof incoming === 'string') {
+    if (
+      typeof current === 'string'
+      && incoming !== current
+      && incoming.includes(REDACTED_VALUE)
+      && redact(current) === incoming
+    ) {
+      return current
+    }
+    return incoming
+  }
+  if (Array.isArray(incoming)) {
+    return incoming.map((entry, index) => restoreFieldValue(
+      entry,
+      Array.isArray(current) ? current[index] : undefined,
+      redact,
+    ))
+  }
+  if (incoming !== null && typeof incoming === 'object') {
+    const output = {}
+    for (const [key, entry] of Object.entries(incoming)) {
+      const currentEntry = current !== null && typeof current === 'object' && !Array.isArray(current)
+        ? current[key]
+        : undefined
+      output[key] = restoreFieldValue(entry, currentEntry, redact)
+    }
+    return output
+  }
+  return incoming
+}
+
+/**
+ * Restore redacted placeholder values from the current persisted binding when
+ * a settings client echoes a redacted GET payload back on save.
+ */
+export function restoreRedactedBinding(incoming, current) {
+  if (incoming === null || typeof incoming !== 'object' || Array.isArray(incoming)) return incoming
+  const output = {}
+  const currentBinding = current !== null && typeof current === 'object' && !Array.isArray(current) ? current : {}
+  for (const [key, entry] of Object.entries(incoming)) {
+    const currentEntry = currentBinding[key]
+    if (key === 'baseURL' || key === 'endpoint') {
+      output[key] = restoreFieldValue(entry, currentEntry, redactSensitiveUrl)
+    } else {
+      output[key] = restoreFieldValue(entry, currentEntry, redactSensitiveString)
+    }
+  }
+  return output
+}
+
+function containsRedactedPlaceholder(value, seen = new WeakSet()) {
+  if (typeof value === 'string') {
+    return /\[REDACTED\]@|=\[REDACTED\](?:&|#|$)|%5BREDACTED%5D/.test(value)
+  }
+  if (value === null || typeof value !== 'object') return false
+  if (seen.has(value)) return false
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) return value.some((entry) => containsRedactedPlaceholder(entry, seen))
+    return Object.values(value).some((entry) => containsRedactedPlaceholder(entry, seen))
+  } finally {
+    seen.delete(value)
+  }
+}
+
+/** Whether a binding still contains a redaction placeholder rather than a real value. */
+export function hasRedactedPlaceholder(binding) {
+  return containsRedactedPlaceholder(binding)
 }
 
 function sanitizeBindingValue(value, seen = new WeakSet(), depth = 0) {
-  if (typeof value === 'string') return sanitizeString(value)
   if (value === null || typeof value !== 'object') return value
   // Fail closed past a generous nesting limit instead of returning raw values.
   if (depth > 64) return undefined
@@ -85,7 +286,7 @@ function sanitizeBindingValue(value, seen = new WeakSet(), depth = 0) {
     }
     const output = {}
     for (const [key, entry] of Object.entries(value)) {
-      if (key.startsWith('__') || isSensitiveKey(key)) continue
+      if (key.startsWith('__') || key === 'constructor' || key === 'prototype' || isSensitiveKey(key)) continue
       const clean = sanitizeBindingValue(entry, seen, depth + 1)
       if (clean !== undefined || entry === undefined) output[key] = clean
     }
@@ -146,6 +347,61 @@ function optionalModels(value, index) {
   return models
 }
 
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function validateExtensionFields(input, index) {
+  for (const key of [
+    'codexHome',
+    'catalogPath',
+    'codexProfile',
+    'captureFile',
+    'requirementsPath',
+    'reviewModel',
+    'review_model',
+    'environmentTimezone',
+    'environment_timezone',
+  ]) {
+    const value = input[key]
+    if (value === undefined || value === null) continue
+    if (typeof value !== 'string') {
+      throw new Error(`bindings[${index}].${key} must be a string`)
+    }
+  }
+  for (const key of ['webFetch', 'includeDshSkills']) {
+    const value = input[key]
+    if (value === undefined || value === null) continue
+    if (typeof value !== 'boolean') {
+      throw new Error(`bindings[${index}].${key} must be a boolean`)
+    }
+  }
+  if (input.extraTools !== undefined && input.extraTools !== null) {
+    if (
+      !Array.isArray(input.extraTools)
+      || input.extraTools.some((entry) => typeof entry !== 'string' || entry.trim().length === 0)
+    ) {
+      throw new Error(`bindings[${index}].extraTools must be an array of non-empty strings`)
+    }
+  }
+  if (input.env !== undefined && input.env !== null) {
+    if (!isRecord(input.env) || Object.values(input.env).some((entry) => typeof entry !== 'string')) {
+      throw new Error(`bindings[${index}].env must be an object of string values`)
+    }
+  }
+  if (input.requirementsLayers !== undefined && input.requirementsLayers !== null) {
+    if (!Array.isArray(input.requirementsLayers)) {
+      throw new Error(`bindings[${index}].requirementsLayers must be an array`)
+    }
+  }
+  if (input.modelCatalogJson !== undefined && input.modelCatalogJson !== null) {
+    const value = input.modelCatalogJson
+    if (typeof value !== 'string' && (typeof value !== 'object' || value === null)) {
+      throw new Error(`bindings[${index}].modelCatalogJson must be a string or object`)
+    }
+  }
+}
+
 /** Whether a binding exposes the given model. An omitted allowlist means all models. */
 export function bindingModelAllowed(binding, model) {
   if (!Array.isArray(binding?.models)) return true
@@ -174,6 +430,7 @@ export function normalizeBinding(input, index = 0) {
     id: _legacyId,
     sourceProvider: _legacySourceProvider,
     source: _legacySource,
+    baseURL: rawBaseURL,
     apiKeyEnv: rawApiKeyEnv,
     endpoint: rawEndpoint,
     models: rawModels,
@@ -187,6 +444,7 @@ export function normalizeBinding(input, index = 0) {
   const sanitizedRest = sanitizeBindingValue(rest)
   for (const key of Object.keys(rest)) delete rest[key]
   Object.assign(rest, sanitizedRest)
+  validateExtensionFields(input, index)
   const provider = requireProviderId(input.provider ?? input.id, 'provider', index)
   if (PROTECTED_PROVIDER_IDS.has(provider)) {
     throw new Error(`bindings[${index}].provider "${provider}" is owned by another provider plugin; choose an alias provider id`)
@@ -212,14 +470,15 @@ export function normalizeBinding(input, index = 0) {
     throw new Error(`bindings[${index}] with auth "subscription" requires transport "responses"`)
   }
   const forwarded = transport !== 'responses'
-  let baseURL = text(input.baseURL)
-  if (baseURL.length === 0 && !forwarded) {
-    baseURL = auth === 'subscription'
-      ? DEFAULT_SUBSCRIPTION_BASE_URL
-      : ''
-  }
-  if (baseURL.length === 0 && !forwarded) throw new Error(`bindings[${index}].baseURL is required`)
-  if (baseURL.length > 0) {
+  let baseURL = ''
+  if (!forwarded) {
+    baseURL = text(rawBaseURL)
+    if (baseURL.length === 0) {
+      baseURL = auth === 'subscription'
+        ? DEFAULT_SUBSCRIPTION_BASE_URL
+        : ''
+    }
+    if (baseURL.length === 0) throw new Error(`bindings[${index}].baseURL is required`)
     baseURL = requireBaseURL(baseURL, 'baseURL', index, { httpsOnly: auth === 'subscription' })
   }
   let apiKeyEnv = text(rawApiKeyEnv)

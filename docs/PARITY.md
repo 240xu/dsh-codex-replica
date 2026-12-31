@@ -184,7 +184,8 @@ Evidence sessions live in `~/.dsh/sessions/--home-dsh-codex--/`; run
   Codex order, `tool_choice: "auto"`,
   `parallel_tool_calls: true`, `store: false`, `include:
   ["reasoning.encrypted_content"]`, reasoning, and `prompt_cache_key`.
-  Captures are written to `captures/codesdk-requests.jsonl`.
+  Captures are written to `captures/codesdk-requests.jsonl` in a source
+  checkout (`captures/` is not included in the npm package).
   The Responses transport defaults to Codex's native shapes: custom Lark
   grammar `apply_patch` (`freeformApplyPatch: true`), Codex namespace grouping
   for `message_user`/`multi_agent_v1`/`goals` (`namespaces: true`), native
@@ -242,9 +243,12 @@ The preset installs a dynamic filtered `ToolRegistry` root through DSH's
 documented `ctx.tools.setRoot()` API instead of the static
 `dsh-tool-registry-native` allow list. The root delegates to DSH's
 scope-resolved registrations and admits the fixed Codex tool names plus
-`mcp__*` (excluding on-demand `__load_tools` loaders), the three MCP resource
-tools, `skills__list`/`skills__read`, and `extraTools` configured opt-ins; all
-other DSH host/plugin tools remain hidden. DSH `mcp__<server>__<member>` names
+`mcp__*` (including on-demand `__load_tools` loader tools while `mcpTools` is
+not `off`), the three MCP resource tools,
+`skills__list`/`skills__read`, `web_fetch` when a DSH fetch provider exists,
+configured plugin tools from the exact `CONFIGURED_DSH_PLUGIN_TOOLS`
+allowlist, and `extraTools` configured opt-ins; all other DSH host/plugin
+tools remain hidden. DSH `mcp__<server>__<member>` names
 map to Codex `mcp__<server>` namespaces and back to flat DSH names for
 execution:
 
@@ -491,10 +495,12 @@ execution:
   payloads use recipient/sender paths; V2 `wait_agent` clamps timeouts to the
   configured minimum (default 10s, max 1h), appends Codex's clamp note, and
   ignores children already completed before the wait began.
-- **Residuals**: DSH on-demand MCP tool loading (`toolLoading: on-demand`) is
-  not supported in Codex mode; configure MCP servers eagerly. Server names
-  containing `__` or hashed DSH-normalized names may fall back to flat function
-  tools when ambiguous. The official parity profile explicitly disables
+- **Residuals**: the on-demand MCP loader tool
+  (`mcp__<server>__load_tools`) is admitted by the filtered root while
+  `mcpTools` is not `off`, but server-side on-demand loading end-to-end
+  behavior is not fully verified; eager MCP servers remain the safe default.
+  Server names containing `__` or hashed DSH-normalized names may fall back to
+  flat function tools when ambiguous. The official parity profile explicitly disables
   `webFetch` and DSH skills to compare the core official Codex surface; the
   production defaults (`webFetch:true`, DSH skills/plugin guidance) are covered
   by the mock E2E and unit suites.
@@ -644,12 +650,17 @@ provider.
   post-restart DSH Web bridge session (`codex-replica-subscription` +
   `gpt-6-luna`) verified GPT-6 system prompt and `America/Los_Angeles`
   environment_context end-to-end.
-  Full audit of all 184 `test:parity*` commands (2026-12-22) also passes after
-  fixing goal budget_limit steering re-injection detection, restoring official
-  workspace permission entry ordering, and keeping Code Mode TS declarations
-  from injecting empty-object roots into union/unknown schemas.
+  All 184 `test:parity*` commands were exercised (2026-12-22): 183/184 were
+  stable on the final version; the only intermittent failure was
+  `hooks-transcript` inside the `hooks` combination (official async rollout
+  write timing; passes on rerun; see verification records below). Fixes in
+  that audit included goal budget_limit steering re-injection detection,
+  restoring official workspace permission entry ordering, and keeping Code
+  Mode TS declarations from injecting empty-object roots into union/unknown
+  schemas.
   Known residuals: MCP nested tools inside Code Mode are supported for eager
-  MCP servers (on-demand loaders are not); Code Mode yielded cells are
+  MCP servers; the on-demand loader tool is admitted, but server-side
+  on-demand loading E2E is not fully verified; Code Mode yielded cells are
   supported (`exec` returns `Script running with cell ID ...` on
   `yield_time_ms` or `yield_control()`, and `wait` resumes, yields new output,
   or terminates the cell); cell IDs are per-session numeric strings like the
@@ -2156,10 +2167,15 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.17 第三轮大规模并行审计与修复验收（2026-12-30）：
+  - 30 路并行专家子代理完成流式/响应契约、apply_patch 安全、跨平台、skills/MCP/loader、hooks 性能与作用域、状态锁、订阅鉴权、桥接设置、web 工具、模型目录、旧会话、测试质量、文档发布、真实宿主 E2E、live 状态与安全红队审计，报告在 /tmp/crb-r8/reports/；根代理逐条复核并 TDD 修复。
+  - 已修复并验证：0.2.16 流式回归（无 output_index 新块、completed 对齐、空 completed 字段、字符串 reasoning replay、call_id-only replay、数字字符串 index）；`response.failed` 仅保留整数 100–599 status；持久化 system prompt 去重；compaction carryover 保留 checkpoint 遮蔽用户并排除非 checkpoint replacement；`apply_patch` 父目录 fd + 原子 rename、硬链接 fail-closed、gitdir、approval 不绕过、POSIX 反斜杠、Move 别名、BOM、长临时名与跨平台 `/dev/fd`；stock provider 旧 catalog 原位替换、role 技能限制、cwd 服务；混合 host/service 同名技能路由、技能目录可逆转义、pathless 边界、skills TOML 原型污染；系统技能与技能镜像并发锁/原子发布；hooks 事件优先预设判定、SessionEnd/SubagentStart/ModelRequest 门控、hook state TOML 安全；MCP loader catalog 指引、RLite/Code Mode/Catalog 接入、deferred 激活与 scoped instructions；subagent-proxy/timezone/paths 锁与 native 时区缓存账号/代理绑定、fork TTL；订阅 IP 证书/body timeout/chunked/request-id/锁隔离；桥接 URL/query 脱敏、敏感 key 后缀、legacy 清理、4MiB/revision/空 models/类型校验；web 工具 readiness、线性 HTML 清理、200k 上限、查询校验/同批 abort、私网/loopback 默认拒绝；模型目录 preset/binding profile、verbosity 字段、web_search/picker 默认、null catalog/template、内容指纹缓存；文档/发布包准确性、私密 docs/captures 排除。
+  - 双宿主全量单测均 **1478/1478 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS。
+  - 0.2.17 仍保留的残余：`exec_command` bwrap 路径的硬链接元数据绕过（应用需目录/inode 级或文件系统隔离）；`apply_patch` 父目录 mkdir 竞态与 symlink 指向同一文件时的兼容差异；SSE 长行二次扫描 CPU 停顿与 per-event 大小按整个 buffer 判定；hooks 在 PostToolUse/Stop/ModelRequest 无 hook 时仍物化 shadow transcript 的性能问题与 hook_outputs 无 TTL/清理；MCP 名称净化碰撞、server 名含 `__` 解析与 on-demand 首次请求 instructions 时序；经典/RLite 受限工具（review goal、shell_tool=false 直接 handler）运行时保护仍不完全；技能 role 限制未过滤 list/read；imagegen 参考图片路径策略与 attachments 全局包装；未支持模态媒体清理；字段白名单/未知桥接字段持久化、source profile providers 覆盖；模型目录 verbosity 仅 profile 字段、classic/aux 传输与自定义 compaction/token-budget 未完全接线；进程级 unbounded state maps/sidecars、token-budget 4096 淘汰重置；live OOM 风险与 dsh-message-ops 降级日志。以上残余不应被解读为已修复。
 - 0.2.16 第二轮残余审计与修复验收（2026-12-30）：
   - 独立复现并修复：Responses 流式解析 `response.completed.output` 对齐、delta 缺失 output_index、字符串 content/summary、done-only、delta-only tool finish、点号 image_gen、failed 字符串 status、null tools；`apply_patch` 写入前复检 + `O_NOFOLLOW` + 受保护元数据硬链接 inode 拒绝；stock provider 当前 cwd、requirements 透传、`includeDshSkills:false` 宿主技能行为；TOML `__proto__` 原型污染；hook 子进程 9 个不可继承变量过滤与 Codex 预设作用域门控；MCP loader 准入；无 UserPromptSubmit/PreToolUse hooks 时跳过 shadow transcript 物化；Windows 盘符路径 canonical 化与大小写包含；旧单 provider 密钥字段清理。
   - 双宿主全量单测均 **1380/1380 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS。
-  - 0.2.16 仍保留的残余：旧 stock 会话历史中遗留 `<codex_skills_catalog>` 不重写（仅新注入为最新目录）；`apply_patch` 父目录符号链接替换的残余竞态（Node 无 openat）；exec bwrap 路径的硬链接绕过未单独收口；MCP 工具名净化碰撞、server 名含 `__` 的解析与 on-demand loader 端到端行为未完全验证；技能服务同名遮蔽与系统技能并发安装；桥接设置未知绑定字段持久化；`web_fetch` readiness/私网 wrapper 策略；hooks shadow transcript/config 全量哈希的高开销优化未完成（仅局部跳过）。以上残余不应被解读为已修复。
+  - 0.2.16 仍保留的残余：旧 stock 会话历史中遗留 `<codex_skills_catalog>` 不重写（仅新注入为最新目录）；`apply_patch` 父目录符号链接替换的残余竞态（Node 无 openat）；exec bwrap 路径的硬链接绕过未单独收口；MCP 工具名净化碰撞、server 名含 `__` 的解析与 on-demand loader 端到端行为未完全验证；技能服务同名遮蔽与系统技能并发安装；桥接设置未知绑定字段持久化；`web_fetch` readiness/私网 wrapper 策略；hooks shadow transcript/config 全量哈希的高开销优化未完成（仅局部跳过）；RLite Code Mode `exec` 的 review/subagent 工具阻断不完整（goals 工具与 `request_user_input` 可通过嵌套 `exec` / `ALL_TOOLS` 触达）；自定义模型目录忽略 `support_verbosity`，classic/auxiliary 仍固定发送 `text.verbosity:"low"`；状态文件锁（`subagent-proxy` / `proxy-timezone`）等待 2s 小于 5s stale 且释放不校验 owner，`subagent-paths` 无跨进程锁/不重载，`multi-agent-runtime` / `goal-state` 等进程级 Map 无会话释放上限。以上残余不应被解读为已修复。
 - 0.2.15 大规模深度审计与对抗修复验收（2026-12-30）：
   - 50 路专家子代理完成 30 模块审计 + 20 专项对抗验证，根代理逐条筛选并 TDD 修复高优先级问题；新增 `tests/r6-regressions.test.js` 回归覆盖。
   - 双宿主全量单测均 **1371/1371 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS（修复 parity profile 未禁用 `webFetch` 的偏差）。
@@ -2340,4 +2356,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1380 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1478 passing)

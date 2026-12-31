@@ -97,6 +97,7 @@ import { DEFERRED_TOOL_NAMES, searchDeferredTools } from './tool-search.js'
 import {
   buildMcpToolLookup,
   formatMcpToolSpecs,
+  isMcpLoaderName,
   isMcpResourceToolName,
   isMcpToolName,
   mcpNamespaceDescription,
@@ -104,6 +105,7 @@ import {
   mcpResourceToolDefinition,
   namespaceForFlatTool,
   normalizeMcpSchema,
+  parseMcpLoaderName,
   parseMcpToolName,
   resolveMcpFlatToolName,
   resolveMcpToolCallName,
@@ -473,12 +475,36 @@ function buildAllowedToolDefs(options, isReview, isSubagent, config = {}) {
 }
 
 
-function activatedDeferredTools(messages, tools) {
+function activatedDeferredTools(messages, tools, options = {}) {
   const activated = new Set()
   for (const message of messages ?? []) {
     if (message.role !== 'assistant') continue
     for (const block of message.content ?? []) {
-      if (block.type !== 'tool-call' || block.name !== 'tool_search') continue
+      if (block.type !== 'tool-call') continue
+      if (typeof block.name === 'string' && isMcpLoaderName(block.name)) {
+        // Host on-demand loader calls permanently add the named tools to the
+        // agent's tool set; treat them as activated for deferred MCP filtering.
+        let loaderArgs = {}
+        try { loaderArgs = JSON.parse(block.arguments ?? '{}') ?? {} } catch { loaderArgs = {} }
+        const loaded = Array.isArray(loaderArgs.tools)
+          ? loaderArgs.tools.filter((name) => typeof name === 'string' && name.length > 0)
+          : []
+        if (loaded.length > 0) {
+          const parsedLoader = parseMcpLoaderName(block.name)
+          const server = parsedLoader?.server
+          for (const tool of Array.isArray(tools) ? tools : []) {
+            if (typeof tool?.name !== 'string' || !isMcpToolName(tool.name)) continue
+            const parsed = parseMcpToolName(tool.name)
+            if (server !== undefined && parsed?.server !== server) continue
+            if (parsed === undefined) continue
+            if (loaded.includes(parsed.rawMember) || loaded.includes(parsed.member) || loaded.includes(tool.name)) {
+              activated.add(tool.name)
+            }
+          }
+        }
+        continue
+      }
+      if (block.name !== 'tool_search') continue
       let args = {}
       try {
         args = JSON.parse(block.arguments ?? '{}') ?? {}
@@ -493,7 +519,7 @@ function activatedDeferredTools(messages, tools) {
         if (!Number.isInteger(requested) || requested <= 0) continue
         limit = requested
       }
-      for (const name of searchDeferredTools(tools, query, limit)) activated.add(name)
+      for (const name of searchDeferredTools(tools, query, limit, options)) activated.add(name)
     }
   }
   return activated
@@ -1772,6 +1798,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
   const windowBaseEffort = typeof config.__windowBaseEffort === 'string' && config.__windowBaseEffort.length > 0
     ? config.__windowBaseEffort
     : effort
+  let primaryBasePrompt
   let index = 0
   while (index < (options.messages?.length ?? 0) && options.messages[index].role === 'system') {
     leadingSystem.push(textOfContent(options.messages[index].content))
@@ -1796,6 +1823,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           base = `${base}\n\n${guidanceBlock}`
         }
       }
+      primaryBasePrompt = base
       input.push({
         type: 'message',
         id: stableId('msg', base),
@@ -2493,15 +2521,24 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
           .map((block) => block.text)
         : [textOfContent(message.content)]
       let texts = rawTexts.filter((text) => typeof text === 'string' && text.trim().length > 0)
-      if (modelSwitchTexts.length > 0) {
-        texts = texts.filter((text) => {
-          const trimmed = text.trim()
-          if (/^(?:From this point onward,|The (?:following replaces the earlier instructions from|earlier instructions from ))/.test(trimmed)) {
-            return false
-          }
+      texts = texts.filter((text) => {
+        const trimmed = text.trim()
+        // Historical system/message updates carry a notice plus a full copy of
+        // the system prompt. Always drop the notice and any stale duplicate of
+        // the current base prompt so it is not replayed as a second developer
+        // message on every turn.
+        if (/^(?:From this point onward,|The (?:following replaces the earlier instructions from|earlier instructions from ))/.test(trimmed)) {
+          return false
+        }
+        if (typeof primaryBasePrompt === 'string' && primaryBasePrompt.length > 0
+          && (trimmed === primaryBasePrompt.trim() || (trimmed.length > 512 && primaryBasePrompt.includes(trimmed)))) {
+          return false
+        }
+        if (modelSwitchTexts.length > 0) {
           return !modelSwitchTexts.some((switchText) => switchText.includes(trimmed))
-        })
-      }
+        }
+        return true
+      })
       if (texts.length > 0) {
         input.push({
           type: 'message',
@@ -3518,7 +3555,7 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       && (config.officialModelProfiles === false || modelProfile?.supportsSearchTool !== false)) {
       const nativeDeferred = config.deferTools === true
       const activated = nativeDeferred && config.toolSearchOutput !== true
-        ? activatedDeferredTools(options.messages, ordered)
+        ? activatedDeferredTools(options.messages, ordered, { instructionsByServer: config.mcpServerInstructions })
         : new Set()
       ordered = ordered.filter((tool) => {
         if (DEFERRED_TOOL_NAMES.has(tool.name)) {
@@ -4998,16 +5035,25 @@ export async function* streamResponses(ctx, options, config = {}) {
   const rememberToolItem = (item) => {
     if (item === null || typeof item !== 'object') return
     if (item.type !== 'function_call' && item.type !== 'custom_tool_call' && item.type !== 'tool_search_call') return
-    if (typeof item.id !== 'string' || item.id.length === 0) return
+    const explicitId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
     const callId = typeof item.call_id === 'string' && item.call_id.length > 0
       ? item.call_id
-      : (typeof item.id === 'string' ? item.id : undefined)
+      : explicitId
     if (callId === undefined) return
-    const entry = { id: item.id, call_id: callId, type: item.type }
-    if (typeof item.name === 'string' && item.name.length > 0) entry.name = item.name
-    if (typeof item.namespace === 'string' && item.namespace.length > 0) entry.namespace = item.namespace
+    const existing = toolItemsByCallId.get(callId)
+    const entry = { id: explicitId ?? existing?.id ?? callId, call_id: callId, type: item.type }
+    const name = typeof item.name === 'string' && item.name.length > 0 ? item.name : existing?.name
+    if (typeof name === 'string' && name.length > 0) entry.name = name
+    const namespace = typeof item.namespace === 'string' && item.namespace.length > 0 ? item.namespace : existing?.namespace
+    if (typeof namespace === 'string' && namespace.length > 0) entry.namespace = namespace
     toolItemsByCallId.set(callId, entry)
-    try { fullToolItemsByCallId.set(callId, JSON.parse(JSON.stringify(item))) } catch { /* ignore */ }
+    try {
+      const previous = fullToolItemsByCallId.get(callId)
+      const merged = { ...(previous ?? {}), ...JSON.parse(JSON.stringify(item)) }
+      if (explicitId === undefined && previous?.id !== undefined) merged.id = previous.id
+      if ((typeof item.name !== 'string' || item.name.length === 0) && previous?.name !== undefined) merged.name = previous.name
+      fullToolItemsByCallId.set(callId, merged)
+    } catch { /* ignore */ }
   }
   const persistResponseToolItems = () => {
     if (isAuxiliaryRequestPurpose(options.purpose)) return
@@ -5049,7 +5095,9 @@ export async function* streamResponses(ctx, options, config = {}) {
     : (Array.isArray(options.toolHistory?.tools) ? options.toolHistory.tools : [])
   const mcpToolLookup = buildMcpToolLookup(mcpToolDefinitions)
   const normalizeToolName = (item, fallback) => {
-    let name = String(item?.name ?? fallback ?? '')
+    let name = typeof item?.name === 'string' && item.name.length > 0
+      ? item.name
+      : String(fallback ?? '')
     const explicitNamespace = typeof item?.namespace === 'string' && item.namespace.length > 0
       ? item.namespace
       : undefined
@@ -5109,17 +5157,59 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     return undefined
   }
-  const resolveEventOutputIndex = (event, item) => {
+  const nextFreeOutputIndex = () => {
+    let index = 0
+    while (blocks.has(index)) index += 1
+    return index
+  }
+  const setLastOutputIndex = (index) => {
+    if (Number.isInteger(index) && index >= 0) lastOutputIndex = index
+  }
+  const resolveEventOutputIndex = (event, item, options = {}) => {
     const direct = normalizeOutputIndex(event?.output_index)
     if (direct !== undefined) {
       rememberItemIndex(item, direct)
       return direct
     }
-    for (const id of [event?.item_id, event?.item?.id, event?.call_id, item?.call_id]) {
-      if (typeof id === 'string' && id.length > 0 && activeIndexByItemId.has(id)) return activeIndexByItemId.get(id)
+    for (const id of [event?.item_id, event?.item?.id, event?.call_id, item?.call_id, item?.id]) {
+      if (typeof id === 'string' && id.length > 0 && activeIndexByItemId.has(id)) {
+        const known = activeIndexByItemId.get(id)
+        setLastOutputIndex(known)
+        return known
+      }
     }
-    if (lastOutputIndex !== undefined) return lastOutputIndex
-    return 0
+    const itemKind = outputKindForItem(item)
+    if (options.forNewItem === true) {
+      const candidate = lastOutputIndex
+      const candidateBlock = candidate === undefined ? undefined : blocks.get(candidate)
+      const hasIdentity = (typeof item?.id === 'string' && item.id.length > 0)
+        || (typeof item?.call_id === 'string' && item.call_id.length > 0)
+      if (candidateBlock !== undefined && scoreCandidate(candidateBlock, itemKind, item, hasIdentity)) {
+        setLastOutputIndex(candidate)
+        rememberItemIndex(item, candidate)
+        return candidate
+      }
+      const fresh = nextFreeOutputIndex()
+      setLastOutputIndex(fresh)
+      rememberItemIndex(item, fresh)
+      return fresh
+    }
+    if (lastOutputIndex !== undefined) {
+      const current = blocks.get(lastOutputIndex)
+      if (current !== undefined && !current.closed) return lastOutputIndex
+    }
+    const fresh = nextFreeOutputIndex()
+    setLastOutputIndex(fresh)
+    return fresh
+  }
+  const scoreCandidate = (block, itemKind, item, hasIdentity) => {
+    if (block.closed) return false
+    if (itemKind !== undefined && block.kind !== itemKind) return false
+    if (hasIdentity) {
+      // A new item with its own identity must not reuse another item's block.
+      return false
+    }
+    return true
   }
   const ensureBlock = (outputIndex, kind, item) => {
     const key = normalizeOutputIndex(outputIndex) ?? 0
@@ -5161,11 +5251,25 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const reasoningReplayState = () => {
     const items = []
+    const seenReasoningIds = new Set()
     for (const [index, item] of [...reasoningByIndex.entries()].sort((left, right) => left[0] - right[0])) {
+      if (typeof item.id === 'string' && item.id.length > 0) {
+        if (seenReasoningIds.has(item.id)) continue
+        seenReasoningIds.add(item.id)
+      }
       const replay = { type: 'reasoning' }
       if (item.id !== undefined) replay.id = item.id
-      replay.summary = Array.isArray(item.summary) ? item.summary : []
-      if (Array.isArray(item.content) && item.content.length > 0) replay.content = item.content
+      replay.summary = Array.isArray(item.summary)
+        ? item.summary
+        : (typeof item.summary === 'string' && item.summary.length > 0
+          ? [{ type: 'summary_text', text: item.summary }]
+          : [])
+      const content = Array.isArray(item.content)
+        ? item.content
+        : (typeof item.content === 'string' && item.content.length > 0
+          ? [{ type: 'reasoning_text', text: item.content }]
+          : [])
+      if (content.length > 0) replay.content = content
       if (typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0) {
         replay.encrypted_content = item.encrypted_content
       }
@@ -5189,8 +5293,13 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const summaryTextOf = (item) => {
     const summary = item?.summary
-    if (typeof summary === 'string') return summary
-    return Array.isArray(summary) ? summary.map((part) => part?.text ?? '').join('') : ''
+    const text = typeof summary === 'string'
+      ? summary
+      : (Array.isArray(summary) ? summary.map((part) => part?.text ?? '').join('') : '')
+    if (text.length > 0) return text
+    const content = item?.content
+    if (typeof content === 'string') return content
+    return Array.isArray(content) ? content.map((part) => part?.text ?? '').join('') : ''
   }
   const messageTextOf = (item) => {
     const content = item?.content
@@ -5257,35 +5366,42 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (block.kind === 'tool-call') {
       sawToolCall = true
       rememberToolItem(item)
+      const itemName = typeof item.name === 'string' && item.name.length > 0 ? item.name : undefined
+      const namedItem = itemName !== undefined ? item : { ...item, name: undefined }
+      const resolvedName = normalizeToolName(namedItem, block.name)
       if (item.type === 'tool_search_call') {
-        const args = typeof item.arguments === 'string'
+        const args = typeof item.arguments === 'string' && item.arguments.length > 0
           ? item.arguments
-          : JSON.stringify(item.arguments ?? {})
+          : (block.text.length > 0 ? block.text : (typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {})))
         block.text = args
         emitBlockEnd(block, {
           type: 'tool-call',
           id: String(item.call_id ?? item.id ?? block.id),
-          name: String(item.name ?? 'tool_search'),
+          name: itemName ?? (block.name.length > 0 ? block.name : 'tool_search'),
           arguments: args,
         })
       } else if (item.type === 'custom_tool_call') {
-        const rawInput = String(item.input ?? block.text ?? '')
+        const rawInput = typeof item.input === 'string' && item.input.length > 0
+          ? item.input
+          : (block.text.length > 0 ? block.text : String(item.input ?? ''))
         const args = JSON.stringify({ input: rawInput })
         block.text = args
         emitBlockEnd(block, {
           type: 'tool-call',
-          id: String(item.call_id ?? block.id),
-          name: normalizeToolName(item, block.name),
+          id: String(item.call_id ?? item.id ?? block.id),
+          name: resolvedName,
           arguments: args,
         })
       } else {
-        const args = String(item.arguments ?? block.text ?? '{}')
+        const args = typeof item.arguments === 'string' && item.arguments.length > 0
+          ? item.arguments
+          : (block.text.length > 0 ? block.text : (item.arguments === undefined ? '{}' : (typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments))))
         rememberModelToolArgumentError(options.sessionId, String(item.call_id ?? block.id), args)
         block.text = args
         emitBlockEnd(block, {
           type: 'tool-call',
-          id: String(item.call_id ?? block.id),
-          name: normalizeToolName(item, block.name),
+          id: String(item.call_id ?? item.id ?? block.id),
+          name: resolvedName,
           arguments: args,
         })
       }
@@ -5313,25 +5429,34 @@ export async function* streamResponses(ctx, options, config = {}) {
     block.text = ''
     emitBlockEnd(block, { type: 'reasoning', text: '' })
   }
-  const resolveCompletedTarget = (item, position) => {
+  const resolveCompletedTarget = (item, consumed, preexistingBlocks = []) => {
+    const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
+    const callId = typeof item.call_id === 'string' && item.call_id.length > 0 ? item.call_id : undefined
     for (const [key, block] of blocks.entries()) {
-      const matchesId = typeof item.id === 'string' && item.id.length > 0
-        && (block.item?.id === item.id || block.id === item.id)
-      const matchesCall = typeof item.call_id === 'string' && item.call_id.length > 0 && block.id === item.call_id
-      if (matchesId || matchesCall) return { index: key, block }
+      const matchesId = itemId !== undefined && (block.item?.id === itemId || block.id === itemId)
+      const matchesCall = callId !== undefined && block.id === callId
+      if (matchesId || matchesCall) {
+        return { index: key, block, skip: consumed.has(block.index) || block.closed }
+      }
     }
-    let index = Number.isInteger(item.output_index) ? item.output_index : position
-    const block = blocks.get(index)
-    if (block === undefined) return { index, block: undefined }
     const itemKind = outputKindForItem(item)
-    if (itemKind === undefined) return { index, block }
-    if (block.closed && block.kind === itemKind) return { index, block, skip: true }
-    if (block.kind !== itemKind) {
-      let next = 0
-      while (blocks.has(next)) next += 1
-      return { index: next, block: undefined }
+    const explicitIndex = normalizeOutputIndex(item.output_index)
+    if (explicitIndex !== undefined) {
+      const block = blocks.get(explicitIndex)
+      if (block === undefined) return { index: explicitIndex, block: undefined }
+      if (block.kind !== itemKind) return { index: nextFreeOutputIndex(), block: undefined }
+      return { index: explicitIndex, block, skip: consumed.has(block.index) || block.closed }
     }
-    return { index, block }
+    // Id-less completed items are aligned to the next unconsumed block that
+    // was already streamed before this completed pass (creation order), not
+    // to the array position or blocks synthesized earlier in this same pass.
+    const ordered = [...preexistingBlocks].sort((left, right) => left[1].index - right[1].index)
+    for (const [key, block] of ordered) {
+      if (block.kind !== itemKind) continue
+      if (consumed.has(block.index)) continue
+      return { index: key, block, skip: block.closed }
+    }
+    return { index: nextFreeOutputIndex(), block: undefined }
   }
   let stop = false
   const handleEvent = (event) => {
@@ -5347,7 +5472,8 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     if (type === 'response.output_item.added') {
       const item = event.item
-      const outputIndex = resolveEventOutputIndex(event, item)
+      const outputIndex = resolveEventOutputIndex(event, item, { forNewItem: true })
+      rememberItemIndex(item, outputIndex)
       rememberOutputOrder(item, outputIndex)
       if (item?.type === 'reasoning') {
         const block = ensureBlock(outputIndex, 'reasoning', item)
@@ -5411,7 +5537,8 @@ export async function* streamResponses(ctx, options, config = {}) {
       })
     } else if (type === 'response.output_item.done') {
       const item = event.item
-      const outputIndex = resolveEventOutputIndex(event, item)
+      const outputIndex = resolveEventOutputIndex(event, item, { forNewItem: true })
+      rememberItemIndex(item, outputIndex)
       rememberOutputOrder(item, outputIndex)
       if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
         rememberToolItem(item)
@@ -5430,24 +5557,21 @@ export async function* streamResponses(ctx, options, config = {}) {
       finishBlockWithItem(block, item, outputIndex)
     } else if (type === 'response.completed' || type === 'response.done' || type === 'response.incomplete') {
       const responseInfo = event.response ?? {}
-      if (Array.isArray(responseInfo.output)) {
-        responseInfo.output.forEach((item, index) => {
-          rememberOutputOrder(item, Number.isInteger(item.output_index) ? item.output_index : index)
-          if (item?.type === 'reasoning') rememberReasoning(Number.isInteger(item.output_index) ? item.output_index : index, item)
-          else if (item?.type === 'message') rememberMessageItem(item)
-          else if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') rememberToolItem(item)
-          else if (item?.type === 'web_search_call') rememberWebSearchItem(item)
-          else if (item?.type === 'image_generation_call') rememberImageGenerationItem(item)
-        })
-      }
       if (Array.isArray(responseInfo.output) && responseInfo.output.length > 0) {
-        for (const [position, item] of responseInfo.output.entries()) {
+        const consumedBlocks = new Set()
+        const preexistingBlocks = [...blocks.entries()].map(([key, block]) => [key, block])
+        for (const item of responseInfo.output) {
           if (item === null || typeof item !== 'object') continue
-          const target = resolveCompletedTarget(item, position)
-          if (target.skip === true) continue
+          const target = resolveCompletedTarget(item, consumedBlocks, preexistingBlocks)
+          if (target.skip === true) {
+            if (target.block !== undefined) consumedBlocks.add(target.block.index)
+            continue
+          }
           if (target.block === undefined) {
             emitOutputItemFallback(item, target.index)
           } else if (!target.block.closed) {
+            consumedBlocks.add(target.block.index)
+            rememberOutputOrder(item, target.index)
             finishBlockWithItem(target.block, item, target.index)
           }
         }
@@ -5535,8 +5659,11 @@ export async function* streamResponses(ctx, options, config = {}) {
       const errorCode = event.response?.error?.code
         ?? event.error?.code
         ?? event.code
+      // DSH LlmError requires an integer status in 100..599; strings such as
+      // "failed" must not be forwarded into failure.status (real hosts throw
+      // "LlmError status must be an integer from 100 through 599").
       const rawStatus = event.response?.status
-      const status = typeof rawStatus === 'number' || (typeof rawStatus === 'string' && rawStatus.length > 0)
+      const status = Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599
         ? rawStatus
         : undefined
       push(failChunk(message, options.signal, {

@@ -184,9 +184,11 @@ The subscription routes HTTP through a small HTTPS CONNECT/TLS/HTTP1.1 client in
 zstd/gzip/br/deflate decoding, so no external proxy-agent dependency is required.
 The installed subscription plugin does not expose its internal proxy network
 service as a public DSH API; the Replica therefore owns HTTP egress while reusing
-the subscription plugin's proxy state. Proxy candidate failover/cooldown and
-automatic account switching belong to the subscription plugin's native request
-layer and are not implemented or inherited here.
+the subscription plugin's proxy state. Replica's own request path performs
+proxy-candidate failover only on pre-response transport/CONNECT/TLS errors (as
+described above). Proxy cooldown and automatic account switching belong to the
+subscription plugin's native request layer and are not implemented or inherited
+here.
 
 ### Strict preset isolation
 
@@ -198,11 +200,14 @@ public extension points:
 
 - preset `persona` supplies the complete Codex system prompt with
   `includeRuntimeContext: false`;
-- `src/tool-root.js` allowlists official Codex tools, MCP, `web_fetch`, and
-  explicit `extraTools`, plus model-facing tools from configured subscription
-  plugins (`codex_subscription_preferences`, `codex_image_generate` when the
-  official image tool is not admitted for the scope, connectors, sketch); voice,
-  Skydive, and worktree tools remain hidden unless explicitly opted in;
+- `src/tool-root.js` allowlists official Codex tools, MCP (including on-demand
+  `mcp__<server>__load_tools` loader tools while `mcpTools` is not `off`),
+  `web_fetch`, and explicit `extraTools`, plus model-facing tools from
+  configured DSH plugins (`timeline_*`, `sidebar_open`, `message_ops`, and the
+  subscription plugin's `codex_subscription_preferences`,
+  `codex_image_generate` when the official image tool is not admitted for the
+  scope, connectors, sketch); voice, Skydive, and worktree tools remain hidden
+  unless explicitly opted in;
 - `src/context.js` filters pre-step messages by source allowlist, preserving
   required plugin runtime contexts (`timeline:state`, `timeline:maintenance`,
   `dsh-codex-subscription:persistent`) while dropping unrelated DSH host
@@ -321,7 +326,28 @@ switches bypass trust only for explicit `hooksBypassTrust: true`; `hooks:false`
 or `hooksEnabled:false` disables hooks, and the distributed preset keeps
 `enableExecTool:true` and `hooksBypassTrust:false`.
 
+Binding fields that are accepted by `normalizeBinding` but are not rendered in
+the settings UI (edit the bridge row config directly):
+
+- `extraTools`: string array of additional DSH plugin tool names; merged with
+  preset `extraTools` and scoped to the binding's provider (the UI does not
+  expose it);
+- `endpoint`: explicit Responses endpoint (ignored for forwarded bindings);
+- `officialModelProfiles`: boolean; `false` disables official model-profile
+  overrides for this binding;
+- `sendMaxOutputTokens`: boolean shaping switch;
+- `credentialMode`: `bearer` / `source-headers` / `none`; `source-headers`
+  relays the source provider's configured headers (no separate `sourceHeaders`
+  input is accepted from the UI).
+
+Unknown binding fields are currently retained in persisted bindings, so keep
+bridge configs to documented fields.
+
 ## Verification
+
+The `tests/` files listed below exist only in the source repository and are not
+included in the npm package (the published package's `npm test` exits with a
+source-repository-only message).
 
 - `tests/subscription-auth.test.js`: vault read, refresh persistence and
   rotation, legacy reference fallback, account-id extraction, fail-closed proxy,
@@ -372,12 +398,16 @@ or `hooksEnabled:false` disables hooks, and the distributed preset keeps
 
 The bridge depends on the installed subscription plugin for account
 login/settings UI, account vault, model catalog availability, and proxy state.
-It does not import its internals, expose its native tools/prompt contexts, or
-reimplement its settings/quota pages. If that plugin is removed, copying its
+It does not import its internals or reimplement its settings/quota pages;
+model-facing tools from the subscription plugin are exposed only through the
+exact `CONFIGURED_DSH_PLUGIN_TOOLS` allowlist (see "Strict preset isolation"),
+and required prompt contexts (`persistent`) are preserved while unrelated host
+injections are dropped. If that plugin is removed, copying its
 non-protocol login/model-catalog pieces into a standalone bundle is the next
 step. A public proxy-network service from the subscription plugin would be the
 clean way to delegate HTTP egress later; it is not required for the current
 strict Codex behavior. The public package does not depend on a local or
 proprietary gateway endpoint: API-key bindings must supply their own endpoint
 and credential reference. npm staging (`scripts/pack-npm.mjs`) excludes
-`docs/superpowers/` and `.superpowers/` internal planning state.
+`docs/superpowers/` and `.superpowers/` internal planning state, and
+`captures/` is not included in published packages.

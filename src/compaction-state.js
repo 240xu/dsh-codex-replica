@@ -147,9 +147,16 @@ export function ensureCompactionCarryover(sessionId, events) {
     }
   }
   const scope = checkpointIndex === -1 ? list : list.slice(0, checkpointIndex)
+  // Exclude events replaced by non-checkpoint surface operations (model
+  // switch system messages, hook/context replacements). Checkpoint events
+  // themselves cite every pre-checkpoint event they shadow — those are
+  // exactly the real-user messages carryover must preserve.
   const replaced = new Set()
   for (const event of list) {
     if (!Array.isArray(event?.sourceEventSeqs)) continue
+    const isCheckpoint = event?.type === 'user/message'
+      && (event?.data?.source?.kind === 'compact-checkpoint' || event?.data?.message?.source?.kind === 'compact-checkpoint')
+    if (isCheckpoint) continue
     for (const seq of event.sourceEventSeqs) replaced.add(seq)
   }
   const visibleScope = replaced.size === 0 ? scope : scope.filter((event) => !replaced.has(event?.seq))

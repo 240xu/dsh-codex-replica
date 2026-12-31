@@ -75,10 +75,11 @@ export function buildPluginGuidance(assembly, options = {}) {
   for (const section of sections) {
     if (section?.retire === true) continue
     const name = section?.name
-    if (!CODEX_PLUGIN_PROMPT_SECTION_SET.has(name)) continue
+    const mcpCatalog = typeof name === 'string' && /^mcp:.+:tools$/.test(name)
+    if (!CODEX_PLUGIN_PROMPT_SECTION_SET.has(name) && !mcpCatalog) continue
     if (subagent && (name === 'superpowers:bootstrap' || name === 'websearch:research')) continue
     const raw = typeof section?.text === 'string' ? section.text : ''
-    const adapted = adaptPluginPromptText(name, raw).trim()
+    const adapted = (mcpCatalog ? raw : adaptPluginPromptText(name, raw)).trim()
     if (adapted.length > 0) parts.push(adapted)
   }
   return parts.length > 0 ? parts.join('\n\n') : undefined
@@ -94,9 +95,19 @@ export function extractPluginGuidanceBlock(text) {
 }
 
 export function appendPluginGuidanceToVariables(assembly, transformed, options = {}) {
-  const sections = Array.isArray(transformed?.sections)
-    ? transformed.sections
-    : (Array.isArray(assembly?.sections) ? assembly.sections : [])
+  const assemblySections = Array.isArray(assembly?.sections) ? assembly.sections : []
+  const transformedSections = Array.isArray(transformed?.sections) ? transformed.sections : []
+  // Merge waterfall output over the input assembly by section name: keep
+  // assembly plugin/catalog sections that the presentation object omits, while
+  // honoring retire flags/mutations applied by downstream listeners.
+  const merged = new Map()
+  for (const section of assemblySections) {
+    if (typeof section?.name === 'string') merged.set(section.name, section)
+  }
+  for (const section of transformedSections) {
+    if (typeof section?.name === 'string') merged.set(section.name, section)
+  }
+  const sections = [...merged.values()]
   // Only append when a complete persona section replaces all other sections.
   // With complete:false the plugin sections already render in place; appending
   // would duplicate them.

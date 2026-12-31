@@ -3,13 +3,25 @@
 // `model_messages.instructions_template`, picker metadata, comp_hash, and
 // model catalog listing.
 
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { readTopLevelTomlString } from './toml-path.js'
 
 const profilesUrl = new URL('../assets/model-profiles.json', import.meta.url)
-export const MODEL_PROFILES = Object.freeze(JSON.parse(readFileSync(profilesUrl, 'utf8')).models)
+const assetProfiles = JSON.parse(readFileSync(profilesUrl, 'utf8')).models
+// All 15 bundled profiles in the pinned official models.json declare
+// support_verbosity: true. The extracted asset omits that boolean, so fill
+// the official catalog value here without changing the pinned asset file.
+export const MODEL_PROFILES = Object.freeze(Object.fromEntries(
+  Object.entries(assetProfiles).map(([slug, profile]) => [
+    slug,
+    Object.hasOwn(profile, 'supportVerbosity')
+      ? profile
+      : { ...profile, supportVerbosity: true },
+  ]),
+))
 const bundledEntries = Object.entries(MODEL_PROFILES).map(([slug, profile]) => ({ slug, profile }))
 const catalogProfileSources = new WeakMap()
 const catalogSnapshots = new WeakMap()
@@ -29,22 +41,25 @@ let lastConfigResult
 let lastCatalogKey
 let lastCatalogResult
 
+function fileContentKey(path, text) {
+  return `${path}|${createHash('sha1').update(text, 'utf8').digest('hex')}`
+}
+
 function readModelCatalogJsonPathFromConfig(codexHome, { fresh = false, codexProfile = undefined } = {}) {
   if (typeof codexHome !== 'string' || codexHome.length === 0) return undefined
   const configPath = typeof codexProfile === 'string' && codexProfile.length > 0
     ? join(codexHome, `${codexProfile}.config.toml`)
     : join(codexHome, 'config.toml')
-  let key
+  let text
   try {
-    const stats = statSync(configPath)
-    key = `${configPath}|${stats.mtimeMs}|${stats.size}`
+    text = readFileSync(configPath, 'utf8')
   } catch {
     return undefined
   }
+  const key = fileContentKey(configPath, text)
   if (!fresh && key === lastConfigKey) return lastConfigResult
   let result
   try {
-    const text = readFileSync(configPath, 'utf8')
     const value = readTopLevelTomlString(text, 'model_catalog_json')
     if (typeof value === 'string' && value.length > 0) {
       result = isAbsolute(value) ? value : resolve(dirname(configPath), value)
@@ -143,9 +158,16 @@ function normalizeCatalogProfile(entry) {
     : []
   const modelMessages = entry.model_messages ?? entry.modelMessages ?? {}
   const multiAgent = modelMessages?.multi_agent ?? modelMessages?.multiAgent ?? entry.multi_agent ?? entry.multiAgent ?? {}
-  const instructionsTemplate = typeof modelMessages?.instructions_template === 'string'
-    ? modelMessages.instructions_template
-    : (typeof modelMessages?.instructionsTemplate === 'string' ? modelMessages.instructionsTemplate : undefined)
+  let instructionsTemplate
+  if (modelMessages !== null && typeof modelMessages === 'object') {
+    if (Object.prototype.hasOwnProperty.call(modelMessages, 'instructions_template')) {
+      const raw = modelMessages.instructions_template
+      instructionsTemplate = typeof raw === 'string' ? raw : (raw === null ? '' : undefined)
+    } else if (Object.prototype.hasOwnProperty.call(modelMessages, 'instructionsTemplate')) {
+      const raw = modelMessages.instructionsTemplate
+      instructionsTemplate = typeof raw === 'string' ? raw : (raw === null ? '' : undefined)
+    }
+  }
   const rawContentFilterGuidance = modelMessages?.content_filter_guidance
     ?? modelMessages?.contentFilterGuidance
   const contentFilterGuidance = typeof rawContentFilterGuidance === 'string'
@@ -170,6 +192,22 @@ function normalizeCatalogProfile(entry) {
   const maxContextWindow = normalizePositiveIntegerWindow(entry.max_context_window ?? entry.maxContextWindow)
   const rawImageDetailOriginal = entry.supports_image_detail_original ?? entry.supportsImageDetailOriginal
   const supportsImageDetailOriginal = rawImageDetailOriginal === true
+  const rawSupportVerbosity = entry.support_verbosity ?? entry.supportVerbosity
+  const supportVerbosity = rawSupportVerbosity === true
+  const hasDefaultVerbosityKey = Object.prototype.hasOwnProperty.call(entry, 'default_verbosity')
+    || Object.prototype.hasOwnProperty.call(entry, 'defaultVerbosity')
+  const rawDefaultVerbosity = Object.prototype.hasOwnProperty.call(entry, 'default_verbosity')
+    ? entry.default_verbosity
+    : entry.defaultVerbosity
+  const defaultVerbosity = typeof rawDefaultVerbosity === 'string' ? rawDefaultVerbosity : null
+  const rawWebSearchToolType = entry.web_search_tool_type ?? entry.webSearchToolType
+  const webSearchToolType = typeof rawWebSearchToolType === 'string' && rawWebSearchToolType.length > 0
+    ? rawWebSearchToolType
+    : 'text'
+  const visibility = typeof entry.visibility === 'string' ? entry.visibility : 'list'
+  const rawShowInPicker = entry.show_in_picker ?? entry.showInPicker
+  const hasExplicitShowInPicker = rawShowInPicker === true || rawShowInPicker === false
+  const showInPicker = hasExplicitShowInPicker ? rawShowInPicker : visibility === 'list'
   const profile = {
     useResponsesLite: entry.use_responses_lite === true || entry.useResponsesLite === true,
     supportsImageDetailOriginal,
@@ -189,6 +227,7 @@ function normalizeCatalogProfile(entry) {
       || entry.includePluginUsageInstructions === true,
     includeAppsUsageInstructions: entry.include_apps_usage_instructions !== false
       && entry.includeAppsUsageInstructions !== false,
+    supportVerbosity,
     supportsReasoningSummaryParameter: entry.supports_reasoning_summary_parameter !== false
       && entry.supportsReasoningSummaryParameter !== false,
     supportsSearchTool: entry.supports_search_tool === true || entry.supportsSearchTool === true,
@@ -197,9 +236,9 @@ function normalizeCatalogProfile(entry) {
     supportsExperimentalContext: entry.supports_experimental_context === true || entry.supportsExperimentalContext === true,
     defaultReasoningLevel: entry.default_reasoning_level ?? entry.defaultReasoningLevel ?? null,
     defaultReasoningSummary: entry.default_reasoning_summary ?? entry.defaultReasoningSummary ?? 'none',
-    defaultVerbosity: entry.default_verbosity ?? entry.defaultVerbosity ?? 'low',
+    defaultVerbosity,
     applyPatchToolType: entry.apply_patch_tool_type ?? entry.applyPatchToolType ?? null,
-    webSearchToolType: entry.web_search_tool_type ?? entry.webSearchToolType ?? null,
+    webSearchToolType,
     truncationPolicy: entry.truncation_policy ?? entry.truncationPolicy ?? { mode: 'bytes', limit: 10000 },
     contextWindow,
     maxContextWindow,
@@ -208,8 +247,8 @@ function normalizeCatalogProfile(entry) {
       ? (entry.effective_context_window_percent ?? entry.effectiveContextWindowPercent)
       : 95,
     compHash: entry.comp_hash ?? entry.compHash,
-    visibility: entry.visibility ?? 'list',
-    showInPicker: entry.show_in_picker ?? entry.showInPicker ?? true,
+    visibility,
+    showInPicker,
     nodeReplAutoReviewRequired: (entry.node_repl_auto_review_required ?? entry.nodeReplAutoReviewRequired) === true,
     nodeReplDisabled: (entry.node_repl_disabled ?? entry.nodeReplDisabled) === true,
     supportsReasoningEffortUpdates: (entry.supports_reasoning_effort_updates ?? entry.supportsReasoningEffortUpdates) === true,
@@ -262,6 +301,22 @@ function normalizeCatalogProfile(entry) {
   if (maxContextWindow === undefined) supplied.delete('maxContextWindow')
   if (rawImageDetailOriginal !== true && rawImageDetailOriginal !== false) {
     supplied.delete('supportsImageDetailOriginal')
+  }
+  if (rawSupportVerbosity !== true && rawSupportVerbosity !== false) {
+    supplied.delete('supportVerbosity')
+  }
+  if (!hasDefaultVerbosityKey
+    || (rawDefaultVerbosity !== null && typeof rawDefaultVerbosity !== 'string')) {
+    supplied.delete('defaultVerbosity')
+  }
+  if (typeof rawWebSearchToolType !== 'string' || rawWebSearchToolType.length === 0) {
+    supplied.delete('webSearchToolType')
+  }
+  if (typeof entry.visibility !== 'string') supplied.delete('visibility')
+  if (!hasExplicitShowInPicker) {
+    supplied.delete('showInPicker')
+    // A visibility-only override must also replace an inherited showInPicker.
+    if (typeof entry.visibility === 'string') supplied.add('showInPicker')
   }
   const explicit = {}
   for (const key of Object.keys(profile)) {
@@ -331,17 +386,17 @@ function mergeSparseProfile(baseProfile, customProfile) {
 }
 
 function loadCatalogFile(catalogPath, { fresh = false } = {}) {
-  let key
+  let text
   try {
-    const stats = statSync(catalogPath)
-    key = `${catalogPath}|${stats.mtimeMs}|${stats.size}`
+    text = readFileSync(catalogPath, 'utf8')
   } catch {
     return undefined
   }
+  const key = fileContentKey(catalogPath, text)
   if (!fresh && key === lastCatalogKey) return lastCatalogResult
   let result
   try {
-    const parsed = JSON.parse(readFileSync(catalogPath, 'utf8'))
+    const parsed = JSON.parse(text)
     result = normalizeCatalogDocument(parsed)
   } catch {
     result = undefined
@@ -386,7 +441,8 @@ function codexHomeForCatalog(options = {}) {
 
 function resolveCatalog(options = {}, { fresh = false } = {}) {
   if (isSnapshotHandle(options)) return catalogSnapshots.get(options)
-  const explicit = options.modelCatalogJson ?? options.catalogPath
+  const source = options !== null && typeof options === 'object' ? options : {}
+  const explicit = source.modelCatalogJson ?? source.catalogPath
   if (explicit !== undefined && explicit !== null) {
     if (isSnapshotHandle(explicit)) return catalogSnapshots.get(explicit)
     if (typeof explicit === 'object') return normalizeCatalogDocument(explicit)
@@ -394,11 +450,11 @@ function resolveCatalog(options = {}, { fresh = false } = {}) {
       return loadCatalogFile(isAbsolute(explicit) ? explicit : resolve(explicit), { fresh })
     }
   }
-  const codexHome = codexHomeForCatalog(options)
+  const codexHome = codexHomeForCatalog(source)
   if (!existsSync(codexHome)) return undefined
   let catalogPath
-  if (typeof options.codexProfile === 'string' && options.codexProfile.length > 0) {
-    catalogPath = readModelCatalogJsonPathFromConfig(codexHome, { fresh, codexProfile: options.codexProfile })
+  if (typeof source.codexProfile === 'string' && source.codexProfile.length > 0) {
+    catalogPath = readModelCatalogJsonPathFromConfig(codexHome, { fresh, codexProfile: source.codexProfile })
   }
   if (catalogPath === undefined) catalogPath = readModelCatalogJsonPathFromConfig(codexHome, { fresh })
   if (catalogPath === undefined) return undefined
@@ -514,4 +570,40 @@ export function customInstructionsTemplate(model, options = {}) {
   return typeof entry?.profile?.instructionsTemplate === 'string'
     ? entry.profile.instructionsTemplate
     : undefined
+}
+
+/**
+ * Shared model listing for picker, shadow world-state, and spawn_agent
+ * consumers. `overlay` (default) keeps bundled profiles and replaces matching
+ * slugs with sparse custom entries; `replace` uses only custom entries when a
+ * catalog is configured (official standalone catalog shape) and falls back to
+ * bundled profiles when no custom catalog exists.
+ */
+export function catalogListingProfiles(options = {}, { mode = 'overlay' } = {}) {
+  if (mode !== 'overlay' && mode !== 'replace') {
+    throw new Error(`model catalog listing mode must be "overlay" or "replace" (got ${JSON.stringify(mode)})`)
+  }
+  const customEntries = customModelCatalogEntries(options)
+  const bySlug = new Map()
+  let nextIndex = 0
+  const addEntry = (slug, profile) => {
+    const existing = bySlug.get(slug)
+    bySlug.set(slug, { slug, profile, index: existing === undefined ? nextIndex++ : existing.index })
+  }
+  if (mode === 'overlay' || customEntries === undefined) {
+    for (const [slug, profile] of Object.entries(MODEL_PROFILES)) addEntry(slug, profile)
+  }
+  for (const entry of customEntries ?? []) addEntry(entry.slug, entry.profile)
+  return [...bySlug.values()].sort((left, right) => {
+    const leftPriority = Number.isInteger(left.profile?.priority) ? left.profile.priority : Number.POSITIVE_INFINITY
+    const rightPriority = Number.isInteger(right.profile?.priority) ? right.profile.priority : Number.POSITIVE_INFINITY
+    if (leftPriority !== rightPriority) return leftPriority - rightPriority
+    return left.index - right.index
+  })
+}
+
+/** Picker-visible subset of catalogListingProfiles (official show_in_picker). */
+export function pickerVisibleCatalogProfiles(options = {}, listingOptions = {}) {
+  return catalogListingProfiles(options, listingOptions)
+    .filter(({ profile }) => profile?.visibility === 'list' && profile?.showInPicker !== false)
 }

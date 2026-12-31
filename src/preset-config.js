@@ -416,6 +416,10 @@ export function effectiveEnv(config = {}) {
   return config.env === undefined ? presetTransportConfig.env : config.env
 }
 
+export function effectiveCodexProfile(config = {}) {
+  return config.codexProfile === undefined ? presetTransportConfig.codexProfile : config.codexProfile
+}
+
 export function effectiveCatalogOptions(config = {}) {
   const out = {}
   const catalog = effectiveModelCatalog(config)
@@ -423,7 +427,8 @@ export function effectiveCatalogOptions(config = {}) {
   if (config.catalogPath !== undefined) out.catalogPath = config.catalogPath
   const codexHome = effectiveCodexHome(config)
   if (codexHome !== undefined) out.codexHome = codexHome
-  if (config.codexProfile !== undefined) out.codexProfile = config.codexProfile
+  const codexProfile = effectiveCodexProfile(config)
+  if (codexProfile !== undefined) out.codexProfile = codexProfile
   const env = effectiveEnv(config)
   if (env !== undefined) out.env = env
   return out
@@ -444,11 +449,12 @@ export function presetConfigOverrides(config = {}, sessionId = undefined) {
     'mcpTools', 'includeDshSkills', 'hostSkillsRead', 'pathlessHostSkills', 'updatePlanEnabled', 'codeModeAllToolsSchema', 'reviewModel', 'indirectDescriptionPrefixes', 'functionsNamespaceFunctionPrefixes', 'namespaceDescriptions',
     'environmentTimezone',
     'hooksEnabled', 'hookModel', 'hooksTrustProject', 'hooksBypassTrust', 'hookStates', 'hookOutputDir',
-    'codexProfile', 'sessionFlagsToml', 'requirementsLayers', 'requirementsPath',
+    'sessionFlagsToml', 'requirementsLayers', 'requirementsPath',
   ]) {
     if (preset[key] !== undefined) overrides[key] = preset[key]
   }
   if (config.codexHome === undefined && preset.codexHome !== undefined) overrides.codexHome = preset.codexHome
+  if (config.codexProfile === undefined && preset.codexProfile !== undefined) overrides.codexProfile = preset.codexProfile
   if (config.env === undefined && preset.env !== undefined) overrides.env = preset.env
   const mcpKeys = [
     sessionId,

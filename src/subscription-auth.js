@@ -39,11 +39,12 @@ export const SUBSCRIPTION_PROXY_FILE = 'codex-subscription.proxy'
 
 const VAULT_VERSION = 1
 const REVOKED_TOKEN_LIMIT = 256
-// Cordis `ctx.get()` returns a fresh traceable Proxy on every call, so the
-// credential service object cannot key process-local state. One process serves
-// one credential vault; key revocations by token hash and serialize refreshes.
+// Key revocations by token hash (Cordis `ctx.get()` returns fresh Proxies) and
+// serialize refresh work per credential service so fresh, unrelated credentials
+// never queue behind a stalled refresh.
 const revokedTokens = new Set()
-let credentialTail = Promise.resolve()
+const credentialLocks = new WeakMap()
+let legacyCredentialTail = Promise.resolve()
 
 function tokenHash(access) {
   return createHash('sha256').update(String(access)).digest('hex')
@@ -267,7 +268,7 @@ async function resolveVaultCredential(credentials, options, refresh) {
   if (!credentialNeedsRefresh(credentials, snapshot.credential, options.now)) return snapshot
 
   let outcome
-  await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, async (record) => {
+  await withCredentialLock(credentials, () => credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, async (record) => {
     if (record === undefined) {
       outcome = undefined
       return undefined
@@ -294,7 +295,7 @@ async function resolveVaultCredential(credentials, options, refresh) {
       legacySync: legacyAccount ? clone(nextCredential) : undefined,
     }
     return { kind: 'grant', payload: { ...payload, accounts } }
-  })
+  }))
 
   if (outcome === undefined) return undefined
   const { legacySync, ...result } = outcome
@@ -319,7 +320,7 @@ async function resolveVaultCredentialForAccount(credentials, accountId, options,
   if (!credentialNeedsRefresh(credentials, snapshot.credential, options.now)) return snapshot
 
   let outcome
-  await credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, async (current) => {
+  await withCredentialLock(credentials, () => credentials.modifyRecord(SUBSCRIPTION_VAULT_KEY, async (current) => {
     if (current === undefined) {
       outcome = undefined
       return undefined
@@ -349,7 +350,7 @@ async function resolveVaultCredentialForAccount(credentials, accountId, options,
     // Preserve the vault's global activeId: a fixed/pinned account refreshes
     // its own grant without changing the default account of other sessions.
     return { kind: 'grant', payload: { ...lockedPayload, accounts } }
-  })
+  }))
   if (outcome === undefined) throw new Error('ChatGPT subscription account changed during request')
   const { legacySync, ...result } = outcome
   if (legacySync !== undefined) {
@@ -366,23 +367,28 @@ async function resolveLegacyCredential(credentials, options, refresh) {
   const current = await readLegacyCredential(credentials)
   if (current === undefined) throw new Error('ChatGPT subscription is not signed in')
   if (!credentialNeedsRefresh(credentials, current.credential, options.now)) return current
-  const refreshed = await refresh(current.credential)
-  const nextCredential = withCredentialMetadata(current.credential, refreshed)
-  // Compare-and-set: another writer may have rotated the legacy ref while the
-  // refresh request was in flight; prefer its newer value and do not clobber it.
-  const latest = await readLegacyCredential(credentials)
-  if (latest === undefined) throw new Error('ChatGPT subscription is not signed in')
-  if (latest.legacyRef !== current.legacyRef || !sameStoredCredential(latest.credential, current.credential)) {
-    return latest
-  }
-  await credentials.set(current.legacyRef, JSON.stringify(nextCredential))
-  return {
-    accountId: undefined,
-    label: undefined,
-    credential: nextCredential,
-    source: 'legacy',
-    legacyRef: current.legacyRef,
-  }
+  return withLegacyCredentialLock(async () => {
+    const locked = await readLegacyCredential(credentials)
+    if (locked === undefined) throw new Error('ChatGPT subscription is not signed in')
+    if (!credentialNeedsRefresh(credentials, locked.credential, options.now)) return locked
+    const refreshed = await refresh(locked.credential)
+    const nextCredential = withCredentialMetadata(locked.credential, refreshed)
+    // Compare-and-set: another writer may have rotated the legacy ref while the
+    // refresh request was in flight; prefer its newer value and do not clobber it.
+    const latest = await readLegacyCredential(credentials)
+    if (latest === undefined) throw new Error('ChatGPT subscription is not signed in')
+    if (latest.legacyRef !== locked.legacyRef || !sameStoredCredential(latest.credential, locked.credential)) {
+      return latest
+    }
+    await credentials.set(locked.legacyRef, JSON.stringify(nextCredential))
+    return {
+      accountId: undefined,
+      label: undefined,
+      credential: nextCredential,
+      source: 'legacy',
+      legacyRef: locked.legacyRef,
+    }
+  })
 }
 
 export function resolveSubscriptionProxy(env = process.env) {
@@ -412,8 +418,14 @@ const HEADER_NAME_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 const HEADER_VALUE_CONTROL = /[\x00-\x1f\x7f]/
 const MAX_RESPONSE_TEXT_BYTES = 64 * 1024 * 1024
 const MAX_RESPONSE_HEADER_BYTES = 128 * 1024
+const MAX_RESPONSE_CHUNK_BYTES = MAX_RESPONSE_TEXT_BYTES
+const MAX_CHUNK_LINE_BYTES = 4096
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
 const DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS = 60_000
+// Idle timeout between response body reads; matches the 120 s stream idle
+// default while still bounding a stalled body after headers.
+const DEFAULT_RESPONSE_BODY_TIMEOUT_MS = 120_000
+const DEFAULT_REFRESH_TIMEOUT_MS = 60_000
 
 function timeoutMsOrDefault(value, fallback) {
   return Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback
@@ -562,6 +574,27 @@ function createSocketReader(socket) {
   }
 }
 
+function createTimedReader(reader, timeoutMs, onTimeout) {
+  return {
+    async read() {
+      let timer
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const error = Object.assign(new Error('proxy response body timed out'), { code: 'ETIMEDOUT' })
+          try { onTimeout?.(error) } catch { /* ignore */ }
+          reject(error)
+        }, timeoutMs)
+        timer.unref?.()
+      })
+      try {
+        return await Promise.race([reader.read(), deadline])
+      } finally {
+        clearTimeout(timer)
+      }
+    },
+  }
+}
+
 export async function readResponseHeaders(reader, signal, timeoutMs = DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS) {
   let buffer = Buffer.alloc(0)
   const readHeaders = async () => {
@@ -629,27 +662,42 @@ async function* rawBodyGenerator(headers, initial, reader, status = 200, method 
   if (!chunked && declaredLength === 0) return
   if (chunked) {
     let remaining = pending
-    while (true) {
-      while (true) {
-        const lineEnd = remaining.indexOf('\r\n')
-        if (lineEnd < 0) break
-        const sizeText = remaining.subarray(0, lineEnd).toString('latin1').split(';')[0].trim()
-        if (!/^[0-9A-Fa-f]+$/.test(sizeText)) throw new Error('invalid HTTP chunk size')
-        const size = Number.parseInt(sizeText, 16)
-        if (!Number.isFinite(size)) throw new Error('invalid HTTP chunk size')
-        if (size === 0) return
-        if (remaining.length < lineEnd + 2 + size + 2) break
-        const dataStart = lineEnd + 2
-        const dataEnd = dataStart + size
-        if (remaining[dataEnd] !== 0x0d || remaining[dataEnd + 1] !== 0x0a) {
-          throw new Error('invalid HTTP chunk CRLF terminator')
-        }
-        yield remaining.subarray(dataStart, dataEnd)
-        remaining = remaining.subarray(dataEnd + 2)
-      }
+    const readMore = async () => {
       const chunk = await reader.read()
       if (chunk === undefined) throw new Error('truncated HTTP chunked body')
       remaining = remaining.length === 0 ? chunk : Buffer.concat([remaining, chunk])
+    }
+    while (true) {
+      let lineEnd = remaining.indexOf('\r\n')
+      while (lineEnd < 0) {
+        if (remaining.length > MAX_CHUNK_LINE_BYTES) throw new Error('invalid HTTP chunk size')
+        await readMore()
+        lineEnd = remaining.indexOf('\r\n')
+      }
+      if (lineEnd > MAX_CHUNK_LINE_BYTES) throw new Error('invalid HTTP chunk size')
+      const sizeText = remaining.subarray(0, lineEnd).toString('latin1').split(';')[0].trim()
+      if (!/^[0-9A-Fa-f]+$/.test(sizeText)) throw new Error('invalid HTTP chunk size')
+      const size = Number.parseInt(sizeText, 16)
+      if (!Number.isFinite(size) || !Number.isSafeInteger(size)) throw new Error('invalid HTTP chunk size')
+      if (size > MAX_RESPONSE_CHUNK_BYTES) throw new Error('HTTP chunk size exceeds 64 MiB limit')
+      remaining = remaining.subarray(lineEnd + 2)
+      if (size === 0) return
+      let remainingData = size
+      while (remainingData > 0) {
+        if (remaining.length === 0) {
+          await readMore()
+          continue
+        }
+        const take = Math.min(remaining.length, remainingData)
+        yield remaining.subarray(0, take)
+        remaining = remaining.subarray(take)
+        remainingData -= take
+      }
+      while (remaining.length < 2) await readMore()
+      if (remaining[0] !== 0x0d || remaining[1] !== 0x0a) {
+        throw new Error('invalid HTTP chunk CRLF terminator')
+      }
+      remaining = remaining.subarray(2)
     }
   }
   let yielded = 0
@@ -768,6 +816,7 @@ export async function proxyFetch(url, init = {}, proxy = undefined, options = {}
   if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' })
   const connectTimeoutMs = timeoutMsOrDefault(options?.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS)
   const headersTimeoutMs = timeoutMsOrDefault(options?.responseHeadersTimeoutMs, DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS)
+  const bodyTimeoutMs = timeoutMsOrDefault(options?.responseBodyTimeoutMs, DEFAULT_RESPONSE_BODY_TIMEOUT_MS)
   const headers = { ...(init.headers ?? {}) }
   validateHeaderEntries(headers)
   const lowerNames = new Set(Object.keys(headers).map((name) => name.toLowerCase()))
@@ -803,6 +852,7 @@ export async function proxyFetch(url, init = {}, proxy = undefined, options = {}
   const serverName = tlsServernameFor(target.hostname)
   const tlsSocket = tls.connect({
     socket: rawSocket,
+    host: bareHostname(target.hostname),
     ...(serverName === undefined ? {} : { servername: serverName }),
   })
   try {
@@ -860,7 +910,10 @@ export async function proxyFetch(url, init = {}, proxy = undefined, options = {}
     tlsSocket.write(requestText)
     if (body !== undefined && body !== null) tlsSocket.write(body)
     const response = await readResponseHeaders(reader, signal, headersTimeoutMs)
-    const stream = decodedBodyStream(response.headers, response.rest, reader, response.status, method)
+    const timedReader = createTimedReader(reader, bodyTimeoutMs, (error) => {
+      try { tlsSocket.destroy(error) } catch { /* ignore */ }
+    })
+    const stream = decodedBodyStream(response.headers, response.rest, timedReader, response.status, method)
     const wrapped = wrapResponse(response.status, response.statusText, response.headers, stream, () => {
       signal?.removeEventListener('abort', onAbort)
       cleanup()
@@ -882,6 +935,7 @@ export async function proxyFetchWithCandidates(url, init = {}, candidates, {
   fetchProxy = proxyFetch,
   connectTimeoutMs,
   responseHeadersTimeoutMs,
+  responseBodyTimeoutMs,
 } = {}) {
   const list = []
   for (const candidate of Array.isArray(candidates) ? candidates : []) {
@@ -900,6 +954,7 @@ export async function proxyFetchWithCandidates(url, init = {}, candidates, {
   const proxyOptions = {
     ...(connectTimeoutMs === undefined ? {} : { connectTimeoutMs }),
     ...(responseHeadersTimeoutMs === undefined ? {} : { responseHeadersTimeoutMs }),
+    ...(responseBodyTimeoutMs === undefined ? {} : { responseBodyTimeoutMs }),
   }
   for (const proxy of list) {
     if (init?.signal?.aborted) {
@@ -996,45 +1051,82 @@ async function refreshAccessToken(current, options) {
     client_id: SUBSCRIPTION_CLIENT_ID,
   }).toString()
   const request = fetchImpl ?? ((url, init) => proxyFetch(url, init, proxy))
-  const response = await request(SUBSCRIPTION_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: form,
-    signal,
+  const timeoutMs = timeoutMsOrDefault(options?.refreshTimeoutMs, DEFAULT_REFRESH_TIMEOUT_MS)
+  const timeoutController = new AbortController()
+  let timer
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = Object.assign(new Error('OpenAI Codex token refresh timed out'), { code: 'ETIMEDOUT' })
+      reject(error)
+      timeoutController.abort(error)
+    }, timeoutMs)
+    timer.unref?.()
   })
-  if (!response.ok) {
-    let text = ''
-    try { text = await response.text() } catch { /* ignore */ }
-    throw new Error(`OpenAI Codex token refresh failed (${response.status}): ${redactSecrets(text).slice(0, 300)}`)
-  }
-  let json
+  const requestSignal = signal === undefined
+    ? timeoutController.signal
+    : AbortSignal.any([signal, timeoutController.signal])
   try {
-    json = await response.json()
-  } catch (error) {
-    throw new Error(`OpenAI Codex token refresh returned invalid JSON: ${error.message}`)
+    const response = await Promise.race([
+      request(SUBSCRIPTION_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form,
+        signal: requestSignal,
+      }),
+      timeoutPromise,
+    ])
+    if (!response.ok) {
+      let text = ''
+      try {
+        text = await Promise.race([response.text(), timeoutPromise])
+      } catch (error) {
+        if (error?.code === 'ETIMEDOUT') throw error
+        /* ignore unreadable error bodies */
+      }
+      throw new Error(`OpenAI Codex token refresh failed (${response.status}): ${redactSecrets(text).slice(0, 300)}`)
+    }
+    let json
+    try {
+      json = await Promise.race([response.json(), timeoutPromise])
+    } catch (error) {
+      if (error?.code === 'ETIMEDOUT') throw error
+      throw new Error(`OpenAI Codex token refresh returned invalid JSON: ${error.message}`)
+    }
+    if (typeof json?.access_token !== 'string' || json.access_token.length === 0
+      || typeof json?.refresh_token !== 'string' || json.refresh_token.length === 0
+      || typeof json?.expires_in !== 'number' || !Number.isFinite(json.expires_in)) {
+      throw new Error('OpenAI Codex token refresh response is missing required fields')
+    }
+    const refreshed = {
+      type: 'oauth',
+      access: json.access_token,
+      refresh: json.refresh_token,
+      expires: now + json.expires_in * 1000,
+    }
+    const email = emailFromAccessToken(refreshed.access) ?? current.email
+    if (email !== undefined) refreshed.email = email
+    const accountId = accountIdFromAccessToken(refreshed.access) ?? current.accountId
+    if (accountId !== undefined) refreshed.accountId = accountId
+    return refreshed
+  } finally {
+    clearTimeout(timer)
   }
-  if (typeof json?.access_token !== 'string' || json.access_token.length === 0
-    || typeof json?.refresh_token !== 'string' || json.refresh_token.length === 0
-    || typeof json?.expires_in !== 'number' || !Number.isFinite(json.expires_in)) {
-    throw new Error('OpenAI Codex token refresh response is missing required fields')
-  }
-  const refreshed = {
-    type: 'oauth',
-    access: json.access_token,
-    refresh: json.refresh_token,
-    expires: now + json.expires_in * 1000,
-  }
-  const email = emailFromAccessToken(refreshed.access) ?? current.email
-  if (email !== undefined) refreshed.email = email
-  const accountId = accountIdFromAccessToken(refreshed.access) ?? current.accountId
-  if (accountId !== undefined) refreshed.accountId = accountId
-  return refreshed
 }
 
 function withCredentialLock(credentials, operation) {
-  const previous = credentialTail
+  if (credentials === null || (typeof credentials !== 'object' && typeof credentials !== 'function')) {
+    return operation()
+  }
+  const previous = credentialLocks.get(credentials) ?? Promise.resolve()
   const current = previous.catch(() => undefined).then(operation)
-  credentialTail = current.catch(() => undefined)
+  credentialLocks.set(credentials, current.catch(() => undefined))
+  return current
+}
+
+function withLegacyCredentialLock(operation) {
+  const previous = legacyCredentialTail
+  const current = previous.catch(() => undefined).then(operation)
+  legacyCredentialTail = current.catch(() => undefined)
   return current
 }
 
@@ -1051,47 +1143,53 @@ export async function resolveSubscriptionAuthWithCredentials(credentials, option
   const proxyCandidates = Array.isArray(options.proxyCandidates) && options.proxyCandidates.length > 0
     ? options.proxyCandidates
     : undefined
-  const proxy = options.proxy ?? (proxyCandidates !== undefined ? proxyCandidates[0] : resolveSubscriptionProxy(env))
+  let proxy = options.proxy ?? (proxyCandidates !== undefined ? proxyCandidates[0] : undefined)
+  const hasInjectedFetch = options.fetchImpl !== undefined && options.fetchImpl !== null
+  if (!hasInjectedFetch && proxy === undefined) proxy = resolveSubscriptionProxy(env)
   const fetchProxy = options.proxyFetch
   const fetchImpl = options.fetchImpl ?? ((url, init) => (
     proxyCandidates !== undefined
       ? proxyFetchWithCandidates(url, init, proxyCandidates, fetchProxy === undefined ? undefined : { fetchProxy })
       : proxyFetch(url, init, proxy)
   ))
-  return withCredentialLock(credentials, async () => {
-    const refresh = (credential) => refreshAccessToken(credential, { fetchImpl, signal, now, proxy })
-    const expectedVaultAccountId = options.expectedVaultAccountId
-    const fixedVaultAccountId = typeof options.vaultAccountId === 'string' && options.vaultAccountId.length > 0
-      ? options.vaultAccountId
-      : undefined
-    let resolved
-    if (fixedVaultAccountId !== undefined) {
-      resolved = await resolveVaultCredentialForAccount(credentials, fixedVaultAccountId, { now }, refresh)
-      if (resolved === undefined) throw new Error('ChatGPT subscription account changed during request')
-    } else {
-      resolved = await resolveVaultCredential(credentials, { now, expectedVaultAccountId }, refresh)
-      if (resolved === undefined) {
-        assertExpectedVaultAccount(expectedVaultAccountId, undefined)
-        resolved = await resolveLegacyCredential(credentials, { now }, refresh)
-      }
-    }
-    const credential = resolved.credential
-    const accountId = credential.accountId ?? accountIdFromAccessToken(credential.access)
-    if (typeof accountId !== 'string' || accountId.length === 0) {
-      throw new Error('ChatGPT subscription token does not contain an account id')
-    }
-    return {
-      access: credential.access,
-      accountId,
-      ...(resolved.source === 'vault' && typeof resolved.accountId === 'string'
-        ? { vaultAccountId: resolved.accountId }
-        : {}),
-      email: credential.email ?? emailFromAccessToken(credential.access),
-      expires: credential.expires,
-      fedramp: isFedrampAccessToken(credential.access),
-      source: resolved.source,
-    }
+  const refresh = (credential) => refreshAccessToken(credential, {
+    fetchImpl,
+    signal,
+    now,
+    proxy,
+    ...(options.refreshTimeoutMs === undefined ? {} : { refreshTimeoutMs: options.refreshTimeoutMs }),
   })
+  const expectedVaultAccountId = options.expectedVaultAccountId
+  const fixedVaultAccountId = typeof options.vaultAccountId === 'string' && options.vaultAccountId.length > 0
+    ? options.vaultAccountId
+    : undefined
+  let resolved
+  if (fixedVaultAccountId !== undefined) {
+    resolved = await resolveVaultCredentialForAccount(credentials, fixedVaultAccountId, { now }, refresh)
+    if (resolved === undefined) throw new Error('ChatGPT subscription account changed during request')
+  } else {
+    resolved = await resolveVaultCredential(credentials, { now, expectedVaultAccountId }, refresh)
+    if (resolved === undefined) {
+      assertExpectedVaultAccount(expectedVaultAccountId, undefined)
+      resolved = await resolveLegacyCredential(credentials, { now }, refresh)
+    }
+  }
+  const credential = resolved.credential
+  const accountId = credential.accountId ?? accountIdFromAccessToken(credential.access)
+  if (typeof accountId !== 'string' || accountId.length === 0) {
+    throw new Error('ChatGPT subscription token does not contain an account id')
+  }
+  return {
+    access: credential.access,
+    accountId,
+    ...(resolved.source === 'vault' && typeof resolved.accountId === 'string'
+      ? { vaultAccountId: resolved.accountId }
+      : {}),
+    email: credential.email ?? emailFromAccessToken(credential.access),
+    expires: credential.expires,
+    fedramp: isFedrampAccessToken(credential.access),
+    source: resolved.source,
+  }
 }
 
 export async function resolveSubscriptionAuth(ctx, config = {}) {
@@ -1102,7 +1200,9 @@ export async function resolveSubscriptionAuth(ctx, config = {}) {
   const proxyCandidates = Array.isArray(config.__proxyCandidates) && config.__proxyCandidates.length > 0
     ? config.__proxyCandidates
     : undefined
-  const proxy = config.__proxy ?? (proxyCandidates !== undefined ? proxyCandidates[0] : resolveSubscriptionProxy(env))
+  let proxy = config.__proxy ?? (proxyCandidates !== undefined ? proxyCandidates[0] : undefined)
+  const hasInjectedFetch = config.__fetch !== undefined && config.__fetch !== null
+  if (!hasInjectedFetch && proxy === undefined) proxy = resolveSubscriptionProxy(env)
   const fetchProxy = typeof config.__proxyFetch === 'function' ? config.__proxyFetch : undefined
   const fetchImpl = config.__fetch ?? ((url, init) => (
     proxyCandidates !== undefined

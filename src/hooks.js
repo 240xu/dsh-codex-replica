@@ -73,6 +73,40 @@ const MAX_COMPACTION_HOOK_IDS = 1024
 const MAX_COMPLETED_COMPACTION_HOOK_IDS = 1024
 const COMPLETED_COMPACTION_HOOK_TTL_MS = 60 * 1000
 
+const UNSAFE_HOOK_STATE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isUnsafeHookStateKey(key) {
+  return typeof key === 'string' && UNSAFE_HOOK_STATE_KEYS.has(key)
+}
+
+function sessionAgentPreset(session) {
+  if (session === null || typeof session !== 'object') return undefined
+  try {
+    const events = session.snapshotEvents?.() ?? []
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string') {
+        return event.data.agentPreset
+      }
+    }
+  } catch {
+    // Fall through to the durable header when the session cannot replay events.
+  }
+  const header = session.header
+  return typeof header?.agentPreset === 'string' ? header.agentPreset : undefined
+}
+
+// Codex hooks only apply to sessions running the Codex preset. The durable
+// `agent-preset/selected` event wins over the header (a session can switch
+// presets after creation, and imported/legacy sessions may have no header
+// preset). Sessions with neither source keep the legacy allow behavior.
+function isNonCodexPresetAgent(agent, session = agent?.session) {
+  const primary = sessionAgentPreset(session)
+  if (primary !== undefined) return primary !== 'codex'
+  const fallback = sessionAgentPreset(agent?.session)
+  return fallback !== undefined && fallback !== 'codex'
+}
+
 // Every registerHooks() call owns one runtime state object. Event listeners
 // close over their own runtime; context-free exports route to the runtime that
 // last observed the session (or the most recently registered live runtime).
@@ -1223,7 +1257,7 @@ export function parseOfficialHookStatesToml(text) {
   let current = null
   let currentValid = true
   const flush = () => {
-    if (currentKey !== null && currentValid && current !== null) {
+    if (currentKey !== null && currentValid && current !== null && !isUnsafeHookStateKey(currentKey)) {
       states[currentKey] = { ...current, ...(states[currentKey] ?? {}) }
     }
     currentKey = null
@@ -1239,10 +1273,18 @@ export function parseOfficialHookStatesToml(text) {
       const path = header[1].trim()
       const stateMatch = /^hooks\.state\.(.+)$/.exec(path)
       if (stateMatch !== null) {
-        section = 'state'
-        currentKey = parseTomlKeyText(stateMatch[1])
-        current = {}
-        currentValid = true
+        const stateKey = parseTomlKeyText(stateMatch[1])
+        if (isUnsafeHookStateKey(stateKey)) {
+          section = null
+          currentKey = null
+          current = null
+          currentValid = false
+        } else {
+          section = 'state'
+          currentKey = stateKey
+          current = {}
+          currentValid = true
+        }
       } else if (path === 'hooks.state') {
         section = 'state'
         currentKey = null
@@ -1267,7 +1309,7 @@ export function parseOfficialHookStatesToml(text) {
       if (inline === null) continue
       const key = parseTomlKeyText(inline[1])
       const parsed = parseInlineHookState(inline[2])
-      if (typeof key === 'string' && key.length > 0 && parsed !== undefined) {
+      if (typeof key === 'string' && key.length > 0 && !isUnsafeHookStateKey(key) && parsed !== undefined) {
         states[key] = { ...parsed, ...(states[key] ?? {}) }
       }
       continue
@@ -1277,7 +1319,7 @@ export function parseOfficialHookStatesToml(text) {
       if (dotted === null) continue
       const key = parseTomlKeyText(dotted[1])
       const parsed = parseInlineHookState(dotted[2])
-      if (typeof key === 'string' && key.length > 0 && parsed !== undefined) {
+      if (typeof key === 'string' && key.length > 0 && !isUnsafeHookStateKey(key) && parsed !== undefined) {
         states[key] = { ...parsed, ...(states[key] ?? {}) }
       }
     }
@@ -3763,7 +3805,7 @@ function permissionHookToolInput(rawName, args) {
  * wake message.
  */
 export async function runSubagentStartHook(ctx, parentAgent, childId, cwd, signal, options = {}) {
-  if (options.enabled === false) {
+  if (options.enabled === false || isNonCodexPresetAgent(parentAgent)) {
     return {
       outcome: {
         decision: undefined,
@@ -4114,6 +4156,15 @@ export async function runModelRequestHook(ctx, input = {}, options = {}) {
   if (event !== 'PreModelRequest' && event !== 'PostModelRequest') return undefined
   if (options.enabled === false) return undefined
   const sessionId = input.sessionId ?? input.threadId ?? options.session?.id ?? options.agent?.session?.id
+  let session = options.session ?? options.agent?.session
+  if (session === undefined && typeof sessionId === 'string' && sessionId.length > 0) {
+    try {
+      session = ctx?.get?.('sessions')?.get?.(sessionId)
+    } catch {
+      session = undefined
+    }
+  }
+  if (isNonCodexPresetAgent(options.agent, session)) return undefined
   const runtime = resolveHookRuntime({
     ctx,
     sessionId,
@@ -4282,10 +4333,6 @@ export function registerHooks(ctx, options = {}) {
       cachedSignature = signature
     }
     return cachedConfig
-  }
-  const isNonCodexPresetAgent = (agent, session = agent?.session) => {
-    const preset = session?.header?.agentPreset ?? agent?.session?.header?.agentPreset
-    return preset !== undefined && preset !== 'codex'
   }
   const ensureCwd = async (agent, signal) => {
     try {
@@ -4462,8 +4509,7 @@ export function registerHooks(ctx, options = {}) {
       const reason = event?.data?.reason
       if (reason?.kind !== 'aborted' || reason?.reason?.kind !== 'user') return
       if (isSubagentSessionHeader(session?.header)) return
-      const preset = session?.header?.agentPreset
-      if (preset !== undefined && preset !== 'codex') return
+      if (isNonCodexPresetAgent(undefined, session)) return
       const agents = ctx.get?.('agents')
       const found = agents?.list?.().find((candidate) => candidate?.session?.id === session?.id)
       const agent = found ?? { session }
@@ -4525,8 +4571,7 @@ export function registerHooks(ctx, options = {}) {
     if (type === 'compaction/end' && event?.data?.error !== undefined) return
     const agents = ctx.get?.('agents')
     const agent = agents?.list?.().find((candidate) => candidate?.session?.id === session?.id)
-    const preset = session?.header?.agentPreset ?? agent?.session?.header?.agentPreset
-    if (preset !== undefined && preset !== 'codex') return
+    if (isNonCodexPresetAgent(agent, session)) return
     const cwd = agent === undefined ? process.cwd() : await ensureCwd(agent, undefined)
     const config = configFor(cwd)
     const trigger = event?.data?.sourceCommandId !== undefined ? 'manual' : 'auto'
@@ -4599,6 +4644,10 @@ export function registerHooks(ctx, options = {}) {
       clearHookTurnOverrides(sessionId)
     }
     if (isSubagentSessionHeader(session?.header)) {
+      cleanupSpill()
+      return
+    }
+    if (isNonCodexPresetAgent(agent)) {
       cleanupSpill()
       return
     }

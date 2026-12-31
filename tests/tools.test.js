@@ -4241,13 +4241,14 @@ test('web_fetch registers when the web service exposes fetch and returns decoded
   assert.ok(fetchTool)
   assert.deepEqual(fetchTool.parameters.required, ['url'])
   const signal = new AbortController().signal
-  const output = await fetchTool.execute({ url: 'https://example.test/page' }, { signal })
+  const webAgent = { id: 'web-agent', model: { current: () => ({ provider: 'p1' }) }, session: { requestContext: () => ({ provider: 'p1' }) } }
+  const output = await fetchTool.execute({ url: 'https://example.test/page' }, { agent: webAgent, signal })
   assert.match(output, /URL: https:\/\/example\.test\/page/)
   assert.match(output, /Status Code: 200/)
   assert.match(output, /HELLO PAGE/)
   assert.equal(calls.length, 1)
-  await assert.rejects(() => fetchTool.execute({ url: 'ftp://example.test/file' }, { signal }), /valid HTTP\(S\) URL/)
-  await assert.rejects(() => fetchTool.execute({}, { signal }), /non-empty string/)
+  await assert.rejects(() => fetchTool.execute({ url: 'ftp://example.test/file' }, { agent: webAgent, signal }), /valid HTTP\(S\) URL/)
+  await assert.rejects(() => fetchTool.execute({}, { agent: webAgent, signal }), /non-empty string/)
 })
 
 test('web_search accepts a queries array, merges results, and keeps single-query compatibility', async () => {
@@ -4286,19 +4287,20 @@ test('web_search accepts a queries array, merges results, and keeps single-query
   }
   registerTools(ctx, {})
   const tool = tools.get('web_search')
+  const webAgent = { id: 'web-agent', model: { current: () => ({ provider: 'p1' }) }, session: { requestContext: () => ({ provider: 'p1' }) } }
   assert.ok(tool)
   assert.deepEqual(Object.keys(tool.parameters.properties).sort(), ['queries', 'query'])
   assert.deepEqual(tool.parameters.required, [])
-  const merged = await tool.execute({ queries: ['alpha', 'beta', 'alpha', ''] }, { signal: undefined })
+  const merged = await tool.execute({ queries: ['alpha', 'beta', 'alpha'] }, { agent: webAgent, signal: undefined })
   assert.deepEqual(calls, ['alpha', 'beta'])
   assert.match(merged, /alpha summary/)
   assert.match(merged, /beta summary/)
   assert.equal(merged.match(/https:\/\/example\.test\/shared/g)?.length, 1)
   assert.match(merged, /shared summary/)
   calls.length = 0
-  const single = await tool.execute({ query: 'alpha' }, { signal: undefined })
+  const single = await tool.execute({ query: 'alpha' }, { agent: webAgent, signal: undefined })
   assert.deepEqual(calls, ['alpha'])
   assert.match(single, /alpha summary/)
-  await assert.rejects(() => tool.execute({ query: '   ' }, { signal: undefined }), /non-empty string/)
-  await assert.rejects(() => tool.execute({ queries: ['', 3] }, { signal: undefined }), /non-empty string/)
+  await assert.rejects(() => tool.execute({ query: '   ' }, { agent: webAgent, signal: undefined }), /non-empty string/)
+  await assert.rejects(() => tool.execute({ queries: ['', 3] }, { agent: webAgent, signal: undefined }), /non-empty string/)
 })
