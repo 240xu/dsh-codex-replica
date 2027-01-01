@@ -504,8 +504,17 @@ async function sessionHistoryImages(ctx, agent, signal) {
     }
     const generated = message.source?.replayState?.response?.imageGenerationItems
     if (Array.isArray(generated)) {
+      // Legacy persisted replayState may contain duplicate id-less entries
+      // (done + completed passes before dedupe); count each unique result in
+      // this message once so num_last_images_to_include is accurate.
+      const seenAnonymousResults = new Set()
       for (const item of generated) {
         if (typeof item?.result !== 'string' || item.result.length === 0) continue
+        const hasId = typeof item.id === 'string' && item.id.length > 0
+        if (!hasId) {
+          if (seenAnonymousResults.has(item.result)) continue
+          seenAnonymousResults.add(item.result)
+        }
         const format = generatedFormatFromBase64(item.result)
         images.push(`data:${format === 'gif' ? 'image/gif' : 'image/png'};base64,${item.result}`)
       }

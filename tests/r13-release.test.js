@@ -5,15 +5,16 @@ import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
 const releaseScript = join(repoRoot, 'scripts', 'release-github.mjs')
 const notesScript = join(repoRoot, 'scripts', 'release-notes.mjs')
 const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
-const TMP_BASE = '/var/tmp/r13-base-release'
+const TMP_BASE = '/var/tmp/r14-base-release'
 const NPM_SHA1 = '1234567890abcdef1234567890abcdef12345678'
 const NPM_TARBALL = 'https://registry.npmjs.org/@240xu/dsh-codex-replica/-/dsh-codex-replica-0.2.22.tgz'
+const notesModule = await import(pathToFileURL(notesScript).href)
 
 const FAKE_GH_SOURCE = `#!${process.execPath}
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -145,6 +146,39 @@ function readme(version) {
   ].join('\n')
 }
 
+function slimReadme(version) {
+  return [
+    `# Codex Replica ${version}`,
+    '',
+    '## 安装',
+    '',
+    'No changelog here; see docs/NOTES.md and GitHub Releases.',
+    '',
+  ].join('\n')
+}
+
+function notesDoc(version) {
+  return [
+    '# Implementation notes and roadmap',
+    '',
+    '## 版本更新记录',
+    '',
+    `### v${version}`,
+    '',
+    '- Notes change one',
+    '- Notes change two',
+    '',
+    '### v0.2.21',
+    '',
+    '- Older notes change',
+    '',
+    '## Unrelated section',
+    '',
+    'Nothing else.',
+    '',
+  ].join('\n')
+}
+
 function releasesDoc(version, codex, shortCommit, sha1) {
   return [
     '# 版本、Tag 与 GitHub Release 规则',
@@ -160,7 +194,7 @@ function releasesDoc(version, codex, shortCommit, sha1) {
     '',
     '| 插件版本 | Tag | 提交 | 发布日期 | npm SHA1 | DSH 兼容 | Codex 基线 | Release |',
     '| --- | --- | --- | --- | --- | --- | --- | --- |',
-    `| \`${version}\` | \`v${version}\` | \`${shortCommit}\` | 2027-01-01 | \`${sha1}\` | \`^0.3.0-rc.3 || ^0.4.0-rc.1\` | Codex CLI v${codex} | [Release](https://github.com/240xu/dsh-codex-replica/releases/tag/v${version}) |`,
+    `| \`${version}\` | \`v${version}\` | \`${shortCommit}\` | 2027-01-01 | \`${sha1}\` | \`^0.3.0-rc.3 \\|\\| ^0.4.0-rc.1\` | Codex CLI v${codex} | [Release](https://github.com/240xu/dsh-codex-replica/releases/tag/v${version}) |`,
     '',
     '## 以后如何发布新版本',
     '',
@@ -169,7 +203,14 @@ function releasesDoc(version, codex, shortCommit, sha1) {
   ].join('\n')
 }
 
-function makeFixture(t, { baseVersion = '0.2.21', version = '0.2.22', oldCodex = '0.179.0', newCodex } = {}) {
+function makeFixture(t, {
+  baseVersion = '0.2.21',
+  version = '0.2.22',
+  oldCodex = '0.179.0',
+  newCodex,
+  releaseReadme,
+  releaseNotes,
+} = {}) {
   mkdirSync(TMP_BASE, { recursive: true, mode: 0o700 })
   chmodSync(TMP_BASE, 0o700)
   const dir = mkdtempSync(join(TMP_BASE, 'case-'))
@@ -219,8 +260,9 @@ function makeFixture(t, { baseVersion = '0.2.21', version = '0.2.22', oldCodex =
 
   const releaseCodex = newCodex ?? oldCodex
   writeFileSync(join(repo, 'package.json'), packageJson(version, releaseCodex))
-  writeFileSync(join(repo, 'README.md'), readme(version))
-  git(repo, 'add', 'package.json', 'README.md')
+  writeFileSync(join(repo, 'README.md'), releaseReadme ?? readme(version))
+  if (releaseNotes !== undefined) writeFileSync(join(repo, 'docs', 'NOTES.md'), releaseNotes)
+  git(repo, 'add', 'package.json', 'README.md', ...(releaseNotes !== undefined ? ['docs/NOTES.md'] : []))
   git(repo, 'commit', '-q', '-m', `release: ${version}`)
   const releaseCommit = git(repo, 'rev-parse', 'HEAD')
   git(repo, 'push', '-q', 'origin', 'main')
@@ -280,6 +322,13 @@ function runReleaseAsync(fixture, args, extraEnv = {}) {
   })
 }
 
+function runNotes(fixtureOrCwd, args, extraEnv = {}) {
+  const fixture = typeof fixtureOrCwd === 'string' ? null : fixtureOrCwd
+  const cwd = fixture ? fixture.repo : fixtureOrCwd
+  const env = fixture ? { ...fixture.env, ...extraEnv } : { ...process.env, ...extraEnv }
+  return spawnSync(process.execPath, [notesScript, ...args], { cwd, env, encoding: 'utf8', timeout: 30000 })
+}
+
 function readState(fixture) {
   return JSON.parse(readFileSync(fixture.statePath, 'utf8'))
 }
@@ -307,6 +356,9 @@ test('release-github --help documents the dry-run default and release flags', ()
   assert.match(result.stdout, /--npm-sha1/)
   assert.match(result.stdout, /--commit-docs/)
   assert.match(result.stdout, /--no-commit-docs/)
+  assert.match(result.stdout, /--no-npm/)
+  assert.match(result.stdout, /preflight/i)
+  assert.match(result.stdout, /offline/i)
 })
 
 test('dry-run is the default and makes no tag, release, or docs changes', (t) => {
@@ -437,8 +489,12 @@ test('--execute creates the version tag/release, moves the alias tag/release, an
   assert.equal(aliasCall.args.includes('--latest'), false)
 
   const docs = readFileSync(join(fixture.repo, 'docs', 'RELEASES.md'), 'utf8')
-  const expectedRow = `| \`0.2.22\` | \`v0.2.22\` | \`${fixture.releaseCommit.slice(0, 8)}\` | 2027-01-02 | \`${NPM_SHA1}\` | \`^0.3.0-rc.3 || ^0.4.0-rc.1\` | Codex CLI v0.179.0 | [Release](https://github.com/240xu/dsh-codex-replica/releases/tag/v0.2.22) |`
+  const expectedRow = `| \`0.2.22\` | \`v0.2.22\` | \`${fixture.releaseCommit.slice(0, 8)}\` | 2027-01-02 | \`${NPM_SHA1}\` | \`^0.3.0-rc.3 \\|\\| ^0.4.0-rc.1\` | Codex CLI v0.179.0 | [Release](https://github.com/240xu/dsh-codex-replica/releases/tag/v0.2.22) |`
   assert.ok(docs.includes(expectedRow), docs)
+  const generatedRow = docs.split('\n').find((line) => line.startsWith('| `0.2.22`'))
+  const separators = [...generatedRow.matchAll(/(?<!\\)\|/g)].length
+  assert.equal(separators, 9, `expected 8 GFM columns: ${generatedRow}`)
+  assert.match(generatedRow, /`\^0\.3\.0-rc\.3 \\\|\\\| \^0\.4\.0-rc\.1`/)
   assert.match(docs, /别名 tag：`codex-v0\.179\.0` → 最新插件发布 \*\*v0\.2\.22\*\*（`[0-9a-f]{40}`）/)
   assert.match(docs, /推荐安装：`dsh plugin --profile web add @240xu\/dsh-codex-replica@0\.2\.22 --registry=https:\/\/registry\.npmjs\.org`/)
   assert.match(docs, /兼容的插件发布：`v0\.2\.21`、`v0\.2\.22`（见下表）/)
@@ -576,6 +632,243 @@ test('release-notes.mjs includes the README update section, npm tarball, and SHA
   assert.match(notes, new RegExp(NPM_SHA1))
   assert.match(notes, new RegExp(NPM_TARBALL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   assert.match(notes, /dsh plugin --profile web add @240xu\/dsh-codex-replica@0\.2\.22 --registry=https:\/\/registry\.npmjs\.org/)
+})
+
+test('release-notes reads docs/NOTES.md `### v<version>` when README has no changelog (CLI --ref and exports)', (t) => {
+  const fixture = makeFixture(t, {
+    releaseReadme: slimReadme('0.2.22'),
+    releaseNotes: notesDoc('0.2.22'),
+  })
+  const cli = runNotes(fixture, ['0.2.22', '--ref', fixture.releaseCommit, '--no-npm'])
+  assert.equal(cli.status, 0, `${cli.stdout}\n${cli.stderr}`)
+  assert.match(cli.stdout, /^# Codex Replica v0\.2\.22$/m)
+  assert.match(cli.stdout, /- Notes change one/)
+  assert.match(cli.stdout, /- Notes change two/)
+  assert.doesNotMatch(cli.stdout, /Older notes change/)
+  assert.doesNotMatch(cli.stdout, /Unrelated section/)
+  assert.doesNotMatch(cli.stdout, /- release: 0\.2\.22/)
+
+  const extracted = notesModule.extractReleaseSection(fixture.repo, fixture.releaseCommit, '0.2.22')
+  assert.equal(extracted.source, 'docs/NOTES.md')
+  assert.equal(extracted.section, '- Notes change one\n- Notes change two')
+  assert.equal(notesModule.extractNotesChangelog(fixture.repo, fixture.releaseCommit, '0.2.22'), extracted.section)
+  assert.equal(notesModule.extractReadmeChangelog(fixture.repo, fixture.releaseCommit, '0.2.22'), '')
+  assert.equal(notesModule.extractReadmeSection(fixture.repo, fixture.releaseCommit, '0.2.22'), extracted.section)
+
+  const generated = notesModule.generateReleaseNotes({
+    version: '0.2.22',
+    tag: 'v0.2.22',
+    ref: fixture.releaseCommit,
+    root: fixture.repo,
+  })
+  assert.equal(generated.sectionSource, 'docs/NOTES.md')
+  assert.match(generated.notes, /- Notes change one/)
+  assert.doesNotMatch(generated.notes, /- release: 0\.2\.22/)
+})
+
+test('legacy README `## 本版更新 · v<version>` still works and takes precedence over docs/NOTES.md', (t) => {
+  const fixture = makeFixture(t, { releaseNotes: notesDoc('0.2.22') })
+  const cli = runNotes(fixture, ['0.2.22', '--ref', fixture.releaseCommit, '--npm-sha1', NPM_SHA1, '--npm-tarball', NPM_TARBALL])
+  assert.equal(cli.status, 0, `${cli.stdout}\n${cli.stderr}`)
+  assert.match(cli.stdout, /- Test change one/)
+  assert.match(cli.stdout, /- Test change two/)
+  assert.doesNotMatch(cli.stdout, /- Notes change one/)
+  assert.doesNotMatch(cli.stdout, /- release: 0\.2\.22/)
+
+  const extracted = notesModule.extractReleaseSection(fixture.repo, fixture.releaseCommit, '0.2.22')
+  assert.equal(extracted.source, 'readme')
+  assert.equal(extracted.section, '- Test change one\n- Test change two')
+  assert.equal(notesModule.extractNotesChangelog(fixture.repo, fixture.releaseCommit, '0.2.22'), '- Notes change one\n- Notes change two')
+
+  // Legacy tags keep working without --ref (tag is resolved from the version argument).
+  git(fixture.repo, 'tag', '-a', 'v0.2.22', '-m', 'legacy test tag', fixture.releaseCommit)
+  const tagCli = runNotes(fixture, ['0.2.22', '--no-npm'])
+  assert.equal(tagCli.status, 0, `${tagCli.stdout}\n${tagCli.stderr}`)
+  assert.match(tagCli.stdout, /- Test change one/)
+  assert.doesNotMatch(tagCli.stdout, /- Notes change one/)
+})
+
+test('release-notes falls back to git log when neither README nor docs/NOTES.md has the version section', (t) => {
+  const fixture = makeFixture(t, {
+    releaseReadme: slimReadme('0.2.22'),
+    releaseNotes: '# Notes\n\n## 版本更新记录\n\n### v0.2.21\n\n- Old only\n',
+  })
+  const extracted = notesModule.extractReleaseSection(fixture.repo, fixture.releaseCommit, '0.2.22')
+  assert.equal(extracted.source, 'git-log')
+  assert.match(extracted.section, /- release: 0\.2\.22/)
+  const cli = runNotes(fixture, ['0.2.22', '--ref', fixture.releaseCommit, '--no-npm'])
+  assert.equal(cli.status, 0, `${cli.stdout}\n${cli.stderr}`)
+  assert.match(cli.stdout, /- release: 0\.2\.22/)
+  assert.doesNotMatch(cli.stdout, /Old only/)
+})
+
+test('release-notes anchors docs/NOTES.md extraction to `## 版本更新记录` and ignores fenced headings', (t) => {
+  const fencedNotes = [
+    '# Implementation notes and roadmap',
+    '',
+    '### v0.2.22',
+    '',
+    '- Decoy outside the version history section',
+    '',
+    '## 版本更新记录',
+    '',
+    '```md',
+    '### v0.2.22',
+    '- Fenced decoy before the real section',
+    '```',
+    '',
+    '### v0.2.22',
+    '',
+    '- Notes intro',
+    '',
+    '```md',
+    '### v0.2.21',
+    '## Not a section boundary',
+    '- Fenced content',
+    '```',
+    '',
+    '- Notes after fence',
+    '',
+    '### v0.2.21',
+    '',
+    '- Older notes change',
+    '',
+    '## Unrelated section',
+    '',
+    '### v0.2.22',
+    '',
+    '- Decoy after section',
+    '',
+  ].join('\n')
+  const fixture = makeFixture(t, {
+    releaseReadme: slimReadme('0.2.22'),
+    releaseNotes: fencedNotes,
+  })
+  const extracted = notesModule.extractReleaseSection(fixture.repo, fixture.releaseCommit, '0.2.22')
+  assert.equal(extracted.source, 'docs/NOTES.md')
+  assert.match(extracted.section, /- Notes intro/)
+  assert.match(extracted.section, /```md\n### v0\.2\.21\n## Not a section boundary\n- Fenced content\n```/)
+  assert.match(extracted.section, /- Notes after fence/)
+  assert.doesNotMatch(extracted.section, /Fenced decoy/)
+  assert.doesNotMatch(extracted.section, /Older notes change/)
+  assert.doesNotMatch(extracted.section, /Decoy outside/)
+  assert.doesNotMatch(extracted.section, /Decoy after/)
+  const cli = runNotes(fixture, ['0.2.22', '--ref', fixture.releaseCommit, '--no-npm'])
+  assert.equal(cli.status, 0, `${cli.stdout}\n${cli.stderr}`)
+  assert.match(cli.stdout, /- Notes after fence/)
+  assert.doesNotMatch(cli.stdout, /Fenced decoy/)
+
+  // A heading outside `## 版本更新记录` must not be used.
+  const outside = makeFixture(t, {
+    releaseReadme: slimReadme('0.2.22'),
+    releaseNotes: '# Notes\n\n### v0.2.22\n\n- Only outside the section\n',
+  })
+  const outsideExtracted = notesModule.extractReleaseSection(outside.repo, outside.releaseCommit, '0.2.22')
+  assert.equal(outsideExtracted.source, 'git-log')
+  assert.doesNotMatch(outsideExtracted.section, /Only outside the section/)
+})
+
+test('legacy README extraction ignores headings inside fenced code blocks', (t) => {
+  const fencedReadme = [
+    '# Codex Replica 0.2.22',
+    '',
+    '## 本版更新 · v0.2.22',
+    '',
+    '- Legacy intro',
+    '',
+    '```md',
+    '## Not the next section',
+    '### Also not a heading boundary',
+    '- Fenced legacy content',
+    '```',
+    '',
+    '- Legacy after fence',
+    '',
+    '## Next section',
+    '',
+    'ignored tail',
+    '',
+  ].join('\n')
+  const fixture = makeFixture(t, {
+    releaseReadme: fencedReadme,
+    releaseNotes: notesDoc('0.2.22'),
+  })
+  const extracted = notesModule.extractReleaseSection(fixture.repo, fixture.releaseCommit, '0.2.22')
+  assert.equal(extracted.source, 'readme')
+  assert.match(extracted.section, /- Legacy intro/)
+  assert.match(extracted.section, /```md\n## Not the next section\n### Also not a heading boundary\n- Fenced legacy content\n```/)
+  assert.match(extracted.section, /- Legacy after fence/)
+  assert.doesNotMatch(extracted.section, /ignored tail/)
+  const cli = runNotes(fixture, ['0.2.22', '--ref', fixture.releaseCommit, '--no-npm'])
+  assert.equal(cli.status, 0, `${cli.stdout}\n${cli.stderr}`)
+  assert.match(cli.stdout, /- Legacy after fence/)
+  assert.doesNotMatch(cli.stdout, /ignored tail/)
+})
+
+test('release-notes CLI removes the dead --npm-lookup flag and does not query npm by default', (t) => {
+  const help = runNotes(repoRoot, ['--help'])
+  assert.equal(help.status, 0, help.stderr)
+  assert.match(help.stdout, /--ref <git-ref>/)
+  assert.match(help.stdout, /--npm-sha1/)
+  assert.match(help.stdout, /--npm-tarball/)
+  assert.match(help.stdout, /--no-npm/)
+  assert.match(help.stdout, /docs\/NOTES\.md/)
+  assert.match(help.stdout, /(does not contact|never contacts) the npm registry/i)
+  assert.doesNotMatch(help.stdout, /--npm-lookup/)
+
+  const dead = runNotes(repoRoot, ['0.2.22', '--npm-lookup'])
+  assert.equal(dead.status, 2)
+  assert.match(dead.stderr, /unknown option --npm-lookup/)
+
+  const fixture = makeFixture(t)
+  const offline = runNotes(fixture, ['0.2.22', '--ref', fixture.releaseCommit], {
+    RELEASE_NPM_REGISTRY: 'http://127.0.0.1:1',
+  })
+  assert.equal(offline.status, 0, `${offline.stdout}\n${offline.stderr}`)
+  assert.doesNotMatch(offline.stdout, /npm tarball SHA1/)
+  assert.doesNotMatch(offline.stdout, /\[tarball\]/)
+  assert.doesNotMatch(offline.stderr, /npm metadata|npm registry/i)
+
+  const explicit = runNotes(fixture, ['0.2.22', '--ref', fixture.releaseCommit, '--npm-sha1', NPM_SHA1], {
+    RELEASE_NPM_REGISTRY: 'http://127.0.0.1:1',
+  })
+  assert.equal(explicit.status, 0, `${explicit.stdout}\n${explicit.stderr}`)
+  assert.match(explicit.stdout, new RegExp(NPM_SHA1))
+  assert.ok(explicit.stdout.includes(NPM_TARBALL), explicit.stdout)
+
+  const conflict = runNotes(fixture, ['0.2.22', '--ref', fixture.releaseCommit, '--no-npm', '--npm-sha1', NPM_SHA1])
+  assert.equal(conflict.status, 2)
+  assert.match(conflict.stderr, /--no-npm cannot be combined/)
+})
+
+test('release-github writes the docs/NOTES.md version description into the GitHub Release body', (t) => {
+  const fixture = makeFixture(t, {
+    releaseReadme: slimReadme('0.2.22'),
+    releaseNotes: notesDoc('0.2.22'),
+  })
+  const result = runRelease(fixture, [
+    '0.2.22', '--execute', '--move-alias', '--npm-sha1', NPM_SHA1, '--npm-tarball', NPM_TARBALL, '--date', '2027-01-02',
+  ])
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+  const body = readState(fixture).releases['v0.2.22'].body
+  assert.match(body, /- Notes change one/)
+  assert.match(body, /- Notes change two/)
+  assert.doesNotMatch(body, /Older notes change/)
+  assert.doesNotMatch(body, /- release: 0\.2\.22/)
+})
+
+test('dry-run reports an actionable error when gh is unavailable', (t) => {
+  const fixture = makeFixture(t)
+  const noGhBin = join(fixture.dir, 'bin-no-gh')
+  mkdirSync(noGhBin)
+  writeFileSync(join(noGhBin, 'git'), readFileSync(join(fixture.bin, 'git')))
+  chmodSync(join(noGhBin, 'git'), 0o755)
+  const result = runRelease(fixture, ['0.2.22', '--move-alias', '--npm-sha1', NPM_SHA1], { PATH: noGhBin })
+  assert.notEqual(result.status, 0)
+  assert.match(`${result.stdout}\n${result.stderr}`, /gh CLI not found on PATH|gh.*not found/i)
+  assert.match(`${result.stdout}\n${result.stderr}`, /dry-run|GitHub Releases/i)
+  assert.equal(git(fixture.repo, 'tag', '-l', 'v0.2.22'), '')
+  assert.equal(readState(fixture).calls.length, 0)
 })
 
 test('--push-main pushes the docs commit to origin main', (t) => {

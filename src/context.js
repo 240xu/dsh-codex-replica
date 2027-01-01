@@ -1155,15 +1155,15 @@ function codexSkillCatalogHistory(agent) {
     const session = agent?.session
     const events = session?.snapshotEvents?.() ?? []
     const rawVisible = session?.surface?.nodes
-    const visibleNodes = rawVisible === undefined || rawVisible === null
-      ? undefined
-      : (typeof rawVisible.has === 'function' ? rawVisible : new Set(rawVisible))
     const isCatalogEvent = (event) => event?.type === 'user/message'
       && event.data?.source?.kind === 'codex-skills'
       && readCodexSkillEntries(event.data.source) !== undefined
     let ordered = []
     let published = false
+    let surfaceVerified = false
+    let legacyNoMarkers = false
     if (Array.isArray(rawVisible)) {
+      surfaceVerified = true
       let eventBySeq
       if (typeof session?.eventAt !== 'function') {
         eventBySeq = new Map()
@@ -1177,9 +1177,55 @@ function codexSkillCatalogHistory(agent) {
           : eventBySeq?.get(seq)
         if (isCatalogEvent(event)) ordered.push(event)
       }
-    } else {
-      ordered = events.filter((event) => isCatalogEvent(event)
-        && (visibleNodes === undefined || event.seq === undefined || visibleNodes.has(event.seq)))
+    } else if (rawVisible !== undefined && rawVisible !== null) {
+      let visibleNodes
+      if (typeof rawVisible.has === 'function') {
+        visibleNodes = rawVisible
+      } else {
+        try {
+          visibleNodes = new Set(rawVisible)
+        } catch {
+          visibleNodes = undefined
+        }
+      }
+      if (visibleNodes !== undefined) {
+        surfaceVerified = true
+        ordered = events.filter((event) => isCatalogEvent(event)
+          && (event.seq === undefined || visibleNodes.has(event.seq)))
+      }
+    }
+    if (!surfaceVerified) {
+      // No array/Set-like surface.nodes: replay surfaceOp markers from the log
+      // (like the host surface fold) so shadowed catalogs are not mistaken for
+      // visible ones. Legacy logs without surface metadata only contribute the
+      // newest catalog as an anchor; older entries are never retired unverified.
+      const hasSurfaceMarkers = events.some((event) => event?.surfaceOp !== undefined
+        || (Array.isArray(event?.sourceEventSeqs) && event.sourceEventSeqs.length > 0))
+      if (hasSurfaceMarkers) {
+        const visibleSeqs = []
+        for (const event of events) {
+          const op = event?.surfaceOp
+          if (op === 'append') {
+            if (typeof event.seq === 'number') visibleSeqs.push(event.seq)
+          } else if (op !== undefined && op !== null && typeof op === 'object' && op.op === 'replace') {
+            if (typeof event.seq !== 'number') continue
+            const start = visibleSeqs.indexOf(op.startSeq)
+            const end = visibleSeqs.indexOf(op.endSeq)
+            if (start === -1 || end === -1 || start > end) continue
+            const shadowed = visibleSeqs.slice(start, end + 1)
+            const sources = new Set(Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : [])
+            if (!shadowed.every((seq) => sources.has(seq))) continue
+            visibleSeqs.splice(start, end - start + 1, event.seq)
+          }
+        }
+        const visibleSet = new Set(visibleSeqs)
+        ordered = events.filter((event) => isCatalogEvent(event)
+          && typeof event.seq === 'number' && visibleSet.has(event.seq))
+      } else {
+        legacyNoMarkers = true
+        const catalogs = events.filter((event) => isCatalogEvent(event))
+        ordered = catalogs.length > 0 ? [catalogs[catalogs.length - 1]] : []
+      }
     }
     if (ordered.length > 0) {
       published = true
@@ -1200,13 +1246,14 @@ function codexSkillCatalogHistory(agent) {
       latest.data.source.instructionsDigest ?? latest.data.source.mcpInstructionsDigest,
       latest.data.source.format,
     )
+    const visibleSeqs = ordered
+      .map((event) => event.seq)
+      .filter((seq) => typeof seq === 'number')
     return {
       published,
       visibleDigest: digest,
       visibleSeq: latest.seq,
-      visibleSeqs: ordered
-        .map((event) => event.seq)
-        .filter((seq) => typeof seq === 'number'),
+      visibleSeqs: legacyNoMarkers ? visibleSeqs.slice(-1) : visibleSeqs,
     }
   } catch {
     return {}
@@ -1235,15 +1282,32 @@ function makeRetiredCodexSkillCatalogMessage() {
   })
 }
 
+function verifiedSurfaceNodes(session) {
+  const nodes = session?.surface?.nodes
+  return Array.isArray(nodes) ? [...nodes] : undefined
+}
+
+function catalogSurfaceOpApplied(session, seq, nodesBefore, appended) {
+  const nodes = verifiedSurfaceNodes(session)
+  // Hosts without an array surface cannot be re-checked; keep the historical
+  // pass-through behavior once append returns without throwing.
+  if (nodes === undefined) return true
+  if (nodes.includes(seq)) return false
+  const appendedSeq = appended?.seq
+  if (typeof appendedSeq === 'number') return nodes.includes(appendedSeq)
+  return nodes.some((candidate) => !nodesBefore.includes(candidate))
+}
+
 function replaceCodexSkillCatalogAt(agent, seq, message) {
   const session = agent?.session
   if (typeof seq !== 'number' || typeof session?.append !== 'function') return false
+  const nodesBefore = verifiedSurfaceNodes(session)
   try {
-    session.append('user/message', message, {
+    const appended = session.append('user/message', message, {
       surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
       sourceEventSeqs: [seq],
     })
-    return true
+    return catalogSurfaceOpApplied(session, seq, nodesBefore ?? [], appended)
   } catch {
     return false
   }
@@ -1252,12 +1316,13 @@ function replaceCodexSkillCatalogAt(agent, seq, message) {
 function retireCodexSkillCatalogAt(agent, seq) {
   const session = agent?.session
   if (typeof seq !== 'number' || typeof session?.append !== 'function') return false
+  const nodesBefore = verifiedSurfaceNodes(session)
   try {
-    session.append('developer/message', { message: makeRetiredCodexSkillCatalogMessage() }, {
+    const appended = session.append('developer/message', { message: makeRetiredCodexSkillCatalogMessage() }, {
       surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
       sourceEventSeqs: [seq],
     })
-    return true
+    return catalogSurfaceOpApplied(session, seq, nodesBefore ?? [], appended)
   } catch {
     return false
   }
@@ -1479,6 +1544,7 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
   const history = codexSkillCatalogHistory(payload.agent)
   const visibleSeqs = Array.isArray(history.visibleSeqs) ? history.visibleSeqs : []
   const visibleSeq = typeof history.visibleSeq === 'number' ? history.visibleSeq : undefined
+  const canWriteSession = typeof payload?.agent?.session?.append === 'function'
   const olderVisibleSeqs = visibleSeq === undefined
     ? []
     : visibleSeqs.filter((seq) => seq !== visibleSeq)
@@ -1496,6 +1562,14 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
       existing.message?.source?.format,
     ) === effectiveDigest) {
     retireOlderVisible()
+    if (visibleSeq !== undefined && canWriteSession) {
+      // The session already has a visible (stale) catalog. Reconcile it in the
+      // session instead of returning `existing`, which the host would append
+      // next to the stale visible catalog.
+      if (replaceCodexSkillCatalogAt(payload.agent, visibleSeq, existing.message)) return removeExisting()
+      if (retireCodexSkillCatalogAt(payload.agent, visibleSeq)) return messages
+      return removeExisting()
+    }
     return messages
   }
   if (!history.published && entries.length === 0 && !incomplete && !hasStockText) {
@@ -1508,19 +1582,32 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
     format,
   })
   if (existing === undefined) {
-    if (visibleSeq !== undefined && typeof payload?.agent?.session?.append === 'function') {
+    if (visibleSeq !== undefined && canWriteSession) {
       // Shadow older duplicates first and replace the newest visible catalog
       // last so both the event log and the surface keep the fresh catalog as
       // the newest one. Both bridge and stock providers replace in place so
       // repeated skill changes cannot accumulate stale catalogs.
       retireOlderVisible()
       if (replaceCodexSkillCatalogAt(payload.agent, visibleSeq, catalog)) return messages
-      // Fall back to a normal appended update when replacement is rejected.
-      return [...messages, catalog]
+      // Replacement was rejected or did not take effect. Retire the old
+      // visible catalog before falling back to a normal append; never append
+      // a second visible catalog beside it.
+      if (retireCodexSkillCatalogAt(payload.agent, visibleSeq)) return [...messages, catalog]
+      return messages
     }
     return [...messages, catalog]
   }
   retireOlderVisible()
+  if (visibleSeq !== undefined && canWriteSession) {
+    // `existing` is not yet on the session surface. Reconcile the visible
+    // session catalog rather than returning another catalog message that the
+    // host would append alongside it.
+    if (replaceCodexSkillCatalogAt(payload.agent, visibleSeq, catalog)) return removeExisting()
+    if (retireCodexSkillCatalogAt(payload.agent, visibleSeq)) {
+      return messages.map((message) => (message.id === existing.message.id ? catalog : message))
+    }
+    return removeExisting()
+  }
   return stockCleared
     ? removeExisting()
     : messages.map((message) => (message.id === existing.message.id ? catalog : message))
@@ -2139,8 +2226,10 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
       includeSkills: false,
       hookOptions,
     })
-    // The reset replaced the model-visible window; force the next pre-step to
-    // re-emit persistent world state without re-injecting codex-context.
+    // The reset replaced the model-visible window; force the admitting
+    // pre-step to re-emit persistent world state without re-injecting
+    // codex-context. An auto reset inside a pre-step is consumed by that same
+    // step; a direct/manual reset applies on the next pre-step.
     markPersistentRefreshStep(agent)
     if (options.flush === true) {
       try {

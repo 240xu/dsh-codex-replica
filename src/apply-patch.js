@@ -10,6 +10,10 @@ import { applyHunks, parsePatch } from '../vendor/dsh-fs-patch.js'
 import { formatOsErrorDetail } from './os-error.js'
 import { assertPathAllowed, isProtectedMetadataPath } from './policy.js'
 
+// Match DSH's new-text-file-permissions guide: new text files request 0o644
+// (subject to umask); replacing an existing file preserves its mode bits.
+const NEW_TEXT_FILE_MODE = 0o644
+
 export function parseApplyPatchOperations(input) {
   if (typeof input !== 'string' || input.trim().length === 0) {
     throw new Error('patch input is empty')
@@ -202,7 +206,9 @@ async function verifyParentIdentity(parentPath, identity) {
 
 async function writeFileNoFollow(target, content, checkAllowed, options = {}) {
   if (options.unsafe === true) {
-    await writeFile(target, content, 'utf8')
+    // `mode` applies only when the target does not exist yet, so replacing an
+    // existing file keeps its permissions.
+    await writeFile(target, content, { encoding: 'utf8', mode: NEW_TEXT_FILE_MODE })
     return
   }
   const { handle, procfd, parentIdentity } = await openParentDirectory(target, checkAllowed)
@@ -213,7 +219,7 @@ async function writeFileNoFollow(target, content, checkAllowed, options = {}) {
   try {
     const existing = await stat(target).catch(() => undefined)
     await verifyParentIdentity(procfd, parentIdentity)
-    const mode = existing?.isFile() === true ? (existing.mode & 0o777) : 0o666
+    const mode = existing?.isFile() === true ? (existing.mode & 0o777) : NEW_TEXT_FILE_MODE
     tempPath = join(procfd, temporaryName)
     const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
     tempHandle = await open(tempPath, flags, mode)

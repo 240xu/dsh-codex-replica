@@ -2,6 +2,204 @@
 
 This file records the current parity status, design decisions, and the ordered
 plan for the remaining bundle-only work. It is updated as implementation lands.
+Chinese per-version release notes live under `## 版本更新记录`; release mapping
+and tag rules are in [RELEASES.md](RELEASES.md).
+
+## 版本更新记录
+
+各版本中文更新说明（最新在前）。源码归档与发布页见 [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases)，tag/Codex 版本映射见 [RELEASES.md](RELEASES.md)。
+
+### v0.2.23
+
+第 14 轮专家子代理并行精细打磨：
+
+- **README 与发布归档瘦身。** README/README.en/README.zh-CN 移除全部逐版本更新日志（v0.2.5–v0.2.22 共 18 段），保留精简的使用/贡献指南与当前版本提示；版本更新记录统一迁入 `docs/NOTES.md` 的“版本更新记录”。GitHub Release 继续保存版本说明与 GitHub 自动生成的源码归档（Source code zip/tar.gz）。
+- **发布自动化打磨。** `release-notes.mjs` 支持 README 旧版小节 → `docs/NOTES.md`（锚定 `## 版本更新记录`，围栏感知，`### vX.Y.Z`）→ git log 兜底；CLI 默认离线（`--npm-sha1`/`--npm-tarball` 可选）；移除死参数 `--npm-lookup`。`release-github.mjs` 增加 GFM 表格管道转义、围栏感知说明提取、`--no-npm` 重跑保留已有 SHA1/Release 正文、拒绝别名 tag 回退，并改进 dry-run 预检错误提示。发布测试 25 项。
+- **DSH 最新版适配残余。** `index.js` 主 `apply()` 改为 `async` 并在返回 `undefined` 前等待 MCP bridge 预加载（保持启动顺序且兼容 Cordis 4.2.1/4.3.1）；`provider-entry` 修复 Cordis traceable Proxy 下 attachments/fileUploads 包装的卸载/HMR 恢复与幂等（不再叠加包装）；`apply_patch` 新文件权限对齐 DSH 0.4.0-rc.2+/0.4.1-alpha.2 的 `0644`（受 umask 限制，保留已有文件权限）。
+- **上下文/工具/流式/图像残余。** B-CTX-1 工具注册随 `llm/adapters-updated` 动态同步，显式 `tokenBudget:false` 压过全局 runtime 配置，per-exec binding 禁用预算时 `get_context_remaining` 返回 `tokens_left: null`；B-SKILLS-2 边缘修复（`existing !== undefined` 双 catalog、非数组 `surface.nodes` fallback、替换/退休后 surface 校验与失败回退）；B-CTX-3 清理 partial `system-prompt` 旧 section body（complete/reset 整条丢弃，partial 仅保留最新 active section）；B-IMG-2 id-less imagegen 指纹/槽位去重与顺序、B-IMG-3 added-only reasoning/imagegen 跟踪、B-STREAM-2 匿名词条复用。
+- **测试与设置页打磨。** 修复 hooks `Interrupt` 输出解析测试在高负载下误用慢 Node 子进程触发 1 秒默认超时的偶发失败（改 POSIX 内建并显式 3 秒 timeout，同等并发负载 3/3 通过）；设置页空模型错误文案与后端 `models: []` 拒绝语义一致；README/文档计数与链接一致性修正。
+- **验证。** 四宿主（DSH 0.3.0-rc.3 / 0.4.0-rc.1 / 0.4.0-rc.2 / 0.4.1-alpha.2）单测均 **1901/1901 PASS**；四宿主矩阵均 90/90 + 1/1；mock E2E 3/3（4 条流程）；官方 parity（gpt-5.5）与 MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS；隔离真实 DSH 启动验证（0.4.0-rc.2 / 0.4.1-alpha.2）bridge 200、Codex 预设无 broken。
+- **仍保留的已知限制。** DSH 0.4.1-alpha.2 的 `web_search` 图像搜索参数未在 Codex 预设 fallback 暴露；仍向 `web.search()` 传旧 `llmProvider`（兼容 0.3，新宿主忽略）；CUA 工具需预设显式添加 `tool-cua`；永久删除会话的 durable sidecar 清理钩子未接入；B-IMG-1 混合 roster 准入退化仍为文档化残余；DSH 弃用的 `session.snapshotEvents()`/`eventAt()` 仍在使用（三版本宿主可用，后续 alpha 需迁移）。
+
+### v0.2.22
+
+DSH 最新版适配工程 + 发布流程自动化 + 0.2.21 残余修复：
+
+- **DSH 0.4.1-alpha.2（Cordis 4.3.1-alpha.3）适配。** Cordis 现在只有 class 插件会被构造；普通函数 `apply()` 的返回值作为 effect 校验。主插件 `apply()` 原先返回 MCP bridge 预加载的 `Promise<object>`，在 0.4.1-alpha.2 触发 `TypeError('Invalid effect')` 使 Codex 预设主 fiber FAILED。现已保留异步预加载但不返回该 Promise（`void hostMcpBridgeReady`），并新增真实 Cordis 4.3.1 加载回归测试。`engines.dsh` 更新为 `^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2`；审计全部 0.4.1 alpha 升级指南（`ctx.get` 可见性、fiber thenable/settle/snapshot、`fiber.setInject`、`FiberError`、bail false、symbol hosts、agentPresets.select、web search、MCP instructions 截断等），其余插件路径兼容。
+- **DSH 0.4.0-rc.2 兼容。** 审查 release 与 `new-text-file-permissions` 指南，0.4.0-rc.2 无破坏性变更，插件在 rc.2 宿主通过验证。
+- **一键发布自动化。** 新增 `scripts/release-github.mjs`（默认 dry-run，需 `--execute`）：预检工作树/tag/Release、生成 notes、创建并推送 `vX.Y.Z` tag、创建 GitHub Release + Latest、移动 `codex-v0.179.0` 别名 tag 与 Release、更新 `docs/RELEASES.md` 映射表；支持 `--npm-sha1/--npm-tarball/--no-npm/--move-alias/--push-main` 等。`scripts/release-notes.mjs` 导出可复用函数并补充 npm tarball/SHA1。
+- **0.2.21 残余修复。** B-MCP-3：shadow `tool_search_output` 保留 `knownMcpServers`、`__` server 与 MCP instructions；B-SKILLS-2：bridge/stock 多旧 catalog 清理为单一可见 `codex-skills` catalog（旧副本 tombstone，保留用户/助手消息）；B-CTX-2：token-budget reset 后重新注入 `<persistent_mode>`/deadline 预算且不重复 codex-context；B-CTX-1：catalog-only `token_budget` 注册 `new_context`/`get_context_remaining`，并按执行 provider 解析 catalog options。
+- **验证。** 三宿主（DSH 0.3.0-rc.3 / 0.4.0-rc.2 / 0.4.1-alpha.2）单测均 **1855/1855 PASS**（含 Cordis 4.3.1 真加载回归与 r13 新测试）；宿主矩阵均 90/90 + 1/1；mock E2E 3/3（4 条流程）；官方 parity（gpt-5.5）与 MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS；隔离 profile 真实 DSH 启动验证通过。
+- **已知限制。** DSH 0.4.1-alpha.2 的 `web_search` 新增图像搜索参数未在 Codex 预设 fallback 中暴露；插件仍向 `web.search()` 传旧宿主使用的 `llmProvider`（新宿主忽略，为兼容 0.3 保留）；CUA 工具在 0.4.1-alpha.2 需要预设显式添加 `tool-cua`（本预设原本未挂载）；永久删除会话时插件自有的 durable sidecar 清理钩子尚未接入；B-CTX-3 旧 partial system-prompt 残留仍为文档化残余。
+
+### v0.2.21
+
+第七轮 bug-hunt swarm（16 路 hunter → 46 候选 → 14 路 R2 独立复核 → 12 组 R3 对抗交叉验证；每个进入修复的 bug 均经过 R1/R2/R3 三轮）：
+
+- **修复 28 个确认 bug（37 个去重后问题中）**：
+  - 流式：重复 `output_item.done` 幂等（不再重复块/重复执行工具调用）；`web_search_call` 复用索引不再覆盖消息文本；completed 输出顺序保留 image/message 交错；MCP 碰撞歧义 fail-closed（声明优先查找，不再合成隐藏 raw 名）。
+  - Web/工具/MCP：`<svg/>`/`<math/>` 自闭合修复隐藏脚本泄漏；table 标记不再清除隐藏格式化（重构隐藏 formatting）；HTML select 中 off-stack 格式化结束标签保护；V1 子代理阻断 V2-only collab 工具；MCP HMR compat fallback 与真实 0.2.20 行为一致（role tool 消息、loader 识别/哈希、inferLoadedFromScope）。
+  - 桥接：409 rebase 不再复活本地删除的 binding；Cookie/Authorization/Digest 等脱敏补全；bridge-settings 经 bridge-compat 引入新 helper 修复 HMR 链接崩溃；compat fallback 改用与真实实现一致的 allowlist。
+  - 模型/角色/上下文：model-switch compaction 透传 catalogOptions；list_agent_models/shadow 使用有效 multi-agent 版本；file-backed catalog replace 语义贯通 profile/instructions/assets/compaction/token-budget；role TOML 多行字符串与 `[[skills.config]]` 数组表；catalog token-budget 配套修复。
+  - 安全/锁/状态：apply_patch/policy 保护 `/tmp`/tmpdir 嵌套仓库与 gitdir、large/deep 扫描 fail-closed；exec-carveout lexical+canonical ro-bind；三处 FIFO/symlink-FIFO stale 锁不再同步挂死；fork hydration 可重试；goal active 时间在 edit/resume 后正确增长；短 `expires_in` 不再被 clamp 到 10 分钟发送过期 token。
+  - Hooks/技能：非 Codex preset + custom catalog 不再物化 shadow transcript；hook 插件版本按 semver 选择（1.10.0 > 1.2.0，忽略杂项文件）；root dispose 后同进程 cold resume 在 `agent/created` 恢复角色设置。
+- **R1→R2→R3 三轮验证**：46 候选去重为 37 个问题；28 个修复（全部 TDD 回归测试）；8 个确认但保留为文档化残余；1 个（Windows `.. ` 尾随空格路径穿越）被 R3 推翻。逐条验证矩阵见 [docs/BUG-VERIFICATION-0.2.21.md](BUG-VERIFICATION-0.2.21.md)。
+- **验证**：双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1821/1821 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
+### v0.2.20
+
+第六轮 24 路低内存 swarm 审计与修复：
+
+- **执行/补丁安全。** `exec_command` 硬链接扫描支持 `.git` 目录与 `.git` 文件的 `commondir`（linked worktree），外部 gitdir/commondir 不可读/非 regular/空/超限/dangling 时 fail-closed，writable file bind 直指受保护元数据也 ro-bind，symlinked-parent workspace canonical 对齐；`apply_patch`/policy 同步保护 `.git` 目录/file commondir、嵌套 `.git`、/tmp 等临时可写根与 gitdir 目标，相对 gitdir 按 worktree `.git` 目录解析，修复 BOM 首行、`.GIT` Linux 误报、ENAMETOOLONG 被误分类；非 Linux fallback 增加父目录 inode 重验（微窗口残余）。
+- **工具面 / 多代理 / MCP。** V2 子代理保留递归 `spawn_agent`/`wait_agent`/`list_agent_models` 但屏蔽 `send_input`/`close_agent`/`resume_agent` 与 async 用户工具，review 阻断 V1 collab；role 设置持久化锁支持 FIFO/损坏锁/超时 release 修复/跨进程刷新，system-skills 锁支持纯数字 PID/oversized live-pid/目录数据保护，mirror FIFO SKILL.md 不阻塞；MCP 修复 `mcpTools:'off'` 下 loader/catalog 泄漏、loader 成功激活（classic/RLite/hashed/`__`）、`__` server 解析/namespace 回放、名称碰撞 fail-closed、eager loader 后缀误判、scoped 空快照不回退 global；新增 HMR 安全 compat 层避免热加载旧缓存模块失败。
+- **Web / 桥接 / 模型 / 状态 / 订阅。** Web HTML5 修复 foreign breakout、foreign rawtext/CDATA/table-part/void、active formatting 恢复、noscript、tag-name，搜索 citation 保留；桥接限制 extraTools 危险名与 mcpTools off、过滤 binding 运行时控制字段（防 hook/trust 注入）、URL raw `@`/复数敏感键/脱敏形态/同形数组/路径 env/409 rebase 自动合并防丢数据/枚举校验；模型 pre-step/per-binding catalog compaction/token-budget、hooks shadow binding catalog/catalogPath、null options、tokenBudgetDefaultsFor、stat 缓存快路径；sidecar 字节即时 prune/64MiB 原图、fork 持久化恢复与 LRU、goalOwners 同步淘汰；订阅 expires_in skew clamp、JSON 错误净化、account-proxy 错误脱敏、refreshTimeoutMs 透传；流式 done 无形状项不关文本块。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1760/1760 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
+### v0.2.19
+
+第五轮 36 路高并发 swarm 审计与修复（宿主内存压力导致一次重启后，按低并发恢复并完成关键修复）：
+
+- **执行与安全。** `exec_command` 受保护硬链接扫描补齐 linked-worktree `commondir`、外部 gitdir（follow symlink）、Landlock 额外可写目录/文件、writable file bind 覆盖，修复 `gitdir: .` 误保护/DoS；`MultiAgentV2` 子代理工具 guard 修正（V2 保留递归委派/模型列表，非 fork 子代理屏蔽 async 用户工具；review 增加 collab 工具阻断与 handler/tool_search 一致性）；role 设置持久化到 `DSH_HOME` 并支持冷恢复/resume，修复 dispose 丢失；spawn 路径覆盖/roster/env grant、config-layer role merge、forward route 角色限制、V1 roster XML 转义与 stale-lock `.steal` 互斥。
+- **流式与 SSE。** 修复 `output_item.done` 复用分支 `const` 赋值异常与 identity 冲突串项；SSE 改为 chunk-array 增量扫描（8 MiB 注释行 4 KiB chunks 10.3s→67ms，峰值内存减半），line/event cap 对齐、空 chunk CRLF、bounded 64KiB 非 2xx 错误体 + abort/idle 竞态、reader.cancel 不阻塞结束。
+- **Hooks/状态/打包。** 模型请求在 resolve transcript 前按 Codex preset + Pre/PostModelRequest 存在性 gating（300 turns 零 hook 938ms→2.9ms 且不写 shadow）；`configFor` 缓存包含 MCP runtime/env 字段；dispose 清理 sweep owner 与 SubagentStart spill；MCP hook env 过滤不可继承变量；compaction hook preset gate；sidecar 原子写 mkdir 移入 try、单文件/目录字节上限、fork snapshot 共享/8MiB 预算、goal LRU 上限；pack-npm 重写拆分 `@local` specifier 并修复安装后 harness-utils 解析。
+- **Web/桥接/技能/图像/订阅。** Web HTML5 完整命名/无分号数字实体、barrier/formatting/script double-escape/foreign CDATA、注释线性化、搜索 source 超长保留 citation；桥接恢复按 rowId+provider 匹配（删除/互换 fail-closed）、敏感 key/DSN/多 URL/空值脱敏、legacy 清理、revision 规范化、409 rebase/重复 adapter 文案与类型校验；技能系统锁 FIFO/损坏/live-pid 抢占/所有权释放/过期 stage 清理、mirror 权限与 legacy 迁移；图片附件 wrapper 按 enabled binding + Codex preset/session 作用域，history active surface/sidecar 原图、binding catalog/review/Free plan 准入、codexHome symlink/嵌套；订阅错误脱敏/限长、JSON 错误净化、abort 保 AbortError、expires_in 校验、Proxy 稳定锁、Content-Encoding 层数/1xx 累计头、尾点 SNI、request-id Unicode 清理；模型请求 hint 零 hook 快路径与 HMR 兼容 fallback。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1664/1664 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
+### v0.2.18
+
+第四轮 40 路并行专家审计、对抗验证与修复（含 0.2.17 回归修正、实时线上桥接恢复与高负载优化）：
+
+- **实时热重载修复与线上桥接恢复。** 移除 provider 链对新增 `mcp-tools.js` 导出 `parseMcpLoaderName` 的静态 import（改本地 fallback），修复 0.2.17 在宿主进程已缓存旧模块时热重载失败、`codex-replica-bridge` 失活（bridge 404、provider 缺失）的问题；线上 0.2.18 可热加载恢复，无需重启 dsh-web。
+- **安全与隔离。** `exec_command` 在 workspace-write 下增加受保护元数据/gitdir 硬链接别名扫描并在 bwrap 中对别名加只读绑定（含 Landlock fallback、fail-closed，保留普通/pnpm 硬链接可写）；`apply_patch` 增加物理父目录校验、approval 重试继续保护元数据并走安全写入、macOS `/dev/fd` 不可遍历回退、`.git` gitdir `.` 保护修正；默认 `web_fetch` 私网/loopback URL 策略补齐尾点、IPv4-translated/NAT64/6to4 等；review/subagent/role 工具限制增加集中 handler 级 guard（`create_goal`/`update_goal`/`spawn_agent`/`web_search` 等直接调用拒绝，`request_user_input` 保留官方错误），`tool_search` 不再返回被阻断工具。
+- **流式与响应契约。** 修复 0.2.17 新引入的 completed 项丢失 reasoning encrypted_content/tool 元数据、added/done 身份字段不一致重复块、直接 `output_index` 覆盖已知 item 身份、复用 `output_index` 串块、message/web_search  completed 对齐串项；refusal 内容/增量保留；空/非字符串 delta、数字 id/name、null arguments 归一化；SSE 长行改增量扫描消除二次复杂度，per-event 上限按事件而非整个 buffer/chunk 计算。
+- **web 工具与桥接设置。** HTML tokenizer 修复非 void `/>`、raw/RCDATA/iframe/template/select/table 隐藏绕过、重复属性、实体解码、注释 `<!-->`、surrogate 切片、实体扫描线性化、搜索长内容保留 Sources/citation、abort 竞态与 readiness provider 选择/重试；桥接设置修复删除+重命名时按位置错配恢复他人密钥、env/扩展 URL 与 fragment 敏感参数脱敏、敏感 key 匹配与 legacy 清理、provider 冲突豁免收窄、legacy `models:[]` 可解除、413 keepalive、source profile providers/header 校验一致。
+- **Skills/MCP/状态/Hooks/模型目录。** 技能句柄唯一分配避免 entity 名与 qualified locator 碰撞/遮蔽，role skills 限制在 `skills__list`/`skills__read` 生效，bidi/控制字符转义；MCP scoped instructions 严格 fallback（legacy seed 与 assembly 区分）、Code Mode/tool_search 注入 scoped、`agent/disposed` 清理、plugin guidance 闭合标签转义；per-session 状态在 `agent/disposed` 清理、goal cleared 集合 LRU、sidecar TTL/容量/原子写/temp 清理、token-budget 4096 双代保留、fork 内存上限；hooks 零 hook 事件级短路（PostToolUse/Stop/compaction/SessionEnd/SubagentStart）、plugin hash/stat 缓存、preset 增量缓存、spill/sidecar 清理与 `/tmp/hook_outputs` TTL/quota sweep；模型目录 verbosity/自定义 compaction/token_budget/listing helper 接线、picker 按 visibility 派生；compaction carryover 仍保留残余（见 PARITY）。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1561/1561 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
+### v0.2.17
+
+第三轮 30 路并行专家审计、对抗验证与修复：
+
+- **流式/响应契约回归修复。** 修复 0.2.16 引入的多 item 缺 `output_index` 覆盖已关闭块、completed 项按位置重复块/工具调用、空字符串 completed 字段覆盖已累积 delta、字符串 reasoning 不回放、call_id-only 工具不进 replayState、数字字符串 output_index 等问题；`response.failed` 仅把 100–599 整数写入 `failure.status`，避免真实 DSH `LlmError` 因字符串 `"failed"` 抛错；补充持久化 system prompt 去重、旧 model-switch 通知过滤。
+- **apply_patch 安全与跨平台。** 写入/删除使用父目录 fd（Linux `/proc/self/fd`、macOS `/dev/fd`）+ 临时文件原子 rename，阻断父目录符号链接竞态；受保护元数据硬链接扫描 fail-closed、解析 `.git` gitdir 指针、approval 重试不再绕过保护；修复 POSIX 反斜杠文件名逃逸、Move 到自身别名删除文件、UTF-8 BOM 丢失、长文件名临时名失败。
+- **Skills/MCP。** 混合 host/service 同名技能读取优先按 list 的 service 语义、隐藏 host 不再抢先；技能目录名/路径可逆转义并支持 read 解码；pathless 目录按边界过滤；技能 TOML 解析拒绝 `__proto__` 等原型污染；MCP on-demand catalog 进入插件指引、RLite/Code Mode 暴露 loader、loader 成功加载的工具激活 deferred MCP、按 session 的 MCP instructions 传入 Code Mode/tool_search；系统技能与技能镜像改为加锁/原子发布，修复并发安装不完整、清理误删与并发创建失败；stock provider 旧 catalog 原位 replace 并透传 subagent role 技能限制/cwd 服务。
+- **Hooks/状态/订阅/桥接/Web/模型目录。** Hooks 预设判定改为 `agent-preset/selected` 事件优先并覆盖 SessionEnd/SubagentStart/ModelRequest，hook state TOML 拒绝不安全键；subagent-proxy/proxy-timezone/subagent-paths 锁改为 owner-token、fail-closed、锁内重载合并，native 时区缓存绑定账号/代理并随切换失效，fork-history TTL/负缓存；订阅鉴权修复 IP 证书身份、响应体/refresh 超时、chunked 大 chunk、imagegen request-id 脱敏、注入 fetchImpl 不强依赖代理、凭据 refresh 锁隔离；桥接设置修复 URL 凭据/query 密钥脱敏、`*_KEY`/复数 token 过滤、legacy 清理、4MiB 限制、revision 并发保存、空 models 校验与类型校验；Web 工具增加 readiness 门控、线性 HTML tokenizer（隐藏/脚本/iframe/template 清理）、严格 200k 上限、查询校验/并发 abort 与默认私网/loopback URL 拒绝；自定义模型目录支持 preset/binding `codexProfile` 优先级、`support_verbosity`/`default_verbosity` 字段、默认 `web_search_tool_type:'text'`、null catalog/template、内容指纹缓存；文档与打包同步修正（README/PARITY/SUBSCRIPTION/NOTES/MONITORING，发布包移除私密 docs/captures）。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1478/1478 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
+### v0.2.16
+
+第二轮残余审计、对抗验证与修复：
+
+- **Responses 流式解析修复。** 处理 `response.completed.output` 时按 item id/call_id/output_index 与已流式块对齐，补齐未关闭或未流出的文本/推理/工具调用；修复缺失 `output_index` 的 delta 重复建块、`content`/`summary` 为字符串时抛错、done-only 项被忽略、纯参数 delta 工具调用 finish 原因错为 `stop`、点号 `image_gen.imagegen` 未归一化、`response.failed.status` 字符串丢失以及 `tools:[null]` 导致请求构造崩溃。
+- **apply_patch 安全加固。** 每个操作在写入/删除前重新执行路径策略检查，写入使用 `O_NOFOLLOW` 防最终路径符号链接替换；workspace-write 下拒绝通过硬链接指向受保护元数据（如 `.git/config`）的 inode。原 TOCTOU 与硬链接复现均被阻断。
+- **Stock provider 兼容修复。** 技能 instructions 优先使用当前 workingDirectory（而非会话初始 header.cwd）；透传配置层 `requirementsLayers`/`requirementsPath`；`includeDshSkills:false` 仅排除 DSH 条目，仍按 bridge 语义保留实际存在的 `$CODEX_HOME`/项目宿主技能。
+- **TOML 与 Hooks 安全。** 两个 TOML 解析器拒绝 `__proto__`/`constructor`/`prototype` 路径键，阻断配置加载期原型污染；hook 子进程环境过滤全部 9 个官方不可继承启动变量（official 与 scrubbed 均生效）；SessionStart/UserPromptSubmit/PreToolUse/PostToolUse/Stop/PermissionRequest 等 hooks 仅在 Codex 预设会话运行，标准预设不再触发。
+- **MCP 与性能/平台。** 过滤后的工具根接纳 `mcp__<server>__load_tools` 按需 MCP loader（`mcpTools:'off'` 仍关闭）；无 UserPromptSubmit/PreToolUse 配置时跳过对应的 shadow transcript 物化（PostToolUse/Stop 仍保持测试要求的 shadow 语义）；修复 Windows 盘符根路径 canonical 化与大小写不敏感包含判断；旧单 provider 清理名单补齐 `client_secret`/`access_token`/`refresh_token`/`sourceHeaders`。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1380/1380 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
+### v0.2.15
+
+基于 50 路并行专家审计与对抗验证的 0.2.15 修复版：
+
+- **插件指引在所有模型路由生效。** 修正 Responses Lite、自定义 `instructions_template` 与 token-window 基础 prompt 整段替换导致的插件指引丢失：`superpowers:bootstrap`、`websearch:research`、`timeline:planning` 现统一以带标记的块保留在所有基础 prompt 之上；`complete:false` 时不再重复追加；子代理仅保留 Timeline 规划指引；Timeline 的 `state`/`maintenance` 与订阅插件的 `persistent` 必需运行时上下文重新进入桥接请求。
+- **MCP 与上下文隔离。** MCP server instructions 改为按会话 key 隔离，修复并发会话互相覆盖/清空；跳过 `mcp:<server>:tools` 按需工具目录被误当服务器指令；MCP 指令、namespaces 摘要与技能目录路径统一转义闭合标签；forward 路由补充 `<mcp_server_instructions>`。
+- **Forward 路由修复。** skills/permissions/tools 上下文不再以会被 DSH 投影剥离的 `developer` 消息发送，改为追加到领先 system 消息；review/subagent 回合按官方阻断表过滤工具并同步过滤 `toolHistory`；辅助请求不再透出 `time-context`/`tool-jobs` 等内部上下文；forward 不再宣称不存在的 deferred namespace。
+- **Web 工具安全加固。** `web_fetch`/`web_search` 增加 30 秒超时、200k 输出上限、外部内容不可信声明、`web_fetch` HTML 清理与凭据 URL 拒绝；`web_search` 并发执行查询、最多 10 个来源、摘要 800 字、回传 `llmProvider` 与 `publishedAt`。
+- **工具面与镜像修复。** `codex_image_generate` 去重改为检查 `image_gen__imagegen` 是否真正准入（非订阅路由不再两者同时消失）；绑定级 `extraTools` 按 provider 隔离并修复旧 disposer 误删新注册；技能镜像拒绝符号链接根、按类型前缀+内容/真实目录哈希隔离、解析真实路径与相对路径、清理临时文件；技能目录中的路径转义 `<`/`>`。
+- **状态与兼容修复。** 冷恢复 compaction carryover 只取最新 checkpoint 遮蔽范围并排除已被替换消息；原生时区解析增加会话/失败负缓存并按代理变更失效；自定义模型目录支持 profile 配置、显式 env 不再泄漏宿主 `CODEX_HOME`、空 `instructions_template` 生效、自定义目录技能指引默认值与官方一致；RLite 嵌套运行时遵循 subagent 工具限制与 `shell_tool:false`；桥接设置脱敏覆盖嵌套 env API key 后缀。
+- **测试与发布基线。** 修复 MCP parity 未设置 `webFetch:false` 导致的工具面偏差；`pack-npm` 显式 staging 目录先清理防残留；`CODEX_TEST_TMPDIR` 显式设置不再被 `.git` 祖先启发式忽略；新增 0.2.15 回归测试；同步清理文档中与 0.2.14 实现冲突的 MCP/插件工具/技能目录描述与历史计数。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1371/1371 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity PASS，MCP parity（`classic-mcp-redaction`、`mcp-baseline`）PASS。
+
+### v0.2.14
+
+插件提示词与 websearch 工具链完全对齐：
+
+- **插件系统段恢复。** `complete: true` 的 Codex persona 不再静默吞掉关键插件指引：在 `system-prompt/assemble` 阶段捕获 `superpowers:bootstrap`、`websearch:research`、`timeline:planning`，改写为 Codex 工具词汇后追加到 `codex_instructions`。Superpowers 的 DSH 工具映射替换为 `exec_command`/`apply_patch`/`spawn_agent`/`wait_agent`/`send_input`/`close_agent`/`resume_agent`/`web_search`/`web_fetch`/`timeline_*`，并指向随技能附带的 `references/codex-tools.md`；Websearch 调研指引改为从 skills 列表加载 `websearch-deep-research`；Timeline 规划指引恢复可见。
+- **`web_fetch` 默认可用。** 当 DSH web 服务注册了 fetch provider 时，Codex 预设默认暴露宿主 `web.fetch` 驱动的 `web_fetch` 工具，无需手动配置 `extraTools`；新增预设开关 `webFetch: true`（设为 `false` 可隐藏，显式 `extraTools: ["web_fetch"]` 仍可强制启用）。工具描述标明抓取内容是不可信数据。
+- **`web_search` 多查询兼容。** 兼容工具同时接受 `query`（单查询旧形式）与 `queries: string[]`（1–10 条，按序合并并去重来源），与 `websearch-deep-research` 技能和调研指引一致。
+- **测试面同步。** mock E2E 预期工具面新增 `web_fetch`，RLite `functions.exec` 嵌套说明允许并验证 `web_fetch` 小节；官方 parity 场景在测试 profile 中显式设置 `webFetch: false`，用于对齐官方 Codex 核心工具面。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1366/1366 PASS**，mock E2E 3/3，宿主矩阵 90/90+1/1，官方 parity PASS。
+
+### v0.2.13
+
+兼容性与回归修复：
+
+- **Skills 注入边界。** 修复 stock provider 在 DSH 技能快照为空、仅有 `$CODEX_HOME/skills` 宿主技能时不发布 `<skills_instructions>` 的问题；宿主技能增删后目录会自动刷新；`includeDshSkills:false` 或组合缺少 `skills` 服务时仍会投递 `<mcp_server_instructions>`；bridge → stock provider 切换会升级为完整 instructions 而不是保留旧 `<codex_skills_catalog>`。
+- **技能工具名按路由对齐。** stock provider、forwarding bridge、`namespaces:false` 的 Responses 路由统一使用实际扁平工具名 `skills__read` / `skills__list`；仅 namespaced 路由使用 `skills.read` / `skills.list`。
+- **镜像隔离与清理。** 文件型技能镜像目录按来源真实目录哈希隔离，避免共享 `CODEX_HOME` 下不同项目同名技能互相覆盖；清理会移除目标已丢失 `SKILL.md` 的符号链接。共享会话/项目镜像不再因空快照被误删。
+- **MCP 指令状态。** 每次 system-prompt assembly 原子替换 MCP server instructions；已移除或 retire 的服务器不再泄漏到后续 stock 会话或 bridge namespace 描述。
+- **插件工具与绑定配置。** 插件工具准入改为精确名单（不再用前缀匹配），移除默认放行的 DSH 原生 worktree 工具；当 Replica 的 `image_gen__imagegen` 可用时隐藏重叠的 `codex_image_generate`；`web_fetch` 等绑定级 `extraTools` 现在真正生效并与预设级 `extraTools` 合并。
+- **第三方模型兼容。** `officialModelProfiles: false` 现在对未知第三方 model slug 同样保留 `apply_patch` 与 `tool_search`，不再被合成模型画像剥离。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1361/1361 PASS**，mock E2E 3/3，宿主矩阵 90/90+1/1，官方 parity PASS。
+
+### v0.2.12
+
+DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
+
+- **技能对所有 Codex 预设 provider 生效。** 修复 `isBridgeSkillsProvider` 门控导致原生/第三方 provider（`openai-codex`、`zhengnb`、`tokenrouter` 等）在 Codex 预设中丢失 `<codex_skills_catalog>` 的问题；现在所有 Codex 预设会话都会收到完整 Codex 风格 `<skills_instructions>`（含 `## Skills` / `### Available skills` 与触发规则，压缩/重置/切换 provider 后自动重注入），bridge provider 仍由 Responses transport 合并为 developer instructions。预设判断改为 `agent-preset/selected` 事件优先于初始 header。
+- **技能路径与镜像修复。** 过期宿主安装路径（如 `/opt/dsh-0300rc/node_modules/...`）自动映射到当前宿主包位置；共享 `CODEX_HOME` 下 `.dsh-skills` 不再因某会话技能快照为空/不同而删除其它会话的技能，仅清理悬空链接/缺失 `SKILL.md` 的损坏条目；镜像失败的条目回退为 package 技能工具而不是暴露失效宿主路径。
+- **MCP 指令与模型环境。** 非 bridge provider 的 Codex 预设通过技能上下文附带 `<mcp_server_instructions>`（来自 DSH `mcp:*` 系统段），bridge 路径继续使用 MCP namespace 描述；修复 direct namespace 路径丢失 `mcpServerInstructions` 的问题；MCP 服务断开/retire 时清理旧指令缓存。
+- **DSH 插件工具可访问。** Codex 预设工具根默认接纳用户配置的 DSH 插件模型工具（`timeline_*`、`sidebar_open`、`codex_subscription_preferences`、`codex_image_generate`、`codex_sketch`、`chatgpt_connector*`、`message_ops`、`enter_worktree`/`exit_worktree`），解决 Timeline 注入提示要求调用 `timeline_pull` 但工具被过滤的问题；DSH 原生编排工具（`subagent`、`plugin_manager`、`team_task_list`、`bash` 等）仍保持隔离。新增 `web_fetch` 兼容工具（基于宿主 `web.fetch`），默认不在 Codex 工具面暴露以保持官方工具对齐，可通过绑定 `extraTools: ["web_fetch"]` 启用。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1353/1353 PASS**，mock E2E 3/3，宿主矩阵 90/90+1/1，官方 parity 场景 PASS。
+
+### v0.2.11
+
+三轮子系统深度审计修复：
+
+- **MCP 作用域隔离。** 修复 MCP 传输层 `onmessage` 包装永久劫持宿主连接的问题：仅在 Codex Replica 的 scoped 调用期间临时接管服务器请求（ping / roots/list / elicitation / 不支持方法）并在调用结束（含异常）后恢复原始 handler；宿主原生 MCP 连接不再在后续调用中被自动应答。legacy initialize 握手参数仍按 Codex 协议全局对齐（共享连接架构限制，详见 docs/MCP-PARITY.md）。
+- **Hooks 凭据脱敏。** `hook/invoked` 的 handlerId（展开后的插件命令）、`hook/result` 的 stderrSummary 与 systemMessage warning 统一经 `redactSecrets` 与插件 secret env 值脱敏后写入持久会话日志。
+- **工具权限与参数校验。** `close_agent` 拒绝 `/root` / 根会话目标（与 `interrupt_agent` 一致），并在关闭时清理子代理路径表的全部别名（含保留 child id）；`spawn_agent` 激活失败时回滚预留路径与设置；`exec_command` 对缺失/错误类型的 `cmd`、workdir/shell/数值/布尔/prefix_rule 及非法 `sandbox_permissions` 做严格参数校验；`request_user_input` 校验非空问题数组、问题字段与选项对象。
+- **图片生成加固。** 引用图片先 `stat` 检查大小再读取，避免超大文件先读入内存；生成图片目录逐级检查真实目录（拒绝 `generated_images` 父级符号链接），写入不会逃逸到链接目标。
+- **状态有界。** Token Budget 运行时会话状态 Map 改为 4096 条 LRU，防止长期宿主内存增长。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1345/1345 PASS**，mock E2E 3/3，宿主矩阵 90/90+1/1，官方 parity 场景 PASS；0.2.10 已在干净 0.3/0.4 profile 从 npm tarball 完成真实启动与 bridge 路由验收。
+
+### v0.2.10
+
+二轮回归与残留缺陷修复：
+
+- **网络与协议边界。** 修复非法 `Content-Length`（非数字/负数/重复值）被当作 close-delimited 放行的校验漏洞；`HEAD` 响应不再期待/等待 body；IP 字面量目标（IPv4/IPv6）不再发送非法 TLS SNI；多层 `Content-Encoding` 含未知编码时完整透传原始字节；`URLSearchParams` 请求体自动补全表单 `Content-Type`；保留 CONNECT 响应后的 `head` 预读字节；状态行仅接受 HTTP/1.0/1.1。
+- **SSE 与诊断。** 修复仅 CR 换行的 SSE 事件在 chunk 边界等待下一字节导致终端事件延迟到 idle timeout 的问题（CRLF 跨 chunk 仍正确合并）；新增单事件 32 MiB 上限，防止恶意上游无限增长内存；收紧凭据脱敏正则，不再误改 `Basic plan`、`Token bucket`、`Digest algorithm` 等普通诊断文案。
+- **配置、来源与设置页。** 补齐新增字段错误的 zh/en 文案（`errorTransportInvalid`、`errorSubscriptionTransport`、`errorCredentialModeInvalid`）；来源扁平配置只接受 pi-ai provider 行，避免无关行的 `provider`/headers 覆盖真实来源；跳过 `disabled` 表达式求值异常的行；来源元数据只接受 http(s) baseURL；转发来源不再暴露不会被转发的 header 名称/credentialMode；保存设置时清理旧版单 provider 顶层字段与残留内联密钥。
+- **并发、状态与安全。** `subagent-proxies.json` 与 `proxy-timezones.json` 增加跨进程文件锁 + 锁内重载/合并，修复并发分配丢记录与缓存互相覆盖；时区缓存加载时裁剪到上限并实行 LRU 刷新；`sessionAccounts` 与 subagent 分配表有界；`children.json` 只对新创建的 subagent 会话生效（历史会话不再追溯）；legacy 凭据读取错误传播而非静默回退；账号 vault 读取失败时代理规划 fail-closed；无 scheme 代理地址与原生一致自动补 `http://`；直接调用 `runImageGeneration` 的 401 `token_revoked` 也会标记撤销；白名单拒绝附带 `UNKNOWN_MODEL` 结构化 failure；`captureFile` 拒绝符号链接并使用 `O_NOFOLLOW`；`listModels` 与 `resolveModel` 同样应用绑定 `reasoningEffort`；宿主归因模块加载期异常不再被静默吞掉。
+- **验证。** 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1339/1339 PASS**，mock E2E 3/3，宿主矩阵 90/90+1/1，官方 parity 场景 PASS。
+
+### v0.2.9
+
+多项交叉验证（红队式）修复真实缺陷：
+
+- **网络与代理健壮性。** 新增 CONNECT/TLS 握手（15s）与响应头（60s）超时，代理挂死时能够触发主备 failover 而不再永久等待；响应文本上限提升到 64 MiB 并正确取消/清理流（修复 >4 MiB 图片与 JSON 被截断及 socket 泄漏）；修复 TLS 握手失败时的 Abort 监听器泄漏；严格校验 `Content-Length` 截断、chunked 分帧、1xx 中间响应与 128 KiB 响应头上限；支持 `Content-Encoding` 多层编码、`Content-Length: 0`/204 无体响应、IPv6 代理地址、ArrayBuffer/URLSearchParams 请求体并拒绝大小写重复请求头；SSE 解析支持仅 CR 换行并在首个终态事件后停止处理同块后续事件；修复非 200 错误体超时被吞、空 `Retry-After` 被当作 0 的问题。
+- **安全脱敏。** 集中化 `redactSecrets`：覆盖 Authorization/Bearer/Basic、`x-api-key`、`api_key`、access/refresh token、Cookie、URL userinfo、JWT、`sk-`/`ghp_`/`npm_` 等形态，并接入模型错误、图片错误与 OAuth 刷新错误；绑定递归剥离扩展到深度与常见变体键名（含 URL userinfo 脱敏）；拒绝含控制字符/内嵌 userinfo 的 baseURL 与 endpoint；来源 provider headers 禁止覆盖 `x-codex-*`/`x-openai-*`/`Originator`/`Session-Id` 等桥接控制头，API-key fetch 禁止跟随重定向以免泄露来源认证头；API Key 拒绝控制字符。
+- **配置与设置页。** 修复订阅绑定经 `...rest` 泄漏 API-key 专属字段；转发（chat-completions/forward）绑定不再要求/使用 baseURL、apiKeyEnv、credentialMode，设置页隐藏这些无效字段；未声明 `api` 的来源默认按转发处理；来源 provider 配置按最后声明生效并跳过 disabled 行；来源元数据只暴露实际可转发的非敏感 header 名称；订阅账号状态与运行时使用同一严格 vault 校验；设置页修复 keyless 绑定高级面板误展开、字段错误被折叠隐藏、新字段错误映射、幽灵模型 ID 摘要错误、切换来源残留 endpoint/模型覆盖字段、非 bearer 模式残留 apiKeyEnv 等问题；订阅绑定支持省略 upstreamProvider 时默认 `openai-codex`，并拒绝相互循环的绑定。
+- **订阅与 Codex 官方对齐。** 修复 Cordis `ctx.get()` 每次返回新 Proxy 导致 `token_revoked` 强制续期与刷新锁在真实运行中失效的问题；`token_revoked` 识别严格对齐 3.6.5（`error.code ?? code`、忽略 `error.type` 单独出现、账号限制文案优先）；图片生成 401 同样标记撤销 token；side/rewind/fork 会话不再被误判为子代理（不套用 `children.json` 与代理轮转）；subagent 状态校验版本/数组形状；时区缓存校验非法时区并按容量/时效裁剪；OAuth 刷新成功时以新 JWT 的 accountId/email 为准；固定账号 vault label 校验对齐。
+- **Codex 官方 429 行为。** 订阅路由的 `usage_limit_reached` / `usage_not_included` 使用官方固定文案且不重试（不携带 Retry-After）；其余 429 保持官方 retry-limit 文案与重试；第三方 API-key 路由仍保留上游用量文案。
+- **DSH 归因与 0.4.0-rc.1。** 归因 User-Agent 通过 realpath 与 `DSH_INSTALL_DIR` 解析，符号链接启动也能正确追加，且显式 `userAgent` 覆盖也不能抑制归因；官方 parity 比较忽略 DSH 归因附加段；`officialModelProfiles: false` 不再套用官方 default effort/clamp/RLite 工具形态/verbosity，并应用绑定的 reasoningEffort；`reviewModel` 同样受 `models` 白名单约束。
+
+### v0.2.8
+
+- **DSH 0.4.0-rc.1 严格兼容修复。** 将 `translation` 辅助请求纳入 auxiliary（不再注入 Codex 角色、工具与上下文）；桥接适配器监听 `llm/adapters-updated`，在上游注册或策略变化后重新同步 `retryPolicy`，修复注册顺序造成的策略丢失。
+- **第三方 API 桥接增强。** API-key Responses 路由支持来源供应商 `headers` 透传与 `credentialMode`（`bearer` / `source-headers` / `none`，支持本机免密钥网关）；支持显式 `endpoint` 并避免 `/responses` 重复拼接；新增 `officialModelProfiles: false` 保留上游模型能力与档位；`models` 白名单在 `resolveModel` / `stream` 强制执行；出站请求追加 DSH 归因 User-Agent；修正 Responses 协议族（`*-responses`）推导与仅含 `headers` 的平铺 provider 行识别；设置页新增凭证方式选择，订阅认证强制 Responses 传输。
+- **订阅桥接增强与安全加固。** 主备代理在传输错误时按候选顺序故障转移（已收到 HTTP 响应或中止时不重试，保留子代理轮转与 fail-closed）；401 `token_revoked` 标记并在下次请求前强制续期；429 用量/额度错误保留上游文案；`children.json = inherit` 回退父会话最近使用账号；绑定配置递归剥离嵌套内联密钥，并拒绝订阅 + 非 Responses 传输组合。
+
+### v0.2.7
+
+- **深化 `dsh-codex-subscription` 3.6.5 兼容。** 支持会话级固定推理账号与子任务默认账号（读取 `state/codex-subscription/inference-accounts/` 与 `children.json`），固定账号刷新只更新该账号且不改变全局 active 账号；账号 vault 校验与 3.6.5 对齐（拒绝重复账号 id 与悬空 `legacyAccountId`）。
+- **第三方 API 桥接增强。** 设置页按来源供应商 `api` 自动推导传输方式（`openai-completions` 等自动转发上游适配器，`openai-responses` 保持 Responses 整形），高级设置里可手动切换；支持平铺 `pi-ai` provider 行配置推导；桥接适配器继承上游 provider 的 `retryPolicy`。
+- **内联密钥脱敏。** 桥接绑定会剥离 `apiKey` 等内联敏感字段，设置接口读取与保存均不再回显明文密钥。
+
+### v0.2.6
+
+- **全新的 Codex 云朵图标与组件图标。** 主插件图标改为 Q 版鲸鱼娘怀抱 Codex 渐变云朵 `>_` 徽标的纯白底构图；`preset-codex` 与 `codex-replica-bridge` 组件新增独立图标和本地化标题/描述（新增 `./preset/icon`、`./provider/icon` 导出），插件详情页「包含的组件」全部显示专属图标。
+- **保留 0.2.5 的双宿主兼容与设置页简化。** 同时兼容 DSH 0.3.0 与 0.4.0（`^0.3.0-rc.3 || ^0.4.0-rc.1`）；保留简化设置页（只选来源供应商和勾选模型，其余自动推导收进高级设置）以及严格协议与 Hooks 对齐。
+
+### v0.2.5
+
+- **同时兼容 DSH 0.3.0 与 0.4.0。** `engines.dsh` 更新为 `^0.3.0-rc.3 || ^0.4.0-rc.1`；修复 DSH 0.4 下手动 `/compact` 因 `inputTokens` 缺失导致 `maxTokens: NaN` 崩溃、自动/轮后/回合中压缩后检查点前导混入后续请求、远端执行主机 Skill 根混用这三处兼容问题。
+- **保留 0.2.4 的设置页简化。** 只需选择来源供应商并勾选模型；路由 ID、显示名称、认证方式、Base URL、凭证引用与协议整形开关自动推导并收进「高级设置」。只有 ChatGPT Subscription 默认全选并接入，其他来源默认不选模型且不启用，勾选后自动启用、清空后自动停用。
+- **保留严格协议与 Hooks 对齐。** 包括协议 UUIDv7、Hooks 事件顺序与 stdin、影子 transcript、Code Mode 与并行工具修复等；已知残差与验证记录见 [docs/PARITY.md](PARITY.md)。
+
+**离线验证：** 1241 项离线测试通过（全部离线隔离运行）。在 DSH **0.3.0-rc.3 与 0.4.0-rc.1** 双宿主上用模拟订阅响应各核对了 15 个内置模型的 90 组目录与绑定配置（90/90）和预设切换回归（1/1），双版本下 3 个确定性 mock E2E 与压缩相关官方差分场景均通过。另使用官方 Codex CLI v0.179.0 在模拟网关下跑差分校验：核心模型请求体、Hooks stdin 事件（含子代理/压缩/token-budget）、Hooks 事件顺序与影子 transcript 结构对齐；剩余残差（API-key fetch 传输头、确定性 UUIDv7 非时间有序、hook session_id 前缀、随机 nickname、token 估算与 provider 命名、运行期动态值，以及官方异步写盘造成的偶发快照时序竞态等）及验证记录见 [docs/PARITY.md](PARITY.md)；以上不代表真实账号联调结果。
+
+[详细校验记录](PARITY.md) · [订阅路由说明](SUBSCRIPTION.md)
 
 ## Scope and invariants
 
@@ -18,7 +216,7 @@ plan for the remaining bundle-only work. It is updated as implementation lands.
 
 ## Current verification
 
-- `npm test` — 1855 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 1901 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
 - `npm run test:parity:token-budget` — 17 deterministic differential scenarios
   covering classic/RLite token-budget context/tools/guidance, model-owned
   defaults, history-ingest metadata, `get_context_remaining` (including Code

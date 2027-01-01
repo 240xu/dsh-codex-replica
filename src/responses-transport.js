@@ -2506,12 +2506,82 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
       if (message.role !== 'system') continue
     }
     if (message.role === 'system') {
-      const rawTexts = Array.isArray(message.content)
-        ? message.content
-          .filter((block) => block?.type === 'text' && typeof block.text === 'string')
-          .map((block) => block.text)
-        : [textOfContent(message.content)]
-      let texts = rawTexts.filter((text) => typeof text === 'string' && text.trim().length > 0)
+      const isTextBlock = (block) => block?.type === 'text' && typeof block.text === 'string'
+      const contentBlocks = Array.isArray(message.content) ? message.content : []
+      const blockTexts = contentBlocks.map((block) => (isTextBlock(block) ? block.text : undefined))
+      const source = message.source
+      const isSystemPromptSource = source?.kind === 'system-prompt'
+      const hasNoticeText = (text) => /^(?:From this point onward,|The (?:following replaces the earlier instructions from|earlier instructions from ))/.test(text.trim())
+      const sectionEntries = isSystemPromptSource && Array.isArray(source.sections)
+        ? source.sections.filter((entry) => entry !== null && typeof entry === 'object')
+        : undefined
+      const replacementMessage = isSystemPromptSource && (
+        source.complete === true
+        || source.reset === true
+        || blockTexts.some((text) => typeof text === 'string' && /^From this point onward,/.test(text.trim()))
+      )
+      let keptIndexes
+      if (replacementMessage) {
+        // Whole-prompt replacements (including DSH complete persona resets)
+        // are historical: the current base prompt is built from the leading
+        // system/current profile, so replaying the old full prompt (or its
+        // notice) only duplicates/stales the developer instructions.
+        keptIndexes = []
+      } else if (isSystemPromptSource && sectionEntries !== undefined) {
+        const laterSystemPrompts = []
+        for (let later = index + 1; later < messageQueue.length; later++) {
+          const candidate = messageQueue[later]
+          if (candidate?.role !== 'system' || candidate?.source?.kind !== 'system-prompt') continue
+          laterSystemPrompts.push(candidate)
+        }
+        const laterResetsAll = laterSystemPrompts.some((candidate) => {
+          if (candidate.source?.complete === true || candidate.source?.reset === true) return true
+          const texts = Array.isArray(candidate.content)
+            ? candidate.content.filter(isTextBlock).map((block) => block.text)
+            : [textOfContent(candidate.content)]
+          return texts.some((text) => typeof text === 'string' && /^From this point onward,/.test(text.trim()))
+        })
+        const sectionSuperseded = (name) => laterResetsAll || laterSystemPrompts.some((candidate) => (
+          Array.isArray(candidate.source?.sections)
+          && candidate.source.sections.some((entry) => entry?.name === name)
+        ))
+        const leadingPromptText = leadingSystem.filter(Boolean).join('\n\n')
+        const isCurrentPromptDuplicate = (text) => {
+          const trimmed = text.trim()
+          if (trimmed.length === 0) return true
+          if (leadingPromptText.includes(trimmed)) return true
+          if (typeof primaryBasePrompt === 'string' && primaryBasePrompt.length > 0 && primaryBasePrompt.includes(trimmed)) return true
+          return false
+        }
+        keptIndexes = []
+        for (const entry of sectionEntries) {
+          if (entry.state === 'retired') {
+            continue
+          }
+          const bodyIndex = Number.isInteger(entry.contentIndex) ? entry.contentIndex : undefined
+          if (bodyIndex === undefined || typeof blockTexts[bodyIndex] !== 'string') continue
+          const sectionName = typeof entry.name === 'string' ? entry.name : ''
+          const body = blockTexts[bodyIndex]
+          if (sectionName.length > 0 && sectionSuperseded(sectionName)) continue
+          if (isCurrentPromptDuplicate(body)) continue
+          keptIndexes.push(bodyIndex)
+        }
+        keptIndexes = keptIndexes
+          .filter((blockIndex, position, list) => list.indexOf(blockIndex) === position)
+          .sort((left, right) => left - right)
+      } else if (isSystemPromptSource && blockTexts.some((text) => typeof text === 'string' && hasNoticeText(text))) {
+        // Legacy host-shaped/notice messages without sections metadata carry a
+        // supersession or retirement notice plus stale body blocks; drop the
+        // whole update instead of only filtering the notice line.
+        keptIndexes = []
+      } else {
+        keptIndexes = contentBlocks
+          .map((block, blockIndex) => (isTextBlock(block) ? blockIndex : undefined))
+          .filter((blockIndex) => blockIndex !== undefined)
+      }
+      let texts = keptIndexes
+        .map((blockIndex) => blockTexts[blockIndex])
+        .filter((text) => typeof text === 'string' && text.trim().length > 0)
       texts = texts.filter((text) => {
         const trimmed = text.trim()
         // Historical system/message updates carry a notice plus a full copy of
@@ -2926,16 +2996,33 @@ export function buildResponsesRequest(options, config = {}, resolveImage = undef
         : undefined
       const replayOrderById = new Map()
       const replayOrderByCallId = new Map()
+      const replayAnonymousImageOrder = []
       if (replayOutputOrder !== undefined) {
         replayOutputOrder.forEach((entry, index) => {
-          if (typeof entry.id === 'string' && entry.id.length > 0) replayOrderById.set(entry.id, index)
-          if (typeof entry.call_id === 'string' && entry.call_id.length > 0) replayOrderByCallId.set(entry.call_id, index)
+          const entryId = typeof entry.id === 'string' && entry.id.length > 0 ? entry.id : undefined
+          const entryCallId = typeof entry.call_id === 'string' && entry.call_id.length > 0 ? entry.call_id : undefined
+          if (entryId !== undefined) replayOrderById.set(entryId, index)
+          if (entryCallId !== undefined) replayOrderByCallId.set(entryCallId, index)
+          if (entryId === undefined && entryCallId === undefined && entry.type === 'image_generation_call') {
+            replayAnonymousImageOrder.push(index)
+          }
         })
       }
-      const replayImageEntries = replayImageGenerationItems.map((item, index) => ({
-        order: replayOrderById.get(item.id) ?? (replayOutputOrder === undefined ? -1 : Number.MAX_SAFE_INTEGER - replayImageGenerationItems.length + index),
-        item: canonicalImageGenerationCallItem(item),
-      }))
+      let replayAnonymousImageCursor = 0
+      const replayImageEntries = replayImageGenerationItems.map((item, index) => {
+        const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
+        let order = itemId === undefined ? undefined : replayOrderById.get(itemId)
+        if (order === undefined && itemId === undefined && replayOutputOrder !== undefined) {
+          order = replayAnonymousImageOrder[replayAnonymousImageCursor]
+          replayAnonymousImageCursor += 1
+        }
+        if (order === undefined) {
+          order = replayOutputOrder === undefined
+            ? -1
+            : Number.MAX_SAFE_INTEGER - replayImageGenerationItems.length + index
+        }
+        return { order, item: canonicalImageGenerationCallItem(item) }
+      })
       const replayBlockItems = []
       const replayWebSearchItems = Array.isArray(message.source?.replayState?.response?.webSearchItems)
         ? message.source.replayState.response.webSearchItems.filter((entry) => entry !== null && typeof entry === 'object' && entry.item?.type === 'web_search_call')
@@ -5106,13 +5193,16 @@ export async function* streamResponses(ctx, options, config = {}) {
   const webSearchItems = []
   const imageGenerationItems = []
   const outputOrder = []
-  const rememberOutputOrder = (item, position) => {
+  const rememberOutputOrder = (item, position, explicitKey) => {
     if (item === null || typeof item !== 'object') return
     if (!['message', 'function_call', 'custom_tool_call', 'tool_search_call', 'web_search_call', 'image_generation_call', 'reasoning'].includes(item.type)) return
     const id = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
     const callId = typeof item.call_id === 'string' && item.call_id.length > 0 ? item.call_id : undefined
-    if (id === undefined && callId === undefined) return
-    const key = id !== undefined ? `id:${id}` : `call:${callId}`
+    let key = explicitKey
+    if (key === undefined) {
+      if (id === undefined && callId === undefined) return
+      key = id !== undefined ? `id:${id}` : `call:${callId}`
+    }
     const order = Number.isInteger(position) ? position : outputOrder.length
     const entry = {
       key,
@@ -5148,13 +5238,74 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (existing === -1) webSearchItems.push(entry)
     else webSearchItems[existing] = entry
   }
-  const rememberImageGenerationItem = (item) => {
+  let anonymousImageSequence = 0
+  const imageGenerationFingerprint = (item) => {
+    try {
+      return JSON.stringify([item.status ?? null, item.revised_prompt ?? null, item.result ?? null])
+    } catch {
+      return ''
+    }
+  }
+  const rememberImageGenerationItem = (item, meta = {}) => {
     if (item === null || typeof item !== 'object' || item.type !== 'image_generation_call') return
     const id = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
-    const existing = id === undefined ? -1 : imageGenerationItems.findIndex((entry) => entry.id === id)
-    const entry = { id, item: JSON.parse(JSON.stringify(item)) }
-    if (existing === -1) imageGenerationItems.push(entry)
-    else imageGenerationItems[existing] = entry
+    const source = meta.source ?? 'stream'
+    const order = Number.isInteger(meta.order) ? meta.order : undefined
+    const streamIndex = Number.isInteger(meta.streamIndex) ? meta.streamIndex : order
+    if (id !== undefined) {
+      const existing = imageGenerationItems.find((entry) => entry.id === id)
+      if (existing === undefined) {
+        imageGenerationItems.push({ id, item: JSON.parse(JSON.stringify(item)) })
+      } else {
+        existing.item = JSON.parse(JSON.stringify(item))
+      }
+      return
+    }
+    const fingerprint = imageGenerationFingerprint(item)
+    const placeholder = typeof item.result !== 'string' || item.result.length === 0
+    const candidates = imageGenerationItems.filter((entry) => entry.id === undefined && entry.completedSeen !== true)
+    let existing
+    if (source === 'completed') {
+      // Pair a repeated id-less completed item with the streamed entry it
+      // finalizes; completed output may omit output_index, so content is the
+      // strongest available identity. Added-only placeholders without a
+      // result match next.
+      existing = candidates.find((entry) => entry.fingerprint === fingerprint && entry.placeholder !== true)
+        ?? candidates.find((entry) => entry.fingerprint === fingerprint)
+        ?? candidates.find((entry) => entry.placeholder === true)
+    } else {
+      existing = candidates.find((entry) => entry.fingerprint === fingerprint
+        && (streamIndex === undefined || entry.streamIndex === undefined || entry.streamIndex === streamIndex))
+        ?? candidates.find((entry) => entry.fingerprint === fingerprint)
+      if (existing === undefined && streamIndex !== undefined) {
+        existing = candidates.find((entry) => entry.placeholder === true && entry.streamIndex === streamIndex)
+      }
+      if (existing === undefined) existing = candidates.find((entry) => entry.placeholder === true)
+    }
+    if (existing === undefined) {
+      existing = {
+        id: undefined,
+        key: `anon:image:${anonymousImageSequence}`,
+        order: undefined,
+        completedSeen: false,
+        streamIndex,
+        placeholder,
+        fingerprint,
+        item: JSON.parse(JSON.stringify(item)),
+      }
+      anonymousImageSequence += 1
+      imageGenerationItems.push(existing)
+    } else {
+      existing.item = JSON.parse(JSON.stringify(item))
+      existing.fingerprint = fingerprint
+      existing.placeholder = placeholder
+      if (existing.streamIndex === undefined && streamIndex !== undefined) existing.streamIndex = streamIndex
+    }
+    if (source === 'completed') existing.completedSeen = true
+    if (existing.order === undefined && order !== undefined) {
+      existing.order = order
+      rememberOutputOrder(item, order, existing.key)
+    }
   }
   const rememberMessageItem = (item) => {
     if (item === null || typeof item !== 'object' || item.type !== 'message') return
@@ -5507,12 +5658,30 @@ export async function* streamResponses(ctx, options, config = {}) {
   const rememberReasoning = (index, item) => {
     if (item?.type !== 'reasoning') return
     const numeric = Number.isInteger(index) ? index : reasoningByIndex.size
+    let previous
     if (typeof item.id === 'string' && item.id.length > 0) {
       for (const [key, existing] of [...reasoningByIndex.entries()]) {
-        if (existing?.id === item.id && key !== numeric) reasoningByIndex.delete(key)
+        if (existing?.id === item.id && key !== numeric) {
+          previous = previous ?? existing
+          reasoningByIndex.delete(key)
+        }
       }
     }
-    reasoningByIndex.set(numeric, item)
+    previous = previous ?? reasoningByIndex.get(numeric)
+    const merged = previous !== undefined && previous !== item
+      ? {
+          ...previous,
+          ...item,
+          ...(Array.isArray(item.summary) && item.summary.length > 0 ? {} : (Array.isArray(previous.summary) ? { summary: previous.summary } : {})),
+          ...(Array.isArray(item.content) && item.content.length > 0 ? {} : (Array.isArray(previous.content) ? { content: previous.content } : {})),
+          ...(typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0
+            ? {}
+            : (typeof previous.encrypted_content === 'string' && previous.encrypted_content.length > 0
+              ? { encrypted_content: previous.encrypted_content }
+              : {})),
+        }
+      : item
+    reasoningByIndex.set(numeric, merged)
   }
   const reasoningReplayState = () => {
     const items = []
@@ -5697,11 +5866,12 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const emitOutputItemFallback = (item, outputIndex, order = outputIndex) => {
     if (item === null || typeof item !== 'object') return
-    rememberOutputOrder(item, order)
     if (item.type === 'image_generation_call') {
-      rememberImageGenerationItem(item)
+      rememberOutputOrder(item, order)
+      rememberImageGenerationItem(item, { source: 'completed', order })
       return
     }
+    rememberOutputOrder(item, order)
     const block = createBlockForItem(item, outputIndex)
     if (block !== undefined) finishBlockWithItem(block, item, outputIndex)
   }
@@ -5715,13 +5885,68 @@ export async function* streamResponses(ctx, options, config = {}) {
     block.text = ''
     emitBlockEnd(block, { type: 'reasoning', text: '' })
   }
+  // Added-only items (non-conforming endpoints that never send done or
+  // completed.output entries) must still be finalized before the finish chunk.
+  const finalizeOpenBlocks = () => {
+    const ordered = [...blocks.entries()].sort((left, right) => left[1].index - right[1].index)
+    for (const [key, block] of ordered) {
+      if (block.closed) continue
+      if (block.kind === 'reasoning') {
+        const item = block.item
+        const text = block.text.length > 0 ? block.text : (item !== undefined ? summaryTextOf(item) : '')
+        block.text = text
+        if (item !== undefined && item !== null && item.type === 'reasoning') {
+          const finalItem = { ...item }
+          const hasBody = (Array.isArray(finalItem.summary) && finalItem.summary.length > 0)
+            || (Array.isArray(finalItem.content) && finalItem.content.length > 0)
+          if (!hasBody && text.length > 0) finalItem.summary = [{ type: 'summary_text', text }]
+          let existingIndex
+          if (typeof finalItem.id === 'string' && finalItem.id.length > 0) {
+            for (const [candidateIndex, candidate] of reasoningByIndex.entries()) {
+              if (candidate?.id === finalItem.id) { existingIndex = candidateIndex; break }
+            }
+          }
+          rememberReasoning(existingIndex ?? normalizeOutputIndex(key) ?? reasoningByIndex.size, finalItem)
+        }
+        emitBlockEnd(block, { type: 'reasoning', text })
+      } else if (block.kind === 'text') {
+        const item = block.item
+        const family = blockFamilyOf(block)
+        if (family === 'web_search' || block.webSearch === true) {
+          const text = block.text.length > 0 ? block.text : (item !== undefined ? webSearchText(item) : 'Web search')
+          block.text = text
+          emitBlockEnd(block, { type: 'text', text })
+          continue
+        }
+        const text = block.text.length > 0 ? block.text : (item !== undefined ? messageTextOf(item) : '')
+        block.text = text
+        if (block.family === undefined) block.family = 'message'
+        let messageItem = item !== undefined && item !== null && item.type === 'message' ? { ...item } : undefined
+        if (messageItem !== undefined) {
+          if (messageTextOf(messageItem).length === 0 && text.length > 0) {
+            messageItem.content = [{ type: 'output_text', text, annotations: [] }]
+          }
+        } else {
+          const id = typeof block.id === 'string' && block.id.length > 0 ? block.id : undefined
+          if (id !== undefined) {
+            messageItem = { id, type: 'message', role: 'assistant', content: [{ type: 'output_text', text, annotations: [] }] }
+          }
+        }
+        if (messageItem !== undefined) rememberMessageItem(messageItem)
+        emitBlockEnd(block, { type: 'text', text })
+      }
+    }
+  }
   const rememberCompletedItemMetadata = (item, outputIndex) => {
     if (item === null || typeof item !== 'object') return
     if (item.type === 'reasoning') rememberReasoning(outputIndex, item)
     else if (item.type === 'message') rememberMessageItem(item)
     else if (item.type === 'function_call' || item.type === 'custom_tool_call' || item.type === 'tool_search_call') rememberToolItem(item)
     else if (item.type === 'web_search_call') rememberWebSearchItem(item)
-    else if (item.type === 'image_generation_call') rememberImageGenerationItem(item)
+    else if (item.type === 'image_generation_call') {
+      rememberOutputOrder(item, outputIndex)
+      rememberImageGenerationItem(item, { source: 'completed', order: outputIndex })
+    }
     rememberOutputOrder(item, outputIndex)
   }
   const resolveCompletedTarget = (item, consumed, preexistingBlocks = [], completedPosition = 0) => {
@@ -5755,8 +5980,23 @@ export async function* streamResponses(ctx, options, config = {}) {
       // reuse their streamed order or their completed-output position so the
       // completed pass never lowers/clobbers outputOrder.
       if (itemKind === undefined) return { index: order, block: undefined, order }
-      return { index: nextFreeOutputIndex(), block: undefined, order }
+      // A delta-only or id-less added block has no identity yet; let a
+      // same-kind/same-family completed item finalize it instead of emitting a
+      // duplicate block.
+      const anonymous = [...preexistingBlocks]
+        .sort((left, right) => left[1].index - right[1].index)
+        .find(([, block]) => {
+          if (block.closed || block.kind !== itemKind || consumed.has(block.index)) return false
+          const blockFamily = blockFamilyOf(block)
+          if (blockFamily !== undefined && itemFamily !== undefined && blockFamily !== itemFamily) return false
+          return blockIdentityIds(block).length === 0
+        })
+      if (anonymous !== undefined) return { index: anonymous[0], block: anonymous[1] }
+      return { index: nextFreeOutputIndex(), block: undefined }
     }
+    // Id-less blockless items (e.g. id-less image_generation_call) are ordered
+    // by their completed-output position instead of the next block slot.
+    if (itemKind === undefined) return { index: completedPosition, block: undefined, order: completedPosition }
     // Id-less completed items are aligned to the next unconsumed block that
     // was already streamed before this completed pass (creation order), not
     // to the array position or blocks synthesized earlier in this same pass.
@@ -5830,7 +6070,9 @@ export async function* streamResponses(ctx, options, config = {}) {
         if (block.family === undefined && addedFamily !== undefined) block.family = addedFamily
       }
       if (item?.type === 'reasoning') {
+        rememberReasoning(outputIndex, item)
         if (block === undefined) block = ensureBlock(outputIndex, 'reasoning', item, 'reasoning')
+        if (block !== undefined) block.outputIndex = outputIndex
         startBlock(block)
       } else if (item?.type === 'message') {
         if (block === undefined) block = ensureBlock(outputIndex, 'text', item, 'message')
@@ -5847,6 +6089,8 @@ export async function* streamResponses(ctx, options, config = {}) {
         block.webSearch = true
         if (block.family === undefined) block.family = 'web_search'
         startBlock(block)
+      } else if (item?.type === 'image_generation_call') {
+        rememberImageGenerationItem(item, { source: 'added', order: outputIndex, streamIndex: outputIndex })
       }
     } else if (type.startsWith('response.web_search_call.')) {
       let item = activeItemForEvent(event, event.item)
@@ -5930,7 +6174,7 @@ export async function* streamResponses(ctx, options, config = {}) {
       } else if (item?.type === 'web_search_call') {
         rememberWebSearchItem(item)
       } else if (item?.type === 'image_generation_call') {
-        rememberImageGenerationItem(item)
+        rememberImageGenerationItem(item, { source: 'done', order: outputIndex, streamIndex: outputIndex })
       } else if (item?.type === 'message') {
         rememberMessageItem(item)
       } else if (item?.type === 'reasoning') {
@@ -6007,6 +6251,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           }
         }
       }
+      finalizeOpenBlocks()
       if (imageGenerationItems.length > 0) ensureImageGenerationCarrierBlock()
       const usage = mapUsage(responseInfo.usage)
       if (usage !== undefined) push({ type: 'usage', usage })
@@ -6123,6 +6368,7 @@ export async function* streamResponses(ctx, options, config = {}) {
           push(failChunk('Responses stream ended before response.completed', options.signal, { streamClosed: true }))
           finished = true
         } else if (blocks.size > 0 || imageGenerationItems.length > 0) {
+          finalizeOpenBlocks()
           if (imageGenerationItems.length > 0) ensureImageGenerationCarrierBlock()
           persistResponseToolItems()
           const replayState = reasoningReplayState()

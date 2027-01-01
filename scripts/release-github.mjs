@@ -28,6 +28,13 @@ creates or updates the GitHub Release for vX.Y.Z (marked Latest), updates the
 codex-v<CodexVersion> alias tag and its GitHub Release body, and updates the
 mapping table in docs/RELEASES.md.
 
+Dry-run (the default) is read-only but still runs full preflight validation:
+it requires a clean working tree, an 'origin' remote reachable by git, an
+authenticated 'gh' CLI (existing Releases are inspected), and npm registry
+metadata unless --npm-sha1 or --no-npm is passed. Offline previews can avoid
+the npm lookup with --npm-sha1/--no-npm, but git and gh access are still
+needed. No tags, releases, pushes, or files are changed in dry-run mode.
+
 Arguments:
   version                 X.Y.Z or vX.Y.Z (default: package.json version)
 
@@ -38,7 +45,9 @@ Options:
   --move-alias            allow moving an existing codex-v<version> tag/release to this release
   --npm-sha1 <sha1>       npm tarball SHA1 (skips the npm registry lookup)
   --npm-tarball <url>     npm tarball URL (default: registry dist.tarball)
-  --no-npm                skip npm registry lookup and allow a placeholder SHA1 in docs
+  --no-npm                skip npm registry lookup (dry-run prints a placeholder;
+                          --execute records a placeholder SHA1 in docs unless a
+                          real SHA1 was already recorded)
   --no-docs               do not update docs/RELEASES.md
   --commit-docs           commit docs/RELEASES.md after updating it (default with --execute)
   --no-commit-docs        leave docs/RELEASES.md modified but uncommitted
@@ -183,8 +192,13 @@ function readRemoteTags(repoRoot, versionTag, aliasTag) {
     `refs/tags/${aliasTag}`, `refs/tags/${aliasTag}^{}`,
   ]
   const result = gitResult(repoRoot, args, 30000)
-  if (result.error) throw new Error(`git ls-remote origin failed: ${result.error.message}`)
-  if (result.status !== 0) throw new Error(`git ls-remote origin failed: ${(result.stderr || result.stdout || '').trim()}`)
+  if (result.error) {
+    throw new Error(`git ls-remote origin failed: ${result.error.message} (dry-run also reads remote tags; check network access to origin)`)
+  }
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || '').trim()
+    throw new Error(`git ls-remote origin failed: ${detail || `exit ${result.status}`} (dry-run also reads remote tags; check network access to origin)`)
+  }
   const entries = new Map()
   for (const line of result.stdout.split('\n')) {
     const match = /^([0-9a-f]+)\s+(\S+)$/.exec(line.trim())
@@ -214,11 +228,19 @@ function ghOrThrow(repoRoot, args) {
 
 function viewRelease(repoRoot, tag) {
   const result = ghResult(repoRoot, ['release', 'view', tag, '--json', 'tagName,name,body,isDraft,isPrerelease'])
-  if (result.error) throw new Error(`gh release view ${tag} failed: ${result.error.message}`)
+  if (result.error) {
+    const reason = result.error.code === 'ENOENT'
+      ? 'gh CLI not found on PATH; install the GitHub CLI and run "gh auth login"'
+      : result.error.message
+    throw new Error(`gh release view ${tag} failed: ${reason} (dry-run also inspects existing GitHub Releases; offline dry-run is not supported)`)
+  }
   if (result.status !== 0) {
     const detail = `${result.stderr || ''}\n${result.stdout || ''}`.trim()
     if (/not found|404/i.test(detail)) return null
-    throw new Error(`gh release view ${tag} failed: ${detail || `exit ${result.status}`}`)
+    const authHint = /auth|login|401|403|bad credentials|not logged in/i.test(detail)
+      ? '; run "gh auth login"'
+      : ''
+    throw new Error(`gh release view ${tag} failed: ${detail || `exit ${result.status}`}${authHint} (dry-run also inspects existing GitHub Releases)`)
   }
   try {
     return JSON.parse(result.stdout)
@@ -256,23 +278,48 @@ async function resolveNpm(opts, version) {
     if (opts.execute) {
       throw new Error(`npm metadata unavailable (${reason}); publish npm first, pass --npm-sha1, or use --no-npm to allow a placeholder`)
     }
-    process.stderr.write(`warning: npm metadata unavailable (${reason}); dry-run uses a placeholder. --execute requires npm metadata, --npm-sha1, or --no-npm.\n`)
+    process.stderr.write(`warning: npm metadata unavailable (${reason}); dry-run uses a placeholder. Pass --no-npm to skip the npm lookup explicitly, or --npm-sha1 to supply the SHA1. --execute requires npm metadata, --npm-sha1, or --no-npm.\n`)
     return opts.npmTarball ? { tarball: opts.npmTarball } : null
   }
   return opts.npmTarball ? { ...metadata, tarball: opts.npmTarball } : metadata
 }
 
 function parseTableRow(line) {
-  if (!line.trim().startsWith('|')) return null
-  const parts = line.split('|').map((part) => part.trim())
-  if (parts[0] === '') parts.shift()
-  if (parts[parts.length - 1] === '') parts.pop()
+  const trimmed = line.trim()
+  if (!trimmed.startsWith('|')) return null
+  // Split only on unescaped pipes; `\|` is a literal pipe inside a GFM cell.
+  const raw = []
+  let current = ''
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const char = trimmed[index]
+    if (char === '\\' && trimmed[index + 1] === '|') {
+      current += '\\|'
+      index += 1
+    } else if (char === '|') {
+      raw.push(current)
+      current = ''
+    } else {
+      current += char
+    }
+  }
+  raw.push(current)
+  if (raw[0].trim() === '') raw.shift()
+  if (raw.length && raw[raw.length - 1].trim() === '') raw.pop()
+  const parts = raw.map((part) => part.trim())
   if (parts.length < 8) return null
   const version = parts[0].replace(/^`|`$/g, '').trim()
   if (!SEMVER.test(version)) return null
+  if (parts.length === 8) {
+    return { version, cells: parts.map((part) => part.replace(/\\\|/g, '|')) }
+  }
+  // Legacy rows with unescaped pipes inside the DSH range cell stay parseable.
   const first = parts.slice(0, 5)
   const last = parts.slice(-2)
   return { version, cells: [...first, parts.slice(5, -2).join('|').trim(), ...last] }
+}
+
+function escapeTableCell(value) {
+  return String(value).replace(/(?<!\\)\|/g, '\\|')
 }
 
 function compareSemver(left, right) {
@@ -324,7 +371,7 @@ function updateMappingTable(docs, info) {
   const npmSha1 = info.npmSha1 && !/^[—\-]+$/.test(String(info.npmSha1))
     ? info.npmSha1
     : (existingSha1 && !/^[—\-]+$/.test(existingSha1) ? existingSha1 : '—')
-  const row = `| \`${info.version}\` | \`${info.tag}\` | \`${info.commit.slice(0, 8)}\` | ${date} | \`${npmSha1}\` | \`${info.dshRange}\` | Codex CLI v${info.codex} | [Release](${info.releaseUrl}) |`
+  const row = `| \`${escapeTableCell(info.version)}\` | \`${escapeTableCell(info.tag)}\` | \`${escapeTableCell(info.commit.slice(0, 8))}\` | ${escapeTableCell(date)} | \`${escapeTableCell(npmSha1)}\` | \`${escapeTableCell(info.dshRange)}\` | ${escapeTableCell(`Codex CLI v${info.codex}`)} | [Release](${escapeTableCell(info.releaseUrl)}) |`
   if (foundIndex >= 0) lines[foundIndex] = row
   else lines.splice(end, 0, row)
   return lines.join('\n')
@@ -437,7 +484,7 @@ async function main(argv) {
 
   const status = gitOrThrow(repoRoot, ['status', '--porcelain'], 30000)
   if (status !== '') {
-    throw new Error(`working tree is not clean; commit or stash changes before releasing:\n${status}`)
+    throw new Error(`working tree is not clean; commit or stash changes before releasing (this check also runs in dry-run):\n${status}`)
   }
   const remoteUrl = gitMaybe(repoRoot, ['remote', 'get-url', 'origin'])
   if (!remoteUrl) throw new Error("git remote 'origin' is required")

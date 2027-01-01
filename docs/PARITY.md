@@ -2168,11 +2168,18 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.23 精细打磨验收（2027-01-01）：
+  - **README/发布归档瘦身**：README/README.en/README.zh-CN 移除 v0.2.5–v0.2.22 共 18 段逐版本更新日志（607→429 行），保留精简使用/贡献指南；更新记录迁入 `docs/NOTES.md` 的 `## 版本更新记录`（`### v0.2.22`…`### v0.2.5` + `### v0.2.23`）。GitHub Release 保持版本说明 + 自动源码归档。
+  - **发布自动化**：`release-notes.mjs` 版本说明提取顺序 README 旧版小节 → `docs/NOTES.md`（锚定版本更新记录、fence-aware）→ git log；CLI 默认离线；移除 `--npm-lookup`。`release-github.mjs` 修复 GFM 表格竖线转义、围栏感知提取、`--no-npm` 保留已有 SHA1、拒绝别名回退、dry-run 预检提示。`tests/r13-release.test.js` 25 项。
+  - **DSH 适配残余**：`index.js` `apply()` 改 async 等待 MCP bridge 预加载后返回 undefined（Cordis 4.2.1/4.3.1 均 ACTIVE）；`provider-entry` 修复 traceable Proxy 下 attachments/fileUploads 包装恢复与幂等；`apply_patch` 新文件 0644（umask 生效，现有权限保留）。
+  - **残余修复**：B-CTX-1 工具动态同步 + 显式禁用优先级 + per-exec disable 返回 null；B-SKILLS-2 边缘（existing 双 catalog、非数组 surface fallback、表面校验/失败回退）；B-CTX-3 partial system-prompt 旧 section 清理；B-IMG-2 id-less imagegen 去重顺序；B-IMG-3 added-only reasoning/imagegen；B-STREAM-2 匿名词条复用；hooks Interrupt 测试稳定性；设置页空模型文案修正。
+  - **验证**：四宿主（0.3.0-rc.3 / 0.4.0-rc.1 / 0.4.0-rc.2 / 0.4.1-alpha.2）单测均 **1901/1901 PASS**；矩阵四宿主均 90/90 + 1/1；mock E2E 3/3（4 条流程）；官方 parity gpt-5.5 与 MCP parity PASS；隔离真实 DSH 启动（0.4.0-rc.2/0.4.1-alpha.2）bridge 200、`codex` 预设无 broken。
+  - 0.2.23 仍保留：DSH alpha `web_search` 图像搜索参数未暴露、旧 `llmProvider` 兼容字段、`tool-cua` 需显式预设行、永久删除会话 durable sidecar 清理未接入、B-IMG-1 混合 roster、废弃 `session.snapshotEvents()/eventAt()` 未来迁移。
 - 0.2.22 DSH 最新版适配 + 发布自动化 + 0.2.21 残余修复验收（2027-01-01）：
   - 新增 DSH 测试运行时：0.4.0-rc.2 与 0.4.1-alpha.2（`/var/tmp/dsh-0402`、`/var/tmp/dsh-0410`）；审查两个版本的 release、upgrade guides（0.4.1-alpha.1 全部 35 项 + alpha.2 `cordis-fiber-inject`、0.4.0-rc.2 `new-text-file-permissions`）与 Cordis 4.3.0→4.3.1-alpha.3 源码 diff。
   - 修复 alpha2 阻断问题：`index.js` 的 `apply()` 返回 MCP bridge 预加载 `Promise<object>`，Cordis 4.3.1+ 将普通函数返回值当作 effect 校验并抛 `TypeError('Invalid effect')`，导致主 fiber FAILED / Codex 预设拒绝挂载；改为 `void hostMcpBridgeReady` 并保留预加载，新增 `tests/r13-dsh-0412-compat.test.js`（真实 Cordis 加载，0.4.1-alpha.2 上 ACTIVE）。`engines.dsh` 更新为 `^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2`。
-  - 发布自动化：新增 `scripts/release-github.mjs`（dry-run 默认、预检、notes、tag、Release/Latest、别名 tag、docs 映射、幂等与锚点校验）；`scripts/release-notes.mjs` 导出复用函数并补 npm tarball/SHA1；`tests/r13-release.test.js` 15 项；`docs/RELEASES.md` 更新。
-  - 0.2.21 残余修复：B-MCP-3 shadow `tool_search_output` 保留 knownMcpServers/`__` server/instructions；B-SKILLS-2 bridge/stock 多旧 `codex-skills` catalog 清理为单一可见 catalog（tombstones，保留用户/助手消息）；B-CTX-2 token-budget reset 恢复 persistent_mode/deadline 预算不重复 context；B-CTX-1 catalog-only `token_budget` 注册 new_context/get_context_remaining 并 per-exec catalog 解析；新增 `tests/r13-mcp-shadow.test.js`、`tests/r13-context-bctx1/2.test.js`、`tests/r13-context-bskills2.test.js`。
+  - 发布自动化：新增 `scripts/release-github.mjs`（dry-run 默认、预检、notes、tag、Release/Latest、别名 tag、docs 映射、幂等与锚点校验）；`scripts/release-notes.mjs` 导出复用函数并补 npm tarball/SHA1；`tests/r13-release.test.js` 17 项；`docs/RELEASES.md` 更新。
+  - 0.2.21 残余修复：B-MCP-3 shadow `tool_search_output` 保留 knownMcpServers/`__` server/instructions；B-SKILLS-2 bridge/stock 多旧 `codex-skills` catalog 清理为单一可见 catalog（tombstones，保留用户/助手消息）；B-CTX-2 token-budget reset 恢复 persistent_mode/deadline 预算不重复 context；B-CTX-1 catalog-only `token_budget` 注册 new_context/get_context_remaining 并 per-exec catalog 解析；新增 `tests/r13-mcp-shadow.test.js`、`tests/r13-context-bctx1.test.js`、`tests/r13-context-bctx2.test.js`、`tests/r13-context-bskills2.test.js`。
   - 三宿主单测均 **1855/1855 PASS**（0.3.0-rc.3 / 0.4.0-rc.2 / 0.4.1-alpha.2）；宿主矩阵三宿主均 90/90 + 1/1；mock E2E 3/3（4 条流程）；官方 parity gpt-5.5 与 MCP parity PASS；隔离 profile 真实 DSH 启动验证通过。
   - 0.2.22 已知限制/残余：DSH 0.4.1-alpha.2 `web_search` 图像搜索参数未在 Codex 预设 fallback 暴露；仍传 `llmProvider` 以兼容 0.3（新宿主忽略）；CUA 工具需预设显式添加 `tool-cua`；永久删除会话的 durable sidecar 清理钩子未接入；B-CTX-3 旧 partial system-prompt 残留仍为文档化残余；其余前轮残余继续保留（B-IMG-1/2/3 等）。
 - 0.2.21 第七轮 bug-hunt 多轮验证 swarm 验收（2027-01-01）：
@@ -2338,7 +2345,9 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   第二个 PostToolUse 亦有偶发 15/16 行分支，DSH 对齐其 16 行结构。
 - 未做真实账号联调；本机运行版/profile/宿主未在本轮改动或部署。
 
-## Files
+## Key files
+
+Key modules only; see the repository tree (`src/`, `scripts/`, `tests/`) for the complete inventory. Supporting modules not individually listed below include `src/mcp-*.js`, `src/skills-*.js`, `src/image-*.js`, `src/multi-agent-*.js`, `src/subagent-*.js`, `src/tool-*.js`, `src/token-budget*.js`, `src/preset-config.js`, `scripts/pack-npm.mjs`, and `scripts/release-*.mjs`.
 
 - `index.js` — host plugin: context + tools registration
 - `src/context.js` — Codex prompt/context injection
@@ -2384,4 +2393,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1821 passing)
+- `tests/*.test.js` — unit tests (`npm test`; latest recorded count in `docs/NOTES.md` under "Current verification")

@@ -108,7 +108,7 @@ window.__ModuleLoader__.load({
       errorFields: '无法保存配置，请检查标出的字段。',
       errorConflict: '配置已被其他页面或外部修改，无法自动合并；请重新加载最新配置后再应用你的更改。',
       errorConflictRebased: '配置已被其他页面或外部修改；已载入最新版本并保留你的新增绑定，请核对后再次保存。',
-      errorModelsEmpty: '已启用的绑定至少需要选择一个模型（或将模型留空以接入全部）。',
+      errorModelsEmpty: '已启用的绑定至少需要选择一个模型；仅当配置中省略 models 字段时才表示接入全部模型（空模型列表不允许）。',
       errorTooManyBindings: '最多只能保存 32 个绑定。',
     }
     const en = {
@@ -211,7 +211,7 @@ window.__ModuleLoader__.load({
       errorFields: 'Could not save. Check the highlighted fields.',
       errorConflict: 'The configuration was changed by another page or externally and could not be merged automatically; reload the latest configuration and reapply your changes.',
       errorConflictRebased: 'The configuration was changed by another page or externally; the latest version has been loaded and your new bindings have been preserved — review and save again.',
-      errorModelsEmpty: 'An enabled binding needs at least one model (or leave models unset to expose all).',
+      errorModelsEmpty: 'An enabled binding needs at least one model; only omitting the models field in config exposes all models (an empty models list is not allowed).',
       errorTooManyBindings: 'At most 32 bindings can be saved.',
     }
     const css = `

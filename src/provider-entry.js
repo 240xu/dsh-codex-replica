@@ -44,6 +44,41 @@ function sniffImageMediaType(data) {
 }
 
 const ACCEPTED_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+const ORIGINAL_METHOD = Symbol.for('codex-replica.original-method')
+
+// Cordis wraps services in a traceable Proxy: reads of function properties
+// return fresh shadow functions, so identity checks through the Proxy never
+// match and writes must be compared/restored against the unwrapped target.
+function unwrapCordisValue(value) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value
+  let original
+  try {
+    original = value[CORDIS_ORIGINAL]
+  } catch {
+    return value
+  }
+  return original === undefined || original === null ? value : original
+}
+
+// Wrappers carry the raw method they replaced so a re-install replaces the
+// previous wrapper instead of stacking another layer around it.
+function unwrappedOriginalMethod(method) {
+  if (typeof method !== 'function') return method
+  let original
+  try {
+    original = method[ORIGINAL_METHOD]
+  } catch {
+    return method
+  }
+  return typeof original === 'function' ? original : method
+}
+
+function markWrappedMethod(wrapper, original) {
+  Object.defineProperty(wrapper, ORIGINAL_METHOD, { value: original, configurable: true })
+  return wrapper
+}
+
 const IMAGE_ADMISSION_ERROR_CODES = new Set([
   'INVALID_IMAGE',
   'IMAGE_TYPE_MISMATCH',
@@ -470,10 +505,15 @@ export function apply(ctx, config = {}) {
   if (enabledBindings.length > 0 && typeof ctx.inject === 'function') {
     ctx.inject(['attachments'], (attCtx) => {
       const store = attCtx.attachments
-      if (store === undefined || typeof store.saveImages !== 'function') return
-      const originalSaveImages = store.saveImages
-      const originalSaveImage = typeof store.saveImage === 'function' ? store.saveImage : undefined
-      const originalAdmitPromptContent = typeof store.admitPromptContent === 'function' ? store.admitPromptContent : undefined
+      const target = unwrapCordisValue(store)
+      if (store === undefined || store === null || typeof target?.saveImages !== 'function') return
+      const originalSaveImages = unwrappedOriginalMethod(target.saveImages)
+      const originalSaveImage = typeof target.saveImage === 'function'
+        ? unwrappedOriginalMethod(target.saveImage)
+        : undefined
+      const originalAdmitPromptContent = typeof target.admitPromptContent === 'function'
+        ? unwrappedOriginalMethod(target.admitPromptContent)
+        : undefined
       const wrappedSaveImages = async function (inputs) {
         if (!Array.isArray(inputs) || inputs.length === 0) return originalSaveImages.call(store, inputs)
         if (!isCodexCallContext()) return originalSaveImages.call(store, inputs)
@@ -520,14 +560,21 @@ export function apply(ctx, config = {}) {
           return part
         })
       }
-      store.saveImages = wrappedSaveImages
-      if (originalSaveImage !== undefined) store.saveImage = wrappedSaveImage
-      if (originalAdmitPromptContent !== undefined) store.admitPromptContent = wrappedAdmitPromptContent
+      markWrappedMethod(wrappedSaveImages, originalSaveImages)
+      if (originalSaveImage !== undefined) markWrappedMethod(wrappedSaveImage, originalSaveImage)
+      if (originalAdmitPromptContent !== undefined) {
+        markWrappedMethod(wrappedAdmitPromptContent, originalAdmitPromptContent)
+      }
+      target.saveImages = wrappedSaveImages
+      if (originalSaveImage !== undefined) target.saveImage = wrappedSaveImage
+      if (originalAdmitPromptContent !== undefined) target.admitPromptContent = wrappedAdmitPromptContent
       const restore = () => {
-        if (store.saveImages === wrappedSaveImages) store.saveImages = originalSaveImages
-        if (originalSaveImage !== undefined && store.saveImage === wrappedSaveImage) store.saveImage = originalSaveImage
-        if (originalAdmitPromptContent !== undefined && store.admitPromptContent === wrappedAdmitPromptContent) {
-          store.admitPromptContent = originalAdmitPromptContent
+        if (target.saveImages === wrappedSaveImages) target.saveImages = originalSaveImages
+        if (originalSaveImage !== undefined && target.saveImage === wrappedSaveImage) {
+          target.saveImage = originalSaveImage
+        }
+        if (originalAdmitPromptContent !== undefined && target.admitPromptContent === wrappedAdmitPromptContent) {
+          target.admitPromptContent = originalAdmitPromptContent
         }
       }
       if (typeof attCtx.effect === 'function') attCtx.effect(() => restore, 'codex-replica: capture user image originals')
@@ -536,8 +583,9 @@ export function apply(ctx, config = {}) {
   if (enabledBindings.length > 0 && typeof ctx.inject === 'function') {
     ctx.inject(['fileUploads'], (uploadCtx) => {
       const fileUploads = uploadCtx.fileUploads
-      if (fileUploads === undefined || typeof fileUploads.uploadImageStream !== 'function') return
-      const originalUploadImageStream = fileUploads.uploadImageStream
+      const target = unwrapCordisValue(fileUploads)
+      if (fileUploads === undefined || fileUploads === null || typeof target?.uploadImageStream !== 'function') return
+      const originalUploadImageStream = unwrappedOriginalMethod(target.uploadImageStream)
       const wrappedUploadImageStream = async function (request) {
         if (!isCodexUploadSession(request?.sessionId)) {
           return codexImageContext.run(false, () => originalUploadImageStream.call(this, request))
@@ -559,10 +607,11 @@ export function apply(ctx, config = {}) {
           mediaType: peeked.detected ?? 'image/png',
         }))
       }
-      fileUploads.uploadImageStream = wrappedUploadImageStream
+      markWrappedMethod(wrappedUploadImageStream, originalUploadImageStream)
+      target.uploadImageStream = wrappedUploadImageStream
       const restoreUploads = () => {
-        if (fileUploads.uploadImageStream === wrappedUploadImageStream) {
-          fileUploads.uploadImageStream = originalUploadImageStream
+        if (target.uploadImageStream === wrappedUploadImageStream) {
+          target.uploadImageStream = originalUploadImageStream
         }
       }
       if (typeof uploadCtx.effect === 'function') {

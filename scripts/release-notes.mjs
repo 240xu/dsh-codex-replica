@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 // Generate GitHub Release notes for a Codex Replica version/tag from git data.
+// Version description source order: README.md `## 本版更新 · v<version>`
+// (legacy tags), docs/NOTES.md `### v<version>`, then git log fallback.
 // Usage: node scripts/release-notes.mjs <version|tag> [--out <file>]
 //          [--ref <git-ref>] [--npm-sha1 <sha1>] [--npm-tarball <url>] [--no-npm]
+// The CLI does not contact the npm registry; pass --npm-sha1/--npm-tarball to
+// include npm metadata (scripts/release-github.mjs does the registry lookup).
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -60,26 +64,99 @@ function gitText(root, args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 }
 
-export function extractReadmeSection(root, ref, version) {
-  let section = ''
+function readGitFile(root, ref, path) {
   try {
-    const readme = gitText(root, ['show', `${ref}:README.md`])
-    const heading = new RegExp(`^## 本版更新 · v${escapeRegex(version)}\\s*$`, 'm').exec(readme)
-    if (heading) {
-      const rest = readme.slice(heading.index + heading[0].length)
-      const next = /^## /m.exec(rest.trimStart())
-      section = (next ? rest.trimStart().slice(0, next.index) : rest).trim()
-    }
-  } catch { /* README missing at ref */ }
-  if (!section) {
-    try {
-      const log = gitText(root, ['log', '--reverse', '--format=- %s', '--no-merges', ref]).split('\n').slice(-15)
-      section = log.join('\n')
-    } catch {
-      section = `- Release v${version}`
-    }
+    return gitText(root, ['show', `${ref}:${path}`]).replace(/\r\n/g, '\n')
+  } catch {
+    return ''
   }
-  return section
+}
+
+function scanFencedLines(text) {
+  const lines = text.split('\n')
+  const result = []
+  let fence = null
+  for (const line of lines) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+    if (fence) {
+      result.push({ line, fenced: true })
+      if (marker && marker[1][0] === fence.char && marker[1].length >= fence.length && marker[2].trim() === '') {
+        fence = null
+      }
+      continue
+    }
+    if (marker) {
+      fence = { char: marker[1][0], length: marker[1].length }
+      result.push({ line, fenced: true })
+      continue
+    }
+    result.push({ line, fenced: false })
+  }
+  return result
+}
+
+function findHeadingLine(lines, from, to, pattern) {
+  for (let index = from; index < to; index += 1) {
+    if (lines[index].fenced) continue
+    if (pattern.test(lines[index].line)) return index
+  }
+  return -1
+}
+
+function sectionText(lines, start, end) {
+  return lines.slice(start, end).map((entry) => entry.line).join('\n').trim()
+}
+
+export function extractReadmeChangelog(root, ref, version) {
+  const readme = readGitFile(root, ref, 'README.md')
+  if (!readme) return ''
+  const lines = scanFencedLines(readme)
+  const headingPattern = new RegExp(`^##[ \\t]+本版更新 · v${escapeRegex(version)}[ \\t]*$`)
+  const start = findHeadingLine(lines, 0, lines.length, headingPattern)
+  if (start < 0) return ''
+  let end = findHeadingLine(lines, start + 1, lines.length, /^#{1,2}[ \t]/)
+  if (end < 0) end = lines.length
+  return sectionText(lines, start + 1, end)
+}
+
+export function extractNotesChangelog(root, ref, version) {
+  const notes = readGitFile(root, ref, 'docs/NOTES.md')
+  if (!notes) return ''
+  const lines = scanFencedLines(notes)
+  // Current convention: `## 版本更新记录` followed by `### v<version>` sections.
+  const sectionStart = findHeadingLine(lines, 0, lines.length, /^##[ \t]+版本更新记录[ \t]*$/)
+  if (sectionStart < 0) return ''
+  let sectionEnd = findHeadingLine(lines, sectionStart + 1, lines.length, /^#{1,2}[ \t]/)
+  if (sectionEnd < 0) sectionEnd = lines.length
+  const headingPattern = new RegExp(`^###[ \\t]+v${escapeRegex(version)}(?:[ \\t].*)?$`)
+  const start = findHeadingLine(lines, sectionStart + 1, sectionEnd, headingPattern)
+  if (start < 0) return ''
+  let end = findHeadingLine(lines, start + 1, sectionEnd, /^#{1,3}[ \t]/)
+  if (end < 0) end = sectionEnd
+  return sectionText(lines, start + 1, end)
+}
+
+function gitLogFallback(root, ref, version) {
+  try {
+    const log = gitText(root, ['log', '--reverse', '--format=- %s', '--no-merges', ref]).split('\n').slice(-15)
+    return { section: log.join('\n'), source: 'git-log' }
+  } catch {
+    return { section: `- Release v${version}`, source: 'fallback' }
+  }
+}
+
+export function extractReleaseSection(root, ref, version) {
+  const readme = extractReadmeChangelog(root, ref, version)
+  if (readme) return { section: readme, source: 'readme' }
+  const notes = extractNotesChangelog(root, ref, version)
+  if (notes) return { section: notes, source: 'docs/NOTES.md' }
+  return gitLogFallback(root, ref, version)
+}
+
+// Backwards-compatible name: returns the resolved version description
+// (README section, docs/NOTES.md section, or git log fallback).
+export function extractReadmeSection(root, ref, version) {
+  return extractReleaseSection(root, ref, version).section
 }
 
 export function renderReleaseNotes({ version, tag = `v${version}`, commit, date, pkg, section, npm }) {
@@ -124,7 +201,7 @@ export function generateReleaseNotes({ version, tag = `v${version}`, ref, root =
   } catch (error) {
     throw new Error(`cannot read ${resolvedRef} from git: ${error.message}`)
   }
-  const section = extractReadmeSection(root, resolvedRef, version)
+  const { section, source: sectionSource } = extractReleaseSection(root, resolvedRef, version)
   const repositorySlug = repoSlugFromPackage(pkg, DEFAULT_REPO_SLUG)
   const notes = renderReleaseNotes({ version, tag, commit, date, pkg, section, npm })
   return {
@@ -134,6 +211,7 @@ export function generateReleaseNotes({ version, tag = `v${version}`, ref, root =
     codex: parseCodexVersion(pkg),
     pkg,
     repositorySlug,
+    sectionSource,
   }
 }
 
@@ -145,7 +223,6 @@ function parseCliArgs(argv) {
     npmSha1: undefined,
     npmTarball: undefined,
     noNpm: false,
-    npmLookup: false,
     help: false,
   }
   const requireValue = (name, index) => {
@@ -170,8 +247,6 @@ function parseCliArgs(argv) {
       index += 1
     } else if (arg === '--no-npm') {
       options.noNpm = true
-    } else if (arg === '--npm-lookup') {
-      options.npmLookup = true
     } else if (arg.startsWith('--')) {
       throw new Error(`unknown option ${arg}`)
     } else if (options.input === undefined) {
@@ -180,40 +255,47 @@ function parseCliArgs(argv) {
       throw new Error(`unexpected argument ${arg}`)
     }
   }
+  if (options.noNpm && (options.npmSha1 || options.npmTarball)) {
+    throw new Error('--no-npm cannot be combined with --npm-sha1 or --npm-tarball')
+  }
   return options
 }
 
-async function resolveCliNpm(options, version) {
+function resolveCliNpm(options, version) {
   if (options.npmSha1) {
     return {
       shasum: options.npmSha1,
       tarball: options.npmTarball ?? defaultNpmTarball(version),
     }
   }
-  if (options.noNpm) return null
-  try {
-    const metadata = await fetchNpmMetadata(version)
-    if (!metadata) {
-      process.stderr.write(`npm metadata not found for ${NPM_PACKAGE}@${version}; omitting tarball SHA1\n`)
-      return null
-    }
-    return options.npmTarball ? { ...metadata, tarball: options.npmTarball } : metadata
-  } catch (error) {
-    process.stderr.write(`warning: npm metadata lookup failed for ${NPM_PACKAGE}@${version}: ${error.message}\n`)
-    return null
-  }
+  if (options.npmTarball) return { tarball: options.npmTarball }
+  // Offline by default: release-github.mjs performs the npm registry lookup
+  // itself when it needs metadata.
+  return null
 }
 
 const USAGE = `usage: node scripts/release-notes.mjs <version|tag> [options]
 
+Generate GitHub Release notes for a Codex Replica version/tag.
+
+Version description source order:
+  1. README.md \`## 本版更新 · v<version>\` (legacy tags)
+  2. docs/NOTES.md \`### v<version>\`
+  3. git log fallback
+
 Options:
   --out <file>          write notes to a file instead of stdout
-  --ref <git-ref>       read package.json/README from this git ref (default: the tag)
-  --npm-sha1 <sha1>     npm tarball SHA1 (skips the npm registry lookup)
+  --ref <git-ref>       read package.json/README.md/docs/NOTES.md from this git ref
+                        (default: the v<version> tag)
+  --npm-sha1 <sha1>     npm tarball SHA1 to include (default tarball URL)
   --npm-tarball <url>   npm tarball URL
-  --no-npm              do not query the npm registry; omit tarball SHA1
-  --npm-lookup          query the npm registry (default unless --npm-sha1/--no-npm)
+  --no-npm              omit npm metadata (default unless --npm-sha1/--npm-tarball is given;
+                        kept for compatibility with existing scripts)
   --help, -h            show this help
+
+The CLI never contacts the npm registry. Pass --npm-sha1/--npm-tarball to
+include npm metadata; scripts/release-github.mjs performs the npm registry
+lookup automatically.
 `
 
 async function main(argv) {
@@ -237,7 +319,7 @@ async function main(argv) {
   const version = options.input.startsWith('v') ? options.input.slice(1) : options.input
   const tag = `v${version}`
   try {
-    const npm = await resolveCliNpm(options, version)
+    const npm = resolveCliNpm(options, version)
     const { notes } = generateReleaseNotes({
       version,
       tag,

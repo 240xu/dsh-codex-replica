@@ -63,7 +63,7 @@ export function resetAgentState(state, agentId, sessionId = undefined) {
   }
 }
 
-export function apply(ctx, config = {}) {
+export async function apply(ctx, config = {}) {
   // Host-level carrier row for the bundle's client settings page; it shares
   // the package manifest (and therefore dsh.client) without registering tools.
   if (config?.uiOnly === true) return
@@ -423,8 +423,9 @@ export function apply(ctx, config = {}) {
   } else {
     registerCodexCommands(ctx, state, commandOptions)
   }
-  // Cordis 4.3.1+ validates function-plugin return values as effects. A
-  // Promise resolving to a bridge state object fails the plugin fiber with
-  // TypeError('Invalid effect'); keep the preload alive without returning it.
-  void hostMcpBridgeReady
+  // Cordis 4.3.1+ validates function-plugin return values as effects. Await
+  // the MCP bridge preload (patching must finish before later mcp-client rows
+  // sync tools) and resolve to undefined, never to the bridge state object
+  // (which fails the fiber with TypeError('Invalid effect')).
+  await hostMcpBridgeReady
 }

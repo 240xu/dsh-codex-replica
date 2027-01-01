@@ -2186,10 +2186,31 @@ process.stdout.write(typeof output === 'string' ? output : JSON.stringify(output
     const scriptPath = join(dir, 'hook.mjs')
     await writeFile(scriptPath, script, 'utf8')
     process.env.CODEX_HOME = await writeHookHome(join(dir, 'empty-home'), {})
+    // Interrupt hooks default to a 1 s timeout (official Codex caps them at
+    // 3 s). Spawning Node can exceed 1 s on a loaded host, so the Interrupt
+    // output-parsing cases use shell-builtin one-liners and the maximum
+    // explicit budget; otherwise a slow Node startup is reported as
+    // "hook timed out" instead of exercising the parser.
+    const fastInterruptCommands = process.platform === 'win32'
+      ? {}
+      : {
+          plain: 'printf hello',
+          interruptextra: `printf '{"systemMessage":"WARN","continue":false}'`,
+          interruptok: `printf '{"systemMessage":"WARN"}'`,
+        }
+    const interruptCommand = (mode) => fastInterruptCommands[mode] ?? nodeScriptCommand(scriptPath, mode)
     const runPermission = async (mode, event = 'PermissionRequest') => {
-      const command = nodeScriptCommand(scriptPath, mode)
+      const command = event === 'Interrupt' ? interruptCommand(mode) : nodeScriptCommand(scriptPath, mode)
       const config = parseHooksConfig({
-        hooks: { [event]: [{ hooks: [{ type: 'command', command }] }] },
+        hooks: {
+          [event]: [{
+            hooks: [{
+              type: 'command',
+              command,
+              ...(event === 'Interrupt' ? { timeout: 3 } : {}),
+            }],
+          }],
+        },
       })
       return runHookEvent(config, event, { hook_event_name: event, tool_name: 'Bash', tool_input: { command: 'ls' } }, { cwd: dir })
     }
@@ -2240,7 +2261,7 @@ process.stdout.write(typeof output === 'string' ? output : JSON.stringify(output
     const blockingInterrupt = parseHooksConfig({
       hooks: {
         Interrupt: [{
-          hooks: [{ type: 'command', command: nodeScriptCommand(scriptPath, 'plain'), onFailure: 'block' }],
+          hooks: [{ type: 'command', command: interruptCommand('plain'), timeout: 3, onFailure: 'block' }],
         }],
       },
     })
@@ -2441,9 +2462,14 @@ process.stdout.write(JSON.stringify({ systemMessage: 'INTERRUPT-WARN' }))
 `
     const scriptPath = join(dir, 'interrupt-hook.mjs')
     await writeFile(scriptPath, script, 'utf8')
-    const command = nodeScriptCommand(scriptPath, log)
+    // Interrupt hooks default to 1 s and cap at 3 s. Keep the hook spawn out
+    // of Node's startup path (and use the maximum explicit budget) so host
+    // load cannot turn this payload-mapping check into a timeout failure.
+    const command = process.platform === 'win32'
+      ? nodeScriptCommand(scriptPath, log)
+      : `cat >> ${shellQuote(log)}; printf '\\n' >> ${shellQuote(log)}; printf '{"systemMessage":"INTERRUPT-WARN"}'`
     process.env.CODEX_HOME = await writeHookHome(dir, {
-      Interrupt: [{ hooks: [{ type: 'command', command }] }],
+      Interrupt: [{ hooks: [{ type: 'command', command, timeout: 3 }] }],
     })
     const listeners = new Map()
     const turnTime = Date.now() - 1000

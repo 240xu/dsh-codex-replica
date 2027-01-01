@@ -12,8 +12,8 @@ Round 13 (2027-01-01) covered three tracks; every item has direct code-level or 
 
 ## 2. Release automation
 
-- `scripts/release-github.mjs` (dry-run default, `--execute`, `--move-alias`, `--npm-sha1/--npm-tarball/--no-npm`, `--push-main`, idempotent re-runs, alias anchor safety); `scripts/release-notes.mjs` reusable with npm tarball/SHA1.
-- 17 tests in `tests/r13-release.test.js` (real git + local bare origin + fake gh; includes preserving recorded npm SHA1 on `--no-npm` reruns and rejecting backwards alias moves) plus real dry-run verification; documented in `docs/RELEASES.md`.
+- `scripts/release-github.mjs` (dry-run default, `--execute`, `--move-alias`, `--npm-sha1/--npm-tarball/--no-npm`, `--push-main`, idempotent re-runs, alias anchor safety); `scripts/release-notes.mjs` reusable with offline CLI and optional npm tarball/SHA1.
+- `tests/r13-release.test.js` (real git + local bare origin + fake gh; includes preserving recorded npm SHA1 on `--no-npm` reruns and rejecting backwards alias moves; Round 13 had 17 tests, expanded in Round 14 for the README legacy → docs/NOTES.md `### v<version>` → git log extraction convention and offline release-notes CLI) plus real dry-run verification; documented in `docs/RELEASES.md`.
 
 ## 3. 0.2.21 residual fixes (confirmed by R12/R13 evidence)
 

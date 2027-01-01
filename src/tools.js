@@ -86,7 +86,7 @@ import { runAsCodeModeNestedCall } from './code-mode-call-context.js'
 import { REVIEW_BLOCKED_TOOLS, RLITE_BLOCKED_TOOLS, SUBAGENT_BLOCKED_TOOLS, V2_NON_FORK_CHILD_BLOCKED_TOOLS } from './rlite-tools.js'
 import { registerSkillsTools } from './skills-tools.js'
 import { createImageGenerationTool, imageGenerationEnabled } from './image-generation.js'
-import { renderContextRemainingText, tokenBudgetConfigInfo, tokenBudgetFromConfig } from './token-budget.js'
+import { renderContextRemainingText, tokenBudgetConfigInfo } from './token-budget.js'
 import {
   getTokenBudgetRuntimeConfig,
   getTokenBudgetRuntimePolicy,
@@ -225,9 +225,11 @@ function tokenBudgetCatalogEnables(options) {
 }
 
 function tokenBudgetToolsEnabled(ctx, config = {}) {
-  if (tokenBudgetFromConfig(config) !== undefined) return true
+  // An explicit token-budget setting on this row always decides, including an
+  // explicit disable beating module-global runtime config from another row.
+  const configInfo = tokenBudgetConfigInfo(config)
+  if (configInfo.present) return configInfo.enabled
   if (getTokenBudgetRuntimeConfig() !== undefined) return true
-  if (tokenBudgetConfigInfo(config).present) return false
   const runtimeRaw = getTokenBudgetRuntimeRawConfig()
   if (runtimeRaw !== undefined && runtimeRaw !== config) {
     const info = tokenBudgetConfigInfo(runtimeRaw)
@@ -292,12 +294,34 @@ function profileOptionsForExec(exec, config = {}) {
   if (typeof provider === 'string' && provider.length > 0) {
     try {
       const binding = getBridgeCatalogOptions(provider)
-      if (binding !== undefined) return effectiveCatalogOptions(binding)
+      if (binding !== undefined) {
+        const options = effectiveCatalogOptions(binding)
+        if (Object.keys(options).length > 0) return { options, fromBinding: true }
+      }
     } catch {
       // Fall back to the preset/config catalog options below.
     }
   }
-  return runtimeProfileOptions(config)
+  return { options: runtimeProfileOptions(config), fromBinding: false }
+}
+
+// A per-exec binding catalog can explicitly disable token_budget (null or
+// enabled:false) or omit any budget default for a model. Treat that as a
+// resolved disable instead of letting the preset/global budget leak back in.
+function bindingCatalogDisablesTokenBudget(model, options) {
+  if (options === undefined || options === null) return false
+  if (typeof model !== 'string' || model.length === 0) return false
+  try {
+    const profile = profileFor(model, options)
+    if (profile?.tokenBudget === null) return true
+    if (profile?.tokenBudget?.enabled === false) return true
+    if (profile?.tokenBudget?.enabled === true) return false
+    const defaults = tokenBudgetDefaultsFor(model, options)
+    if (defaults === undefined || defaults?.enabled === false) return true
+  } catch {
+    return false
+  }
+  return false
 }
 
 function spawnAgentToolParameters(config = {}) {
@@ -1925,7 +1949,10 @@ export function registerTools(ctx, config = {}) {
     || config.pathlessHostSkills === true
     || config.features?.host_skills_read === true
     || config.features?.pathless_host_skills === true
-  const tokenBudgetConfig = tokenBudgetFromConfig(config) ?? getTokenBudgetRuntimeConfig()
+  const rowTokenBudgetInfo = tokenBudgetConfigInfo(config)
+  const tokenBudgetConfig = rowTokenBudgetInfo.present
+    ? (rowTokenBudgetInfo.enabled ? rowTokenBudgetInfo.configured : undefined)
+    : getTokenBudgetRuntimeConfig()
   /** @type {Map<string, { activation?: any, handle?: any, name?: string, parentId?: string, rootId?: string, taskName?: string, taskPath?: string, settled?: any }>} */
   const multiAgents = new Map()
   const nicknamePools = new Map()
@@ -2729,74 +2756,133 @@ export function registerTools(ctx, config = {}) {
     },
   })
 
-  if (tokenBudgetToolsEnabled(ctx, config)) {
-    registerTool({
-      name: 'new_context',
-      description: 'Start a new context window. Does not clear, reset, or otherwise affect environment state.',
-      parameters: objectSchema({}),
-      output: textOutput(),
-      async execute(_args, exec) {
-        const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '')
-        requestNewContextWindow(sessionId)
-        return 'A new context window will start without summarizing conversation history.'
-      },
-    })
-    registerTool({
-      name: 'get_context_remaining',
-      description: 'Get the remaining tokens in the current context window.',
-      parameters: objectSchema({}),
-      isConcurrencySafe: () => true,
-      output: {
-        schema: {
-          type: 'object',
-          properties: {
-            tokens_left: {
-              oneOf: [{ type: 'integer' }, { type: 'null' }],
-              description: 'Remaining tokens in the current context window, or null when unavailable.',
-            },
-          },
-          required: ['tokens_left'],
-          additionalProperties: false,
+  let tokenBudgetToolDisposers = []
+  let tokenBudgetToolsRegistered = false
+  const disposeTokenBudgetToolRegistration = (registration) => {
+    try {
+      if (typeof registration === 'function') registration()
+      else if (typeof registration?.dispose === 'function') registration.dispose()
+    } catch {
+      // Tool disposal is best effort while providers are re-synced.
+    }
+  }
+  const unregisterTokenBudgetTools = () => {
+    if (!tokenBudgetToolsRegistered) return
+    tokenBudgetToolsRegistered = false
+    const pending = tokenBudgetToolDisposers.reverse()
+    tokenBudgetToolDisposers = []
+    for (const dispose of pending) disposeTokenBudgetToolRegistration(dispose)
+  }
+  const registerTokenBudgetTools = () => {
+    if (tokenBudgetToolsRegistered) return
+    if (!tokenBudgetToolsEnabled(ctx, config)) return
+    const registrations = []
+    try {
+      registrations.push(registerTool({
+        name: 'new_context',
+        description: 'Start a new context window. Does not clear, reset, or otherwise affect environment state.',
+        parameters: objectSchema({}),
+        output: textOutput(),
+        async execute(_args, exec) {
+          const sessionId = String(exec?.agent?.session?.id ?? exec?.agent?.id ?? '')
+          requestNewContextWindow(sessionId)
+          return 'A new context window will start without summarizing conversation history.'
         },
-        render: (_args, value) => [{
-          type: 'text',
-          text: renderContextRemainingText(value?.tokens_left),
-        }],
-      },
-      async execute(_args, exec) {
-        const agent = exec?.agent
-        let model
-        try {
-          model = agent?.session?.requestHeader?.()?.config?.model
-        } catch {
-          model = undefined
-        }
-        if (typeof model !== 'string' || model.length === 0) {
+      }))
+      registrations.push(registerTool({
+        name: 'get_context_remaining',
+        description: 'Get the remaining tokens in the current context window.',
+        parameters: objectSchema({}),
+        isConcurrencySafe: () => true,
+        output: {
+          schema: {
+            type: 'object',
+            properties: {
+              tokens_left: {
+                oneOf: [{ type: 'integer' }, { type: 'null' }],
+                description: 'Remaining tokens in the current context window, or null when unavailable.',
+              },
+            },
+            required: ['tokens_left'],
+            additionalProperties: false,
+          },
+          render: (_args, value) => [{
+            type: 'text',
+            text: renderContextRemainingText(value?.tokens_left),
+          }],
+        },
+        async execute(_args, exec) {
+          const agent = exec?.agent
+          let model
           try {
-            model = agent?.model?.current?.()?.model
+            model = agent?.session?.requestHeader?.()?.config?.model
           } catch {
             model = undefined
           }
-        }
-        const profileOptions = profileOptionsForExec(exec, config)
-        const effectiveTokenBudget = resolveTokenBudgetForModel(model, {
-          config,
-          catalogOptions: profileOptions,
-        }) ?? tokenBudgetConfig
-        const status = resolveTokenBudgetSessionStatus({
-          ctx,
-          agent,
-          model,
-          tokenBudgetConfig: effectiveTokenBudget,
-          policy: getTokenBudgetRuntimePolicy(),
-          catalogOptions: profileOptions,
-        })
-        const tokensLeft = typeof status?.baseWindowTokensRemaining === 'number'
-          ? status.baseWindowTokensRemaining
-          : null
-        return { tokens_left: tokensLeft }
-      },
-    })
+          if (typeof model !== 'string' || model.length === 0) {
+            try {
+              model = agent?.model?.current?.()?.model
+            } catch {
+              model = undefined
+            }
+          }
+          const profileOptions = profileOptionsForExec(exec, config)
+          const rowConfigInfo = tokenBudgetConfigInfo(config)
+          let effectiveTokenBudget
+          if (rowConfigInfo.present && !rowConfigInfo.enabled) {
+            effectiveTokenBudget = undefined
+          } else if (profileOptions.fromBinding
+            && bindingCatalogDisablesTokenBudget(model, profileOptions.options)) {
+            effectiveTokenBudget = undefined
+          } else if (profileOptions.fromBinding) {
+            effectiveTokenBudget = resolveTokenBudgetForModel(model, {
+              config,
+              catalogOptions: profileOptions.options,
+            })
+          } else {
+            effectiveTokenBudget = resolveTokenBudgetForModel(model, {
+              config,
+              catalogOptions: profileOptions.options,
+            }) ?? tokenBudgetConfig
+          }
+          if (effectiveTokenBudget === undefined) return { tokens_left: null }
+          const status = resolveTokenBudgetSessionStatus({
+            ctx,
+            agent,
+            model,
+            tokenBudgetConfig: effectiveTokenBudget,
+            policy: getTokenBudgetRuntimePolicy(),
+            catalogOptions: profileOptions.options,
+          })
+          const tokensLeft = typeof status?.baseWindowTokensRemaining === 'number'
+            ? status.baseWindowTokensRemaining
+            : null
+          return { tokens_left: tokensLeft }
+        },
+      }))
+    } catch (error) {
+      for (const registration of registrations) disposeTokenBudgetToolRegistration(registration)
+      throw error
+    }
+    tokenBudgetToolDisposers = registrations
+    tokenBudgetToolsRegistered = true
+  }
+  const syncTokenBudgetTools = () => {
+    if (tokenBudgetToolsEnabled(ctx, config)) registerTokenBudgetTools()
+    else unregisterTokenBudgetTools()
+  }
+  syncTokenBudgetTools()
+  // Provider bindings (and their bridge catalog options) are registered by a
+  // separate plugin row; DSH emits `llm/adapters-updated` whenever adapters
+  // are added, replaced, or removed, so tool registration follows the live
+  // provider catalog instead of the initial row apply order.
+  if (typeof ctx.on === 'function') {
+    try {
+      const disposeAdapterListener = ctx.on('llm/adapters-updated', syncTokenBudgetTools)
+      if (typeof disposeAdapterListener === 'function') disposers.push(disposeAdapterListener)
+    } catch {
+      // Minimal compositions may not support lifecycle events.
+    }
   }
 
   registerTool({
@@ -5811,6 +5897,7 @@ export function registerTools(ctx, config = {}) {
   }
 
   return () => {
+    unregisterTokenBudgetTools()
     for (const controller of pendingAsyncAsks) {
       try { controller.abort() } catch { /* ignore */ }
     }
