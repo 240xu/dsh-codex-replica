@@ -30,6 +30,8 @@ import { loadGpt6Assets, profileFor } from './model-profiles.js'
 import { buildModelSwitchBlocks } from './model-switch.js'
 import { contextWindowIdsFor, getTokenBudgetRuntimeConfig, uuidFrom } from './token-budget-runtime.js'
 import { deferredToolNamesFromSearchOutput, toolSearchOutputPayload } from './tool-search-output.js'
+import { mcpKnownServersFromConfig } from './mcp-compat.js'
+import { mcpStateKeysForContext, snapshotMcpServerInstructions } from './mcp-state.js'
 import { CODEX_TRANSPORT_DEFAULTS } from './rlite-tools.js'
 import { parseApplyPatchOperations } from './apply-patch.js'
 import { presetConfigOverrides } from './preset-config.js'
@@ -94,6 +96,27 @@ function officialSessionId(value) {
 function shadowPolicyFor(options, cwd) {
   if (options.policy !== null && typeof options.policy === 'object') return options.policy
   return { mode: 'read-only', workspaceRoot: cwd, approval: 'ask' }
+}
+
+function shadowMcpToolSearchConfig(session, options, transportConfig, definitions) {
+  const instructions = {}
+  try {
+    const scoped = snapshotMcpServerInstructions(mcpStateKeysForContext({ agent: options.agent, session }))
+    if (scoped !== null && typeof scoped === 'object' && !Array.isArray(scoped)) {
+      Object.assign(instructions, scoped)
+    }
+  } catch {
+    // Best effort: runtime MCP instructions may be unavailable in standalone shadow rebuilds.
+  }
+  const configured = transportConfig?.mcpServerInstructions ?? transportConfig?.instructionsByServer
+  if (configured !== null && typeof configured === 'object' && !Array.isArray(configured)) {
+    Object.assign(instructions, configured)
+  }
+  const knownMcpServers = mcpKnownServersFromConfig({
+    knownMcpServers: transportConfig?.knownMcpServers ?? transportConfig?.knownServers,
+    mcpServerInstructions: instructions,
+  }, definitions)
+  return { knownMcpServers, mcpServerInstructions: instructions }
 }
 
 function shadowApprovalPolicy(options, policy) {
@@ -3150,7 +3173,8 @@ function buildRolloutEntries(session, options = {}) {
             toolDefs.set(definition.name, definition)
           }
         }
-        const tools = toolSearchOutputPayload(matchedNames, toolDefs, {})
+        const toolSearchConfig = shadowMcpToolSearchConfig(session, options, transportConfig, [...toolDefs.values()])
+        const tools = toolSearchOutputPayload(matchedNames, toolDefs, toolSearchConfig)
         pushResponseItem(timestampMs, {
           type: 'tool_search_output',
           id: `tso_${uuidFrom(`${sessionId}:${callId}:${event.seq ?? eventIndex}`)}`,

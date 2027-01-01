@@ -10,7 +10,7 @@ const read = (name) => readFile(new URL(`../${name}`, import.meta.url), 'utf8')
 test('bundle metadata follows the DSH display and detail-document rules', async () => {
   const pkg = JSON.parse(await read('package.json'))
   assert.equal(pkg.name, '@local/dsh-codex-replica')
-  assert.equal(pkg.engines.dsh, '^0.3.0-rc.3 || ^0.4.0-rc.1')
+  assert.equal(pkg.engines.dsh, '^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2')
   assert.ok(pkg.exports['./client'])
   assert.ok(pkg.exports['./icon'])
   assert.ok(pkg.exports['./locale/*.json'])

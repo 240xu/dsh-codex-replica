@@ -51,22 +51,60 @@
 
 ## 以后如何发布新版本
 
+发布脚本为 `scripts/release-github.mjs`：默认 **dry-run**，只有显式 `--execute` 才会创建/推送 tag、创建/更新 GitHub Release 或写入文件。版本 tag 不可覆盖；只有显式 `--move-alias` 时才会用 `--force-with-lease` 移动 Codex 别名 tag。
+
+### 发布前准备（人工）
+
 1. 更新 `package.json` 版本、README/README.en/README.zh-CN 的版本说明与验证结果、`docs/PARITY.md` 等；
-2. 跑双宿主/打包/发布前验证，提交 `release: x.y.z ...`；
-3. 创建并推送带注释 tag：`git tag -a vX.Y.Z -m "Codex Replica vX.Y.Z (Codex CLI v0.179.0 baseline)"`、`git push origin main --tags`；
-4. 生成说明并创建 Release：
-   ```sh
-   node scripts/release-notes.mjs X.Y.Z --out /tmp/release-notes.md
-   gh release create vX.Y.Z --verify-tag --title "vX.Y.Z — Codex Replica (Codex CLI v0.179.0)" --notes-file /tmp/release-notes.md
-   ```
-5. 若该版本是当前 Codex 基线的最新兼容发布，更新别名 tag（移动 tag 需 force push）：
-   ```sh
-   git tag -f -a codex-v0.179.0 -m "Codex CLI v0.179.0 compatibility baseline" vX.Y.Z
-   git push -f origin codex-v0.179.0
-   ```
-   并同步更新本文件的映射表与 Codex 别名 Release 说明；
-6. 发布 npm 包并将 Release 设为 Latest（`gh release edit vX.Y.Z --latest`）。
+2. 跑双宿主/打包/发布前验证，提交 `release: x.y.z ...` 到 `main`（脚本要求工作区完全干净）；
+3. 发布 npm 包：`npm run pack:npm -- <全新暂存目录>`，再从暂存目录执行 `npm publish --registry=https://registry.npmjs.org`。脚本默认从 npm registry 读取 `dist.shasum` 与 `dist.tarball` 写入 Release 说明和下方映射表；若 npm 尚未发布，可显式传 `--npm-sha1 <40-hex>` 与可选的 `--npm-tarball <url>`，或传 `--no-npm` 先写占位 `—`（npm 发布后带 `--npm-sha1` / `--update-release` 重跑即可补全）。
+
+### 一条命令发布
+
+先预览（默认 dry-run，不修改本地 tag/文件、不推送、不调用 GitHub 写接口）：
+
+```sh
+node scripts/release-github.mjs X.Y.Z --move-alias
+```
+
+按预览执行；若同一 Codex 基线已有别名 tag 且需要移动，必须带 `--move-alias`（新基线首次创建别名不需要）：
+
+```sh
+node scripts/release-github.mjs X.Y.Z --move-alias --execute
+```
+
+脚本按顺序完成并在修改前做完全部只读预检：
+
+1. 校验工作区干净、`package.json` 版本与参数一致（省略参数时取 `package.json` 版本），并校验本地/远端 `vX.Y.Z` 不指向其他提交；版本 tag 冲突直接失败，不会覆盖或 force push；
+2. 生成 Release 说明（复用 `scripts/release-notes.mjs`，读取该发布提交的 `package.json`、`README.md` 的 `## 本版更新 · vX.Y.Z` 小节和 npm 元数据）；
+3. 仅在缺失时创建带注释 tag `vX.Y.Z` 并推送到 `origin`；
+4. 创建 GitHub Release `vX.Y.Z` 并标记 **Latest**（标题 `vX.Y.Z — Codex Replica (Codex CLI v<CodexVersion>)`）；已存在则跳过，`--update-release` 可重写已有版本 Release 的标题与说明；
+5. 更新/移动 `codex-v<CodexVersion>` 别名 tag：目标始终为本次发布提交；同基线移动已有别名需要 `--move-alias`，本地用 `git tag -f`、远端用 `--force-with-lease` 推送；新基线则新建别名 tag 并普通推送；
+6. 创建或更新 `codex-v<CodexVersion>` 的 GitHub Release 标题与正文（不设为 Latest；正文列出该 Codex 基线的兼容插件版本与推荐安装版本），必要时才调用 `gh release edit`；
+7. 更新本文件的“当前 Codex 基线映射”和映射表：新版本追加一行（保留已有行顺序；若行已存在则更新提交/SHA1/DSH 兼容/Release 链接并保留原发布日期）；`--execute` 默认把该改动提交为独立提交 `docs: update release mapping for vX.Y.Z`，`--no-commit-docs` 可只保留工作区改动（需自行提交后才能重跑），`--push-main` 会在提交后把当前 `HEAD` 推送到 `origin main`；
+8. 相同命令可重复执行：已存在且匹配的 tag/Release/文档会输出 `[skip]`，不会重复创建、强制推送或产生空提交；别名已指向目标时重跑不需要再次传 `--move-alias`。
+
+常用选项：
+
+- `--dry-run`：显式预览（默认行为）；
+- `--codex <version>`：覆盖从 `package.json` 描述解析出的 Codex 基线版本；
+- `--npm-sha1 <sha1>` / `--npm-tarball <url>` / `--no-npm`：npm 元数据来源（`--no-npm` 重跑已发布版本时不会覆盖已有 npm SHA1 或 Release 说明中的 SHA1，仅在首次无记录时写占位 `—`）；
+- 安全限制：`--move-alias` 只允许把别名 tag 前进到同版本后代或更高插件版本，拒绝回退到旧版本/非后代提交；版本 tag 不可覆盖；
+- `--no-docs` / `--no-commit-docs` / `--push-main`：文档更新、提交与推送控制；
+- `--update-release`：重写已存在的版本 Release 说明（例如补全 npm SHA1 后）；
+- `--date YYYY-MM-DD`：新映射行的发布日期（默认当天 UTC）。
+
+完整参数见 `node scripts/release-github.mjs --help`。
+
+限制与约束：
+
+- 脚本**不发布 npm 包**，也不会创建/上传 Release 附件（源码 zip/tar.gz 由 GitHub 按 tag 生成）；
+- `--execute` 需要已登录且有仓库写权限的 `gh`，以及可推送的 `git` `origin`；执行前需要安装/配置 `git` 与 `gh`；
+- 已存在的 GitHub Release 为 draft 时直接失败，需人工发布或删除；
+- `--no-commit-docs` 会留下未提交的 `docs/RELEASES.md`，重跑前需先提交工作区改动（脚本要求干净的 git 工作区）；
+- 移动别名 tag 是唯一使用 `--force-with-lease` 的地方，且必须显式 `--move-alias`；版本 tag 永不 force。
 
 ## 脚本
 
-- `scripts/release-notes.mjs <version|tag> [--out file]`：根据 git 中该 tag 的 `package.json` 与 `README.md` 生成 Release 说明草稿（版本元数据、更新说明、源码/npm 链接与安装命令）。
+- `scripts/release-notes.mjs <version|tag> [--out file] [--ref ref] [--npm-sha1 sha1] [--npm-tarball url] [--no-npm]`：根据 git 中该 tag/ref 的 `package.json` 与 `README.md` 生成 Release 说明（版本元数据、更新说明、npm 页面/tarball/SHA1 与安装命令）；默认会查询 npm registry，离线或未发布时可传 `--no-npm`。
+- `scripts/release-github.mjs [version] [options]`：一条命令完成版本校验、tag 推送、GitHub Release + Latest、Codex 别名 tag/Release 更新与 `docs/RELEASES.md` 映射表更新；默认 dry-run，`--execute` 执行。

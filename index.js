@@ -30,6 +30,10 @@ export const name = 'dsh-codex-replica'
 export const inject = ['tools', 'workingDirectory']
 
 const hostMcpBridgePreload = getHostMcpBridge()
+// Cordis 4.3.1+ treats function-plugin return values as effects and rejects
+// a Promise resolving to a plain object with TypeError('Invalid effect');
+// keep preload failures from becoming unhandled rejections.
+hostMcpBridgePreload?.catch?.(() => undefined)
 
 export function resetAgentState(state, agentId, sessionId = undefined) {
   const keys = []
@@ -419,5 +423,8 @@ export function apply(ctx, config = {}) {
   } else {
     registerCodexCommands(ctx, state, commandOptions)
   }
-  return hostMcpBridgeReady
+  // Cordis 4.3.1+ validates function-plugin return values as effects. A
+  // Promise resolving to a bridge state object fails the plugin fiber with
+  // TypeError('Invalid effect'); keep the preload alive without returning it.
+  void hostMcpBridgeReady
 }

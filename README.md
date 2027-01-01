@@ -26,6 +26,17 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.22
+
+DSH 最新版适配工程 + 发布流程自动化 + 0.2.21 残余修复：
+
+- **DSH 0.4.1-alpha.2（Cordis 4.3.1-alpha.3）适配。** Cordis 现在只有 class 插件会被构造；普通函数 `apply()` 的返回值作为 effect 校验。主插件 `apply()` 原先返回 MCP bridge 预加载的 `Promise<object>`，在 0.4.1-alpha.2 触发 `TypeError('Invalid effect')` 使 Codex 预设主 fiber FAILED。现已保留异步预加载但不返回该 Promise（`void hostMcpBridgeReady`），并新增真实 Cordis 4.3.1 加载回归测试。`engines.dsh` 更新为 `^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2`；审计全部 0.4.1 alpha 升级指南（`ctx.get` 可见性、fiber thenable/settle/snapshot、`fiber.setInject`、`FiberError`、bail false、symbol hosts、agentPresets.select、web search、MCP instructions 截断等），其余插件路径兼容。
+- **DSH 0.4.0-rc.2 兼容。** 审查 release 与 `new-text-file-permissions` 指南，0.4.0-rc.2 无破坏性变更，插件在 rc.2 宿主通过验证。
+- **一键发布自动化。** 新增 `scripts/release-github.mjs`（默认 dry-run，需 `--execute`）：预检工作树/tag/Release、生成 notes、创建并推送 `vX.Y.Z` tag、创建 GitHub Release + Latest、移动 `codex-v0.179.0` 别名 tag 与 Release、更新 `docs/RELEASES.md` 映射表；支持 `--npm-sha1/--npm-tarball/--no-npm/--move-alias/--push-main` 等。`scripts/release-notes.mjs` 导出可复用函数并补充 npm tarball/SHA1。
+- **0.2.21 残余修复。** B-MCP-3：shadow `tool_search_output` 保留 `knownMcpServers`、`__` server 与 MCP instructions；B-SKILLS-2：bridge/stock 多旧 catalog 清理为单一可见 `codex-skills` catalog（旧副本 tombstone，保留用户/助手消息）；B-CTX-2：token-budget reset 后重新注入 `<persistent_mode>`/deadline 预算且不重复 codex-context；B-CTX-1：catalog-only `token_budget` 注册 `new_context`/`get_context_remaining`，并按执行 provider 解析 catalog options。
+- **验证。** 三宿主（DSH 0.3.0-rc.3 / 0.4.0-rc.2 / 0.4.1-alpha.2）单测均 **1855/1855 PASS**（含 Cordis 4.3.1 真加载回归与 r13 新测试）；宿主矩阵均 90/90 + 1/1；mock E2E 3/3（4 条流程）；官方 parity（gpt-5.5）与 MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS；隔离 profile 真实 DSH 启动验证通过。
+- **已知限制。** DSH 0.4.1-alpha.2 的 `web_search` 新增图像搜索参数未在 Codex 预设 fallback 中暴露；插件仍向 `web.search()` 传旧宿主使用的 `llmProvider`（新宿主忽略，为兼容 0.3 保留）；CUA 工具在 0.4.1-alpha.2 需要预设显式添加 `tool-cua`（本预设原本未挂载）；永久删除会话时插件自有的 durable sidecar 清理钩子尚未接入；B-CTX-3 旧 partial system-prompt 残留仍为文档化残余。
+
 ## 本版更新 · v0.2.21
 
 第七轮 bug-hunt swarm（16 路 hunter → 46 候选 → 14 路 R2 独立复核 → 12 组 R3 对抗交叉验证；每个进入修复的 bug 均经过 R1/R2/R3 三轮）：
@@ -241,7 +252,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 
 ## 准备 DSH
 
-请使用兼容的[官方 DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/releases) 版本。可安装范围见[插件清单](package.json)中的 `engines.dsh`（当前为 `^0.3.0-rc.3 || ^0.4.0-rc.1`，已验证 `0.3.0-rc.3` 与 `0.4.0-rc.1`），Node.js 要求 `>=22`（DSH 0.4.0 官方要求 `^24.22.3 || >=26.13.1`）。
+请使用兼容的[官方 DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/releases) 版本。可安装范围见[插件清单](package.json)中的 `engines.dsh`（当前为 `^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2`，已验证 `0.3.0-rc.3`、`0.4.0-rc.2` 与 `0.4.1-alpha.2`），Node.js 要求 `>=22`（DSH 0.4.0 官方要求 `^24.22.3 || >=26.13.1`）。
 
 - 走 **ChatGPT 订阅路线**：还需要另行安装 `dsh-codex-subscription`，并完成账号登录（以及它要求的专用代理配置）。
 - 走 **API-key 路线**：不需要订阅插件，直接在 **设置 → Codex Replica** 添加 API-key binding。
@@ -266,7 +277,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.21
+   @240xu/dsh-codex-replica@0.2.22
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -278,7 +289,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.22 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -287,7 +298,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.22 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -539,7 +550,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.22 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：
@@ -568,6 +579,7 @@ npm test                  # 单元测试
 npm run test:mock         # 3 个脚本 / 4 条流程的确定性 mock-gateway E2E
 npm run test:parity       # Codex 0.179.0 主矩阵（136 项，不含独立 MCP 矩阵）
 npm run pack:npm -- /tmp/codex-replica-stage  # 生成可发布的 @240xu 包
+npm run release:github -- 0.2.22 --move-alias  # 发布预演（默认 dry-run；加 --execute 执行，详见 docs/RELEASES.md）
 ```
 
 - 在源码仓库复跑 90 组离线验证：把示例路径替换为本机 DSH 安装中 `@deepseek-ai/dsh-llm` 的入口绝对路径。脚本加载宿主运行时，但用模拟响应代替真实订阅请求。

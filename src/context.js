@@ -103,6 +103,7 @@ const PROJECT_DOC_SEPARATOR = '\n\n--- project-doc ---\n\n'
 const contextBaselineStates = new Map()
 const registeredContextStates = new Set()
 const pendingPostCompactionSteps = new Set()
+const pendingPersistentRefreshSteps = new Set()
 
 function registerContextBaselineState(key, agentKey, state) {
   if (key.length === 0) return
@@ -129,6 +130,17 @@ function consumePostCompactionStep(agent) {
   return pendingPostCompactionSteps.delete(key)
 }
 
+function markPersistentRefreshStep(agent) {
+  const key = postCompactionStepKey(agent)
+  if (key.length > 0) pendingPersistentRefreshSteps.add(key)
+}
+
+function consumePersistentRefreshStep(agent) {
+  const key = postCompactionStepKey(agent)
+  if (key.length === 0) return false
+  return pendingPersistentRefreshSteps.delete(key)
+}
+
 /**
  * Release process-local context bookkeeping for disposed agents/sessions:
  * baseline registrations, pending post-compaction steps, and per-state goal
@@ -145,6 +157,7 @@ export function clearContextStateForSessions(ids) {
   for (const key of wanted) {
     contextBaselineStates.delete(key)
     pendingPostCompactionSteps.delete(key)
+    pendingPersistentRefreshSteps.delete(key)
     for (const state of registeredContextStates) {
       const notices = state?.goalBudgetNotices
       if (notices === undefined || notices === null || typeof notices[Symbol.iterator] !== 'function') continue
@@ -159,6 +172,7 @@ export function contextStateForTests() {
   return {
     baselineKeys: [...contextBaselineStates.keys()],
     pendingSteps: [...pendingPostCompactionSteps],
+    pendingPersistentRefresh: [...pendingPersistentRefreshSteps],
     registeredStates: registeredContextStates.size,
   }
 }
@@ -1144,23 +1158,56 @@ function codexSkillCatalogHistory(agent) {
     const visibleNodes = rawVisible === undefined || rawVisible === null
       ? undefined
       : (typeof rawVisible.has === 'function' ? rawVisible : new Set(rawVisible))
+    const isCatalogEvent = (event) => event?.type === 'user/message'
+      && event.data?.source?.kind === 'codex-skills'
+      && readCodexSkillEntries(event.data.source) !== undefined
+    let ordered = []
     let published = false
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-      const event = events[index]
-      if (event?.type !== 'user/message' || event.data?.source?.kind !== 'codex-skills') continue
-      const entries = readCodexSkillEntries(event.data.source)
-      if (entries === undefined) continue
-      published = true
-      const digest = codexSkillCatalogDigest(
-        entries,
-        event.data.source.incomplete === true,
-        event.data.source.instructionsDigest ?? event.data.source.mcpInstructionsDigest,
-        event.data.source.format,
-      )
-      const visible = visibleNodes === undefined || event.seq === undefined || visibleNodes.has(event.seq)
-      if (visible) return { visibleDigest: digest, published, visibleSeq: event.seq }
+    if (Array.isArray(rawVisible)) {
+      let eventBySeq
+      if (typeof session?.eventAt !== 'function') {
+        eventBySeq = new Map()
+        for (const event of events) {
+          if (isCatalogEvent(event) && event.seq !== undefined) eventBySeq.set(event.seq, event)
+        }
+      }
+      for (const seq of rawVisible) {
+        const event = typeof session?.eventAt === 'function'
+          ? session.eventAt(seq)
+          : eventBySeq?.get(seq)
+        if (isCatalogEvent(event)) ordered.push(event)
+      }
+    } else {
+      ordered = events.filter((event) => isCatalogEvent(event)
+        && (visibleNodes === undefined || event.seq === undefined || visibleNodes.has(event.seq)))
     }
-    return { published }
+    if (ordered.length > 0) {
+      published = true
+    } else {
+      for (let index = events.length - 1; index >= 0; index -= 1) {
+        if (isCatalogEvent(events[index])) {
+          published = true
+          break
+        }
+      }
+    }
+    if (ordered.length === 0) return { published }
+    const latest = ordered[ordered.length - 1]
+    const entries = readCodexSkillEntries(latest.data.source)
+    const digest = codexSkillCatalogDigest(
+      entries,
+      latest.data.source.incomplete === true,
+      latest.data.source.instructionsDigest ?? latest.data.source.mcpInstructionsDigest,
+      latest.data.source.format,
+    )
+    return {
+      published,
+      visibleDigest: digest,
+      visibleSeq: latest.seq,
+      visibleSeqs: ordered
+        .map((event) => event.seq)
+        .filter((seq) => typeof seq === 'number'),
+    }
   } catch {
     return {}
   }
@@ -1175,6 +1222,51 @@ function existingCodexSkillCatalog(messages) {
     }
   }
   return undefined
+}
+
+const RETIRED_CODEX_SKILL_CATALOG_KIND = 'codex-skills-retired'
+
+function makeRetiredCodexSkillCatalogMessage() {
+  return deepFreeze({
+    id: randomUUID(),
+    role: 'developer',
+    source: { kind: RETIRED_CODEX_SKILL_CATALOG_KIND, form: 'retired' },
+    content: [],
+  })
+}
+
+function replaceCodexSkillCatalogAt(agent, seq, message) {
+  const session = agent?.session
+  if (typeof seq !== 'number' || typeof session?.append !== 'function') return false
+  try {
+    session.append('user/message', message, {
+      surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
+      sourceEventSeqs: [seq],
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function retireCodexSkillCatalogAt(agent, seq) {
+  const session = agent?.session
+  if (typeof seq !== 'number' || typeof session?.append !== 'function') return false
+  try {
+    session.append('developer/message', { message: makeRetiredCodexSkillCatalogMessage() }, {
+      surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },
+      sourceEventSeqs: [seq],
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function retireCodexSkillCatalogSeqs(agent, seqs) {
+  for (const seq of Array.isArray(seqs) ? seqs : []) {
+    retireCodexSkillCatalogAt(agent, seq)
+  }
 }
 
 function skillsCatalogProviderFor(payload, options = {}) {
@@ -1385,8 +1477,15 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
     format,
   )
   const history = codexSkillCatalogHistory(payload.agent)
+  const visibleSeqs = Array.isArray(history.visibleSeqs) ? history.visibleSeqs : []
+  const visibleSeq = typeof history.visibleSeq === 'number' ? history.visibleSeq : undefined
+  const olderVisibleSeqs = visibleSeq === undefined
+    ? []
+    : visibleSeqs.filter((seq) => seq !== visibleSeq)
+  const retireOlderVisible = () => retireCodexSkillCatalogSeqs(payload.agent, olderVisibleSeqs)
   const removeExisting = () => messages.filter((message) => message.id !== existing.message.id)
   if (history.visibleDigest === effectiveDigest) {
+    retireOlderVisible()
     return existing === undefined ? messages : removeExisting()
   }
   if (existing !== undefined
@@ -1396,6 +1495,7 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
       existing.message?.source?.instructionsDigest ?? existing.message?.source?.mcpInstructionsDigest,
       existing.message?.source?.format,
     ) === effectiveDigest) {
+    retireOlderVisible()
     return messages
   }
   if (!history.published && entries.length === 0 && !incomplete && !hasStockText) {
@@ -1407,26 +1507,23 @@ async function injectCodexSkills(ctx, payload, messages, options = {}) {
     instructionsDigest: stockCleared ? clearedDigest : stockInstructions?.instructionsDigest,
     format,
   })
-  if (stockProvider && existing === undefined) {
-    if (typeof history.visibleSeq === 'number'
-      && typeof payload?.agent?.session?.append === 'function') {
-      try {
-        payload.agent.session.append('user/message', catalog, {
-          surfaceOp: { op: 'replace', startSeq: history.visibleSeq, endSeq: history.visibleSeq },
-          sourceEventSeqs: [history.visibleSeq],
-        })
-        return messages
-      } catch {
-        // Fall back to a normal appended update when replacement is rejected.
-      }
+  if (existing === undefined) {
+    if (visibleSeq !== undefined && typeof payload?.agent?.session?.append === 'function') {
+      // Shadow older duplicates first and replace the newest visible catalog
+      // last so both the event log and the surface keep the fresh catalog as
+      // the newest one. Both bridge and stock providers replace in place so
+      // repeated skill changes cannot accumulate stale catalogs.
+      retireOlderVisible()
+      if (replaceCodexSkillCatalogAt(payload.agent, visibleSeq, catalog)) return messages
+      // Fall back to a normal appended update when replacement is rejected.
+      return [...messages, catalog]
     }
     return [...messages, catalog]
   }
-  return existing === undefined
-    ? [...messages, catalog]
-    : stockCleared
-      ? removeExisting()
-      : messages.map((message) => (message.id === existing.message.id ? catalog : message))
+  retireOlderVisible()
+  return stockCleared
+    ? removeExisting()
+    : messages.map((message) => (message.id === existing.message.id ? catalog : message))
 }
 
 function eventMessageSourceKind(event) {
@@ -2042,6 +2139,9 @@ export async function performTokenBudgetReset(agent, ctx, options = {}) {
       includeSkills: false,
       hookOptions,
     })
+    // The reset replaced the model-visible window; force the next pre-step to
+    // re-emit persistent world state without re-injecting codex-context.
+    markPersistentRefreshStep(agent)
     if (options.flush === true) {
       try {
         const sessions = ctx?.get?.('sessions')
@@ -2442,8 +2542,9 @@ export function registerContext(ctx, state = {
       currentEffort,
       modelCatalogOptions,
     )
+    const persistentRefresh = consumePersistentRefreshStep(payload.agent)
     const persistentBlocks = persistentUpdateBlocks(persistentPrevious, persistentState, {
-      forceFull: postCompactionStep,
+      forceFull: postCompactionStep || persistentRefresh,
     })
     if (persistentState.active || persistentPrevious !== undefined) {
       state.persistentModes.set(agentKey, persistentState)

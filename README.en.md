@@ -26,6 +26,17 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
+## What's new · v0.2.22
+
+Latest DSH adaptation + release automation + 0.2.21 residual fixes:
+
+- **DSH 0.4.1-alpha.2 (Cordis 4.3.1-alpha.3) support.** Cordis now constructs only class plugins and validates ordinary function `apply()` return values as effects. The main plugin returned the MCP bridge preload `Promise<object>`, causing `TypeError('Invalid effect')` and a FAILED Codex preset fiber on 0.4.1-alpha.2. The preload now stays alive without being returned (`void hostMcpBridgeReady`), with a real Cordis 4.3.1 loading regression test. `engines.dsh` is now `^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2`; all 0.4.1 alpha upgrade guides were audited (`ctx.get` visibility, fiber thenable/settle/snapshot, `fiber.setInject`, `FiberError`, bail-on-false, symbol hosts, `agentPresets.select`, web search, truncated MCP instructions, etc.), and the remaining plugin surfaces are compatible.
+- **DSH 0.4.0-rc.2 support.** Release and `new-text-file-permissions` guide audited; no breaking changes, verified on the rc.2 host.
+- **One-command release automation.** New `scripts/release-github.mjs` (dry-run by default, `--execute` required): preflight, notes, atomic `vX.Y.Z` tag push, GitHub Release + Latest, moving `codex-v0.179.0` alias tag/release, and `docs/RELEASES.md` mapping update (`--npm-sha1`, `--npm-tarball`, `--no-npm`, `--move-alias`, `--push-main` supported). `scripts/release-notes.mjs` is reusable and adds npm tarball/SHA1 metadata.
+- **0.2.21 residual fixes.** B-MCP-3: shadow `tool_search_output` now preserves `knownMcpServers`, `__` servers, and MCP instructions; B-SKILLS-2: bridge/stock refreshes retire older visible `codex-skills` catalogs and keep exactly one (tombstones preserve user/assistant messages); B-CTX-2: token-budget reset restores `<persistent_mode>`/deadline budget once without duplicating codex-context; B-CTX-1: catalog-only `token_budget` registers `new_context`/`get_context_remaining` and resolves per-exec provider catalog options.
+- **Verification.** DSH 0.3.0-rc.3 / 0.4.0-rc.2 / 0.4.1-alpha.2: **1855/1855 PASS** each (including real Cordis 4.3.1 loading regression and new r13 tests); host matrix 90/90 + 1/1 on all three; mock E2E 3/3 (4 flows); official parity (gpt-5.5) and MCP parity (`mcp-baseline`, `classic-mcp-redaction`) PASS; isolated real DSH profile boot verified.
+- **Known limits.** The new DSH 0.4.1-alpha.2 image-search parameters are not exposed by the Codex preset's fallback `web_search`; the plugin still passes legacy `llmProvider` to `web.search()` (ignored by newer hosts, kept for 0.3 compatibility); CUA tools require an explicit `tool-cua` preset row on 0.4.1-alpha.2 (this preset never mounted it); durable sidecar cleanup on permanent session deletion is not wired; the B-CTX-3 stale partial system-prompt residual remains documented.
+
 ## What's new · v0.2.21
 
 Round 7 bug-hunt swarm: 16 hunters → 46 candidates → 14 independent R2 verifiers → 12 R3 adversarial cross-verification groups; every fixed bug passed R1/R2/R3 rounds:
@@ -241,7 +252,7 @@ Your account or gateway determines which models you can call. The Codex catalog 
 
 ## Requirements
 
-Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/releases) release. The supported range is declared in `engines.dsh` in [package.json](package.json) (currently `^0.3.0-rc.3 || ^0.4.0-rc.1`, verified on `0.3.0-rc.3` and `0.4.0-rc.1`); Node.js `>=22` is required (DSH 0.4.0 itself requires `^24.22.3 || >=26.13.1`).
+Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/releases) release. The supported range is declared in `engines.dsh` in [package.json](package.json) (currently `^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2`, verified on `0.3.0-rc.3`, `0.4.0-rc.2`, and `0.4.1-alpha.2`); Node.js `>=22` is required (DSH 0.4.0 itself requires `^24.22.3 || >=26.13.1`).
 
 - **ChatGPT subscription route**: also install `dsh-codex-subscription` and complete its sign-in (and dedicated proxy setup if required).
 - **API-key route**: no subscription plugin needed; add an API-key binding directly in **Settings → Codex Replica**.
@@ -266,7 +277,7 @@ Release notes and source archives for every version are on [GitHub Releases](htt
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.21
+   @240xu/dsh-codex-replica@0.2.22
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -278,7 +289,7 @@ Release notes and source archives for every version are on [GitHub Releases](htt
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.22 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -287,7 +298,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.22 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -541,7 +552,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.22 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:
@@ -570,6 +581,7 @@ npm test                  # unit tests
 npm run test:mock         # 3 deterministic mock-gateway E2E scripts (4 flows)
 npm run test:parity       # Codex 0.179.0 main matrix (136 cases; MCP matrix separate)
 npm run pack:npm -- /tmp/codex-replica-stage  # build the publishable @240xu package
+npm run release:github -- 0.2.22 --move-alias  # release preview (dry-run by default; add --execute to apply; see docs/RELEASES.md)
 ```
 
 - To rerun the 90 offline cases from a source checkout, substitute the absolute path to the `@deepseek-ai/dsh-llm` entry in your DSH installation. This loads the host runtime but uses mocked subscription responses.

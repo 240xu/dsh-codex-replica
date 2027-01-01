@@ -10,7 +10,13 @@ import { basename, extname, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { ExecSessionManager } from './exec-sessions.js'
 import { applyHookInputRewrite, consumeHookInputRewrite, runSubagentStartHook } from './hooks.js'
-import { effectiveHooksConfig } from './preset-config.js'
+import {
+  effectiveCatalogOptions,
+  effectiveHooksConfig,
+  getBridgeCatalogOptions,
+  getPresetTransportConfig,
+  resolveAgentProvider,
+} from './preset-config.js'
 import { searchDeferredTools } from './tool-search.js'
 import { getMcpServerInstructions, mcpStateKeysForContext, snapshotMcpServerInstructions } from './mcp-state.js'
 import {
@@ -74,16 +80,17 @@ const restoreSpawnedAgentSettings = typeof multiAgentRuntime.restoreSpawnedAgent
   : () => undefined
 import { aliasChildFork, captureChildForkSnapshot, lookupResponseToolItem } from './fork-history.js'
 import { encodeV2Deliveries, isPlaintextToolCall } from './multiagent-v2-messages.js'
-import { profileFor } from './model-profiles.js'
+import { profileFor, tokenBudgetDefaultsFor } from './model-profiles.js'
 import { catalogListingProfiles } from './model-catalog.js'
 import { runAsCodeModeNestedCall } from './code-mode-call-context.js'
 import { REVIEW_BLOCKED_TOOLS, RLITE_BLOCKED_TOOLS, SUBAGENT_BLOCKED_TOOLS, V2_NON_FORK_CHILD_BLOCKED_TOOLS } from './rlite-tools.js'
 import { registerSkillsTools } from './skills-tools.js'
 import { createImageGenerationTool, imageGenerationEnabled } from './image-generation.js'
-import { renderContextRemainingText, tokenBudgetFromConfig } from './token-budget.js'
+import { renderContextRemainingText, tokenBudgetConfigInfo, tokenBudgetFromConfig } from './token-budget.js'
 import {
   getTokenBudgetRuntimeConfig,
   getTokenBudgetRuntimePolicy,
+  getTokenBudgetRuntimeRawConfig,
   requestNewContextWindow,
   resolveTokenBudgetForModel,
   resolveTokenBudgetSessionStatus,
@@ -197,11 +204,100 @@ function loadRuntimeMultiAgentConfig(config = {}) {
 }
 
 function runtimeProfileOptions(config = {}) {
-  const options = {}
-  for (const key of ['codexHome', 'codexProfile', 'modelCatalogJson', 'catalogPath', 'env']) {
-    if (config?.[key] !== undefined) options[key] = config[key]
+  try {
+    return effectiveCatalogOptions(config)
+  } catch {
+    return {}
   }
-  return options
+}
+
+function tokenBudgetCatalogEnables(options) {
+  if (options === undefined || options === null || Object.keys(options).length === 0) return false
+  try {
+    for (const { slug, profile } of catalogListingProfiles(options)) {
+      if (profile?.tokenBudget?.enabled === true) return true
+      if (profile?.tokenBudget === undefined && tokenBudgetDefaultsFor(slug, options)?.enabled === true) return true
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+function tokenBudgetToolsEnabled(ctx, config = {}) {
+  if (tokenBudgetFromConfig(config) !== undefined) return true
+  if (getTokenBudgetRuntimeConfig() !== undefined) return true
+  if (tokenBudgetConfigInfo(config).present) return false
+  const runtimeRaw = getTokenBudgetRuntimeRawConfig()
+  if (runtimeRaw !== undefined && runtimeRaw !== config) {
+    const info = tokenBudgetConfigInfo(runtimeRaw)
+    if (info.present) return info.enabled
+  }
+  const catalogSources = []
+  const presetOptions = runtimeProfileOptions(config)
+  if (Object.keys(presetOptions).length > 0) catalogSources.push(presetOptions)
+  if (runtimeRaw !== undefined && runtimeRaw !== config) {
+    const runtimeOptions = runtimeProfileOptions(runtimeRaw)
+    if (Object.keys(runtimeOptions).length > 0) catalogSources.push(runtimeOptions)
+  }
+  // Per-provider bridge bindings may supply the only catalog that enables
+  // token_budget. Enumerate providers visible at registration time.
+  const providers = new Set()
+  try {
+    const listed = ctx?.get?.('llm')?.listProviders?.()
+    if (Array.isArray(listed)) {
+      for (const entry of listed) {
+        if (typeof entry?.id === 'string' && entry.id.length > 0) providers.add(entry.id)
+      }
+    }
+  } catch {
+    // Provider metadata is unavailable in minimal compositions.
+  }
+  try {
+    const preset = getPresetTransportConfig() ?? {}
+    if (Array.isArray(preset.bridgeProviders)) {
+      for (const provider of preset.bridgeProviders) {
+        if (typeof provider === 'string' && provider.length > 0) providers.add(provider)
+      }
+    }
+    if (Array.isArray(preset.bindings)) {
+      for (const binding of preset.bindings) {
+        if (typeof binding?.provider === 'string' && binding.provider.length > 0) providers.add(binding.provider)
+      }
+    }
+  } catch {
+    // Provider hints are best effort.
+  }
+  for (const provider of providers) {
+    let binding
+    try {
+      binding = getBridgeCatalogOptions(provider)
+    } catch {
+      binding = undefined
+    }
+    if (binding === undefined) continue
+    const options = runtimeProfileOptions(binding)
+    if (Object.keys(options).length > 0) catalogSources.push(options)
+  }
+  return catalogSources.some((options) => tokenBudgetCatalogEnables(options))
+}
+
+function profileOptionsForExec(exec, config = {}) {
+  let provider
+  try {
+    provider = resolveAgentProvider(exec?.agent)
+  } catch {
+    provider = undefined
+  }
+  if (typeof provider === 'string' && provider.length > 0) {
+    try {
+      const binding = getBridgeCatalogOptions(provider)
+      if (binding !== undefined) return effectiveCatalogOptions(binding)
+    } catch {
+      // Fall back to the preset/config catalog options below.
+    }
+  }
+  return runtimeProfileOptions(config)
 }
 
 function spawnAgentToolParameters(config = {}) {
@@ -2633,7 +2729,7 @@ export function registerTools(ctx, config = {}) {
     },
   })
 
-  if (tokenBudgetConfig !== undefined) {
+  if (tokenBudgetToolsEnabled(ctx, config)) {
     registerTool({
       name: 'new_context',
       description: 'Start a new context window. Does not clear, reset, or otherwise affect environment state.',
@@ -2682,7 +2778,7 @@ export function registerTools(ctx, config = {}) {
             model = undefined
           }
         }
-        const profileOptions = runtimeProfileOptions(config)
+        const profileOptions = profileOptionsForExec(exec, config)
         const effectiveTokenBudget = resolveTokenBudgetForModel(model, {
           config,
           catalogOptions: profileOptions,

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-codex-replica",
-  "version": "0.2.21",
+  "version": "0.2.22",
   "private": true,
   "description": "Codex Replica for DeepSeek Harness: Codex agent preset, model-visible context and tools, and Codex-shaped Responses provider bridge for official Codex v0.179.0 profiles.",
   "type": "module",
@@ -64,6 +64,7 @@
   "scripts": {
     "test": "node -e \"const fs=require('node:fs'); if (!fs.existsSync('tests')) { console.error('tests/ is available only in the source repository; the published package does not include tests'); process.exit(1) }\" && node --test tests/*.test.js",
     "pack:npm": "node scripts/pack-npm.mjs",
+    "release:github": "node scripts/release-github.mjs",
     "release:notes": "node scripts/release-notes.mjs",
     "sync": "python3 scripts/sync-codex-assets.py",
     "test:mock": "node scripts/codex-mock-e2e.js && node scripts/codex-mock-e2e-rlite.js && node scripts/codex-mock-e2e-dsh.js",
@@ -78,7 +79,7 @@
   },
   "engines": {
     "node": ">=22",
-    "dsh": "^0.3.0-rc.3 || ^0.4.0-rc.1"
+    "dsh": "^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2"
   },
   "dsh": {
     "bundle": {

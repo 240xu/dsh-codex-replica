@@ -6,6 +6,10 @@ import {
   normalizeMcpSchema,
   parseMcpToolName,
 } from './mcp-tools.js'
+import {
+  mcpKnownServersFromConfig,
+  mcpToolCollisionInfo,
+} from './mcp-compat.js'
 
 // Codex's `JsonSchema` struct serializes fields in declaration order, stores
 // `properties`/`$defs`/`definitions` in BTreeMaps (lexicographic UTF-8 key
@@ -109,11 +113,15 @@ export const CODEX_NAMESPACES = new Map([
 export function toolSearchOutputPayload(matchedNames, toolDefs, config = {}) {
   const byNamespace = new Map()
   const ordered = []
-  const instructions = config.mcpServerInstructions ?? {}
+  const instructions = config.mcpServerInstructions ?? config.instructionsByServer ?? {}
+  const toolDefinitions = [...toolDefs.values()]
+  const knownServers = mcpKnownServersFromConfig(config, toolDefinitions)
+  const collision = mcpToolCollisionInfo(toolDefinitions, knownServers)
   for (const name of matchedNames) {
     const definition = toolDefs.get(name)
     if (definition === undefined) continue
-    const mcp = parseMcpToolName(name)
+    if (collision.excluded.has(name)) continue
+    const mcp = parseMcpToolName(name, knownServers)
     const namespace = CODEX_NAMESPACES.get(name)
       ?? (mcp !== undefined
         ? {
