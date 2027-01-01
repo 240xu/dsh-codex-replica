@@ -14,6 +14,7 @@
 Codex Replica uses Codex CLI **v0.179.0** as its reference for model instructions, tools, context, conversation compaction, and hooks in DSH. Connect a ChatGPT subscription or your own Responses-compatible gateway. You don't need to install the Codex CLI for everyday use.
 
 [![npm](https://img.shields.io/npm/v/@240xu/dsh-codex-replica?logo=npm&label=npm)](https://www.npmjs.com/package/@240xu/dsh-codex-replica)
+[![GitHub release](https://img.shields.io/github/v/release/240xu/dsh-codex-replica?label=release)](https://github.com/240xu/dsh-codex-replica/releases)
 [![npm downloads](https://img.shields.io/npm/dt/@240xu/dsh-codex-replica?logo=npm&label=downloads)](https://www.npmjs.com/package/@240xu/dsh-codex-replica)
 [![MIT](https://img.shields.io/badge/license-MIT-111111.svg)](LICENSE)
 [![Star](https://img.shields.io/github/stars/240xu/dsh-codex-replica?style=flat&logo=github&label=Star)](https://github.com/240xu/dsh-codex-replica/stargazers)
@@ -256,6 +257,8 @@ Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harn
 </details>
 
 ## Install
+
+Release notes and source archives for every version are on [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases); tag and Codex-version rules are in [docs/RELEASES.md](docs/RELEASES.md).
 
 ### From the plugin page (recommended)
 

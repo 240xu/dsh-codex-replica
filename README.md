@@ -14,6 +14,7 @@
 Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指令、工具和上下文，处理长对话压缩与 Hooks。你可以使用 ChatGPT 订阅，也可以接入自己的 Responses 兼容网关。日常使用无需安装 Codex CLI。
 
 [![npm](https://img.shields.io/npm/v/@240xu/dsh-codex-replica?logo=npm&label=npm)](https://www.npmjs.com/package/@240xu/dsh-codex-replica)
+[![GitHub release](https://img.shields.io/github/v/release/240xu/dsh-codex-replica?label=release)](https://github.com/240xu/dsh-codex-replica/releases)
 [![npm 总下载量](https://img.shields.io/npm/dt/@240xu/dsh-codex-replica?logo=npm&label=%E6%80%BB%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://www.npmjs.com/package/@240xu/dsh-codex-replica)
 [![MIT](https://img.shields.io/badge/license-MIT-111111.svg)](LICENSE)
 [![Star](https://img.shields.io/github/stars/240xu/dsh-codex-replica?style=flat&logo=github&label=Star)](https://github.com/240xu/dsh-codex-replica/stargazers)
@@ -256,6 +257,8 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 </details>
 
 ## 安装
+
+历史版本的版本说明与源码归档见 [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases)，tag/Codex 版本映射规则见 [docs/RELEASES.md](docs/RELEASES.md)。
 
 ### 在插件页面安装（推荐）
 
