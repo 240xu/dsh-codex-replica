@@ -50,7 +50,7 @@ function makeVaultCredentials(credential) {
   }
 }
 
-test('r11 short positive expires_in lifetimes are clamped above skew and never refresh twice at the same now', async () => {
+test('r11 short positive expires_in lifetimes keep real expiry and never refresh twice at the same now', async () => {
   const now = 1_000_000_000
   for (const expiresIn of [1, 60, 300, 301]) {
     const credentials = makeVaultCredentials(makeCredential())
@@ -69,7 +69,8 @@ test('r11 short positive expires_in lifetimes are clamped above skew and never r
     const stored = credentials.storedCredential()
     assert.equal(stored.refresh, 'refresh-1')
     assert.ok(Number.isFinite(stored.expires))
-    assert.ok(stored.expires > now + 300_000, `expires_in=${expiresIn} stored expires must exceed the 5-minute skew`)
+    assert.equal(stored.expires, now + expiresIn * 1000,
+      `expires_in=${expiresIn} stored expires must preserve the server lifetime`)
     assert.equal(first.expires, stored.expires)
 
     const second = await resolveSubscriptionAuthWithCredentials(credentials, { env: {}, now, fetchImpl })

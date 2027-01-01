@@ -15,11 +15,14 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   rmdirSync,
@@ -185,28 +188,38 @@ function withRegistryLock(registryRoot, callback) {
       break
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error
-      let stale = false
-      try {
-        const info = statSync(lockPath)
-        const age = Date.now() - info.mtimeMs
+      const inspected = inspectRegistryLock(lockPath)
+      if (inspected === undefined) continue
+      let stale = inspected.stale
+      if (!stale && inspected.info !== undefined) {
+        const age = Date.now() - inspected.info.mtimeMs
         if (age > LOCK_STALE_MS) stale = true
-        const raw = readFileSync(lockPath, 'utf8')
-        const pid = Number(raw.split('\n')[0])
+        const pid = Number(inspected.raw.split('\n')[0])
         if (Number.isInteger(pid) && pid > 0) {
           if (!pidIsAlive(pid)) stale = true
         } else if (age > LOCK_EMPTY_STALE_MS) {
           stale = true
         }
-      } catch (readError) {
-        if (readError?.code === 'ENOENT') continue
       }
       if (stale) {
+        let removed = false
         try {
           unlinkSync(lockPath)
+          removed = true
         } catch (unlinkError) {
-          if (unlinkError?.code !== 'ENOENT') throw unlinkError
+          if (unlinkError?.code === 'ENOENT') continue
+          if (unlinkError?.code === 'EISDIR' || unlinkError?.code === 'EPERM') {
+            try {
+              rmdirSync(lockPath)
+              removed = true
+            } catch {
+              // Non-empty or repurposed directory: fall through to timeout.
+            }
+          } else {
+            throw unlinkError
+          }
         }
-        continue
+        if (removed) continue
       }
       if (Date.now() > deadline) {
         throw new Error('sandbox read-only carveout registry lock timed out')
@@ -227,6 +240,53 @@ function withRegistryLock(registryRoot, callback) {
       unlinkSync(lockPath)
     } catch {
       // best effort
+    }
+  }
+}
+
+// Inspect the lock entry without ever opening a symlink/FIFO for reading:
+// stale FIFO or symlink lock entries are reclaimed instead of blocking the
+// event loop forever.
+function inspectRegistryLock(lockPath) {
+  let info
+  try {
+    info = lstatSync(lockPath)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    return { info: undefined, raw: '', stale: false }
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    return { info, raw: '', stale: true }
+  }
+  let fd
+  try {
+    fd = openSync(
+      lockPath,
+      fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0),
+    )
+    const openedInfo = fstatSync(fd)
+    if (!openedInfo.isFile()) return { info: openedInfo, raw: '', stale: true }
+    const buffer = Buffer.alloc(256)
+    let length = 0
+    try {
+      length = readSync(fd, buffer, 0, buffer.length, 0)
+    } catch {
+      length = 0
+    }
+    return { info: openedInfo, raw: buffer.toString('utf8', 0, Math.max(0, length)), stale: false }
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    if (error?.code === 'ELOOP' || error?.code === 'EISDIR' || error?.code === 'ENXIO') {
+      return { info, raw: '', stale: true }
+    }
+    return { info, raw: '', stale: false }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // best effort
+      }
     }
   }
 }
@@ -632,6 +692,7 @@ function parseBwrapProfile(argv) {
   }
   const roots = []
   const writableFiles = []
+  const mounts = []
   let sawReadOnlyRoot = false
   let sawTmpfs = false
   let splitIndex = -1
@@ -703,6 +764,9 @@ function parseBwrapProfile(argv) {
           throw carveoutError(`sandbox carveout: unsupported writable bwrap bind type ${source}`)
         }
         if (!roots.includes(canonical)) roots.push(canonical)
+        if (!mounts.some((mount) => mount.kind === 'dir' && mount.canonical === canonical && mount.lexical === source)) {
+          mounts.push({ kind: 'dir', canonical, lexical: source })
+        }
       } else if (info.isFile()) {
         let canonical
         try {
@@ -720,6 +784,9 @@ function parseBwrapProfile(argv) {
           throw carveoutError(`sandbox carveout: unsupported writable bwrap bind type ${source}`)
         }
         if (!writableFiles.includes(canonical)) writableFiles.push(canonical)
+        if (!mounts.some((mount) => mount.kind === 'file' && mount.canonical === canonical && mount.lexical === source)) {
+          mounts.push({ kind: 'file', canonical, lexical: source })
+        }
       } else {
         throw carveoutError(`sandbox carveout: unsupported writable bwrap bind type ${source}`)
       }
@@ -750,7 +817,7 @@ function parseBwrapProfile(argv) {
   if (!sawTmpfs && !roots.includes('/') && !roots.includes('/tmp')) {
     throw carveoutError('sandbox carveout: unsupported bwrap layout: missing --tmpfs /tmp')
   }
-  return { splitIndex, roots, writableFiles }
+  return { splitIndex, roots, writableFiles, mounts }
 }
 
 function isBwrapLikeArgv(argv, prepared) {
@@ -866,9 +933,16 @@ function findFirstSymlinkCandidate(roots) {
 }
 
 function mountArgsForSpec(spec) {
-  if (spec.kind === 'ro-bind') return ['--ro-bind', spec.path, spec.path]
-  if (spec.kind === 'empty-file') return ['--ro-bind', spec.source, spec.path]
-  return ['--perms', '555', '--tmpfs', spec.path, '--remount-ro', spec.path]
+  const destinations = Array.isArray(spec.destinations) && spec.destinations.length > 0
+    ? spec.destinations
+    : [spec.path]
+  const args = []
+  for (const destination of destinations) {
+    if (spec.kind === 'ro-bind') args.push('--ro-bind', spec.path, destination)
+    else if (spec.kind === 'empty-file') args.push('--ro-bind', spec.source, destination)
+    else args.push('--perms', '555', '--tmpfs', destination, '--remount-ro', destination)
+  }
+  return args
 }
 
 function cleanupRegistrations(registrations, temporaryFiles) {
@@ -1279,6 +1353,28 @@ async function scanProtectedMetadataHardlinkAliases(bindRoots, writableFiles = [
 function carveoutBwrapArgv(argv, profile, options = {}) {
   const bindRoots = [...profile.roots]
   const writableFiles = [...(profile.writableFiles ?? [])]
+  const mounts = Array.isArray(profile.mounts) && profile.mounts.length > 0
+    ? profile.mounts
+    : [
+        ...bindRoots.map((root) => ({ kind: 'dir', canonical: root, lexical: root })),
+        ...writableFiles.map((file) => ({ kind: 'file', canonical: file, lexical: file })),
+      ]
+  // Map canonical metadata paths back to the lexical path(s) bwrap actually
+  // mounted, and keep the canonical spelling too when the two differ.
+  const destinationsFor = (canonicalPath) => {
+    const destinations = [canonicalPath]
+    const seen = new Set(destinations)
+    for (const mount of mounts) {
+      if (mount.canonical !== canonicalPath && !isInside(mount.canonical, canonicalPath)) continue
+      const suffix = relative(mount.canonical, canonicalPath)
+      const lexical = suffix.length === 0 ? mount.lexical : join(mount.lexical, suffix)
+      if (!seen.has(lexical)) {
+        seen.add(lexical)
+        destinations.push(lexical)
+      }
+    }
+    return destinations
+  }
   const hostRoots = expandPlanningRoots(bindRoots)
   const symlinkCandidate = findFirstSymlinkCandidate(hostRoots)
   if (symlinkCandidate !== undefined) {
@@ -1534,15 +1630,22 @@ function carveoutBwrapArgv(argv, profile, options = {}) {
   specifications.sort((left, right) => pathDepth(left.path) - pathDepth(right.path))
   const tail = []
   for (const spec of specifications) {
+    const destinations = destinationsFor(spec.path)
     if (spec.kind === 'ephemeral-tmpfs') {
-      tail.push('--perms', '555', '--tmpfs', spec.path, '--remount-ro', spec.path)
+      for (const destination of destinations) {
+        tail.push('--perms', '555', '--tmpfs', destination, '--remount-ro', destination)
+      }
     } else {
-      tail.push(...mountArgsForSpec(spec))
+      tail.push(...mountArgsForSpec({ ...spec, destinations }))
     }
     const nestedRoots = bindRoots
       .filter((root) => root !== spec.path && isInside(spec.path, root))
       .sort((left, right) => pathDepth(left) - pathDepth(right))
-    for (const nestedRoot of nestedRoots) tail.push('--bind', nestedRoot, nestedRoot)
+    for (const nestedRoot of nestedRoots) {
+      for (const destination of destinationsFor(nestedRoot)) {
+        tail.push('--bind', nestedRoot, destination)
+      }
+    }
   }
 
   const carvedArgv = [

@@ -60,7 +60,7 @@ function tokenBudgetModelDefaultsFor(model, catalogOptions) {
   const custom = profile !== null && profile !== undefined && Object.hasOwn(profile, 'tokenBudget')
     ? profile.tokenBudget
     : undefined
-  if (custom === undefined) return tokenBudgetDefaultsFor(model)
+  if (custom === undefined) return tokenBudgetDefaultsFor(model, catalogOptions)
   if (custom === null) return undefined
   const base = tokenBudgetDefaultsFor(model)
   if (base !== undefined) return { ...base, ...custom }

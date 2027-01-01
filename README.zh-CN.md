@@ -25,6 +25,20 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
+## 本版更新 · v0.2.21
+
+第七轮 bug-hunt swarm（16 路 hunter → 46 候选 → 14 路 R2 独立复核 → 12 组 R3 对抗交叉验证；每个进入修复的 bug 均经过 R1/R2/R3 三轮）：
+
+- **修复 28 个确认 bug（37 个去重后问题中）**：
+  - 流式：重复 `output_item.done` 幂等（不再重复块/重复执行工具调用）；`web_search_call` 复用索引不再覆盖消息文本；completed 输出顺序保留 image/message 交错；MCP 碰撞歧义 fail-closed（声明优先查找，不再合成隐藏 raw 名）。
+  - Web/工具/MCP：`<svg/>`/`<math/>` 自闭合修复隐藏脚本泄漏；table 标记不再清除隐藏格式化（重构隐藏 formatting）；HTML select 中 off-stack 格式化结束标签保护；V1 子代理阻断 V2-only collab 工具；MCP HMR compat fallback 与真实 0.2.20 行为一致（role tool 消息、loader 识别/哈希、inferLoadedFromScope）。
+  - 桥接：409 rebase 不再复活本地删除的 binding；Cookie/Authorization/Digest 等脱敏补全；bridge-settings 经 bridge-compat 引入新 helper 修复 HMR 链接崩溃；compat fallback 改用与真实实现一致的 allowlist。
+  - 模型/角色/上下文：model-switch compaction 透传 catalogOptions；list_agent_models/shadow 使用有效 multi-agent 版本；file-backed catalog replace 语义贯通 profile/instructions/assets/compaction/token-budget；role TOML 多行字符串与 `[[skills.config]]` 数组表；catalog token-budget 配套修复。
+  - 安全/锁/状态：apply_patch/policy 保护 `/tmp`/tmpdir 嵌套仓库与 gitdir、large/deep 扫描 fail-closed；exec-carveout lexical+canonical ro-bind；三处 FIFO/symlink-FIFO stale 锁不再同步挂死；fork hydration 可重试；goal active 时间在 edit/resume 后正确增长；短 `expires_in` 不再被 clamp 到 10 分钟发送过期 token。
+  - Hooks/技能：非 Codex preset + custom catalog 不再物化 shadow transcript；hook 插件版本按 semver 选择（1.10.0 > 1.2.0，忽略杂项文件）；root dispose 后同进程 cold resume 在 `agent/created` 恢复角色设置。
+- **R1→R2→R3 三轮验证**：46 候选去重为 37 个问题；28 个修复（全部 TDD 回归测试）；8 个确认但保留为文档化残余；1 个（Windows `.. ` 尾随空格路径穿越）被 R3 推翻。逐条验证矩阵见 [docs/BUG-VERIFICATION-0.2.21.md](docs/BUG-VERIFICATION-0.2.21.md)。
+- **验证**：双宿主（0.3.0-rc.3 / 0.4.0-rc.1）单测均 **1821/1821 PASS**，mock E2E 3/3（4 条流程），宿主矩阵 90/90+1/1，主官方 parity（gpt-5.5）PASS，MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+
 ## 本版更新 · v0.2.20
 
 第六轮 24 路低内存 swarm 审计与修复：
@@ -249,7 +263,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.20
+   @240xu/dsh-codex-replica@0.2.21
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -261,7 +275,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -270,7 +284,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -522,7 +536,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.20 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.21 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

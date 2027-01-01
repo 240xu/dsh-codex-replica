@@ -4733,8 +4733,10 @@ export async function* streamResponses(ctx, options, config = {}) {
         cwd: hookCwd,
       })
       // Custom model catalogs keep the shadow transcript materialized even
-      // with no model hooks, preserving catalog snapshot semantics.
-      const customCatalogShadow = hadCustomCatalog
+      // with no model hooks, preserving catalog snapshot semantics, but only
+      // for Codex-preset sessions: non-Codex presets must never materialize a
+      // Codex-shaped shadow transcript.
+      const customCatalogShadow = hadCustomCatalog && hookPlan.codexPreset !== false
       if (hookPlan.active || customCatalogShadow) {
         const sessionState = ensureSessionState(config, sessionKey)
         const turnId = sessionState.turnId
@@ -4815,7 +4817,9 @@ export async function* streamResponses(ctx, options, config = {}) {
       ? { status: 'cancelled', error: null, tokenUsage: null, responseId: null }
       : { status: 'failed', error: 'model request failed', tokenUsage: null, responseId: null })
     try {
-      if (modelHook.hasPost !== false || modelHook.shadowMaterialized === true) {
+      // Only PostModelRequest hooks consume a refreshed transcript; skip the
+      // second resolveTranscriptPath when the plan has no Post hook.
+      if (modelHook.hasPost === true) {
         let postTranscriptPath = modelHook.baseInput.transcriptPath
         try {
           postTranscriptPath = await resolveTranscriptPath(ctx, modelHook.baseInput.threadId, {
@@ -5121,6 +5125,20 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (existing === -1) outputOrder.push(entry)
     else if (order < outputOrder[existing].order) outputOrder[existing] = entry
   }
+  const outputOrderKeyForItem = (item) => {
+    if (item === null || typeof item !== 'object') return undefined
+    if (!['message', 'function_call', 'custom_tool_call', 'tool_search_call', 'web_search_call', 'image_generation_call', 'reasoning'].includes(item.type)) return undefined
+    const id = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
+    const callId = typeof item.call_id === 'string' && item.call_id.length > 0 ? item.call_id : undefined
+    if (id === undefined && callId === undefined) return undefined
+    return id !== undefined ? `id:${id}` : `call:${callId}`
+  }
+  const recordedOutputOrderForItem = (item) => {
+    const key = outputOrderKeyForItem(item)
+    if (key === undefined) return undefined
+    const entry = outputOrder.find((candidate) => candidate.key === key)
+    return entry?.order
+  }
   const rememberWebSearchItem = (item) => {
     if (item === null || typeof item !== 'object' || item.type !== 'web_search_call') return
     const id = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
@@ -5212,7 +5230,72 @@ export async function* streamResponses(ctx, options, config = {}) {
     ? options.tools
     : (Array.isArray(options.toolHistory?.tools) ? options.toolHistory.tools : [])
   const knownMcpServers = mcpKnownServersFromConfig(config, mcpToolDefinitions)
-  const mcpToolLookup = buildMcpToolLookup(mcpToolDefinitions, knownMcpServers)
+  // Resolve MCP call names against the same definition surface that was
+  // declared to the model (mcp off / deferral/loader activation / collision
+  // fail-closed). Exact raw flat names still resolve against the full list
+  // below to preserve the existing flat-name contract.
+  const declaredMcpToolDefinitions = (() => {
+    let list = mcpToolDefinitions.filter((tool) => tool !== null && typeof tool === 'object'
+      && typeof tool.name === 'string' && tool.name.length > 0
+      && !RLITE_ONLY_TOOLS.has(tool.name))
+    if (mcpToolMode(config) === 'off') return []
+    const deferredMcp = mcpToolsDeferred(config)
+    const isReviewRequest = isReviewTurnMessages(options.messages)
+    const reviewModelForStream = isReviewRequest ? resolveReviewModel(config) : undefined
+    const streamEffectiveModel = reviewModelForStream ?? options.model
+    const reviewProfileForStream = reviewModelForStream === undefined
+      ? undefined
+      : resolveReviewModelProfile(reviewModelForStream, catalogOptions)
+    const streamModelProfile = config.__modelProfile !== undefined && reviewModelForStream === undefined
+      ? config.__modelProfile
+      : (reviewProfileForStream?.profile ?? profileFor(streamEffectiveModel, catalogOptions))
+    if ((config.deferTools === true || deferredMcp)
+      && (config.officialModelProfiles === false || streamModelProfile?.supportsSearchTool !== false)) {
+      const nativeDeferred = config.deferTools === true
+      const loaderActivated = loaderActivatedMcpTools(options.messages, list, {
+        knownMcpServers: mcpKnownServersFromConfig(config, list),
+        mcpServerInstructions: config.mcpServerInstructions ?? {},
+      })
+      const searchActivated = toolSearchActivatedToolNames(options.messages, list)
+      const activated = new Set(loaderActivated)
+      if (config.toolSearchOutput !== true) {
+        for (const name of searchActivated) activated.add(name)
+      }
+      list = list.filter((tool) => {
+        if (DEFERRED_TOOL_NAMES.has(tool.name)) {
+          if (nativeDeferred) return config.toolSearchOutput === true ? false : searchActivated.has(tool.name)
+          return true
+        }
+        if (deferredMcp && tool.name.startsWith('mcp__') && isMcpToolDefinition(tool, knownMcpServers)) {
+          return activated.has(tool.name)
+        }
+        return true
+      })
+    }
+    const collision = mcpToolCollisionInfo(list, knownMcpServers)
+    if (collision.excluded.size > 0) {
+      list = list.filter((tool) => !collision.excluded.has(tool?.name))
+    }
+    return list
+  })()
+  // Prefer the same definition surface that was declared (loader-activated /
+  // collision-filtered); fall back to all defined MCP tools so namespace/member
+  // reverse resolution keeps working when deferred tools are not advertised
+  // yet. buildMcpToolLookup fails closed on colliding/ambiguous definitions.
+  const declaredMcpToolLookup = buildMcpToolLookup(declaredMcpToolDefinitions, knownMcpServers)
+  const fullMcpToolLookup = mcpToolMode(config) === 'off'
+    ? buildMcpToolLookup([], knownMcpServers)
+    : buildMcpToolLookup(mcpToolDefinitions, knownMcpServers)
+  const resolveMcpCall = (namespace, member) => {
+    const fromDeclared = resolveMcpToolCallName(mcpToolDefinitions, namespace, member, { lookup: declaredMcpToolLookup, knownServers: knownMcpServers })
+    if (fromDeclared !== undefined) return fromDeclared
+    return resolveMcpToolCallName(mcpToolDefinitions, namespace, member, { lookup: fullMcpToolLookup, knownServers: knownMcpServers })
+  }
+  const resolveMcpFlat = (name) => {
+    const fromDeclared = resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: declaredMcpToolLookup, knownServers: knownMcpServers })
+    if (fromDeclared !== undefined) return fromDeclared
+    return resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: fullMcpToolLookup, knownServers: knownMcpServers })
+  }
   const normalizeToolName = (item, fallback) => {
     let name = typeof item?.name === 'string' && item.name.length > 0
       ? item.name
@@ -5228,22 +5311,24 @@ export async function* streamResponses(ctx, options, config = {}) {
         else if (prefix === 'skills') name = `skills__${member}`
         else if (prefix === 'image_gen') name = `image_gen__${member}`
         else if (prefix.startsWith('mcp__')) {
-          name = resolveMcpToolCallName(mcpToolDefinitions, prefix, member, { lookup: mcpToolLookup, knownServers: knownMcpServers })
-            ?? `${prefix}__${member}`
+          // Never synthesize a raw `${namespace}__${member}` name for an
+          // ambiguous/colliding/undeclared MCP pair: keep the unresolved
+          // dotted form so the host rejects the unknown tool (fail closed).
+          name = resolveMcpCall(prefix, member) ?? name
         }
       } else if (name.startsWith('mcp__')) {
-        name = resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: mcpToolLookup, knownServers: knownMcpServers }) ?? name
+        name = resolveMcpFlat(name) ?? name
       }
     } else {
       const namespace = explicitNamespace ?? CODEX_NAMESPACES.get(name)?.name
       if (name.startsWith(`${namespace}.`)) name = name.slice(namespace.length + 1)
       if (namespace.startsWith('mcp__')) {
         if (name.startsWith(`${namespace}__`)) {
-          name = resolveMcpFlatToolName(mcpToolDefinitions, name, { lookup: mcpToolLookup, knownServers: knownMcpServers }) ?? name
+          name = resolveMcpFlat(name) ?? name
         } else {
-          const resolved = resolveMcpToolCallName(mcpToolDefinitions, namespace, name, { lookup: mcpToolLookup, knownServers: knownMcpServers })
+          const resolved = resolveMcpCall(namespace, name)
           if (resolved !== undefined) name = resolved
-          else if (!name.startsWith(`${namespace}__`)) name = `${namespace}__${name}`
+          else if (!name.startsWith(`${namespace}__`)) name = `${namespace}.${name}`
         }
       } else if (namespace === 'skills') {
         if (!name.startsWith('skills__')) name = `skills__${name}`
@@ -5339,15 +5424,50 @@ export async function* streamResponses(ctx, options, config = {}) {
       || (typeof block.item?.call_id === 'string' && block.item.call_id.length > 0)
     return !blockHasIdentity
   }
-  const ensureBlock = (outputIndex, kind, item) => {
+  const entityIdentityIds = (entity) => {
+    const ids = []
+    for (const id of [entity?.id, entity?.call_id]) {
+      if (typeof id === 'string' && id.length > 0 && !ids.includes(id)) ids.push(id)
+    }
+    return ids
+  }
+  const blockIdentityIds = (block) => {
+    const ids = []
+    for (const id of [block?.item?.id, block?.item?.call_id, block?.id]) {
+      if (typeof id === 'string' && id.length > 0 && !ids.includes(id)) ids.push(id)
+    }
+    return ids
+  }
+  const identityRelation = (block, item) => {
+    const blockIds = blockIdentityIds(block)
+    const itemIds = entityIdentityIds(item)
+    if (blockIds.length === 0 && itemIds.length === 0) return 'none'
+    if (blockIds.length === 0) return 'unknown-block'
+    if (itemIds.length === 0) return 'unknown-incoming'
+    return blockIds.some((id) => itemIds.includes(id)) ? 'match' : 'conflict'
+  }
+  const blockFamilyOf = (block) => {
+    if (block === undefined || block === null) return undefined
+    if (block.family !== undefined) return block.family
+    if (block.webSearch === true) return 'web_search'
+    return outputFamilyForItem(block.item)
+  }
+  const ensureBlock = (outputIndex, kind, item, familyHint) => {
+    const incomingFamily = familyHint ?? outputFamilyForItem(item)
+    const compatible = (candidate) => candidate !== undefined
+      && !candidate.closed
+      && candidate.kind === kind
+      && (incomingFamily === undefined
+        || candidate.family === undefined
+        || candidate.family === incomingFamily)
     let key = normalizeOutputIndex(outputIndex) ?? 0
     let block = blocks.get(key)
-    if (block !== undefined && (block.closed || block.kind !== kind)) {
+    if (block !== undefined && !compatible(block)) {
       // A reused output_index for a new item (or a late delta after the block
       // closed) must not write into the old block. Prefer the currently open
-      // block of the same kind, otherwise allocate a fresh slot.
+      // block of the same kind and family, otherwise allocate a fresh slot.
       const open = lastOutputIndex === undefined ? undefined : blocks.get(lastOutputIndex)
-      if (open !== undefined && !open.closed && open.kind === kind) return open
+      if (compatible(open)) return open
       key = nextFreeOutputIndex()
       lastOutputIndex = key
       block = undefined
@@ -5361,8 +5481,9 @@ export async function* streamResponses(ctx, options, config = {}) {
       name: normalizeToolName(item, undefined),
       text: '',
       item,
-      family: outputFamilyForItem(item),
+      family: incomingFamily,
       closed: false,
+      started: false,
     }
     blocks.set(key, block)
     return block
@@ -5378,6 +5499,11 @@ export async function* streamResponses(ctx, options, config = {}) {
   }
   const chunks = []
   const push = (chunk) => chunks.push(chunk)
+  const startBlock = (block) => {
+    if (block === undefined || block.started === true) return
+    block.started = true
+    push(yieldBlockStart(block))
+  }
   const rememberReasoning = (index, item) => {
     if (item?.type !== 'reasoning') return
     const numeric = Number.isInteger(index) ? index : reasoningByIndex.size
@@ -5480,10 +5606,15 @@ export async function* streamResponses(ctx, options, config = {}) {
     } else if (item.type === 'reasoning') {
       rememberReasoning(outputIndex, item)
     }
-    const block = ensureBlock(outputIndex, kind, item)
-    block.family = outputFamilyForItem(item)
-    if (item.type === 'web_search_call') block.webSearch = true
-    push(yieldBlockStart(block))
+    const itemFamily = outputFamilyForItem(item)
+    const block = ensureBlock(outputIndex, kind, item, itemFamily)
+    if (itemFamily !== undefined) block.family = itemFamily
+    if (block.item === undefined || block.item === null) {
+      block.item = item
+      if (block.id.length === 0) block.id = String(item.call_id ?? item.id ?? '')
+    }
+    block.webSearch = item.type === 'web_search_call'
+    startBlock(block)
     return block
   }
   const finishBlockWithItem = (block, item, outputIndex) => {
@@ -5495,18 +5626,26 @@ export async function* streamResponses(ctx, options, config = {}) {
       emitBlockEnd(block, { type: 'reasoning', text: full })
       return true
     }
-    if (block.kind === 'text' && (block.webSearch === true || item.type === 'web_search_call')) {
-      rememberWebSearchItem(item)
-      const full = webSearchText(item)
-      block.text = full
-      recordStreamEvent(config.captureFile, { item })
-      emitBlockEnd(block, { type: 'text', text: full })
-      return true
-    }
     if (block.kind === 'text') {
+      const blockFamily = blockFamilyOf(block)
+      const itemFamily = outputFamilyForItem(item)
+      // Never let a sticky webSearch flag or a different-family item convert
+      // a message block into a web search block (or vice versa).
+      if (blockFamily !== undefined && itemFamily !== undefined && blockFamily !== itemFamily) return false
+      if (blockFamily === 'web_search'
+        || (blockFamily === undefined && (block.webSearch === true || itemFamily === 'web_search'))) {
+        rememberWebSearchItem(item)
+        const full = webSearchText(item)
+        block.text = full
+        block.webSearch = true
+        recordStreamEvent(config.captureFile, { item })
+        emitBlockEnd(block, { type: 'text', text: full })
+        return true
+      }
       rememberMessageItem(item)
       const full = messageTextOf(item) || block.text
       block.text = full
+      block.webSearch = false
       emitBlockEnd(block, { type: 'text', text: full })
       return true
     }
@@ -5556,9 +5695,9 @@ export async function* streamResponses(ctx, options, config = {}) {
     }
     return false
   }
-  const emitOutputItemFallback = (item, outputIndex) => {
+  const emitOutputItemFallback = (item, outputIndex, order = outputIndex) => {
     if (item === null || typeof item !== 'object') return
-    rememberOutputOrder(item, outputIndex)
+    rememberOutputOrder(item, order)
     if (item.type === 'image_generation_call') {
       rememberImageGenerationItem(item)
       return
@@ -5571,8 +5710,8 @@ export async function* streamResponses(ctx, options, config = {}) {
   // same blocks the per-item stream path would have produced.
   const ensureImageGenerationCarrierBlock = () => {
     if (blocks.size > 0 || sawToolCall) return
-    const block = ensureBlock(0, 'reasoning', { id: 'image-generation-output' })
-    push(yieldBlockStart(block))
+    const block = ensureBlock(0, 'reasoning', { id: 'image-generation-output' }, 'reasoning')
+    startBlock(block)
     block.text = ''
     emitBlockEnd(block, { type: 'reasoning', text: '' })
   }
@@ -5585,7 +5724,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     else if (item.type === 'image_generation_call') rememberImageGenerationItem(item)
     rememberOutputOrder(item, outputIndex)
   }
-  const resolveCompletedTarget = (item, consumed, preexistingBlocks = []) => {
+  const resolveCompletedTarget = (item, consumed, preexistingBlocks = [], completedPosition = 0) => {
     const itemId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
     const callId = typeof item.call_id === 'string' && item.call_id.length > 0 ? item.call_id : undefined
     for (const [key, block] of blocks.entries()) {
@@ -5600,16 +5739,23 @@ export async function* streamResponses(ctx, options, config = {}) {
     const explicitIndex = normalizeOutputIndex(item.output_index)
     if (explicitIndex !== undefined) {
       const block = blocks.get(explicitIndex)
-      if (block === undefined) return { index: explicitIndex, block: undefined }
-      if (block.kind !== itemKind || (block.family !== undefined && itemFamily !== undefined && block.family !== itemFamily)) {
-        return { index: nextFreeOutputIndex(), block: undefined }
+      if (block === undefined) return { index: explicitIndex, block: undefined, order: explicitIndex }
+      const blockFamily = blockFamilyOf(block)
+      if (block.kind !== itemKind || (blockFamily !== undefined && itemFamily !== undefined && blockFamily !== itemFamily)) {
+        return { index: nextFreeOutputIndex(), block: undefined, order: explicitIndex }
       }
       return { index: explicitIndex, block, skip: consumed.has(block.index) || block.closed }
     }
     // Identified completed items that match no known block are new items; do
     // not overwrite an unrelated streamed block by creation order.
     if (itemId !== undefined || callId !== undefined) {
-      return { index: nextFreeOutputIndex(), block: undefined }
+      const recordedOrder = recordedOutputOrderForItem(item)
+      const order = recordedOrder ?? completedPosition
+      // Blockless items (e.g. image_generation_call) only carry replay order;
+      // reuse their streamed order or their completed-output position so the
+      // completed pass never lowers/clobbers outputOrder.
+      if (itemKind === undefined) return { index: order, block: undefined, order }
+      return { index: nextFreeOutputIndex(), block: undefined, order }
     }
     // Id-less completed items are aligned to the next unconsumed block that
     // was already streamed before this completed pass (creation order), not
@@ -5617,7 +5763,8 @@ export async function* streamResponses(ctx, options, config = {}) {
     const ordered = [...preexistingBlocks].sort((left, right) => left[1].index - right[1].index)
     for (const [key, block] of ordered) {
       if (block.kind !== itemKind) continue
-      if (block.family !== undefined && itemFamily !== undefined && block.family !== itemFamily) continue
+      const blockFamily = blockFamilyOf(block)
+      if (blockFamily !== undefined && itemFamily !== undefined && blockFamily !== itemFamily) continue
       if (consumed.has(block.index)) continue
       return { index: key, block, skip: block.closed }
     }
@@ -5640,56 +5787,115 @@ export async function* streamResponses(ctx, options, config = {}) {
       let outputIndex = resolveEventOutputIndex(event, item, { forNewItem: true })
       let block = blocks.get(outputIndex)
       const addedKind = outputKindForItem(item)
-      if (block !== undefined && (block.closed || (addedKind !== undefined && block.kind !== addedKind)
-        || (item?.id !== undefined && block.item?.id !== undefined && item.id !== block.item.id)
-        || (item?.call_id !== undefined && block.item?.call_id !== undefined && item.call_id !== block.item.call_id))) {
-        outputIndex = nextFreeOutputIndex()
-        setLastOutputIndex(outputIndex)
-        rememberItemIndex(item, outputIndex)
-        block = undefined
+      const addedFamily = outputFamilyForItem(item)
+      if (block !== undefined) {
+        const blockFamily = blockFamilyOf(block)
+        const relation = identityRelation(block, item)
+        const kindConflict = addedKind !== undefined && block.kind !== addedKind
+        const familyConflict = addedFamily !== undefined && blockFamily !== undefined && blockFamily !== addedFamily
+        if (block.closed || kindConflict || relation === 'conflict' || familyConflict) {
+          // A stream that reuses an output_index for a different family/item
+          // must not overwrite the earlier block. An empty anonymous
+          // placeholder (added/status with no identity/content) can be
+          // superseded in place so id-less deltas at the same wire index
+          // follow the new item.
+          const anonymousEmpty = !block.closed && !kindConflict && familyConflict
+            && blockIdentityIds(block).length === 0
+            && block.item !== undefined && block.item !== null
+            && block.text === ''
+          if (anonymousEmpty) {
+            block.id = String(item?.call_id ?? item?.id ?? '')
+            block.name = normalizeToolName(item, undefined)
+            block.text = ''
+            block.item = item
+            block.family = addedFamily
+            block.webSearch = item?.type === 'web_search_call'
+            block.closed = false
+            setLastOutputIndex(outputIndex)
+          } else {
+            outputIndex = nextFreeOutputIndex()
+            setLastOutputIndex(outputIndex)
+            rememberItemIndex(item, outputIndex)
+            block = undefined
+          }
+        }
       }
       rememberItemIndex(item, outputIndex)
       rememberOutputOrder(item, outputIndex)
+      if (block !== undefined && item !== null && typeof item === 'object') {
+        if (block.item === undefined || block.item === null) {
+          block.item = item
+          if (block.id.length === 0) block.id = String(item.call_id ?? item.id ?? '')
+        }
+        if (block.family === undefined && addedFamily !== undefined) block.family = addedFamily
+      }
       if (item?.type === 'reasoning') {
-        if (block === undefined) block = ensureBlock(outputIndex, 'reasoning', item)
-        push(yieldBlockStart(block))
+        if (block === undefined) block = ensureBlock(outputIndex, 'reasoning', item, 'reasoning')
+        startBlock(block)
       } else if (item?.type === 'message') {
-        if (block === undefined) block = ensureBlock(outputIndex, 'text', item)
-        push(yieldBlockStart(block))
+        if (block === undefined) block = ensureBlock(outputIndex, 'text', item, 'message')
+        block.family = 'message'
+        block.webSearch = false
+        startBlock(block)
       } else if (item?.type === 'function_call' || item?.type === 'custom_tool_call' || item?.type === 'tool_search_call') {
         sawToolCall = true
         rememberToolItem(item)
-        if (block === undefined) block = ensureBlock(outputIndex, 'tool-call', item)
-        push(yieldBlockStart(block))
+        if (block === undefined) block = ensureBlock(outputIndex, 'tool-call', item, 'tool')
+        startBlock(block)
       } else if (item?.type === 'web_search_call') {
-        if (block === undefined) block = ensureBlock(outputIndex, 'text', item)
+        if (block === undefined) block = ensureBlock(outputIndex, 'text', item, 'web_search')
         block.webSearch = true
-        push(yieldBlockStart(block))
+        if (block.family === undefined) block.family = 'web_search'
+        startBlock(block)
       }
     } else if (type.startsWith('response.web_search_call.')) {
-      const item = activeItemForEvent(event, event.item)
+      let item = activeItemForEvent(event, event.item)
+      if (item === undefined) {
+        item = {
+          type: 'web_search_call',
+          ...(typeof event?.item_id === 'string' && event.item_id.length > 0 ? { id: event.item_id } : {}),
+        }
+      }
       const outputIndex = resolveEventOutputIndex(event, item)
-      const block = ensureBlock(outputIndex, 'text', item)
+      const block = ensureBlock(outputIndex, 'text', item, 'web_search')
       block.webSearch = true
-      if (item !== undefined) block.item = item
+      if (block.family === undefined) block.family = 'web_search'
+      block.item = item
+      rememberWebSearchItem(item)
+      let actualKey = outputIndex
+      if (blocks.get(actualKey) !== block) {
+        for (const [key, candidate] of blocks.entries()) {
+          if (candidate === block) { actualKey = key; break }
+        }
+      }
+      rememberItemIndex(item, actualKey)
+      if (block.started !== true) {
+        block.started = true
+        push(yieldBlockStart(block))
+        const label = webSearchText(item)
+        if (block.text.length === 0 && label.length > 0) {
+          block.text = label
+          push({ type: 'text-delta', index: block.index, text: label })
+        }
+      }
     } else if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') {
       const item = activeItemForEvent(event, event.item)
       const outputIndex = resolveEventOutputIndex(event, item)
-      const block = ensureBlock(outputIndex, 'reasoning', item)
+      const block = ensureBlock(outputIndex, 'reasoning', item, 'reasoning')
       const delta = typeof event.delta === 'string' ? event.delta : ''
       block.text += delta
       push({ type: 'reasoning-delta', index: block.index, text: delta })
     } else if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
       const item = activeItemForEvent(event, event.item)
       const outputIndex = resolveEventOutputIndex(event, item)
-      const block = ensureBlock(outputIndex, 'text', item)
+      const block = ensureBlock(outputIndex, 'text', item, 'message')
       const delta = typeof event.delta === 'string' ? event.delta : ''
       block.text += delta
       push({ type: 'text-delta', index: block.index, text: delta })
     } else if (type === 'response.function_call_arguments.delta') {
       const item = activeItemForEvent(event, event.item)
       const outputIndex = resolveEventOutputIndex(event, item)
-      const block = ensureBlock(outputIndex, 'tool-call', item)
+      const block = ensureBlock(outputIndex, 'tool-call', item, 'tool')
       sawToolCall = true
       const delta = typeof event.delta === 'string' ? event.delta : ''
       block.text += delta
@@ -5703,7 +5909,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     } else if (type === 'response.custom_tool_call_input.delta') {
       const item = activeItemForEvent(event, event.item)
       const outputIndex = resolveEventOutputIndex(event, item)
-      const block = ensureBlock(outputIndex, 'tool-call', item)
+      const block = ensureBlock(outputIndex, 'tool-call', item, 'tool')
       sawToolCall = true
       const delta = typeof event.delta === 'string' ? event.delta : ''
       block.text += delta
@@ -5734,16 +5940,26 @@ export async function* streamResponses(ctx, options, config = {}) {
       // Items without a streamed block shape (e.g. id-less image generation)
       // must never close an unrelated open text block.
       if (doneKind === undefined) return
+      const doneFamily = outputFamilyForItem(item)
       let block = blocks.get(outputIndex)
-      const identityConflict = block !== undefined && item !== null && typeof item === 'object'
-        && block.item !== null && typeof block.item === 'object'
-        && ((typeof item.id === 'string' && item.id.length > 0 && typeof block.item.id === 'string' && block.item.id.length > 0 && item.id !== block.item.id)
-          || (typeof item.call_id === 'string' && item.call_id.length > 0 && typeof block.item.call_id === 'string' && block.item.call_id.length > 0 && item.call_id !== block.item.call_id))
-      if (block !== undefined && (block.closed || identityConflict || (doneKind !== undefined && block.kind !== doneKind))) {
-        outputIndex = nextFreeOutputIndex()
-        rememberItemIndex(item, outputIndex)
-        rememberOutputOrder(item, outputIndex)
-        block = undefined
+      if (block !== undefined) {
+        const blockFamily = blockFamilyOf(block)
+        const relation = identityRelation(block, item)
+        const kindMismatch = block.kind !== doneKind
+        const familyMismatch = blockFamily !== undefined && doneFamily !== undefined && blockFamily !== doneFamily
+        const identityConflict = relation === 'conflict'
+        const newIdentifiedItemAtClosedIndex = block.closed === true && relation === 'unknown-incoming'
+        if (block.closed === true && !kindMismatch && !familyMismatch && !identityConflict && !newIdentifiedItemAtClosedIndex) {
+          // Duplicate/late done for an already-completed matching block is
+          // idempotent: metadata above was folded, never allocate/emit again.
+          return
+        }
+        if (kindMismatch || familyMismatch || identityConflict || newIdentifiedItemAtClosedIndex) {
+          outputIndex = nextFreeOutputIndex()
+          rememberItemIndex(item, outputIndex)
+          rememberOutputOrder(item, outputIndex)
+          block = undefined
+        }
       }
       if (block !== undefined) {
         // Complete identity from the done item so replay/matching by id or
@@ -5754,7 +5970,8 @@ export async function* streamResponses(ctx, options, config = {}) {
         if (nextId !== undefined) block.id = nextId
         if (item !== null && typeof item === 'object') {
           block.item = item
-          block.family = outputFamilyForItem(item)
+          block.family = doneFamily ?? block.family
+          block.webSearch = doneFamily === 'web_search'
         }
       } else {
         block = createBlockForItem(item, outputIndex)
@@ -5766,24 +5983,26 @@ export async function* streamResponses(ctx, options, config = {}) {
       if (Array.isArray(responseInfo.output) && responseInfo.output.length > 0) {
         const consumedBlocks = new Set()
         const preexistingBlocks = [...blocks.entries()].map(([key, block]) => [key, block])
-        for (const item of responseInfo.output) {
+        for (let completedPosition = 0; completedPosition < responseInfo.output.length; completedPosition += 1) {
+          const item = responseInfo.output[completedPosition]
           if (item === null || typeof item !== 'object') continue
-          const target = resolveCompletedTarget(item, consumedBlocks, preexistingBlocks)
+          const target = resolveCompletedTarget(item, consumedBlocks, preexistingBlocks, completedPosition)
+          const order = recordedOutputOrderForItem(item) ?? target.order ?? target.index
           if (target.skip === true) {
             if (target.block !== undefined) {
               consumedBlocks.add(target.block.index)
               // Still fold the completed item's metadata (e.g. reasoning
               // encrypted_content or tool name) into replay state without
               // re-emitting a duplicate block.
-              rememberCompletedItemMetadata(item, target.index)
+              rememberCompletedItemMetadata(item, order)
             }
             continue
           }
           if (target.block === undefined) {
-            emitOutputItemFallback(item, target.index)
+            emitOutputItemFallback(item, target.index, order)
           } else if (!target.block.closed) {
             consumedBlocks.add(target.block.index)
-            rememberOutputOrder(item, target.index)
+            rememberOutputOrder(item, order)
             finishBlockWithItem(target.block, item, target.index)
           }
         }

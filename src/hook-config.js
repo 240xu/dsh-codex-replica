@@ -541,6 +541,78 @@ export function migrateLegacyPluginTrust(path, currentHash) {
 }
 
 /**
+ * Select the active plugin version from a plugin cache directory. Mirrors
+ * `src/skills-discovery.js` so hook discovery and skills discovery agree on
+ * semver ordering and the `local` preference.
+ */
+function comparePluginVersionBytes(left, right) {
+  return Buffer.compare(Buffer.from(String(left), 'utf8'), Buffer.from(String(right), 'utf8'))
+}
+
+function parsePluginSemver(version) {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(version)
+  if (match === null) return undefined
+  const prerelease = match[4] === undefined ? undefined : match[4].split('.')
+  if (prerelease !== undefined) {
+    for (const identifier of prerelease) {
+      if (identifier.length === 0) return undefined
+      if (/^\d+$/.test(identifier) && identifier.length > 1 && identifier.startsWith('0')) return undefined
+    }
+  }
+  return {
+    parts: [Number(match[1]), Number(match[2]), Number(match[3])],
+    prerelease,
+  }
+}
+
+function comparePluginPrerelease(left, right) {
+  if (left === undefined && right === undefined) return 0
+  if (left === undefined) return 1
+  if (right === undefined) return -1
+  const length = Math.max(left.length, right.length)
+  for (let i = 0; i < length; i += 1) {
+    if (left[i] === undefined) return -1
+    if (right[i] === undefined) return 1
+    if (left[i] === right[i]) continue
+    const leftNumeric = /^\d+$/.test(left[i])
+    const rightNumeric = /^\d+$/.test(right[i])
+    if (leftNumeric && rightNumeric) return Number(left[i]) - Number(right[i])
+    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1
+    const cmp = comparePluginVersionBytes(left[i], right[i])
+    if (cmp !== 0) return cmp
+  }
+  return 0
+}
+
+function comparePluginVersions(left, right) {
+  const leftParsed = parsePluginSemver(left)
+  const rightParsed = parsePluginSemver(right)
+  if (leftParsed === undefined || rightParsed === undefined) return comparePluginVersionBytes(left, right)
+  for (let i = 0; i < 3; i += 1) {
+    if (leftParsed.parts[i] !== rightParsed.parts[i]) return leftParsed.parts[i] - rightParsed.parts[i]
+  }
+  return comparePluginPrerelease(leftParsed.prerelease, rightParsed.prerelease)
+}
+
+function activePluginVersion(pluginBaseDir) {
+  let entries
+  try {
+    entries = readdirSync(pluginBaseDir, { withFileTypes: true })
+  } catch {
+    return undefined
+  }
+  const versions = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .filter((name) => name.length > 0 && name !== '.' && name !== '..'
+      && /^[0-9A-Za-z._+-]+$/.test(name))
+    .sort(comparePluginVersions)
+  if (versions.length === 0) return undefined
+  if (versions.includes('local')) return 'local'
+  return versions[versions.length - 1]
+}
+
+/**
  * Discover Codex plugin hook sources from `$CODEX_HOME/plugins/cache`.
  * Only plugins enabled in the user config are returned, matching Codex's
  * enabled-plugin selection; DSH has no Codex plugin loader of its own.
@@ -572,11 +644,12 @@ export function discoverPluginHookSources(codexHome, enabledPlugins, options = {
       let versions = []
       try {
         if (!lstatSync(nameDir).isDirectory()) continue
-        versions = readdirSync(nameDir).sort()
+        const activeVersion = activePluginVersion(nameDir)
+        versions = activeVersion === undefined ? [] : [activeVersion]
       } catch {
         continue
       }
-      for (const version of versions.slice(-1)) {
+      for (const version of versions) {
         const root = join(nameDir, version)
         let manifestPath = join(root, '.codex-plugin', 'plugin.json')
         if (!existsSync(manifestPath)) manifestPath = join(root, 'plugin.json')

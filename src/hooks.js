@@ -4477,7 +4477,7 @@ export function planModelRequestHooks(ctx, options = {}) {
     }
   }
   if (isNonCodexPresetAgent(options.agent, session)) {
-    return { active: false, config: undefined, hasPre: false, hasPost: false, session }
+    return { active: false, config: undefined, hasPre: false, hasPost: false, session, codexPreset: false }
   }
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0
     ? options.cwd
@@ -4491,12 +4491,12 @@ export function planModelRequestHooks(ctx, options = {}) {
         bypassHookTrust: options.bypassHookTrust === true,
       })
     } catch {
-      return { active: false, config: undefined, hasPre: false, hasPost: false, session }
+      return { active: false, config: undefined, hasPre: false, hasPost: false, session, codexPreset: true }
     }
   }
   const hasPre = (config?.PreModelRequest?.length ?? 0) > 0
   const hasPost = (config?.PostModelRequest?.length ?? 0) > 0
-  return { active: hasPre || hasPost, config, hasPre, hasPost, session }
+  return { active: hasPre || hasPost, config, hasPre, hasPost, session, codexPreset: true }
 }
 
 /**

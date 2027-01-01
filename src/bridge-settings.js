@@ -5,16 +5,25 @@
 import { createHash } from 'node:crypto'
 import {
   MAX_BRIDGE_BINDINGS,
-  SETTINGS_BLOCKED_ENV_KEYS,
   hasRedactedPlaceholder,
-  isBlockedExtraToolName,
-  isForbiddenRuntimeBindingKey,
   isSensitiveKey,
   normalizeBindings,
   redactBindingForResponse,
   redactSensitiveUrl,
   restoreRedactedBinding,
 } from './bridge-config.js'
+import * as bridgeCompatModule from './bridge-compat.js'
+// Optional for hot reload: an older cached bridge-compat.js may not export
+// these helpers yet.
+const SETTINGS_BLOCKED_ENV_KEYS = bridgeCompatModule.SETTINGS_BLOCKED_ENV_KEYS instanceof Set
+  ? bridgeCompatModule.SETTINGS_BLOCKED_ENV_KEYS
+  : new Set(['NODE_OPTIONS', 'CODEX_HOME', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS', 'PS4', 'PYTHONPATH', 'PYTHONSTARTUP', 'NODE_PATH', 'RUBYOPT', 'PERL5OPT'])
+const isBlockedExtraToolName = typeof bridgeCompatModule.isBlockedExtraToolName === 'function'
+  ? bridgeCompatModule.isBlockedExtraToolName
+  : (name) => typeof name === 'string' && ['subagent','subagent_fork','subagent_claude_code','subagent_codex','plugin_manager','bash','pwsh','workflow','read','write','edit','glob','grep','todo_write','skill','ask_user_question'].includes(name.trim().toLowerCase())
+const isForbiddenRuntimeBindingKey = typeof bridgeCompatModule.isForbiddenRuntimeBindingKey === 'function'
+  ? bridgeCompatModule.isForbiddenRuntimeBindingKey
+  : (key) => ['sessionflagstoml','sessionflags','hookstates','hookmodel','hookoutputdir','hooksenabled','hooksbypasstrust','hookstrustproject','hooksenvmode','hooks','features','modelprofile','modelmessages','mcptools','enableexectool','enableupdateplan','updateplanenabled','codemodealltoolsschema','hostskillsread','pathlesshostskills','multitenantconfig','multiagentconfig','multiagentenabled','multiagentversion','collabenabled','agentsenabled','agents','tokenbudget','websearch','includeauth','autocompactfallbackprompt','autocompactfallbackbuffertokens','streamidletimeoutms','maxwaittimeoutms','minwaittimeoutms','defaultwaittimeoutms','imagegeneration','imagegenerationanimation','skill','skills'].includes(String(key).toLowerCase().replace(/[^a-z0-9]/g, ''))
 import { SUBSCRIPTION_LEGACY_REFS, accountIdFromAccessToken, assertOAuthCredential, validateSubscriptionVaultRecord } from './subscription-auth.js'
 import {
   collectProviderProfiles,

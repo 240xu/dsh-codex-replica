@@ -2168,6 +2168,11 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.21 第七轮 bug-hunt 多轮验证 swarm 验收（2027-01-01）：
+  - 16 路 hunter 产出 46 个候选 bug；14 路 R2 独立验证从干净 0.2.20 快照复现；12 组 R3 对抗交叉验证（替代输入/代码推理/去假阳/已知残余/分级）确认 37 个去重问题，R3 推翻 1 个（Windows `.. ` 尾随空格穿越，Win32 不裁剪中间组件），8 个确认为文档化残余/未修，其余 28 个已 TDD 修复；逐条矩阵见 `docs/BUG-VERIFICATION-0.2.21.md`。
+  - 已修复并验证：B-STREAM-1/2/3（重复 done 幂等、web_search 复用覆盖消息、image/message 顺序）；B-PATCH-1/2/3（lexical+canonical ro-bind、nested git scan 预算 fail-closed、/tmp 嵌套仓库/gitdir 保护）；B-MCP-1/2（碰撞 fail-closed 声明优先、HMR mcp-compat 对齐）；B-BRIDGE-1/2/3（409 删除不复活、HMR 链接/allowlist、Cookie/Authorization/Digest 脱敏）；B-WEB-1/2/3（svg/math 自闭合、table 隐藏 formatting、select off-stack）；B-SKILLS-1（cold resume 恢复 role 设置）；B-HOOKS-1/2（非 Codex shadow gate、hook 插件 semver）；B-MODEL-1/2/3（compaction catalogOptions、有效 multi-agent 版本、file catalog replace 语义）；B-STATE-1/2/3（FIFO 锁、fork hydration 重试、goal active 时间）；B-SUB-1（短 expires_in 不再 clamp 发送过期 token）；B-TOOLS-1（V1 子代理阻断 V2 collab）；B-ROLE-1/2（TOML 多行字符串、[[skills.config]]）；B-PACKAGING-1/3 与 HMR/PROTO 重复组。
+  - 双宿主全量单测均 **1821/1821 PASS**；mock E2E 3/3（4 条流程）；宿主矩阵 90/90 + 1/1；主官方 parity（gpt-5.5）PASS；MCP parity `mcp-baseline`、`classic-mcp-redaction` PASS。
+  - 0.2.21 仍保留/已知残余：B-MCP-3（hook-rollout shadow 旧 toolSearchOutputPayload/knownServers）；B-SKILLS-2（stock 多旧 catalog 仅替换最新）；B-CTX-1（catalog token_budget 工具注册仅显式/运行时路径，catalog-only 半接线）；B-CTX-2（token-budget reset 丢 `<persistent_mode>`）；B-CTX-3（partial system-prompt 更新残留旧 section body）；B-IMG-1（混合 roster 下 Codex inline image 准入退化，补入残余）；B-IMG-2/3（id-less imagegen 重复/顺序、added-only reasoning/imagegen）；以及前轮残余：RLite 指引与 superpowers 工具名、compaction-entry live carryover/媒体/token reset/旧 full prompt、web DNS/readiness/error.info/GFM、apply_patch mkdir/symlink move/xattr/ACL/非 Linux fallback、桥接未知扩展字段、models tools binding 列表、hooks agent/created/SubagentStart 零 hook 物化、context unregister/token-budget eviction/多代理 sidecar 写放大、订阅 refresh failover、multiagent settlement/close-resume path/shadow role/tz 8s；live OOM 配置、明文 key、stale URL token、message-ops 日志。以上残余不应被解读为已修复。
 - 0.2.20 第六轮 swarm 审计与修复验收（2026-12-31）：
   - 24 路低内存并发专家子代理审计/对抗验证 0.2.19（报告 /tmp/crb-r11/reports/），根代理复核并 TDD 修复。
   - 已修复并验证：exec hardlink `.git` 目录/file commondir、fail-closed、writable file bind、canonical root；policy/apply_patch commondir/嵌套 .git/tmp 保护、gitdir 相对基址、BOM 首行、.GIT/ENAMETOOLONG/fallback inode 重验；V2 guard V1-only 工具阻断；role 设置 FIFO/超时 release/跨进程刷新、system lock 纯数字 PID/oversized/目录数据、mirror FIFO；MCP off loader/catalog、loader 激活、`__` 解析/回放、碰撞 fail-closed、eager loader、scoped 严格 fallback；HMR compat 层；web HTML5 foreign/rawtext/CDATA/table-part/formatting/noscript/tag-name；bridge extraTools 危险名/运行时控制字段过滤/raw @/复数 key/脱敏/路径 env/409 rebase/枚举校验；model binding catalog pre-step/compaction/token-budget、hooks shadow catalog、null options、stat cache；sidecar 即时字节 prune/64MiB、fork restore/LRU、goalOwners；subscription expires_in skew/JSON/account-proxy/refreshTimeoutMs；streaming shapeless done。
@@ -2372,4 +2377,4 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
 - `scripts/codex-recorder.js`, `scripts/diff-requests.py`,
   `scripts/parity-check.py`, `scripts/codex-monitor.py` — capture/diff/parity
   and live monitoring
-- `tests/*.test.js` — unit tests (`npm test`, 1760 passing)
+- `tests/*.test.js` — unit tests (`npm test`, 1821 passing)

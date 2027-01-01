@@ -548,7 +548,7 @@ export function apply(ctx, config = {}) {
         reason,
         phase: 'pre_turn',
         turnModel: currentModel,
-        effort: previousModelAdjustedEffort(previousModel, selectedEffort),
+        effort: previousModelAdjustedEffort(previousModel, selectedEffort, catalogOptions),
       }
     }
     // Codex runs the normal context-limit check with the new model after

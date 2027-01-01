@@ -656,6 +656,19 @@ export function customInstructionsTemplate(model, options = {}) {
  * or catalogPath) as the official complete catalog (`replace`), while an
  * in-memory `modelCatalogJson` object is a sparse overlay (`overlay`).
  */
+/**
+ * Whether the active custom model catalog replaces the bundled catalog
+ * (file-backed official `model_catalog_json`) or overlays it (in-memory
+ * object catalog / no catalog configured).
+ */
+function catalogResolutionMode(catalog) {
+  return catalog !== undefined && catalogOrigins.get(catalog) === 'file' ? 'replace' : 'overlay'
+}
+
+export function customModelCatalogMode(options = {}) {
+  return catalogResolutionMode(customModelCatalog(options))
+}
+
 export function catalogListingProfiles(options = {}, { mode = 'auto' } = {}) {
   if (mode !== 'auto' && mode !== 'overlay' && mode !== 'replace') {
     throw new Error(`model catalog listing mode must be "auto", "overlay" or "replace" (got ${JSON.stringify(mode)})`)
@@ -663,7 +676,7 @@ export function catalogListingProfiles(options = {}, { mode = 'auto' } = {}) {
   const catalog = customModelCatalog(options)
   const customEntries = catalog?.entries
   const effectiveMode = mode === 'auto'
-    ? (catalog !== undefined && catalogOrigins.get(catalog) === 'file' ? 'replace' : 'overlay')
+    ? catalogResolutionMode(catalog)
     : mode
   const bySlug = new Map()
   let nextIndex = 0

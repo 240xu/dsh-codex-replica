@@ -524,7 +524,21 @@ function redactJsonStringPairs(text) {
   })
 }
 
-function parseAssignmentValue(text, start, delimiters) {
+function assignmentLineEnd(text, start) {
+  let end = start
+  while (end < text.length && text[end] !== '\n' && text[end] !== '\r') end += 1
+  return end
+}
+
+function isHeaderLikeSensitiveKey(name) {
+  const normalized = normalizedKey(name)
+  return normalized === 'authorization'
+    || normalized === 'proxyauthorization'
+    || normalized === 'cookie'
+    || normalized === 'setcookie'
+}
+
+function parseAssignmentValue(text, start, delimiters, headerLike = false) {
   if (start >= text.length) return undefined
   const first = text[start]
   if (first === '"' || first === "'") {
@@ -538,13 +552,48 @@ function parseAssignmentValue(text, start, delimiters) {
         continue
       }
       if (char === first) return { value, end: index + 1, quote: first }
+      if (char === '\n' || char === '\r') return { value, end: index, quote: first, unterminated: true }
       value += char
       index += 1
     }
-    return undefined
+    return { value, end: text.length, quote: first, unterminated: true }
+  }
+  if (headerLike) {
+    // Header-style values (Authorization/Cookie/Set-Cookie/Digest) can contain
+    // multiple delimiter-separated parameters or leading punctuation; mask the
+    // whole value through the end of the line instead of stopping early.
+    const end = assignmentLineEnd(text, start)
+    if (end === start) return undefined
+    return { value: text.slice(start, end), end, quote: '' }
   }
   const bearer = /^(?:Bearer|Basic|Token|Digest)\s+/i.exec(text.slice(start))
   const valueStart = bearer === null ? start : start + bearer[0].length
+  if (valueStart >= text.length) {
+    if (bearer !== null) return { value: text.slice(start), end: text.length, quote: '' }
+    return undefined
+  }
+  const firstValue = text[valueStart]
+  if (delimiters.test(firstValue) || firstValue === '<' || firstValue === '[' || firstValue === '{') {
+    // A leading delimiter or angle-bracketed value must not make the whole
+    // secret invisible to the redactor.
+    if (firstValue === '<' || firstValue === '[' || firstValue === '{') {
+      const closer = firstValue === '<' ? '>' : firstValue === '[' ? ']' : '}'
+      const close = text.indexOf(closer, valueStart + 1)
+      const lineEnd = assignmentLineEnd(text, valueStart)
+      if (close !== -1 && close < lineEnd) {
+        return { value: text.slice(valueStart, close + 1), end: close + 1, quote: '' }
+      }
+      return { value: text.slice(valueStart, lineEnd), end: lineEnd, quote: '' }
+    }
+    let end = valueStart + 1
+    while (
+      end < text.length
+      && text[end] !== '\n'
+      && text[end] !== '\r'
+      && text[end] !== ';'
+    ) end += 1
+    return { value: text.slice(valueStart, end), end, quote: '' }
+  }
   let end = valueStart
   while (end < text.length && !delimiters.test(text[end])) end += 1
   if (end === valueStart) return undefined
@@ -565,13 +614,14 @@ function redactAssignments(text, { pattern, delimiters }) {
       continue
     }
     const valueStart = match.index + name.length + separator.length
-    const parsed = parseAssignmentValue(text, valueStart, delimiters)
+    const parsed = parseAssignmentValue(text, valueStart, delimiters, isHeaderLikeSensitiveKey(name))
     if (parsed === undefined || parsed.value.length === 0 || parsed.value === REDACTED_VALUE) {
       regex.lastIndex = match.index + full.length
       continue
     }
     result += text.slice(cursor, match.index)
-    result += `${name}${separator}${parsed.quote}${REDACTED_VALUE}${parsed.quote}`
+    const closingQuote = parsed.unterminated === true ? '' : parsed.quote
+    result += `${name}${separator}${parsed.quote}${REDACTED_VALUE}${closingQuote}`
     cursor = parsed.end
     regex.lastIndex = parsed.end
     changed = true

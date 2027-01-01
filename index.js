@@ -15,7 +15,7 @@ import { getHostMcpBridge } from './src/mcp-host-bridge.js'
 import { clearMcpSessionInstructions, mcpStateKeysForContext, replaceMcpServerInstructions } from './src/mcp-state.js'
 import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
 import { clearCompactionStateForSessions } from './src/compaction-state.js'
-import { forgetSpawnedAgentSettings } from './src/multi-agent-runtime.js'
+import { forgetSpawnedAgentSettings, restoreSpawnedAgentSettings } from './src/multi-agent-runtime.js'
 import { clearGoalStateForSessions } from './src/goal-state.js'
 import { clearCodeModeNotifySession } from './src/code-mode-notify.js'
 import { getPresetTransportConfig, setPresetTransportConfig } from './src/preset-config.js'
@@ -197,7 +197,18 @@ export function apply(ctx, config = {}) {
       checkWebReadiness('fetch', provider, force)
       checkWebReadiness('search', provider, force)
     }
-    ctx.on('agent/created', ({ agent }) => {
+    ctx.on('agent/created', ({ agent, source }) => {
+      const header = agent?.session?.header
+      const resumedOrChild = source === 'resume'
+        || header?.origin === 'subagent'
+        || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+        || header?.parentSession !== undefined
+      // Root teardown keeps descendant role settings on disk but clears them
+      // from memory (bounded); cold-resuming a child in the same process must
+      // rehydrate them before the resumed agent's first pre-step/lookup.
+      if (resumedOrChild) {
+        restoreSpawnedAgentSettings([agent?.session?.id, agent?.id, header?.id])
+      }
       refreshAgent(agent, true)
       refreshAgentImagePlan(agent, true)
     })

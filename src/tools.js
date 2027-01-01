@@ -966,6 +966,11 @@ const HTML_SCOPE_BOUNDARY_TAGS = new Set([
 // HTML namespace (the namespace of the element itself matters).
 const HTML_SVG_INTEGRATION_POINT_TAGS = new Set(['foreignobject', 'desc', 'title'])
 const HTML_MATH_TEXT_INTEGRATION_POINT_TAGS = new Set(['mi', 'mo', 'mn', 'ms', 'mtext'])
+// Foreign elements that stay in HTML's "special" category (MathML text
+// integration points, annotation-xml, and SVG HTML integration points).
+const HTML_FOREIGN_SPECIAL_TAGS = new Set([
+  'mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml', 'foreignobject', 'desc', 'title',
+])
 // End tags handled by the explicit in-body block/heading/button rules.
 const HTML_BLOCK_END_TAGS = new Set([
   'address', 'article', 'aside', 'blockquote', 'button', 'center', 'details', 'dialog', 'dir', 'div', 'dl',
@@ -978,6 +983,22 @@ const HTML_TABLE_PART_TAGS = new Set(['caption', 'colgroup', 'tbody', 'thead', '
 // one reopened around later content must keep suppressing it.
 const HTML_FORMATTING_TAGS = new Set([
   'a', 'b', 'big', 'code', 'em', 'font', 'i', 'nobr', 's', 'small', 'strike', 'strong', 'tt', 'u',
+])
+// HTML "in body" start tags that do not reconstruct the active formatting
+// elements list before insertion. Every other HTML start tag (phrasing and
+// formatting wrappers, void elements, select/option/optgroup, custom
+// elements, ...) reconstructs active hidden formatting on the open-element
+// stack.
+const HTML_NO_RECONSTRUCT_START_TAGS = new Set([
+  'html', 'head', 'base', 'basefont', 'bgsound', 'link', 'meta', 'title', 'style', 'script',
+  'template', 'noscript', 'iframe', 'noembed', 'noframes', 'textarea', 'plaintext',
+  'body', 'frameset', 'frame',
+  'address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog', 'dir', 'div', 'dl',
+  'dd', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5',
+  'h6', 'header', 'hgroup', 'hr', 'li', 'listing', 'main', 'menu', 'nav', 'ol', 'p', 'pre',
+  'search', 'section', 'summary', 'ul', 'table',
+  'caption', 'col', 'colgroup', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr',
+  'rb', 'rp', 'rt', 'rtc', 'param', 'source', 'track',
 ])
 // HTML5 "in foreign content" breakout tags: these pop the foreign element
 // stack and are then processed as ordinary HTML elements.
@@ -1263,6 +1284,18 @@ function htmlCloseTagBlocked(name, stack, match) {
     }
     return false
   }
+  // Foreign end-tag rules pop up to an HTML element matching the token name
+  // when every element above it is plain foreign content (no HTML or foreign
+  // integration point in between).
+  let plainForeignAbove = true
+  for (let depth = match + 1; depth < stack.length; depth += 1) {
+    const entry = stack[depth]
+    if (entry.elementForeign !== true || HTML_FOREIGN_SPECIAL_TAGS.has(entry.name)) {
+      plainForeignAbove = false
+      break
+    }
+  }
+  if (plainForeignAbove) return false
   for (let depth = match + 1; depth < stack.length; depth += 1) {
     const entry = stack[depth]
     const open = entry.name
@@ -1351,6 +1384,9 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
   // after an ancestor close and are reopened around following content until a
   // matching end tag or a table marker removes them.
   const hiddenFormatting = []
+  // Table cells/captions insert active-formatting markers. Entries before the
+  // marker are masked while the cell is open and restored when it closes.
+  const hiddenFormattingMarkers = []
   let openTableCount = 0
   let output = ''
   let index = 0
@@ -1364,6 +1400,34 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
         hiddenFormatting.push(entry.name)
       }
     }
+    for (let depth = entries.length - 1; depth >= 0; depth -= 1) {
+      const entry = entries[depth]
+      if (entry.elementForeign !== true
+        && (entry.name === 'td' || entry.name === 'th' || entry.name === 'caption')) {
+        if (hiddenFormattingMarkers.length > 0) {
+          const saved = hiddenFormattingMarkers.pop()
+          hiddenFormatting.splice(0, hiddenFormatting.length, ...saved)
+        }
+      }
+    }
+  }
+  const reconstructHiddenFormatting = () => {
+    if (hiddenFormatting.length === 0) return true
+    const active = hiddenFormatting.splice(0)
+    for (const name of active) {
+      stack.push({
+        name,
+        suppress: true,
+        formatting: true,
+        foreign: false,
+        elementForeign: false,
+        namespace: 'html',
+        reconstructed: true,
+      })
+      suppressed += 1
+      if (stack.length > HTML_MAX_DEPTH) return false
+    }
+    return true
   }
   const appendText = (text) => {
     if (quiet() && text.length > 0) output += decodeHtmlEntities(text)
@@ -1445,7 +1509,8 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
       }
       // A matching end tag for an off-stack hidden formatting element removes
       // one active-formatting entry (HTML5 adoption agency parity).
-      if (match === -1 && HTML_FORMATTING_TAGS.has(name)) {
+      if (match === -1 && HTML_FORMATTING_TAGS.has(name)
+        && !stack.some((entry) => entry.name === 'select' && entry.elementForeign !== true)) {
         const active = hiddenFormatting.lastIndexOf(name)
         if (active !== -1) hiddenFormatting.splice(active, 1)
       }
@@ -1535,8 +1600,17 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
     // "in body" insertion mode (their attributes are dropped too).
     if (!inForeign && HTML_TABLE_PART_TAGS.has(name) && openTableCount === 0) continue
 
-    // Table cells/captions insert an active-formatting marker.
-    if (!inForeign && (name === 'td' || name === 'th' || name === 'caption')) hiddenFormatting.length = 0
+    // Reconstruct active hidden formatting on the open-element stack before
+    // start tags that trigger HTML's active-formatting reconstruction.
+    if (!inForeign && hiddenFormatting.length > 0 && !HTML_NO_RECONSTRUCT_START_TAGS.has(name)) {
+      if (!reconstructHiddenFormatting()) return HTML_OMIT_TEXT
+    }
+
+    // Table cells/captions insert an active-formatting marker: entries before
+    // the marker are masked while the cell is open and restored when it closes.
+    if (!inForeign && (name === 'td' || name === 'th' || name === 'caption')) {
+      hiddenFormattingMarkers.push(hiddenFormatting.splice(0))
+    }
 
     const ariaHidden = typeof attrs['aria-hidden'] === 'string'
       && attrs['aria-hidden'].toLowerCase() === 'true'
@@ -1572,8 +1646,8 @@ function htmlToReadableText(input, maxInputChars = 200_000) {
     }
 
     if (!inForeign && HTML_VOID_TAGS.has(name)) continue
-    if (selfClosing && inForeign) continue
     const elementForeign = inForeign || name === 'svg' || name === 'math'
+    if (selfClosing && elementForeign) continue
     const namespace = !elementForeign
       ? 'html'
       : (inForeign ? (stack.length > 0 ? stack[stack.length - 1].namespace : 'html') : name)
@@ -1829,7 +1903,10 @@ export function registerTools(ctx, config = {}) {
       if (toolAgentIsSubagent(agent)) {
         const isV2 = settings?.multiAgentVersion === 'v2'
         if (!isV2) {
-          if (SUBAGENT_BLOCKED_TOOLS.has(name)) return true
+          // V1 children use the classic surface: V1-only delegation handlers
+          // and the RLite collaboration tools are hidden from their request
+          // surface and must also be rejected when invoked directly.
+          if (SUBAGENT_BLOCKED_TOOLS.has(name) || RLITE_BLOCKED_TOOLS.has(name)) return true
         } else {
           // V2 children keep collaboration recursion/model-list tools, but
           // V1-only delegation handlers remain blocked.

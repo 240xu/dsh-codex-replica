@@ -409,16 +409,19 @@ function hydrateEntryPayload(primary, entry) {
   const needsTool = snapshot.toolItem === undefined
   if (!needsParent && !needsTool) return
   if (entry.payloadHydrationChecked === true) return
-  entry.payloadHydrationChecked = true
   const loaded = loadChildForkFromStore(primary)
   if (loaded === undefined) {
     entry.persisted = false
+    entry.payloadHydrationChecked = true
     return
   }
   const additions = []
   if (needsParent && loaded.snapshot.parentInput !== undefined) additions.push(['parentInput', loaded.snapshot.parentInput])
   if (needsTool && loaded.snapshot.toolItem !== undefined) additions.push(['toolItem', loaded.snapshot.toolItem])
-  if (additions.length === 0) return
+  if (additions.length === 0) {
+    entry.payloadHydrationChecked = true
+    return
+  }
   const seen = new Set()
   let addBytes = 0
   for (const [, value] of additions) {
@@ -426,9 +429,15 @@ function hydrateEntryPayload(primary, entry) {
     seen.add(value)
     addBytes += payloadBytes(value)
   }
-  if (!evictPersistedPayloadsForRoom(primary, addBytes)) return
+  if (!evictPersistedPayloadsForRoom(primary, addBytes)) {
+    // Memory pressure is transient: leave hydration unchecked so a later
+    // lookup retries once another payload eviction frees enough room.
+    entry.payloadHydrationChecked = false
+    return
+  }
   for (const [field, value] of additions) snapshot[field] = value
   entry.persisted = true
+  entry.payloadHydrationChecked = true
 }
 
 function trimChildForks() {

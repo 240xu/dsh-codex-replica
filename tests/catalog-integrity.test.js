@@ -517,8 +517,11 @@ test('snapshotModelCatalog captures file and config.toml catalogs without later 
       assert.equal(profileFor('custom-snap', { modelCatalogJson: snapshot }).defaultReasoningLevel, 'high')
     }
     assert.equal(getModelProfile('custom-snap', { codexHome }), null)
-    assert.equal(loadGpt6Assets('gpt-6.3-astra', { modelCatalogJson: fromConfig }).roleRoot,
-      loadGpt6Assets('gpt-6.3-astra').roleRoot)
+    // A file-backed snapshot keeps complete-catalog (replace) semantics even
+    // after the catalog file is removed: absent bundled slugs resolve to the
+    // synthetic fallback instead of the bundled catalog.
+    assert.equal(profileFor('gpt-6.3-astra', { modelCatalogJson: fromConfig }).synthetic, true)
+    assert.equal(loadGpt6Assets('gpt-6.3-astra', { modelCatalogJson: fromConfig }), undefined)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

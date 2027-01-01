@@ -5,7 +5,6 @@
 import { lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { stripTomlComment } from './toml-comment.js'
 
 export const BUILTIN_AGENT_ROLES = Object.freeze({
   default: Object.freeze({
@@ -102,94 +101,312 @@ function parseKeyPath(raw) {
   return filtered
 }
 
-function splitTopLevel(raw, delimiter = ',') {
-  const parts = []
-  let current = ''
+function isTomlHexDigit(char) {
+  return (char >= '0' && char <= '9')
+    || (char >= 'a' && char <= 'f')
+    || (char >= 'A' && char <= 'F')
+}
+
+function decodeTomlHexEscape(text, start, digits, max) {
+  if (start + digits > text.length) return null
+  let hex = ''
+  for (let offset = 0; offset < digits; offset += 1) {
+    const char = text[start + offset]
+    if (!isTomlHexDigit(char)) return null
+    hex += char
+  }
+  const code = Number.parseInt(hex, 16)
+  if (code > max) return null
+  if (code >= 0xD800 && code <= 0xDFFF) return null
+  return { value: String.fromCodePoint(code), end: start + digits }
+}
+
+function decodeTomlEscape(text, start) {
+  if (start >= text.length) return null
+  switch (text[start]) {
+    case 'b': return { value: '\b', end: start + 1 }
+    case 't': return { value: '\t', end: start + 1 }
+    case 'n': return { value: '\n', end: start + 1 }
+    case 'f': return { value: '\f', end: start + 1 }
+    case 'r': return { value: '\r', end: start + 1 }
+    case 'e': return { value: '\u001b', end: start + 1 }
+    case '"': return { value: '"', end: start + 1 }
+    case '\\': return { value: '\\', end: start + 1 }
+    case 'x': return decodeTomlHexEscape(text, start + 1, 2, 0xFF)
+    case 'u': return decodeTomlHexEscape(text, start + 1, 4, 0x10FFFF)
+    case 'U': return decodeTomlHexEscape(text, start + 1, 8, 0x10FFFF)
+    default: return null
+  }
+}
+
+function scanTomlBasicString(text, start) {
+  let index = start + 1
+  let value = ''
+  while (index < text.length) {
+    const char = text[index]
+    if (char === '"') return { value, end: index + 1 }
+    if (char === '\\') {
+      const escaped = decodeTomlEscape(text, index + 1)
+      if (escaped === null) return null
+      value += escaped.value
+      index = escaped.end
+      continue
+    }
+    if (char === '\n') return null
+    value += char
+    index += 1
+  }
+  return null
+}
+
+function scanTomlLiteralString(text, start) {
+  let index = start + 1
+  let value = ''
+  while (index < text.length) {
+    const char = text[index]
+    if (char === "'") return { value, end: index + 1 }
+    if (char === '\n') return null
+    value += char
+    index += 1
+  }
+  return null
+}
+
+function scanTomlMultilineBasicString(text, start) {
+  let index = start + 3
+  if (text[index] === '\n') index += 1
+  let value = ''
+  while (index < text.length) {
+    const char = text[index]
+    if (char === '"') {
+      let run = 0
+      while (text[index + run] === '"') run += 1
+      if (run >= 3) {
+        if (run > 5) return null
+        value += '"'.repeat(run - 3)
+        return { value, end: index + run }
+      }
+      value += '"'.repeat(run)
+      index += run
+      continue
+    }
+    if (char === '\\') {
+      let next = index + 1
+      while (text[next] === ' ' || text[next] === '\t') next += 1
+      if (text[next] === '\n') {
+        next += 1
+        while (next < text.length
+          && (text[next] === ' ' || text[next] === '\t' || text[next] === '\n')) next += 1
+        index = next
+        continue
+      }
+      const escaped = decodeTomlEscape(text, index + 1)
+      if (escaped === null) return null
+      value += escaped.value
+      index = escaped.end
+      continue
+    }
+    value += char
+    index += 1
+  }
+  return null
+}
+
+function scanTomlMultilineLiteralString(text, start) {
+  let index = start + 3
+  if (text[index] === '\n') index += 1
+  let value = ''
+  while (index < text.length) {
+    const char = text[index]
+    if (char === "'") {
+      let run = 0
+      while (text[index + run] === "'") run += 1
+      if (run >= 3) {
+        if (run > 5) return null
+        value += "'".repeat(run - 3)
+        return { value, end: index + run }
+      }
+      value += "'".repeat(run)
+      index += run
+      continue
+    }
+    value += char
+    index += 1
+  }
+  return null
+}
+
+function skipTomlInlineSpaces(text, index) {
+  let current = index
+  while (text[current] === ' ' || text[current] === '\t') current += 1
+  return current
+}
+
+function skipTomlIgnorable(text, index, allowNewlines) {
+  let current = index
+  while (current < text.length) {
+    const char = text[current]
+    if (char === ' ' || char === '\t' || (allowNewlines && char === '\n')) {
+      current += 1
+      continue
+    }
+    if (allowNewlines && char === '#') {
+      while (current < text.length && text[current] !== '\n') current += 1
+      continue
+    }
+    break
+  }
+  return current
+}
+
+function skipTomlToNextLine(text, index) {
+  let current = index
+  while (current < text.length && text[current] !== '\n') current += 1
+  return current < text.length ? current + 1 : current
+}
+
+function findTomlAssignmentEquals(text, start) {
+  let index = start
   let quote = null
   let escaped = false
-  let depth = 0
-  for (const char of raw) {
+  while (index < text.length) {
+    const char = text[index]
     if (quote !== null) {
-      current += char
       if (escaped) escaped = false
       else if (char === '\\' && quote === '"') escaped = true
       else if (char === quote) quote = null
+      index += 1
       continue
     }
     if (char === '"' || char === "'") {
       quote = char
-      current += char
+      index += 1
       continue
     }
-    if (char === '[' || char === '{') depth += 1
-    else if (char === ']' || char === '}') depth -= 1
-    if (char === delimiter && depth === 0) {
-      parts.push(current)
-      current = ''
-      continue
-    }
-    current += char
-  }
-  parts.push(current)
-  return parts
-}
-
-function parseTomlValue(raw) {
-  const text = String(raw ?? '').trim()
-  if (text.length === 0) return undefined
-  if (text === 'true') return true
-  if (text === 'false') return false
-  if (/^-?\d+$/.test(text)) return Number(text)
-  if (text.startsWith('"') && text.endsWith('"')) {
-    try {
-      return JSON.parse(text)
-    } catch {
-      return text.slice(1, -1)
-    }
-  }
-  if (text.startsWith("'") && text.endsWith("'")) return text.slice(1, -1).replaceAll("''", "'")
-  if (text.startsWith('[') && text.endsWith(']')) {
-    return splitTopLevel(text.slice(1, -1))
-      .map((part) => part.trim())
-      .filter((part) => part.length > 0)
-      .map((part) => parseTomlValue(part))
-  }
-  if (text.startsWith('{') && text.endsWith('}')) {
-    const object = {}
-    for (const part of splitTopLevel(text.slice(1, -1))) {
-      const trimmed = part.trim()
-      if (trimmed.length === 0) continue
-      const eq = findAssignmentEquals(trimmed)
-      if (eq === -1) continue
-      const path = parseKeyPath(trimmed.slice(0, eq))
-      assignPath(object, path, parseTomlValue(trimmed.slice(eq + 1)))
-    }
-    return object
-  }
-  return undefined
-}
-
-function findAssignmentEquals(line) {
-  let quote = null
-  let escaped = false
-  let depth = 0
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index]
-    if (quote !== null) {
-      if (escaped) escaped = false
-      else if (char === '\\' && quote === '"') escaped = true
-      else if (char === quote) quote = null
-      continue
-    }
-    if (char === '"' || char === "'") {
-      quote = char
-      continue
-    }
-    if (char === '[' || char === '{') depth += 1
-    else if (char === ']' || char === '}') depth -= 1
-    else if (char === '=' && depth === 0) return index
+    if (char === '=') return index
+    if (char === '\n') return -1
+    index += 1
   }
   return -1
+}
+
+function finishTomlStatement(text, start) {
+  let index = skipTomlInlineSpaces(text, start)
+  if (text[index] === '#') {
+    while (index < text.length && text[index] !== '\n') index += 1
+  }
+  if (index >= text.length) return index
+  if (text[index] === '\n') return index + 1
+  return skipTomlToNextLine(text, index)
+}
+
+function scanTomlValue(text, start, inContainer = false) {
+  const index = skipTomlInlineSpaces(text, start)
+  if (index >= text.length) return null
+  const char = text[index]
+  if (char === '"') {
+    const scanned = text.startsWith('"""', index)
+      ? scanTomlMultilineBasicString(text, index)
+      : scanTomlBasicString(text, index)
+    return scanned === null ? null : { value: scanned.value, end: scanned.end }
+  }
+  if (char === "'") {
+    const scanned = text.startsWith("'''", index)
+      ? scanTomlMultilineLiteralString(text, index)
+      : scanTomlLiteralString(text, index)
+    return scanned === null ? null : { value: scanned.value, end: scanned.end }
+  }
+  if (char === '[') return scanTomlArray(text, index)
+  if (char === '{') return scanTomlInlineTable(text, index)
+  let end = index
+  if (inContainer) {
+    while (end < text.length && !',]}\n# \t'.includes(text[end])) end += 1
+  } else {
+    while (end < text.length && text[end] !== '\n' && text[end] !== '#') end += 1
+  }
+  const token = text.slice(index, end).trim()
+  if (token === 'true') return { value: true, end }
+  if (token === 'false') return { value: false, end }
+  if (/^-?\d+$/.test(token)) return { value: Number(token), end }
+  return null
+}
+
+function scanTomlArray(text, start) {
+  let index = start + 1
+  const values = []
+  while (true) {
+    index = skipTomlIgnorable(text, index, true)
+    if (index >= text.length) return null
+    if (text[index] === ']') return { value: values, end: index + 1 }
+    const scanned = scanTomlValue(text, index, true)
+    if (scanned === null) return null
+    values.push(scanned.value)
+    index = skipTomlIgnorable(text, scanned.end, true)
+    if (index >= text.length) return null
+    if (text[index] === ',') {
+      index += 1
+      continue
+    }
+    if (text[index] === ']') return { value: values, end: index + 1 }
+    return null
+  }
+}
+
+function scanTomlInlineTable(text, start) {
+  let index = start + 1
+  const object = {}
+  while (true) {
+    index = skipTomlIgnorable(text, index, true)
+    if (index >= text.length) return null
+    if (text[index] === '}') return { value: object, end: index + 1 }
+    const equals = findTomlAssignmentEquals(text, index)
+    if (equals === -1) return null
+    const path = parseKeyPath(text.slice(index, equals))
+    index = skipTomlInlineSpaces(text, equals + 1)
+    const scanned = scanTomlValue(text, index, true)
+    if (scanned === null) return null
+    if (path.length > 0 && !path.some(isUnsafeTomlKey)) assignPath(object, path, scanned.value)
+    index = skipTomlIgnorable(text, scanned.end, true)
+    if (index >= text.length) return null
+    if (text[index] === ',') {
+      index += 1
+      continue
+    }
+    if (text[index] === '}') return { value: object, end: index + 1 }
+    return null
+  }
+}
+
+function scanTomlTableHeader(text, start) {
+  const arrayTable = text.startsWith('[[', start)
+  let index = start + (arrayTable ? 2 : 1)
+  let quote = null
+  let escaped = false
+  while (index < text.length) {
+    const char = text[index]
+    if (quote !== null) {
+      if (escaped) escaped = false
+      else if (char === '\\' && quote === '"') escaped = true
+      else if (char === quote) quote = null
+      index += 1
+      continue
+    }
+    if (char === '"' || char === "'") {
+      quote = char
+      index += 1
+      continue
+    }
+    if (char === '\n') return null
+    if (arrayTable) {
+      if (char === ']' && text[index + 1] === ']') {
+        return { arrayTable: true, pathText: text.slice(start + 2, index), end: index + 2 }
+      }
+    } else if (char === ']') {
+      return { arrayTable: false, pathText: text.slice(start + 1, index), end: index + 1 }
+    }
+    index += 1
+  }
+  return null
 }
 
 function assignPath(object, path, value) {
@@ -205,61 +422,76 @@ function assignPath(object, path, value) {
   current[path.at(-1)] = value
 }
 
-export function parseTomlDocument(text) {
-  const root = {}
+function resolveTomlTable(root, path) {
   let current = root
-  const lines = String(text ?? '').split(/\r?\n/)
-  for (let index = 0; index < lines.length; index += 1) {
-    let line = stripTomlComment(lines[index]).trim()
-    if (line.length === 0) continue
-    const header = /^\[(.+)\]$/.exec(line)
-    if (header !== null && !line.startsWith('[[')) {
-      const path = parseKeyPath(header[1])
-      if (path.length === 0 || path.some(isUnsafeTomlKey)) continue
-      current = root
-      for (const key of path) {
-        if (current[key] === null || typeof current[key] !== 'object' || Array.isArray(current[key])) {
-          current[key] = {}
-        }
-        current = current[key]
-      }
-      continue
+  for (const key of path) {
+    if (isUnsafeTomlKey(key)) return undefined
+    let next = current[key]
+    if (Array.isArray(next)) next = next[next.length - 1]
+    if (next === null || typeof next !== 'object' || Array.isArray(next)) {
+      next = {}
+      current[key] = next
     }
-    const equals = findAssignmentEquals(line)
-    if (equals === -1) continue
-    const path = parseKeyPath(line.slice(0, equals))
-    if (path.length === 0 || path.some(isUnsafeTomlKey)) continue
-    let rawValue = line.slice(equals + 1).trim()
-    let depth = bracketDelta(rawValue)
-    while (depth > 0 && index + 1 < lines.length) {
-      index += 1
-      const next = stripTomlComment(lines[index]).trim()
-      rawValue += ` ${next}`
-      depth += bracketDelta(next)
-    }
-    const value = parseTomlValue(rawValue)
-    if (value === undefined) continue
-    assignPath(current, path, value)
+    current = next
   }
-  return root
+  return current
 }
 
-function bracketDelta(text) {
-  let quote = null
-  let escaped = false
-  let delta = 0
-  for (const char of text) {
-    if (quote !== null) {
-      if (escaped) escaped = false
-      else if (char === '\\' && quote === '"') escaped = true
-      else if (char === quote) quote = null
+export function parseTomlDocument(text) {
+  const source = String(text ?? '').replace(/\r\n/g, '\n')
+  const root = {}
+  let current = root
+  let index = source.charCodeAt(0) === 0xFEFF ? 1 : 0
+  while (index < source.length) {
+    index = skipTomlIgnorable(source, index, true)
+    if (index >= source.length) break
+    if (source[index] === '[') {
+      const header = scanTomlTableHeader(source, index)
+      if (header === null) {
+        index = skipTomlToNextLine(source, index)
+        continue
+      }
+      const path = parseKeyPath(header.pathText)
+      if (path.length === 0) {
+        // Detach following keys from the previous table/root on unsafe or
+        // malformed headers instead of letting them spill into it.
+        current = {}
+      } else if (header.arrayTable) {
+        const parent = resolveTomlTable(root, path.slice(0, -1))
+        if (parent === undefined) {
+          current = {}
+        } else {
+          const lastKey = path[path.length - 1]
+          let array = parent[lastKey]
+          if (!Array.isArray(array)) {
+            array = []
+            parent[lastKey] = array
+          }
+          const element = {}
+          array.push(element)
+          current = element
+        }
+      } else {
+        current = resolveTomlTable(root, path) ?? root
+      }
+      index = finishTomlStatement(source, header.end)
       continue
     }
-    if (char === '"' || char === "'") quote = char
-    else if (char === '[' || char === '{') delta += 1
-    else if (char === ']' || char === '}') delta -= 1
+    const equals = findTomlAssignmentEquals(source, index)
+    if (equals === -1) {
+      index = skipTomlToNextLine(source, index)
+      continue
+    }
+    const path = parseKeyPath(source.slice(index, equals))
+    const value = scanTomlValue(source, equals + 1, false)
+    if (value === null) {
+      index = skipTomlToNextLine(source, equals + 1)
+      continue
+    }
+    if (path.length > 0 && !path.some(isUnsafeTomlKey)) assignPath(current, path, value.value)
+    index = finishTomlStatement(source, value.end)
   }
-  return delta
+  return root
 }
 
 function mergeConfigObjects(base, overlay) {

@@ -3,6 +3,7 @@
 
 import { getModelProfile } from './model-profiles.js'
 import { pickerVisibleCatalogProfiles } from './model-catalog.js'
+import { loadMultiAgentConfig, resolveMultiAgentVersion } from './multi-agent-config.js'
 
 export const MAX_SPAWN_AGENT_MODEL_OVERRIDES = 16
 const MAX_REASONING_EFFORT_CHARS = 64
@@ -11,11 +12,18 @@ export function formatAgentModelOverrides(parentModel, options = {}) {
   const settings = options ?? {}
   const catalogOptions = settings.catalogOptions ?? settings
   const parentProfile = getModelProfile(parentModel, catalogOptions)
-  const multiAgentVersion = typeof parentProfile?.multiAgentVersion === 'string'
-    ? parentProfile.multiAgentVersion
-    : undefined
+  const multiAgentConfig = settings.multiAgentConfig
+    ?? settings.config?.multiAgentConfig
+    ?? loadMultiAgentConfig({
+      codexHome: settings.codexHome ?? catalogOptions.codexHome,
+      profile: settings.codexProfile ?? catalogOptions.codexProfile,
+      env: settings.env ?? catalogOptions.env ?? process.env,
+      sessionFlagsToml: settings.sessionFlagsToml,
+    })
+  const multiAgentVersion = resolveMultiAgentVersion(multiAgentConfig, parentProfile?.multiAgentVersion)
+  const usesV2Runtime = multiAgentVersion === 'v2' || multiAgentVersion === 'v3'
   const visible = pickerVisibleCatalogProfiles(catalogOptions)
-    .filter(({ profile }) => multiAgentVersion !== 'v2' || profile.multiAgentVersion !== 'disabled')
+    .filter(({ profile }) => !usesV2Runtime || profile.multiAgentVersion !== 'disabled')
     .slice(0, MAX_SPAWN_AGENT_MODEL_OVERRIDES)
     .map(({ slug, profile }) => [slug, profile])
   if (visible.length === 0) return 'No picker-visible model overrides are currently loaded.'

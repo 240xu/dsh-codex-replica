@@ -110,9 +110,27 @@ export function isSubscriptionTokenRevokedBody(status, bodyText) {
   return (parsed?.error?.code ?? parsed?.code) === 'token_revoked'
 }
 
+// Short-lived tokens must refresh before their real expiry without inflating
+// the stored `expires`. Bound the skew to half the token's actual lifetime so
+// a freshly refreshed credential is never stale at the same `now` while a
+// short token still refreshes promptly on later resolves.
+function credentialRefreshSkewMs(credential) {
+  let lifetime
+  if (typeof credential?.lifetimeMs === 'number'
+    && Number.isFinite(credential.lifetimeMs) && credential.lifetimeMs > 0) {
+    lifetime = credential.lifetimeMs
+  } else if (typeof credential?.issuedAt === 'number' && Number.isFinite(credential.issuedAt)) {
+    lifetime = credential.expires - credential.issuedAt
+  }
+  if (typeof lifetime === 'number' && Number.isFinite(lifetime) && lifetime > 0) {
+    return Math.min(SUBSCRIPTION_EXPIRY_SKEW_MS, lifetime / 2)
+  }
+  return SUBSCRIPTION_EXPIRY_SKEW_MS
+}
+
 function credentialNeedsRefresh(credentials, credential, now) {
   return isSubscriptionTokenRevoked(credentials, credential.access)
-    || credential.expires <= now + SUBSCRIPTION_EXPIRY_SKEW_MS
+    || credential.expires <= now + credentialRefreshSkewMs(credential)
 }
 
 const clone = (value) => value === undefined ? undefined : structuredClone(value)
@@ -440,11 +458,6 @@ const DEFAULT_RESPONSE_HEADERS_TIMEOUT_MS = 60_000
 const DEFAULT_RESPONSE_BODY_TIMEOUT_MS = 120_000
 const DEFAULT_REFRESH_TIMEOUT_MS = 60_000
 const MAX_SUBSCRIPTION_TOKEN_LIFETIME_MS = 365 * 24 * 60 * 60 * 1000
-// A refreshed token that expires inside the 5-minute refresh skew makes every
-// following resolve refresh again (and rotate the refresh token). Clamp short
-// positive lifetimes to a usable floor above the skew instead of writing a
-// credential that is stale on arrival.
-const MIN_SUBSCRIPTION_TOKEN_LIFETIME_MS = SUBSCRIPTION_EXPIRY_SKEW_MS * 2
 
 function timeoutMsOrDefault(value, fallback) {
   return Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback
@@ -1137,12 +1150,9 @@ async function refreshAccessToken(current, options) {
     if (typeof json?.expires_in !== 'number' || !Number.isFinite(json.expires_in) || json.expires_in <= 0) {
       throw new Error('OpenAI Codex token refresh response has an invalid expires_in')
     }
-    const lifetimeMs = Math.min(
-      Math.max(json.expires_in * 1000, MIN_SUBSCRIPTION_TOKEN_LIFETIME_MS),
-      MAX_SUBSCRIPTION_TOKEN_LIFETIME_MS,
-    )
+    const lifetimeMs = Math.min(json.expires_in * 1000, MAX_SUBSCRIPTION_TOKEN_LIFETIME_MS)
     const expires = now + lifetimeMs
-    if (!Number.isFinite(expires) || expires <= now + SUBSCRIPTION_EXPIRY_SKEW_MS) {
+    if (!Number.isFinite(expires) || expires <= now) {
       throw new Error('OpenAI Codex token refresh response has an invalid expires_in')
     }
     const refreshed = {
@@ -1150,6 +1160,8 @@ async function refreshAccessToken(current, options) {
       access: json.access_token,
       refresh: json.refresh_token,
       expires,
+      issuedAt: now,
+      lifetimeMs,
     }
     const email = emailFromAccessToken(refreshed.access) ?? current.email
     if (email !== undefined) refreshed.email = email

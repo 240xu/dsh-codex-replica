@@ -597,8 +597,17 @@ window.__ModuleLoader__.load({
       }
       return JSON.stringify(value) ?? 'null'
     }
-    function mergeConflictBindings(submitted, latest) {
+    function mergeConflictBindings(submitted, latest, baselineOrOptions) {
       if (!Array.isArray(submitted) || !Array.isArray(latest)) return { ok: false }
+      let baselineRowIds
+      let explicitDeletedRowIds
+      if (Array.isArray(baselineOrOptions)) {
+        baselineRowIds = baselineOrOptions
+      } else if (baselineOrOptions !== null && typeof baselineOrOptions === 'object') {
+        baselineRowIds = Array.isArray(baselineOrOptions.baselineRowIds) ? baselineOrOptions.baselineRowIds : undefined
+        explicitDeletedRowIds = Array.isArray(baselineOrOptions.deletedRowIds) ? baselineOrOptions.deletedRowIds : undefined
+      }
+      const baselineKnown = Array.isArray(baselineRowIds)
       const latestByRowId = new Map()
       const latestByProvider = new Map()
       const latestProviders = new Set()
@@ -612,6 +621,8 @@ window.__ModuleLoader__.load({
       }
       const newBindings = []
       const newProviders = new Set()
+      const submittedRowIds = new Set()
+      const matchedLatestRowIds = new Set()
       const canonicalWithoutRowId = (binding) => {
         const { rowId: _rowId, ...rest } = binding
         return canonicalConflictValue(rest)
@@ -620,12 +631,14 @@ window.__ModuleLoader__.load({
         if (local === null || typeof local !== 'object' || Array.isArray(local)) return { ok: false }
         const rowId = typeof local.rowId === 'string' ? local.rowId : undefined
         if (rowId !== undefined) {
+          submittedRowIds.add(rowId)
           const server = latestByRowId.get(rowId)
           if (server === undefined || server.provider !== local.provider) return { ok: false }
           // Only merge when the local row is unchanged relative to the latest
           // server row; modified/deleted/renamed rows require an explicit
           // reload so we never overwrite another page's edits with stale data.
           if (canonicalConflictValue(server) !== canonicalConflictValue(local)) return { ok: false }
+          matchedLatestRowIds.add(rowId)
           continue
         }
         const provider = local.provider
@@ -635,13 +648,46 @@ window.__ModuleLoader__.load({
         const sameProvider = latestByProvider.get(provider)
         if (sameProvider !== undefined && sameProvider !== null) {
           if (canonicalWithoutRowId(sameProvider) !== canonicalWithoutRowId(local)) return { ok: false }
+          if (typeof sameProvider.rowId === 'string') matchedLatestRowIds.add(sameProvider.rowId)
           continue
         }
         if (latestProviders.has(provider) || newProviders.has(provider)) return { ok: false }
         newProviders.add(provider)
         newBindings.push(local)
       }
+      const deletedRowIds = new Set(
+        Array.isArray(explicitDeletedRowIds)
+          ? explicitDeletedRowIds.filter((rowId) => typeof rowId === 'string')
+          : [],
+      )
+      if (baselineKnown) {
+        for (const rowId of baselineRowIds) {
+          if (typeof rowId !== 'string') continue
+          if (!submittedRowIds.has(rowId) && !matchedLatestRowIds.has(rowId)) deletedRowIds.add(rowId)
+        }
+      }
+      for (const rowId of deletedRowIds) {
+        if (latestByRowId.has(rowId)) return { ok: false }
+      }
+      if (!baselineKnown) {
+        // Without a GET baseline we cannot distinguish a remote addition from a
+        // locally deleted row, so fail closed instead of resurrecting one.
+        for (const binding of latest) {
+          const rowId = typeof binding.rowId === 'string' ? binding.rowId : undefined
+          if (rowId !== undefined && !matchedLatestRowIds.has(rowId) && !submittedRowIds.has(rowId)) return { ok: false }
+        }
+      }
       return { ok: true, bindings: [...latest, ...newBindings], addedCount: newBindings.length }
+    }
+    function rowIdsFromBindings(bindings) {
+      if (!Array.isArray(bindings)) return []
+      return bindings
+        .map((binding) => (
+          binding !== null && typeof binding === 'object' && !Array.isArray(binding) && typeof binding.rowId === 'string'
+            ? binding.rowId
+            : null
+        ))
+        .filter((rowId) => rowId !== null)
     }
     const SHAPING_FIELDS = [
       { key: 'freeformApplyPatch', label: 'applyPatch', desc: 'applyPatchDesc' },
@@ -658,7 +704,7 @@ window.__ModuleLoader__.load({
       const [state, setState] = React.useState({
         loading: true, error: null, fieldError: null, saving: false, saved: false, dirty: false,
         writable: false, bindings: [], sources: [], account: null, revision: 0, confirmRemove: null,
-        advancedOpen: {}, modelsOpen: {}, serverRevision: null, lastEdited: null,
+        advancedOpen: {}, modelsOpen: {}, serverRevision: null, baselineRowIds: null, lastEdited: null,
       })
       const fetchBridge = React.useCallback(() => {
         return fetch('/api/codex-replica/bridge', { credentials: 'same-origin', headers: { accept: 'application/json' } })
@@ -685,6 +731,7 @@ window.__ModuleLoader__.load({
               sources: Array.isArray(payload.sources) ? payload.sources : [],
               account: payload.account ?? null,
               serverRevision: typeof payload.revision === 'string' ? payload.revision : null,
+              baselineRowIds: rowIdsFromBindings(payload.bindings),
               error: null,
               fieldError: null,
               dirty: false,
@@ -891,6 +938,7 @@ window.__ModuleLoader__.load({
         const submitted = state.bindings
         const submittedRevision = state.revision
         const expectedRevision = typeof state.serverRevision === 'string' ? state.serverRevision : undefined
+        const baselineRowIds = Array.isArray(state.baselineRowIds) ? state.baselineRowIds : undefined
         const noticeToken = ++saveNoticeToken
         setState((previous) => ({ ...previous, saving: true, error: null, fieldError: null, saved: false }))
         try {
@@ -923,6 +971,9 @@ window.__ModuleLoader__.load({
               return { ...previous, saving: false, saved: true, error: null }
             }
             if (refreshed !== undefined) {
+              const bindings = Array.isArray(refreshed.bindings)
+                ? refreshed.bindings
+                : Array.isArray(payload.bindings) ? payload.bindings : previous.bindings
               return {
                 ...previous,
                 saving: false,
@@ -930,9 +981,8 @@ window.__ModuleLoader__.load({
                 saved: true,
                 error: null,
                 writable: refreshed.writable === true,
-                bindings: Array.isArray(refreshed.bindings)
-                  ? refreshed.bindings
-                  : Array.isArray(payload.bindings) ? payload.bindings : previous.bindings,
+                bindings,
+                baselineRowIds: rowIdsFromBindings(bindings),
                 sources: Array.isArray(refreshed.sources) ? refreshed.sources : previous.sources,
                 account: refreshed.account !== undefined ? refreshed.account : (previous.account ?? null),
                 serverRevision: typeof refreshed.revision === 'string'
@@ -949,6 +999,7 @@ window.__ModuleLoader__.load({
               dirty: false,
               saved: true,
               bindings,
+              baselineRowIds: rowIdsFromBindings(bindings),
               sources: previous.sources.filter((source) => !ownProviders.has(source.id)),
               serverRevision: typeof payload.revision === 'string' ? payload.revision : previous.serverRevision,
               revision: previous.revision + 1,
@@ -981,7 +1032,7 @@ window.__ModuleLoader__.load({
               && latest.ok !== false
               && Array.isArray(latest.bindings)
               && typeof latest.revision === 'string'
-              ? mergeConflictBindings(submitted, latest.bindings)
+              ? mergeConflictBindings(submitted, latest.bindings, baselineRowIds)
               : { ok: false }
             if (merged.ok) {
               const ownProviders = new Set(merged.bindings.map((binding) => binding?.provider))
@@ -999,6 +1050,7 @@ window.__ModuleLoader__.load({
                     : previous.sources,
                   account: latest.account !== undefined ? latest.account : previous.account,
                   serverRevision: latest.revision,
+                  baselineRowIds: rowIdsFromBindings(latest.bindings),
                   error: t('errorConflictRebased'),
                   fieldError: null,
                   dirty: true,

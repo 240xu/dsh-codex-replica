@@ -649,6 +649,7 @@ function activeDurationMs(events, view) {
   let active = false
   let start
   let totalMs = 0
+  let mutatedActive = false
   const closeAt = (time) => {
     if (active && start !== undefined && typeof time === 'number' && Number.isFinite(time)) {
       totalMs += Math.max(0, time - start)
@@ -680,6 +681,8 @@ function activeDurationMs(events, view) {
       if (!active) {
         active = true
         start = typeof event.time === 'number' ? event.time : start
+      } else if (typeof event.time === 'number') {
+        mutatedActive = true
       }
     } else if (operation === 'clear' || operation === 'pause' || operation === 'block' || operation === 'complete') {
       closeAt(event.time)
@@ -688,6 +691,8 @@ function activeDurationMs(events, view) {
       if (event.data.goal.phase === 'active' && !active) {
         active = true
         start = typeof event.time === 'number' ? event.time : start
+      } else if (event.data.goal.phase === 'active' && typeof event.time === 'number') {
+        mutatedActive = true
       } else if (event.data.goal.phase !== 'active') {
         closeAt(event.time)
       }
@@ -695,8 +700,9 @@ function activeDurationMs(events, view) {
   }
   if (active && start !== undefined) {
     const updatedAt = Number(view?.updatedAt ?? 0)
-    const end = view?.phase === 'active' && updatedAt <= start
-      ? Math.max(Date.now(), start)
+    const end = view?.phase === 'active'
+      ? (mutatedActive ? Math.max(Date.now(), start)
+        : (updatedAt <= start ? Math.max(Date.now(), start) : updatedAt))
       : (updatedAt >= start ? updatedAt : start)
     totalMs += Math.max(0, end - start)
   }
@@ -720,6 +726,8 @@ export function goalTimeUsedSeconds(agentOrView, maybeView) {
   }
   const createdAt = Number(view?.createdAt ?? 0)
   const updatedAt = Number(view?.updatedAt ?? 0)
-  if (createdAt <= 0 || updatedAt <= createdAt) return 0
+  if (createdAt <= 0) return 0
+  if (view?.phase === 'active') return Math.floor((Math.max(Date.now(), createdAt) - createdAt) / 1000)
+  if (updatedAt <= createdAt) return 0
   return Math.floor((updatedAt - createdAt) / 1000)
 }

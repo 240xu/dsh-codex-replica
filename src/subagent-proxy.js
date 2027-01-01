@@ -3,7 +3,22 @@
 // index (rotating over the account's configured proxy candidates).
 
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import { dirname, join } from 'node:path'
 import { dshHomeDir } from './account-proxy.js'
 
@@ -14,9 +29,76 @@ let diskStamp
 const LOCK_WAIT_MS = 300
 const LOCK_STALE_MS = 5000
 const LOCK_RETRY_MS = 5
+const LOCK_READ_LIMIT = 4096
 const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
 const MAX_ASSIGNMENTS = 4096
 const MAX_ROOTS = 1024
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+// Read only a bounded prefix of a regular lock file without following
+// symlinks and without blocking on FIFOs/devices swapped in after lstat.
+function readLockPayload(lock) {
+  let fd
+  try {
+    fd = openSync(lock, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0))
+    const info = fstatSync(fd)
+    if (!info.isFile()) return undefined
+    const buffer = Buffer.allocUnsafe(LOCK_READ_LIMIT)
+    let total = 0
+    while (total < LOCK_READ_LIMIT) {
+      const count = readSync(fd, buffer, total, LOCK_READ_LIMIT - total, total)
+      if (count <= 0) break
+      total += count
+    }
+    return buffer.subarray(0, total).toString('utf8')
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+function parseLockMetadata(raw) {
+  let pid
+  let createdAt
+  if (typeof raw !== 'string' || raw.length === 0) return { pid, createdAt }
+  try {
+    const parsed = JSON.parse(raw)
+    if (typeof parsed === 'number') pid = parsed
+    else {
+      pid = parsed?.pid
+      if (typeof parsed?.createdAt === 'number') createdAt = parsed.createdAt
+    }
+  } catch {
+    // Truncated/oversized lock: recover pid/createdAt from the bounded prefix.
+  }
+  if (!Number.isInteger(pid) || pid <= 0) {
+    const match = /"pid"\s*:\s*"?(\d+)"?/.exec(raw) ?? /^\s*(\d+)\s*$/.exec(raw)
+    if (match !== null) {
+      const value = Number(match[1])
+      if (Number.isInteger(value) && value > 0) pid = value
+    }
+  }
+  if (createdAt === undefined) {
+    const match = /"createdAt"\s*:\s*(\d+)/.exec(raw)
+    if (match !== null) {
+      const value = Number(match[1])
+      if (Number.isFinite(value)) createdAt = value
+    }
+  }
+  return { pid, createdAt }
+}
 
 export function subagentProxyStatePath(env = process.env) {
   return join(dshHomeDir(env), 'state', 'codex-replica', 'subagent-proxies.json')
@@ -91,16 +173,28 @@ function tryStealStaleLock(lock) {
   try {
     let lockStats
     try {
-      lockStats = statSync(lock)
+      lockStats = lstatSync(lock)
     } catch (error) {
       return error?.code === 'ENOENT'
     }
+    if (lockStats.isSymbolicLink() || !lockStats.isFile()) {
+      // Never open/read symlinks, FIFOs, devices or real directories. Remove
+      // link/FIFO-style entries (never following them); an empty directory is
+      // removable, a non-empty one is left intact for the owner.
+      try {
+        if (lockStats.isDirectory()) rmdirSync(lock)
+        else unlinkSync(lock)
+        return true
+      } catch {
+        return false
+      }
+    }
     if (Date.now() - lockStats.mtimeMs <= LOCK_STALE_MS) return false
-    try {
-      const owner = JSON.parse(readFileSync(lock, 'utf8'))
-      if (typeof owner?.createdAt === 'number' && Date.now() - owner.createdAt <= LOCK_STALE_MS) return false
-    } catch {
-      /* Partial/legacy lock content: rely on mtime. */
+    const raw = readLockPayload(lock)
+    if (raw !== undefined) {
+      const owner = parseLockMetadata(raw)
+      if (Number.isInteger(owner.pid) && owner.pid > 0 && processAlive(owner.pid)) return false
+      if (typeof owner.createdAt === 'number' && Date.now() - owner.createdAt <= LOCK_STALE_MS) return false
     }
     const stale = `${lock}.stale.${process.pid}.${randomUUID()}`
     try {
@@ -127,33 +221,39 @@ function acquireStateLock() {
   const deadline = Date.now() + LOCK_WAIT_MS
   const payload = JSON.stringify({ token: randomUUID(), pid: process.pid, createdAt: Date.now() })
   while (true) {
+    let fd
     try {
-      const fd = openSync(lock, 'wx', 0o600)
-      let stats
-      try {
-        writeSync(fd, payload, null, 'utf8')
-        stats = fstatSync(fd)
-      } finally {
-        try { closeSync(fd) } catch { /* ignore */ }
-      }
-      let released = false
-      return () => {
-        if (released) return
-        released = true
-        try {
-          const current = statSync(lock)
-          if (current.ino !== stats.ino || current.dev !== stats.dev) return
-          if (readFileSync(lock, 'utf8') !== payload) return
-          unlinkSync(lock)
-        } catch {
-          /* Lock already replaced or removed. */
-        }
-      }
+      fd = openSync(lock, 'wx', 0o600)
     } catch (error) {
       if (error?.code !== 'EEXIST') return null
       if (tryStealStaleLock(lock)) continue
       if (Date.now() >= deadline) return null
       Atomics.wait(LOCK_SLEEP, 0, 0, LOCK_RETRY_MS)
+      continue
+    }
+    let stats
+    try {
+      stats = fstatSync(fd)
+      writeSync(fd, payload, null, 'utf8')
+    } catch {
+      try { unlinkSync(lock) } catch { /* ignore */ }
+      try { closeSync(fd) } catch { /* ignore */ }
+      return null
+    }
+    try { closeSync(fd) } catch { /* ignore */ }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      try {
+        const current = lstatSync(lock)
+        if (current.isSymbolicLink() || !current.isFile()) return
+        if (current.ino !== stats.ino || current.dev !== stats.dev) return
+        if (readLockPayload(lock) !== payload) return
+        unlinkSync(lock)
+      } catch {
+        /* Lock already replaced or removed. */
+      }
     }
   }
 }

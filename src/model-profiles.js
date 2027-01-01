@@ -1,6 +1,7 @@
 // Official Codex 0.179.0 model profiles and pinned GPT-6 Responses Lite assets.
 // Profile fields come from codex-rs/models-manager/models.json at rust-v0.179.0.
 
+import * as modelCatalogModule from './model-catalog.js'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
@@ -11,6 +12,10 @@ import {
   isModelCatalogSnapshot,
   MODEL_PROFILES,
 } from './model-catalog.js'
+
+const customModelCatalogMode = typeof modelCatalogModule.customModelCatalogMode === 'function'
+  ? modelCatalogModule.customModelCatalogMode
+  : (options = {}) => (options?.catalogPath !== undefined ? 'replace' : 'overlay')
 export { findModelProfileMatch, MODEL_PROFILES }
 
 export const CLASSIC_MODEL_PROFILE = Object.freeze({
@@ -102,6 +107,10 @@ function catalogOptionsFrom(options = {}) {
   return out
 }
 
+function catalogReplacesBundled(catalogOptions) {
+  return customModelCatalogMode(catalogOptions) === 'replace'
+}
+
 /**
  * Resolve the bundled/custom catalog slug that owns GPT-6 assets for a model.
  * Mirrors official `find_model_from_candidates` longest-prefix and single
@@ -109,9 +118,11 @@ function catalogOptionsFrom(options = {}) {
  */
 export function resolveModelAssetSlug(model, options = {}) {
   if (typeof model !== 'string' || model.length === 0) return undefined
+  const catalogOptions = catalogOptionsFrom(options)
+  const custom = customModelCatalogEntry(model, catalogOptions)
+  if (catalogReplacesBundled(catalogOptions)) return custom?.slug
   const bundled = findModelProfileMatch(model)
   if (bundled !== undefined) return bundled.slug
-  const custom = customModelCatalogEntry(model, catalogOptionsFrom(options))
   if (custom !== undefined) return custom.slug
   return undefined
 }
@@ -119,14 +130,17 @@ export function resolveModelAssetSlug(model, options = {}) {
 export function resolveReviewModelProfile(model, options = {}) {
   const catalogOptions = catalogOptionsFrom(options)
   const custom = customModelCatalogEntry(model, catalogOptions)
-  const bundled = findModelProfileMatch(model)
-  if (custom === undefined && bundled === undefined) {
+  if (custom !== undefined) {
+    return { profile: custom.profile, matchedSlug: custom.slug, synthetic: false }
+  }
+  if (catalogReplacesBundled(catalogOptions)) {
     return { profile: SYNTHETIC_MODEL_PROFILE, matchedSlug: undefined, synthetic: true }
   }
-  const profile = custom === undefined
-    ? bundled.profile
-    : custom.profile
-  return { profile, matchedSlug: custom === undefined ? bundled.slug : custom.slug, synthetic: false }
+  const bundled = findModelProfileMatch(model)
+  if (bundled === undefined) {
+    return { profile: SYNTHETIC_MODEL_PROFILE, matchedSlug: undefined, synthetic: true }
+  }
+  return { profile: bundled.profile, matchedSlug: bundled.slug, synthetic: false }
 }
 
 export function getModelProfile(model, options = {}) {
@@ -134,6 +148,7 @@ export function getModelProfile(model, options = {}) {
   const catalogOptions = catalogOptionsFrom(options)
   const custom = customModelCatalogEntry(model, catalogOptions)
   if (custom !== undefined) return custom.profile
+  if (catalogReplacesBundled(catalogOptions)) return null
   return matchModelProfile(model)
 }
 
@@ -195,7 +210,9 @@ export function tokenBudgetDefaultsFor(model, catalogOptions = undefined) {
   const custom = profile !== null && profile !== undefined && Object.hasOwn(profile, 'tokenBudget')
     ? profile.tokenBudget
     : undefined
-  if (custom === undefined) return staticDefaults
+  if (custom === undefined) {
+    return profile === null && catalogReplacesBundled(catalogOptions) ? undefined : staticDefaults
+  }
   if (custom === null) return undefined
   if (staticDefaults !== undefined) return { ...staticDefaults, ...custom }
   const defaults = asset.defaults ?? {}
@@ -778,8 +795,10 @@ function loadBundledGpt6Assets(slug) {
 export function loadGpt6Assets(model = 'gpt-6.3-astra', options = {}) {
   const requested = typeof model === 'string' && model.length > 0 ? model : 'gpt-6.3-astra'
   const catalogOptions = catalogOptionsFrom(options)
+  const replacesBundled = catalogReplacesBundled(catalogOptions)
   const bundled = findModelProfileMatch(requested)
   const custom = customModelCatalogEntry(requested, catalogOptions)
+  if (replacesBundled && custom === undefined) return undefined
   if (bundled === undefined) {
     if (custom !== undefined) return buildCustomGpt6Assets(custom.profile, custom.slug)
     return loadBundledGpt6Assets(MODEL_PROFILES[requested] !== undefined ? requested : 'gpt-6.3-astra')

@@ -3,6 +3,7 @@
 // environment_context user message, world_state snapshot, and deterministic
 // world-state fragment hashes.
 
+import * as modelCatalogModule from './model-catalog.js'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -63,10 +64,17 @@ import { isSubagentHeader } from './subscription-proxy.js'
 import { lookupSubagentPath, subagentRosterLines } from './subagent-paths.js'
 import * as multiAgentConfigModule from './multi-agent-config.js'
 
+const customModelCatalogMode = typeof modelCatalogModule.customModelCatalogMode === 'function'
+  ? modelCatalogModule.customModelCatalogMode
+  : (options = {}) => (options?.catalogPath !== undefined ? 'replace' : 'overlay')
+
 // HMR can re-import this file while the Host still has the previous
 // multi-agent-config namespace; keep the import link safe and degrade to the
 // default role text when the newer helper is absent.
 const loadMultiAgentConfig = multiAgentConfigModule.loadMultiAgentConfig
+const resolveMultiAgentVersion = typeof multiAgentConfigModule.resolveMultiAgentVersion === 'function'
+  ? multiAgentConfigModule.resolveMultiAgentVersion
+  : undefined
 const applyRoleTextConfig = typeof multiAgentConfigModule.applyRoleTextConfig === 'function'
   ? multiAgentConfigModule.applyRoleTextConfig
   : (text) => text
@@ -97,6 +105,44 @@ function catalogOptionsFor(options = {}) {
   if (typeof options.codexProfile === 'string' && options.codexProfile.length > 0) out.codexProfile = options.codexProfile
   if (options.env !== undefined) out.env = options.env
   return out
+}
+
+function shadowMultiAgentConfigFor(options = {}) {
+  options = options ?? {}
+  const provided = options.multiAgentConfig ?? options.config?.multiAgentConfig
+  if (provided !== undefined) return provided
+  return loadMultiAgentConfig({
+    codexHome: options.codexHome,
+    profile: options.codexProfile,
+    env: options.env ?? process.env,
+    sessionFlagsToml: options.sessionFlagsToml,
+  })
+}
+
+function usesV2RuntimeVersion(version) {
+  return version === 'v2' || version === 'v3'
+}
+
+function shadowEffectiveMultiAgentVersion(model, options = {}) {
+  options = options ?? {}
+  const catalogOptions = catalogOptionsFor(options)
+  const profile = options.modelProfile
+    ?? (options.profile !== null && typeof options.profile === 'object' ? options.profile : undefined)
+    ?? profileFor(model, catalogOptions)
+  const config = shadowMultiAgentConfigFor(options)
+  if (resolveMultiAgentVersion !== undefined) {
+    return resolveMultiAgentVersion(config, profile?.multiAgentVersion)
+  }
+  // HMR fallback when an older multi-agent-config namespace lacks the helper.
+  const selected = typeof profile?.multiAgentVersion === 'string'
+    ? profile.multiAgentVersion.toLowerCase()
+    : undefined
+  if (config?.features?.multiAgentV2 === true || config?.v2?.enabled === true) {
+    return selected === 'v3' ? 'v3' : 'v2'
+  }
+  if (config?.agentsEnabled === false) return 'disabled'
+  if (selected === 'v1' || selected === 'v2' || selected === 'v3' || selected === 'disabled') return selected
+  return config?.features?.multiAgent === false ? 'disabled' : 'v1'
 }
 
 function formatPersistentDeadline(ms) {
@@ -369,11 +415,15 @@ function loadModelCatalogProfiles() {
  */
 export function shadowModelCatalogHashes(options = {}) {
   options = options ?? {}
+  const catalogOptions = catalogOptionsFor(options)
   const modelCatalog = shadowFragmentHash(
     'developer',
     '<model_catalog>\nThe previous spawn_agent model catalog no longer applies.\n</model_catalog>',
   )
-  const visible = pickerVisibleCatalogProfiles(catalogOptionsFor(options))
+  const model = typeof options.model === 'string' && options.model.length > 0 ? options.model : undefined
+  const v2Runtime = usesV2RuntimeVersion(shadowEffectiveMultiAgentVersion(model, options))
+  const visible = pickerVisibleCatalogProfiles(catalogOptions)
+    .filter(({ profile }) => !v2Runtime || profile.multiAgentVersion !== 'disabled')
     .map(({ slug, profile }) => ({ slug, ...profile }))
     .slice(0, 16)
   let listing
@@ -444,6 +494,10 @@ export function shadowCompHash(model, options = {}) {
   if (typeof customEntry?.profile?.compHash === 'string' && customEntry.profile.compHash.length > 0) {
     return customEntry.profile.compHash
   }
+  if (customModelCatalogMode(catalogOptions) === 'replace') {
+    const profile = profileFor(model, catalogOptions)
+    return typeof profile?.compHash === 'string' && profile.compHash.length > 0 ? profile.compHash : null
+  }
   const profiles = loadModelCatalogProfiles()
   const entry = profiles[model]
   if (typeof entry?.compHash === 'string' && entry.compHash.length > 0) return entry.compHash
@@ -451,15 +505,7 @@ export function shadowCompHash(model, options = {}) {
 }
 
 export function shadowMultiAgentVersion(model, options = {}) {
-  options = options ?? {}
-  const catalogOptions = catalogOptionsFor(options)
-  const customEntry = customModelCatalogEntry(model, catalogOptions)
-  if (customEntry !== undefined) {
-    return customEntry.profile?.multiAgentVersion === 'v2' ? 'v2' : 'v1'
-  }
-  const entry = loadModelCatalogProfiles()[model]
-  const version = entry?.multiAgentVersion ?? profileFor(model, catalogOptions)?.multiAgentVersion
-  return version === 'v2' ? 'v2' : 'v1'
+  return shadowEffectiveMultiAgentVersion(model, options)
 }
 
 export function shadowRetainedRevision(seed) {
@@ -672,7 +718,11 @@ export function buildInitialShadowContext(options = {}) {
   const noEnvironment = options.noEnvironment === true
     || options.environmentUnavailable === true
     || (Array.isArray(environmentIds) && !environmentIds.includes('local'))
-  const multiAgentVersion = shadowMultiAgentVersion(model, catalogOptions)
+  const multiAgentVersion = shadowMultiAgentVersion(model, {
+    ...catalogOptions,
+    multiAgentConfig,
+    modelProfile: profile,
+  })
   let subagents = options.subagents
   if (subagents === undefined) {
     subagents = subagentRosterLines([options.agentId, sessionId], { multiAgentVersion })
@@ -798,11 +848,13 @@ export function buildInitialShadowContext(options = {}) {
   const catalog = shadowModelCatalogHashes({
     exposeSpawnAgentServiceTier: options.exposeSpawnAgentServiceTier === true,
     ...catalogOptions,
+    model,
+    multiAgentConfig,
   })
   const responsesLite = profile?.useResponsesLite === true
   const legacyRliteSurface = responsesLite
     && !isReview
-    && profile?.multiAgentVersion === 'v2'
+    && usesV2RuntimeVersion(multiAgentVersion)
     && options.legacyRliteSurface === true
   let rliteAssets
   let rliteUsageHintHash
@@ -980,7 +1032,7 @@ export function buildInitialShadowContext(options = {}) {
     })
   }
   initialResponseItems.push(developerMessage)
-  if (responsesLite && profile?.multiAgentVersion === 'v2' && !isReview && !legacyRliteSurface) {
+  if (responsesLite && usesV2RuntimeVersion(multiAgentVersion) && !isReview && !legacyRliteSurface) {
     const defaultRole = isSubagent ? (rliteAssets?.roleSubagent ?? '') : (rliteAssets?.roleRoot ?? '')
     const roleBase = (isSubagent ? multiAgentConfig.v2.subagentUsageHintText : multiAgentConfig.v2.rootAgentUsageHintText)
       ?? applyRoleTextConfig(defaultRole, multiAgentConfig)

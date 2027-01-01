@@ -402,7 +402,7 @@ async function registerGitMetadataEntry(entryPath, roots, add) {
 
 async function collectNestedGitEntries(workspaceRoots) {
   const entries = []
-  let budget = NESTED_GIT_SCAN_BUDGET
+  const truncatedRoots = []
   for (const root of workspaceRoots) {
     if (root === '/' || root === '/tmp') continue
     let rootInfo
@@ -412,12 +412,20 @@ async function collectNestedGitEntries(workspaceRoots) {
       continue
     }
     if (!rootInfo.isDirectory()) continue
+    // The budget bounds directory scans only: a workspace with thousands of
+    // regular files must still have its nested `.git` entries discovered.
+    let budget = NESTED_GIT_SCAN_BUDGET
     const queue = [{ dir: root, depth: 0 }]
     let cursor = 0
-    while (cursor < queue.length && budget > 0) {
+    let truncated = false
+    while (cursor < queue.length) {
+      if (budget <= 0) {
+        truncated = true
+        break
+      }
       const { dir, depth } = queue[cursor]
       cursor += 1
-      if (depth >= NESTED_GIT_SCAN_MAX_DEPTH) continue
+      budget -= 1
       let children
       try {
         children = await readdir(dir, { withFileTypes: true })
@@ -425,8 +433,6 @@ async function collectNestedGitEntries(workspaceRoots) {
         continue
       }
       for (const child of children) {
-        if (budget <= 0) break
-        budget -= 1
         const name = child.name
         if (dir === root && PROTECTED_METADATA_PATHS.some((expected) => metadataNameMatches(name, expected))) {
           continue
@@ -436,11 +442,18 @@ async function collectNestedGitEntries(workspaceRoots) {
           continue
         }
         if (child.isSymbolicLink() || !child.isDirectory()) continue
+        if (depth + 1 > NESTED_GIT_SCAN_MAX_DEPTH) {
+          // Unscanned subdirectories may contain `.git` gitfiles; callers
+          // fail closed for targets inside a truncated root.
+          truncated = true
+          continue
+        }
         queue.push({ dir: join(dir, name), depth: depth + 1 })
       }
     }
+    if (truncated) truncatedRoots.push(root)
   }
-  return entries
+  return { entries, truncatedRoots }
 }
 
 function dedupeContainedRoots(roots) {
@@ -475,22 +488,200 @@ async function protectedMetadataContext(policy) {
     }
   }
   // Nested repositories/submodule checkouts inside the project roots.
-  for (const entry of await collectNestedGitEntries(workspaceRoots)) {
+  const { entries, truncatedRoots } = await collectNestedGitEntries(workspaceRoots)
+  for (const entry of entries) {
     await registerGitMetadataEntry(entry, writableRoots, add)
   }
   return {
     workspaceRoots,
+    tempRoots,
+    writableRoots,
     protectedRoots: dedupeContainedRoots(protectedRoots),
+    truncatedRoots,
   }
 }
 
-function hasNestedGitComponent(workspaceRoots, canonical) {
-  for (const root of workspaceRoots) {
+function hasNestedGitComponent(writableRoots, canonical) {
+  for (const root of writableRoots) {
     if (canonical === root || !isInside(root, canonical)) continue
     const rel = relative(root, canonical)
     if (rel.length === 0 || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue
     for (const part of rel.split(sep)) {
       if (metadataNameMatches(part, '.git')) return true
+    }
+  }
+  return false
+}
+
+// Resolve the gitdir and commondir targets referenced by a `.git` entry
+// without applying the writable-root exclusions used for registration. The
+// caller decides whether the target contains a path it is inspecting.
+async function gitEntryMetadataTargets(entryPath) {
+  const canonical = await canonicalMetadataPath(entryPath)
+  let info
+  try {
+    info = await lstat(canonical)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return []
+    throw metadataInspectionError(canonical)
+  }
+  const targets = []
+  if (info.isFile()) {
+    const raw = await readGitdirPointer(canonical)
+    if (raw === undefined) return []
+    let gitdir
+    try {
+      gitdir = await canonicalPathForComparison(resolve(dirname(entryPath), raw))
+    } catch {
+      throw metadataInspectionError(raw)
+    }
+    targets.push(gitdir)
+    let commonRaw
+    try {
+      commonRaw = await readCommondirPointer(gitdir)
+    } catch {
+      commonRaw = undefined
+    }
+    if (commonRaw !== undefined) {
+      try {
+        const commonDir = await canonicalPathForComparison(resolve(gitdir, commonRaw))
+        if (commonDir !== gitdir) targets.push(commonDir)
+      } catch {
+        // Unresolvable commondir targets protect the gitdir above only.
+      }
+    }
+  } else if (info.isDirectory()) {
+    let commonRaw
+    try {
+      commonRaw = await readCommondirPointer(canonical)
+    } catch {
+      commonRaw = undefined
+    }
+    if (commonRaw !== undefined) {
+      try {
+        const commonDir = await canonicalPathForComparison(resolve(canonical, commonRaw))
+        if (commonDir !== canonical) targets.push(commonDir)
+      } catch {
+        // Ignore unresolvable commondir targets for the nearby scan.
+      }
+    }
+  }
+  return targets
+}
+
+async function hasGitdirMarker(path) {
+  try {
+    const info = await lstat(join(path, 'HEAD'))
+    return info.isFile()
+  } catch {
+    return false
+  }
+}
+
+async function collectNearbyGitEntries(gitdirCandidate, tempRoot) {
+  const entries = []
+  const seen = new Set()
+  const addIfPresent = async (entry) => {
+    if (seen.has(entry)) return
+    try {
+      await lstat(entry)
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return
+      // Other errors are handled when the entry is inspected.
+    }
+    seen.add(entry)
+    entries.push(entry)
+  }
+  const parent = dirname(gitdirCandidate)
+  if (isInside(tempRoot, parent)) await addIfPresent(join(parent, '.git'))
+  if (isInside(tempRoot, gitdirCandidate)) await addIfPresent(join(gitdirCandidate, '.git'))
+  if (parent === tempRoot && tempRoot === '/tmp') {
+    // Never recursively scan the shared /tmp root. Only look for sibling
+    // worktrees directly under /tmp when the candidate itself looks like a
+    // gitdir (has a HEAD file).
+    if (!(await hasGitdirMarker(gitdirCandidate))) return entries
+    let children
+    try {
+      children = await readdir(tempRoot, { withFileTypes: true })
+    } catch {
+      return entries
+    }
+    for (const child of children) {
+      if (child.isSymbolicLink() || !child.isDirectory()) continue
+      const childDir = join(tempRoot, child.name)
+      if (childDir === gitdirCandidate) continue
+      const entry = join(childDir, '.git')
+      try {
+        const info = await lstat(entry)
+        if (info.isFile()) {
+          if (!seen.has(entry)) {
+            seen.add(entry)
+            entries.push(entry)
+          }
+        }
+      } catch {
+        // Missing/unreadable sibling worktrees are skipped.
+      }
+    }
+    return entries
+  }
+  const scanRoots = []
+  if (isInside(tempRoot, parent) && (parent !== tempRoot || tempRoot !== '/tmp')) scanRoots.push(parent)
+  for (const root of scanRoots) {
+    const result = await collectNestedGitEntries([root])
+    for (const entry of result.entries) {
+      if (!seen.has(entry)) {
+        seen.add(entry)
+        entries.push(entry)
+      }
+    }
+  }
+  return entries
+}
+
+// A nested `.git` file under a temp root can point at a sibling directory
+// whose name has no `.git` component. Scan only the directory neighborhood of
+// each ancestor that could be the gitdir target, rather than the whole temp
+// root.
+async function isTempRootGitdirTarget(canonical, context) {
+  const { tempRoots, workspaceRoots, writableRoots } = context
+  if (workspaceRoots.some((root) => isInside(root, canonical))) return false
+  for (const tempRoot of tempRoots) {
+    if (canonical === tempRoot || !isInside(tempRoot, canonical)) continue
+    const candidateDirs = []
+    const seenDirs = new Set()
+    const addDir = (dir) => {
+      if (dir === tempRoot || !isInside(tempRoot, dir) || seenDirs.has(dir)) return
+      seenDirs.add(dir)
+      candidateDirs.push(dir)
+    }
+    try {
+      const info = await lstat(canonical)
+      if (info.isDirectory()) addDir(canonical)
+    } catch {
+      // Missing targets still inspect their ancestor directories.
+    }
+    let dir = dirname(canonical)
+    while (dir !== tempRoot && isInside(tempRoot, dir)) {
+      addDir(dir)
+      const parent = dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+    for (const gitdirCandidate of candidateDirs) {
+      const entries = await collectNearbyGitEntries(gitdirCandidate, tempRoot)
+      for (const entry of entries) {
+        let targets
+        try {
+          targets = await gitEntryMetadataTargets(entry)
+        } catch {
+          continue
+        }
+        for (const target of targets) {
+          if (containsWritableRoot(target, writableRoots)) continue
+          if (isInside(target, canonical)) return true
+        }
+      }
     }
   }
   return false
@@ -539,9 +730,19 @@ async function isHardlinkedToProtectedRoots(canonical, protectedRoots) {
 }
 
 async function isProtectedCanonicalTarget(policy, canonical) {
-  const { workspaceRoots, protectedRoots } = await protectedMetadataContext(policy)
+  const context = await protectedMetadataContext(policy)
+  const { writableRoots, protectedRoots, truncatedRoots } = context
   if (protectedRoots.some((protectedPath) => isInside(protectedPath, canonical))) return true
-  if (hasNestedGitComponent(workspaceRoots, canonical)) return true
+  if (hasNestedGitComponent(writableRoots, canonical)) return true
+  // If the nested `.git` scan could not prove completeness, fail closed for
+  // targets inside the truncated root instead of letting gitdir targets slip
+  // through.
+  if (truncatedRoots.some((root) => isInside(root, canonical))) return true
+  try {
+    if (await isTempRootGitdirTarget(canonical, context)) return true
+  } catch {
+    throw new Error('cannot inspect protected metadata: temp-root gitdir scan failed')
+  }
   return isHardlinkedToProtectedRoots(canonical, protectedRoots)
 }
 
