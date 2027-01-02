@@ -2168,6 +2168,12 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.25 系统性代码审查 Important 修复验收（2027-01-02）：
+  - **流式**：added-only tool-call 收尾（function_call/custom_tool_call/tool_search_call，保留流式参数）；关闭索引 identityRelation 语义修正（匿名→带身份正常产出、带身份→匿名幂等）。
+  - **Web/安全**：`web_search` 图片 URL 复用 `webUrlRejectionReason` 私网/loopback/元数据/`.internal`/`.local` 门禁；对话图片 handle 匹配 Codex 包装标签（name/codexClientPath/imageHostPath/只读路径）；image-only 标题与 `image:null` 修复；policy 可写根内 symlink 目录的嵌套 git 扫描（环检测/预算）+ temp-root sibling worktree `.git` 指针扫描修复元数据绕过，外部 symlink 有界扫描不锁死整个工作区；PNG 尺寸/像素/IDAT 上限 + `inflateSync` `maxOutputLength`（含 Adam7）。
+  - **运行时/清理**：sidecar stale lock `.steal` 守卫 + inode 复核；`clearForkHistoryForSessions` 清理 fork-history 内存缓存；`subagent-proxies.json` 清理上限 4 MiB（保留未知字段）；`await hostMcpBridgeReady` catch；bridge-settings HMR 回退环境键集合对齐。
+  - **发布/工具链**：`pack-npm.mjs` symlink/仓库范围拒绝 + staging marker/`--force`；`release-github.mjs` 双 alias 目标回退保护；`codex-official-mcp-parity.js` 使用 `harness-utils` 隔离 profile/work root、进程组/信号清理、支持 `CODEX_OFFICIAL_ARCHIVE`。
+  - **验证**：0.3.0-rc.3/0.4.0-rc.1/0.4.0-rc.2 均 1967 pass + 1 explicit skip；0.4.1-alpha.2 1968/1968 PASS；四宿主矩阵 90/90+1/1；四宿主 mock E2E 3/3；官方 parity 与 MCP parity PASS。新增 `tests/r16-*.test.js` 7 个文件与 r13-release 2 项回归。
 - 0.2.24 目标模式细节打磨验收（2027-01-01）：
   - **B-IMG-1**：`provider-entry` 通过 sessionController/subagents prompt 的 async-local 会话作用域 + 准入时预设解析修复混合 roster 下 Codex 内联图片准入；工具 initiator 归属；显式 scope 优先；真实宿主 AttachmentStore 探针三宿主通过；新增 11 项测试。
   - **会话永久删除清理**：监听 `workspace/session-deleted`，清理内存与 durable sidecar（context/compaction/goal/code-mode/MCP/subagent paths/spawned settings/fork snapshot+alias/subagent-proxies），别名扩展与存活 root 保护，跨进程 settings 合并删除；`agent/disposed` 清理 image-plan 节流表；不使用不可靠的 `api-session/removed`；新增 6 项测试。0.3 无该事件（可选兼容），hooks/compaction response 等 sidecar 仍依赖 TTL/容量。

@@ -989,3 +989,60 @@ test('--move-alias refuses to move the Codex baseline alias backwards to an olde
   assert.match(`${older.stdout}\n${older.stderr}`, /backwards|older|descendant|newer/i)
   assert.equal(remoteTagCommit(fixture, 'codex-v0.179.0'), fixture.releaseCommit)
 })
+
+test('--move-alias checks both local and remote alias targets when they diverge (local old, remote new)', (t) => {
+  const fixture = makeFixture(t)
+  const aliasTag = `codex-v${fixture.oldCodex}`
+  // Build a newer 0.2.23 release commit on a side branch and move origin's
+  // alias there, while the local alias still points at the old 0.2.21 baseline.
+  git(fixture.repo, 'checkout', '-q', '-b', 'future')
+  writeFileSync(join(fixture.repo, 'package.json'), packageJson('0.2.23', fixture.oldCodex))
+  git(fixture.repo, 'add', 'package.json')
+  git(fixture.repo, 'commit', '-q', '-m', 'release: 0.2.23')
+  const futureCommit = git(fixture.repo, 'rev-parse', 'HEAD')
+  git(fixture.repo, 'tag', '-f', '-a', aliasTag, '-m', 'newer remote alias', futureCommit)
+  git(fixture.repo, 'push', '-q', '-f', 'origin', `refs/tags/${aliasTag}`)
+  git(fixture.repo, 'checkout', '-q', 'main')
+  git(fixture.repo, 'tag', '-f', '-a', aliasTag, '-m', 'old local alias', fixture.baseHead)
+  assert.equal(git(fixture.repo, 'rev-parse', `refs/tags/${aliasTag}^{commit}`), fixture.baseHead)
+  assert.equal(remoteTagCommit(fixture, aliasTag), futureCommit)
+
+  const result = runRelease(fixture, [
+    fixture.version, '--execute', '--move-alias', '--npm-sha1', NPM_SHA1, '--npm-tarball', NPM_TARBALL, '--date', '2027-01-02',
+  ])
+  assert.notEqual(result.status, 0, `expected split-state refusal, got:\n${result.stdout}\n${result.stderr}`)
+  assert.match(`${result.stdout}\n${result.stderr}`, /backwards|older|descendant|newer/i)
+  // No release mutation, remote alias not moved backwards, and no force push.
+  assert.equal(remoteTagCommit(fixture, aliasTag), futureCommit)
+  assert.equal(git(fixture.repo, 'rev-parse', `refs/tags/${aliasTag}^{commit}`), fixture.baseHead)
+  assert.equal(git(fixture.repo, 'tag', '-l', `v${fixture.version}`), '')
+  assert.equal(remoteTagCommit(fixture, `v${fixture.version}`), null)
+  assert.equal(readState(fixture).calls.length, 0)
+  assert.equal(gitLogLines(fixture).some((line) => line.includes('force-with-lease')), false)
+})
+
+test('--move-alias allows a forward move when the local alias is newer than the remote alias', (t) => {
+  const fixture = makeFixture(t)
+  const aliasTag = `codex-v${fixture.oldCodex}`
+  // Local alias points at the newer 0.2.22 release; origin still points at the
+  // older 0.2.21 baseline. Moving both forward to 0.2.23 must still work.
+  git(fixture.repo, 'tag', '-f', '-a', aliasTag, '-m', 'local new alias', fixture.releaseCommit)
+  assert.equal(git(fixture.repo, 'rev-parse', `refs/tags/${aliasTag}^{commit}`), fixture.releaseCommit)
+  assert.equal(remoteTagCommit(fixture, aliasTag), fixture.baseHead)
+
+  writeFileSync(join(fixture.repo, 'package.json'), packageJson('0.2.23', fixture.oldCodex))
+  writeFileSync(join(fixture.repo, 'README.md'), readme('0.2.23'))
+  git(fixture.repo, 'add', 'package.json', 'README.md')
+  git(fixture.repo, 'commit', '-q', '-m', 'release: 0.2.23')
+  const targetCommit = git(fixture.repo, 'rev-parse', 'HEAD')
+  git(fixture.repo, 'push', '-q', 'origin', 'main')
+
+  const result = runRelease(fixture, [
+    '0.2.23', '--execute', '--move-alias', '--no-docs', '--npm-sha1', NPM_SHA1, '--npm-tarball', NPM_TARBALL, '--date', '2027-01-02',
+  ])
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+  assert.equal(remoteTagCommit(fixture, aliasTag), targetCommit)
+  assert.equal(remoteTagCommit(fixture, 'v0.2.23'), targetCommit)
+  assert.equal(git(fixture.repo, 'rev-parse', `refs/tags/${aliasTag}^{commit}`), targetCommit)
+  assert.equal(readState(fixture).releases[aliasTag].name, `Codex CLI v${fixture.oldCodex} — 兼容基线（最新插件 v0.2.23）`)
+})

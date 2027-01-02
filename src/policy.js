@@ -400,9 +400,84 @@ async function registerGitMetadataEntry(entryPath, roots, add) {
   }
 }
 
-async function collectNestedGitEntries(workspaceRoots) {
+async function addDirectGitEntry(targetDir, entries) {
+  const entry = join(targetDir, '.git')
+  try {
+    const info = await lstat(entry)
+    if (info.isFile() || info.isDirectory() || info.isSymbolicLink()) entries.push(entry)
+  } catch {
+    // No readable `.git` entry at this target.
+  }
+}
+
+const EXTERNAL_SYMLINK_GIT_SCAN_BUDGET = 512
+
+// Bounded direct/nearby scan for directory symlinks that leave the workspace
+// traversal. It discovers a repo rooted at the target and immediate child
+// worktrees without consuming the workspace budget or marking the workspace
+// truncated (a benign large external directory must not lock out the project).
+async function collectExternalSymlinkGitEntries(targetDir, entries) {
+  await addDirectGitEntry(targetDir, entries)
+  let children
+  try {
+    children = await readdir(targetDir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  let scanned = 0
+  for (const child of children) {
+    if (scanned >= EXTERNAL_SYMLINK_GIT_SCAN_BUDGET) break
+    if (!child.isDirectory()) continue
+    scanned += 1
+    await addDirectGitEntry(join(targetDir, child.name), entries)
+  }
+}
+
+// Direct child worktree `.git` entries under a directory (bounded). Used to
+// discover temp-root linked worktrees whose gitdir points into a workspace
+// without scanning the entire shared temp root.
+async function directWorktreeGitEntries(dir, limit = EXTERNAL_SYMLINK_GIT_SCAN_BUDGET) {
+  const entries = []
+  let children
+  try {
+    children = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return entries
+  }
+  let scanned = 0
+  for (const child of children) {
+    if (scanned >= limit) break
+    if (!child.isDirectory() && !child.isSymbolicLink()) continue
+    let childDir
+    if (child.isSymbolicLink()) {
+      try {
+        const target = await canonicalPathForComparison(join(dir, child.name))
+        const info = await lstat(target)
+        if (!info.isDirectory()) continue
+        childDir = target
+      } catch {
+        continue
+      }
+    } else {
+      childDir = join(dir, child.name)
+    }
+    scanned += 1
+    const entry = join(childDir, '.git')
+    try {
+      const info = await lstat(entry)
+      if (info.isFile()) entries.push(entry)
+    } catch {
+      // Sibling directory without a `.git` worktree pointer.
+    }
+  }
+  return entries
+}
+
+async function collectNestedGitEntries(workspaceRoots, options = {}) {
   const entries = []
   const truncatedRoots = []
+  const traversalRoots = options.traversalRoots ?? workspaceRoots
+  const skipRoots = new Set(options.skipRoots ?? [])
   for (const root of workspaceRoots) {
     if (root === '/' || root === '/tmp') continue
     let rootInfo
@@ -412,10 +487,17 @@ async function collectNestedGitEntries(workspaceRoots) {
       continue
     }
     if (!rootInfo.isDirectory()) continue
+    let canonicalRoot = root
+    try {
+      canonicalRoot = await canonicalPathForComparison(root)
+    } catch {
+      // Keep the normalized root when canonicalization races with deletion.
+    }
     // The budget bounds directory scans only: a workspace with thousands of
     // regular files must still have its nested `.git` entries discovered.
     let budget = NESTED_GIT_SCAN_BUDGET
-    const queue = [{ dir: root, depth: 0 }]
+    const visitedDirs = new Set([canonicalRoot])
+    const queue = [{ dir: canonicalRoot, depth: 0 }]
     let cursor = 0
     let truncated = false
     while (cursor < queue.length) {
@@ -434,21 +516,55 @@ async function collectNestedGitEntries(workspaceRoots) {
       }
       for (const child of children) {
         const name = child.name
-        if (dir === root && PROTECTED_METADATA_PATHS.some((expected) => metadataNameMatches(name, expected))) {
+        if (dir === canonicalRoot && PROTECTED_METADATA_PATHS.some((expected) => metadataNameMatches(name, expected))) {
           continue
         }
         if (metadataNameMatches(name, '.git')) {
           entries.push(join(dir, name))
           continue
         }
-        if (child.isSymbolicLink() || !child.isDirectory()) continue
+        const childPath = join(dir, name)
+        if (child.isSymbolicLink()) {
+          let target
+          try {
+            target = await canonicalPathForComparison(childPath)
+          } catch {
+            continue
+          }
+          let targetInfo
+          try {
+            targetInfo = await lstat(target)
+          } catch {
+            continue
+          }
+          if (!targetInfo.isDirectory()) continue
+          // Only an internal symlink consumes the workspace traversal budget.
+          // External targets (shared temp roots, sibling workspaces, other
+          // directories) use a bounded direct/nearby scan and never truncate
+          // the workspace scan.
+          if (!isInside(canonicalRoot, target)) {
+            await collectExternalSymlinkGitEntries(target, entries)
+            continue
+          }
+          if (visitedDirs.has(target)) continue
+          if (depth + 1 > NESTED_GIT_SCAN_MAX_DEPTH) {
+            truncated = true
+            continue
+          }
+          visitedDirs.add(target)
+          queue.push({ dir: target, depth: depth + 1 })
+          continue
+        }
+        if (!child.isDirectory()) continue
         if (depth + 1 > NESTED_GIT_SCAN_MAX_DEPTH) {
           // Unscanned subdirectories may contain `.git` gitfiles; callers
           // fail closed for targets inside a truncated root.
           truncated = true
           continue
         }
-        queue.push({ dir: join(dir, name), depth: depth + 1 })
+        if (visitedDirs.has(childPath)) continue
+        visitedDirs.add(childPath)
+        queue.push({ dir: childPath, depth: depth + 1 })
       }
     }
     if (truncated) truncatedRoots.push(root)
@@ -488,7 +604,10 @@ async function protectedMetadataContext(policy) {
     }
   }
   // Nested repositories/submodule checkouts inside the project roots.
-  const { entries, truncatedRoots } = await collectNestedGitEntries(workspaceRoots)
+  const { entries, truncatedRoots } = await collectNestedGitEntries(workspaceRoots, {
+    traversalRoots: writableRoots,
+    skipRoots: tempRoots,
+  })
   for (const entry of entries) {
     await registerGitMetadataEntry(entry, writableRoots, add)
   }
@@ -578,7 +697,7 @@ async function hasGitdirMarker(path) {
   }
 }
 
-async function collectNearbyGitEntries(gitdirCandidate, tempRoot) {
+async function collectNearbyGitEntries(gitdirCandidate, tempRoot, traversalRoots) {
   const entries = []
   const seen = new Set()
   const addIfPresent = async (entry) => {
@@ -607,8 +726,27 @@ async function collectNearbyGitEntries(gitdirCandidate, tempRoot) {
       return entries
     }
     for (const child of children) {
-      if (child.isSymbolicLink() || !child.isDirectory()) continue
-      const childDir = join(tempRoot, child.name)
+      let childDir
+      if (child.isSymbolicLink()) {
+        let target
+        try {
+          target = await canonicalPathForComparison(join(tempRoot, child.name))
+        } catch {
+          continue
+        }
+        let targetInfo
+        try {
+          targetInfo = await lstat(target)
+        } catch {
+          continue
+        }
+        if (!targetInfo.isDirectory()) continue
+        childDir = target
+      } else if (child.isDirectory()) {
+        childDir = join(tempRoot, child.name)
+      } else {
+        continue
+      }
       if (childDir === gitdirCandidate) continue
       const entry = join(childDir, '.git')
       try {
@@ -628,7 +766,10 @@ async function collectNearbyGitEntries(gitdirCandidate, tempRoot) {
   const scanRoots = []
   if (isInside(tempRoot, parent) && (parent !== tempRoot || tempRoot !== '/tmp')) scanRoots.push(parent)
   for (const root of scanRoots) {
-    const result = await collectNestedGitEntries([root])
+    const result = await collectNestedGitEntries([root], {
+      traversalRoots,
+      skipRoots: [tempRoot],
+    })
     for (const entry of result.entries) {
       if (!seen.has(entry)) {
         seen.add(entry)
@@ -645,7 +786,45 @@ async function collectNearbyGitEntries(gitdirCandidate, tempRoot) {
 // root.
 async function isTempRootGitdirTarget(canonical, context) {
   const { tempRoots, workspaceRoots, writableRoots } = context
-  if (workspaceRoots.some((root) => isInside(root, canonical))) return false
+  const containingWorkspaces = workspaceRoots.filter((root) => isInside(root, canonical))
+  if (containingWorkspaces.length > 0) {
+    // A linked worktree can live under a temp root while its gitdir lives in
+    // a workspace (workspace-write). Scan bounded direct worktree siblings
+    // near the workspace root (and temp-root direct children when the
+    // workspace is outside the temp roots), but never recursively sweep /tmp.
+    const candidateDirs = new Set()
+    for (const tempRoot of tempRoots) {
+      for (const wsRoot of containingWorkspaces) {
+        if (!isInside(tempRoot, wsRoot)) continue
+        // The immediate parent of the workspace root is the closest place
+        // where sibling temporary worktrees are created (e.g. /tmp/<id>/wt).
+        const parent = dirname(wsRoot)
+        if (parent !== wsRoot && isInside(tempRoot, parent)) {
+          if (parent === tempRoot) candidateDirs.add(tempRoot)
+          else candidateDirs.add(parent)
+        }
+      }
+    }
+    if (candidateDirs.size === 0) {
+      for (const tempRoot of tempRoots) candidateDirs.add(tempRoot)
+    }
+    for (const dir of candidateDirs) {
+      const worktreeEntries = await directWorktreeGitEntries(dir)
+      for (const entry of worktreeEntries) {
+        let targets
+        try {
+          targets = await gitEntryMetadataTargets(entry)
+        } catch {
+          continue
+        }
+        for (const target of targets) {
+          if (containsWritableRoot(target, writableRoots)) continue
+          if (isInside(target, canonical)) return true
+        }
+      }
+    }
+    return false
+  }
   for (const tempRoot of tempRoots) {
     if (canonical === tempRoot || !isInside(tempRoot, canonical)) continue
     const candidateDirs = []
@@ -669,7 +848,7 @@ async function isTempRootGitdirTarget(canonical, context) {
       dir = parent
     }
     for (const gitdirCandidate of candidateDirs) {
-      const entries = await collectNearbyGitEntries(gitdirCandidate, tempRoot)
+      const entries = await collectNearbyGitEntries(gitdirCandidate, tempRoot, writableRoots)
       for (const entry of entries) {
         let targets
         try {

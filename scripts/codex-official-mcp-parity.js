@@ -7,26 +7,19 @@
 // canonicalized. Every other key and string is compared verbatim.
 
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readlinkSync } from 'node:fs'
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { homedir, tmpdir } from 'node:os'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { mkdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startMockGateway } from './mock-responses-gateway.js'
+import { createIsolatedWorkRoot, prepareProfileDirectory, verifyProfileResolution } from './harness-utils.js'
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
-const sourceProfile = resolve(process.env.CODEX_MOCK_PROFILE || join(homedir(), '.dsh', 'profiles', 'codesdk'))
 const sdkDrive = join(root, 'scripts', 'sdk-drive.js')
 const mockMcpServer = join(root, 'scripts', 'mock-mcp-server.js')
 const mockMcpParityServer = join(root, 'scripts', 'mock-mcp-parity-server.js')
 const PACKAGE_SPECIFIER = '@local/dsh-codex-replica'
-const REQUIRED_BUNDLES = [
-  '@deepseek-ai/dsh-base',
-  '@deepseek-ai/dsh-sdk-app',
-  '@deepseek-ai/dsh-sdk-preset',
-  PACKAGE_SPECIFIER,
-]
 
 function harnessTimeZone() {
   try {
@@ -51,40 +44,71 @@ function harnessTimeZone() {
 const HARNESS_TIME_ZONE = harnessTimeZone()
 
 const SAFE_ENV_KEYS = ['PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SHELL', 'TERM', 'USER', 'LOGNAME', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR']
+const IS_WINDOWS = process.platform === 'win32'
 
 function fail(message) {
   throw new Error(message)
 }
 
-async function pathExists(path) {
-  try {
-    await stat(path)
-    return true
-  } catch (error) {
-    if (error?.code === 'ENOENT') return false
-    throw error
-  }
-}
-
 function resolveOfficialBinary(workRoot) {
   if (process.env.CODEX_OFFICIAL_BIN) return process.env.CODEX_OFFICIAL_BIN
-  const candidates = [
-    join(homedir(), 'codex-docker', 'downloads', 'codex-0.179.0-linux-x64.tgz'),
-    '/home/dsh/codex-docker/downloads/codex-0.179.0-linux-x64.tgz',
-  ]
-  for (const archive of candidates) {
+  const archives = []
+  if (process.env.CODEX_OFFICIAL_ARCHIVE) archives.push(resolve(process.env.CODEX_OFFICIAL_ARCHIVE))
+  archives.push(join(homedir(), 'codex-docker', 'downloads', 'codex-0.179.0-linux-x64.tgz'))
+  const failures = []
+  for (const archive of archives) {
     try {
       const target = join(workRoot, 'official')
       mkdirSync(target, { recursive: true })
       execFileSync('tar', ['-xzf', archive, '-C', target, '--strip-components=1'], { stdio: 'ignore' })
       return join(target, 'vendor', 'x86_64-unknown-linux-musl', 'bin', 'codex')
-    } catch {
+    } catch (error) {
+      failures.push(`${archive}: ${error?.message ?? error}`)
       // Try the next candidate.
     }
   }
-  const fixed = '/tmp/codex-official-0179/package/vendor/x86_64-unknown-linux-musl/bin/codex'
-  if (existsSync(fixed)) return fixed
-  fail('official Codex 0.179.0 binary not found; set CODEX_OFFICIAL_BIN or provide /home/dsh/codex-docker/downloads/codex-0.179.0-linux-x64.tgz')
+  fail(`official Codex 0.179.0 binary not found; set CODEX_OFFICIAL_BIN, set CODEX_OFFICIAL_ARCHIVE, or place codex-0.179.0-linux-x64.tgz under ~/codex-docker/downloads/ (${failures.join('; ')})`)
+}
+
+function killProcessTree(child, signal) {
+  if (!child) return false
+  if (!IS_WINDOWS && typeof child.pid === 'number') {
+    try { process.kill(-child.pid, signal); return true } catch (error) { if (error?.code !== 'ESRCH') { /* fallback */ } }
+  }
+  try { child.kill(signal); return true } catch { return false }
+}
+
+function reapProcessGroup(child) {
+  if (IS_WINDOWS || !child || typeof child.pid !== 'number') return
+  try { process.kill(-child.pid, 'SIGKILL') } catch { /* gone */ }
+}
+
+function waitForChildClose(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+  return new Promise((resolvePromise) => {
+    let settled = false
+    let timer
+    const finish = () => {
+      if (settled) return
+      settled = true
+      if (timer !== undefined) clearTimeout(timer)
+      child.removeListener('close', finish)
+      resolvePromise()
+    }
+    timer = setTimeout(finish, timeoutMs)
+    child.once('close', finish)
+  })
+}
+
+async function terminateProcessTree(child, graceMs = 500) {
+  if (!child || typeof child.pid !== 'number' || child.exitCode !== null || child.signalCode !== null) {
+    reapProcessGroup(child)
+    return
+  }
+  killProcessTree(child, 'SIGTERM')
+  await waitForChildClose(child, graceMs)
+  if (child.exitCode === null && child.signalCode === null) killProcessTree(child, 'SIGKILL')
+  reapProcessGroup(child)
 }
 
 function parseArgs(argv) {
@@ -120,8 +144,34 @@ function buildBaseEnv({ home, codexHome, dshHome, modal }) {
   return env
 }
 
+const activeResources = { child: undefined, gateway: undefined, workRoot: undefined, keep: false }
+let signalExitScheduled = false
+
+function handleTerminationSignal(signal) {
+  if (signalExitScheduled) return
+  signalExitScheduled = true
+  killProcessTree(activeResources.child, 'SIGTERM')
+  try { activeResources.gateway?.close?.() } catch { /* best effort */ }
+  setTimeout(() => {
+    killProcessTree(activeResources.child, 'SIGKILL')
+    reapProcessGroup(activeResources.child)
+    if (activeResources.workRoot !== undefined && !activeResources.keep) {
+      try { rmSync(activeResources.workRoot, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+    process.exit(signal === 'SIGINT' ? 130 : 143)
+  }, 500)
+}
+process.once('SIGINT', () => handleTerminationSignal('SIGINT'))
+process.once('SIGTERM', () => handleTerminationSignal('SIGTERM'))
+
 function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
-  const child = spawn(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(command, args, {
+    cwd,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: !IS_WINDOWS,
+  })
+  activeResources.child = child
   onSpawn?.(child)
   child.stdout.setEncoding('utf8')
   child.stderr.setEncoding('utf8')
@@ -147,66 +197,27 @@ function runCommand(command, args, { cwd, env, timeoutMs, onSpawn }) {
     }
     const watchdog = setTimeout(() => {
       timedOut = true
-      try { child.kill('SIGTERM') } catch { /* ignore */ }
-      killTimer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* ignore */ } }, 1000)
+      killProcessTree(child, 'SIGTERM')
+      killTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL')
+        reapProcessGroup(child)
+      }, 1000)
       giveUpTimer = setTimeout(() => {
         settle(rejectPromise, new Error(`command timed out after ${timeoutMs}ms\n${stdout}\n${stderr}`))
       }, 3000)
     }, timeoutMs)
-    child.once('error', (error) => settle(rejectPromise, new Error(`failed to spawn ${command}: ${error.message}`)))
+    child.once('error', (error) => {
+      if (activeResources.child === child) activeResources.child = undefined
+      settle(rejectPromise, new Error(`failed to spawn ${command}: ${error.message}`))
+    })
     child.once('close', (code, signal) => {
+      reapProcessGroup(child)
+      if (activeResources.child === child) activeResources.child = undefined
       if (timedOut) settle(rejectPromise, new Error(`command timed out after ${timeoutMs}ms (code=${code}, signal=${signal})\n${stdout}\n${stderr}`))
       else if (code !== 0) settle(rejectPromise, new Error(`command exited ${code}${signal ? ` (signal ${signal})` : ''}\n${stdout}\n${stderr}`))
       else settle(resolvePromise, { stdout, stderr })
     })
   })
-}
-
-async function prepareProfile(profileDir) {
-  const sourceExists = await pathExists(sourceProfile)
-  let sourceManifest
-  if (sourceExists) {
-    await mkdir(dirname(profileDir), { recursive: true })
-    await cp(sourceProfile, profileDir, {
-      recursive: true,
-      filter: (src) => {
-        const rel = relative(sourceProfile, src)
-        if (rel === '') return true
-        const first = rel.split(sep)[0]
-        return first !== 'node_modules' && first !== '.plugin-manager' && rel !== 'pnpm-lock.yaml'
-      },
-    })
-    const manifestPath = join(profileDir, 'package.json')
-    if (await pathExists(manifestPath)) {
-      try { sourceManifest = JSON.parse(await readFile(manifestPath, 'utf8')) } catch { /* ignore */ }
-    }
-  } else {
-    await mkdir(profileDir, { recursive: true })
-  }
-  const existingBundles = Array.isArray(sourceManifest?.dsh?.profile?.bundles) ? sourceManifest.dsh.profile.bundles : []
-  const dependencies = sourceManifest?.dependencies && typeof sourceManifest.dependencies === 'object' ? sourceManifest.dependencies : {}
-  const manifest = {
-    ...(sourceManifest ?? {}),
-    name: 'dsh-profile-codesdk',
-    private: true,
-    dependencies: { ...dependencies, [PACKAGE_SPECIFIER]: `link:${root}` },
-    dsh: {
-      ...(sourceManifest?.dsh && typeof sourceManifest.dsh === 'object' ? sourceManifest.dsh : {}),
-      profile: {
-        ...(sourceManifest?.dsh?.profile && typeof sourceManifest.dsh.profile === 'object' ? sourceManifest.dsh.profile : {}),
-        bundles: [...new Set([...existingBundles, ...REQUIRED_BUNDLES])],
-      },
-    },
-  }
-  await writeFile(join(profileDir, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-  if (!(await pathExists(join(profileDir, 'pnpm-workspace.yaml')))) {
-    await writeFile(join(profileDir, 'pnpm-workspace.yaml'), 'packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n')
-  }
-  const modulesDir = join(profileDir, 'node_modules')
-  const linkPath = join(modulesDir, ...PACKAGE_SPECIFIER.split('/'))
-  await mkdir(dirname(linkPath), { recursive: true })
-  await rm(linkPath, { recursive: true, force: true })
-  await symlink(root, linkPath, 'dir')
 }
 
 function presetOverrideYaml() {
@@ -1823,8 +1834,9 @@ function diffValues(a, b, path, out) {
 
 async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
   const { model, effort, prompt, followup, fixture, files, workspaceTextFiles, codexHomeFiles, mcpServers, sandbox = 'read-only', dshEnvExtra, redactReplacements } = scenario
-  const workRoot = await mkdtemp(join(tmpdir(), 'codex-official-parity-'))
-  let activeChild
+  const workRoot = await createIsolatedWorkRoot('codex-official-parity-')
+  activeResources.workRoot = workRoot
+  activeResources.keep = keep === true
   let gateway
   try {
     const officialBin = resolveOfficialBinary(workRoot)
@@ -1840,6 +1852,7 @@ async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
     // 1. Official Codex CLI against the mock gateway. This also installs the
     // official system skills and installation_id into the shared CODEX_HOME.
     gateway = await startMockGateway({ fixture })
+    activeResources.gateway = gateway
     const officialEnv = buildBaseEnv({ home, codexHome, dshHome: join(workRoot, 'official-dsh-home'), modal: undefined })
     const providerConfig = [
       '-c', 'model_provider="mock"',
@@ -1865,9 +1878,7 @@ async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
       cwd: workspace,
       env: officialEnv,
       timeoutMs: 60000,
-      onSpawn: (child) => { activeChild = child },
     })
-    activeChild = undefined
     if (followup !== undefined) {
       await runCommand(officialBin, [
         'exec', 'resume', '--last', '--skip-git-repo-check', '-m', model,
@@ -1877,14 +1888,13 @@ async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
         cwd: workspace,
         env: officialEnv,
         timeoutMs: 60000,
-        onSpawn: (child) => { activeChild = child },
       })
-      activeChild = undefined
     }
     const officialBodies = gateway.requests.map((record) => record.body)
     if (officialBodies.length === 0) fail('official CLI produced no captured request')
     await gateway.close()
     gateway = undefined
+    activeResources.gateway = undefined
     if (officialOnly) {
       if (dump) {
         for (let i = 0; i < officialBodies.length; i += 1) {
@@ -1901,8 +1911,10 @@ async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
 
     // 2. DSH Codex Replica against an identical gateway/fixture/environment.
     const profile = join(dshHome, 'profiles', 'codesdk')
-    await prepareProfile(profile)
+    await prepareProfileDirectory({ profileDir: profile, root })
+    await verifyProfileResolution({ profileDir: profile, root })
     gateway = await startMockGateway({ fixture })
+    activeResources.gateway = gateway
     await writeFile(join(profile, 'cordis.patch.yml'), dshPatch({ gatewayUrl: gateway.url, model, effort: effort ?? (model.startsWith('gpt-6') ? 'low' : 'medium'), mcpServers: mcpServers ?? [] }))
     const dshEnv = buildBaseEnv({ home, codexHome, dshHome, modal: sandbox })
     Object.assign(dshEnv, dshEnvExtra ?? {})
@@ -1918,13 +1930,12 @@ async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
       cwd: workspace,
       env: dshEnv,
       timeoutMs: 150000,
-      onSpawn: (child) => { activeChild = child },
     })
-    activeChild = undefined
     const dshBodies = gateway.requests.map((record) => record.body)
     if (dshBodies.length === 0) fail('DSH replica produced no captured request')
     await gateway.close()
     gateway = undefined
+    activeResources.gateway = undefined
 
     if (dump) {
       for (const [name, bodies] of [['official', officialBodies], ['dsh', dshBodies]]) {
@@ -1951,12 +1962,16 @@ async function runScenario(scenario, { keep, dump, officialOnly } = {}) {
     }
     process.stdout.write(`codex-official-parity ${model}: PASS (${officialBodies.length} request(s), exact after ID/time canonicalization${followup !== undefined ? '; resumed-process history_initialization normalized against warm DSH follow-up' : ''})\n`)
   } finally {
-    if (activeChild !== undefined && activeChild.exitCode === null) {
-      try { activeChild.kill('SIGKILL') } catch { /* ignore */ }
-    }
+    try {
+      await terminateProcessTree(activeResources.child, 500)
+    } catch { /* best effort */ }
     if (gateway !== undefined) await gateway.close()
     if (!keep) await rm(workRoot, { recursive: true, force: true })
     else process.stdout.write(`kept workRoot: ${workRoot}\n`)
+    activeResources.child = undefined
+    activeResources.gateway = undefined
+    activeResources.workRoot = undefined
+    activeResources.keep = false
   }
 }
 

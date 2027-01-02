@@ -65,7 +65,7 @@
 
 1. 更新 `package.json` 版本；在 `docs/NOTES.md` 的 `## 版本更新记录` 顶部新增 `### vX.Y.Z` 小节（版本说明与验证结果）；同步 README/README.en/README.zh-CN 的安装版本号与兼容范围（README 不放逐版本更新块），以及 `docs/PARITY.md` 等；
 2. 跑双宿主/打包/发布前验证，提交 `release: x.y.z ...` 到 `main`（脚本要求工作区完全干净）；
-3. 发布 npm 包：`npm run pack:npm -- <全新暂存目录>`，再从暂存目录执行 `npm publish --registry=https://registry.npmjs.org`。`scripts/release-github.mjs` 会自动从 npm registry 读取 `dist.shasum` 与 `dist.tarball` 写入 Release 说明和下方映射表；若 npm 尚未发布，可显式传 `--npm-sha1 <40-hex>` 与可选的 `--npm-tarball <url>`，或传 `--no-npm` 先写占位 `—`（npm 发布后带 `--npm-sha1` / `--update-release` 重跑即可补全）。
+3. 发布 npm 包：`npm run pack:npm -- <全新暂存目录>`（推荐 `mktemp -d`；脚本拒绝 symlink/仓库内路径，只清理带 `@240xu/dsh-codex-replica` staging marker 的目录或显式 `--force`），再从暂存目录执行 `npm publish --registry=https://registry.npmjs.org`。`scripts/release-github.mjs` 会自动从 npm registry 读取 `dist.shasum` 与 `dist.tarball` 写入 Release 说明和下方映射表；若 npm 尚未发布，可显式传 `--npm-sha1 <40-hex>` 与可选的 `--npm-tarball <url>`，或传 `--no-npm` 先写占位 `—`（npm 发布后带 `--npm-sha1` / `--update-release` 重跑即可补全）。
 
 ### 一条命令发布
 

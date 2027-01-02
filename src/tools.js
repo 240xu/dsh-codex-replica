@@ -5686,6 +5686,8 @@ export function registerTools(ctx, config = {}) {
       throw webToolArgsError(WEB_IMAGE_SOURCE_RULE)
     }
     if (parsed.username.length > 0 || parsed.password.length > 0) throw webToolArgsError(WEB_IMAGE_SOURCE_RULE)
+    const rejection = webUrlRejectionReason(text)
+    if (rejection !== undefined) throw webToolArgsError(`image.source: ${rejection}`)
     return { kind: 'url', url: text }
   }
   const parseWebImageRegion = (region) => {
@@ -5733,32 +5735,40 @@ export function registerTools(ctx, config = {}) {
       throw webToolContextError('cannot search by an image of this conversation: no attachment service is mounted; pass an http(s) image URL instead')
     }
     const fs = webCtx.get('fs')
-    const readonlyPath = (ref) => {
+    const hostPath = (ref) => {
       if (typeof attachments.imageHostPath !== 'function') return undefined
-      let hostPath
+      let value
       try {
-        hostPath = attachments.imageHostPath(ref)
+        value = attachments.imageHostPath(ref)
       } catch {
         return undefined
       }
-      if (typeof hostPath !== 'string' || hostPath.length === 0) return undefined
+      return typeof value === 'string' && value.length > 0 ? value : undefined
+    }
+    const readonlyPath = (ref) => {
+      const mappedHostPath = hostPath(ref)
+      if (mappedHostPath === undefined) return undefined
       const mapHostPath = fs?.processPathFromHostPath
       if (typeof mapHostPath !== 'function') return undefined
       try {
-        return mapHostPath.call(fs, hostPath)
+        return mapHostPath.call(fs, mappedHostPath)
       } catch {
         return undefined
       }
     }
     // Match the host tool: only images in the calling Agent's current
-    // conversation may be sent by id, sha256 id, or displayed read-only path.
-    // Plain filesystem paths are never read from disk.
-    const ref = conversationImageRefs(agent).find((image) =>
-      image.attachmentId === name
-      || image.attachmentId === `sha256:${name}`
-      || readonlyPath(image) === name)
+    // conversation may be sent by id, sha256 id, or a model-visible label.
+    // The Codex Responses transport labels uploads with the client path,
+    // display name, or host path (never the sha256 attachment id), so accept
+    // those exact labels plus the normalized read-only path. Plain filesystem
+    // paths are never read from disk.
+    const ref = conversationImageRefs(agent).find((image) => {
+      if (image.attachmentId === name || image.attachmentId === `sha256:${name}`) return true
+      if (image.name === name || image.codexClientPath === name) return true
+      return hostPath(image) === name || readonlyPath(image) === name
+    })
     if (ref === undefined) {
-      throw webToolArgsError(`image.source: "${name}" is neither an http(s) URL nor an image in this conversation; pass the sha256 id or the read-only path shown with an image the user attached or a tool returned, or omit image and set type to "image" to find images from a text description`)
+      throw webToolArgsError(`image.source: "${name}" is neither an http(s) URL nor an image in this conversation; pass the sha256 id, display name, or the path shown with an image the user attached or a tool returned, or omit image and set type to "image" to find images from a text description`)
     }
     if (typeof ref.bytes === 'number' && ref.bytes > WEB_IMAGE_SEARCH_MAX_BYTES) {
       throw webToolArgsError(`image.source: the image exceeds the ${WEB_IMAGE_SEARCH_MAX_BYTES}-byte query image limit`)
@@ -5819,7 +5829,7 @@ export function registerTools(ctx, config = {}) {
         properties: {
           source: {
             type: 'string',
-            description: 'An http(s) image URL, or an image in this conversation: its sha256 id or the read-only path shown with it.',
+            description: 'An http(s) image URL, or an image in this conversation: its sha256 id, display name, or the path shown with it.',
           },
           region: {
             type: 'object',
@@ -6032,11 +6042,12 @@ export function registerTools(ctx, config = {}) {
             resultTruncated = true
             content = sliceWithoutSplit(content, WEB_OUTPUT_LIMIT)
           }
-          contentSections.push(`### ${queries[index]}\n\n${content}`)
+          const heading = queries[index] ?? (imageMode ? 'Image search' : 'Search results')
+          contentSections.push(`### ${heading}\n\n${content}`)
         }
         const contentText = contentSections.join('\n\n')
         const sourcesText = sources.length > 0 ? `Sources:\n${sources.map(webSourceLine).join('\n')}` : ''
-        const hasImages = sources.some((source) => source?.image !== undefined)
+        const hasImages = sources.some((source) => source?.image !== null && typeof source?.image === 'object')
         return formatBoundedSearchOutput({
           contentText,
           sourcesText,

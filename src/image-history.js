@@ -29,6 +29,42 @@ export const MAX_PROMPT_IMAGE_BASE64_BYTES = MAX_PROMPT_IMAGE_INPUT_BYTES
 export const PROMPT_IMAGE_PATCH_SIZE = 32
 export const ORIGINAL_DETAIL_LIMITS = Object.freeze({ maxDimension: 6000, maxPatches: 10_000 })
 export const HIGH_DETAIL_LIMITS = Object.freeze({ maxDimension: 2048, maxPatches: 2_500 })
+// Hard PNG inspection bounds applied before zlib inflation. The resize limits
+// above are resize budgets, not decode limits: larger source images are
+// accepted and downscaled, while absurd IHDR dimensions and decompression
+// bombs are rejected without allocating unbounded output.
+export const PNG_MAX_DIMENSION = 65_536
+export const PNG_MAX_PIXELS = 64_000_000
+export const PNG_MAX_RAW_BYTES = 64 * 1024 * 1024
+export const PNG_MAX_IDAT_BYTES = PNG_MAX_RAW_BYTES + 1024 * 1024
+
+const ADAM7_PASSES = [
+  [0, 0, 8, 8],
+  [4, 0, 8, 8],
+  [0, 4, 4, 8],
+  [2, 0, 4, 4],
+  [0, 2, 2, 4],
+  [1, 0, 2, 2],
+  [0, 1, 1, 2],
+]
+
+function pngChannels(colorType) {
+  return colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : 4
+}
+
+function pngExpectedRawBytes(width, height, channels, bitDepth, interlace) {
+  const rowBytes = (passWidth) => Math.ceil((passWidth * channels * bitDepth) / 8)
+  if (interlace === 0) return (rowBytes(width) + 1) * height
+  let total = 0
+  for (const [xStart, yStart, xStep, yStep] of ADAM7_PASSES) {
+    if (width <= xStart || height <= yStart) continue
+    const passWidth = Math.ceil((width - xStart) / xStep)
+    const passHeight = Math.ceil((height - yStart) / yStep)
+    if (passWidth <= 0 || passHeight <= 0) continue
+    total += (rowBytes(passWidth) + 1) * passHeight
+  }
+  return total
+}
 
 function decodeCanonicalBase64(payload) {
   if (typeof payload !== 'string' || payload.length === 0 || payload.length % 4 !== 0) return undefined
@@ -69,6 +105,8 @@ function inspectPng(bytes) {
   let bitDepth
   let colorType
   let interlace
+  let expectedRawBytes
+  let idatBytes = 0
   let sawPalette = false
   let sawIend = false
   const idat = []
@@ -79,6 +117,10 @@ function inspectPng(bytes) {
     const dataEnd = dataStart + length
     if (dataEnd + 4 > bytes.length) return undefined
     const data = bytes.subarray(dataStart, dataEnd)
+    if (type === 'IDAT') {
+      idatBytes += length
+      if (idatBytes > PNG_MAX_IDAT_BYTES) return undefined
+    }
     const expectedCrc = bytes.readUInt32BE(dataEnd)
     if (crc32(bytes.subarray(offset + 4, dataEnd)) !== expectedCrc) return undefined
     if (type === 'IHDR') {
@@ -96,6 +138,10 @@ function inspectPng(bytes) {
                 : undefined
       if (validDepth === undefined || !validDepth.includes(bitDepth)) return undefined
       interlace = data[12]
+      if (width > PNG_MAX_DIMENSION || height > PNG_MAX_DIMENSION || width * height > PNG_MAX_PIXELS) return undefined
+      const channels = pngChannels(colorType)
+      expectedRawBytes = pngExpectedRawBytes(width, height, channels, bitDepth, interlace)
+      if (!Number.isSafeInteger(expectedRawBytes) || expectedRawBytes <= 0 || expectedRawBytes > PNG_MAX_RAW_BYTES) return undefined
     } else if (type === 'PLTE') {
       sawPalette = true
     } else if (type === 'IDAT') {
@@ -109,18 +155,14 @@ function inspectPng(bytes) {
     }
     offset = dataEnd + 4
   }
-  if (!sawIend || width === undefined || idat.length === 0 || (colorType === 3 && !sawPalette)) return undefined
+  if (!sawIend || width === undefined || expectedRawBytes === undefined || idat.length === 0 || (colorType === 3 && !sawPalette)) return undefined
   let raw
   try {
-    raw = inflateSync(Buffer.concat(idat))
+    raw = inflateSync(Buffer.concat(idat, idatBytes), { maxOutputLength: expectedRawBytes })
   } catch {
     return undefined
   }
-  if (interlace === 0) {
-    const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : 4
-    const rowBytes = Math.ceil((width * channels * bitDepth) / 8)
-    if (raw.length !== (rowBytes + 1) * height) return undefined
-  }
+  if (raw.length !== expectedRawBytes) return undefined
   return { format: 'png', mime: 'image/png', width, height }
 }
 

@@ -7,36 +7,181 @@
 // module specifiers, so this script copies the runtime files to a staging
 // directory and rewrites that one specifier consistently.
 
-import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync } from 'node:fs'
-import { dirname, extname, join, relative as relativeToRoot, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
+import { basename, dirname, extname, join, relative as relativeToRoot, resolve, sep } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
+const STAGING_MARKER = '.dsh-codex-replica-staging'
+const STAGING_MARKER_CONTENT = 'dsh-codex-replica npm staging directory (safe to clean on rerun)\n'
+const USAGE = `Usage: node scripts/pack-npm.mjs [staging-dir] [--force]
+
+Stage the publishable @240xu/dsh-codex-replica package into staging-dir.
+Omit staging-dir to create a fresh directory under the system temp base.
+Prefer a fresh directory per run, e.g.:
+  stage="$(mktemp -d)"
+  npm run pack:npm -- "$stage"
+
+Safety:
+  - staging-dir itself must not be a symlink and must resolve outside the
+    repository, home, and current working directory (and must not be an
+    ancestor of them).
+  - an existing non-empty staging directory is cleared only when it carries
+    the prior-staging marker (${STAGING_MARKER}) or --force is passed.
+  - --force clears an unrecognized non-empty directory only after the
+    symlink and path-scope checks above pass.
+  - --help prints this message.
+`
+
+function fail(message) {
+  process.stderr.write(`pack-npm: ${message}\n`)
+  process.exit(1)
+}
+
+function parseCli(argv) {
+  const out = { force: false, help: false, requested: undefined }
+  for (const arg of argv) {
+    if (arg === '--force') out.force = true
+    else if (arg === '--help' || arg === '-h') out.help = true
+    else if (arg.startsWith('--')) {
+      process.stderr.write(`pack-npm: unknown option ${arg}\n\n${USAGE}`)
+      process.exit(2)
+    } else if (out.requested === undefined) out.requested = arg
+    else {
+      process.stderr.write(`pack-npm: unexpected argument ${arg}\n\n${USAGE}`)
+      process.exit(2)
+    }
+  }
+  return out
+}
+
+const cli = parseCli(process.argv.slice(2))
+if (cli.help) {
+  process.stdout.write(USAGE)
+  process.exit(0)
+}
+
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 const localName = '@local/dsh-codex-replica'
 const publishName = process.env.NPM_PACKAGE_NAME || '@240xu/dsh-codex-replica'
 const localScope = localName.slice(0, localName.indexOf('/'))
 const publishScope = publishName.includes('/') ? publishName.slice(0, publishName.indexOf('/')) : publishName
 const publishVersion = process.env.NPM_VERSION || pkg.version
-const requested = process.argv[2]
+const requested = cli.requested
 const staging = requested
   ? resolve(requested)
   : join(tmpdir(), `dsh-codex-replica-npm-${process.pid}`)
 
-if (existsSync(staging)) {
-  const entries = await readdir(staging)
-  if (entries.length > 0 && !requested) throw new Error(`staging directory already exists: ${staging}`)
-  if (requested && entries.length > 0) {
-    const info = await stat(staging)
-    if (!info.isDirectory()) throw new Error(`staging target is not a directory: ${staging}`)
-    // Clear stale files from a reused explicit staging directory so private or
-    // obsolete files can never leak into a publishable package.
-    for (const entry of entries) await rm(join(staging, entry), { recursive: true, force: true })
+function isSameOrInside(path, base) {
+  return path === base || path.startsWith(base.endsWith(sep) ? base : `${base}${sep}`)
+}
+
+function isSameOrAncestor(path, base) {
+  return path === base || base.startsWith(path.endsWith(sep) ? path : `${path}${sep}`)
+}
+
+async function canonicalizePath(target) {
+  const resolvedTarget = resolve(target)
+  const suffix = []
+  let current = resolvedTarget
+  while (true) {
+    try {
+      const real = await realpath(current)
+      return suffix.length === 0 ? real : join(real, ...suffix.reverse())
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+      const parent = dirname(current)
+      if (parent === current) return resolvedTarget
+      suffix.push(basename(current))
+      current = parent
+    }
   }
 }
+
+async function protectedRoots() {
+  const roots = []
+  for (const [label, path, refuseInside] of [
+    ['repository', root, true],
+    ['home', homedir(), true],
+    ['working directory', process.cwd(), false],
+  ]) {
+    let real
+    try {
+      real = await realpath(path)
+    } catch {
+      real = resolve(path)
+    }
+    roots.push({ label, path: real, refuseInside })
+  }
+  return roots
+}
+
+async function validateStagingScope(canonical) {
+  for (const { label, path, refuseInside } of await protectedRoots()) {
+    if (refuseInside && isSameOrInside(canonical, path)) {
+      fail(`refusing staging path ${staging}: it is inside or equal to the ${label} (${path}); choose a fresh directory outside the ${label}`)
+    }
+    if (isSameOrAncestor(canonical, path)) {
+      fail(`refusing staging path ${staging}: it is an ancestor of the ${label} (${path}); choose a fresh directory outside the ${label}`)
+    }
+  }
+}
+
+let existingInfo = null
+try {
+  existingInfo = await lstat(staging)
+} catch (error) {
+  if (error?.code === 'ENOENT') existingInfo = null
+  else if (error?.code === 'ENOTDIR') fail(`refusing staging path ${staging}: a parent component is not a directory`)
+  else throw error
+}
+if (existingInfo?.isSymbolicLink()) {
+  fail(`refusing staging path ${staging}: it is a symbolic link; pass a real directory path outside the repository and home`)
+}
+if (existingInfo && !existingInfo.isDirectory()) {
+  fail(`refusing staging path ${staging}: target exists and is not a directory`)
+}
+
+const canonicalStaging = await canonicalizePath(staging)
+await validateStagingScope(canonicalStaging)
+
+let clearExisting = false
+if (existingInfo) {
+  let entries
+  try {
+    entries = await readdir(staging)
+  } catch (error) {
+    fail(`cannot read staging directory ${staging}: ${error?.message ?? error}`)
+  }
+  if (entries.length > 0) {
+    if (!requested) fail(`staging directory already exists: ${staging}`)
+    const markerPath = join(staging, STAGING_MARKER)
+    let recognizedMarker = false
+    try {
+      const markerInfo = await lstat(markerPath)
+      if (markerInfo.isFile()) {
+        recognizedMarker = (await readFile(markerPath, 'utf8')) === STAGING_MARKER_CONTENT
+      }
+    } catch { /* missing or unreadable marker */ }
+    if (!recognizedMarker && !cli.force) {
+      fail(`refusing to clear non-empty directory ${staging}: it is not a recognized pack-npm staging directory (missing or invalid ${STAGING_MARKER}); use a fresh/empty directory or pass --force`)
+    }
+    // Clear stale files from a reused explicit staging directory so private or
+    // obsolete files can never leak into a publishable package.
+    clearExisting = true
+  }
+}
+if (clearExisting) {
+  for (const entry of await readdir(staging)) await rm(join(staging, entry), { recursive: true, force: true })
+}
 await mkdir(staging, { recursive: true })
+const createdInfo = await lstat(staging)
+if (createdInfo.isSymbolicLink() || !createdInfo.isDirectory()) {
+  fail(`refusing staging path ${staging}: target is not a real directory`)
+}
+await writeFile(join(staging, STAGING_MARKER), STAGING_MARKER_CONTENT)
 
 const copyEntries = new Set([
   'package.json',

@@ -35,6 +35,8 @@ const MAX_PERSISTED_BYTES = 512 * 1024
 const STORE_FILE_PATTERN = /^[0-9a-f]{64}\.json$/
 const NEGATIVE_TTL_MS = 5000
 const MAX_NEGATIVE_ENTRIES = 512
+const MAX_SESSION_CLEANUP_IDS = 4096
+const MAX_SESSION_CLEANUP_ID_LENGTH = 1024
 const MAX_REQUEST_INPUT_ENTRY_BYTES = 4 * 1024 * 1024
 const MAX_REQUEST_INPUT_TOTAL_BYTES = 8 * 1024 * 1024
 const MAX_RESPONSE_TOOL_ENTRY_BYTES = 4 * 1024 * 1024
@@ -699,6 +701,61 @@ export function lookupChildFork(childSessionId) {
     loadedEntry.payloadHydrationChecked = true
   }
   return loaded.snapshot
+}
+
+function deleteSessionMemoryKey(key) {
+  const requestBytes = requestInputSizes.get(key)
+  if (requestBytes !== undefined) {
+    requestInputSizes.delete(key)
+    requestInputTotals.bytes = Math.max(0, requestInputTotals.bytes - requestBytes)
+  }
+  requestInputs.delete(key)
+  const responseBytes = responseToolItemSizes.get(key)
+  if (responseBytes !== undefined) {
+    responseToolItemSizes.delete(key)
+    responseToolItemTotals.bytes = Math.max(0, responseToolItemTotals.bytes - responseBytes)
+  }
+  responseToolItems.delete(key)
+  childForkMisses.delete(key)
+}
+
+/**
+ * Drop process-local fork-history state for permanently deleted sessions.
+ * Removing a child's id, alias, or primary also drops the sibling aliases and
+ * the other primary id that name the same fork, plus their request inputs,
+ * response tool items, and negative lookups, keeping bounded-map totals exact.
+ * @param {Iterable<unknown>} ids
+ */
+export function clearForkHistoryForSessions(ids) {
+  const wanted = new Set()
+  for (const raw of Array.isArray(ids) ? ids : [ids]) {
+    if (typeof raw !== 'string' && typeof raw !== 'number') continue
+    const key = String(raw)
+    if (key.length === 0 || key.length > MAX_SESSION_CLEANUP_ID_LENGTH) continue
+    wanted.add(key)
+    if (wanted.size >= MAX_SESSION_CLEANUP_IDS) break
+  }
+  if (wanted.size === 0) return
+  for (const key of wanted) deleteSessionMemoryKey(key)
+  for (const [primary, entry] of [...childForkPrimaries]) {
+    let remove = wanted.has(primary)
+    if (!remove) {
+      for (const alias of entry.aliases) {
+        if (wanted.has(alias)) {
+          remove = true
+          break
+        }
+      }
+    }
+    if (!remove) continue
+    childForkPrimaries.delete(primary)
+    const keys = new Set([primary, ...entry.aliases])
+    for (const key of keys) {
+      if (childForks.get(key) === entry.snapshot) childForks.delete(key)
+      deleteSessionMemoryKey(key)
+    }
+  }
+  for (const key of wanted) childForks.delete(key)
 }
 
 export function forkHistoryCacheStatsForTests() {

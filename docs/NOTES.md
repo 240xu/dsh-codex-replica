@@ -9,6 +9,18 @@ and tag rules are in [RELEASES.md](RELEASES.md).
 
 各版本中文更新说明（最新在前）。源码归档与发布页见 [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases)，tag/Codex 版本映射见 [RELEASES.md](RELEASES.md)。
 
+### v0.2.25
+
+第 16 轮：修复系统性代码审查发现并验证：
+
+- **流式/协议修复。** `responses-transport.js` 的 `finalizeOpenBlocks` 补齐 added-only `tool-call` 收尾（`function_call`/`custom_tool_call`/`tool_search_call`，保留流式参数并发出可执行 `block-end`）；修复关闭索引 `identityRelation` 判反：匿名 `done` 后的带身份 `done` 会正常产出块，带身份块后的匿名 `done` 作为幂等重复不再重复输出。
+- **Web 工具安全/可用性。** `web_search` 的 `image.source` URL 复用 `webUrlRejectionReason` 私网/loopback/link-local/metadata/.internal/.local 门禁；对话图片查找兼容 Codex 包装标签的 `clientPath`/`name`/`imageHostPath`/只读路径；修复 image-only 结果 `### undefined` 标题与 `image: null` 误判为图片。
+- **会话清理/运行时。** `index.js` stale sidecar lock 抢占加入 `.steal` 守卫 + 二次 inode/dev/stale 复核；`workspace/session-deleted` 新增 `clearForkHistoryForSessions` 清理 fork-history 内存缓存；`subagent-proxies.json` 清理上限提升到 4 MiB（支持 writer 的 4096 assignments，保留未知字段）；主插件 `await hostMcpBridgeReady` 加 catch 防止 MCP 预加载失败拖垮 apply；bridge-settings HMR 回退环境变量键集合与 canonical 集合一致。
+- **安全策略/图片解析。** `policy.js` 嵌套 git 扫描支持可写根内的目录 symlink（canonical 环检测 + 原深度/预算限制），并补充临时根 sibling worktree `.git` 指针扫描（workspace 内 gitdir 目标）；外部 symlink 采用有界 direct/nearby 扫描、不因大外部目录耗尽 workspace 预算导致整个工作区只读；修复 symlinked repo/temp worktree gitfile gitdir 元数据绕过；`image-history.js` PNG 校验限制尺寸/像素/IDAT 与 `inflateSync` 的 `maxOutputLength`（含 Adam7 交错 raw 大小计算），避免解压炸弹 OOM。
+- **发布/工具链。** `pack-npm.mjs` 拒绝 symlink、拒绝仓库/home/cwd 及祖先路径，只清理带 staging marker 的目录或 `--force`；`release-github.mjs` 别名移动同时校验 local 与 origin 两个目标，拒绝任何回退/同版本非后代；`codex-official-mcp-parity.js` 改用 `harness-utils` 隔离临时 profile/work root、detached 进程组与信号清理，去除硬编码 `/home/dsh`、`/tmp` 回退，支持 `CODEX_OFFICIAL_ARCHIVE`。
+- **验证。** 四宿主单测：0.3.0-rc.3 / 0.4.0-rc.1 / 0.4.0-rc.2 均 **1967 pass + 1 explicit skip**，0.4.1-alpha.2 **1968/1968 PASS**；四宿主矩阵均 90/90 + 1/1；四宿主 mock E2E 均 3/3（4 条流程）；官方 parity（gpt-5.5）与 MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+- **仍保留的已知项。** 前轮残余继续保留（ `web_search` 图像结果仅文本呈现、CUA 需显式预设行、弃用 session API 迁移暂缓、0.3 无永久删除事件、hooks/compaction response sidecar 冷删除依赖 TTL/容量等）；本轮审查 Minor 中未处理的项包括 completed-before-done idless imagegen 重复、匿名 image 乱序配对、部分旧测试写真实 `$HOME`、release `compareSemver` prerelease 排序、`--push-main` 分支校验、redaction 扩展形态、`exec-carveout` 注册目录属主校验等。
+
 ### v0.2.24
 
 第 15 轮目标模式细节打磨：
@@ -229,7 +241,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 
 ## Current verification
 
-- `npm test` — 1930 unit tests (0.4.1-alpha.2: 1930 pass; 0.3/0.4.0 hosts: 1929 pass + 1 explicit skip for the Cordis 4.3.1+ guard) (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 1968 unit tests (0.4.1-alpha.2: 1968 pass; 0.3/0.4.0 hosts: 1967 pass + 1 explicit skip for the Cordis 4.3.1+ guard) (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
 - `npm run test:parity:token-budget` — 17 deterministic differential scenarios
   covering classic/RLite token-budget context/tools/guidance, model-owned
   defaults, history-ingest metadata, `get_context_remaining` (including Code

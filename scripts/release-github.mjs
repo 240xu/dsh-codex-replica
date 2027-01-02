@@ -579,22 +579,25 @@ async function main(argv) {
     throw new Error(`alias tag ${aliasTag} already exists at ${locations.join(', ')}; pass --move-alias to move it to ${targetCommit}`)
   }
   if (requiresAliasMove && opts.moveAlias) {
-    const aliasCurrent = localAliasCommit && !aliasLocalMatches
-      ? localAliasCommit
-      : (remote.alias && !aliasRemoteMatches ? remote.alias.commit : null)
-    if (aliasCurrent && aliasCurrent !== targetCommit) {
+    const aliasCandidates = []
+    if (localAliasCommit && !aliasLocalMatches) aliasCandidates.push({ location: 'local', commit: localAliasCommit })
+    if (remote.alias && !aliasRemoteMatches) aliasCandidates.push({ location: 'origin', commit: remote.alias.commit })
+    const checkedAliasCommits = new Set()
+    for (const { location, commit: aliasCurrent } of aliasCandidates) {
+      if (aliasCurrent === targetCommit || checkedAliasCommits.has(aliasCurrent)) continue
+      checkedAliasCommits.add(aliasCurrent)
       let currentVersion = null
       try {
         currentVersion = JSON.parse(gitOrThrow(repoRoot, ['show', `${aliasCurrent}:package.json`], 30000)).version
       } catch { /* unknown alias target */ }
       if (currentVersion && compareSemver(version, currentVersion) < 0) {
-        throw new Error(`refusing to move alias tag ${aliasTag} backwards from v${currentVersion} to v${version}; pass a newer release or create a new codex-* alias for a new Codex baseline`)
+        throw new Error(`refusing to move alias tag ${aliasTag} backwards from v${currentVersion} (${location} ${aliasCurrent}) to v${version}; pass a newer release or create a new codex-* alias for a new Codex baseline`)
       }
       if (currentVersion && compareSemver(version, currentVersion) === 0 && !isAncestor(repoRoot, aliasCurrent, targetCommit)) {
-        throw new Error(`refusing to move alias tag ${aliasTag} to a non-descendant commit for the same version v${version}`)
+        throw new Error(`refusing to move alias tag ${aliasTag} to a non-descendant commit for the same version v${version} (${location} ${aliasCurrent})`)
       }
       if (!currentVersion && !isAncestor(repoRoot, aliasCurrent, targetCommit)) {
-        throw new Error(`refusing to move alias tag ${aliasTag} to ${targetCommit}: target is not a descendant of ${aliasCurrent}`)
+        throw new Error(`refusing to move alias tag ${aliasTag} to ${targetCommit}: target is not a descendant of ${aliasCurrent} (${location})`)
       }
     }
   }

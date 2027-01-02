@@ -13,6 +13,7 @@ import {
   readFileSync,
   readSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -37,6 +38,7 @@ import {
   subagentPathAliasesForSessions,
 } from './src/subagent-paths.js'
 import { clearCompactionStateForSessions } from './src/compaction-state.js'
+import { clearForkHistoryForSessions } from './src/fork-history.js'
 import { forgetSpawnedAgentSettings, restoreSpawnedAgentSettings } from './src/multi-agent-runtime.js'
 import { clearGoalStateForSessions } from './src/goal-state.js'
 import { clearCodeModeNotifySession } from './src/code-mode-notify.js'
@@ -88,6 +90,9 @@ export function resetAgentState(state, agentId, sessionId = undefined) {
 const MAX_SESSION_DELETION_IDS = 4096
 const MAX_DELETION_ID_LENGTH = 1024
 const MAX_SIDECAR_JSON_BYTES = 64 * 1024
+// subagent-proxy.js caps the writer at 4096 assignments and 1024 roots without
+// a byte cap; durable cleanup must be able to read a full writer-shaped sidecar.
+const MAX_SUBAGENT_PROXY_JSON_BYTES = 4 * 1024 * 1024
 const MAX_FORK_ALIAS_SCAN = 4096
 const FORK_STORE_FILE_PATTERN = /^[0-9a-f]{64}\.json$/
 const SIDECAR_LOCK_WAIT_MS = 300
@@ -122,8 +127,8 @@ function regularFileInfo(file, maxBytes = MAX_SIDECAR_JSON_BYTES) {
   }
 }
 
-function readSidecarJson(file) {
-  if (regularFileInfo(file) === undefined) return undefined
+function readSidecarJson(file, maxBytes = MAX_SIDECAR_JSON_BYTES) {
+  if (regularFileInfo(file, maxBytes) === undefined) return undefined
   try {
     return JSON.parse(readFileSync(file, 'utf8'))
   } catch {
@@ -259,13 +264,61 @@ function sidecarLockPid(raw) {
   return undefined
 }
 
-function tryRemoveStaleSidecarLock(lock) {
+function inspectStaleSidecarLock(lock) {
+  let info
   try {
-    const info = lstatSync(lock)
-    if (info.isSymbolicLink() || !info.isFile()) return false
-    if (Date.now() - info.mtimeMs <= SIDECAR_LOCK_STALE_MS) return false
-    const pid = sidecarLockPid(readSidecarLockPrefix(lock))
-    if (pid !== undefined && processAlive(pid)) return false
+    info = lstatSync(lock)
+  } catch (error) {
+    return { status: error?.code === 'ENOENT' ? 'missing' : 'unsafe' }
+  }
+  if (info.isSymbolicLink() || !info.isFile()) return { status: 'unsafe' }
+  if (Date.now() - info.mtimeMs <= SIDECAR_LOCK_STALE_MS) return { status: 'fresh' }
+  const pid = sidecarLockPid(readSidecarLockPrefix(lock))
+  if (pid !== undefined && processAlive(pid)) return { status: 'alive' }
+  return { status: 'stale', info }
+}
+
+function tryRemoveStaleSidecarLock(lock) {
+  const guard = `${lock}.steal`
+  let guardFd
+  try {
+    guardFd = openSync(guard, 'wx', 0o600)
+    try {
+      writeSync(guardFd, JSON.stringify({ token: randomUUID(), pid: process.pid, createdAt: Date.now() }), null, 'utf8')
+    } catch {
+      // The guard file's existence and mtime are what serialize stealers.
+    }
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      try {
+        if (Date.now() - statSync(guard).mtimeMs > SIDECAR_LOCK_STALE_MS) {
+          const staleGuard = `${guard}.stale.${process.pid}.${randomUUID()}`
+          try {
+            renameSync(guard, staleGuard)
+            unlinkSync(staleGuard)
+          } catch {
+            // Another waiter cleaned the stale guard.
+          }
+        }
+      } catch {
+        // Guard disappeared.
+      }
+    }
+    return false
+  }
+  let guardInfo
+  try { guardInfo = fstatSync(guardFd) } catch { /* ignore */ }
+  try {
+    const first = inspectStaleSidecarLock(lock)
+    if (first.status === 'missing') return true
+    if (first.status !== 'stale') return false
+    // Re-inspect under the guard immediately before the rename so a lock
+    // released and re-created after the first inspection is never stolen.
+    const second = inspectStaleSidecarLock(lock)
+    if (second.status === 'missing') return true
+    if (second.status !== 'stale') return false
+    if (second.info.dev !== first.info.dev || second.info.ino !== first.info.ino
+      || second.info.mtimeMs !== first.info.mtimeMs) return false
     const stale = `${lock}.stale.${process.pid}.${randomUUID()}`
     try {
       renameSync(lock, stale)
@@ -274,8 +327,14 @@ function tryRemoveStaleSidecarLock(lock) {
     } catch (error) {
       return error?.code === 'ENOENT'
     }
-  } catch {
-    return false
+  } finally {
+    try { closeSync(guardFd) } catch { /* ignore */ }
+    try {
+      const current = lstatSync(guard)
+      if (guardInfo === undefined || (current.dev === guardInfo.dev && current.ino === guardInfo.ino)) unlinkSync(guard)
+    } catch {
+      // Guard already replaced or removed.
+    }
   }
 }
 
@@ -328,12 +387,12 @@ function acquireSidecarLock(file) {
 
 function clearDeletedSubagentProxyAssignments(ids) {
   const file = join(dshHomeDir(process.env), 'state', 'codex-replica', 'subagent-proxies.json')
-  if (regularFileInfo(file) === undefined) return false
+  if (regularFileInfo(file, MAX_SUBAGENT_PROXY_JSON_BYTES) === undefined) return false
   const wanted = new Set(ids)
   const release = acquireSidecarLock(file)
   if (release === null) return false
   try {
-    const parsed = readSidecarJson(file)
+    const parsed = readSidecarJson(file, MAX_SUBAGENT_PROXY_JSON_BYTES)
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1) return false
     const assignments = parsed.assignments
     const nextByRoot = parsed.nextByRoot
@@ -421,6 +480,7 @@ function cleanupDeletedSessionState(sessionIds, state, lastImagePlanRefresh) {
     () => forgetSpawnedAgentSettings(ids),
     () => clearDeletedCompactionFingerprints(ids),
     () => clearDeletedChildForkFiles(ids),
+    () => clearForkHistoryForSessions(ids),
     () => clearDeletedSubagentProxyAssignments(ids),
   ]
   for (const step of steps) {
@@ -807,6 +867,11 @@ export async function apply(ctx, config = {}) {
   // Cordis 4.3.1+ validates function-plugin return values as effects. Await
   // the MCP bridge preload (patching must finish before later mcp-client rows
   // sync tools) and resolve to undefined, never to the bridge state object
-  // (which fails the fiber with TypeError('Invalid effect')).
-  await hostMcpBridgeReady
+  // (which fails the fiber with TypeError('Invalid effect')). Preload
+  // failures are non-fatal: the plugin still loads without the MCP patches.
+  try {
+    await hostMcpBridgeReady
+  } catch {
+    // Host MCP bridge preload is best effort.
+  }
 }

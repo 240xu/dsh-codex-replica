@@ -17,7 +17,7 @@ import * as bridgeCompatModule from './bridge-compat.js'
 // these helpers yet.
 const SETTINGS_BLOCKED_ENV_KEYS = bridgeCompatModule.SETTINGS_BLOCKED_ENV_KEYS instanceof Set
   ? bridgeCompatModule.SETTINGS_BLOCKED_ENV_KEYS
-  : new Set(['NODE_OPTIONS', 'CODEX_HOME', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS', 'PS4', 'PYTHONPATH', 'PYTHONSTARTUP', 'NODE_PATH', 'RUBYOPT', 'PERL5OPT'])
+  : new Set(['NODE_OPTIONS', 'CODEX_HOME', 'NODE_PATH', 'NODE_REPL_EXTERNAL_MODULE', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'BASH_ENV', 'ENV', 'PERL5OPT', 'RUBYOPT', 'JAVA_TOOL_OPTIONS', 'PYTHONSTARTUP'])
 const isBlockedExtraToolName = typeof bridgeCompatModule.isBlockedExtraToolName === 'function'
   ? bridgeCompatModule.isBlockedExtraToolName
   : (name) => typeof name === 'string' && ['subagent','subagent_fork','subagent_claude_code','subagent_codex','plugin_manager','bash','pwsh','workflow','read','write','edit','glob','grep','todo_write','skill','ask_user_question'].includes(name.trim().toLowerCase())

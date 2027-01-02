@@ -5319,7 +5319,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (existing === -1) messageItems.push(entry)
     else messageItems[existing] = entry
   }
-  const rememberToolItem = (item) => {
+  const rememberToolItem = (item, meta = {}) => {
     if (item === null || typeof item !== 'object') return
     if (item.type !== 'function_call' && item.type !== 'custom_tool_call' && item.type !== 'tool_search_call') return
     const explicitId = typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined
@@ -5333,6 +5333,7 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (typeof name === 'string' && name.length > 0) entry.name = name
     const namespace = typeof item.namespace === 'string' && item.namespace.length > 0 ? item.namespace : existing?.namespace
     if (typeof namespace === 'string' && namespace.length > 0) entry.namespace = namespace
+    if (typeof meta.arguments === 'string') entry.arguments = meta.arguments
     toolItemsByCallId.set(callId, entry)
     try {
       const previous = fullToolItemsByCallId.get(callId)
@@ -5786,6 +5787,64 @@ export async function* streamResponses(ctx, options, config = {}) {
     startBlock(block)
     return block
   }
+  const resolveToolCallBlock = (block, item) => {
+    const base = item !== null && typeof item === 'object' ? item : {}
+    const itemName = typeof base.name === 'string' && base.name.length > 0 ? base.name : undefined
+    const namedItem = itemName !== undefined ? base : { ...base, name: undefined }
+    const resolvedName = normalizeToolName(namedItem, block.name)
+    const id = String(base.call_id ?? base.id ?? block.id)
+    if (base.type === 'tool_search_call') {
+      const args = typeof base.arguments === 'string' && base.arguments.length > 0
+        ? base.arguments
+        : (block.text.length > 0 ? block.text : (typeof base.arguments === 'string' ? base.arguments : JSON.stringify(base.arguments ?? {})))
+      block.text = args
+      const finalItem = base.call_id !== undefined || base.id !== undefined
+        ? base
+        : { ...base, type: 'tool_search_call', ...(block.id.length > 0 ? { call_id: block.id } : {}) }
+      return {
+        args,
+        finalItem,
+        blockValue: {
+          type: 'tool-call',
+          id,
+          name: itemName ?? (block.name.length > 0 ? block.name : 'tool_search'),
+          arguments: args,
+        },
+      }
+    }
+    if (base.type === 'custom_tool_call') {
+      const rawInput = typeof base.input === 'string' && base.input.length > 0
+        ? base.input
+        : (block.text.length > 0 ? block.text : String(base.input ?? ''))
+      const args = JSON.stringify({ input: rawInput })
+      block.text = args
+      return {
+        args,
+        finalItem: { ...base, type: 'custom_tool_call', input: rawInput },
+        blockValue: {
+          type: 'tool-call',
+          id,
+          name: resolvedName,
+          arguments: args,
+        },
+      }
+    }
+    const args = typeof base.arguments === 'string' && base.arguments.length > 0
+      ? base.arguments
+      : (block.text.length > 0 ? block.text : (base.arguments === undefined || base.arguments === null ? '{}' : (typeof base.arguments === 'string' ? base.arguments : JSON.stringify(base.arguments))))
+    rememberModelToolArgumentError(options.sessionId, String(base.call_id ?? block.id), args)
+    block.text = args
+    return {
+      args,
+      finalItem: { ...base, type: 'function_call', arguments: args },
+      blockValue: {
+        type: 'tool-call',
+        id,
+        name: resolvedName,
+        arguments: args,
+      },
+    }
+  }
   const finishBlockWithItem = (block, item, outputIndex) => {
     if (block === undefined || block.closed || item === null || typeof item !== 'object') return false
     if (block.kind === 'reasoning') {
@@ -5821,45 +5880,8 @@ export async function* streamResponses(ctx, options, config = {}) {
     if (block.kind === 'tool-call') {
       sawToolCall = true
       rememberToolItem(item)
-      const itemName = typeof item.name === 'string' && item.name.length > 0 ? item.name : undefined
-      const namedItem = itemName !== undefined ? item : { ...item, name: undefined }
-      const resolvedName = normalizeToolName(namedItem, block.name)
-      if (item.type === 'tool_search_call') {
-        const args = typeof item.arguments === 'string' && item.arguments.length > 0
-          ? item.arguments
-          : (block.text.length > 0 ? block.text : (typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {})))
-        block.text = args
-        emitBlockEnd(block, {
-          type: 'tool-call',
-          id: String(item.call_id ?? item.id ?? block.id),
-          name: itemName ?? (block.name.length > 0 ? block.name : 'tool_search'),
-          arguments: args,
-        })
-      } else if (item.type === 'custom_tool_call') {
-        const rawInput = typeof item.input === 'string' && item.input.length > 0
-          ? item.input
-          : (block.text.length > 0 ? block.text : String(item.input ?? ''))
-        const args = JSON.stringify({ input: rawInput })
-        block.text = args
-        emitBlockEnd(block, {
-          type: 'tool-call',
-          id: String(item.call_id ?? item.id ?? block.id),
-          name: resolvedName,
-          arguments: args,
-        })
-      } else {
-        const args = typeof item.arguments === 'string' && item.arguments.length > 0
-          ? item.arguments
-          : (block.text.length > 0 ? block.text : (item.arguments === undefined || item.arguments === null ? '{}' : (typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments))))
-        rememberModelToolArgumentError(options.sessionId, String(item.call_id ?? block.id), args)
-        block.text = args
-        emitBlockEnd(block, {
-          type: 'tool-call',
-          id: String(item.call_id ?? item.id ?? block.id),
-          name: resolvedName,
-          arguments: args,
-        })
-      }
+      const { blockValue } = resolveToolCallBlock(block, item)
+      emitBlockEnd(block, blockValue)
       return true
     }
     return false
@@ -5934,6 +5956,12 @@ export async function* streamResponses(ctx, options, config = {}) {
         }
         if (messageItem !== undefined) rememberMessageItem(messageItem)
         emitBlockEnd(block, { type: 'text', text })
+      } else if (block.kind === 'tool-call') {
+        sawToolCall = true
+        const { args, finalItem, blockValue } = resolveToolCallBlock(block, block.item)
+        rememberToolItem(finalItem, { arguments: args })
+        startBlock(block)
+        emitBlockEnd(block, blockValue)
       }
     }
   }
@@ -6192,7 +6220,10 @@ export async function* streamResponses(ctx, options, config = {}) {
         const kindMismatch = block.kind !== doneKind
         const familyMismatch = blockFamily !== undefined && doneFamily !== undefined && blockFamily !== doneFamily
         const identityConflict = relation === 'conflict'
-        const newIdentifiedItemAtClosedIndex = block.closed === true && relation === 'unknown-incoming'
+        // A closed anonymous block followed by an identified done item is a
+        // new block; a closed identified block followed by an anonymous done
+        // item is an idempotent duplicate when the family matches.
+        const newIdentifiedItemAtClosedIndex = block.closed === true && relation === 'unknown-block'
         if (block.closed === true && !kindMismatch && !familyMismatch && !identityConflict && !newIdentifiedItemAtClosedIndex) {
           // Duplicate/late done for an already-completed matching block is
           // idempotent: metadata above was folded, never allocate/emit again.
