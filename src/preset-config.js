@@ -252,11 +252,6 @@ export function getResolvedEnvironmentTimezone(provider) {
   return resolvedEnvironmentTimezones.get(provider)
 }
 
-export function getAnyResolvedEnvironmentTimezone() {
-  for (const value of resolvedEnvironmentTimezones.values()) return value
-  return undefined
-}
-
 export function resetResolvedEnvironmentTimezonesForTest() {
   resolvedEnvironmentTimezones.clear()
 }

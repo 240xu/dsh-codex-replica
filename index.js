@@ -1,6 +1,24 @@
 // Host plugin for the Codex replica preset: registers Codex model-facing
 // tools and the Codex world-state context injector in the preset's scope.
 
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
+import { dirname, join } from 'node:path'
+import { dshHomeDir } from './src/account-proxy.js'
 import { clearContextStateForSessions, registerContext } from './src/context.js'
 import { tokenBudgetFromConfig } from './src/token-budget.js'
 import { setTokenBudgetRuntimeConfig, setTokenBudgetRuntimeRawConfig } from './src/token-budget-runtime.js'
@@ -13,7 +31,11 @@ import { appendPluginGuidanceToVariables } from './src/plugin-guidance.js'
 import { createMcpResourceToolOverrides } from './src/mcp-runtime.js'
 import { getHostMcpBridge } from './src/mcp-host-bridge.js'
 import { clearMcpSessionInstructions, mcpStateKeysForContext, replaceMcpServerInstructions } from './src/mcp-state.js'
-import { clearSubagentPathsForRoot } from './src/subagent-paths.js'
+import {
+  clearSubagentPathsForRoot,
+  clearSubagentPathsForSessions,
+  subagentPathAliasesForSessions,
+} from './src/subagent-paths.js'
 import { clearCompactionStateForSessions } from './src/compaction-state.js'
 import { forgetSpawnedAgentSettings, restoreSpawnedAgentSettings } from './src/multi-agent-runtime.js'
 import { clearGoalStateForSessions } from './src/goal-state.js'
@@ -59,6 +81,353 @@ export function resetAgentState(state, agentId, sessionId = undefined) {
       for (const noticeKey of [...state.goalBudgetNotices]) {
         if (typeof noticeKey === 'string' && noticeKey.startsWith(`${key}:`)) state.goalBudgetNotices.delete(noticeKey)
       }
+    }
+  }
+}
+
+const MAX_SESSION_DELETION_IDS = 4096
+const MAX_DELETION_ID_LENGTH = 1024
+const MAX_SIDECAR_JSON_BYTES = 64 * 1024
+const MAX_FORK_ALIAS_SCAN = 4096
+const FORK_STORE_FILE_PATTERN = /^[0-9a-f]{64}\.json$/
+const SIDECAR_LOCK_WAIT_MS = 300
+const SIDECAR_LOCK_STALE_MS = 5000
+const SIDECAR_LOCK_READ_LIMIT = 4096
+const SIDECAR_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
+
+function normalizeDeletionIds(ids) {
+  const wanted = []
+  const seen = new Set()
+  for (const raw of Array.isArray(ids) ? ids : [ids]) {
+    if (typeof raw !== 'string') continue
+    if (raw.length === 0 || raw.length > MAX_DELETION_ID_LENGTH || seen.has(raw)) continue
+    seen.add(raw)
+    wanted.push(raw)
+    if (wanted.length >= MAX_SESSION_DELETION_IDS) break
+  }
+  return wanted
+}
+
+function sha256Hex(value) {
+  return createHash('sha256').update(String(value)).digest('hex')
+}
+
+function regularFileInfo(file, maxBytes = MAX_SIDECAR_JSON_BYTES) {
+  try {
+    const info = lstatSync(file)
+    if (info.isSymbolicLink() || !info.isFile() || info.size > maxBytes) return undefined
+    return info
+  } catch {
+    return undefined
+  }
+}
+
+function readSidecarJson(file) {
+  if (regularFileInfo(file) === undefined) return undefined
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+function removeSidecarFile(file) {
+  try {
+    const info = lstatSync(file)
+    if (info.isDirectory()) return
+    // Unlink removes a symlink itself, never its target.
+    unlinkSync(file)
+  } catch {
+    // Missing or concurrently removed sidecars are already clean.
+  }
+}
+
+function clearDeletedCompactionFingerprints(ids) {
+  const directory = join(dshHomeDir(process.env), 'state', 'codex-replica-compaction', 'fingerprints')
+  for (const id of ids) {
+    const file = join(directory, `${sha256Hex(id)}.json`)
+    const record = readSidecarJson(file)
+    if (record === null || typeof record !== 'object' || Array.isArray(record)) continue
+    if (record.sessionId !== id) continue
+    removeSidecarFile(file)
+  }
+}
+
+function childForkDirectory(name) {
+  return join(dshHomeDir(process.env), 'state', 'codex-replica', 'child-forks', name)
+}
+
+function readChildForkAliasRecords() {
+  let entries
+  try {
+    entries = readdirSync(childForkDirectory('aliases'), { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const records = []
+  for (const entry of entries) {
+    if (records.length >= MAX_FORK_ALIAS_SCAN) break
+    if (!entry.isFile() || !FORK_STORE_FILE_PATTERN.test(entry.name)) continue
+    const path = join(childForkDirectory('aliases'), entry.name)
+    const record = readSidecarJson(path)
+    if (record === null || typeof record !== 'object' || Array.isArray(record)) continue
+    if (typeof record.alias !== 'string' || record.alias.length === 0) continue
+    if (typeof record.childId !== 'string' || record.childId.length === 0) continue
+    records.push({ path, alias: record.alias, childId: record.childId })
+  }
+  return records
+}
+
+function childForkAliasTargetsForSessions(ids) {
+  const wanted = new Set(ids)
+  const targets = []
+  for (const record of readChildForkAliasRecords()) {
+    if (wanted.has(record.alias) && !wanted.has(record.childId) && !targets.includes(record.childId)) {
+      targets.push(record.childId)
+    }
+  }
+  return targets
+}
+
+function clearDeletedChildForkFiles(ids) {
+  const records = readChildForkAliasRecords()
+  const targets = new Set(ids)
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const record of records) {
+      if (!targets.has(record.alias) || targets.has(record.childId)) continue
+      targets.add(record.childId)
+      changed = true
+    }
+  }
+  for (const record of records) {
+    if (targets.has(record.alias) || targets.has(record.childId)) removeSidecarFile(record.path)
+  }
+  for (const id of targets) {
+    removeSidecarFile(join(childForkDirectory('snapshots'), `${sha256Hex(id)}.json`))
+    removeSidecarFile(join(childForkDirectory('aliases'), `${sha256Hex(id)}.json`))
+  }
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+function readSidecarLockPrefix(lock) {
+  let fd
+  try {
+    fd = openSync(lock, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0))
+    const info = fstatSync(fd)
+    if (!info.isFile()) return undefined
+    const buffer = Buffer.allocUnsafe(SIDECAR_LOCK_READ_LIMIT)
+    let total = 0
+    while (total < SIDECAR_LOCK_READ_LIMIT) {
+      const count = readSync(fd, buffer, total, SIDECAR_LOCK_READ_LIMIT - total, total)
+      if (count <= 0) break
+      total += count
+    }
+    return buffer.subarray(0, total).toString('utf8')
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+function sidecarLockPid(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return undefined
+  try {
+    const parsed = JSON.parse(raw)
+    if (Number.isInteger(parsed) && parsed > 0) return parsed
+    if (Number.isInteger(parsed?.pid) && parsed.pid > 0) return parsed.pid
+  } catch {
+    const match = /"pid"\s*:\s*"?(\d+)"?/.exec(raw) ?? /^\s*(\d+)\s*$/.exec(raw)
+    if (match !== null) {
+      const value = Number(match[1])
+      if (Number.isInteger(value) && value > 0) return value
+    }
+  }
+  return undefined
+}
+
+function tryRemoveStaleSidecarLock(lock) {
+  try {
+    const info = lstatSync(lock)
+    if (info.isSymbolicLink() || !info.isFile()) return false
+    if (Date.now() - info.mtimeMs <= SIDECAR_LOCK_STALE_MS) return false
+    const pid = sidecarLockPid(readSidecarLockPrefix(lock))
+    if (pid !== undefined && processAlive(pid)) return false
+    const stale = `${lock}.stale.${process.pid}.${randomUUID()}`
+    try {
+      renameSync(lock, stale)
+      unlinkSync(stale)
+      return true
+    } catch (error) {
+      return error?.code === 'ENOENT'
+    }
+  } catch {
+    return false
+  }
+}
+
+function acquireSidecarLock(file) {
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  } catch {
+    return null
+  }
+  const lock = `${file}.lock`
+  const deadline = Date.now() + SIDECAR_LOCK_WAIT_MS
+  const payload = JSON.stringify({ token: randomUUID(), pid: process.pid, createdAt: Date.now() })
+  while (true) {
+    let fd
+    try {
+      fd = openSync(lock, 'wx', 0o600)
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return null
+      if (tryRemoveStaleSidecarLock(lock)) continue
+      if (Date.now() >= deadline) return null
+      Atomics.wait(SIDECAR_LOCK_SLEEP, 0, 0, 5)
+      continue
+    }
+    let info
+    try {
+      info = fstatSync(fd)
+      writeSync(fd, payload, null, 'utf8')
+    } catch {
+      try { unlinkSync(lock) } catch { /* ignore */ }
+      try { closeSync(fd) } catch { /* ignore */ }
+      return null
+    }
+    try { closeSync(fd) } catch { /* ignore */ }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      try {
+        const current = lstatSync(lock)
+        if (current.isSymbolicLink() || !current.isFile()) return
+        if (current.ino !== info.ino || current.dev !== info.dev) return
+        if (readSidecarLockPrefix(lock) !== payload) return
+        unlinkSync(lock)
+      } catch {
+        // Lock already replaced or removed.
+      }
+    }
+  }
+}
+
+function clearDeletedSubagentProxyAssignments(ids) {
+  const file = join(dshHomeDir(process.env), 'state', 'codex-replica', 'subagent-proxies.json')
+  if (regularFileInfo(file) === undefined) return false
+  const wanted = new Set(ids)
+  const release = acquireSidecarLock(file)
+  if (release === null) return false
+  try {
+    const parsed = readSidecarJson(file)
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1) return false
+    const assignments = parsed.assignments
+    const nextByRoot = parsed.nextByRoot
+    if (assignments === null || typeof assignments !== 'object' || Array.isArray(assignments)) return false
+    if (nextByRoot === null || typeof nextByRoot !== 'object' || Array.isArray(nextByRoot)) return false
+    let changed = false
+    const nextAssignments = {}
+    for (const [key, value] of Object.entries(assignments)) {
+      if (wanted.has(key)) {
+        changed = true
+        continue
+      }
+      nextAssignments[key] = value
+    }
+    const nextRoots = {}
+    for (const [key, value] of Object.entries(nextByRoot)) {
+      if (wanted.has(key)) {
+        changed = true
+        continue
+      }
+      nextRoots[key] = value
+    }
+    if (!changed) return false
+    const temp = `${file}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`
+    try {
+      writeFileSync(temp, JSON.stringify({
+        ...parsed,
+        nextByRoot: nextRoots,
+        assignments: nextAssignments,
+      }), { encoding: 'utf8', mode: 0o600 })
+      renameSync(temp, file)
+      return true
+    } catch {
+      try { unlinkSync(temp) } catch { /* ignore */ }
+      return false
+    }
+  } finally {
+    release()
+  }
+}
+
+/**
+ * Purge process-local and durable plugin state for sessions the host confirmed
+ * permanently deleted. Every step is best-effort and isolated so a single
+ * unreadable sidecar never blocks the remaining cleanup or host dispatch.
+ */
+function cleanupDeletedSessionState(sessionIds, state, lastImagePlanRefresh) {
+  const initial = normalizeDeletionIds(sessionIds)
+  if (initial.length === 0) return
+  const expanded = new Set(initial)
+  const add = (raw) => {
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_DELETION_ID_LENGTH) return false
+    if (expanded.has(raw) || expanded.size >= MAX_SESSION_DELETION_IDS) return false
+    expanded.add(raw)
+    return true
+  }
+  try {
+    for (const alias of subagentPathAliasesForSessions(initial)) add(alias)
+  } catch {
+    // Path alias expansion is best effort.
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      for (const target of childForkAliasTargetsForSessions([...expanded])) add(target)
+    } catch {
+      // Fork alias expansion is best effort.
+    }
+  }
+  const ids = [...expanded]
+  for (const id of ids) {
+    try {
+      resetAgentState(state, id)
+    } catch {
+      // Best effort.
+    }
+    lastImagePlanRefresh?.delete?.(id)
+  }
+  const steps = [
+    () => clearContextStateForSessions(ids),
+    () => clearCompactionStateForSessions(ids),
+    () => clearGoalStateForSessions(ids),
+    () => clearCodeModeNotifySession(ids),
+    () => clearMcpSessionInstructions(ids),
+    () => clearSubagentPathsForSessions(ids),
+    () => forgetSpawnedAgentSettings(ids),
+    () => clearDeletedCompactionFingerprints(ids),
+    () => clearDeletedChildForkFiles(ids),
+    () => clearDeletedSubagentProxyAssignments(ids),
+  ]
+  for (const step of steps) {
+    try {
+      step()
+    } catch {
+      // Each cleanup step is independent and best effort.
     }
   }
 }
@@ -366,6 +735,7 @@ export async function apply(ctx, config = {}) {
           disposedIds.push(sessionId)
         }
         resetAgentState(state, id, sessionId)
+        for (const disposedId of disposedIds) lastImagePlanRefresh.delete(String(disposedId))
         clearContextStateForSessions(disposedIds)
         clearCompactionStateForSessions(disposedIds)
         // DSH disposes settled child Agents immediately, but a Codex child can
@@ -399,6 +769,17 @@ export async function apply(ctx, config = {}) {
             clearSubagentPathsForRoot(sessionId, { persist: false })
           }
         }
+      }
+    })
+    // DSH 0.4.x workspace registry announces members confirmed gone from
+    // session persistence and the registry. This is the only host signal that
+    // proves permanent deletion; older hosts (0.3.0-rc.3) never dispatch it,
+    // which leaves durable cleanup best-effort until TTL/capacity pruning.
+    ctx.on('workspace/session-deleted', (payload) => {
+      try {
+        cleanupDeletedSessionState(payload?.sessionIds, state, lastImagePlanRefresh)
+      } catch {
+        // Session-deletion cleanup must never reject host event dispatch.
       }
     })
   }

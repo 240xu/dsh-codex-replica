@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -11,7 +12,21 @@ const repoRoot = fileURLToPath(new URL('..', import.meta.url))
 const releaseScript = join(repoRoot, 'scripts', 'release-github.mjs')
 const notesScript = join(repoRoot, 'scripts', 'release-notes.mjs')
 const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
-const TMP_BASE = '/var/tmp/r14-base-release'
+// Per-run temp root under CODEX_TEST_TMPDIR (or the isolated os.tmpdir()).
+// Never share a fixed /var/tmp path between concurrent test runs; strip
+// inherited ACLs when setfacl is available so chmod 700 is effective.
+const TMP_BASE = (() => {
+  const configured = process.env.CODEX_TEST_TMPDIR
+  const parent = typeof configured === 'string' && configured.length > 0 ? configured : tmpdir()
+  mkdirSync(parent, { recursive: true, mode: 0o700 })
+  const base = mkdtempSync(join(parent, 'codex-release-'))
+  spawnSync('setfacl', ['-b', '-k', base], { stdio: 'ignore' })
+  chmodSync(base, 0o700)
+  process.once('exit', () => {
+    try { rmSync(base, { recursive: true, force: true }) } catch {}
+  })
+  return base
+})()
 const NPM_SHA1 = '1234567890abcdef1234567890abcdef12345678'
 const NPM_TARBALL = 'https://registry.npmjs.org/@240xu/dsh-codex-replica/-/dsh-codex-replica-0.2.22.tgz'
 const notesModule = await import(pathToFileURL(notesScript).href)
@@ -211,8 +226,6 @@ function makeFixture(t, {
   releaseReadme,
   releaseNotes,
 } = {}) {
-  mkdirSync(TMP_BASE, { recursive: true, mode: 0o700 })
-  chmodSync(TMP_BASE, 0o700)
   const dir = mkdtempSync(join(TMP_BASE, 'case-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const repo = join(dir, 'repo')
@@ -230,7 +243,16 @@ function makeFixture(t, {
   writeFileSync(ghPath, FAKE_GH_SOURCE)
   chmodSync(ghPath, 0o755)
   const gitPath = join(bin, 'git')
-  writeFileSync(gitPath, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$FAKE_GIT_LOG"\nexec ${realGit} "$@"\n`)
+  writeFileSync(gitPath, [
+    '#!/bin/sh',
+    'printf \'%s\\n\' "$*" >> "$FAKE_GIT_LOG"',
+    'if [ -n "$FAKE_GIT_FAIL_ON" ] && [ "$1" = "$FAKE_GIT_FAIL_ON" ]; then',
+    '  echo "fatal: simulated git $1 failure (e.g. missing user.name/user.email)" >&2',
+    '  exit 128',
+    'fi',
+    `exec "${realGit}" "$@"`,
+    '',
+  ].join('\n'))
   chmodSync(gitPath, 0o755)
 
   git(remote, 'init', '-q', '--bare')
@@ -359,6 +381,8 @@ test('release-github --help documents the dry-run default and release flags', ()
   assert.match(result.stdout, /--no-npm/)
   assert.match(result.stdout, /preflight/i)
   assert.match(result.stdout, /offline/i)
+  assert.match(result.stdout, /X\.Y\.Z --move-alias/)
+  assert.doesNotMatch(result.stdout, /\b0\.2\.2\d\b/, 'help examples should not hardcode a release version')
 })
 
 test('dry-run is the default and makes no tag, release, or docs changes', (t) => {
@@ -502,6 +526,26 @@ test('--execute creates the version tag/release, moves the alias tag/release, an
   assert.equal(git(fixture.repo, 'status', '--porcelain'), '')
   assert.equal(git(fixture.repo, 'log', '-1', '--format=%s'), 'docs: update release mapping for v0.2.22')
   assert.notEqual(git(fixture.repo, 'rev-parse', 'HEAD'), fixture.releaseCommit)
+})
+
+test('docs commit failure restores docs/RELEASES.md, unstages it, and reports recovery steps', (t) => {
+  const fixture = makeFixture(t)
+  const docsPath = join(fixture.repo, 'docs', 'RELEASES.md')
+  const docsBefore = readFileSync(docsPath, 'utf8')
+  const result = runRelease(fixture, [
+    '0.2.22', '--execute', '--move-alias', '--npm-sha1', NPM_SHA1, '--npm-tarball', NPM_TARBALL, '--date', '2027-01-02',
+  ], { FAKE_GIT_FAIL_ON: 'commit' })
+  assert.notEqual(result.status, 0)
+  const output = `${result.stdout}\n${result.stderr}`
+  assert.match(output, /git commit .* failed/i)
+  assert.match(output, /simulated git commit failure/)
+  assert.match(output, /docs\/RELEASES\.md was restored[^.]*unstaged/i)
+  assert.match(output, /working tree is clean again/i)
+  assert.match(output, /re-run the release with --execute/i)
+  assert.equal(readFileSync(docsPath, 'utf8'), docsBefore, 'docs/RELEASES.md must be restored to its pre-release content')
+  assert.equal(git(fixture.repo, 'status', '--porcelain'), '', 'no staged or unstaged docs changes may remain')
+  assert.equal(git(fixture.repo, 'diff', '--cached', '--name-only'), '')
+  assert.equal(git(fixture.repo, 'log', '-1', '--format=%s'), `release: ${fixture.version}`)
 })
 
 test('a second --execute run is idempotent and does not need --move-alias again', (t) => {

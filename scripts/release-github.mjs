@@ -57,9 +57,9 @@ Options:
   --help, -h              show this help
 
 Examples:
-  node scripts/release-github.mjs 0.2.22 --move-alias
-  node scripts/release-github.mjs 0.2.22 --move-alias --execute
-  node scripts/release-github.mjs 0.2.22 --execute --npm-sha1 <40-hex> --no-commit-docs
+  node scripts/release-github.mjs X.Y.Z --move-alias
+  node scripts/release-github.mjs X.Y.Z --move-alias --execute
+  node scripts/release-github.mjs X.Y.Z --execute --npm-sha1 <40-hex> --no-commit-docs
 `
 
 class UsageError extends Error {}
@@ -165,6 +165,51 @@ function gitMaybe(cwd, args) {
 function commitExists(cwd, commit) {
   const result = gitResult(cwd, ['cat-file', '-e', `${commit}^{commit}`], 30000)
   return result.status === 0
+}
+
+function restoreDocsAfterFailure(repoRoot, docsPath, docsBefore, docsExisted) {
+  const problems = []
+  try {
+    if (docsExisted) writeFileSync(docsPath, docsBefore)
+    else rmSync(docsPath, { force: true })
+  } catch (error) {
+    problems.push(`restore docs/RELEASES.md: ${error.message}`)
+  }
+  try {
+    const unstaged = gitResult(repoRoot, ['reset', '-q', '--', 'docs/RELEASES.md'], 30000)
+    if (unstaged.error) problems.push(`unstage docs/RELEASES.md: ${unstaged.error.message}`)
+    else if (unstaged.status !== 0) {
+      problems.push(`unstage docs/RELEASES.md: ${(unstaged.stderr || unstaged.stdout || `exit ${unstaged.status}`).trim()}`)
+    }
+  } catch (error) {
+    problems.push(`unstage docs/RELEASES.md: ${error.message}`)
+  }
+  if (problems.length === 0) {
+    const dirty = gitResult(repoRoot, ['status', '--porcelain', '--', 'docs/RELEASES.md'], 30000)
+    if (dirty.error) problems.push(`verify docs/RELEASES.md status: ${dirty.error.message}`)
+    else if (dirty.status === 0 && dirty.stdout.trim() !== '') {
+      problems.push(`docs/RELEASES.md still dirty after rollback: ${dirty.stdout.trim()}`)
+    }
+  }
+  return problems
+}
+
+function docsFailureError(tag, error, problems) {
+  const detail = error instanceof Error ? error.message : String(error)
+  if (problems.length === 0) {
+    return new Error(
+      `${detail}\n` +
+      'docs/RELEASES.md was restored to its pre-release content and unstaged; the working tree is clean again. ' +
+      'Fix the git error (for example configure user.name/user.email) and re-run the release with --execute; ' +
+      `already-created tags/releases for ${tag} are detected and skipped.`,
+    )
+  }
+  return new Error(
+    `${detail}\n` +
+    `docs/RELEASES.md could not be fully rolled back (${problems.join('; ')}). ` +
+    'Recover manually before retrying: git reset -q -- docs/RELEASES.md && git checkout -- docs/RELEASES.md ' +
+    '(or restore the previous docs/RELEASES.md), then verify git status --porcelain is clean.',
+  )
 }
 
 function isAncestor(cwd, ancestor, descendant) {
@@ -676,12 +721,31 @@ async function main(argv) {
     if (opts.updateDocs) {
       if (docsChanged) {
         run(`update docs/RELEASES.md mapping table for ${tag}`, () => {
-          writeFileSync(docsPath, docsAfter)
+          try {
+            writeFileSync(docsPath, docsAfter)
+          } catch (error) {
+            const problems = restoreDocsAfterFailure(repoRoot, docsPath, docsBefore, docsExists)
+            throw docsFailureError(tag, error, problems)
+          }
         })
         if (opts.commitDocs) {
           run(`commit docs/RELEASES.md for ${tag}`, () => {
-            gitOrThrow(repoRoot, ['add', 'docs/RELEASES.md'])
-            gitOrThrow(repoRoot, ['commit', '-m', `docs: update release mapping for ${tag}`])
+            let headBefore = null
+            try {
+              headBefore = gitOrThrow(repoRoot, ['rev-parse', 'HEAD'], 30000)
+              gitOrThrow(repoRoot, ['add', 'docs/RELEASES.md'])
+              gitOrThrow(repoRoot, ['commit', '-m', `docs: update release mapping for ${tag}`])
+            } catch (error) {
+              // If the commit did land (for example a hook exited non-zero after
+              // committing), leave it alone instead of rolling back a clean tree.
+              const headAfter = gitMaybe(repoRoot, ['rev-parse', 'HEAD'])
+              if (headBefore !== null && headAfter !== null && headAfter !== headBefore
+                && gitMaybe(repoRoot, ['status', '--porcelain', '--', 'docs/RELEASES.md']) === '') {
+                return
+              }
+              const problems = restoreDocsAfterFailure(repoRoot, docsPath, docsBefore, docsExists)
+              throw docsFailureError(tag, error, problems)
+            }
           })
         }
       } else {

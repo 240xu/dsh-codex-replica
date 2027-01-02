@@ -2168,6 +2168,14 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.24 目标模式细节打磨验收（2027-01-01）：
+  - **B-IMG-1**：`provider-entry` 通过 sessionController/subagents prompt 的 async-local 会话作用域 + 准入时预设解析修复混合 roster 下 Codex 内联图片准入；工具 initiator 归属；显式 scope 优先；真实宿主 AttachmentStore 探针三宿主通过；新增 11 项测试。
+  - **会话永久删除清理**：监听 `workspace/session-deleted`，清理内存与 durable sidecar（context/compaction/goal/code-mode/MCP/subagent paths/spawned settings/fork snapshot+alias/subagent-proxies），别名扩展与存活 root 保护，跨进程 settings 合并删除；`agent/disposed` 清理 image-plan 节流表；不使用不可靠的 `api-session/removed`；新增 6 项测试。0.3 无该事件（可选兼容），hooks/compaction response 等 sidecar 仍依赖 TTL/容量。
+  - **DSH alpha2 web_search 图像搜索**：能力门控支持 `type:'image'`、`image.source`（URL/对话图片）、`image.region`，以文搜图/以图搜图、去重合并与图像结果/引用文案；旧宿主保持原 schema 并报 `WEB_IMAGE_SEARCH_UNSUPPORTED`；保留 `llmProvider` 兼容 0.3；新增 6 项测试。
+  - **发布健壮性/测试可移植性**：docs 写入/提交失败自动回滚（实际提交落地则保留），help 示例 `X.Y.Z`；测试改用 `CODEX_TEST_TMPDIR`/mkdtemp、围栏/锚点说明提取、GFM 表格管道转义；r13 兼容测试按 Cordis 版本显式跳过旧宿主并轮询 fiber 状态；发布测试 26 项。
+  - **清理**：复用共享 `stripTomlComment`，移除 `discoverCodexHomeSkills`/`getAnyResolvedEnvironmentTimezone`/`resolveHostMcpModuleUrl` 零引用导出；新增 5 项清理防回归测试。
+  - **暂缓项**：弃用 session API 迁移（13 文件/45 调用/196 测试 mock；替代 API 已梳理，禁止新增调用）；CUA `tool-cua` 预设行（仅 alpha2 有包，加入会破坏 0.3/0.4.0 预设挂载）。
+  - **验证**：0.3.0-rc.3/0.4.0-rc.1/0.4.0-rc.2 均 1929 pass + 1 explicit skip；0.4.1-alpha.2 1930/1930 PASS；四宿主矩阵 90/90+1/1；四宿主 mock E2E 3/3；官方 parity 与 MCP parity PASS。
 - 0.2.23 精细打磨验收（2027-01-01）：
   - **README/发布归档瘦身**：README/README.en/README.zh-CN 移除 v0.2.5–v0.2.22 共 18 段逐版本更新日志（607→429 行），保留精简使用/贡献指南；更新记录迁入 `docs/NOTES.md` 的 `## 版本更新记录`（`### v0.2.22`…`### v0.2.5` + `### v0.2.23`）。GitHub Release 保持版本说明 + 自动源码归档。
   - **发布自动化**：`release-notes.mjs` 版本说明提取顺序 README 旧版小节 → `docs/NOTES.md`（锚定版本更新记录、fence-aware）→ git log；CLI 默认离线；移除 `--npm-lookup`。`release-github.mjs` 修复 GFM 表格竖线转义、围栏感知提取、`--no-npm` 保留已有 SHA1、拒绝别名回退、dry-run 预检提示。`tests/r13-release.test.js` 25 项。

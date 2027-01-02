@@ -21,6 +21,7 @@ import {
   yamlTrim,
 } from './skills-yaml.js'
 import { hostReadLocator, isReservedHostReadName } from './skills-host-hash.js'
+import { stripTomlComment } from './toml-comment.js'
 
 const SKILL_FILE = 'SKILL.md'
 const METADATA_DIR = 'agents'
@@ -391,30 +392,6 @@ function loadSkillPolicy(skillPath) {
   } catch {
     return { hidden: false, productAllowed: true }
   }
-}
-
-function stripTomlComment(line) {
-  let quote = null
-  let escaped = false
-  for (let i = 0; i < line.length; i += 1) {
-    const char = line[i]
-    if (quote === '"') {
-      if (escaped) escaped = false
-      else if (char === '\\') escaped = true
-      else if (char === '"') quote = null
-      continue
-    }
-    if (quote === "'") {
-      if (char === "'") quote = null
-      continue
-    }
-    if (char === '"' || char === "'") {
-      quote = char
-      continue
-    }
-    if (char === '#') return line.slice(0, i)
-  }
-  return line
 }
 
 function splitTomlAssignment(line) {
@@ -2005,19 +1982,6 @@ export function discoverHostSkills({
     boundary: realCodexHome,
   })
   return collectHostSkills({ roots, boundaryForRoot, config, extraSkills: pluginSkills })
-}
-
-// Backward-compatible CODEX_HOME-only host discovery (user + bundled system
-// roots), used by tests/callers that only need the original confined surface.
-export function discoverCodexHomeSkills(codexHome) {
-  const home = resolve(String(codexHome))
-  const config = readSkillsConfig(home)
-  const realHome = safeRealpath(home)
-  const roots = [
-    { path: join(home, 'skills'), scope: 'User', kind: 'codex-home' },
-    { path: join(home, 'skills', '.system'), scope: 'System', kind: 'system' },
-  ]
-  return collectHostSkills({ roots, boundaryForRoot: () => realHome, config })
 }
 
 function nodePathIsInside(parent, child) {

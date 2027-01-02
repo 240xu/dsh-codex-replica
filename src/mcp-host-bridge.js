@@ -115,10 +115,6 @@ export function resolveHostModuleUrl(subpath = '.') {
   return undefined
 }
 
-export function resolveHostMcpModuleUrl() {
-  return resolveHostModuleUrl('.')
-}
-
 export function resolveHostCoreInternalUrl() {
   for (const anchor of hostAnchorCandidates()) {
     try {

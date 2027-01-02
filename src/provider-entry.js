@@ -488,14 +488,66 @@ export function apply(ctx, config = {}) {
     if (session === undefined) return false
     return sessionPreset(session) === 'codex'
   }
-  const isCodexCallContext = () => {
+  const currentInitiatorPreset = () => {
+    try {
+      const agents = readService('agents')
+      const agent = typeof agents?.currentInitiator === 'function' ? agents.currentInitiator() : undefined
+      if (agent === null || typeof agent !== 'object') return undefined
+      const session = agent.session ?? resolveSession(agent.id)
+      return session === undefined ? undefined : sessionPreset(session)
+    } catch {
+      return undefined
+    }
+  }
+  const codexAdmissionForSession = (sessionId) => {
+    // Without session services the legacy Codex heuristic still applies.
+    if (!hasSessionRoster()) return undefined
+    const session = resolveSession(sessionId)
+    if (session === undefined) return false
+    return sessionPreset(session) === 'codex'
+  }
+  const scopedCodexAdmission = () => {
     const scoped = codexImageContext.getStore()
+    if (scoped === true || scoped === false) return scoped
+    if (scoped !== null && typeof scoped === 'object' && typeof scoped.sessionId === 'string') {
+      return codexAdmissionForSession(scoped.sessionId)
+    }
+    return undefined
+  }
+  const isCodexCallContext = () => {
+    const scoped = scopedCodexAdmission()
     if (scoped === true) return true
     if (scoped === false) return false
+    const initiatorPreset = currentInitiatorPreset()
+    if (typeof initiatorPreset === 'string' && initiatorPreset.length > 0) {
+      return initiatorPreset === 'codex'
+    }
     if (!hasSessionRoster()) return true
     const sessions = liveSessionList()
     if (sessions.length === 0) return false
     return sessions.every((session) => sessionPreset(session) === 'codex')
+  }
+  const scopePromptService = (service, methodName, sessionIdOfArgs) => {
+    if (service === undefined || service === null) return () => {}
+    const target = unwrapCordisValue(service)
+    if (target === null || (typeof target !== 'object' && typeof target !== 'function')) return () => {}
+    if (typeof target[methodName] !== 'function') return () => {}
+    const original = unwrappedOriginalMethod(target[methodName])
+    const wrapped = function (...args) {
+      const sessionId = sessionIdOfArgs(args)
+      // Resolve live sessions immediately; cold resumes are attributed when
+      // admission runs after the host has made the session live.
+      const scope = typeof sessionId === 'string' && sessionId.length > 0
+        ? { sessionId }
+        : codexAdmissionForSession(sessionId)
+      if (scope === undefined) return original.apply(this, args)
+      return codexImageContext.run(scope, () => original.apply(this, args))
+    }
+    markWrappedMethod(wrapped, original)
+    target[methodName] = wrapped
+    return () => {
+      if (target[methodName] === wrapped) target[methodName] = original
+    }
   }
   const hasCodexImageRef = (content) => Array.isArray(content) && content.some((part) =>
     part?.type === 'image'
@@ -531,9 +583,9 @@ export function apply(ctx, config = {}) {
       }
       const wrappedAdmitPromptContent = async function (content) {
         if (!Array.isArray(content)) return originalAdmitPromptContent.call(store, content)
-        const codex = codexImageContext.getStore() === true
-          || hasCodexImageRef(content)
-          || (codexImageContext.getStore() !== false && isCodexCallContext())
+        const scoped = scopedCodexAdmission()
+        const codex = scoped === true
+          || (scoped !== false && (hasCodexImageRef(content) || isCodexCallContext()))
         if (!codex) return codexImageContext.run(false, () => originalAdmitPromptContent.call(store, content))
         const hasStoredImage = content.some((part) => part?.type === 'image' && 'attachment' in part)
         if (!hasStoredImage) {
@@ -578,6 +630,32 @@ export function apply(ctx, config = {}) {
         }
       }
       if (typeof attCtx.effect === 'function') attCtx.effect(() => restore, 'codex-replica: capture user image originals')
+    })
+  }
+  if (enabledBindings.length > 0 && typeof ctx.inject === 'function') {
+    // Host prompt admission calls carry no session id, so attribute them by
+    // wrapping the session-controller and subagent prompt entries. The
+    // async-local scope reaches attachments.admitPromptContent and nested
+    // saveImages calls without changing standard-provider admission.
+    ctx.inject(['sessionController'], (sessionCtx) => {
+      const restore = scopePromptService(
+        sessionCtx.sessionController,
+        'prompt',
+        (args) => args[0]?.sessionId,
+      )
+      if (typeof sessionCtx.effect === 'function') {
+        sessionCtx.effect(() => restore, 'codex-replica: scope session prompt image admission')
+      }
+    })
+    ctx.inject(['subagents'], (subagentCtx) => {
+      const restore = scopePromptService(
+        subagentCtx.subagents,
+        'prompt',
+        (args) => args[0]?.childSessionId,
+      )
+      if (typeof subagentCtx.effect === 'function') {
+        subagentCtx.effect(() => restore, 'codex-replica: scope subagent prompt image admission')
+      }
     })
   }
   if (enabledBindings.length > 0 && typeof ctx.inject === 'function') {

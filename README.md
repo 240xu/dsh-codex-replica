@@ -26,7 +26,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 > [!NOTE]
 > **第一次使用？** 新建会话时先选 **Codex Replica** 预设，再选模型路由。用订阅时，请选 **Codex Replica (ChatGPT Subscription)**，而不是订阅插件原生的 `openai-codex`。用 API Key 时，在 **设置 → Codex Replica** 添加绑定即可，无需安装订阅插件。
 
-> **版本与更新记录**：当前版本 **v0.2.23**（`@240xu/dsh-codex-replica@0.2.23`）。逐版本更新说明见 [docs/NOTES.md](docs/NOTES.md#版本更新记录)，历史版本的说明与源码归档见 [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases)。
+> **版本与更新记录**：当前版本 **v0.2.24**（`@240xu/dsh-codex-replica@0.2.24`）。逐版本更新说明见 [docs/NOTES.md](docs/NOTES.md#版本更新记录)，历史版本的说明与源码归档见 [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases)。
 
 ## 与 dsh-codex-subscription 的特别适配
 
@@ -99,7 +99,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 2. 在 **包名或地址** 中粘贴带版本号的包名：
 
    ```text
-   @240xu/dsh-codex-replica@0.2.23
+   @240xu/dsh-codex-replica@0.2.24
    ```
 
 3. 点击 **安装**，等待完成；按页面提示重启 DSH。
@@ -111,7 +111,7 @@ Codex Replica 以 Codex CLI **v0.179.0** 为参照，在 DSH 中组装模型指�
 如果插件页或镜像还没有显示新版本，可以在终端指定版本号并使用官方 npm 源：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.23 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.24 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -120,7 +120,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.23 --registry=https://
 <summary>终端安装（已能运行 dsh 命令）</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.23 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.24 --registry=https://registry.npmjs.org
 ```
 
 安装完成后重启 DSH。订阅路线需要另装 `dsh-codex-subscription`：
@@ -372,7 +372,7 @@ DSH 的 agent 预设是共享宿主上的作用域叠加，不是空白沙箱：
 安装或更新到指定版本：
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.23 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.24 --registry=https://registry.npmjs.org
 ```
 
 仅卸载本插件：

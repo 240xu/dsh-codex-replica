@@ -450,6 +450,84 @@ export function clearSubagentPathsForRoot(rootId, { persist = true } = {}) {
   }
 }
 
+const MAX_SESSION_CLEANUP_IDS = 4096
+
+function sessionIdKeys(ids) {
+  const wanted = new Set()
+  for (const raw of Array.isArray(ids) ? ids : [ids]) {
+    if (typeof raw !== 'string' && typeof raw !== 'number') continue
+    const key = String(raw)
+    if (key.length === 0 || key.length > 1024) continue
+    wanted.add(key)
+    if (wanted.size >= MAX_SESSION_CLEANUP_IDS) break
+  }
+  return wanted
+}
+
+function pathEntryBelongsToSessionSet(id, info, wanted) {
+  if (wanted.has(id)) return true
+  return info?.rootId !== undefined
+    && info?.rootId !== null
+    && wanted.has(String(info.rootId))
+}
+
+/**
+ * Resolve every path-registry alias (reserved, agent, and session ids) that
+ * belongs to the deleted session trees. Read-only; used to widen sidecar
+ * cleanup for aliases that are not session ids themselves.
+ * @param {Iterable<unknown>} ids
+ * @returns {string[]}
+ */
+export function subagentPathAliasesForSessions(ids) {
+  const wanted = sessionIdKeys(ids)
+  if (wanted.size === 0) return []
+  loadDiskPaths()
+  const aliases = new Set()
+  for (const [id, info] of paths) {
+    if (!pathEntryBelongsToSessionSet(id, info, wanted)) continue
+    if (aliases.size >= MAX_SESSION_CLEANUP_IDS) break
+    aliases.add(id)
+    const rootId = info?.rootId === undefined || info?.rootId === null ? undefined : String(info.rootId)
+    // Only widen to rootId when this entry identifies the root itself (or
+    // rootId is already being deleted). A deleted child under a surviving
+    // root must not pull the surviving root and its siblings into cleanup.
+    const identifiesRoot = rootId !== undefined
+      && (wanted.has(rootId) || info?.taskPath === '/root' || id === rootId)
+    if (identifiesRoot && aliases.size < MAX_SESSION_CLEANUP_IDS) {
+      aliases.add(rootId)
+    }
+    if (typeof info?.reference === 'string' && info.reference.length > 0 && aliases.size < MAX_SESSION_CLEANUP_IDS) {
+      aliases.add(info.reference)
+    }
+  }
+  return [...aliases]
+}
+
+/**
+ * Permanently remove every path-registry entry owned by the deleted sessions
+ * (and by their deleted descendant trees) from memory and the durable file.
+ * Entries belonging to other roots are untouched.
+ * @param {Iterable<unknown>} ids
+ */
+export function clearSubagentPathsForSessions(ids) {
+  const wanted = sessionIdKeys(ids)
+  if (wanted.size === 0) return
+  loadDiskPaths()
+  const removed = []
+  for (const [id, info] of [...paths]) {
+    if (!pathEntryBelongsToSessionSet(id, info, wanted)) continue
+    paths.delete(id)
+    removed.push(id)
+  }
+  for (const id of wanted) explicitlyResumed.delete(id)
+  for (const id of removed) {
+    explicitlyResumed.delete(id)
+    pendingSets.delete(id)
+    pendingDeletes.add(id)
+  }
+  if (removed.length > 0) flushPaths()
+}
+
 function scheduleRehydrate() {
   const generation = rehydrateGeneration
   queueMicrotask(() => {

@@ -9,6 +9,19 @@ and tag rules are in [RELEASES.md](RELEASES.md).
 
 各版本中文更新说明（最新在前）。源码归档与发布页见 [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases)，tag/Codex 版本映射见 [RELEASES.md](RELEASES.md)。
 
+### v0.2.24
+
+第 15 轮目标模式细节打磨：
+
+- **B-IMG-1 混合 roster 图片准入修复。** `provider-entry` 为 `sessionController.prompt`（`request.sessionId`）与 `subagents.prompt`（`request.childSessionId`）提供 async-local 会话作用域，准入时解析预设，使 codex+standard/chat/无预设混合 roster 下 Codex 内联编码图片仍走 Codex 准入（坏图占位、>20 张分块、MIME 校正、保留 `codexClientPath`/`codexImageKey`）；标准会话继续使用宿主限制；工具路径 `saveImage`/`saveImages` 通过 `agents.currentInitiator()` 归属；显式 session scope 优先于 `hasCodexImageRef`；包装恢复/幂等保持。真实宿主 `AttachmentStore` 探针在 0.3.0-rc.3/0.4.0-rc.2/0.4.1-alpha.2 通过。
+- **永久删除会话的 sidecar 清理。** 监听 `workspace/session-deleted`（0.4.0-rc.1+/0.4.1-alpha.2；0.3 无此事件，保持可选兼容），清理进程内状态与 durable sidecar：context/compaction/goal/code-mode/MCP 状态、subagent paths/settings（含跨进程磁盘条目刷新合并）、fork snapshot/alias、subagent-proxies（共享锁 + 原子写保留未知字段）；支持 subagent/fork 别名扩展并保护存活 root/子会话；`agent/disposed` 同时释放 `lastImagePlanRefresh` 节流表。不使用 `api-session/removed`（0.3/0.4.0 每次 dispose 都会发、alpha 还用于 client 释放，非永久删除信号）。
+- **DSH 0.4.1-alpha.2 web_search 图像搜索对齐。** 按能力门控（`typeof web.searchImages === 'function'`）：旧宿主保持原 `{query,queries}` schema 并明确报 `WEB_IMAGE_SEARCH_UNSUPPORTED`；alpha 宿主支持 `type:'web'|'image'`、`image.source`（http(s) URL 或对话图片 id/只读路径）与 `image.region`，实现以文搜图、以图搜图、结果去重/合并与图像结果/引用文案；保留旧 `llmProvider` 字段兼容 0.3（alpha 忽略）并注释说明。
+- **发布脚本与测试健壮性。** `release-github.mjs` 的 docs 写入/提交失败会自动恢复 `docs/RELEASES.md` 并清理暂存（提交实际落地则保留），help 示例改为通用 `X.Y.Z`；`release-notes` 版本说明提取（README 旧版→`docs/NOTES.md` 围栏感知且锚定版本更新记录）、GFM 表格转义、`--no-npm` 保留 SHA1、别名回退保护均已就绪；测试改用 `CODEX_TEST_TMPDIR`/临时目录、轮询 fiber 状态并按 Cordis 版本显式跳过旧宿主；发布测试 26 项。
+- **代码清理。** `hooks.js`/`skills-discovery.js` 复用共享 `src/toml-comment.js` 的 `stripTomlComment`；移除零引用的 `discoverCodexHomeSkills`、`getAnyResolvedEnvironmentTimezone`、`resolveHostMcpModuleUrl`；新增 `tests/r15-cleanup.test.js` 防回归。
+- **评估后暂缓项。** DSH 弃用的 `session.snapshotEvents()/eventAt()`（13 文件 61 行/约 45 调用、196 处测试 mock）本轮不迁移，已梳理可用替代 API（`readEvents`/`deriveMessages`/`surface.nodes`/`presetForSession`/`turnBoundaryOf` 等）并约定不再新增调用；CUA 需在预设显式加 `tool-cua`，仅 0.4.1-alpha.2 存在该包且会破坏其余三宿主预设挂载，暂不加入，留给独立 alpha 范围改动。
+- **验证。** 四宿主单测：0.3.0-rc.3 / 0.4.0-rc.1 / 0.4.0-rc.2 均 **1929 pass + 1 explicit skip**（Cordis <4.3.1 的旧宿主兼容测试显式跳过），0.4.1-alpha.2 **1930/1930 PASS**；四宿主矩阵均 90/90 + 1/1；四宿主 mock E2E 均 3/3（4 条流程）；官方 parity（gpt-5.5）与 MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。
+- **仍保留的已知限制。** 0.3.0-rc.3 无永久删除事件（仅 live agent dispose 清理，其余 sidecar 依赖 TTL/容量）；hook shadow transcript/compaction response sidecar 及 code-mode cache 的冷删除清理仍依赖 TTL/容量；迁移弃用 session API 与 CUA 支持暂缓（见上）；`web_search` 图像结果仅文本呈现（不接入宿主 UI 卡片/结构化 schema）；truly unattributed 直接 `admitPromptContent` 与冷子代理 prompt 在混合 roster 仍走宿主限制。
+
 ### v0.2.23
 
 第 14 轮专家子代理并行精细打磨：
@@ -216,7 +229,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 
 ## Current verification
 
-- `npm test` — 1901 unit tests (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 1930 unit tests (0.4.1-alpha.2: 1930 pass; 0.3/0.4.0 hosts: 1929 pass + 1 explicit skip for the Cordis 4.3.1+ guard) (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
 - `npm run test:parity:token-budget` — 17 deterministic differential scenarios
   covering classic/RLite token-budget context/tools/guidance, model-owned
   defaults, history-ingest metadata, `get_context_remaining` (including Code

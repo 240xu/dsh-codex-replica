@@ -49,6 +49,7 @@ import {
 } from './hook-rollout.js'
 import { resolveShadowEnvironmentTimezone } from './shadow-context.js'
 import { toolBatchCoordinatorFor } from './tool-batch-state.js'
+import { stripTomlComment } from './toml-comment.js'
 
 const DEFAULT_TIMEOUT_MS = 600_000
 const MAX_CAPTURE_BYTES = 1_000_000
@@ -1315,26 +1316,6 @@ export function parseHooksConfig(raw) {
     if (parsed.length > 0) config[event] = parsed
   }
   return config
-}
-
-function stripTomlComment(line) {
-  let quote = null
-  let escaped = false
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index]
-    if (quote !== null) {
-      if (escaped) escaped = false
-      else if (char === '\\' && quote === '"') escaped = true
-      else if (char === quote) quote = null
-      continue
-    }
-    if (char === '"' || char === "'") {
-      quote = char
-      continue
-    }
-    if (char === '#') return line.slice(0, index)
-  }
-  return line
 }
 
 function parseTomlKeyText(raw) {

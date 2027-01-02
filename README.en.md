@@ -26,7 +26,7 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
-> **Version and changelog**: current version **v0.2.23** (`@240xu/dsh-codex-replica@0.2.23`). Per-version notes are in [docs/NOTES.md](docs/NOTES.md#版本更新记录) (Chinese); historical release notes and source archives are on [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases).
+> **Version and changelog**: current version **v0.2.24** (`@240xu/dsh-codex-replica@0.2.24`). Per-version notes are in [docs/NOTES.md](docs/NOTES.md#版本更新记录) (Chinese); historical release notes and source archives are on [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases).
 
 ## Special integration with dsh-codex-subscription
 
@@ -99,7 +99,7 @@ Per-version notes are in [docs/NOTES.md](docs/NOTES.md#版本更新记录); sour
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.23
+   @240xu/dsh-codex-replica@0.2.24
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -111,7 +111,7 @@ Per-version notes are in [docs/NOTES.md](docs/NOTES.md#版本更新记录); sour
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.23 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.24 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -120,7 +120,7 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.23 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.23 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.24 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
@@ -374,7 +374,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.23 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.24 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:

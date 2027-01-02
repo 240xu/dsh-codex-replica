@@ -525,7 +525,10 @@ export function restoreSpawnedAgentSettings(ids) {
  * one alias removes the whole child group from memory and disk.
  */
 export function forgetSpawnedAgentSettings(ids, options = {}) {
-  loadDiskSettings()
+  // Another host process sharing DSH_HOME may have persisted entries after
+  // this process loaded its cache; merge them so deletion removes those
+  // aliases from disk as well instead of leaving a stale record behind.
+  refreshDiskEntriesIfChanged()
   const keepDescendantDisk = options?.keepDescendantDisk === true
   const keys = new Set()
   for (const id of Array.isArray(ids) ? ids : [ids]) {
