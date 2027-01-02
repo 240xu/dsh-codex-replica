@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-codex-replica",
-  "version": "0.2.25",
+  "version": "0.2.26",
   "private": true,
   "description": "Codex Replica for DeepSeek Harness: Codex agent preset, model-visible context and tools, and Codex-shaped Responses provider bridge for official Codex v0.179.0 profiles.",
   "type": "module",
@@ -88,7 +88,6 @@
     "client": {
       "platform": "web",
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-settings"
       ]

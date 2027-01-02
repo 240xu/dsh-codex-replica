@@ -9,7 +9,7 @@ serialization.
 ## Reused from the installed subscription plugin — non-protocol parts
 
 The reference for the account-proxy and inference-account formats is
-`dsh-codex-subscription@3.6.5`.
+`dsh-codex-subscription@3.7.4` (the live version; its account-proxy parser keeps the 3.6.5 contract limits: `version: 1`, up to 64 accounts, URLs up to 512 characters).
 This is a source and offline fixture comparison, not a live sign-in test. The
 bridge neither modifies nor imports that plugin. It reuses:
 
@@ -40,13 +40,13 @@ Candidate order:
    `$DSH_HOME/codex-subscription.proxy` (only when the native state file is
    absent, or valid but configures no account/default proxy).
 
-These are Replica's rules, not a claim about native egress; `dsh-codex-subscription@3.6.5`
+These are Replica's rules, not a claim about native egress; `dsh-codex-subscription@3.7.4`
 reads its account-proxy state and host fallback directly, while Replica keeps
 the environment override and legacy file fallback for bridge compatibility.
 An environment
 override takes precedence over the store; an empty or invalid override fails.
 Double-underscore transport fields are internal and are stripped from persisted
-bridge bindings. The store follows the 3.6.5 parser contract: a JSON
+bridge bindings. The store follows the 3.7.4 parser contract (same as 3.6.5): a JSON
 object with `version: 1`, valid `defaultProxy` when present, and valid
 primary/backup URLs for every account entry. If the native state file exists
 but is unreadable, invalid JSON, has a wrong root shape/version, contains an
@@ -94,7 +94,7 @@ generation applies the same revocation tracking, including direct
 instead of falling through, and a failed active-account vault read fails proxy
 planning closed rather than selecting the default exit. Schemeless proxy URLs
 are normalized with `http://` consistently across the subscription helper and
-proxy planning, matching native 3.6.5.
+proxy planning, matching native 3.7.4 (unchanged from 3.6.5).
 
 Subscription 429 handling matches official Codex 0.179 for the two ChatGPT plan
 limits: `usage_limit_reached` and `usage_not_included` return fixed official

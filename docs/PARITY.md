@@ -2168,6 +2168,11 @@ mock 网关与隔离 `HOME`/`TMPDIR`/`DSH_HOME`/`CODEX_HOME` 下完成，不访�
   - 双宿主（0.3.0-rc.3 / 0.4.0-rc.1）全量单测均 **1253/1253 PASS**；新增/更新单测覆盖
     固定账号（含 `src/inference-account.js` 侧车与 children 默认）、固定账号刷新保持
     `activeId`、传输派生与客户端选择器、重试策略透传、密钥脱敏与 vault 校验。
+- 0.2.26 DSH 0.4.1-alpha.2 文档合规修复验收（2027-01-02）：
+  - 删除 `package.json` `dsh.client.inject` 中不存在的 `@deepseek-ai/dsh-client-runtime`，保留 `@deepseek-ai/dsh-client-locale` 与 `@deepseek-ai/dsh-client-ui-settings`；新增 `tests/r17-client-manifest.test.js` 校验 inject 目标存在与 README 版本说明。
+  - README/README.en/README.zh-CN：已验证宿主补上 0.4.0-rc.1；订阅插件参考/安装版本更新为 live 当前 3.7.4；docs/SUBSCRIPTION.md 同步 3.7.4 的 `account-proxies.json` 契约（version:1、64 账号、512 字符 URL）。
+  - 依据 dsh-doc 对 0.4.1-alpha.2 的复核：`cordis_inspect Runtime.getVersion=0.4.1-alpha.2`，live Config 中 `preset-codex` schema 正常，`codex-replica-bridge`/`codex-replica-ui` 未声明可选 `Config`；事件 `workspace/session-deleted`/`system-prompt/assemble`/`agent/created`/`llm/adapters-updated` 契约与插件调用一致；`ctx.effect`/`ctx.on` 生命周期、locale、图标（<=256 KiB）、`!!js` 配置用法均合规。
+  - **验证**：0.4.1-alpha.2 单测 **1970/1970 PASS**；0.4.0-rc.1/0.4.0-rc.2 均 1969 pass + 1 explicit skip；三宿主矩阵 90/90+1/1；0.4.1-alpha.2 mock E2E 3/3；官方 parity 与 MCP parity PASS。
 - 0.2.25 系统性代码审查 Important 修复验收（2027-01-02）：
   - **流式**：added-only tool-call 收尾（function_call/custom_tool_call/tool_search_call，保留流式参数）；关闭索引 identityRelation 语义修正（匿名→带身份正常产出、带身份→匿名幂等）。
   - **Web/安全**：`web_search` 图片 URL 复用 `webUrlRejectionReason` 私网/loopback/元数据/`.internal`/`.local` 门禁；对话图片 handle 匹配 Codex 包装标签（name/codexClientPath/imageHostPath/只读路径）；image-only 标题与 `image:null` 修复；policy 可写根内 symlink 目录的嵌套 git 扫描（环检测/预算）+ temp-root sibling worktree `.git` 指针扫描修复元数据绕过，外部 symlink 有界扫描不锁死整个工作区；PNG 尺寸/像素/IDAT 上限 + `inflateSync` `maxOutputLength`（含 Adam7）。

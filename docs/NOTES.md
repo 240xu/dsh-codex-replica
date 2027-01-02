@@ -9,6 +9,15 @@ and tag rules are in [RELEASES.md](RELEASES.md).
 
 各版本中文更新说明（最新在前）。源码归档与发布页见 [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases)，tag/Codex 版本映射见 [RELEASES.md](RELEASES.md)。
 
+### v0.2.26
+
+第 17 轮：DSH 0.4.1-alpha.2 文档合规复查修复：
+
+- **客户端 manifest 修复。** 删除 `package.json` 的 `dsh.client.inject` 中已不存在的 `@deepseek-ai/dsh-client-runtime`（在 DSH 0.4.1-alpha.2 及 0.4.0-rc.1 中均无此包；此前被 `dsh-client-modules` 静默忽略，但属陈旧声明）。保留实际依赖的 `@deepseek-ai/dsh-client-locale` 与 `@deepseek-ai/dsh-client-ui-settings`。新增 `tests/r17-client-manifest.test.js` 防回归，覆盖 inject 目标存在性检查。
+- **README / 订阅文档同步。** README/README.en/README.zh-CN 的已验证宿主补上 `0.4.0-rc.1`；订阅插件参考版本与安装示例从 3.6.5 更新为当前 live 的 3.7.4（账号 vault/账号代理/推理账号格式沿用 3.6.5 契约，3.7.4 源码中 `account-proxies.json` 仍为 `version:1`、最多 64 个账号、URL 512 字符上限）；docs/SUBSCRIPTION.md 同步 3.7.4 契约说明。
+- **DSH 0.4.1-alpha.2 文档复核结论。** 运行时通过 `cordis_inspect Runtime.getVersion` 确认为 0.4.1-alpha.2；`engines.dsh`、`cordis.patch.yml`（`!!js` 仅用于配置）、Host 插件 `ctx.effect`/`ctx.on` 生命周期、事件契约（`workspace/session-deleted`、`system-prompt/assemble`、`agent/created`、`llm/adapters-updated`）、locale/图标（<=256 KiB）与配置持久化（`configEditor`）均符合 dsh-doc 文档要求；Host 两行未导出 `Config` 属可选能力，已记录为观察项。
+- **验证。** DSH 0.4.1-alpha.2 单测 **1970/1970 PASS**；DSH 0.4.0-rc.1 / 0.4.0-rc.2 均 **1969 pass + 1 explicit skip**；三宿主矩阵 90/90 + 1/1；0.4.1-alpha.2 mock E2E 3/3（4 流程）；官方 parity（gpt-5.5）与 MCP parity（`mcp-baseline`、`classic-mcp-redaction`）PASS。（0.3.0-rc.3 运行时已随宿主升级移除，0.2.25 及之前版本曾验证；本轮只改 manifest/文档，无运行时逻辑改动。）
+
 ### v0.2.25
 
 第 16 轮：修复系统性代码审查发现并验证：
@@ -241,7 +250,7 @@ DSH Skills/MCP/插件在 Codex 预设中的可访问性与 Codex 环境对齐：
 
 ## Current verification
 
-- `npm test` — 1968 unit tests (0.4.1-alpha.2: 1968 pass; 0.3/0.4.0 hosts: 1967 pass + 1 explicit skip for the Cordis 4.3.1+ guard) (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
+- `npm test` — 1970 unit tests (0.4.1-alpha.2: 1970 pass; 0.4.0-rc.1/rc.2 hosts: 1969 pass + 1 explicit skip for the Cordis 4.3.1+ guard) (the suite includes timing-sensitive async tests; run on an unloaded host for stable results).
 - `npm run test:parity:token-budget` — 17 deterministic differential scenarios
   covering classic/RLite token-budget context/tools/guidance, model-owned
   defaults, history-ingest metadata, `get_context_remaining` (including Code

@@ -26,7 +26,7 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 > [!NOTE]
 > **Getting started?** Choose the **Codex Replica** preset in a new session, then select a model route. For a subscription, choose **Codex Replica (ChatGPT Subscription)** rather than the native `openai-codex` route. For an API key, add a binding in **Settings → Codex Replica**. You don't need the subscription plugin for that route.
 
-> **Version and changelog**: current version **v0.2.25** (`@240xu/dsh-codex-replica@0.2.25`). Per-version notes are in [docs/NOTES.md](docs/NOTES.md#版本更新记录) (Chinese); historical release notes and source archives are on [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases).
+> **Version and changelog**: current version **v0.2.26** (`@240xu/dsh-codex-replica@0.2.26`). Per-version notes are in [docs/NOTES.md](docs/NOTES.md#版本更新记录) (Chinese); historical release notes and source archives are on [GitHub Releases](https://github.com/240xu/dsh-codex-replica/releases).
 
 ## Special integration with dsh-codex-subscription
 
@@ -36,7 +36,7 @@ Codex Replica uses Codex CLI **v0.179.0** as its reference for model instruction
 
 > The division of labor in one sentence: **the subscription plugin (or an API-key gateway) owns accounts, quota, the model catalog, and proxies; Codex Replica is the protocol and context bridge in the middle**, shaping what the model sees in DSH to match official Codex tools, instructions, compaction, and hooks. Reuse existing capabilities instead of rebuilding login and proxy stacks.
 
-This plugin integrates with `dsh-codex-subscription`. The account-proxy and inference-account formats were checked against **3.6.5** source and offline fixtures:
+This plugin integrates with `dsh-codex-subscription` (currently **3.7.4** in live; the account vault, account-proxy, and inference-account formats follow the 3.6.5 contract):
 
 - **Accounts and login** — reuses the `codex-subscription/accounts` vault written by the subscription plugin into DSH credentials (active account, access / refresh token, and refreshed credentials). Sign-in, device-code login, account switching, and quota UI remain owned by `dsh-codex-subscription`.
 - **Model catalog** — upstream supplies availability, names and host update policies. Known models use Codex capabilities and reasoning options, subject to explicit catalog overrides and supported binding defaults. Unknown models retain upstream reasoning options.
@@ -74,7 +74,7 @@ Your account or gateway determines which models you can call. The Codex catalog 
 
 ## Requirements
 
-Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/releases) release. The supported range is declared in `engines.dsh` in [package.json](package.json) (currently `^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2`, verified on `0.3.0-rc.3`, `0.4.0-rc.2`, and `0.4.1-alpha.2`); Node.js `>=22` is required (DSH 0.4.0 itself requires `^24.22.3 || >=26.13.1`).
+Use a compatible [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/releases) release. The supported range is declared in `engines.dsh` in [package.json](package.json) (currently `^0.3.0-rc.3 || ^0.4.0-rc.1 || ^0.4.1-alpha.2`, verified on `0.4.0-rc.1`, `0.4.0-rc.2`, and `0.4.1-alpha.2` (`0.3.0-rc.3` was verified through 0.2.25)); Node.js `>=22` is required (DSH 0.4.0 itself requires `^24.22.3 || >=26.13.1`).
 
 - **ChatGPT subscription route**: also install `dsh-codex-subscription` and complete its sign-in (and dedicated proxy setup if required).
 - **API-key route**: no subscription plugin needed; add an API-key binding directly in **Settings → Codex Replica**.
@@ -99,7 +99,7 @@ Per-version notes are in [docs/NOTES.md](docs/NOTES.md#版本更新记录); sour
 2. Paste the versioned package name:
 
    ```text
-   @240xu/dsh-codex-replica@0.2.25
+   @240xu/dsh-codex-replica@0.2.26
    ```
 
 3. Click **Install** and wait; restart DSH when prompted.
@@ -111,7 +111,7 @@ Per-version notes are in [docs/NOTES.md](docs/NOTES.md#版本更新记录); sour
 If the plugin page or your mirror doesn't show the new release yet, pin the version and use the official npm registry from the terminal:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.25 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.26 --registry=https://registry.npmjs.org
 ```
 
 </details>
@@ -120,13 +120,13 @@ dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.25 --registry=https://
 <summary>Terminal install (when you can run dsh)</summary>
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.25 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.26 --registry=https://registry.npmjs.org
 ```
 
 Restart DSH after installation. For the subscription route, also install `dsh-codex-subscription`:
 
 ```sh
-dsh plugin --profile web add dsh-codex-subscription@3.6.5 --registry=https://registry.npmjs.org
+dsh plugin --profile web add dsh-codex-subscription@3.7.4 --registry=https://registry.npmjs.org
 ```
 
 The plugin page and terminal both hand installation to DSH.
@@ -374,7 +374,7 @@ Use the DSH **Plugins** page to update or remove the plugin, then restart DSH as
 Install or update to a specific version:
 
 ```sh
-dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.25 --registry=https://registry.npmjs.org
+dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.26 --registry=https://registry.npmjs.org
 ```
 
 Remove only this plugin:
