@@ -21,9 +21,9 @@
 ## 当前 Codex 基线映射
 
 - **Codex CLI v0.179.0**（`rust-v0.179.0`）
-  - 别名 tag：`codex-v0.179.0` → 最新插件发布 **v0.2.24**（`632106523dcc739e5cf2638e9c4a3611ecaeb544`）
-  - 推荐安装：`dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.24 --registry=https://registry.npmjs.org`
-  - 兼容的插件发布：`v0.1.0`、`v0.2.0` … `v0.2.24`（见下表）
+  - 别名 tag：`codex-v0.179.0` → 最新插件发布 **v0.2.25**（`8acb5263e557eb49eddf9e4639ac4af34d6352ff`）
+  - 推荐安装：`dsh plugin --profile web add @240xu/dsh-codex-replica@0.2.25 --registry=https://registry.npmjs.org`
+  - 兼容的插件发布：`v0.1.0`、`v0.2.0` … `v0.2.25`（见下表）
   - 说明：`v0.0.0-stage` 曾发布到 npm，但历史中无对应 git 提交/版本记录，不创建 tag 或 GitHub Release。
 
 ## 版本 — Tag — 提交 — npm 映射
@@ -56,6 +56,7 @@
 | `0.2.22` | `v0.2.22` | `f5d633ca` | 2027-01-01 | `39f883def849a313eeaa83f448e210af6b9eb98c` | `^0.3.0-rc.3 \|\| ^0.4.0-rc.1 \|\| ^0.4.1-alpha.2` | Codex CLI v0.179.0 | [Release](https://github.com/240xu/dsh-codex-replica/releases/tag/v0.2.22) |
 | `0.2.23` | `v0.2.23` | `fc5aaf94` | 2027-01-01 | `0d5cd13e00096301345c68029f818e7e0a12396e` | `^0.3.0-rc.3 \|\| ^0.4.0-rc.1 \|\| ^0.4.1-alpha.2` | Codex CLI v0.179.0 | [Release](https://github.com/240xu/dsh-codex-replica/releases/tag/v0.2.23) |
 | `0.2.24` | `v0.2.24` | `63210652` | 2027-01-02 | `454278a555d15db943ad6638cdf7551506841d80` | `^0.3.0-rc.3 \|\| ^0.4.0-rc.1 \|\| ^0.4.1-alpha.2` | Codex CLI v0.179.0 | [Release](https://github.com/240xu/dsh-codex-replica/releases/tag/v0.2.24) |
+| `0.2.25` | `v0.2.25` | `8acb5263` | 2027-01-02 | `9f6fd230b83cc545f88bac64284a2e2febddcc63` | `^0.3.0-rc.3 \|\| ^0.4.0-rc.1 \|\| ^0.4.1-alpha.2` | Codex CLI v0.179.0 | [Release](https://github.com/240xu/dsh-codex-replica/releases/tag/v0.2.25) |
 
 ## 以后如何发布新版本
 
